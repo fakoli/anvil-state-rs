@@ -9,6 +9,7 @@ members = [
     "crates/anvil-server",
     "crates/anvil-sync",
     "crates/anvil-cli",
+    "crates/anvil-llm",
 ]
 exclude = [
     "apps/desktop",
