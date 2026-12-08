@@ -76,8 +76,9 @@ pub use ids::{
 pub use models::{
     AcceptanceDecision, AcceptanceProof, AssertionProof, ClaimProgressRecordedData,
     ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus, CommandProof,
-    DelegatedApprovalPolicy, DiffProof, Event, EventPayload, EvidenceBundle, EvidenceGatePolicy,
-    EvidenceSubmittedData, MIN_DELEGATED_REVIEW_RECEIPTS, PrdCreatedData, PrdStatus,
+    DelegatedApprovalPolicy, DiffProof, Event, EventPayload, EvidenceAttemptRecordedData,
+    EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, MIN_DELEGATED_REVIEW_RECEIPTS,
+    PrdCreatedData, PrdParsedData, PrdRequirementRecord, PrdRevisedData, PrdStatus,
     PrdStatusChangedData, ProjectInitializedData, ProofKind, TaskClaimedData, TaskCompletedData,
     TaskCreatedData, TaskReviewedData, TaskStatus, TaskStatusChangedData, VerificationContract,
     VerificationRecordedData, VerifiedCommandResult, VerifiedProof,

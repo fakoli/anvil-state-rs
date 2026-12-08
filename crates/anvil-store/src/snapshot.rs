@@ -44,10 +44,98 @@ pub struct PrdView {
     /// EventId of the event that created or last revised the PRD content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_event_id: Option<EventId>,
+    /// EventId of the PRD content event captured when approved, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_content_event_id: Option<EventId>,
     /// Creation timestamp.
     pub created_at: Timestamp,
     /// Last update timestamp.
     pub updated_at: Timestamp,
+}
+
+/// Immutable historical PRD revision row covering every column of `prd_revisions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdRevisionView {
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Monotonic 1-based revision number.
+    pub revision: u64,
+    /// PRD title at this revision.
+    pub title: String,
+    /// Exact lowercase hex SHA-256 of PRD source content at this revision.
+    pub source_sha256: String,
+    /// Optional title-invariant material SHA-256 digest at this revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_sha256: Option<String>,
+    /// Authoritative `EventId` that introduced this revision.
+    pub content_event_id: EventId,
+    /// Timestamp when this revision was recorded.
+    pub recorded_at: Timestamp,
+}
+
+/// Lifecycle state of a persisted PRD requirement lineage row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrdRequirementStatus {
+    /// Requirement is currently active in the latest PRD revision.
+    Active,
+    /// Requirement was superseded non-destructively by a later PRD revision.
+    Superseded,
+}
+
+/// Materialized PRD requirement lineage row covering every column of `prd_requirements`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdRequirementView {
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Canonical requirement identifier (for example, `"R001"`).
+    pub requirement_id: String,
+    /// PRD revision that introduced this requirement version.
+    pub revision: u64,
+    /// Requirement statement text.
+    pub text: String,
+    /// Lifecycle status (`active` or `superseded`).
+    pub status: PrdRequirementStatus,
+    /// Revision at which this requirement row was superseded, if superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_at_revision: Option<u64>,
+    /// Authoritative `EventId` that introduced this requirement row.
+    pub content_event_id: EventId,
+    /// Timestamp when this requirement row was recorded.
+    pub recorded_at: Timestamp,
+}
+
+/// Materialized lossless evidence capture attempt row covering every column of `evidence_attempts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceAttemptView {
+    /// Monotonic event sequence number.
+    pub seq: u64,
+    /// Unique capture attempt proof identifier (`PRF-...`).
+    pub attempt_id: ProofId,
+    /// Target task identifier.
+    pub task_id: TaskId,
+    /// Active claim identifier bound to the attempt.
+    pub claim_id: ClaimId,
+    /// Literal command executed.
+    pub command: String,
+    /// Observed process exit status.
+    pub exit_code: i32,
+    /// Whether this capture attempt passed.
+    pub passed: bool,
+    /// Exact wall-clock execution duration in milliseconds.
+    pub duration_ms: u64,
+    /// Lowercase hex SHA-256 digest of stdout.
+    pub stdout_sha256: String,
+    /// Lowercase hex SHA-256 digest of stderr.
+    pub stderr_sha256: String,
+    /// Optional repository-relative working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir_rel: Option<String>,
+    /// Timestamp when this capture attempt was recorded.
+    pub recorded_at: Timestamp,
 }
 
 /// Materialized Task row covering every column of `tasks`.
@@ -320,7 +408,7 @@ pub struct ProjectStatus {
     pub conflict_lock_count: usize,
 }
 
-/// Full zero-skip-list deterministic projection payload covering all 12 v2 SQLite tables
+/// Full zero-skip-list deterministic projection payload covering all 15 v2 SQLite tables
 /// for `replay_from_empty()` equivalence checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -331,6 +419,10 @@ pub struct CanonicalStateDocument {
     pub meta: BTreeMap<String, String>,
     /// All PRDs sorted by `prd_id`.
     pub prds: Vec<PrdView>,
+    /// All historical PRD revisions sorted by `(prd_id, revision)`.
+    pub prd_revisions: Vec<PrdRevisionView>,
+    /// All active and superseded PRD requirement rows sorted by `(prd_id, requirement_id, revision)`.
+    pub prd_requirements: Vec<PrdRequirementView>,
     /// All tasks sorted by `task_id`.
     pub tasks: Vec<TaskView>,
     /// All claims sorted by `claim_id`.
@@ -341,6 +433,8 @@ pub struct CanonicalStateDocument {
     pub progress_entries: Vec<ProgressView>,
     /// All evidence records sorted by `(seq, kind, proof_id)`.
     pub evidence_records: Vec<EvidenceRecordView>,
+    /// All lossless passing and failing evidence capture attempts sorted by `seq`.
+    pub evidence_attempts: Vec<EvidenceAttemptView>,
     /// All projected events sorted by `seq`.
     pub events_index: Vec<EventIndexView>,
     /// All execution bundles sorted by `bundle_id`.
@@ -357,7 +451,7 @@ pub struct CanonicalStateDocument {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalStateSnapshot {
-    /// Structured projection state covering all 12 v2 tables.
+    /// Structured projection state covering all 15 v2 tables.
     pub document: CanonicalStateDocument,
     /// Canonical compact UTF-8 JSON representation of `document`.
     pub canonical_json: String,

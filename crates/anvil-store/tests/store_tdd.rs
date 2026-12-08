@@ -1443,10 +1443,10 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         .collect();
     assert_eq!(actual_tables, expected_tables);
     assert_eq!(SNAPSHOT_COVERED_TABLES, REQUIRED_TABLES);
-    assert_eq!(actual_tables.len(), 12);
+    assert_eq!(actual_tables.len(), 15);
 
-    // Assert every single column of all 12 tables is accounted for (99/99 columns, zero skipped).
-    let expected_col_counts: [(&str, usize); 12] = [
+    // Assert every single column of all 15 tables is accounted for (zero skipped).
+    let expected_col_counts: [(&str, usize); 15] = [
         ("bundle_claims", 8),
         ("bundle_members", 3),
         ("bundle_review_verdicts", 8),
@@ -1454,8 +1454,11 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         ("claims", 19),
         ("conflict_locks", 4),
         ("events_index", 7),
+        ("evidence_attempts", 12),
         ("meta", 2),
-        ("prds", 12),
+        ("prd_requirements", 8),
+        ("prd_revisions", 7),
+        ("prds", 13),
         ("progress_entries", 7),
         ("task_evidence", 7),
         ("tasks", 12),
@@ -1488,9 +1491,9 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         .insert("unexpected_skip_field".to_owned(), serde_json::json!(1));
     assert!(serde_json::from_value::<anvil_store::CanonicalStateDocument>(bad_doc).is_err());
 
-    // 3. Prove EVERY SINGLE ONE of the 12 tables affects `canonical_snapshot().state_sha256`
-    //    (mathematical proof of zero skip-lists across all 12 tables and new lineage/session columns).
-    let mutations: [(&str, &str); 12] = [
+    // 3. Prove EVERY SINGLE ONE of the 15 tables affects `canonical_snapshot().state_sha256`
+    //    (mathematical proof of zero skip-lists across all 15 tables and new lineage/session columns).
+    let mutations: [(&str, &str); 15] = [
         (
             "meta",
             "INSERT INTO meta (key, value) VALUES ('diag_key', 'v1');",
@@ -1498,6 +1501,14 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         (
             "prds",
             "UPDATE prds SET revision = 2, material_sha256 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' WHERE prd_id = 'PRD-001';",
+        ),
+        (
+            "prd_revisions",
+            "INSERT INTO prd_revisions (prd_id, revision, title, source_sha256, material_sha256, content_event_id, recorded_at) VALUES ('PRD-001', 2, 'Core PRD v2', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', (SELECT event_id FROM events_index WHERE seq = 2), '2026-12-08T10:05:00Z');",
+        ),
+        (
+            "prd_requirements",
+            "INSERT INTO prd_requirements (prd_id, requirement_id, revision, text, status, superseded_at_revision, content_event_id, recorded_at) VALUES ('PRD-001', 'R001', 2, 'Snapshot sensitivity req', 'active', NULL, (SELECT event_id FROM events_index WHERE seq = 2), '2026-12-08T10:05:00Z');",
         ),
         (
             "tasks",
@@ -1518,6 +1529,10 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         (
             "task_evidence",
             "INSERT INTO task_evidence (seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at) VALUES (99, 'T001', 'CLM-001', 'diff', 'PRF-extra', '{}', '2026-12-08T10:05:00Z');",
+        ),
+        (
+            "evidence_attempts",
+            "INSERT INTO evidence_attempts (seq, attempt_id, task_id, claim_id, command, exit_code, passed, duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at) VALUES (99, 'PRF-att-99', 'T001', 'CLM-001', 'cargo test', 0, 1, 123, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd', NULL, '2026-12-08T10:05:00Z');",
         ),
         (
             "events_index",

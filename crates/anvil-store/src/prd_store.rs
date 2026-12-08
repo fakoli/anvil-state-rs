@@ -1,0 +1,1104 @@
+//! Multi-PRD revision lineage, canonical repo-hash HOME workspaces, atomic `--file`
+//! managed PRD source sync, and lossless unbounded evidence capture attempts (`R007`, `R011`, `T008`).
+//!
+//! Architectural invariants:
+//! - **Zero Markdown parsing inside `anvil-store` (`R012`):** callers parse PRDs via
+//!   `anvil_core::parse_prd` and supply pre-computed [`ParsedPrdSyncMetadata`] so both
+//!   live commits and `replay_from_empty()` operate solely on canonical event payloads.
+//! - **Canonical repo-hash HOME workspaces (`R011`):** two clones with identical directory
+//!   basenames hash distinct canonical roots into `<home>/.anvil/workspaces/<slug>-<hash8>/.anvil/`
+//!   with zero state collision, while linked git worktrees of the same clone resolve to
+//!   their shared repository workspace.
+//! - **Exact 4-tuple approval lineage:** `(revision, source_sha256, material_sha256, content_event_id)`
+//!   is persisted across `prds` and `prd_revisions`; revisions demote approval to `draft` and
+//!   supersede changed/removed requirements non-destructively without deleting historical rows
+//!   or revoking active claims.
+//! - **Lossless evidence attempts (`R007`):** every passing and failing evidence capture
+//!   attempt is retained with exact `duration_ms` and zero truncation cap.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anvil_core::{
+    ActorId, ClaimId, ClaimStatus, Event, EventId, EventPayload, EvidenceAttemptRecordedData,
+    MAX_PRD_BYTES, MAX_TITLE_BYTES, ParsedPrd, PrdEntity, PrdId, PrdParsedData,
+    PrdRequirementRecord, PrdRevisedData, PrdStatus, ProofId, StateLayout, TaskId, Timestamp,
+    TransitionError, normalize_conflict_path, redact_text, revise_prd, sha256_hex,
+};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::error::StoreError;
+use crate::projection;
+use crate::snapshot::{
+    EvidenceAttemptView, PrdRequirementStatus, PrdRequirementView, PrdRevisionView, PrdView,
+    TaskView,
+};
+use crate::store::{
+    AuditKind, AuditRecord, RegularOpenMode, Store, ensure_real_directory, inspect_regular_file,
+    open_regular_file, open_store_db, sync_dir,
+};
+
+/// Subdirectory inside a state directory holding atomically synced managed PRD source files.
+pub const MANAGED_PRDS_DIRNAME: &str = "prds";
+/// Default state directory name nested inside a workspace or local repository root.
+pub const ANVIL_STATE_DIRNAME: &str = ".anvil";
+/// Maximum byte length of the sanitized directory-basename slug in a workspace key.
+pub const MAX_WORKSPACE_SLUG_BYTES: usize = 48;
+
+const MAX_GITDIR_POINTER_BYTES: usize = 4 * 1024;
+const MAX_REQUIREMENT_ID_BYTES: usize = 64;
+const MAX_REQUIREMENT_TEXT_BYTES: usize = 16 * 1024;
+const MAX_COMMAND_BYTES: usize = 65_536;
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Resolved workspace and state paths for a repository checkout under [`StateLayout`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspacePaths {
+    /// Canonical repository root path (resolving symlinks and linked git worktree pointers).
+    pub canonical_repo_root: PathBuf,
+    /// Deterministic workspace key (`<sanitized-basename>-<hash8>`).
+    pub workspace_key: String,
+    /// Workspace root directory (`<home>/.anvil/workspaces/<key>` for `Home`, or `canonical_repo_root` for `Local`).
+    pub workspace_dir: PathBuf,
+    /// Authoritative `.anvil` state directory holding `events.jsonl`, `state.db`, `state.lock`, and `prds/`.
+    pub state_dir: PathBuf,
+    /// Directory inside `state_dir` holding atomically synced managed PRD Markdown files.
+    pub managed_prds_dir: PathBuf,
+}
+
+impl WorkspacePaths {
+    /// Return the managed PRD source file path for `prd_id` (`<state_dir>/prds/<prd_id>.md`).
+    #[must_use]
+    pub fn managed_prd_path(&self, prd_id: &PrdId) -> PathBuf {
+        self.managed_prds_dir
+            .join(format!("{}.md", prd_id.as_str()))
+    }
+}
+
+/// Resolve the canonical repository root for `repo_path`.
+///
+/// - Resolves filesystem symlinks via `fs::canonicalize` and verifies `is_dir()`.
+/// - If `<canonical>/.git` is a linked worktree pointer file (`gitdir: ...`), resolves
+///   to the main repository root so linked worktrees of the same clone share one workspace
+///   while independent clones with identical basenames map to distinct canonical roots.
+pub fn canonicalize_repo_root(repo_path: impl AsRef<Path>) -> Result<PathBuf, StoreError> {
+    let raw = repo_path.as_ref();
+    if raw.as_os_str().is_empty() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "repository path cannot be empty",
+        )));
+    }
+    let canonical = fs::canonicalize(raw)?;
+    if !canonical.is_dir() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("repository path is not a directory: {}", raw.display()),
+        )));
+    }
+
+    if let Some(main_root) = resolve_linked_worktree_main_root(&canonical) {
+        return Ok(main_root);
+    }
+    Ok(canonical)
+}
+
+fn resolve_linked_worktree_main_root(canonical_checkout: &Path) -> Option<PathBuf> {
+    let dot_git = canonical_checkout.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+
+    let raw = read_bounded_small_text(&dot_git, MAX_GITDIR_POINTER_BYTES)?;
+    let first_line = raw.lines().next()?.trim();
+    let target_raw = first_line.strip_prefix("gitdir:")?.trim();
+    if target_raw.is_empty() {
+        return None;
+    }
+
+    let target_path = Path::new(target_raw);
+    let gitdir_abs = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        canonical_checkout.join(target_path)
+    };
+    let canonical_gitdir = fs::canonicalize(&gitdir_abs).ok()?;
+    if !canonical_gitdir.is_dir() {
+        return None;
+    }
+
+    // Standard git linked worktree metadata exposes `<gitdir>/commondir` (typically `../..`).
+    let commondir_file = canonical_gitdir.join("commondir");
+    let common_git_dir = if let Some(rel_common) =
+        read_bounded_small_text(&commondir_file, MAX_GITDIR_POINTER_BYTES)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    {
+        let p = Path::new(&rel_common);
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            canonical_gitdir.join(p)
+        };
+        fs::canonicalize(joined).ok()?
+    } else {
+        // Fallback: `<common_git_dir>/worktrees/<name>` -> grandparent.
+        let parent = canonical_gitdir.parent()?;
+        if parent.file_name().and_then(|n| n.to_str()) != Some("worktrees") {
+            return None;
+        }
+        parent.parent()?.to_path_buf()
+    };
+
+    if common_git_dir.file_name().and_then(|n| n.to_str()) != Some(".git") {
+        return None;
+    }
+    let main_root = fs::canonicalize(common_git_dir.parent()?).ok()?;
+    main_root.is_dir().then_some(main_root)
+}
+
+fn read_bounded_small_text(path: &Path, max_bytes: usize) -> Option<String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    file.take(limit).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Compute the deterministic `<sanitized-basename>-<hash8>` workspace key for a canonical root.
+#[must_use]
+pub fn workspace_key_for_root(canonical_root: &Path) -> String {
+    let basename = canonical_root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let slug = sanitize_workspace_slug(&basename);
+
+    let normalized_path = canonical_root.to_string_lossy().replace('\\', "/");
+    let digest = sha256_hex(normalized_path.as_bytes());
+    let hash8 = digest.get(..8).unwrap_or("00000000");
+    format!("{slug}-{hash8}")
+}
+
+fn sanitize_workspace_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if out.len() >= MAX_WORKSPACE_SLUG_BYTES {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "workspace".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Resolve deterministic [`WorkspacePaths`] for `repo_root` against an explicit `home_dir`.
+///
+/// Using an explicit `home_dir` avoids process-global environment mutation in library code
+/// and tests (`unsafe_code = "forbid"` in Rust 2024).
+pub fn resolve_workspace_paths(
+    repo_root: impl AsRef<Path>,
+    home_dir: impl AsRef<Path>,
+    layout: StateLayout,
+) -> Result<WorkspacePaths, StoreError> {
+    let home = home_dir.as_ref();
+    if home.as_os_str().is_empty() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "home_dir cannot be empty",
+        )));
+    }
+    let canonical_repo_root = canonicalize_repo_root(repo_root)?;
+    let workspace_key = workspace_key_for_root(&canonical_repo_root);
+
+    let (workspace_dir, state_dir) = match layout {
+        StateLayout::Home => {
+            let ws_dir = home
+                .join(ANVIL_STATE_DIRNAME)
+                .join("workspaces")
+                .join(&workspace_key);
+            let st_dir = ws_dir.join(ANVIL_STATE_DIRNAME);
+            (ws_dir, st_dir)
+        }
+        StateLayout::Local => {
+            let st_dir = canonical_repo_root.join(ANVIL_STATE_DIRNAME);
+            (canonical_repo_root.clone(), st_dir)
+        }
+    };
+    let managed_prds_dir = state_dir.join(MANAGED_PRDS_DIRNAME);
+
+    Ok(WorkspacePaths {
+        canonical_repo_root,
+        workspace_key,
+        workspace_dir,
+        state_dir,
+        managed_prds_dir,
+    })
+}
+
+/// Resolve [`WorkspacePaths`] reading the current user's `HOME` (`USERPROFILE` on Windows).
+pub fn resolve_workspace_paths_from_env(
+    repo_root: impl AsRef<Path>,
+    layout: StateLayout,
+) -> Result<WorkspacePaths, StoreError> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "HOME / USERPROFILE environment variable is not set",
+            ))
+        })?;
+    resolve_workspace_paths(repo_root, home, layout)
+}
+
+/// Exact 4-tuple PRD revision lineage (`R011`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdRevisionLineage {
+    /// Monotonic 1-based revision number.
+    pub revision: u64,
+    /// Exact lowercase hex SHA-256 of PRD source bytes.
+    pub source_sha256: String,
+    /// Optional title-invariant material SHA-256 hex digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_sha256: Option<String>,
+    /// Authoritative `EventId` of the event introducing this content revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_event_id: Option<EventId>,
+}
+
+/// Full multi-PRD lineage summary combining current/approved 4-tuples, historical revisions,
+/// and active/superseded requirement records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdLineageView {
+    /// Target PRD identifier.
+    pub prd_id: PrdId,
+    /// Current PRD title.
+    pub title: String,
+    /// Current PRD lifecycle status.
+    pub status: PrdStatus,
+    /// Current 4-tuple revision lineage.
+    pub current: PrdRevisionLineage,
+    /// Approved 4-tuple revision lineage, if this PRD has ever been approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<PrdRevisionLineage>,
+    /// Complete immutable history of revisions sorted ascending.
+    pub revisions: Vec<PrdRevisionView>,
+    /// Currently active requirement rows sorted by `requirement_id`.
+    pub active_requirements: Vec<PrdRequirementView>,
+    /// Historical superseded requirement rows sorted by `(requirement_id, revision)`.
+    pub superseded_requirements: Vec<PrdRequirementView>,
+}
+
+impl PrdLineageView {
+    /// Return `true` iff the PRD is currently `Approved` and all four lineage coordinates
+    /// `(revision, source_sha256, material_sha256, content_event_id)` match the approved lineage.
+    #[must_use]
+    pub fn is_approval_current(&self) -> bool {
+        self.status == PrdStatus::Approved
+            && self.current.content_event_id.is_some()
+            && self.approved.as_ref() == Some(&self.current)
+    }
+}
+
+/// Pre-parsed PRD metadata computed externally via `anvil_core::parse_prd` (`R012`).
+///
+/// Decouples Markdown parsing from `anvil-store` while persisting exact `material_sha256`
+/// and requirement sets inside canonical `prd_parsed` / `prd_revised` events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPrdSyncMetadata {
+    /// Parsed PRD title (H1 heading).
+    pub title: String,
+    /// Title-invariant material SHA-256 hex digest computed by `anvil_core::parse_prd`.
+    pub material_sha256: String,
+    /// Requirement snapshots declared by this PRD revision.
+    pub requirements: Vec<PrdRequirementRecord>,
+}
+
+impl ParsedPrdSyncMetadata {
+    /// Build sync metadata directly from an [`anvil_core::ParsedPrd`].
+    #[must_use]
+    pub fn from_parsed_prd(parsed: &ParsedPrd) -> Self {
+        let requirements = parsed
+            .requirements
+            .iter()
+            .map(|r| PrdRequirementRecord {
+                requirement_id: r.id.clone(),
+                text: r.text.clone(),
+            })
+            .collect();
+        Self {
+            title: parsed.title.clone(),
+            material_sha256: parsed.material_sha256.clone(),
+            requirements,
+        }
+    }
+}
+
+/// Result returned by [`Store::sync_prd_from_file`] and [`Store::sync_prd_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrdSyncOutcome {
+    /// Brand-new PRD created at revision `1` (`prd_parsed`) and managed file atomically written.
+    Created {
+        /// Emitted `prd_parsed` event.
+        event: Event,
+        /// Path to the atomically synced managed PRD file.
+        managed_path: PathBuf,
+        /// Materialized PRD view after commit.
+        prd: PrdView,
+    },
+    /// Existing PRD revised non-destructively (`prd_revised`), demoted to `draft`,
+    /// managed file atomically updated, active claims and historical rows preserved.
+    Revised {
+        /// Emitted `prd_revised` event.
+        event: Event,
+        /// Path to the atomically synced managed PRD file.
+        managed_path: PathBuf,
+        /// Materialized PRD view after commit.
+        prd: PrdView,
+        /// Previous PRD status before draft demotion.
+        previous_status: PrdStatus,
+    },
+    /// Source content and metadata matched the current revision; recorded an idempotent
+    /// no-op in `audit.jsonl` without demoting approval or writing to `events.jsonl`.
+    Unchanged {
+        /// Path to the managed PRD file (re-synced atomically if absent/drifted).
+        managed_path: PathBuf,
+        /// Current unchanged PRD view.
+        prd: PrdView,
+    },
+}
+
+impl PrdSyncOutcome {
+    /// Borrow the managed PRD source file path.
+    #[must_use]
+    pub fn managed_path(&self) -> &Path {
+        match self {
+            Self::Created { managed_path, .. }
+            | Self::Revised { managed_path, .. }
+            | Self::Unchanged { managed_path, .. } => managed_path,
+        }
+    }
+
+    /// Borrow the resulting [`PrdView`].
+    #[must_use]
+    pub fn prd(&self) -> &PrdView {
+        match self {
+            Self::Created { prd, .. } | Self::Revised { prd, .. } | Self::Unchanged { prd, .. } => {
+                prd
+            }
+        }
+    }
+
+    /// Borrow the emitted event, if a state mutation occurred (`None` on `Unchanged`).
+    #[must_use]
+    pub fn event(&self) -> Option<&Event> {
+        match self {
+            Self::Created { event, .. } | Self::Revised { event, .. } => Some(event),
+            Self::Unchanged { .. } => None,
+        }
+    }
+}
+
+/// Input parameters for recording a single lossless passing or failing evidence capture attempt.
+#[derive(Debug, Clone)]
+pub struct RecordEvidenceAttemptInput {
+    /// Unique attempt identifier (`PRF-...`).
+    pub attempt_id: ProofId,
+    /// Target task identifier.
+    pub task_id: TaskId,
+    /// Active claim identifier bound to this attempt.
+    pub claim_id: ClaimId,
+    /// Actor recording the capture attempt (must match the active claim holder).
+    pub actor: ActorId,
+    /// Literal command executed.
+    pub command: String,
+    /// Observed exit code (`0` on pass, non-zero or `-1` on failure/timeout).
+    pub exit_code: i32,
+    /// Whether this capture attempt passed.
+    pub passed: bool,
+    /// Exact wall-clock execution duration in milliseconds (never truncated).
+    pub duration_ms: u64,
+    /// Lowercase hex SHA-256 of stdout.
+    pub stdout_sha256: String,
+    /// Lowercase hex SHA-256 of stderr.
+    pub stderr_sha256: String,
+    /// Optional repository-relative working directory.
+    pub working_dir_rel: Option<String>,
+    /// Capture timestamp.
+    pub now: Timestamp,
+}
+
+impl Store {
+    /// Return the managed PRD source directory (`<state_dir>/prds`).
+    #[must_use]
+    pub fn managed_prds_dir(&self) -> PathBuf {
+        self.state_dir().join(MANAGED_PRDS_DIRNAME)
+    }
+
+    /// Return the managed PRD Markdown path for `prd_id` (`<state_dir>/prds/<prd_id>.md`).
+    #[must_use]
+    pub fn managed_prd_path(&self, prd_id: &PrdId) -> PathBuf {
+        self.managed_prds_dir()
+            .join(format!("{}.md", prd_id.as_str()))
+    }
+
+    /// Fetch a single PRD by ID.
+    pub fn get_prd(&self, prd_id: &PrdId) -> Result<PrdView, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::load_prd(&conn, prd_id)
+    }
+
+    /// List all tasks partitioned under `prd_id`, ordered by `task_id`.
+    pub fn list_tasks_for_prd(&self, prd_id: &PrdId) -> Result<Vec<TaskView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        let _ = projection::load_prd(&conn, prd_id)?;
+        projection::list_tasks_for_prd(&conn, prd_id)
+    }
+
+    /// List all immutable historical revisions for `prd_id`, ordered by ascending revision.
+    pub fn list_prd_revisions(&self, prd_id: &PrdId) -> Result<Vec<PrdRevisionView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        let _ = projection::load_prd(&conn, prd_id)?;
+        projection::list_prd_revisions(&conn, Some(prd_id))
+    }
+
+    /// List all active and historical superseded requirement rows for `prd_id`.
+    pub fn list_prd_requirements(
+        &self,
+        prd_id: &PrdId,
+    ) -> Result<Vec<PrdRequirementView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        let _ = projection::load_prd(&conn, prd_id)?;
+        projection::list_prd_requirements(&conn, Some(prd_id), false)
+    }
+
+    /// List only currently active requirement rows for `prd_id`.
+    pub fn list_active_prd_requirements(
+        &self,
+        prd_id: &PrdId,
+    ) -> Result<Vec<PrdRequirementView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        let _ = projection::load_prd(&conn, prd_id)?;
+        projection::list_prd_requirements(&conn, Some(prd_id), true)
+    }
+
+    /// Load the complete 4-tuple approval lineage and requirement history for `prd_id`.
+    pub fn get_prd_lineage(&self, prd_id: &PrdId) -> Result<PrdLineageView, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        let prd = projection::load_prd(&conn, prd_id)?;
+        let revisions = projection::list_prd_revisions(&conn, Some(prd_id))?;
+        let all_requirements = projection::list_prd_requirements(&conn, Some(prd_id), false)?;
+
+        let mut active_requirements = Vec::new();
+        let mut superseded_requirements = Vec::new();
+        for req in all_requirements {
+            match req.status {
+                PrdRequirementStatus::Active => active_requirements.push(req),
+                PrdRequirementStatus::Superseded => superseded_requirements.push(req),
+            }
+        }
+
+        let current = PrdRevisionLineage {
+            revision: prd.revision,
+            source_sha256: prd.content_sha256,
+            material_sha256: prd.material_sha256,
+            content_event_id: prd.content_event_id,
+        };
+        let approved = prd.approved_revision.map(|rev| PrdRevisionLineage {
+            revision: rev,
+            source_sha256: prd.approved_content_sha256.unwrap_or_default(),
+            material_sha256: prd.approved_material_sha256,
+            content_event_id: prd.approved_content_event_id,
+        });
+
+        Ok(PrdLineageView {
+            prd_id: prd.prd_id,
+            title: prd.title,
+            status: prd.status,
+            current,
+            approved,
+            revisions,
+            active_requirements,
+            superseded_requirements,
+        })
+    }
+
+    /// Atomically sync a PRD from an external `--file <path>` source into `<state_dir>/prds/<prd_id>.md`
+    /// and persist `prd_parsed` (rev 1) or non-destructive `prd_revised` (rev N+1).
+    ///
+    /// Callers parse Markdown via `anvil_core::parse_prd` and pass [`ParsedPrdSyncMetadata`]
+    /// so `anvil-store` never parses Markdown (`R012`).
+    pub fn sync_prd_from_file(
+        &self,
+        prd_id: PrdId,
+        source_file: impl AsRef<Path>,
+        metadata: ParsedPrdSyncMetadata,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<PrdSyncOutcome, StoreError> {
+        let raw_bytes = read_bounded_prd_source_file(source_file.as_ref())?;
+        self.sync_prd_bytes(prd_id, &raw_bytes, metadata, actor, now)
+    }
+
+    /// Atomically sync exact UTF-8 PRD source bytes into `<state_dir>/prds/<prd_id>.md`
+    /// and persist `prd_parsed` (rev 1) or non-destructive `prd_revised` (rev N+1).
+    pub fn sync_prd_bytes(
+        &self,
+        prd_id: PrdId,
+        raw_bytes: &[u8],
+        metadata: ParsedPrdSyncMetadata,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<PrdSyncOutcome, StoreError> {
+        validate_prd_source_bytes(raw_bytes)?;
+        validate_sync_metadata(&metadata)?;
+
+        let source_sha256 = sha256_hex(raw_bytes);
+        let prds_dir = self.managed_prds_dir();
+        let managed_path = self.managed_prd_path(&prd_id);
+        let target_id = prd_id.as_str().to_owned();
+        let actor_ref = actor.clone();
+
+        self.run_locked_mutation(&actor_ref, "prd_synced", &target_id, now, |lock, conn| {
+            ensure_managed_prds_dir(&prds_dir)?;
+            let managed_exists = inspect_regular_file(&managed_path)?;
+
+            let existing = match projection::load_prd(conn, &prd_id) {
+                Ok(prd) => Some(prd),
+                Err(StoreError::NotFound { kind: "PRD", .. }) => None,
+                Err(err) => return Err(err),
+            };
+
+            match existing {
+                None => {
+                    let staged = stage_temp_file(&prds_dir, prd_id.as_str(), raw_bytes)?;
+                    let payload = EventPayload::PrdParsed(PrdParsedData {
+                        prd_id: prd_id.clone(),
+                        title: metadata.title,
+                        source_sha256,
+                        material_sha256: metadata.material_sha256,
+                        requirements: metadata.requirements,
+                    });
+                    let event = self.append_and_project_locked(lock, conn, actor, now, payload)?;
+                    staged.commit_atomic(&managed_path, &prds_dir)?;
+                    let prd = projection::load_prd(conn, &prd_id)?;
+                    Ok(PrdSyncOutcome::Created {
+                        event,
+                        managed_path,
+                        prd,
+                    })
+                }
+                Some(current_prd) => {
+                    if matches!(
+                        current_prd.status,
+                        PrdStatus::Superseded | PrdStatus::Archived
+                    ) {
+                        return Err(StoreError::Transition(
+                            TransitionError::InvalidPrdTransition {
+                                from: current_prd.status.to_string(),
+                                to: PrdStatus::Draft.to_string(),
+                            },
+                        ));
+                    }
+
+                    let existing_active =
+                        projection::list_prd_requirements(conn, Some(&prd_id), true)?;
+                    let unchanged = current_prd.content_sha256 == source_sha256
+                        && current_prd.material_sha256.as_deref()
+                            == Some(metadata.material_sha256.as_str())
+                        && current_prd.title == metadata.title
+                        && active_requirements_equal(&existing_active, &metadata.requirements);
+
+                    if unchanged {
+                        let needs_file_sync = !managed_exists
+                            || read_managed_file_sha256(&managed_path)? != source_sha256;
+                        if needs_file_sync {
+                            let staged = stage_temp_file(&prds_dir, prd_id.as_str(), raw_bytes)?;
+                            staged.commit_atomic(&managed_path, &prds_dir)?;
+                        }
+                        self.append_audit_locked(
+                            lock,
+                            &AuditRecord {
+                                timestamp: now,
+                                kind: AuditKind::IdempotentNoOp,
+                                actor,
+                                action: "prd_synced".to_owned(),
+                                target_id: prd_id.to_string(),
+                                event_id: None,
+                                reason: format!(
+                                    "PRD {} source and metadata unchanged at revision {}",
+                                    prd_id, current_prd.revision
+                                ),
+                            },
+                        )?;
+                        return Ok(PrdSyncOutcome::Unchanged {
+                            managed_path,
+                            prd: current_prd,
+                        });
+                    }
+
+                    // Validate pure domain revision transition before touching disk or log.
+                    let prd_entity = PrdEntity {
+                        prd_id: current_prd.prd_id.clone(),
+                        title: current_prd.title.clone(),
+                        status: current_prd.status,
+                        revision: current_prd.revision,
+                        content_sha256: current_prd.content_sha256.clone(),
+                        material_sha256: current_prd.material_sha256.clone(),
+                        approved_revision: current_prd.approved_revision,
+                        approved_content_sha256: current_prd.approved_content_sha256.clone(),
+                        approved_material_sha256: current_prd.approved_material_sha256.clone(),
+                        last_reviewed_by: None,
+                        last_reviewed_at: None,
+                        created_at: current_prd.created_at,
+                        updated_at: current_prd.updated_at,
+                    };
+                    let revised_entity = revise_prd(
+                        &prd_entity,
+                        source_sha256.clone(),
+                        Some(metadata.material_sha256.clone()),
+                        now,
+                    )?;
+                    let previous_status = current_prd.status;
+
+                    let staged = stage_temp_file(&prds_dir, prd_id.as_str(), raw_bytes)?;
+                    let payload = EventPayload::PrdRevised(PrdRevisedData {
+                        prd_id: prd_id.clone(),
+                        title: metadata.title,
+                        revision: revised_entity.revision,
+                        source_sha256,
+                        material_sha256: metadata.material_sha256,
+                        requirements: metadata.requirements,
+                    });
+                    let event = self.append_and_project_locked(lock, conn, actor, now, payload)?;
+                    staged.commit_atomic(&managed_path, &prds_dir)?;
+                    let prd = projection::load_prd(conn, &prd_id)?;
+                    Ok(PrdSyncOutcome::Revised {
+                        event,
+                        managed_path,
+                        prd,
+                        previous_status,
+                    })
+                }
+            }
+        })
+    }
+
+    /// Losslessly record a passing or failing evidence capture attempt with exact duration (`R007`).
+    ///
+    /// Never truncates historical attempts and does not overwrite submitted `task_evidence`
+    /// bundles or alter task lifecycle state.
+    pub fn record_evidence_attempt(
+        &self,
+        input: RecordEvidenceAttemptInput,
+    ) -> Result<Event, StoreError> {
+        let actor_ref = input.actor.clone();
+        let target_id = input.task_id.as_str().to_owned();
+        let now = input.now;
+
+        self.run_locked_mutation(
+            &actor_ref,
+            "evidence_attempt_recorded",
+            &target_id,
+            now,
+            |lock, conn| {
+                validate_evidence_attempt_input(&input)?;
+                let _ = projection::load_task(conn, &input.task_id)?;
+                let claim = projection::load_claim(conn, &input.claim_id)?;
+                if claim.task_id != input.task_id {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "claim {} belongs to task {}, not {}",
+                                claim.claim_id, claim.task_id, input.task_id
+                            ),
+                        },
+                    ));
+                }
+                if claim.status != ClaimStatus::Active {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "claim {} is {}, not active",
+                                claim.claim_id, claim.status
+                            ),
+                        },
+                    ));
+                }
+                if input.now >= claim.lease_expires_at || input.now >= claim.max_expires_at {
+                    return Err(StoreError::ClaimExpired {
+                        claim_id: claim.claim_id.to_string(),
+                        expired_at: claim.lease_expires_at.to_rfc3339_z(),
+                    });
+                }
+                if claim.holder != input.actor {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "actor {} cannot record evidence attempt for claim {} held by {}",
+                                input.actor, claim.claim_id, claim.holder
+                            ),
+                        },
+                    ));
+                }
+                let duplicate: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM evidence_attempts WHERE attempt_id = ?1",
+                        params![input.attempt_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if duplicate.is_some() {
+                    return Err(StoreError::AlreadyExists {
+                        kind: "EvidenceAttempt",
+                        id: input.attempt_id.to_string(),
+                    });
+                }
+
+                let normalized_working_dir = match input.working_dir_rel.as_deref() {
+                    None | Some(".") | Some("./") => None,
+                    Some(raw) => {
+                        let candidate = raw.strip_suffix('/').unwrap_or(raw);
+                        Some(normalize_conflict_path(candidate)?)
+                    }
+                };
+
+                let payload = EventPayload::EvidenceAttemptRecorded(EvidenceAttemptRecordedData {
+                    attempt_id: input.attempt_id,
+                    task_id: input.task_id,
+                    claim_id: input.claim_id,
+                    command: input.command,
+                    exit_code: input.exit_code,
+                    passed: input.passed,
+                    duration_ms: input.duration_ms,
+                    stdout_sha256: input.stdout_sha256,
+                    stderr_sha256: input.stderr_sha256,
+                    working_dir_rel: normalized_working_dir,
+                });
+                self.append_and_project_locked(lock, conn, input.actor, input.now, payload)
+            },
+        )
+    }
+
+    /// List all recorded passing and failing evidence capture attempts for `(task_id, claim_id)`
+    /// in exact ascending event sequence order with zero truncation.
+    pub fn list_evidence_attempts(
+        &self,
+        task_id: &TaskId,
+        claim_id: Option<&ClaimId>,
+    ) -> Result<Vec<EvidenceAttemptView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_evidence_attempts(&conn, Some(task_id), claim_id)
+    }
+
+    /// List every recorded evidence capture attempt across the entire store in ascending `seq` order.
+    pub fn list_all_evidence_attempts(&self) -> Result<Vec<EvidenceAttemptView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_evidence_attempts(&conn, None, None)
+    }
+}
+
+struct StagedTempFile {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl StagedTempFile {
+    fn commit_atomic(mut self, target_path: &Path, parent_dir: &Path) -> Result<(), StoreError> {
+        let _ = inspect_regular_file(target_path)?;
+        fs::rename(&self.path, target_path)?;
+        self.committed = true;
+        sync_dir(parent_dir)?;
+        Ok(())
+    }
+}
+
+impl Drop for StagedTempFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn ensure_managed_prds_dir(prds_dir: &Path) -> Result<(), StoreError> {
+    match fs::symlink_metadata(prds_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "managed PRD directory must be a real non-symlink directory: {}",
+                        prds_dir.display()
+                    ),
+                )));
+            }
+            ensure_real_directory(prds_dir)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(prds_dir)?;
+            if let Some(parent) = prds_dir.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                sync_dir(parent)?;
+            }
+            ensure_real_directory(prds_dir)
+        }
+        Err(e) => Err(StoreError::Io(e)),
+    }
+}
+
+fn stage_temp_file(
+    prds_dir: &Path,
+    prd_id: &str,
+    raw_bytes: &[u8],
+) -> Result<StagedTempFile, StoreError> {
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = prds_dir.join(format!(".{prd_id}.md.tmp.{pid}.{nonce}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        match opts.open(&tmp_path) {
+            Ok(mut file) => {
+                let mut guard = StagedTempFile {
+                    path: tmp_path,
+                    committed: false,
+                };
+                if let Err(err) = write_and_sync(&mut file, raw_bytes) {
+                    guard.committed = false;
+                    return Err(err);
+                }
+                return Ok(guard);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+    }
+    Err(StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temp filename for atomic PRD sync",
+    )))
+}
+
+fn write_and_sync(file: &mut File, bytes: &[u8]) -> Result<(), StoreError> {
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn read_bounded_prd_source_file(path: &Path) -> Result<Vec<u8>, StoreError> {
+    if path.as_os_str().is_empty() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "PRD source file path cannot be empty",
+        )));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NONBLOCK);
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("PRD source path is not a regular file: {}", path.display()),
+        )));
+    }
+
+    let limit = u64::try_from(MAX_PRD_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > MAX_PRD_BYTES {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("PRD source exceeds maximum allowed size ({MAX_PRD_BYTES} bytes)"),
+        )));
+    }
+    Ok(buf)
+}
+
+fn read_managed_file_sha256(managed_path: &Path) -> Result<String, StoreError> {
+    let (file, _) = open_regular_file(managed_path, RegularOpenMode::ReadOnly)?;
+    let limit = u64::try_from(MAX_PRD_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > MAX_PRD_BYTES {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("managed PRD file exceeds maximum allowed size ({MAX_PRD_BYTES} bytes)"),
+        )));
+    }
+    Ok(sha256_hex(&buf))
+}
+
+fn validate_prd_source_bytes(raw_bytes: &[u8]) -> Result<(), StoreError> {
+    if raw_bytes.is_empty() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "PRD source content cannot be empty",
+        )));
+    }
+    if raw_bytes.len() > MAX_PRD_BYTES {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("PRD source exceeds maximum allowed size ({MAX_PRD_BYTES} bytes)"),
+        )));
+    }
+    if std::str::from_utf8(raw_bytes).is_err() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "PRD source content must be valid UTF-8",
+        )));
+    }
+    Ok(())
+}
+
+fn validate_sync_metadata(meta: &ParsedPrdSyncMetadata) -> Result<(), StoreError> {
+    let title = meta.title.trim();
+    if title.is_empty() || title.len() > MAX_TITLE_BYTES || title.chars().any(char::is_control) {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "PRD metadata title must be non-empty, <= MAX_TITLE_BYTES, and free of control chars",
+        )));
+    }
+    if !is_valid_sha256_hex(&meta.material_sha256) {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "PRD metadata material_sha256 must be 64 lowercase hex characters",
+        )));
+    }
+    let mut seen = BTreeMap::new();
+    for req in &meta.requirements {
+        let id = req.requirement_id.trim();
+        if id.is_empty()
+            || id.len() > MAX_REQUIREMENT_ID_BYTES
+            || id.chars().any(char::is_control)
+            || id != req.requirement_id
+        {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid requirement_id {:?}",
+                    redact_text(&req.requirement_id)
+                ),
+            )));
+        }
+        if req.text.trim().is_empty() || req.text.len() > MAX_REQUIREMENT_TEXT_BYTES {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "requirement {id} text must be non-empty and <= {MAX_REQUIREMENT_TEXT_BYTES} bytes"
+                ),
+            )));
+        }
+        if seen.insert(id, ()).is_some() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("duplicate requirement_id {id:?} in PRD metadata"),
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_evidence_attempt_input(input: &RecordEvidenceAttemptInput) -> Result<(), StoreError> {
+    if input.command.trim().is_empty()
+        || input.command.contains('\0')
+        || input.command.len() > MAX_COMMAND_BYTES
+    {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "evidence attempt command must be non-empty, NUL-free, and within size bounds",
+        )));
+    }
+    if i64::try_from(input.duration_ms).is_err() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "evidence attempt duration_ms exceeds i64::MAX",
+        )));
+    }
+    if !is_valid_sha256_hex(&input.stdout_sha256) || !is_valid_sha256_hex(&input.stderr_sha256) {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "evidence attempt stdout_sha256 and stderr_sha256 must be 64 lowercase hex characters",
+        )));
+    }
+    if input.passed && input.exit_code != 0 {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "evidence attempt cannot mark passed=true with non-zero exit_code {}",
+                input.exit_code
+            ),
+        )));
+    }
+    Ok(())
+}
+
+fn active_requirements_equal(
+    existing: &[PrdRequirementView],
+    incoming: &[PrdRequirementRecord],
+) -> bool {
+    if existing.len() != incoming.len() {
+        return false;
+    }
+    let existing_map: BTreeMap<&str, &str> = existing
+        .iter()
+        .map(|r| (r.requirement_id.as_str(), r.text.as_str()))
+        .collect();
+    incoming
+        .iter()
+        .all(|r| existing_map.get(r.requirement_id.as_str()) == Some(&r.text.as_str()))
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}

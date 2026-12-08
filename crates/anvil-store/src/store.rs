@@ -51,7 +51,7 @@ pub const STATE_LOCK_FILENAME: &str = "state.lock";
 /// Bounded chunk size when scanning the tail of `events.jsonl` in O(1).
 const TAIL_SCAN_CHUNK_BYTES: usize = 8 * 1024;
 /// Maximum allowed byte length for a single event line in `events.jsonl`.
-const MAX_EVENT_LINE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_EVENT_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum allowed byte length for a single diagnostic line in `audit.jsonl`.
 const MAX_AUDIT_LINE_BYTES: usize = 64 * 1024;
 /// Maximum UTF-8 byte length stored in `AuditRecord::action`.
@@ -165,11 +165,11 @@ pub struct RenewClaimInput {
     pub now: Timestamp,
 }
 
-struct SidecarLockGuard {
+pub(crate) struct SidecarLockGuard {
     _file: File,
 }
 
-fn acquire_sidecar_lock(state_dir: &Path) -> Result<SidecarLockGuard, StoreError> {
+pub(crate) fn acquire_sidecar_lock(state_dir: &Path) -> Result<SidecarLockGuard, StoreError> {
     let lock_path = state_dir.join(STATE_LOCK_FILENAME);
     let (file, created) = open_regular_file(&lock_path, RegularOpenMode::ReadWriteOrCreate)?;
     if created {
@@ -1157,7 +1157,7 @@ impl Store {
 
     /// Execute a mutating closure strictly inside `state.lock`, verifying log/DB head parity
     /// first and routing rejections to sibling `audit.jsonl`.
-    fn run_locked_mutation<T, F>(
+    pub(crate) fn run_locked_mutation<T, F>(
         &self,
         actor: &ActorId,
         action: &'static str,
@@ -1202,7 +1202,7 @@ impl Store {
     /// then commit SQLite via `BEGIN IMMEDIATE`.
     ///
     /// Taking `&SidecarLockGuard` proves at compile time that `state.lock` is held.
-    fn append_and_project_locked(
+    pub(crate) fn append_and_project_locked(
         &self,
         lock: &SidecarLockGuard,
         conn: &mut Connection,
@@ -1285,7 +1285,7 @@ impl Store {
     /// Append a canonical JSONL record to sibling `audit.jsonl`.
     ///
     /// Taking `&SidecarLockGuard` proves at compile time that `state.lock` is held.
-    fn append_audit_locked(
+    pub(crate) fn append_audit_locked(
         &self,
         _lock: &SidecarLockGuard,
         record: &AuditRecord,
@@ -1320,7 +1320,7 @@ impl Store {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RegularOpenMode {
+pub(crate) enum RegularOpenMode {
     ReadOnly,
     ReadWriteOrCreate,
     AppendOrCreate,
@@ -1346,7 +1346,7 @@ fn ensure_regular_metadata(path: &Path, meta: &Metadata) -> Result<(), StoreErro
 ///
 /// Returns `Ok(true)` if a regular file exists, `Ok(false)` if missing, and `Err`
 /// if `path` is a symlink (including dangling symlinks) or non-regular file.
-fn inspect_regular_file(path: &Path) -> Result<bool, StoreError> {
+pub(crate) fn inspect_regular_file(path: &Path) -> Result<bool, StoreError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure_regular_metadata(path, &meta)?;
@@ -1357,13 +1357,13 @@ fn inspect_regular_file(path: &Path) -> Result<bool, StoreError> {
     }
 }
 
-fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut os = OsString::from(db_path.as_os_str());
     os.push(suffix);
     PathBuf::from(os)
 }
 
-fn inspect_sqlite_files(db_path: &Path) -> Result<bool, StoreError> {
+pub(crate) fn inspect_sqlite_files(db_path: &Path) -> Result<bool, StoreError> {
     let main_exists = inspect_regular_file(db_path)?;
     for suffix in ["-wal", "-shm"] {
         let sidecar = sqlite_sidecar_path(db_path, suffix);
@@ -1372,7 +1372,10 @@ fn inspect_sqlite_files(db_path: &Path) -> Result<bool, StoreError> {
     Ok(main_exists)
 }
 
-fn open_store_db(db_path: &Path, create_if_missing: bool) -> Result<Connection, StoreError> {
+pub(crate) fn open_store_db(
+    db_path: &Path,
+    create_if_missing: bool,
+) -> Result<Connection, StoreError> {
     let _ = inspect_sqlite_files(db_path)?;
     projection::open_connection(db_path, create_if_missing)
 }
@@ -1395,7 +1398,10 @@ fn map_symlink_open_err(path: &Path, err: std::io::Error) -> StoreError {
 /// Uses `O_NOFOLLOW | O_NONBLOCK` on Unix, `create_new(true)` (`O_CREAT | O_EXCL`,
 /// which atomically refuses dangling symlinks) when creating, and verifies `is_file()`
 /// plus Unix `(dev, ino)` identity parity when opening an existing file.
-fn open_regular_file(path: &Path, mode: RegularOpenMode) -> Result<(File, bool), StoreError> {
+pub(crate) fn open_regular_file(
+    path: &Path,
+    mode: RegularOpenMode,
+) -> Result<(File, bool), StoreError> {
     const MAX_OPEN_RETRIES: usize = 4;
 
     if let Some(name) = path.file_name()
@@ -1500,7 +1506,7 @@ fn open_regular_file(path: &Path, mode: RegularOpenMode) -> Result<(File, bool),
     )))
 }
 
-fn ensure_real_directory(dir: &Path) -> Result<(), StoreError> {
+pub(crate) fn ensure_real_directory(dir: &Path) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
         let _dir_file = OpenOptions::new()
@@ -1522,7 +1528,7 @@ fn ensure_real_directory(dir: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
         let dir_file = OpenOptions::new()
@@ -1543,6 +1549,8 @@ fn payload_target_id(payload: &EventPayload) -> String {
     match payload {
         EventPayload::ProjectInitialized(d) => d.project_id.to_string(),
         EventPayload::PrdCreated(d) => d.prd_id.to_string(),
+        EventPayload::PrdParsed(d) => d.prd_id.to_string(),
+        EventPayload::PrdRevised(d) => d.prd_id.to_string(),
         EventPayload::PrdStatusChanged(d) => d.prd_id.to_string(),
         EventPayload::TaskCreated(d) => d.task_id.to_string(),
         EventPayload::TaskStatusChanged(d) => d.task_id.to_string(),
@@ -1551,6 +1559,7 @@ fn payload_target_id(payload: &EventPayload) -> String {
         EventPayload::ClaimRenewed(d) => d.claim_id.to_string(),
         EventPayload::ClaimReleased(d) => d.claim_id.to_string(),
         EventPayload::ClaimReaped(d) => d.claim_id.to_string(),
+        EventPayload::EvidenceAttemptRecorded(d) => d.task_id.to_string(),
         EventPayload::EvidenceSubmitted(d) => d.task_id.to_string(),
         EventPayload::VerificationRecorded(d) => d.task_id.to_string(),
         EventPayload::TaskReviewed(d) => d.task_id.to_string(),
@@ -1809,7 +1818,7 @@ fn read_bounded_utf8_slice(file: &mut File, start: u64, end: u64) -> Result<Stri
     })
 }
 
-fn read_bounded_line<R: BufRead>(
+pub(crate) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
     label: &str,
@@ -1845,7 +1854,9 @@ fn read_bounded_line<R: BufRead>(
         })
 }
 
-fn read_and_verify_event_log(events_path: &Path) -> Result<Vec<(usize, Event)>, StoreError> {
+pub(crate) fn read_and_verify_event_log(
+    events_path: &Path,
+) -> Result<Vec<(usize, Event)>, StoreError> {
     let (mut file, _) = open_regular_file(events_path, RegularOpenMode::ReadOnly)?;
     let len = file.metadata()?.len();
     if len > 0 {
@@ -1960,7 +1971,7 @@ fn read_and_verify_event_log(events_path: &Path) -> Result<Vec<(usize, Event)>, 
     Ok(events)
 }
 
-fn replay_events_into_staging_db(
+pub(crate) fn replay_events_into_staging_db(
     events: &[(usize, Event)],
     staging_db: &Path,
 ) -> Result<(), StoreError> {
@@ -2013,14 +2024,14 @@ fn replay_events_into_staging_db(
     Ok(())
 }
 
-fn cleanup_sqlite_files(db_path: &Path) -> Result<(), StoreError> {
+pub(crate) fn cleanup_sqlite_files(db_path: &Path) -> Result<(), StoreError> {
     if inspect_regular_file(db_path)? {
         fs::remove_file(db_path)?;
     }
     remove_wal_sidecars(db_path)
 }
 
-fn remove_wal_sidecars(db_path: &Path) -> Result<(), StoreError> {
+pub(crate) fn remove_wal_sidecars(db_path: &Path) -> Result<(), StoreError> {
     for suffix in ["-wal", "-shm"] {
         let sidecar = sqlite_sidecar_path(db_path, suffix);
         if inspect_regular_file(&sidecar)? {

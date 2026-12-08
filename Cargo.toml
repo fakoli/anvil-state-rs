@@ -25,7 +25,7 @@ libc = "0.2"
 pkcs8 = { version = "0.11", features = ["pem", "std"] }
 proptest = "1.12"
 pulldown-cmark = { version = "0.13", default-features = false }
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 serde = { version = "1.0", features = ["derive"] }
 serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize", "serialize"] }
 serde_json = "1.0"

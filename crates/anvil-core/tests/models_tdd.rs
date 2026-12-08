@@ -6,11 +6,12 @@ use anvil_core::{
     AcceptanceDecision, AcceptanceProof, ActorId, AssertionProof, ClaimId,
     ClaimProgressRecordedData, ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus,
     CommandProof, CoreError, DelegatedApprovalPolicy, DiffProof, Event, EventId, EventPayload,
-    EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, MIN_DELEGATED_REVIEW_RECEIPTS,
-    PrdCreatedData, PrdId, PrdStatus, PrdStatusChangedData, ProjectId, ProjectInitializedData,
-    ProofId, ProofKind, TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskId,
-    TaskReviewedData, TaskStatus, TaskStatusChangedData, Timestamp, VerificationContract,
-    VerificationRecordedData, VerifiedCommandResult, VerifiedProof, sha256_hex,
+    EvidenceAttemptRecordedData, EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData,
+    MIN_DELEGATED_REVIEW_RECEIPTS, PrdCreatedData, PrdId, PrdParsedData, PrdRequirementRecord,
+    PrdRevisedData, PrdStatus, PrdStatusChangedData, ProjectId, ProjectInitializedData, ProofId,
+    ProofKind, TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskId, TaskReviewedData,
+    TaskStatus, TaskStatusChangedData, Timestamp, VerificationContract, VerificationRecordedData,
+    VerifiedCommandResult, VerifiedProof, sha256_hex,
 };
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use proptest::prelude::*;
@@ -202,6 +203,33 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
             }),
         ),
         (
+            "prd_parsed",
+            EventPayload::PrdParsed(PrdParsedData {
+                prd_id: PrdId::new("PRD-001").unwrap(),
+                title: "Core".to_owned(),
+                source_sha256: sha256_hex(b"prd-v1"),
+                material_sha256: sha256_hex(b"mat-v1"),
+                requirements: vec![PrdRequirementRecord {
+                    requirement_id: "R001".to_owned(),
+                    text: "Deterministic parsing".to_owned(),
+                }],
+            }),
+        ),
+        (
+            "prd_revised",
+            EventPayload::PrdRevised(PrdRevisedData {
+                prd_id: PrdId::new("PRD-001").unwrap(),
+                title: "Core v2".to_owned(),
+                revision: 2,
+                source_sha256: sha256_hex(b"prd-v2"),
+                material_sha256: sha256_hex(b"mat-v2"),
+                requirements: vec![PrdRequirementRecord {
+                    requirement_id: "R001".to_owned(),
+                    text: "Deterministic parsing v2".to_owned(),
+                }],
+            }),
+        ),
+        (
             "prd_status_changed",
             EventPayload::PrdStatusChanged(PrdStatusChangedData {
                 prd_id: PrdId::new("PRD-001").unwrap(),
@@ -276,6 +304,21 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 claim_id: ClaimId::new("CLM-0001").unwrap(),
                 task_id: TaskId::new("T001.2").unwrap(),
                 reason: "expired".to_owned(),
+            }),
+        ),
+        (
+            "evidence_attempt_recorded",
+            EventPayload::EvidenceAttemptRecorded(EvidenceAttemptRecordedData {
+                attempt_id: ProofId::new("PRF-att-001").unwrap(),
+                task_id: TaskId::new("T001.2").unwrap(),
+                claim_id: ClaimId::new("CLM-0001").unwrap(),
+                command: "cargo test -p anvil-core".to_owned(),
+                exit_code: 1,
+                passed: false,
+                duration_ms: 423,
+                stdout_sha256: sha256_hex(b"fail"),
+                stderr_sha256: sha256_hex(b"err"),
+                working_dir_rel: None,
             }),
         ),
         (
