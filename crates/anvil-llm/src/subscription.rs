@@ -493,6 +493,9 @@ impl LlmProvider for SubscriptionCliProvider {
 
             let (write_res, out_res, err_res) = tokio::join!(write_fut, out_fut, err_fut);
             let status = child.wait().await?;
+            // Disarm immediately upon reaping `child` so we never signal a recycled PID/PGID
+            // or spawn a blocking kill subprocess on healthy invocations.
+            pg_guard.disarm();
             write_res?;
             let (out_bytes, out_truncated) = out_res?;
             let (err_bytes, _err_truncated) = err_res?;
@@ -500,14 +503,9 @@ impl LlmProvider for SubscriptionCliProvider {
         };
 
         let result = match tokio::time::timeout(timeout, io_future).await {
-            Ok(inner) => {
-                // Terminate any lingering detached process-group members, then disarm.
-                pg_guard.terminate_now();
-                pg_guard.disarm();
-                inner.map_err(|err| LlmError::Io {
-                    detail: sanitize_excerpt(&err.to_string(), MAX_ERROR_EXCERPT_BYTES),
-                })?
-            }
+            Ok(inner) => inner.map_err(|err| LlmError::Io {
+                detail: sanitize_excerpt(&err.to_string(), MAX_ERROR_EXCERPT_BYTES),
+            })?,
             Err(_) => {
                 // Signal `-pgid` BEFORE `child.wait()` while `pgid` is guaranteed unrecycled.
                 let pgid = pg_guard.pgid();

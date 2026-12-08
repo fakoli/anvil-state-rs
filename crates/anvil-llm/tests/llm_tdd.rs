@@ -393,8 +393,11 @@ printf 'SUB_OK:%s' "$body"
     fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut cfg = SubscriptionCliConfig::new(SubscriptionCliKind::Custom {
-        binary: ok_script,
-        args: vec!["--probe-flag".to_owned()],
+        binary: PathBuf::from("/bin/sh"),
+        args: vec![
+            ok_script.to_string_lossy().into_owned(),
+            "--probe-flag".to_owned(),
+        ],
     });
     cfg.extra_env
         .insert("ANVIL_SUB_MARKER".to_owned(), "clean".to_owned());
@@ -416,8 +419,8 @@ printf 'SUB_OK:%s' "$body"
     fs::set_permissions(&err_script, fs::Permissions::from_mode(0o700)).unwrap();
     let err_provider =
         SubscriptionCliProvider::new(SubscriptionCliConfig::new(SubscriptionCliKind::Custom {
-            binary: err_script,
-            args: Vec::new(),
+            binary: PathBuf::from("/bin/sh"),
+            args: vec![err_script.to_string_lossy().into_owned()],
         }))
         .unwrap();
     let err = err_provider.generate(&req).await.unwrap_err();
@@ -444,8 +447,8 @@ printf 'SUB_OK:%s' "$body"
     .unwrap();
     fs::set_permissions(&big_script, fs::Permissions::from_mode(0o700)).unwrap();
     let mut big_cfg = SubscriptionCliConfig::new(SubscriptionCliKind::Custom {
-        binary: big_script,
-        args: Vec::new(),
+        binary: PathBuf::from("/bin/sh"),
+        args: vec![big_script.to_string_lossy().into_owned()],
     });
     big_cfg.max_stdout_bytes = 1024;
     let big_provider = SubscriptionCliProvider::new(big_cfg).unwrap();
@@ -464,8 +467,8 @@ printf 'SUB_OK:%s' "$body"
     .unwrap();
     fs::set_permissions(&chatty_err_script, fs::Permissions::from_mode(0o700)).unwrap();
     let mut chatty_cfg = SubscriptionCliConfig::new(SubscriptionCliKind::Custom {
-        binary: chatty_err_script,
-        args: Vec::new(),
+        binary: PathBuf::from("/bin/sh"),
+        args: vec![chatty_err_script.to_string_lossy().into_owned()],
     });
     chatty_cfg.max_stderr_bytes = 1024;
     let chatty_provider = SubscriptionCliProvider::new(chatty_cfg).unwrap();
@@ -486,8 +489,8 @@ printf 'SUB_OK:%s' "$body"
     .unwrap();
     fs::set_permissions(&slow_script, fs::Permissions::from_mode(0o700)).unwrap();
     let mut slow_cfg = SubscriptionCliConfig::new(SubscriptionCliKind::Custom {
-        binary: slow_script,
-        args: Vec::new(),
+        binary: PathBuf::from("/bin/sh"),
+        args: vec![slow_script.to_string_lossy().into_owned()],
     });
     slow_cfg.timeout_secs = 1;
     let slow_provider = SubscriptionCliProvider::new(slow_cfg).unwrap();
@@ -517,6 +520,59 @@ printf 'SUB_OK:%s' "$body"
     assert!(
         !kill_probe.success(),
         "grandchild process {gc_pid} survived subscription timeout (process group leak!)"
+    );
+
+    // Script 5: async future cancellation (Drop) also kills the unreaped grandchild process group.
+    let cancel_pid_file = dir.path().join("cancel_grandchild.pid");
+    let cancel_script = dir.path().join("fake_sub_cancel.sh");
+    fs::write(
+        &cancel_script,
+        format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
+            cancel_pid_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&cancel_script, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cancel_cfg = SubscriptionCliConfig::new(SubscriptionCliKind::Custom {
+        binary: PathBuf::from("/bin/sh"),
+        args: vec![cancel_script.to_string_lossy().into_owned()],
+    });
+    cancel_cfg.timeout_secs = 30;
+    let cancel_provider = SubscriptionCliProvider::new(cancel_cfg).unwrap();
+    let cancel_req = req.clone();
+    let task = tokio::spawn(async move { cancel_provider.generate(&cancel_req).await });
+    // Wait until the grandchild PID file appears (bounded 2s).
+    let mut cancel_gc_pid = String::new();
+    for _ in 0..100 {
+        if let Ok(raw) = fs::read_to_string(&cancel_pid_file) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cancel_gc_pid = trimmed.to_owned();
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!cancel_gc_pid.is_empty(), "cancel grandchild PID recorded");
+    task.abort();
+    let _ = task.await;
+    // Allow brief OS reap grace after Drop kills the process group.
+    let mut dead = false;
+    for _ in 0..50 {
+        let probe = std::process::Command::new(kill_bin)
+            .args(["-0", "--", &cancel_gc_pid])
+            .status()
+            .expect("run kill -0 cancel probe");
+        if !probe.success() {
+            dead = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        dead,
+        "grandchild process {cancel_gc_pid} survived async future cancellation (Drop leak!)"
     );
 }
 
@@ -594,8 +650,8 @@ async fn subscription_cli_live_env_scrub_child_helper() {
 
     let provider =
         SubscriptionCliProvider::new(SubscriptionCliConfig::new(SubscriptionCliKind::Custom {
-            binary: env_dump_script,
-            args: Vec::new(),
+            binary: PathBuf::from("/bin/sh"),
+            args: vec![env_dump_script.to_string_lossy().into_owned()],
         }))
         .unwrap();
 
