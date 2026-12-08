@@ -1,0 +1,799 @@
+//! Strongly typed domain models, proofs, and event payloads.
+//!
+//! Every persisted model and payload enforces `#[serde(deny_unknown_fields)]`.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::canonical::{
+    DOMAIN_ACCEPTANCE_PROOF, DOMAIN_EVIDENCE_BUNDLE, DOMAIN_EVENT_ID, DOMAIN_VERIFIED_PROOF,
+    canonical_json_bytes, domain_separated_sha256,
+};
+use crate::error::{CanonicalJsonError, CoreError};
+use crate::ids::{ActorId, ClaimId, EventId, PrdId, ProjectId, ProofId, TaskId};
+use crate::time::Timestamp;
+
+/// Lifecycle status of a PRD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrdStatus {
+    /// Initial unreviewed draft.
+    Draft,
+    /// Reviewed and ready for explicit approval.
+    Reviewed,
+    /// Approved PRD authorizing tasks to become ready and claimed.
+    Approved,
+    /// Replaced by a newer PRD.
+    Superseded,
+    /// Permanently archived (terminal).
+    Archived,
+}
+
+impl fmt::Display for PrdStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Draft => "draft",
+            Self::Reviewed => "reviewed",
+            Self::Approved => "approved",
+            Self::Superseded => "superseded",
+            Self::Archived => "archived",
+        };
+        f.write_str(label)
+    }
+}
+
+/// Lifecycle status of a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    /// Newly created, unreviewed task.
+    Drafted,
+    /// Reviewed task awaiting readiness gate.
+    Reviewed,
+    /// Ready for exclusive claiming.
+    Ready,
+    /// Exclusively claimed by an actor.
+    Claimed,
+    /// Active work underway with recorded progress.
+    InProgress,
+    /// Evidence submitted and awaiting independent verification/review.
+    NeedsReview,
+    /// Accepted by an independent reviewer with cryptographic proof.
+    Accepted,
+    /// Completed terminal state.
+    Done,
+    /// Blocked on an explicit external or upstream impediment.
+    Blocked,
+    /// Rejected in review; may return to `drafted` for rework.
+    Rejected,
+    /// Administratively closed terminal state.
+    Closed,
+}
+
+impl TaskStatus {
+    /// Whether this status is terminal (no further transitions permitted).
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Closed)
+    }
+}
+
+impl fmt::Display for TaskStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Drafted => "drafted",
+            Self::Reviewed => "reviewed",
+            Self::Ready => "ready",
+            Self::Claimed => "claimed",
+            Self::InProgress => "in_progress",
+            Self::NeedsReview => "needs_review",
+            Self::Accepted => "accepted",
+            Self::Done => "done",
+            Self::Blocked => "blocked",
+            Self::Rejected => "rejected",
+            Self::Closed => "closed",
+        };
+        f.write_str(label)
+    }
+}
+
+/// Lifecycle status of an exclusive task lease claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimStatus {
+    /// Lease is currently active and holds conflict locks.
+    Active,
+    /// Task completed under this claim.
+    Completed,
+    /// Voluntarily released by holder or coordinator.
+    Released,
+    /// Reaped after lease expiration or max-age cutoff.
+    Expired,
+    /// Replaced or invalidated by review rejection.
+    Superseded,
+}
+
+impl fmt::Display for ClaimStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Active => "active",
+            Self::Completed => "completed",
+            Self::Released => "released",
+            Self::Expired => "expired",
+            Self::Superseded => "superseded",
+        };
+        f.write_str(label)
+    }
+}
+
+/// Discriminator for typed proof records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProofKind {
+    /// Author-submitted command execution proof.
+    Command,
+    /// Git or file diff integrity proof.
+    Diff,
+    /// Structured criterion assertion proof.
+    Assertion,
+    /// Independently re-executed and countersigned verification proof.
+    Verified,
+    /// Portable Ed25519-signed reviewer acceptance proof.
+    Acceptance,
+}
+
+/// Review decision carried inside an `AcceptanceProof`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptanceDecision {
+    /// Task work and verification evidence approved.
+    Approved,
+    /// Task work rejected and returned for rework.
+    Rejected,
+}
+
+/// Policy controlling strict evidence and verification gates.
+///
+/// Strict evidence gating is **ON by default** in Anvil State-RS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceGatePolicy {
+    /// Enforce non-empty passing evidence matching the verification contract.
+    pub strict_evidence_gate: bool,
+    /// Require an independent countersigned `VerifiedProof` before acceptance.
+    pub require_independent_verification: bool,
+    /// Prevent a claim holder from approving their own work.
+    pub forbid_self_review: bool,
+}
+
+impl Default for EvidenceGatePolicy {
+    fn default() -> Self {
+        Self {
+            strict_evidence_gate: true,
+            require_independent_verification: true,
+            forbid_self_review: true,
+        }
+    }
+}
+
+/// Declarative verification requirements bound to a task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationContract {
+    /// Required literal verification commands that must succeed (`exit_code == 0`).
+    pub required_commands: Vec<String>,
+    /// Require independent re-execution (`anvil-rs verify`) before acceptance.
+    #[serde(default = "default_true")]
+    pub require_independent_verification: bool,
+    /// Require at least one `DiffProof` upon evidence submission.
+    #[serde(default)]
+    pub require_diff_proof: bool,
+    /// Wall-clock timeout in seconds per verification command.
+    #[serde(default = "default_timeout_secs")]
+    pub max_command_timeout_secs: u64,
+    /// Maximum stdout/stderr capture size per stream in bytes.
+    #[serde(default = "default_max_output_bytes")]
+    pub max_output_bytes: usize,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_timeout_secs() -> u64 {
+    60
+}
+
+const fn default_max_output_bytes() -> usize {
+    1_048_576
+}
+
+impl Default for VerificationContract {
+    fn default() -> Self {
+        Self {
+            required_commands: Vec::new(),
+            require_independent_verification: true,
+            require_diff_proof: false,
+            max_command_timeout_secs: default_timeout_secs(),
+            max_output_bytes: default_max_output_bytes(),
+        }
+    }
+}
+
+/// Author-submitted proof of running a verification command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandProof {
+    /// Unique proof ID.
+    pub id: ProofId,
+    /// Literal command executed.
+    pub command: String,
+    /// Observed process exit status.
+    pub exit_code: i32,
+    /// Lowercase hex SHA-256 of stdout.
+    pub stdout_sha256: String,
+    /// Lowercase hex SHA-256 of stderr.
+    pub stderr_sha256: String,
+    /// Execution duration in milliseconds.
+    pub duration_ms: u64,
+    /// UTC capture timestamp.
+    pub recorded_at: Timestamp,
+    /// Optional repository-relative working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir_rel: Option<String>,
+}
+
+/// Proof binding a code diff and touched file set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiffProof {
+    /// Unique proof ID.
+    pub id: ProofId,
+    /// Optional base commit SHA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    /// Optional head commit SHA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    /// Normalized changed repository-relative file paths.
+    pub files_changed: Vec<String>,
+    /// Lowercase hex SHA-256 of the unified diff.
+    pub diff_sha256: String,
+    /// UTC capture timestamp.
+    pub recorded_at: Timestamp,
+}
+
+/// Structured assertion proof evaluating a specific acceptance criterion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertionProof {
+    /// Unique proof ID.
+    pub id: ProofId,
+    /// Criterion label or requirement reference.
+    pub criterion: String,
+    /// Whether the assertion passed.
+    pub passed: bool,
+    /// Concise factual detail supporting the assertion.
+    pub detail: String,
+    /// UTC capture timestamp.
+    pub recorded_at: Timestamp,
+}
+
+/// Outcome of independently re-executing a single verification command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedCommandResult {
+    /// Re-executed literal command string.
+    pub command: String,
+    /// Expected exit status (typically `0`).
+    pub expected_exit_code: i32,
+    /// Observed exit status (`-1` if terminated by signal/timeout).
+    pub actual_exit_code: i32,
+    /// Lowercase hex SHA-256 of stdout.
+    pub stdout_sha256: String,
+    /// Lowercase hex SHA-256 of stderr.
+    pub stderr_sha256: String,
+    /// Lowercase hex SHA-256 of combined output (`stdout || stderr`).
+    pub output_sha256: String,
+    /// Wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+    /// Whether the command hit its wall-clock timeout and was killed.
+    pub timed_out: bool,
+    /// Whether stdout or stderr exceeded the byte capture ceiling.
+    pub truncated: bool,
+    /// Whether this command independently passed.
+    pub passed: bool,
+}
+
+/// Independently re-executed and Ed25519-countersigned verification receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedProof {
+    /// Unique proof ID.
+    pub id: ProofId,
+    /// Task verified.
+    pub task_id: TaskId,
+    /// Active claim bound to this verification run.
+    pub claim_id: ClaimId,
+    /// Actor identity of the independent verifier.
+    pub verifier_id: ActorId,
+    /// UTC verification timestamp.
+    pub verified_at: Timestamp,
+    /// Re-executed command results.
+    pub results: Vec<VerifiedCommandResult>,
+    /// True iff `results` is non-empty and every command passed.
+    pub all_passed: bool,
+    /// Signature algorithm identifier (`"ed25519"`).
+    pub algorithm: String,
+    /// Signer Ed25519 raw public key encoded as 64 lowercase hex chars.
+    pub public_key: String,
+    /// Signer key fingerprint (first 16 hex chars of `SHA-256(raw_pubkey)`).
+    pub signer_id: String,
+    /// Detached Ed25519 signature over `signed_bytes()` (128 lowercase hex chars).
+    pub signature: String,
+}
+
+#[derive(Serialize)]
+struct VerifiedProofSignable<'a> {
+    id: &'a ProofId,
+    task_id: &'a TaskId,
+    claim_id: &'a ClaimId,
+    verifier_id: &'a ActorId,
+    verified_at: Timestamp,
+    results: &'a [VerifiedCommandResult],
+    all_passed: bool,
+    algorithm: &'a str,
+    public_key: &'a str,
+    signer_id: &'a str,
+}
+
+impl VerifiedProof {
+    /// Return the exact domain-separated canonical byte sequence signed by Ed25519.
+    pub fn signed_bytes(&self) -> Result<Vec<u8>, CanonicalJsonError> {
+        let signable = VerifiedProofSignable {
+            id: &self.id,
+            task_id: &self.task_id,
+            claim_id: &self.claim_id,
+            verifier_id: &self.verifier_id,
+            verified_at: self.verified_at,
+            results: &self.results,
+            all_passed: self.all_passed,
+            algorithm: &self.algorithm,
+            public_key: &self.public_key,
+            signer_id: &self.signer_id,
+        };
+        let body = canonical_json_bytes(&signable)?;
+        let mut out = Vec::with_capacity(DOMAIN_VERIFIED_PROOF.len() + body.len());
+        out.extend_from_slice(DOMAIN_VERIFIED_PROOF.as_bytes());
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+}
+
+/// Portable, Ed25519-signed reviewer decision proof verifiable off-host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptanceProof {
+    /// Unique proof ID.
+    pub id: ProofId,
+    /// Owning project ID.
+    pub project_id: ProjectId,
+    /// Owning PRD ID.
+    pub prd_id: PrdId,
+    /// Reviewed task ID.
+    pub task_id: TaskId,
+    /// Claim ID being accepted or rejected.
+    pub claim_id: ClaimId,
+    /// Reviewer decision.
+    pub decision: AcceptanceDecision,
+    /// Reviewer actor ID.
+    pub reviewer_id: ActorId,
+    /// UTC acceptance/rejection timestamp.
+    pub accepted_at: Timestamp,
+    /// Domain-separated SHA-256 digest of the reviewed evidence bundle.
+    pub evidence_digest: String,
+    /// Optional linked countersigned `VerifiedProof` ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_proof_id: Option<ProofId>,
+    /// Optional concise reviewer rationale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    /// Signature algorithm identifier (`"ed25519"`).
+    pub algorithm: String,
+    /// Signer Ed25519 raw public key encoded as 64 lowercase hex chars.
+    pub public_key: String,
+    /// Signer key fingerprint (first 16 hex chars of `SHA-256(raw_pubkey)`).
+    pub signer_id: String,
+    /// Detached Ed25519 signature over `signed_bytes()` (128 lowercase hex chars).
+    pub signature: String,
+}
+
+#[derive(Serialize)]
+struct AcceptanceProofSignable<'a> {
+    id: &'a ProofId,
+    project_id: &'a ProjectId,
+    prd_id: &'a PrdId,
+    task_id: &'a TaskId,
+    claim_id: &'a ClaimId,
+    decision: AcceptanceDecision,
+    reviewer_id: &'a ActorId,
+    accepted_at: Timestamp,
+    evidence_digest: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_proof_id: &'a Option<ProofId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rationale: &'a Option<String>,
+    algorithm: &'a str,
+    public_key: &'a str,
+    signer_id: &'a str,
+}
+
+impl AcceptanceProof {
+    /// Return the exact domain-separated canonical byte sequence signed by Ed25519.
+    pub fn signed_bytes(&self) -> Result<Vec<u8>, CanonicalJsonError> {
+        let signable = AcceptanceProofSignable {
+            id: &self.id,
+            project_id: &self.project_id,
+            prd_id: &self.prd_id,
+            task_id: &self.task_id,
+            claim_id: &self.claim_id,
+            decision: self.decision,
+            reviewer_id: &self.reviewer_id,
+            accepted_at: self.accepted_at,
+            evidence_digest: &self.evidence_digest,
+            verified_proof_id: &self.verified_proof_id,
+            rationale: &self.rationale,
+            algorithm: &self.algorithm,
+            public_key: &self.public_key,
+            signer_id: &self.signer_id,
+        };
+        let body = canonical_json_bytes(&signable)?;
+        let mut out = Vec::with_capacity(DOMAIN_ACCEPTANCE_PROOF.len() + body.len());
+        out.extend_from_slice(DOMAIN_ACCEPTANCE_PROOF.as_bytes());
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+}
+
+/// Complete evidence bundle submitted for a claimed task.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceBundle {
+    /// Author-recorded command proofs.
+    pub command_proofs: Vec<CommandProof>,
+    /// Diff proofs.
+    pub diff_proofs: Vec<DiffProof>,
+    /// Criterion assertion proofs.
+    pub assertion_proofs: Vec<AssertionProof>,
+}
+
+impl EvidenceBundle {
+    /// Compute the deterministic domain-separated SHA-256 digest of this evidence bundle.
+    pub fn digest(&self) -> Result<String, CanonicalJsonError> {
+        domain_separated_sha256(DOMAIN_EVIDENCE_BUNDLE, self)
+    }
+}
+
+/// Immutable, hash-chained event log entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Event {
+    /// Content-addressed event ID (`E-<16 hex>`).
+    pub id: EventId,
+    /// 1-based monotonic sequence number in `events.jsonl`.
+    pub seq: u64,
+    /// Previous event's ID (`None` only for `seq == 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<EventId>,
+    /// Canonical RFC 3339 `Z` UTC timestamp.
+    pub timestamp: Timestamp,
+    /// Actor that authored the event.
+    pub actor: ActorId,
+    /// Strongly typed event payload.
+    pub payload: EventPayload,
+}
+
+#[derive(Serialize)]
+struct EventIdPreimage<'a> {
+    seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_id: Option<&'a EventId>,
+    timestamp: Timestamp,
+    actor: &'a ActorId,
+    payload: &'a EventPayload,
+}
+
+impl Event {
+    /// Deterministically compute the hash-chained `EventId` for event components.
+    pub fn compute_id(
+        seq: u64,
+        parent_id: Option<&EventId>,
+        timestamp: Timestamp,
+        actor: &ActorId,
+        payload: &EventPayload,
+    ) -> Result<EventId, CoreError> {
+        let preimage = EventIdPreimage {
+            seq,
+            parent_id,
+            timestamp,
+            actor,
+            payload,
+        };
+        let digest = domain_separated_sha256(DOMAIN_EVENT_ID, &preimage)?;
+        let short = digest.get(..16).unwrap_or("");
+        EventId::new(format!("E-{short}"))
+    }
+
+    /// Construct a new hash-chained `Event`.
+    pub fn new(
+        seq: u64,
+        parent_id: Option<EventId>,
+        timestamp: Timestamp,
+        actor: ActorId,
+        payload: EventPayload,
+    ) -> Result<Self, CoreError> {
+        let id = Self::compute_id(seq, parent_id.as_ref(), timestamp, &actor, &payload)?;
+        Ok(Self {
+            id,
+            seq,
+            parent_id,
+            timestamp,
+            actor,
+            payload,
+        })
+    }
+}
+
+/// Tagged union of all Anvil State-RS v2 domain events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "data", rename_all = "snake_case")]
+pub enum EventPayload {
+    /// Project workspace initialized.
+    ProjectInitialized(ProjectInitializedData),
+    /// PRD registered in `draft` state.
+    PrdCreated(PrdCreatedData),
+    /// PRD status updated.
+    PrdStatusChanged(PrdStatusChangedData),
+    /// Task drafted under an owning PRD.
+    TaskCreated(TaskCreatedData),
+    /// Task status transitioned.
+    TaskStatusChanged(TaskStatusChangedData),
+    /// Exclusive task lease claimed with conflict-group file locks.
+    TaskClaimed(TaskClaimedData),
+    /// Progress milestone recorded against an active claim.
+    ClaimProgressRecorded(ClaimProgressRecordedData),
+    /// Progress-gated lease renewal recorded.
+    ClaimRenewed(ClaimRenewedData),
+    /// Claim voluntarily released.
+    ClaimReleased(ClaimReleasedData),
+    /// Expired or over-age claim reaped and returned to `ready`.
+    ClaimReaped(ClaimReapedData),
+    /// Task completion evidence submitted (`in_progress -> needs_review`).
+    EvidenceSubmitted(EvidenceSubmittedData),
+    /// Independent `anvil-rs verify` countersigned proof recorded.
+    VerificationRecorded(VerificationRecordedData),
+    /// Signed `AcceptanceProof` applied (`needs_review -> accepted/rejected`).
+    TaskReviewed(TaskReviewedData),
+    /// Accepted task finalized (`accepted -> done`).
+    TaskCompleted(TaskCompletedData),
+}
+
+impl EventPayload {
+    /// Return the stable snake_case action identifier for indexing.
+    #[must_use]
+    pub const fn action_name(&self) -> &'static str {
+        match self {
+            Self::ProjectInitialized(_) => "project_initialized",
+            Self::PrdCreated(_) => "prd_created",
+            Self::PrdStatusChanged(_) => "prd_status_changed",
+            Self::TaskCreated(_) => "task_created",
+            Self::TaskStatusChanged(_) => "task_status_changed",
+            Self::TaskClaimed(_) => "task_claimed",
+            Self::ClaimProgressRecorded(_) => "claim_progress_recorded",
+            Self::ClaimRenewed(_) => "claim_renewed",
+            Self::ClaimReleased(_) => "claim_released",
+            Self::ClaimReaped(_) => "claim_reaped",
+            Self::EvidenceSubmitted(_) => "evidence_submitted",
+            Self::VerificationRecorded(_) => "verification_recorded",
+            Self::TaskReviewed(_) => "task_reviewed",
+            Self::TaskCompleted(_) => "task_completed",
+        }
+    }
+}
+
+/// Payload for `project_initialized`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectInitializedData {
+    /// Validated project identifier.
+    pub project_id: ProjectId,
+    /// Human-readable project display name.
+    pub name: String,
+    /// Evidence gate policy (strict ON by default).
+    pub policy: EvidenceGatePolicy,
+}
+
+/// Payload for `prd_created`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdCreatedData {
+    /// Unique PRD identifier.
+    pub prd_id: PrdId,
+    /// PRD title.
+    pub title: String,
+    /// SHA-256 hex digest of PRD source content.
+    pub content_sha256: String,
+}
+
+/// Payload for `prd_status_changed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdStatusChangedData {
+    /// Target PRD identifier.
+    pub prd_id: PrdId,
+    /// Previous PRD status.
+    pub from: PrdStatus,
+    /// New PRD status.
+    pub to: PrdStatus,
+    /// Optional transition note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Payload for `task_created`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCreatedData {
+    /// Unique task identifier.
+    pub task_id: TaskId,
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Concise task title.
+    pub title: String,
+    /// Normalized repository-relative files guarded by cross-PRD conflict locks.
+    pub conflict_files: Vec<String>,
+    /// Upstream dependency task IDs that must be `done` before claiming.
+    pub depends_on: Vec<TaskId>,
+    /// Declarative verification contract.
+    pub verification_contract: VerificationContract,
+}
+
+/// Payload for `task_status_changed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStatusChangedData {
+    /// Target task identifier.
+    pub task_id: TaskId,
+    /// Previous status.
+    pub from: TaskStatus,
+    /// New status.
+    pub to: TaskStatus,
+    /// Optional explicit reason (required for `blocked`/`closed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Payload for `task_claimed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskClaimedData {
+    /// Unique claim lease ID.
+    pub claim_id: ClaimId,
+    /// Claimed task ID.
+    pub task_id: TaskId,
+    /// Owning PRD ID.
+    pub prd_id: PrdId,
+    /// Claim holder actor ID.
+    pub holder: ActorId,
+    /// Initial lease expiration timestamp.
+    pub lease_expires_at: Timestamp,
+    /// Hard upper cutoff timestamp beyond which renewal is forbidden.
+    pub max_expires_at: Timestamp,
+    /// Normalized files exclusively locked by this claim.
+    pub conflict_files: Vec<String>,
+}
+
+/// Payload for `claim_progress_recorded`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimProgressRecordedData {
+    /// Active claim ID.
+    pub claim_id: ClaimId,
+    /// Claimed task ID.
+    pub task_id: TaskId,
+    /// Short phase label (for example, `"red_tests"`, `"green_impl"`).
+    pub phase: String,
+    /// Progress description.
+    pub summary: String,
+    /// Normalized files touched in this progress step.
+    pub files_touched: Vec<String>,
+}
+
+/// Payload for `claim_renewed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimRenewedData {
+    /// Active claim ID.
+    pub claim_id: ClaimId,
+    /// Claimed task ID.
+    pub task_id: TaskId,
+    /// Extended lease expiration (capped at `max_expires_at`).
+    pub new_lease_expires_at: Timestamp,
+    /// Progress event sequence number authorizing this renewal.
+    pub progress_seq: u64,
+}
+
+/// Payload for `claim_released`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimReleasedData {
+    /// Claim ID being released.
+    pub claim_id: ClaimId,
+    /// Task ID being returned to `ready`.
+    pub task_id: TaskId,
+    /// Release reason.
+    pub reason: String,
+}
+
+/// Payload for `claim_reaped`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimReapedData {
+    /// Expired claim ID.
+    pub claim_id: ClaimId,
+    /// Task ID returned to `ready`.
+    pub task_id: TaskId,
+    /// Reaping rationale.
+    pub reason: String,
+}
+
+/// Payload for `evidence_submitted`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceSubmittedData {
+    /// Target task ID.
+    pub task_id: TaskId,
+    /// Active claim ID.
+    pub claim_id: ClaimId,
+    /// Submitted evidence bundle.
+    pub evidence: EvidenceBundle,
+}
+
+/// Payload for `verification_recorded`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationRecordedData {
+    /// Verified task ID.
+    pub task_id: TaskId,
+    /// Verified claim ID.
+    pub claim_id: ClaimId,
+    /// Countersigned independent verification receipt.
+    pub verified_proof: VerifiedProof,
+}
+
+/// Payload for `task_reviewed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskReviewedData {
+    /// Reviewed task ID.
+    pub task_id: TaskId,
+    /// Claim ID reviewed.
+    pub claim_id: ClaimId,
+    /// Signed reviewer decision proof.
+    pub acceptance_proof: AcceptanceProof,
+    /// Resulting status (`Accepted` or `Rejected`).
+    pub target_status: TaskStatus,
+}
+
+/// Payload for `task_completed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCompletedData {
+    /// Completed task ID.
+    pub task_id: TaskId,
+    /// Completed claim ID.
+    pub claim_id: ClaimId,
+    /// Linked `AcceptanceProof` ID that authorized completion.
+    pub acceptance_proof_id: ProofId,
+}

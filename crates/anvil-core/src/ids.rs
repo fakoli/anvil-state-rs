@@ -1,0 +1,283 @@
+//! Zero-cost validated domain identifiers and safe conflict-path normalization.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::error::CoreError;
+
+macro_rules! define_validated_id {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident;
+        kind = $kind:literal;
+        validator = $validator:ident;
+    ) => {
+        $(#[$meta])*
+        #[repr(transparent)]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            /// Validate and construct a new identifier.
+            pub fn new(value: impl Into<String>) -> Result<Self, CoreError> {
+                let s = value.into();
+                $validator(&s).map_err(|reason| CoreError::InvalidId {
+                    kind: $kind,
+                    value: s.clone(),
+                    reason,
+                })?;
+                Ok(Self(s))
+            }
+
+            /// Borrow the underlying validated string slice.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = CoreError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::new(s)
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = CoreError;
+
+            fn try_from(value: &str) -> Result<Self, Self::Error> {
+                Self::new(value)
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = CoreError;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                Self::new(value)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let raw = String::deserialize(deserializer)?;
+                Self::new(raw).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+define_validated_id! {
+    /// Validated lowercase project identifier (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+    pub struct ProjectId;
+    kind = "ProjectId";
+    validator = validate_project_id;
+}
+
+define_validated_id! {
+    /// Validated PRD identifier (`^PRD-[A-Za-z0-9][A-Za-z0-9_-]{0,59}$`).
+    pub struct PrdId;
+    kind = "PrdId";
+    validator = validate_prd_id;
+}
+
+define_validated_id! {
+    /// Validated Task identifier (`^T[0-9]{3,9}$`).
+    pub struct TaskId;
+    kind = "TaskId";
+    validator = validate_task_id;
+}
+
+define_validated_id! {
+    /// Validated Claim identifier (`^CLM-[A-Za-z0-9][A-Za-z0-9_-]{0,59}$`).
+    pub struct ClaimId;
+    kind = "ClaimId";
+    validator = validate_claim_id;
+}
+
+define_validated_id! {
+    /// Validated content-addressed Event identifier (`^E-[a-f0-9]{12,64}$`).
+    pub struct EventId;
+    kind = "EventId";
+    validator = validate_event_id;
+}
+
+define_validated_id! {
+    /// Validated Proof identifier (`^PRF-[A-Za-z0-9][A-Za-z0-9_-]{0,59}$`).
+    pub struct ProofId;
+    kind = "ProofId";
+    validator = validate_proof_id;
+}
+
+define_validated_id! {
+    /// Validated Actor identifier (`1..=128` safe printable ASCII, no path traversal or whitespace).
+    pub struct ActorId;
+    kind = "ActorId";
+    validator = validate_actor_id;
+}
+
+fn validate_prefixed_slug(s: &str, prefix: &str, max_suffix: usize) -> Result<(), &'static str> {
+    let Some(suffix) = s.strip_prefix(prefix) else {
+        return Err("missing required prefix");
+    };
+    if suffix.is_empty() || suffix.len() > max_suffix {
+        return Err("suffix length out of bounds");
+    }
+    let mut bytes = suffix.bytes();
+    let Some(first) = bytes.next() else {
+        return Err("suffix cannot be empty");
+    };
+    if !first.is_ascii_alphanumeric() {
+        return Err("suffix must start with ASCII alphanumeric");
+    }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err("suffix may only contain ASCII alphanumeric, '-', or '_'");
+    }
+    Ok(())
+}
+
+fn validate_project_id(s: &str) -> Result<(), &'static str> {
+    if s.is_empty() || s.len() > 64 {
+        return Err("length must be 1..=64");
+    }
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return Err("cannot be empty");
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err("must start with lowercase ASCII alphanumeric");
+    }
+    if !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
+        return Err("may only contain lowercase ASCII alphanumeric, '-', or '_'");
+    }
+    Ok(())
+}
+
+fn validate_prd_id(s: &str) -> Result<(), &'static str> {
+    validate_prefixed_slug(s, "PRD-", 60)
+}
+
+fn validate_task_id(s: &str) -> Result<(), &'static str> {
+    let Some(digits) = s.strip_prefix('T') else {
+        return Err("must start with 'T'");
+    };
+    if !(3..=9).contains(&digits.len()) {
+        return Err("must have 3..=9 ASCII digits after 'T'");
+    }
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("must contain only ASCII digits after 'T'");
+    }
+    Ok(())
+}
+
+fn validate_claim_id(s: &str) -> Result<(), &'static str> {
+    validate_prefixed_slug(s, "CLM-", 60)
+}
+
+fn validate_event_id(s: &str) -> Result<(), &'static str> {
+    let Some(hex_part) = s.strip_prefix("E-") else {
+        return Err("must start with 'E-'");
+    };
+    if !(12..=64).contains(&hex_part.len()) {
+        return Err("must contain 12..=64 lowercase hex chars after 'E-'");
+    }
+    if !hex_part
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("must contain only lowercase hex chars after 'E-'");
+    }
+    Ok(())
+}
+
+fn validate_proof_id(s: &str) -> Result<(), &'static str> {
+    validate_prefixed_slug(s, "PRF-", 60)
+}
+
+fn validate_actor_id(s: &str) -> Result<(), &'static str> {
+    if s.is_empty() || s.len() > 128 {
+        return Err("length must be 1..=128");
+    }
+    if s.contains("..") || s.contains("//") || s.ends_with('/') {
+        return Err("path traversal or trailing slash is forbidden");
+    }
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return Err("cannot be empty");
+    };
+    if !first.is_ascii_alphanumeric() {
+        return Err("must start with ASCII alphanumeric");
+    }
+    if !bytes.all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'.' | b'_' | b':' | b'@' | b'/' | b'-')
+    }) {
+        return Err("contains forbidden character or whitespace");
+    }
+    Ok(())
+}
+
+/// Normalize and validate a repository-relative conflict-group file path.
+pub fn normalize_conflict_path(raw: &str) -> Result<String, CoreError> {
+    let fail = |reason: &'static str| CoreError::InvalidConflictPath {
+        path: raw.to_owned(),
+        reason,
+    };
+
+    if raw.is_empty() {
+        return Err(fail("path cannot be empty"));
+    }
+    if raw.len() > 512 {
+        return Err(fail("path exceeds 512 bytes"));
+    }
+    if raw.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(fail("path contains NUL or control character"));
+    }
+    if raw.contains('\\') {
+        return Err(fail("backslashes are forbidden; use forward slashes"));
+    }
+    if raw.starts_with('/') {
+        return Err(fail("absolute paths are forbidden"));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(fail("drive-prefixed paths are forbidden"));
+    }
+
+    let mut segments = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(fail("parent directory traversal ('..') is forbidden"));
+        }
+        segments.push(seg);
+    }
+
+    if segments.is_empty() {
+        return Err(fail("path resolves to empty repository root"));
+    }
+
+    Ok(segments.join("/"))
+}
