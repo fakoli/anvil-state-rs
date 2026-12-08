@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anvil_core::{
-    AcceptanceProof, ActorId, ClaimId, ClaimStatus, DOMAIN_STATE_SNAPSHOT, Event, EventId,
-    EventPayload, EvidenceGatePolicy, PrdApprovalLineage, PrdId, PrdStatus, ProjectId, ProofId,
-    TaskId, TaskStatus, TaskTransitionContext, Timestamp, VerificationContract, VerifiedProof,
+    AcceptanceProof, ActorId, BundleCheckpointState, BundleDeliveryStage, BundleReviewPolicy,
+    BundleStatus, ClaimId, ClaimStatus, DOMAIN_STATE_SNAPSHOT, Event, EventId, EventPayload,
+    EvidenceGatePolicy, PrdApprovalLineage, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
+    TaskStatus, TaskTransitionContext, Timestamp, VerificationContract, VerifiedProof,
     WorktreeKind, canonical_json_bytes, domain_separated_sha256,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -408,6 +409,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         "DELETE FROM conflict_locks WHERE claim_id = ?1",
                         params![&claim_id],
                     )?;
+                    restore_bundle_sibling_locks(tx, &claim_id)?;
                 }
                 let rows = tx.execute(
                     "UPDATE tasks
@@ -697,6 +699,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 "DELETE FROM conflict_locks WHERE claim_id = ?1",
                 params![data.claim_id.as_str()],
             )?;
+            restore_bundle_sibling_locks(tx, data.claim_id.as_str())?;
             let task_rows = tx.execute(
                 "UPDATE tasks
                  SET active_claim_id = NULL,
@@ -723,6 +726,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 "DELETE FROM conflict_locks WHERE claim_id = ?1",
                 params![data.claim_id.as_str()],
             )?;
+            restore_bundle_sibling_locks(tx, data.claim_id.as_str())?;
             let task_rows = tx.execute(
                 "UPDATE tasks
                  SET active_claim_id = NULL,
@@ -884,6 +888,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     "DELETE FROM conflict_locks WHERE claim_id = ?1",
                     params![data.claim_id.as_str()],
                 )?;
+                restore_bundle_sibling_locks(tx, data.claim_id.as_str())?;
                 let task_rows = tx.execute(
                     "UPDATE tasks
                      SET status = ?1, active_claim_id = NULL, updated_at = ?2
@@ -926,6 +931,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 "DELETE FROM conflict_locks WHERE claim_id = ?1",
                 params![data.claim_id.as_str()],
             )?;
+            restore_bundle_sibling_locks(tx, data.claim_id.as_str())?;
             let task_rows = tx.execute(
                 "UPDATE tasks
                  SET status = ?1, active_claim_id = NULL, updated_at = ?2
@@ -939,10 +945,868 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             )?;
             expect_one_row(task_rows, event.seq, "task_completed_task")?;
         }
+        EventPayload::BundleCreated(data) => {
+            if data.member_task_ids.is_empty() {
+                return Err(projection_invariant(
+                    event.seq,
+                    "bundle_created requires at least one member task",
+                ));
+            }
+            let mut seen_members = BTreeSet::new();
+            for tid in &data.member_task_ids {
+                if !seen_members.insert(tid.as_str()) {
+                    return Err(projection_invariant(
+                        event.seq,
+                        format!("bundle_created has duplicate member {tid}"),
+                    ));
+                }
+            }
+            let review_policy_json = canonical_json_string(&data.review_policy)?;
+            let checkpoint_json = match &data.replaces_bundle_id {
+                Some(src) => Some(canonical_json_string(&BundleCheckpointState {
+                    replaces_bundle_id: Some(src.clone()),
+                    ..BundleCheckpointState::default()
+                })?),
+                None => None,
+            };
+            tx.execute(
+                "INSERT INTO bundles (
+                    bundle_id, prd_id, coordinator, status, superseded_by, active_claim_id,
+                    review_policy_json, checkpoint_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8)",
+                params![
+                    &data.bundle_id,
+                    data.prd_id.as_str(),
+                    data.coordinator.as_str(),
+                    BundleStatus::Planned.as_str(),
+                    &review_policy_json,
+                    checkpoint_json.as_deref(),
+                    &ts_str,
+                    &ts_str,
+                ],
+            )?;
+            for (idx, task_id) in data.member_task_ids.iter().enumerate() {
+                let pos_i64 = i64::try_from(idx).map_err(|_| {
+                    projection_invariant(event.seq, "bundle member position exceeds i64::MAX")
+                })?;
+                tx.execute(
+                    "INSERT INTO bundle_members (bundle_id, task_id, position)
+                     VALUES (?1, ?2, ?3)",
+                    params![&data.bundle_id, task_id.as_str(), pos_i64],
+                )?;
+            }
+        }
+        EventPayload::BundleClaimed(data) => {
+            if data.lease_expires_at > data.max_expires_at {
+                return Err(projection_invariant(
+                    event.seq,
+                    "bundle_claimed has lease_expires_at > max_expires_at",
+                ));
+            }
+            if data.member_claims.is_empty() {
+                return Err(projection_invariant(
+                    event.seq,
+                    "bundle_claimed requires non-empty member_claims",
+                ));
+            }
+            let members = list_bundle_members_for_bundle(tx, &data.bundle_id)?;
+            let expected_tasks: BTreeSet<&str> =
+                members.iter().map(|m| m.task_id.as_str()).collect();
+            let mut claimed_tasks = BTreeSet::new();
+            for spec in &data.member_claims {
+                if !expected_tasks.contains(spec.task_id.as_str())
+                    || !claimed_tasks.insert(spec.task_id.as_str())
+                {
+                    return Err(projection_invariant(
+                        event.seq,
+                        format!(
+                            "bundle_claimed member {} is duplicate or not in bundle {}",
+                            spec.task_id, data.bundle_id
+                        ),
+                    ));
+                }
+            }
+            if claimed_tasks.len() != expected_tasks.len() {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "bundle_claimed member_claims count ({}) != bundle_members count ({})",
+                        claimed_tasks.len(),
+                        expected_tasks.len()
+                    ),
+                ));
+            }
+
+            tx.execute(
+                "INSERT INTO bundle_claims (
+                    bundle_claim_id, bundle_id, holder, status,
+                    claimed_at, lease_expires_at, max_expires_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7)",
+                params![
+                    &data.bundle_claim_id,
+                    &data.bundle_id,
+                    data.holder.as_str(),
+                    &ts_str,
+                    data.lease_expires_at.to_rfc3339_z(),
+                    data.max_expires_at.to_rfc3339_z(),
+                    &ts_str,
+                ],
+            )?;
+            let bundle_rows = tx.execute(
+                "UPDATE bundles
+                 SET status = 'active', active_claim_id = ?1, updated_at = ?2
+                 WHERE bundle_id = ?3 AND status = 'planned' AND active_claim_id IS NULL",
+                params![&data.bundle_claim_id, &ts_str, &data.bundle_id],
+            )?;
+            expect_one_row(bundle_rows, event.seq, "bundle_claimed_bundle")?;
+
+            let mut inserted_lock_keys: BTreeSet<String> = BTreeSet::new();
+            for spec in &data.member_claims {
+                if spec.generation == 0 {
+                    return Err(projection_invariant(
+                        event.seq,
+                        format!("bundle_claimed member {} has generation 0", spec.task_id),
+                    ));
+                }
+                for file_path in &spec.conflict_files {
+                    if file_path.starts_with('/') {
+                        return Err(projection_invariant(
+                            event.seq,
+                            format!(
+                                "bundle_claimed member {} has reserved leading '/' path {file_path:?}",
+                                spec.task_id
+                            ),
+                        ));
+                    }
+                }
+                for group in &spec.conflict_groups {
+                    if claims::normalize_conflict_group_id(group).ok().as_deref()
+                        != Some(group.as_str())
+                    {
+                        return Err(projection_invariant(
+                            event.seq,
+                            format!(
+                                "bundle_claimed member {} has non-canonical conflict_group {group:?}",
+                                spec.task_id
+                            ),
+                        ));
+                    }
+                }
+                let conflict_json = canonical_json_string(&spec.conflict_files)?;
+                let groups_json = canonical_json_string(&spec.conflict_groups)?;
+                let gen_i64 = i64::try_from(spec.generation).map_err(|_| {
+                    projection_invariant(
+                        event.seq,
+                        "bundle member claim generation exceeds i64::MAX",
+                    )
+                })?;
+                tx.execute(
+                    "INSERT INTO claims (
+                        claim_id, task_id, prd_id, holder, status, generation,
+                        bundle_claim_id, harness_name, session_id, session_tag, worktree_kind,
+                        claimed_at, lease_expires_at, max_expires_at,
+                        last_progress_seq, last_renewed_progress_seq, renewed_count,
+                        conflict_files_json, conflict_groups_json, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, 0, ?14, ?15, ?16)",
+                    params![
+                        spec.claim_id.as_str(),
+                        spec.task_id.as_str(),
+                        spec.prd_id.as_str(),
+                        data.holder.as_str(),
+                        gen_i64,
+                        &data.bundle_claim_id,
+                        spec.harness_name.as_deref(),
+                        spec.session_id.as_deref(),
+                        spec.session_tag.as_deref(),
+                        spec.worktree_kind.map(|w| w.as_str()),
+                        &ts_str,
+                        data.lease_expires_at.to_rfc3339_z(),
+                        data.max_expires_at.to_rfc3339_z(),
+                        &conflict_json,
+                        &groups_json,
+                        &ts_str,
+                    ],
+                )?;
+                let task_rows = tx.execute(
+                    "UPDATE tasks
+                     SET status = 'claimed', active_claim_id = ?1, updated_at = ?2
+                     WHERE task_id = ?3 AND status = 'ready' AND active_claim_id IS NULL",
+                    params![spec.claim_id.as_str(), &ts_str, spec.task_id.as_str()],
+                )?;
+                expect_one_row(task_rows, event.seq, "bundle_claimed_member_task")?;
+                for file_path in &spec.conflict_files {
+                    if inserted_lock_keys.insert(file_path.clone()) {
+                        tx.execute(
+                            "INSERT INTO conflict_locks (file_path, claim_id, task_id, prd_id)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![
+                                file_path,
+                                spec.claim_id.as_str(),
+                                spec.task_id.as_str(),
+                                spec.prd_id.as_str(),
+                            ],
+                        )?;
+                    }
+                }
+                for group in &spec.conflict_groups {
+                    let lock_key = claims::encode_conflict_group_lock(group);
+                    if inserted_lock_keys.insert(lock_key.clone()) {
+                        tx.execute(
+                            "INSERT INTO conflict_locks (file_path, claim_id, task_id, prd_id)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![
+                                &lock_key,
+                                spec.claim_id.as_str(),
+                                spec.task_id.as_str(),
+                                spec.prd_id.as_str(),
+                            ],
+                        )?;
+                    }
+                }
+            }
+        }
+        EventPayload::BundleProgressRecorded(data) => {
+            let bundle = load_bundle(tx, &data.bundle_id)?;
+            if bundle.active_claim_id.as_deref() != Some(data.bundle_claim_id.as_str())
+                || !matches!(bundle.status.as_str(), "active" | "in_review")
+            {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "bundle_progress_recorded requires active/in_review bundle {} with active claim {}",
+                        data.bundle_id, data.bundle_claim_id
+                    ),
+                ));
+            }
+            let mut checkpoint = decode_bundle_checkpoint(bundle.checkpoint_json.as_deref())?;
+            checkpoint.last_progress_phase = Some(data.phase.clone());
+            checkpoint.last_progress_detail = Some(data.detail.clone());
+            let checkpoint_json = canonical_json_string(&checkpoint)?;
+            let bundle_rows = tx.execute(
+                "UPDATE bundles SET checkpoint_json = ?1, updated_at = ?2
+                 WHERE bundle_id = ?3 AND active_claim_id = ?4 AND status IN ('active', 'in_review')",
+                params![&checkpoint_json, &ts_str, &data.bundle_id, &data.bundle_claim_id],
+            )?;
+            expect_one_row(bundle_rows, event.seq, "bundle_progress_recorded_bundle")?;
+            let bc_rows = tx.execute(
+                "UPDATE bundle_claims SET updated_at = ?1
+                 WHERE bundle_claim_id = ?2 AND bundle_id = ?3 AND status = 'active'",
+                params![&ts_str, &data.bundle_claim_id, &data.bundle_id],
+            )?;
+            expect_one_row(bc_rows, event.seq, "bundle_progress_recorded_claim")?;
+        }
+        EventPayload::BundleClaimRenewed(data) => {
+            let bc = load_bundle_claim(tx, &data.bundle_claim_id)?;
+            if bc.bundle_id != data.bundle_id
+                || bc.status != ClaimStatus::Active
+                || data.new_lease_expires_at > bc.max_expires_at
+            {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "bundle_claim_renewed invalid claim {} or exceeds max_expires_at",
+                        data.bundle_claim_id
+                    ),
+                ));
+            }
+            let new_exp_str = data.new_lease_expires_at.to_rfc3339_z();
+            let bc_rows = tx.execute(
+                "UPDATE bundle_claims SET lease_expires_at = ?1, updated_at = ?2
+                 WHERE bundle_claim_id = ?3 AND bundle_id = ?4 AND status = 'active'",
+                params![
+                    &new_exp_str,
+                    &ts_str,
+                    &data.bundle_claim_id,
+                    &data.bundle_id
+                ],
+            )?;
+            expect_one_row(bc_rows, event.seq, "bundle_claim_renewed_claim")?;
+            for cid in &data.renewed_member_claim_ids {
+                let m_rows = tx.execute(
+                    "UPDATE claims
+                     SET lease_expires_at = ?1,
+                         last_renewed_progress_seq = last_progress_seq,
+                         renewed_count = renewed_count + 1,
+                         updated_at = ?2
+                     WHERE claim_id = ?3 AND bundle_claim_id = ?4 AND status = 'active'",
+                    params![&new_exp_str, &ts_str, cid.as_str(), &data.bundle_claim_id],
+                )?;
+                expect_one_row(m_rows, event.seq, "bundle_claim_renewed_member")?;
+            }
+            let b_rows = tx.execute(
+                "UPDATE bundles SET updated_at = ?1
+                 WHERE bundle_id = ?2 AND active_claim_id = ?3",
+                params![&ts_str, &data.bundle_id, &data.bundle_claim_id],
+            )?;
+            expect_one_row(b_rows, event.seq, "bundle_claim_renewed_bundle")?;
+        }
+        EventPayload::BundleClaimReleased(data) => {
+            if !matches!(
+                data.target_status,
+                BundleStatus::ReplanRequired | BundleStatus::InReview
+            ) {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "bundle_claim_released invalid target_status {}",
+                        data.target_status
+                    ),
+                ));
+            }
+            let bundle = load_bundle(tx, &data.bundle_id)?;
+            let mut checkpoint = decode_bundle_checkpoint(bundle.checkpoint_json.as_deref())?;
+            checkpoint.last_reason = Some(data.reason.clone());
+            let checkpoint_json = canonical_json_string(&checkpoint)?;
+            let bc_rows = tx.execute(
+                "UPDATE bundle_claims SET status = 'released', updated_at = ?1
+                 WHERE bundle_claim_id = ?2 AND bundle_id = ?3 AND status = 'active'",
+                params![&ts_str, &data.bundle_claim_id, &data.bundle_id],
+            )?;
+            expect_one_row(bc_rows, event.seq, "bundle_claim_released_claim")?;
+            let b_rows = tx.execute(
+                "UPDATE bundles
+                 SET status = ?1, active_claim_id = NULL, checkpoint_json = ?2, updated_at = ?3
+                 WHERE bundle_id = ?4 AND active_claim_id = ?5",
+                params![
+                    data.target_status.as_str(),
+                    &checkpoint_json,
+                    &ts_str,
+                    &data.bundle_id,
+                    &data.bundle_claim_id,
+                ],
+            )?;
+            expect_one_row(b_rows, event.seq, "bundle_claim_released_bundle")?;
+            release_bundle_member_claims(
+                tx,
+                event.seq,
+                &data.bundle_claim_id,
+                &data.released_member_claim_ids,
+                ClaimStatus::Released,
+                &ts_str,
+                false,
+            )?;
+        }
+        EventPayload::BundleClaimReaped(data) => {
+            if !matches!(
+                data.target_status,
+                BundleStatus::ReplanRequired | BundleStatus::InReview
+            ) {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "bundle_claim_reaped invalid target_status {}",
+                        data.target_status
+                    ),
+                ));
+            }
+            let bundle = load_bundle(tx, &data.bundle_id)?;
+            let mut checkpoint = decode_bundle_checkpoint(bundle.checkpoint_json.as_deref())?;
+            checkpoint.last_reason = Some(data.reason.clone());
+            let checkpoint_json = canonical_json_string(&checkpoint)?;
+            let bc_rows = tx.execute(
+                "UPDATE bundle_claims SET status = 'expired', updated_at = ?1
+                 WHERE bundle_claim_id = ?2 AND bundle_id = ?3 AND status = 'active'",
+                params![&ts_str, &data.bundle_claim_id, &data.bundle_id],
+            )?;
+            expect_one_row(bc_rows, event.seq, "bundle_claim_reaped_claim")?;
+            let b_rows = tx.execute(
+                "UPDATE bundles
+                 SET status = ?1, active_claim_id = NULL, checkpoint_json = ?2, updated_at = ?3
+                 WHERE bundle_id = ?4 AND active_claim_id = ?5",
+                params![
+                    data.target_status.as_str(),
+                    &checkpoint_json,
+                    &ts_str,
+                    &data.bundle_id,
+                    &data.bundle_claim_id,
+                ],
+            )?;
+            expect_one_row(b_rows, event.seq, "bundle_claim_reaped_bundle")?;
+            release_bundle_member_claims(
+                tx,
+                event.seq,
+                &data.bundle_claim_id,
+                &data.reaped_member_claim_ids,
+                ClaimStatus::Expired,
+                &ts_str,
+                false,
+            )?;
+        }
+        EventPayload::BundleCompleted(data) => {
+            let bundle = load_bundle(tx, &data.bundle_id)?;
+            if bundle.status != BundleStatus::Active.as_str()
+                || bundle.active_claim_id.as_deref() != Some(data.bundle_claim_id.as_str())
+            {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "bundle_completed requires active bundle {} with active claim {}",
+                        data.bundle_id, data.bundle_claim_id
+                    ),
+                ));
+            }
+            let mut checkpoint = decode_bundle_checkpoint(bundle.checkpoint_json.as_deref())?;
+            checkpoint.review_disposition_event_id = Some(event.id.clone());
+            checkpoint.current_review_round = Some(1);
+            checkpoint.member_evidence_digests = data.member_evidence_digests.clone();
+            checkpoint.last_reason = None;
+            let checkpoint_json = canonical_json_string(&checkpoint)?;
+            let b_rows = tx.execute(
+                "UPDATE bundles
+                 SET status = 'in_review', checkpoint_json = ?1, updated_at = ?2
+                 WHERE bundle_id = ?3 AND status = 'active' AND active_claim_id = ?4",
+                params![
+                    &checkpoint_json,
+                    &ts_str,
+                    &data.bundle_id,
+                    &data.bundle_claim_id
+                ],
+            )?;
+            expect_one_row(b_rows, event.seq, "bundle_completed")?;
+        }
+        EventPayload::BundleReviewRecorded(data) => {
+            if data.review_round == 0 {
+                return Err(projection_invariant(
+                    event.seq,
+                    "bundle_review_recorded requires review_round >= 1",
+                ));
+            }
+            let bundle = load_bundle(tx, &data.bundle_id)?;
+            if bundle.status != BundleStatus::InReview.as_str() {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "bundle_review_recorded requires bundle {} in in_review, got {}",
+                        data.bundle_id, bundle.status
+                    ),
+                ));
+            }
+            let mut checkpoint = decode_bundle_checkpoint(bundle.checkpoint_json.as_deref())?;
+            if checkpoint.review_disposition_event_id.as_ref() != Some(&data.disposition_event_id) {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "bundle_review_recorded disposition {} does not match active disposition {:?}",
+                        data.disposition_event_id, checkpoint.review_disposition_event_id
+                    ),
+                ));
+            }
+            let round_i64 = i64::try_from(data.review_round).map_err(|_| {
+                projection_invariant(
+                    event.seq,
+                    "bundle_review_recorded review_round exceeds i64::MAX",
+                )
+            })?;
+            tx.execute(
+                "INSERT INTO bundle_review_verdicts (
+                    verdict_id, bundle_id, review_round, angle, reviewer_id,
+                    decision, notes, recorded_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    &data.verdict_id,
+                    &data.bundle_id,
+                    round_i64,
+                    &data.angle,
+                    data.reviewer_id.as_str(),
+                    data.decision.to_string(),
+                    data.notes.as_deref(),
+                    &ts_str,
+                ],
+            )?;
+            checkpoint.current_review_round = Some(
+                checkpoint
+                    .current_review_round
+                    .unwrap_or(1)
+                    .max(data.review_round),
+            );
+            let checkpoint_json = canonical_json_string(&checkpoint)?;
+            let b_rows = tx.execute(
+                "UPDATE bundles SET checkpoint_json = ?1, updated_at = ?2
+                 WHERE bundle_id = ?3 AND status = 'in_review'",
+                params![&checkpoint_json, &ts_str, &data.bundle_id],
+            )?;
+            expect_one_row(b_rows, event.seq, "bundle_review_recorded_bundle")?;
+        }
+        EventPayload::BundleReviewFinalized(data) => {
+            let valid_combo = (data.passed && data.target_status == BundleStatus::Completed)
+                || (!data.passed && data.target_status == BundleStatus::ReplanRequired);
+            if !valid_combo {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "bundle_review_finalized invalid (passed={}, target_status={})",
+                        data.passed, data.target_status
+                    ),
+                ));
+            }
+            let bundle = load_bundle(tx, &data.bundle_id)?;
+            if bundle.status != BundleStatus::InReview.as_str()
+                || bundle.active_claim_id.as_deref() != Some(data.bundle_claim_id.as_str())
+            {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "bundle_review_finalized requires in_review bundle {} with active claim {}",
+                        data.bundle_id, data.bundle_claim_id
+                    ),
+                ));
+            }
+            let mut checkpoint = decode_bundle_checkpoint(bundle.checkpoint_json.as_deref())?;
+            if checkpoint.review_disposition_event_id.as_ref() != Some(&data.disposition_event_id) {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "bundle_review_finalized disposition {} mismatches active disposition {:?}",
+                        data.disposition_event_id, checkpoint.review_disposition_event_id
+                    ),
+                ));
+            }
+            checkpoint.current_review_round = Some(data.review_round);
+            checkpoint.last_reason = Some(data.reason.clone());
+            if data.passed {
+                checkpoint.delivery_stage = Some(BundleDeliveryStage::ReviewedUnintegrated);
+                let checkpoint_json = canonical_json_string(&checkpoint)?;
+                let b_rows = tx.execute(
+                    "UPDATE bundles
+                     SET status = 'completed', checkpoint_json = ?1, updated_at = ?2
+                     WHERE bundle_id = ?3 AND status = 'in_review' AND active_claim_id = ?4",
+                    params![
+                        &checkpoint_json,
+                        &ts_str,
+                        &data.bundle_id,
+                        &data.bundle_claim_id
+                    ],
+                )?;
+                expect_one_row(b_rows, event.seq, "bundle_review_finalized_completed")?;
+            } else {
+                let checkpoint_json = canonical_json_string(&checkpoint)?;
+                let bc_rows = tx.execute(
+                    "UPDATE bundle_claims SET status = 'released', updated_at = ?1
+                     WHERE bundle_claim_id = ?2 AND bundle_id = ?3 AND status = 'active'",
+                    params![&ts_str, &data.bundle_claim_id, &data.bundle_id],
+                )?;
+                expect_one_row(bc_rows, event.seq, "bundle_review_finalized_replan_claim")?;
+                let b_rows = tx.execute(
+                    "UPDATE bundles
+                     SET status = 'replan_required', active_claim_id = NULL,
+                         checkpoint_json = ?1, updated_at = ?2
+                     WHERE bundle_id = ?3 AND status = 'in_review' AND active_claim_id = ?4",
+                    params![
+                        &checkpoint_json,
+                        &ts_str,
+                        &data.bundle_id,
+                        &data.bundle_claim_id
+                    ],
+                )?;
+                expect_one_row(b_rows, event.seq, "bundle_review_finalized_replan_bundle")?;
+                release_bundle_member_claims(
+                    tx,
+                    event.seq,
+                    &data.bundle_claim_id,
+                    &data.released_member_claim_ids,
+                    ClaimStatus::Released,
+                    &ts_str,
+                    false,
+                )?;
+            }
+        }
+        EventPayload::BundleCheckpointRecorded(data) => {
+            let bundle = load_bundle(tx, &data.bundle_id)?;
+            if bundle.status != BundleStatus::Completed.as_str() {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "bundle_checkpoint_recorded requires completed bundle {}, got {}",
+                        data.bundle_id, bundle.status
+                    ),
+                ));
+            }
+            let mut checkpoint = decode_bundle_checkpoint(bundle.checkpoint_json.as_deref())?;
+            if let Some(sha) = &data.commit_sha {
+                checkpoint.commit_sha = Some(sha.clone());
+            }
+            if let Some(url) = &data.pr_url {
+                checkpoint.pr_url = Some(url.clone());
+            }
+            if let Some(stage) = data.reconcile_stage {
+                checkpoint.delivery_stage = Some(stage);
+            }
+            checkpoint.checkpointed_at = Some(event.timestamp);
+            checkpoint.checkpointed_by = Some(event.actor.clone());
+            let checkpoint_json = canonical_json_string(&checkpoint)?;
+
+            if let Some(bc_id) = &data.completed_bundle_claim_id {
+                let bc_rows = tx.execute(
+                    "UPDATE bundle_claims SET status = 'completed', updated_at = ?1
+                     WHERE bundle_claim_id = ?2 AND bundle_id = ?3 AND status = 'active'",
+                    params![&ts_str, bc_id, &data.bundle_id],
+                )?;
+                expect_one_row(bc_rows, event.seq, "bundle_checkpoint_complete_claim")?;
+                release_bundle_member_claims(
+                    tx,
+                    event.seq,
+                    bc_id,
+                    &data.released_member_claim_ids,
+                    ClaimStatus::Released,
+                    &ts_str,
+                    true,
+                )?;
+                let b_rows = tx.execute(
+                    "UPDATE bundles
+                     SET active_claim_id = NULL, checkpoint_json = ?1, updated_at = ?2
+                     WHERE bundle_id = ?3 AND active_claim_id = ?4 AND status = 'completed'",
+                    params![&checkpoint_json, &ts_str, &data.bundle_id, bc_id],
+                )?;
+                expect_one_row(b_rows, event.seq, "bundle_checkpoint_merged_bundle")?;
+            } else {
+                let b_rows = tx.execute(
+                    "UPDATE bundles SET checkpoint_json = ?1, updated_at = ?2
+                     WHERE bundle_id = ?3 AND status = 'completed'",
+                    params![&checkpoint_json, &ts_str, &data.bundle_id],
+                )?;
+                expect_one_row(b_rows, event.seq, "bundle_checkpoint_recorded")?;
+            }
+        }
+        EventPayload::BundleSuperseded(data) => {
+            if data.bundle_id == data.replacement_bundle_id {
+                return Err(projection_invariant(
+                    event.seq,
+                    "bundle_superseded cannot target itself",
+                ));
+            }
+            if let Some(bc_id) = &data.released_bundle_claim_id {
+                let bc_rows = tx.execute(
+                    "UPDATE bundle_claims SET status = 'superseded', updated_at = ?1
+                     WHERE bundle_claim_id = ?2 AND bundle_id = ?3 AND status = 'active'",
+                    params![&ts_str, bc_id, &data.bundle_id],
+                )?;
+                expect_one_row(bc_rows, event.seq, "bundle_superseded_claim")?;
+            }
+            for cid in &data.released_member_claim_ids {
+                let c_rows = tx.execute(
+                    "UPDATE claims SET status = 'superseded', updated_at = ?1
+                     WHERE claim_id = ?2
+                       AND status = 'active'
+                       AND bundle_claim_id IN (
+                           SELECT bundle_claim_id FROM bundle_claims WHERE bundle_id = ?3
+                       )",
+                    params![&ts_str, cid.as_str(), &data.bundle_id],
+                )?;
+                expect_one_row(c_rows, event.seq, "bundle_superseded_member_claim")?;
+                tx.execute(
+                    "DELETE FROM conflict_locks WHERE claim_id = ?1",
+                    params![cid.as_str()],
+                )?;
+                restore_bundle_sibling_locks(tx, cid.as_str())?;
+                let t_rows = tx.execute(
+                    "UPDATE tasks
+                     SET active_claim_id = NULL,
+                         status = CASE
+                             WHEN status IN ('claimed', 'in_progress', 'needs_review') THEN 'ready'
+                             ELSE status
+                         END,
+                         updated_at = ?1
+                     WHERE active_claim_id = ?2",
+                    params![&ts_str, cid.as_str()],
+                )?;
+                expect_one_row(t_rows, event.seq, "bundle_superseded_member_task")?;
+            }
+            for tid in &data.reopened_task_ids {
+                let t_rows = tx.execute(
+                    "UPDATE tasks
+                     SET status = 'ready', active_claim_id = NULL, updated_at = ?1
+                     WHERE task_id = ?2
+                       AND status IN ('ready', 'needs_review')
+                       AND active_claim_id IS NULL",
+                    params![&ts_str, tid.as_str()],
+                )?;
+                expect_one_row(t_rows, event.seq, "bundle_superseded_reopen_task")?;
+            }
+            let b_rows = tx.execute(
+                "UPDATE bundles
+                 SET status = 'superseded',
+                     superseded_by = ?1,
+                     active_claim_id = NULL,
+                     updated_at = ?2
+                 WHERE bundle_id = ?3
+                   AND status NOT IN ('completed', 'superseded', 'withdrawn')",
+                params![&data.replacement_bundle_id, &ts_str, &data.bundle_id],
+            )?;
+            expect_one_row(b_rows, event.seq, "bundle_superseded_bundle")?;
+        }
+        EventPayload::BundleWithdrawn(data) => {
+            let bundle = load_bundle(tx, &data.bundle_id)?;
+            if bundle.status != BundleStatus::Planned.as_str()
+                || bundle.active_claim_id.is_some()
+                || bundle_has_claims_or_verdicts(tx, &data.bundle_id)?
+                || is_bundle_superseded_target(tx, &data.bundle_id)?
+            {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "bundle_withdrawn requires pristine unclaimed planned bundle {}",
+                        data.bundle_id
+                    ),
+                ));
+            }
+            let mut checkpoint = decode_bundle_checkpoint(bundle.checkpoint_json.as_deref())?;
+            checkpoint.last_reason = Some(data.reason.clone());
+            let checkpoint_json = canonical_json_string(&checkpoint)?;
+            let b_rows = tx.execute(
+                "UPDATE bundles
+                 SET status = 'withdrawn', checkpoint_json = ?1, updated_at = ?2
+                 WHERE bundle_id = ?3 AND status = 'planned' AND active_claim_id IS NULL",
+                params![&checkpoint_json, &ts_str, &data.bundle_id],
+            )?;
+            expect_one_row(b_rows, event.seq, "bundle_withdrawn")?;
+        }
     }
 
     upsert_meta(tx, "last_event_seq", &event.seq.to_string())?;
     upsert_meta(tx, "last_event_id", event.id.as_str())?;
+    Ok(())
+}
+
+fn projection_invariant(seq: u64, reason: impl Into<String>) -> StoreError {
+    StoreError::CorruptEventLog {
+        line: 0,
+        kind: EventLogCorruptionKind::ProjectionInvariant,
+        reason: format!("event seq {seq}: {}", reason.into()),
+    }
+}
+
+/// Transfer any shared intra-bundle file or conflict-group locks previously owned by
+/// `released_claim_id` to the first remaining active sibling claim in the same `bundle_claim_id`.
+///
+/// Guarantees zero lock-drop window while preserving deterministic canonical state under replay.
+fn restore_bundle_sibling_locks(
+    tx: &Transaction<'_>,
+    released_claim_id: &str,
+) -> Result<(), StoreError> {
+    let released: Option<(Option<String>, String, String)> = tx
+        .query_row(
+            "SELECT bundle_claim_id, conflict_files_json, conflict_groups_json
+             FROM claims WHERE claim_id = ?1",
+            params![released_claim_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((Some(bundle_claim_id), files_json, groups_json)) = released else {
+        return Ok(());
+    };
+
+    let files: Vec<String> = serde_json::from_str(&files_json)?;
+    let groups: Vec<String> = serde_json::from_str(&groups_json)?;
+    let mut keys: BTreeSet<String> = files.into_iter().collect();
+    for g in groups {
+        keys.insert(claims::encode_conflict_group_lock(&g));
+    }
+    if keys.is_empty() {
+        return Ok(());
+    }
+
+    let siblings: Vec<(String, String, String, BTreeSet<String>)> = {
+        let mut stmt = tx.prepare(
+            "SELECT claim_id, task_id, prd_id, conflict_files_json, conflict_groups_json
+             FROM claims
+             WHERE bundle_claim_id = ?1 AND status = 'active' AND claim_id != ?2
+             ORDER BY claim_id ASC",
+        )?;
+        let rows = stmt.query_map(params![&bundle_claim_id, released_claim_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (cid, tid, pid, f_json, g_json) = row?;
+            let s_files: Vec<String> = serde_json::from_str(&f_json)?;
+            let s_groups: Vec<String> = serde_json::from_str(&g_json)?;
+            let mut s_keys: BTreeSet<String> = s_files.into_iter().collect();
+            for g in s_groups {
+                s_keys.insert(claims::encode_conflict_group_lock(&g));
+            }
+            out.push((cid, tid, pid, s_keys));
+        }
+        out
+    };
+    if siblings.is_empty() {
+        return Ok(());
+    }
+
+    for key in keys {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT claim_id FROM conflict_locks WHERE file_path = ?1",
+                params![&key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            continue;
+        }
+        if let Some((sib_cid, sib_tid, sib_pid, _)) = siblings
+            .iter()
+            .find(|(_, _, _, s_keys)| s_keys.contains(&key))
+        {
+            tx.execute(
+                "INSERT INTO conflict_locks (file_path, claim_id, task_id, prd_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![&key, sib_cid, sib_tid, sib_pid],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn release_bundle_member_claims(
+    tx: &Transaction<'_>,
+    seq: u64,
+    bundle_claim_id: &str,
+    member_claim_ids: &[ClaimId],
+    target_claim_status: ClaimStatus,
+    ts_str: &str,
+    allow_needs_review_reset: bool,
+) -> Result<(), StoreError> {
+    let claim_status_str = target_claim_status.to_string();
+    for cid in member_claim_ids {
+        let c_rows = tx.execute(
+            "UPDATE claims SET status = ?1, updated_at = ?2
+             WHERE claim_id = ?3 AND bundle_claim_id = ?4 AND status = 'active'",
+            params![&claim_status_str, ts_str, cid.as_str(), bundle_claim_id],
+        )?;
+        expect_one_row(c_rows, seq, "bundle_release_member_claim")?;
+        tx.execute(
+            "DELETE FROM conflict_locks WHERE claim_id = ?1",
+            params![cid.as_str()],
+        )?;
+        restore_bundle_sibling_locks(tx, cid.as_str())?;
+        let t_rows = if allow_needs_review_reset {
+            tx.execute(
+                "UPDATE tasks
+                 SET active_claim_id = NULL,
+                     status = CASE
+                         WHEN status IN ('claimed', 'in_progress', 'needs_review') THEN 'ready'
+                         ELSE status
+                     END,
+                     updated_at = ?1
+                 WHERE active_claim_id = ?2",
+                params![ts_str, cid.as_str()],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE tasks
+                 SET active_claim_id = NULL, status = 'ready', updated_at = ?1
+                 WHERE active_claim_id = ?2 AND status IN ('claimed', 'in_progress')",
+                params![ts_str, cid.as_str()],
+            )?
+        };
+        expect_one_row(t_rows, seq, "bundle_release_member_task")?;
+    }
     Ok(())
 }
 
@@ -1897,6 +2761,379 @@ pub(crate) fn list_events_index(conn: &Connection) -> Result<Vec<EventIndexView>
     Ok(out)
 }
 
+pub(crate) fn decode_bundle_checkpoint(
+    raw: Option<&str>,
+) -> Result<BundleCheckpointState, StoreError> {
+    match raw {
+        Some(json) if !json.trim().is_empty() => Ok(serde_json::from_str(json)?),
+        _ => Ok(BundleCheckpointState::default()),
+    }
+}
+
+pub(crate) fn decode_bundle_review_policy(raw: &str) -> Result<BundleReviewPolicy, StoreError> {
+    Ok(serde_json::from_str(raw)?)
+}
+
+#[allow(clippy::type_complexity)]
+fn read_raw_bundle_row(
+    r: &Row<'_>,
+) -> rusqlite::Result<(
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    String,
+    String,
+)> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
+        r.get(8)?,
+        r.get(9)?,
+    ))
+}
+
+#[allow(clippy::type_complexity)]
+fn decode_bundle_row(
+    row: (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+        String,
+    ),
+) -> Result<BundleView, StoreError> {
+    Ok(BundleView {
+        bundle_id: row.0,
+        prd_id: PrdId::new(row.1)?,
+        coordinator: ActorId::new(row.2)?,
+        status: row.3,
+        superseded_by: row.4,
+        active_claim_id: row.5,
+        review_policy_json: row.6,
+        checkpoint_json: row.7,
+        created_at: Timestamp::parse_rfc3339_z(&row.8)?,
+        updated_at: Timestamp::parse_rfc3339_z(&row.9)?,
+    })
+}
+
+pub(crate) fn load_bundle(conn: &Connection, bundle_id: &str) -> Result<BundleView, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT bundle_id, prd_id, coordinator, status, superseded_by, active_claim_id,
+                    review_policy_json, checkpoint_json, created_at, updated_at
+             FROM bundles WHERE bundle_id = ?1",
+            params![bundle_id],
+            read_raw_bundle_row,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound {
+            kind: "Bundle",
+            id: bundle_id.to_owned(),
+        })?;
+    decode_bundle_row(row)
+}
+
+pub(crate) fn list_bundles_filtered(
+    conn: &Connection,
+    prd_id: Option<&PrdId>,
+    status: Option<&str>,
+) -> Result<Vec<BundleView>, StoreError> {
+    let all = list_bundles(conn)?;
+    Ok(all
+        .into_iter()
+        .filter(|b| prd_id.is_none_or(|p| &b.prd_id == p))
+        .filter(|b| status.is_none_or(|s| b.status == s))
+        .collect())
+}
+
+pub(crate) fn load_bundle_claim(
+    conn: &Connection,
+    bundle_claim_id: &str,
+) -> Result<BundleClaimView, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT bundle_claim_id, bundle_id, holder, status,
+                    claimed_at, lease_expires_at, max_expires_at, updated_at
+             FROM bundle_claims WHERE bundle_claim_id = ?1",
+            params![bundle_claim_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound {
+            kind: "BundleClaim",
+            id: bundle_claim_id.to_owned(),
+        })?;
+    Ok(BundleClaimView {
+        bundle_claim_id: row.0,
+        bundle_id: row.1,
+        holder: ActorId::new(row.2)?,
+        status: parse_claim_status(&row.3)?,
+        claimed_at: Timestamp::parse_rfc3339_z(&row.4)?,
+        lease_expires_at: Timestamp::parse_rfc3339_z(&row.5)?,
+        max_expires_at: Timestamp::parse_rfc3339_z(&row.6)?,
+        updated_at: Timestamp::parse_rfc3339_z(&row.7)?,
+    })
+}
+
+pub(crate) fn list_bundle_claims_for_bundle(
+    conn: &Connection,
+    bundle_id: &str,
+) -> Result<Vec<BundleClaimView>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT bundle_claim_id, bundle_id, holder, status,
+                claimed_at, lease_expires_at, max_expires_at, updated_at
+         FROM bundle_claims WHERE bundle_id = ?1 ORDER BY claimed_at ASC, bundle_claim_id ASC",
+    )?;
+    let rows = stmt.query_map(params![bundle_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (bcid, bid, holder, status, claimed_at, lease_exp, max_exp, updated_at) = row?;
+        out.push(BundleClaimView {
+            bundle_claim_id: bcid,
+            bundle_id: bid,
+            holder: ActorId::new(holder)?,
+            status: parse_claim_status(&status)?,
+            claimed_at: Timestamp::parse_rfc3339_z(&claimed_at)?,
+            lease_expires_at: Timestamp::parse_rfc3339_z(&lease_exp)?,
+            max_expires_at: Timestamp::parse_rfc3339_z(&max_exp)?,
+            updated_at: Timestamp::parse_rfc3339_z(&updated_at)?,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_bundle_members_for_bundle(
+    conn: &Connection,
+    bundle_id: &str,
+) -> Result<Vec<BundleMemberView>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT bundle_id, task_id, position
+         FROM bundle_members WHERE bundle_id = ?1 ORDER BY position ASC, task_id ASC",
+    )?;
+    let rows = stmt.query_map(params![bundle_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (bid, tid, pos) = row?;
+        out.push(BundleMemberView {
+            bundle_id: bid,
+            task_id: TaskId::new(tid)?,
+            position: decode_non_negative_u64(pos, "bundle_members.position")?,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_bundle_verdicts_for_bundle(
+    conn: &Connection,
+    bundle_id: &str,
+) -> Result<Vec<BundleReviewVerdictView>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT verdict_id, bundle_id, review_round, angle, reviewer_id, decision, notes, recorded_at
+         FROM bundle_review_verdicts
+         WHERE bundle_id = ?1
+         ORDER BY review_round ASC, recorded_at ASC, verdict_id ASC",
+    )?;
+    let rows = stmt.query_map(params![bundle_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, String>(7)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (vid, bid, round, angle, reviewer_id, decision, notes, recorded_at) = row?;
+        out.push(BundleReviewVerdictView {
+            verdict_id: vid,
+            bundle_id: bid,
+            review_round: decode_non_negative_u64(round, "bundle_review_verdicts.review_round")?,
+            angle,
+            reviewer_id: ActorId::new(reviewer_id)?,
+            decision,
+            notes,
+            recorded_at: Timestamp::parse_rfc3339_z(&recorded_at)?,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn find_blocking_bundle_for_task(
+    conn: &Connection,
+    task_id: &TaskId,
+    include_replan_required: bool,
+) -> Result<Option<(String, String)>, StoreError> {
+    let sql = if include_replan_required {
+        "SELECT b.bundle_id, b.status
+         FROM bundle_members bm
+         INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
+         WHERE bm.task_id = ?1
+           AND b.status NOT IN ('superseded', 'withdrawn')
+         ORDER BY b.created_at DESC, b.bundle_id ASC
+         LIMIT 1"
+    } else {
+        "SELECT b.bundle_id, b.status
+         FROM bundle_members bm
+         INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
+         WHERE bm.task_id = ?1
+           AND b.status IN ('planned', 'active', 'in_review')
+         ORDER BY b.created_at DESC, b.bundle_id ASC
+         LIMIT 1"
+    };
+    conn.query_row(sql, params![task_id.as_str()], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })
+    .optional()
+    .map_err(StoreError::from)
+}
+
+pub(crate) fn bundle_has_claims_or_verdicts(
+    conn: &Connection,
+    bundle_id: &str,
+) -> Result<bool, StoreError> {
+    let claim_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM bundle_claims WHERE bundle_id = ?1",
+        params![bundle_id],
+        |r| r.get(0),
+    )?;
+    if claim_count > 0 {
+        return Ok(true);
+    }
+    let verdict_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM bundle_review_verdicts WHERE bundle_id = ?1",
+        params![bundle_id],
+        |r| r.get(0),
+    )?;
+    Ok(verdict_count > 0)
+}
+
+pub(crate) fn is_bundle_superseded_target(
+    conn: &Connection,
+    bundle_id: &str,
+) -> Result<bool, StoreError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM bundles WHERE superseded_by = ?1",
+        params![bundle_id],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+pub(crate) fn list_active_claims_for_bundle_claim(
+    conn: &Connection,
+    bundle_claim_id: &str,
+) -> Result<Vec<ClaimView>, StoreError> {
+    let sql = format!(
+        "SELECT {CLAIM_SELECT_COLUMNS}
+         FROM claims
+         WHERE bundle_claim_id = ?1 AND status = 'active'
+         ORDER BY claim_id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![bundle_claim_id], read_raw_claim_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(decode_claim_row(row?)?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_active_claims_for_bundle(
+    conn: &Connection,
+    bundle_id: &str,
+) -> Result<Vec<ClaimView>, StoreError> {
+    let sql = format!(
+        "SELECT {CLAIM_SELECT_COLUMNS}
+         FROM claims
+         WHERE status = 'active'
+           AND bundle_claim_id IN (
+               SELECT bundle_claim_id FROM bundle_claims WHERE bundle_id = ?1
+           )
+         ORDER BY claim_id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![bundle_id], read_raw_claim_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(decode_claim_row(row?)?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn find_stale_active_bundle_claims(
+    conn: &Connection,
+    now: Timestamp,
+) -> Result<Vec<(BundleView, BundleClaimView)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT bc.bundle_claim_id, bc.bundle_id
+         FROM bundle_claims bc
+         INNER JOIN bundles b ON b.bundle_id = bc.bundle_id
+         WHERE bc.status = 'active'
+           AND b.active_claim_id = bc.bundle_claim_id
+           AND b.status IN ('active', 'in_review')
+         ORDER BY bc.bundle_claim_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (bc_id, bid) = row?;
+        let bc = load_bundle_claim(conn, &bc_id)?;
+        if bc.lease_expires_at <= now || bc.max_expires_at <= now {
+            let bundle = load_bundle(conn, &bid)?;
+            out.push((bundle, bc));
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn list_bundles(conn: &Connection) -> Result<Vec<BundleView>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT bundle_id, prd_id, coordinator, status, superseded_by, active_claim_id,
@@ -2233,8 +3470,10 @@ pub(crate) fn find_stale_active_claims(
                 c.conflict_groups_json, c.updated_at
          FROM claims c
          INNER JOIN tasks t ON t.task_id = c.task_id
+         LEFT JOIN bundle_claims bc ON bc.bundle_claim_id = c.bundle_claim_id
          WHERE c.status = 'active'
            AND t.status NOT IN ('accepted', 'done', 'closed')
+           AND (c.bundle_claim_id IS NULL OR bc.status != 'active')
          ORDER BY c.claim_id ASC",
     )?;
     let rows = stmt.query_map([], read_raw_claim_row)?;

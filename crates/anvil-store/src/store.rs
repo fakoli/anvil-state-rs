@@ -561,6 +561,17 @@ impl Store {
                 }
 
                 let task = projection::load_task(&tx, &input.task_id)?;
+                if let Some((bundle_id, bundle_status)) =
+                    projection::find_blocking_bundle_for_task(&tx, &input.task_id, false)?
+                {
+                    return Err(StoreError::BundleInvariant {
+                        code: "bundle_member_owned",
+                        reason: format!(
+                            "task {} is owned by bundle {bundle_id} (status={bundle_status}); delegates cannot independently claim bundle members",
+                            input.task_id
+                        ),
+                    });
+                }
                 if !matches!(
                     task.status,
                     TaskStatus::Ready
@@ -659,6 +670,13 @@ impl Store {
                     input.expected_generation,
                     input.session_id.as_deref(),
                 )?;
+                crate::bundles::verify_member_claim_coordinator_guard(
+                    conn,
+                    &claim,
+                    &input.actor,
+                    input.now,
+                    false,
+                )?;
                 if input.now >= claim.lease_expires_at || input.now >= claim.max_expires_at {
                     return Err(StoreError::ClaimExpired {
                         claim_id: claim.claim_id.to_string(),
@@ -724,6 +742,13 @@ impl Store {
                     &claim,
                     Some(input.generation),
                     input.session_id.as_deref(),
+                )?;
+                crate::bundles::verify_member_claim_coordinator_guard(
+                    conn,
+                    &claim,
+                    &input.actor,
+                    input.now,
+                    false,
                 )?;
                 if input.now >= claim.lease_expires_at || input.now >= claim.max_expires_at {
                     return Err(StoreError::ClaimExpired {
@@ -820,6 +845,13 @@ impl Store {
             input.expected_generation,
             input.session_id.as_deref(),
         )?;
+        crate::bundles::verify_member_claim_coordinator_guard(
+            conn,
+            &claim,
+            &input.actor,
+            input.now,
+            true,
+        )?;
         if input.now >= claim.lease_expires_at {
             return Err(StoreError::ClaimExpired {
                 claim_id: claim.claim_id.to_string(),
@@ -909,6 +941,9 @@ impl Store {
                     ));
                 }
                 let task = projection::load_task(conn, &claim.task_id)?;
+                crate::bundles::verify_member_claim_coordinator_guard(
+                    conn, &claim, &actor, now, true,
+                )?;
                 if task.status == TaskStatus::Accepted {
                     return Err(StoreError::Transition(
                         TransitionError::ClaimInvariantFailed {
@@ -945,7 +980,7 @@ impl Store {
         })
     }
 
-    fn reap_stale_claims_locked(
+    pub(crate) fn reap_stale_claims_locked(
         &self,
         lock: &SidecarLockGuard,
         conn: &mut Connection,
@@ -953,8 +988,10 @@ impl Store {
         now: Timestamp,
         log_noop: bool,
     ) -> Result<Vec<Event>, StoreError> {
+        let mut events =
+            crate::bundles::reap_stale_bundle_claims_locked(self, lock, conn, actor, now)?;
         let stale = projection::find_stale_active_claims(conn, now)?;
-        if stale.is_empty() {
+        if events.is_empty() && stale.is_empty() {
             if log_noop {
                 self.append_audit_locked(
                     lock,
@@ -972,7 +1009,7 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        let mut events = Vec::with_capacity(stale.len());
+        events.reserve(stale.len());
         for claim in stale {
             let reason = if now >= claim.max_expires_at {
                 format!(
@@ -1028,6 +1065,9 @@ impl Store {
                         expired_at: claim.lease_expires_at.to_rfc3339_z(),
                     });
                 }
+                crate::bundles::verify_member_claim_coordinator_guard(
+                    conn, &claim, &actor, now, false,
+                )?;
                 let ctx = projection::load_task_transition_context(conn, task_id)?;
                 validate_evidence_submission(&ctx, claim_id, &actor, &evidence, policy)?;
 
@@ -1805,6 +1845,18 @@ fn payload_target_id(payload: &EventPayload) -> String {
         EventPayload::VerificationRecorded(d) => d.task_id.to_string(),
         EventPayload::TaskReviewed(d) => d.task_id.to_string(),
         EventPayload::TaskCompleted(d) => d.task_id.to_string(),
+        EventPayload::BundleCreated(d) => d.bundle_id.clone(),
+        EventPayload::BundleClaimed(d) => d.bundle_id.clone(),
+        EventPayload::BundleProgressRecorded(d) => d.bundle_id.clone(),
+        EventPayload::BundleClaimRenewed(d) => d.bundle_id.clone(),
+        EventPayload::BundleClaimReleased(d) => d.bundle_id.clone(),
+        EventPayload::BundleClaimReaped(d) => d.bundle_id.clone(),
+        EventPayload::BundleCompleted(d) => d.bundle_id.clone(),
+        EventPayload::BundleReviewRecorded(d) => d.bundle_id.clone(),
+        EventPayload::BundleReviewFinalized(d) => d.bundle_id.clone(),
+        EventPayload::BundleCheckpointRecorded(d) => d.bundle_id.clone(),
+        EventPayload::BundleSuperseded(d) => d.bundle_id.clone(),
+        EventPayload::BundleWithdrawn(d) => d.bundle_id.clone(),
     }
 }
 
@@ -2282,7 +2334,7 @@ pub struct ReplayEquivalenceReport {
 /// SQLite connection (`R017`). Never creates files, acquires `state.lock`, or mutates `state.db`.
 pub struct ReadOnlyStore {
     state_dir: PathBuf,
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl std::fmt::Debug for ReadOnlyStore {

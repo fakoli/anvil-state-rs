@@ -263,6 +263,15 @@ pub enum StoreError {
         /// Specific integrity violation.
         reason: String,
     },
+
+    /// Coordinator execution bundle eligibility, deadlock, ownership, review, or replanning error.
+    #[error("bundle invariant failed ({code}): {reason}")]
+    BundleInvariant {
+        /// Machine-readable error code (e.g., `"bundle_dependency_cycle"`, `"bundle_not_pristine"`).
+        code: &'static str,
+        /// Actionable diagnostic detail.
+        reason: String,
+    },
 }
 
 impl StoreError {

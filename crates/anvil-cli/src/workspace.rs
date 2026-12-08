@@ -159,6 +159,7 @@ impl CliError {
             Self::Store(StoreError::AlreadyExists { .. }) => "already_exists",
             Self::Store(StoreError::ClaimExpired { .. }) => "claim_expired",
             Self::Store(StoreError::MaxClaimAgeExceeded { .. }) => "max_claim_age_exceeded",
+            Self::Store(StoreError::BundleInvariant { code, .. }) => code,
             Self::Store(_) => "store_error",
             Self::Core(_) => "core_error",
             Self::Canonical(_) => "canonical_json_error",
