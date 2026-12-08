@@ -16,7 +16,9 @@ chrono.workspace = true
 futures-core = "0.3"
 getrandom.workspace = true
 hex.workspace = true
+notify = "9.0"
 rusqlite.workspace = true
+rust-embed = { version = "8.14", features = ["debug-embed", "deterministic-timestamps"] }
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true

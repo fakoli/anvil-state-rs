@@ -339,10 +339,26 @@ pub async fn security_middleware(
     if let Err(api_err) = policy.check_request(req.method(), req.headers()) {
         return api_err.into_response();
     }
+    let path = req.uri().path();
+    let is_api_path = path == "/api" || path.starts_with("/api/");
     let mut resp = next.run(req).await;
-    // Preserve SSE Content-Type / cache headers while ensuring security headers are always set.
     let status = resp.status();
-    apply_security_headers(resp.headers_mut(), status);
+    if is_api_path || !resp.headers().contains_key(header::CONTENT_SECURITY_POLICY) {
+        apply_security_headers(resp.headers_mut(), status);
+    } else {
+        // Embedded Web UI responses carry their own strict self-only CSP and cache policy;
+        // still guarantee nosniff and Retry-After on 503.
+        resp.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            axum::http::HeaderValue::from_static("nosniff"),
+        );
+        if status == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+            resp.headers_mut().insert(
+                header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("1"),
+            );
+        }
+    }
     resp
 }
 

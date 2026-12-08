@@ -2681,7 +2681,7 @@ pub async fn scan_frontier(
     })
 }
 
-fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> FrontierRepoStateV2 {
+pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> FrontierRepoStateV2 {
     let unavailable = |size_bytes: Option<u64>| FrontierRepoStateV2 {
         repository_id: repo_id.to_owned(),
         available: false,
