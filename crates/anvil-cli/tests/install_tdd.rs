@@ -23,6 +23,7 @@ fn run_cli(home: &Path, cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -
         .args(args)
         .env("HOME", home)
         .env("USERPROFILE", home)
+        .env("PATH", "")
         .env_remove("ANVIL_ROOT")
         .env_remove("ANVIL_RS_STATE_DIR")
         .env_remove("ANVIL_MCP_PLANNING")
@@ -961,4 +962,585 @@ fn install_symlink_ancestor_guards_and_corrupt_manifest_fail_closed() {
     let _ = run_json_err(&home, &proj, &["install", "claude-code", "--write"], &[]);
     let _ = run_json_err(&home, &proj, &["install", "claude-code", "--rollback"], &[]);
     assert_eq!(fs::read_to_string(&log_path).unwrap(), "{corrupt json");
+}
+
+#[test]
+fn install_reinstall_preserves_shared_refs_and_blocks_conflicting_mode_switches() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let proj = tmp.path().join("project");
+    let plugin_dir = tmp.path().join("agy-plugin");
+    for d in [&home, &proj, &plugin_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(plugin_dir.join("plugin.json"), "{}\n").unwrap();
+
+    // 1. Re-installing `codex --no-instructions --write` while sharing `AGENTS.md` with `pi`
+    //    MUST NOT drop `AGENTS.md` from `codex`'s `InstallRecord.paths` or leak ghost refs!
+    let agents_path = proj.join("AGENTS.md");
+    fs::write(&agents_path, "# Team Guide\n\nKeep prose intact.\n").unwrap();
+    let _ = run_json_ok(&home, &proj, &["install", "pi", "--write"], &[]);
+    let _ = run_json_ok(&home, &proj, &["install", "codex", "--write"], &[]);
+    let _ = run_json_ok(
+        &home,
+        &proj,
+        &["install", "codex", "--no-instructions", "--write"],
+        &[],
+    );
+
+    let rb_codex = run_json_ok(&home, &proj, &["install", "codex", "--rollback"], &[]);
+    assert!(
+        rb_codex["restored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "kept (shared)"),
+        "codex rollback must still visit shared AGENTS.md and drop its ref: {rb_codex}"
+    );
+    let rb_pi = run_json_ok(&home, &proj, &["install", "pi", "--rollback"], &[]);
+    assert!(
+        rb_pi["restored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "stripped"),
+        "pi rollback must cleanly strip AGENTS.md with zero ghost refs: {rb_pi}"
+    );
+    assert_eq!(
+        fs::read_to_string(&agents_path).unwrap(),
+        "# Team Guide\n\nKeep prose intact.\n"
+    );
+
+    // 2. Switching between direct JSON and native modes without `--rollback` MUST fail closed!
+    // (a) `pi --package` -> standalone `pi`
+    let _ = run_json_ok(
+        &home,
+        &proj,
+        &[
+            "install",
+            "pi",
+            "--package",
+            "git:example.test/anvil-pi@v1",
+            "--write",
+        ],
+        &[],
+    );
+    let err_pi_switch = run_json_err(&home, &proj, &["install", "pi", "--write"], &[]);
+    assert!(
+        err_pi_switch["message"]
+            .as_str()
+            .unwrap()
+            .contains("--rollback"),
+        "expected mode-switch refusal mentioning --rollback, got {err_pi_switch}"
+    );
+
+    // (b) standalone `claude-code` -> `claude-code --native`
+    let _ = run_json_ok(&home, &proj, &["install", "claude-code", "--write"], &[]);
+    let err_claude_switch = run_json_err(
+        &home,
+        &proj,
+        &["install", "claude-code", "--native", "--write"],
+        &[],
+    );
+    assert!(
+        err_claude_switch["message"]
+            .as_str()
+            .unwrap()
+            .contains("--rollback")
+    );
+    let _ = run_json_ok(&home, &proj, &["install", "claude-code", "--rollback"], &[]);
+
+    // (c) standalone `antigravity` -> `antigravity --plugin-dir`
+    let _ = run_json_ok(&home, &proj, &["install", "antigravity", "--write"], &[]);
+    let err_agy_switch = run_json_err(
+        &home,
+        &proj,
+        &[
+            "install",
+            "antigravity",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--write",
+        ],
+        &[],
+    );
+    assert!(
+        err_agy_switch["message"]
+            .as_str()
+            .unwrap()
+            .contains("--rollback")
+    );
+    let _ = run_json_ok(&home, &proj, &["install", "antigravity", "--rollback"], &[]);
+}
+
+#[cfg(unix)]
+#[test]
+fn install_native_cli_failure_and_missing_binary_preserve_retryable_state() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let proj = tmp.path().join("project");
+    let fake_bin = tmp.path().join("fake-bin");
+    let plugin_dir = tmp.path().join("agy-plugin");
+    for d in [&home, &proj, &fake_bin, &plugin_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(plugin_dir.join("plugin.json"), "{}\n").unwrap();
+
+    let write_stub = |name: &str, body: &str| {
+        let p = fake_bin.join(name);
+        fs::write(&p, body).unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
+    };
+    write_stub(
+        "codex",
+        "#!/bin/sh\nif [ -n \"$FAIL_CLI\" ]; then echo 'codex boom sk-ant-api03-secretvalue1234567890' >&2; exit 1; fi\nexit 0\n",
+    );
+    write_stub(
+        "agy",
+        "#!/bin/sh\nif [ -n \"$FAIL_CLI\" ]; then echo 'agy boom' >&2; exit 1; fi\nexit 0\n",
+    );
+    write_stub(
+        "claude",
+        "#!/bin/sh\nif [ -n \"$FAIL_CLI\" ]; then echo 'claude boom' >&2; exit 1; fi\nexit 0\n",
+    );
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let custom_path = format!("{}:{orig_path}", fake_bin.display());
+
+    // 1. Failing native CLI on `--write` MUST fail closed (`ok: false`, non-zero exit),
+    //    redact secrets from error, AND keep pre-persisted manifest intact for rollback!
+    let write_err = run_json_err(
+        &home,
+        &proj,
+        &["install", "codex", "--write"],
+        &[("PATH", &custom_path), ("FAIL_CLI", "1")],
+    );
+    let msg = write_err["message"].as_str().unwrap();
+    assert!(msg.contains("--rollback"), "write_err={write_err}");
+    assert!(!msg.contains("sk-ant-api03-secretvalue1234567890"));
+    assert!(proj.join("AGENTS.md").is_file());
+
+    // 2. Rollback with missing `codex` on PATH strips `AGENTS.md` AND preserves install record for retry!
+    let rb_missing = run_json_ok(&home, &proj, &["install", "codex", "--rollback"], &[]);
+    assert_eq!(rb_missing["record_preserved"], true);
+    assert!(!proj.join("AGENTS.md").exists());
+
+    // 3. Rollback with failing `codex mcp remove` still preserves install record!
+    let rb_fail = run_json_ok(
+        &home,
+        &proj,
+        &["install", "codex", "--rollback"],
+        &[("PATH", &custom_path), ("FAIL_CLI", "1")],
+    );
+    assert_eq!(rb_fail["record_preserved"], true);
+
+    // 4. Retrying rollback once `codex` succeeds clears the install record cleanly!
+    let rb_ok = run_json_ok(
+        &home,
+        &proj,
+        &["install", "codex", "--rollback"],
+        &[("PATH", &custom_path)],
+    );
+    assert_eq!(rb_ok["record_preserved"], false);
+    let rb_noop = run_json_ok(
+        &home,
+        &proj,
+        &["install", "codex", "--rollback"],
+        &[("PATH", &custom_path)],
+    );
+    assert!(rb_noop["native"].as_array().unwrap().is_empty());
+
+    // 5. Same retryable preservation for `antigravity --plugin-dir` and `claude-code --native`!
+    let _ = run_json_ok(
+        &home,
+        &proj,
+        &[
+            "install",
+            "antigravity",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--write",
+        ],
+        &[("PATH", &custom_path)],
+    );
+    let agy_rb_fail = run_json_ok(
+        &home,
+        &proj,
+        &["install", "antigravity", "--rollback"],
+        &[("PATH", &custom_path), ("FAIL_CLI", "1")],
+    );
+    assert_eq!(agy_rb_fail["record_preserved"], true);
+    let agy_rb_ok = run_json_ok(
+        &home,
+        &proj,
+        &["install", "antigravity", "--rollback"],
+        &[("PATH", &custom_path)],
+    );
+    assert_eq!(agy_rb_ok["record_preserved"], false);
+
+    let _ = run_json_ok(
+        &home,
+        &proj,
+        &["install", "claude-code", "--native", "--write"],
+        &[("PATH", &custom_path)],
+    );
+    let claude_rb_fail = run_json_ok(
+        &home,
+        &proj,
+        &["install", "claude-code", "--rollback"],
+        &[("PATH", &custom_path), ("FAIL_CLI", "1")],
+    );
+    assert_eq!(claude_rb_fail["record_preserved"], true);
+    let claude_rb_ok = run_json_ok(
+        &home,
+        &proj,
+        &["install", "claude-code", "--rollback"],
+        &[("PATH", &custom_path)],
+    );
+    assert_eq!(claude_rb_ok["record_preserved"], false);
+}
+
+#[test]
+fn install_rollback_skips_unmergeable_table_and_rejects_tampered_manifest_and_edge_paths() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let proj = tmp.path().join("project");
+    let other_dir = tmp.path().join("other");
+    for d in [&home, &proj, &other_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    // 1. Unmergeable JSON table (`"mcpServers": []` / `"broken"`) during rollback MUST return
+    //    `action: "skipped"`, leave live file byte-identical, and preserve `.anvil-bak`!
+    let mcp_path = proj.join(".mcp.json");
+    fs::write(&mcp_path, "{\n  \"mcpServers\": {}\n}\n").unwrap();
+    let _ = run_json_ok(
+        &home,
+        &proj,
+        &["install", "claude-code", "--write", "--no-instructions"],
+        &[],
+    );
+    let unmergeable = "{\"mcpServers\": [\"user-edited-non-object\"], \"keep\": 1}\n";
+    fs::write(&mcp_path, unmergeable).unwrap();
+    let rb_skip = run_json_ok(&home, &proj, &["install", "claude-code", "--rollback"], &[]);
+    assert_eq!(rb_skip["restored"][0]["action"], "skipped");
+    assert_eq!(
+        fs::read_to_string(&mcp_path).unwrap(),
+        unmergeable,
+        "unmergeable table rollback must NOT rewrite user's file"
+    );
+    assert!(
+        proj.join(".mcp.json.anvil-bak").is_file(),
+        "unmergeable table rollback must preserve backup"
+    );
+    fs::remove_file(proj.join(".mcp.json.anvil-bak")).unwrap();
+    fs::remove_file(&mcp_path).unwrap();
+
+    // 2. Non-regular `--binary` (`/dev/null`) & dangling-symlink `--root` MUST fail closed!
+    #[cfg(unix)]
+    {
+        let _ = run_json_err(
+            &home,
+            &proj,
+            &["mcp-config", "codex", "--binary", "/dev/null"],
+            &[],
+        );
+        let dangling_root = tmp.path().join("dangling-root");
+        std::os::unix::fs::symlink(tmp.path().join("does-not-exist"), &dangling_root).unwrap();
+        let _ = run_json_err(
+            &home,
+            &proj,
+            &[
+                "mcp-config",
+                "codex",
+                "--root",
+                dangling_root.to_str().unwrap(),
+            ],
+            &[],
+        );
+    }
+
+    // 3. Tampered `install-log.json` defenses:
+    let canon_proj = fs::canonicalize(&proj).unwrap();
+    let canon_other = fs::canonicalize(&other_dir).unwrap();
+    let log_path = home.join(".anvil/install-log.json");
+    fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(proj.join("src")).unwrap();
+    let victim = canon_proj.join("src/victim.rs");
+    fs::write(&victim, "pub fn do_not_delete() {}\n").unwrap();
+    let mcp_canon = canon_proj.join(".mcp.json");
+    fs::write(&mcp_canon, "{}\n").unwrap();
+    let key = format!("{}::claude-code", canon_proj.display());
+
+    // (a) Tampered `backup` pointing to unrelated regular file `src/victim.rs` -> REFUSED!
+    let tampered_bak = json!({
+        "schema_version": 1,
+        "installs": {
+            &key: {
+                "target": "claude-code",
+                "project_root": canon_proj.display().to_string(),
+                "installed_at": "2026-12-08T00:00:00Z",
+                "paths": [mcp_canon.display().to_string()],
+                "native_mode": null,
+                "native_package": null,
+                "native_cwd": null
+            }
+        },
+        "paths": {
+            mcp_canon.display().to_string(): {
+                "created": false,
+                "backup": victim.display().to_string(),
+                "kind": "config",
+                "scope": "project",
+                "target_client": "claude-code",
+                "entry": null,
+                "refs": [&key]
+            }
+        }
+    });
+    fs::write(
+        &log_path,
+        serde_json::to_string_pretty(&tampered_bak).unwrap(),
+    )
+    .unwrap();
+    let _ = run_json_err(&home, &proj, &["install", "claude-code", "--rollback"], &[]);
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        "pub fn do_not_delete() {}\n",
+        "tampered backup victim file must never be deleted or modified"
+    );
+
+    // (b) Tampered `paths` pointing to non-Anvil file `src/victim.rs` -> REFUSED!
+    let tampered_target = json!({
+        "schema_version": 1,
+        "installs": {
+            &key: {
+                "target": "claude-code",
+                "project_root": canon_proj.display().to_string(),
+                "installed_at": "2026-12-08T00:00:00Z",
+                "paths": [victim.display().to_string()],
+                "native_mode": null,
+                "native_package": null,
+                "native_cwd": null
+            }
+        },
+        "paths": {
+            victim.display().to_string(): {
+                "created": true,
+                "backup": null,
+                "kind": "config",
+                "scope": "project",
+                "target_client": "claude-code",
+                "entry": null,
+                "refs": [&key]
+            }
+        }
+    });
+    fs::write(
+        &log_path,
+        serde_json::to_string_pretty(&tampered_target).unwrap(),
+    )
+    .unwrap();
+    let _ = run_json_err(&home, &proj, &["install", "claude-code", "--rollback"], &[]);
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        "pub fn do_not_delete() {}\n"
+    );
+
+    // (c) Tampered `native_package: "--evil"` & tampered `native_cwd` -> REFUSED!
+    let pi_key = format!("{}::pi", canon_proj.display());
+    let tampered_pi_pkg = json!({
+        "schema_version": 1,
+        "installs": {
+            &pi_key: {
+                "target": "pi",
+                "project_root": canon_proj.display().to_string(),
+                "installed_at": "2026-12-08T00:00:00Z",
+                "paths": [],
+                "native_mode": "pi",
+                "native_package": "--evil-flag",
+                "native_cwd": canon_proj.display().to_string()
+            }
+        },
+        "paths": {}
+    });
+    fs::write(
+        &log_path,
+        serde_json::to_string_pretty(&tampered_pi_pkg).unwrap(),
+    )
+    .unwrap();
+    let _ = run_json_err(&home, &proj, &["install", "pi", "--rollback"], &[]);
+
+    let tampered_pi_cwd = json!({
+        "schema_version": 1,
+        "installs": {
+            &pi_key: {
+                "target": "pi",
+                "project_root": canon_proj.display().to_string(),
+                "installed_at": "2026-12-08T00:00:00Z",
+                "paths": [],
+                "native_mode": "pi",
+                "native_package": "git:example.test/anvil-pi@v1",
+                "native_cwd": canon_other.display().to_string()
+            }
+        },
+        "paths": {}
+    });
+    fs::write(
+        &log_path,
+        serde_json::to_string_pretty(&tampered_pi_cwd).unwrap(),
+    )
+    .unwrap();
+    let _ = run_json_err(&home, &proj, &["install", "pi", "--rollback"], &[]);
+
+    // (d) Duplicate keys in `install-log.json` -> REFUSED via `StrictUniqueJson`!
+    fs::write(
+        &log_path,
+        r#"{"schema_version": 1, "installs": {}, "installs": {}, "paths": {}}"#,
+    )
+    .unwrap();
+    let _ = run_json_err(&home, &proj, &["install", "claude-code", "--write"], &[]);
+    let _ = run_json_err(&home, &proj, &["install", "claude-code", "--rollback"], &[]);
+
+    // (e) Duplicate keys in `.pi/settings.json` treated as unverifiable (record preserved!)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fake_bin = tmp.path().join("dup-pi-bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let pi_stub = fake_bin.join("pi");
+        fs::write(&pi_stub, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&pi_stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&pi_stub, perms).unwrap();
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let custom_path = format!("{}:{orig_path}", fake_bin.display());
+
+        let valid_pi_manifest = json!({
+            "schema_version": 1,
+            "installs": {
+                &pi_key: {
+                    "target": "pi",
+                    "project_root": canon_proj.display().to_string(),
+                    "installed_at": "2026-12-08T00:00:00Z",
+                    "paths": [],
+                    "native_mode": "pi",
+                    "native_package": "git:example.test/anvil-pi@v1",
+                    "native_cwd": canon_proj.display().to_string()
+                }
+            },
+            "paths": {}
+        });
+        fs::write(
+            &log_path,
+            serde_json::to_string_pretty(&valid_pi_manifest).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(proj.join(".pi")).unwrap();
+        fs::write(
+            proj.join(".pi/settings.json"),
+            r#"{"packages": ["git:example.test/anvil-pi@v1"], "packages": []}"#,
+        )
+        .unwrap();
+
+        let rb_dup_settings = run_json_ok(
+            &home,
+            &proj,
+            &["install", "pi", "--rollback"],
+            &[("PATH", &custom_path)],
+        );
+        assert_eq!(
+            rb_dup_settings["record_preserved"], true,
+            "duplicate-key .pi/settings.json must fail closed as unverifiable and preserve install record"
+        );
+    }
+}
+
+#[test]
+fn install_concurrent_writes_serialize_cleanly_under_install_lock() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let projects: Vec<PathBuf> = (0..4)
+        .map(|i| {
+            let p = tmp.path().join(format!("proj-{i}"));
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("AGENTS.md"), format!("# Project {i}\n")).unwrap();
+            p
+        })
+        .collect();
+
+    // Launch 4 concurrent `install antigravity --write` sharing `~/.gemini/config/mcp_config.json`
+    // and `~/.anvil/install-log.json` under the sidecar lock.
+    let handles: Vec<_> = projects
+        .iter()
+        .cloned()
+        .map(|p| {
+            let h = home.clone();
+            std::thread::spawn(move || {
+                run_json_ok(&h, &p, &["install", "antigravity", "--write"], &[])
+            })
+        })
+        .collect();
+    for handle in handles {
+        let res = handle.join().unwrap();
+        assert_eq!(res["write"], true);
+        assert_eq!(res["tool_count"], 39);
+    }
+
+    // Verify manifest recorded all 4 installs & all 4 refs on shared `~/.gemini/config/mcp_config.json`
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".anvil/install-log.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["installs"].as_object().unwrap().len(), 4);
+    let agy_cfg = fs::canonicalize(&home)
+        .unwrap()
+        .join(".gemini/config/mcp_config.json");
+    assert_eq!(
+        manifest["paths"][agy_cfg.display().to_string()]["refs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    // Concurrent `codex` + `pi` sharing one project's `AGENTS.md`
+    let shared_proj = tmp.path().join("shared-proj");
+    fs::create_dir_all(&shared_proj).unwrap();
+    fs::write(shared_proj.join("AGENTS.md"), "# Shared Prose\n").unwrap();
+    let h1 = {
+        let h = home.clone();
+        let p = shared_proj.clone();
+        std::thread::spawn(move || run_json_ok(&h, &p, &["install", "pi", "--write"], &[]))
+    };
+    let h2 = {
+        let h = home.clone();
+        let p = shared_proj.clone();
+        std::thread::spawn(move || run_json_ok(&h, &p, &["install", "codex", "--write"], &[]))
+    };
+    let _ = h1.join().unwrap();
+    let _ = h2.join().unwrap();
+    let agents_text = fs::read_to_string(shared_proj.join("AGENTS.md")).unwrap();
+    assert_eq!(agents_text.matches(BEGIN_MARKER).count(), 1);
+    assert_eq!(agents_text.matches(END_MARKER).count(), 1);
+    assert!(agents_text.contains("# Shared Prose"));
+
+    // Clean full rollback across all 4 Antigravity projects removes shared `mcp_config.json` only on #4!
+    for (idx, p) in projects.iter().enumerate() {
+        let _ = run_json_ok(&home, p, &["install", "antigravity", "--rollback"], &[]);
+        if idx < 3 {
+            assert!(agy_cfg.is_file());
+        } else {
+            assert!(!agy_cfg.exists());
+        }
+        assert_eq!(
+            fs::read_to_string(p.join("AGENTS.md")).unwrap(),
+            format!("# Project {idx}\n")
+        );
+    }
 }
