@@ -1,5 +1,5 @@
-//! Built-in `rmcp 3.12` stdio MCP server scaffold and dynamic `39`-vs-`27`
-//! [`ToolRouter`] surface gating for Anvil State-RS (`R018`, `OQ002`).
+//! Built-in `rmcp 3.12` stdio MCP server, dynamic `39`-vs-`27` [`ToolRouter`]
+//! surface gating (`R018`, `OQ002`), and 1:1 CLI-parity handlers (`T014.2`).
 //!
 //! # Tool Surface Gating (`OQ002`)
 //!
@@ -20,11 +20,15 @@
 //!      `antigravity`) -> `39` tools; non-deferred or unknown harnesses (`codex`,
 //!      `pi`, unset) default to the lean `27`-tool execution surface.
 
+pub mod tools;
+
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use anvil_core::{contains_secret_literal, redact_json_value, redact_text};
+use anvil_core::{Timestamp, contains_secret_literal, redact_json_value, redact_text};
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig, Tool};
 use rmcp::service::RoleServer;
 use rmcp::transport::IntoTransport;
@@ -32,6 +36,18 @@ use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
+
+use crate::tools::{
+    ApplyReviewDecisionParams, BundleIdParams, BundleReasonParams, CheckConflictsParams,
+    CheckpointBundleParams, ClaimBundleParams, ClaimTaskParams, CreateBundleParams,
+    DescribeSurfaceParams, EditDependenciesParams, FinalizeBundleReviewParams,
+    GenerateWorkPacketParams, GetNextTaskParams, GetTaskParams, InitProjectParams, ListTasksParams,
+    PlanTasksParams, PrdFileParams, ProjectScopeParams, RecordBundleReviewParams,
+    ReleaseTaskParams, RenewClaimParams, ReviewPrdParams, ReviewTasksParams, ScoreTasksParams,
+    SubmitBundleProgressParams, SubmitCompletionEvidenceParams, SubmitProgressParams,
+    SupersedeBundleParams, TaskReadParams, ToolError, UpdateTaskStatusParams, err_result,
+    finish_result,
+};
 
 /// Number of always-on execution MCP tools.
 pub const EXECUTION_TOOL_COUNT: usize = 27;
@@ -51,6 +67,33 @@ pub const HARNESS_ENV_VAR: &str = "ANVIL_HARNESS";
 
 /// Maximum byte length permitted for a custom harness identifier.
 pub const MAX_HARNESS_NAME_BYTES: usize = 64;
+
+const SNAPSHOT_ENV_KEYS: &[&str] = &[
+    PLANNING_ENV_VAR,
+    HARNESS_ENV_VAR,
+    "ANVIL_ACTOR",
+    "ANVIL_GATE_ACTOR",
+    "ANVIL_PRD",
+    "ANVIL_ROOT",
+    "ANVIL_RS_STATE_DIR",
+    "ANVIL_STATE_LAYOUT",
+    "ANVIL_SESSION_ID",
+    "ANVIL_SESSION_TAG",
+    "CLAUDE_CODE",
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "ANTIGRAVITY",
+    "ANTIGRAVITY_SESSION_ID",
+    "AGY",
+    "AGY_SESSION_ID",
+    "CODEX_CLI",
+    "CODEX_SESSION_ID",
+    "PI_CODING_AGENT",
+    "PI_SESSION_ID",
+    "HOME",
+    "USERPROFILE",
+    "USER",
+];
 
 /// Sorted manifest of the `27` steady-state execution MCP tools.
 pub const EXECUTION_TOOL_NAMES: [&str; EXECUTION_TOOL_COUNT] = [
@@ -277,6 +320,46 @@ pub struct McpServerConfig {
     pub actor: Option<String>,
 }
 
+#[derive(Clone)]
+pub(crate) enum EnvLookup {
+    Process,
+    Snapshot(BTreeMap<String, String>),
+}
+
+impl EnvLookup {
+    fn from_fn<F>(env_get: &F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut map = BTreeMap::new();
+        for key in SNAPSHOT_ENV_KEYS {
+            if let Some(val) = env_get(key) {
+                map.insert((*key).to_owned(), val);
+            }
+        }
+        Self::Snapshot(map)
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<String> {
+        match self {
+            Self::Process => std::env::var(key).ok(),
+            Self::Snapshot(map) => map.get(key).cloned(),
+        }
+    }
+}
+
+impl fmt::Debug for EnvLookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Process => f.write_str("EnvLookup::Process"),
+            Self::Snapshot(map) => f
+                .debug_struct("EnvLookup::Snapshot")
+                .field("keys", &map.keys().collect::<Vec<_>>())
+                .finish(),
+        }
+    }
+}
+
 /// Parse an optional environment value as a truthy/falsy boolean toggle.
 ///
 /// - `None` / empty / whitespace-only -> `None` (unset)
@@ -467,6 +550,7 @@ pub struct AnvilMcpServer {
     tool_router: ToolRouter<Self>,
     config: McpServerConfig,
     resolution: SurfaceResolution,
+    env: EnvLookup,
 }
 
 impl AnvilMcpServer {
@@ -474,7 +558,14 @@ impl AnvilMcpServer {
     /// resolve deferred-loading vs. lean `27`-tool `ToolRouter` gating.
     #[must_use]
     pub fn new(config: McpServerConfig) -> Self {
-        Self::new_with_env(config, |key| std::env::var(key).ok())
+        let resolution = resolve_surface(&config);
+        let tool_router = Self::build_tool_router(resolution.mode);
+        Self {
+            tool_router,
+            config,
+            resolution,
+            env: EnvLookup::Process,
+        }
     }
 
     /// Construct a new MCP server with an injected environment lookup closure
@@ -484,12 +575,14 @@ impl AnvilMcpServer {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let resolution = resolve_surface_with_env(&config, env_get);
+        let env = EnvLookup::from_fn(&env_get);
+        let resolution = resolve_surface_with_env(&config, &env_get);
         let tool_router = Self::build_tool_router(resolution.mode);
         Self {
             tool_router,
             config,
             resolution,
+            env,
         }
     }
 
@@ -517,6 +610,10 @@ impl AnvilMcpServer {
     #[must_use]
     pub fn surface_resolution(&self) -> &SurfaceResolution {
         &self.resolution
+    }
+
+    pub(crate) fn env_lookup(&self) -> &EnvLookup {
+        &self.env
     }
 
     /// Return a reference to the underlying `rmcp` [`ToolRouter`].
@@ -569,19 +666,22 @@ impl AnvilMcpServer {
         Ok(())
     }
 
-    fn scaffold_handler_response(&self, tool_name: &'static str) -> CallToolResult {
-        let payload = redact_json_value(&json!({
-            "ok": false,
-            "tool": tool_name,
-            "surface": classify_tool(tool_name),
-            "error": {
-                "code": "handler_not_wired",
-                "message": format!(
-                    "MCP tool `{tool_name}` is registered in anvil-mcp scaffold; domain/store handler wiring lands in T014.2."
-                ),
-            }
-        }));
-        CallToolResult::structured_error(payload)
+    async fn run_blocking<F>(&self, command: &'static str, f: F) -> CallToolResult
+    where
+        F: FnOnce(Self, Timestamp) -> Result<Value, ToolError> + Send + 'static,
+    {
+        let server = self.clone();
+        let now = Timestamp::now();
+        match tokio::task::spawn_blocking(move || f(server, now)).await {
+            Ok(outcome) => finish_result(command, outcome),
+            Err(join_err) => err_result(
+                command,
+                ToolError::InvalidInput(format!(
+                    "MCP blocking worker failed: {}",
+                    redact_text(&join_err.to_string())
+                )),
+            ),
+        }
     }
 
     fn describe_surface_payload(&self) -> Value {
@@ -614,8 +714,14 @@ impl AnvilMcpServer {
         description = "Read high-level Anvil project status, task counts, and active claims.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn get_project_status(&self) -> CallToolResult {
-        self.scaffold_handler_response("get_project_status")
+    async fn get_project_status(
+        &self,
+        Parameters(params): Parameters<ProjectScopeParams>,
+    ) -> CallToolResult {
+        self.run_blocking("get_project_status", move |server, _| {
+            tools::handle_get_project_status(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -623,17 +729,26 @@ impl AnvilMcpServer {
         description = "Read a per-PRD project status rollup and readiness summary.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn get_project_summary(&self) -> CallToolResult {
-        self.scaffold_handler_response("get_project_summary")
+    async fn get_project_summary(
+        &self,
+        Parameters(params): Parameters<ProjectScopeParams>,
+    ) -> CallToolResult {
+        self.run_blocking("get_project_summary", move |server, _| {
+            tools::handle_get_project_summary(&server, params)
+        })
+        .await
     }
 
     #[tool(
         name = "list_tasks",
-        description = "List tasks filtered by status, PRD partition, or priority.",
+        description = "List tasks filtered by status, PRD partition, open flag, or compact limit.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn list_tasks(&self) -> CallToolResult {
-        self.scaffold_handler_response("list_tasks")
+    async fn list_tasks(&self, Parameters(params): Parameters<ListTasksParams>) -> CallToolResult {
+        self.run_blocking("list_tasks", move |server, _| {
+            tools::handle_list_tasks(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -641,8 +756,11 @@ impl AnvilMcpServer {
         description = "Inspect full details, scores, dependencies, and active claim for one task.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn get_task(&self) -> CallToolResult {
-        self.scaffold_handler_response("get_task")
+    async fn get_task(&self, Parameters(params): Parameters<GetTaskParams>) -> CallToolResult {
+        self.run_blocking("get_task", move |server, _| {
+            tools::handle_get_task(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -650,47 +768,68 @@ impl AnvilMcpServer {
         description = "Select the next ready task respecting dependencies, risk ceiling, and conflict groups.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn get_next_task(&self) -> CallToolResult {
-        self.scaffold_handler_response("get_next_task")
+    async fn get_next_task(
+        &self,
+        Parameters(params): Parameters<GetNextTaskParams>,
+    ) -> CallToolResult {
+        self.run_blocking("get_next_task", move |server, now| {
+            tools::handle_get_next_task(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
         name = "claim_task",
-        description = "Acquire an exclusive lease and optional isolated worktree for a ready task.",
+        description = "Acquire an exclusive lease for a ready task while capturing harness/session/worktree metadata.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
             open_world_hint = false
         )
     )]
-    async fn claim_task(&self) -> CallToolResult {
-        self.scaffold_handler_response("claim_task")
+    async fn claim_task(&self, Parameters(params): Parameters<ClaimTaskParams>) -> CallToolResult {
+        self.run_blocking("claim_task", move |server, now| {
+            tools::handle_claim_task(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
         name = "release_task",
-        description = "Release an active task or bundle claim lease.",
+        description = "Release an active task claim lease and free its conflict locks.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
             open_world_hint = false
         )
     )]
-    async fn release_task(&self) -> CallToolResult {
-        self.scaffold_handler_response("release_task")
+    async fn release_task(
+        &self,
+        Parameters(params): Parameters<ReleaseTaskParams>,
+    ) -> CallToolResult {
+        self.run_blocking("release_task", move |server, now| {
+            tools::handle_release_task(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
         name = "renew_claim",
-        description = "Renew an active task or bundle claim lease when progress is attested.",
+        description = "Renew an active task claim lease when file progress or attestation is present.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
             open_world_hint = false
         )
     )]
-    async fn renew_claim(&self) -> CallToolResult {
-        self.scaffold_handler_response("renew_claim")
+    async fn renew_claim(
+        &self,
+        Parameters(params): Parameters<RenewClaimParams>,
+    ) -> CallToolResult {
+        self.run_blocking("renew_claim", move |server, now| {
+            tools::handle_renew_claim(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -698,8 +837,14 @@ impl AnvilMcpServer {
         description = "Render the self-contained work packet for a claimed or ready task.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn generate_work_packet(&self) -> CallToolResult {
-        self.scaffold_handler_response("generate_work_packet")
+    async fn generate_work_packet(
+        &self,
+        Parameters(params): Parameters<GenerateWorkPacketParams>,
+    ) -> CallToolResult {
+        self.run_blocking("generate_work_packet", move |server, _| {
+            tools::handle_generate_work_packet(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -707,8 +852,14 @@ impl AnvilMcpServer {
         description = "Read lossless claim and evidence attempt history for a task.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn get_attempt_view(&self) -> CallToolResult {
-        self.scaffold_handler_response("get_attempt_view")
+    async fn get_attempt_view(
+        &self,
+        Parameters(params): Parameters<TaskReadParams>,
+    ) -> CallToolResult {
+        self.run_blocking("get_attempt_view", move |server, now| {
+            tools::handle_get_attempt_view(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -716,34 +867,52 @@ impl AnvilMcpServer {
         description = "Run read-only advisory evidence-gate preflight checks for a task.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn read_evidence_preflight(&self) -> CallToolResult {
-        self.scaffold_handler_response("read_evidence_preflight")
+    async fn read_evidence_preflight(
+        &self,
+        Parameters(params): Parameters<TaskReadParams>,
+    ) -> CallToolResult {
+        self.run_blocking("read_evidence_preflight", move |server, now| {
+            tools::handle_read_evidence_preflight(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
         name = "submit_progress",
-        description = "Record a structured progress checkpoint or attestation against an active claim.",
+        description = "Record a structured progress checkpoint or generation-bound attestation against an active claim.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
             open_world_hint = false
         )
     )]
-    async fn submit_progress(&self) -> CallToolResult {
-        self.scaffold_handler_response("submit_progress")
+    async fn submit_progress(
+        &self,
+        Parameters(params): Parameters<SubmitProgressParams>,
+    ) -> CallToolResult {
+        self.run_blocking("submit_progress", move |server, now| {
+            tools::handle_submit_progress(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
         name = "submit_completion_evidence",
-        description = "Submit verification commands, changed files, and proofs with advisory gate verdict.",
+        description = "Execute verification commands, persist lossless attempts, and submit completion evidence with structured advisory gate diagnostics.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
             open_world_hint = false
         )
     )]
-    async fn submit_completion_evidence(&self) -> CallToolResult {
-        self.scaffold_handler_response("submit_completion_evidence")
+    async fn submit_completion_evidence(
+        &self,
+        Parameters(params): Parameters<SubmitCompletionEvidenceParams>,
+    ) -> CallToolResult {
+        self.run_blocking("submit_completion_evidence", move |server, now| {
+            tools::handle_submit_completion_evidence(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -755,8 +924,14 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    async fn update_task_status(&self) -> CallToolResult {
-        self.scaffold_handler_response("update_task_status")
+    async fn update_task_status(
+        &self,
+        Parameters(params): Parameters<UpdateTaskStatusParams>,
+    ) -> CallToolResult {
+        self.run_blocking("update_task_status", move |server, now| {
+            tools::handle_update_task_status(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -764,8 +939,14 @@ impl AnvilMcpServer {
         description = "Inspect active file locks, conflict groups, and sibling claim overlap.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn check_conflicts(&self) -> CallToolResult {
-        self.scaffold_handler_response("check_conflicts")
+    async fn check_conflicts(
+        &self,
+        Parameters(params): Parameters<CheckConflictsParams>,
+    ) -> CallToolResult {
+        self.run_blocking("check_conflicts", move |server, now| {
+            tools::handle_check_conflicts(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -773,8 +954,14 @@ impl AnvilMcpServer {
         description = "Inspect the task dependency DAG and blocked/ready frontier.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn get_dependency_graph(&self) -> CallToolResult {
-        self.scaffold_handler_response("get_dependency_graph")
+    async fn get_dependency_graph(
+        &self,
+        Parameters(params): Parameters<ProjectScopeParams>,
+    ) -> CallToolResult {
+        self.run_blocking("get_dependency_graph", move |server, _| {
+            tools::handle_get_dependency_graph(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -782,8 +969,14 @@ impl AnvilMcpServer {
         description = "List execution bundles and their current coordination states.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn list_bundles(&self) -> CallToolResult {
-        self.scaffold_handler_response("list_bundles")
+    async fn list_bundles(
+        &self,
+        Parameters(params): Parameters<ProjectScopeParams>,
+    ) -> CallToolResult {
+        self.run_blocking("list_bundles", move |server, _| {
+            tools::handle_list_bundles(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -791,8 +984,11 @@ impl AnvilMcpServer {
         description = "Inspect a single execution bundle, its member tasks, and stage plan.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn get_bundle(&self) -> CallToolResult {
-        self.scaffold_handler_response("get_bundle")
+    async fn get_bundle(&self, Parameters(params): Parameters<BundleIdParams>) -> CallToolResult {
+        self.run_blocking("get_bundle", move |server, _| {
+            tools::handle_get_bundle(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -804,8 +1000,14 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    async fn claim_bundle(&self) -> CallToolResult {
-        self.scaffold_handler_response("claim_bundle")
+    async fn claim_bundle(
+        &self,
+        Parameters(_params): Parameters<ClaimBundleParams>,
+    ) -> CallToolResult {
+        finish_result(
+            "claim_bundle",
+            tools::handle_bundle_mutation_unwired("claim_bundle"),
+        )
     }
 
     #[tool(
@@ -813,8 +1015,14 @@ impl AnvilMcpServer {
         description = "Render the coordinator work packet for an execution bundle.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn generate_bundle_packet(&self) -> CallToolResult {
-        self.scaffold_handler_response("generate_bundle_packet")
+    async fn generate_bundle_packet(
+        &self,
+        Parameters(params): Parameters<BundleIdParams>,
+    ) -> CallToolResult {
+        self.run_blocking("generate_bundle_packet", move |server, _| {
+            tools::handle_generate_bundle_packet(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -826,8 +1034,14 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    async fn submit_bundle_progress(&self) -> CallToolResult {
-        self.scaffold_handler_response("submit_bundle_progress")
+    async fn submit_bundle_progress(
+        &self,
+        Parameters(_params): Parameters<SubmitBundleProgressParams>,
+    ) -> CallToolResult {
+        finish_result(
+            "submit_bundle_progress",
+            tools::handle_bundle_mutation_unwired("submit_bundle_progress"),
+        )
     }
 
     #[tool(
@@ -839,8 +1053,14 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    async fn record_bundle_review(&self) -> CallToolResult {
-        self.scaffold_handler_response("record_bundle_review")
+    async fn record_bundle_review(
+        &self,
+        Parameters(_params): Parameters<RecordBundleReviewParams>,
+    ) -> CallToolResult {
+        finish_result(
+            "record_bundle_review",
+            tools::handle_bundle_mutation_unwired("record_bundle_review"),
+        )
     }
 
     #[tool(
@@ -852,8 +1072,14 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    async fn finalize_bundle_review(&self) -> CallToolResult {
-        self.scaffold_handler_response("finalize_bundle_review")
+    async fn finalize_bundle_review(
+        &self,
+        Parameters(_params): Parameters<FinalizeBundleReviewParams>,
+    ) -> CallToolResult {
+        finish_result(
+            "finalize_bundle_review",
+            tools::handle_bundle_mutation_unwired("finalize_bundle_review"),
+        )
     }
 
     #[tool(
@@ -865,8 +1091,14 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    async fn checkpoint_bundle(&self) -> CallToolResult {
-        self.scaffold_handler_response("checkpoint_bundle")
+    async fn checkpoint_bundle(
+        &self,
+        Parameters(_params): Parameters<CheckpointBundleParams>,
+    ) -> CallToolResult {
+        finish_result(
+            "checkpoint_bundle",
+            tools::handle_bundle_mutation_unwired("checkpoint_bundle"),
+        )
     }
 
     #[tool(
@@ -878,8 +1110,14 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    async fn reconcile_bundle(&self) -> CallToolResult {
-        self.scaffold_handler_response("reconcile_bundle")
+    async fn reconcile_bundle(
+        &self,
+        Parameters(_params): Parameters<BundleReasonParams>,
+    ) -> CallToolResult {
+        finish_result(
+            "reconcile_bundle",
+            tools::handle_bundle_mutation_unwired("reconcile_bundle"),
+        )
     }
 
     #[tool(
@@ -891,8 +1129,14 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    async fn supersede_bundle(&self) -> CallToolResult {
-        self.scaffold_handler_response("supersede_bundle")
+    async fn supersede_bundle(
+        &self,
+        Parameters(_params): Parameters<SupersedeBundleParams>,
+    ) -> CallToolResult {
+        finish_result(
+            "supersede_bundle",
+            tools::handle_bundle_mutation_unwired("supersede_bundle"),
+        )
     }
 
     #[tool(
@@ -904,8 +1148,14 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    async fn withdraw_bundle(&self) -> CallToolResult {
-        self.scaffold_handler_response("withdraw_bundle")
+    async fn withdraw_bundle(
+        &self,
+        Parameters(_params): Parameters<BundleReasonParams>,
+    ) -> CallToolResult {
+        finish_result(
+            "withdraw_bundle",
+            tools::handle_bundle_mutation_unwired("withdraw_bundle"),
+        )
     }
 }
 
@@ -913,28 +1163,37 @@ impl AnvilMcpServer {
 impl AnvilMcpServer {
     #[tool(
         name = "init_project",
-        description = "Initialize Anvil State project storage and scaffold prd.md.",
+        description = "Initialize Anvil State project storage and resolve canonical managed PRD path.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
             open_world_hint = false
         )
     )]
-    async fn init_project(&self) -> CallToolResult {
-        self.scaffold_handler_response("init_project")
+    async fn init_project(
+        &self,
+        Parameters(params): Parameters<InitProjectParams>,
+    ) -> CallToolResult {
+        self.run_blocking("init_project", move |server, now| {
+            tools::handle_init_project(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
         name = "parse_prd",
-        description = "Parse a Markdown PRD document into tracked requirements, features, and tasks.",
+        description = "Parse a Markdown PRD document offline and atomically sync it into managed state.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
             open_world_hint = false
         )
     )]
-    async fn parse_prd(&self) -> CallToolResult {
-        self.scaffold_handler_response("parse_prd")
+    async fn parse_prd(&self, Parameters(params): Parameters<PrdFileParams>) -> CallToolResult {
+        self.run_blocking("parse_prd", move |server, now| {
+            tools::handle_parse_prd(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -942,8 +1201,11 @@ impl AnvilMcpServer {
         description = "Assess PRD behavioral readiness and produce deterministic advisory findings.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn assess_prd(&self) -> CallToolResult {
-        self.scaffold_handler_response("assess_prd")
+    async fn assess_prd(&self, Parameters(params): Parameters<PrdFileParams>) -> CallToolResult {
+        self.run_blocking("assess_prd", move |server, _| {
+            tools::handle_assess_prd(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -955,34 +1217,42 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    async fn review_prd(&self) -> CallToolResult {
-        self.scaffold_handler_response("review_prd")
+    async fn review_prd(&self, Parameters(params): Parameters<ReviewPrdParams>) -> CallToolResult {
+        self.run_blocking("review_prd", move |server, now| {
+            tools::handle_review_prd(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
         name = "plan_tasks",
-        description = "Generate or update structured tasks and conflict groups from a parsed PRD.",
+        description = "Generate or update structured tasks and conflict files from a parsed PRD.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
             open_world_hint = false
         )
     )]
-    async fn plan_tasks(&self) -> CallToolResult {
-        self.scaffold_handler_response("plan_tasks")
+    async fn plan_tasks(&self, Parameters(params): Parameters<PlanTasksParams>) -> CallToolResult {
+        self.run_blocking("plan_tasks", move |server, now| {
+            tools::handle_plan_tasks(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
         name = "score_tasks",
         description = "Compute deterministic six-dimension risk and complexity scores for tasks.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn score_tasks(&self) -> CallToolResult {
-        self.scaffold_handler_response("score_tasks")
+    async fn score_tasks(
+        &self,
+        Parameters(params): Parameters<ScoreTasksParams>,
+    ) -> CallToolResult {
+        self.run_blocking("score_tasks", move |server, _| {
+            tools::handle_score_tasks(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -994,8 +1264,14 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    async fn review_tasks(&self) -> CallToolResult {
-        self.scaffold_handler_response("review_tasks")
+    async fn review_tasks(
+        &self,
+        Parameters(params): Parameters<ReviewTasksParams>,
+    ) -> CallToolResult {
+        self.run_blocking("review_tasks", move |server, now| {
+            tools::handle_review_tasks(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -1007,30 +1283,44 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    async fn apply_review_decision(&self) -> CallToolResult {
-        self.scaffold_handler_response("apply_review_decision")
+    async fn apply_review_decision(
+        &self,
+        Parameters(params): Parameters<ApplyReviewDecisionParams>,
+    ) -> CallToolResult {
+        self.run_blocking("apply_review_decision", move |server, now| {
+            tools::handle_apply_review_decision(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
         name = "edit_dependencies",
-        description = "Add or remove acyclic task dependency edges.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
+        description = "Validate and apply acyclic task dependency edge edits against the live graph.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn edit_dependencies(&self) -> CallToolResult {
-        self.scaffold_handler_response("edit_dependencies")
+    async fn edit_dependencies(
+        &self,
+        Parameters(params): Parameters<EditDependenciesParams>,
+    ) -> CallToolResult {
+        self.run_blocking("edit_dependencies", move |server, _| {
+            tools::handle_edit_dependencies(&server, params)
+        })
+        .await
     }
 
     #[tool(
         name = "find_decisions",
-        description = "Extract unresolved open questions and decision items from a PRD.",
+        description = "Extract unresolved open questions, decision markers, and assumptions from a PRD.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn find_decisions(&self) -> CallToolResult {
-        self.scaffold_handler_response("find_decisions")
+    async fn find_decisions(
+        &self,
+        Parameters(params): Parameters<PrdFileParams>,
+    ) -> CallToolResult {
+        self.run_blocking("find_decisions", move |server, _| {
+            tools::handle_find_decisions(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -1038,7 +1328,10 @@ impl AnvilMcpServer {
         description = "Describe the active Anvil MCP tool surface, gating mode, and tool manifests.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn describe_surface(&self) -> CallToolResult {
+    async fn describe_surface(
+        &self,
+        Parameters(_params): Parameters<DescribeSurfaceParams>,
+    ) -> CallToolResult {
         CallToolResult::structured(self.describe_surface_payload())
     }
 
@@ -1051,8 +1344,14 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    async fn create_bundle(&self) -> CallToolResult {
-        self.scaffold_handler_response("create_bundle")
+    async fn create_bundle(
+        &self,
+        Parameters(_params): Parameters<CreateBundleParams>,
+    ) -> CallToolResult {
+        finish_result(
+            "create_bundle",
+            tools::handle_bundle_mutation_unwired("create_bundle"),
+        )
     }
 }
 
