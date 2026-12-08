@@ -8,10 +8,11 @@ use anvil_core::{
     CommandProof, CoreError, DelegatedApprovalPolicy, DiffProof, Event, EventId, EventPayload,
     EvidenceAttemptRecordedData, EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData,
     MIN_DELEGATED_REVIEW_RECEIPTS, PrdCreatedData, PrdId, PrdParsedData, PrdRequirementRecord,
-    PrdRevisedData, PrdStatus, PrdStatusChangedData, ProjectId, ProjectInitializedData, ProofId,
-    ProofKind, TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskId, TaskReviewedData,
-    TaskStatus, TaskStatusChangedData, Timestamp, VerificationContract, VerificationRecordedData,
-    VerifiedCommandResult, VerifiedProof, sha256_hex,
+    PrdRevisedData, PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectId,
+    ProjectInitializedData, ProofId, ProofKind, TaskClaimedData, TaskCompletedData,
+    TaskCreatedData, TaskId, TaskReviewedData, TaskStatus, TaskStatusChangedData, Timestamp,
+    VerificationContract, VerificationRecordedData, VerifiedCommandResult, VerifiedProof,
+    WorktreeKind, sha256_hex,
 };
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use proptest::prelude::*;
@@ -246,6 +247,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 title: "Strict models".to_owned(),
                 acceptance_criteria: vec!["Every domain model denies unknown fields".to_owned()],
                 conflict_files: vec!["crates/anvil-core/src/models.rs".to_owned()],
+                conflict_groups: vec!["CG-T006.2-T007".to_owned()],
                 depends_on: vec![TaskId::new("T001.1").unwrap()],
                 verification_contract: VerificationContract::default(),
             }),
@@ -266,9 +268,15 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 task_id: TaskId::new("T001.2").unwrap(),
                 prd_id: PrdId::new("PRD-001").unwrap(),
                 holder: ActorId::new("rust-builder").unwrap(),
+                generation: 1,
+                harness_name: Some("codex".to_owned()),
+                session_id: Some("sess-001".to_owned()),
+                session_tag: Some("prd-core".to_owned()),
+                worktree_kind: Some(WorktreeKind::AnvilManaged),
                 lease_expires_at: t1,
                 max_expires_at: t2,
                 conflict_files: vec!["crates/anvil-core/src/models.rs".to_owned()],
+                conflict_groups: vec!["CG-T006.2-T007".to_owned()],
             }),
         ),
         (
@@ -279,6 +287,16 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 phase: "green".to_owned(),
                 summary: "Tests passing".to_owned(),
                 files_touched: vec!["crates/anvil-core/src/models.rs".to_owned()],
+            }),
+        ),
+        (
+            "progress_attested",
+            EventPayload::ProgressAttested(ProgressAttestedData {
+                claim_id: ClaimId::new("CLM-0001").unwrap(),
+                task_id: TaskId::new("T001.2").unwrap(),
+                generation: 1,
+                context_sha256: sha256_hex(b"attested"),
+                summary: "Verified workspace progress".to_owned(),
             }),
         ),
         (

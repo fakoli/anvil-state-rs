@@ -140,6 +140,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     verification_contract_json TEXT NOT NULL,
     depends_on_json            TEXT NOT NULL,
     conflict_files_json        TEXT NOT NULL,
+    conflict_groups_json       TEXT NOT NULL DEFAULT '[]',
     active_claim_id            TEXT
                                REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     block_reason               TEXT,
@@ -250,9 +251,11 @@ CREATE TABLE IF NOT EXISTS claims (
     last_renewed_progress_seq INTEGER NOT NULL CHECK (last_renewed_progress_seq >= 0),
     renewed_count             INTEGER NOT NULL CHECK (renewed_count >= 0),
     conflict_files_json       TEXT NOT NULL,
+    conflict_groups_json      TEXT NOT NULL DEFAULT '[]',
     updated_at                TEXT NOT NULL,
     UNIQUE (claim_id, task_id),
     UNIQUE (claim_id, task_id, prd_id),
+    UNIQUE (task_id, generation),
     FOREIGN KEY (task_id, prd_id)
         REFERENCES tasks(task_id, prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT
 );

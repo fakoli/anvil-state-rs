@@ -8,10 +8,11 @@ use anvil_core::{
     AcceptanceProof, ActorId, ClaimId, ClaimStatus, DOMAIN_STATE_SNAPSHOT, Event, EventId,
     EventPayload, EvidenceGatePolicy, PrdApprovalLineage, PrdId, PrdStatus, ProjectId, ProofId,
     TaskId, TaskStatus, TaskTransitionContext, Timestamp, VerificationContract, VerifiedProof,
-    canonical_json_bytes, domain_separated_sha256,
+    WorktreeKind, canonical_json_bytes, domain_separated_sha256,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
+use crate::claims;
 use crate::error::{EventLogCorruptionKind, StoreError};
 use crate::schema::{self, SCHEMA_VERSION};
 use crate::snapshot::{
@@ -28,7 +29,7 @@ const PRD_SELECT_COLUMNS: &str = "prd_id, title, status, content_sha256, revisio
 const CLAIM_SELECT_COLUMNS: &str = "claim_id, task_id, prd_id, holder, status, generation, \
      bundle_claim_id, harness_name, session_id, session_tag, worktree_kind, \
      claimed_at, lease_expires_at, max_expires_at, last_progress_seq, \
-     last_renewed_progress_seq, renewed_count, conflict_files_json, updated_at";
+     last_renewed_progress_seq, renewed_count, conflict_files_json, conflict_groups_json, updated_at";
 
 /// Open and configure a v2 SQLite projection connection (WAL, `foreign_keys = ON`, `busy_timeout`).
 pub(crate) fn open_connection(
@@ -353,13 +354,14 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             let contract_json = canonical_json_string(&data.verification_contract)?;
             let depends_json = canonical_json_string(&data.depends_on)?;
             let conflict_json = canonical_json_string(&data.conflict_files)?;
+            let groups_json = canonical_json_string(&data.conflict_groups)?;
             tx.execute(
                 "INSERT INTO tasks (
                     task_id, prd_id, title, status,
                     acceptance_criteria_json, verification_contract_json,
-                    depends_on_json, conflict_files_json,
+                    depends_on_json, conflict_files_json, conflict_groups_json,
                     active_claim_id, block_reason, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, ?9, ?10)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10, ?11)",
                 params![
                     data.task_id.as_str(),
                     data.prd_id.as_str(),
@@ -369,6 +371,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &contract_json,
                     &depends_json,
                     &conflict_json,
+                    &groups_json,
                     &ts_str,
                     &ts_str,
                 ],
@@ -435,24 +438,84 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             }
         }
         EventPayload::TaskClaimed(data) => {
+            if data.generation == 0 {
+                return Err(StoreError::CorruptEventLog {
+                    line: 0,
+                    kind: EventLogCorruptionKind::ProjectionInvariant,
+                    reason: format!(
+                        "event seq {} (task_claimed) has invalid generation 0",
+                        event.seq
+                    ),
+                });
+            }
+            for file_path in &data.conflict_files {
+                if file_path.starts_with('/') {
+                    return Err(StoreError::CorruptEventLog {
+                        line: 0,
+                        kind: EventLogCorruptionKind::ProjectionInvariant,
+                        reason: format!(
+                            "event seq {} (task_claimed) has reserved leading '/' in conflict_files: {file_path:?}",
+                            event.seq
+                        ),
+                    });
+                }
+            }
+            if data.lease_expires_at > data.max_expires_at {
+                return Err(StoreError::CorruptEventLog {
+                    line: 0,
+                    kind: EventLogCorruptionKind::ProjectionInvariant,
+                    reason: format!(
+                        "event seq {} (task_claimed) has lease_expires_at > max_expires_at",
+                        event.seq
+                    ),
+                });
+            }
+            for group in &data.conflict_groups {
+                if claims::normalize_conflict_group_id(group).ok().as_deref()
+                    != Some(group.as_str())
+                {
+                    return Err(StoreError::CorruptEventLog {
+                        line: 0,
+                        kind: EventLogCorruptionKind::ProjectionInvariant,
+                        reason: format!(
+                            "event seq {} (task_claimed) has non-canonical conflict_group {group:?}",
+                            event.seq
+                        ),
+                    });
+                }
+            }
             let conflict_json = canonical_json_string(&data.conflict_files)?;
+            let groups_json = canonical_json_string(&data.conflict_groups)?;
+            let gen_i64 =
+                i64::try_from(data.generation).map_err(|_| StoreError::CorruptEventLog {
+                    line: 0,
+                    kind: EventLogCorruptionKind::ProjectionInvariant,
+                    reason: "claim generation exceeds i64::MAX".to_owned(),
+                })?;
             tx.execute(
                 "INSERT INTO claims (
-                    claim_id, task_id, prd_id, holder, status,
+                    claim_id, task_id, prd_id, holder, status, generation,
+                    harness_name, session_id, session_tag, worktree_kind,
                     claimed_at, lease_expires_at, max_expires_at,
                     last_progress_seq, last_renewed_progress_seq, renewed_count,
-                    conflict_files_json, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 0, ?9, ?10)",
+                    conflict_files_json, conflict_groups_json, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, 0, ?14, ?15, ?16)",
                 params![
                     data.claim_id.as_str(),
                     data.task_id.as_str(),
                     data.prd_id.as_str(),
                     data.holder.as_str(),
                     ClaimStatus::Active.to_string(),
+                    gen_i64,
+                    data.harness_name.as_deref(),
+                    data.session_id.as_deref(),
+                    data.session_tag.as_deref(),
+                    data.worktree_kind.map(|w| w.as_str()),
                     &ts_str,
                     data.lease_expires_at.to_rfc3339_z(),
                     data.max_expires_at.to_rfc3339_z(),
                     &conflict_json,
+                    &groups_json,
                     &ts_str,
                 ],
             )?;
@@ -479,6 +542,19 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     ],
                 )?;
             }
+            for group in &data.conflict_groups {
+                let lock_key = claims::encode_conflict_group_lock(group);
+                tx.execute(
+                    "INSERT INTO conflict_locks (file_path, claim_id, task_id, prd_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        &lock_key,
+                        data.claim_id.as_str(),
+                        data.task_id.as_str(),
+                        data.prd_id.as_str(),
+                    ],
+                )?;
+            }
         }
         EventPayload::ClaimProgressRecorded(data) => {
             let files_json = canonical_json_string(&data.files_touched)?;
@@ -495,16 +571,27 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &ts_str,
                 ],
             )?;
-            let claim_rows = tx.execute(
-                "UPDATE claims SET last_progress_seq = ?1, updated_at = ?2
-                 WHERE claim_id = ?3 AND task_id = ?4 AND status = 'active'",
-                params![
-                    seq_i64,
-                    &ts_str,
-                    data.claim_id.as_str(),
-                    data.task_id.as_str(),
-                ],
-            )?;
+            // Free-text notes (`files_touched.is_empty()`) update heartbeat (`updated_at`)
+            // and transition `claimed -> in_progress`, but NEVER advance `last_progress_seq`
+            // (free-text notes never authorize lease renewal; `R010`, `T007`).
+            let claim_rows = if data.files_touched.is_empty() {
+                tx.execute(
+                    "UPDATE claims SET updated_at = ?1
+                     WHERE claim_id = ?2 AND task_id = ?3 AND status = 'active'",
+                    params![&ts_str, data.claim_id.as_str(), data.task_id.as_str()],
+                )?
+            } else {
+                tx.execute(
+                    "UPDATE claims SET last_progress_seq = ?1, updated_at = ?2
+                     WHERE claim_id = ?3 AND task_id = ?4 AND status = 'active'",
+                    params![
+                        seq_i64,
+                        &ts_str,
+                        data.claim_id.as_str(),
+                        data.task_id.as_str(),
+                    ],
+                )?
+            };
             expect_one_row(claim_rows, event.seq, "claim_progress_recorded_claim")?;
             let task_rows = tx.execute(
                 "UPDATE tasks SET status = ?1, updated_at = ?2
@@ -517,6 +604,58 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 ],
             )?;
             expect_one_row(task_rows, event.seq, "claim_progress_recorded_task")?;
+        }
+        EventPayload::ProgressAttested(data) => {
+            if data.generation == 0 {
+                return Err(StoreError::CorruptEventLog {
+                    line: 0,
+                    kind: EventLogCorruptionKind::ProjectionInvariant,
+                    reason: format!(
+                        "event seq {} (progress_attested) has invalid generation 0",
+                        event.seq
+                    ),
+                });
+            }
+            let gen_i64 =
+                i64::try_from(data.generation).map_err(|_| StoreError::CorruptEventLog {
+                    line: 0,
+                    kind: EventLogCorruptionKind::ProjectionInvariant,
+                    reason: "attestation generation exceeds i64::MAX".to_owned(),
+                })?;
+            tx.execute(
+                "INSERT INTO progress_entries (seq, claim_id, task_id, phase, summary, files_touched_json, recorded_at)
+                 VALUES (?1, ?2, ?3, 'attested', ?4, '[]', ?5)",
+                params![
+                    seq_i64,
+                    data.claim_id.as_str(),
+                    data.task_id.as_str(),
+                    &data.summary,
+                    &ts_str,
+                ],
+            )?;
+            let claim_rows = tx.execute(
+                "UPDATE claims SET last_progress_seq = ?1, updated_at = ?2
+                 WHERE claim_id = ?3 AND task_id = ?4 AND status = 'active' AND generation = ?5",
+                params![
+                    seq_i64,
+                    &ts_str,
+                    data.claim_id.as_str(),
+                    data.task_id.as_str(),
+                    gen_i64,
+                ],
+            )?;
+            expect_one_row(claim_rows, event.seq, "progress_attested_claim")?;
+            let task_rows = tx.execute(
+                "UPDATE tasks SET status = ?1, updated_at = ?2
+                 WHERE task_id = ?3 AND active_claim_id = ?4 AND status IN ('claimed', 'in_progress')",
+                params![
+                    TaskStatus::InProgress.to_string(),
+                    &ts_str,
+                    data.task_id.as_str(),
+                    data.claim_id.as_str(),
+                ],
+            )?;
+            expect_one_row(task_rows, event.seq, "progress_attested_task")?;
         }
         EventPayload::ClaimRenewed(data) => {
             let prog_seq =
@@ -1283,6 +1422,40 @@ fn decode_prd_requirement_row(
     })
 }
 
+struct RawTaskRow {
+    task_id: String,
+    prd_id: String,
+    title: String,
+    status: String,
+    acceptance_criteria_json: String,
+    verification_contract_json: String,
+    depends_on_json: String,
+    conflict_files_json: String,
+    conflict_groups_json: String,
+    active_claim_id: Option<String>,
+    block_reason: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+fn read_raw_task_row(r: &Row<'_>) -> rusqlite::Result<RawTaskRow> {
+    Ok(RawTaskRow {
+        task_id: r.get(0)?,
+        prd_id: r.get(1)?,
+        title: r.get(2)?,
+        status: r.get(3)?,
+        acceptance_criteria_json: r.get(4)?,
+        verification_contract_json: r.get(5)?,
+        depends_on_json: r.get(6)?,
+        conflict_files_json: r.get(7)?,
+        conflict_groups_json: r.get(8)?,
+        active_claim_id: r.get(9)?,
+        block_reason: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
+    })
+}
+
 pub(crate) fn list_tasks_for_prd(
     conn: &Connection,
     prd_id: &PrdId,
@@ -1290,56 +1463,25 @@ pub(crate) fn list_tasks_for_prd(
     let mut stmt = conn.prepare(
         "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
                 verification_contract_json, depends_on_json, conflict_files_json,
-                active_claim_id, block_reason, created_at, updated_at
+                conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
          FROM tasks WHERE prd_id = ?1 ORDER BY task_id ASC",
     )?;
-    let rows = stmt.query_map(params![prd_id.as_str()], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, String>(6)?,
-            r.get::<_, String>(7)?,
-            r.get::<_, Option<String>>(8)?,
-            r.get::<_, Option<String>>(9)?,
-            r.get::<_, String>(10)?,
-            r.get::<_, String>(11)?,
-        ))
-    })?;
+    let rows = stmt.query_map(params![prd_id.as_str()], read_raw_task_row)?;
     let mut out = Vec::new();
     for row in rows {
         out.push(decode_task_row(row?)?);
     }
     Ok(out)
 }
-
 pub(crate) fn load_task(conn: &Connection, task_id: &TaskId) -> Result<TaskView, StoreError> {
     let row = conn
         .query_row(
             "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
                     verification_contract_json, depends_on_json, conflict_files_json,
-                    active_claim_id, block_reason, created_at, updated_at
+                    conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
              FROM tasks WHERE task_id = ?1",
             params![task_id.as_str()],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                    r.get::<_, String>(10)?,
-                    r.get::<_, String>(11)?,
-                ))
-            },
+            read_raw_task_row,
         )
         .optional()?
         .ok_or_else(|| StoreError::NotFound {
@@ -1353,25 +1495,10 @@ pub(crate) fn list_tasks(conn: &Connection) -> Result<Vec<TaskView>, StoreError>
     let mut stmt = conn.prepare(
         "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
                 verification_contract_json, depends_on_json, conflict_files_json,
-                active_claim_id, block_reason, created_at, updated_at
+                conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
          FROM tasks ORDER BY task_id ASC",
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, String>(6)?,
-            r.get::<_, String>(7)?,
-            r.get::<_, Option<String>>(8)?,
-            r.get::<_, Option<String>>(9)?,
-            r.get::<_, String>(10)?,
-            r.get::<_, String>(11)?,
-        ))
-    })?;
+    let rows = stmt.query_map([], read_raw_task_row)?;
     let mut out = Vec::new();
     for row in rows {
         out.push(decode_task_row(row?)?);
@@ -1379,44 +1506,31 @@ pub(crate) fn list_tasks(conn: &Connection) -> Result<Vec<TaskView>, StoreError>
     Ok(out)
 }
 
-#[allow(clippy::type_complexity)]
-fn decode_task_row(
-    row: (
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-    ),
-) -> Result<TaskView, StoreError> {
-    let acceptance_criteria: Vec<String> = serde_json::from_str(&row.4)?;
-    let verification_contract: VerificationContract = serde_json::from_str(&row.5)?;
-    let depends_on: Vec<TaskId> = serde_json::from_str(&row.6)?;
-    let conflict_files: Vec<String> = serde_json::from_str(&row.7)?;
-    let active_claim_id = match row.8 {
+fn decode_task_row(row: RawTaskRow) -> Result<TaskView, StoreError> {
+    let acceptance_criteria: Vec<String> = serde_json::from_str(&row.acceptance_criteria_json)?;
+    let verification_contract: VerificationContract =
+        serde_json::from_str(&row.verification_contract_json)?;
+    let depends_on: Vec<TaskId> = serde_json::from_str(&row.depends_on_json)?;
+    let conflict_files: Vec<String> = serde_json::from_str(&row.conflict_files_json)?;
+    let conflict_groups: Vec<String> = serde_json::from_str(&row.conflict_groups_json)?;
+    let active_claim_id = match row.active_claim_id {
         Some(c) => Some(ClaimId::new(c)?),
         None => None,
     };
     Ok(TaskView {
-        task_id: TaskId::new(row.0)?,
-        prd_id: PrdId::new(row.1)?,
-        title: row.2,
-        status: parse_task_status(&row.3)?,
+        task_id: TaskId::new(row.task_id)?,
+        prd_id: PrdId::new(row.prd_id)?,
+        title: row.title,
+        status: parse_task_status(&row.status)?,
         acceptance_criteria,
         verification_contract,
         depends_on,
         conflict_files,
+        conflict_groups,
         active_claim_id,
-        block_reason: row.9,
-        created_at: Timestamp::parse_rfc3339_z(&row.10)?,
-        updated_at: Timestamp::parse_rfc3339_z(&row.11)?,
+        block_reason: row.block_reason,
+        created_at: Timestamp::parse_rfc3339_z(&row.created_at)?,
+        updated_at: Timestamp::parse_rfc3339_z(&row.updated_at)?,
     })
 }
 
@@ -1439,6 +1553,7 @@ struct RawClaimRow {
     last_renewed_progress_seq: i64,
     renewed_count: i64,
     conflict_files_json: String,
+    conflict_groups_json: String,
     updated_at: String,
 }
 
@@ -1462,11 +1577,20 @@ fn read_raw_claim_row(r: &Row<'_>) -> rusqlite::Result<RawClaimRow> {
         last_renewed_progress_seq: r.get(15)?,
         renewed_count: r.get(16)?,
         conflict_files_json: r.get(17)?,
-        updated_at: r.get(18)?,
+        conflict_groups_json: r.get(18)?,
+        updated_at: r.get(19)?,
     })
 }
 
 fn decode_claim_row(row: RawClaimRow) -> Result<ClaimView, StoreError> {
+    let worktree_kind = match row.worktree_kind {
+        Some(raw) => Some(WorktreeKind::parse_str(&raw).ok_or_else(|| {
+            StoreError::InvalidSchema(format!(
+                "unknown worktree_kind in SQLite projection: {raw:?}"
+            ))
+        })?),
+        None => None,
+    };
     Ok(ClaimView {
         claim_id: ClaimId::new(row.claim_id)?,
         task_id: TaskId::new(row.task_id)?,
@@ -1478,7 +1602,7 @@ fn decode_claim_row(row: RawClaimRow) -> Result<ClaimView, StoreError> {
         harness_name: row.harness_name,
         session_id: row.session_id,
         session_tag: row.session_tag,
-        worktree_kind: row.worktree_kind,
+        worktree_kind,
         claimed_at: Timestamp::parse_rfc3339_z(&row.claimed_at)?,
         lease_expires_at: Timestamp::parse_rfc3339_z(&row.lease_expires_at)?,
         max_expires_at: Timestamp::parse_rfc3339_z(&row.max_expires_at)?,
@@ -1492,6 +1616,7 @@ fn decode_claim_row(row: RawClaimRow) -> Result<ClaimView, StoreError> {
         )?,
         renewed_count: decode_non_negative_u64(row.renewed_count, "claims.renewed_count")?,
         conflict_files: serde_json::from_str(&row.conflict_files_json)?,
+        conflict_groups: serde_json::from_str(&row.conflict_groups_json)?,
         updated_at: Timestamp::parse_rfc3339_z(&row.updated_at)?,
     })
 }
@@ -2096,30 +2221,6 @@ pub(crate) fn load_evidence_bundle(
     Ok(bundle)
 }
 
-pub(crate) fn check_conflict_locks(
-    conn: &Connection,
-    normalized_files: &[String],
-) -> Result<(), StoreError> {
-    let mut stmt =
-        conn.prepare("SELECT claim_id, task_id, prd_id FROM conflict_locks WHERE file_path = ?1")?;
-    for file_path in normalized_files {
-        let conflict: Option<(String, String, String)> = stmt
-            .query_row(params![file_path], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .optional()?;
-        if let Some((blocking_claim_id, blocking_task_id, blocking_prd_id)) = conflict {
-            return Err(StoreError::FileConflict {
-                file_path: file_path.clone(),
-                blocking_claim_id,
-                blocking_task_id,
-                blocking_prd_id,
-            });
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn find_stale_active_claims(
     conn: &Connection,
     now: Timestamp,
@@ -2128,7 +2229,8 @@ pub(crate) fn find_stale_active_claims(
         "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.status, c.generation,
                 c.bundle_claim_id, c.harness_name, c.session_id, c.session_tag, c.worktree_kind,
                 c.claimed_at, c.lease_expires_at, c.max_expires_at, c.last_progress_seq,
-                c.last_renewed_progress_seq, c.renewed_count, c.conflict_files_json, c.updated_at
+                c.last_renewed_progress_seq, c.renewed_count, c.conflict_files_json,
+                c.conflict_groups_json, c.updated_at
          FROM claims c
          INNER JOIN tasks t ON t.task_id = c.task_id
          WHERE c.status = 'active'

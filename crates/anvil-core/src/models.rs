@@ -167,6 +167,50 @@ impl fmt::Display for ClaimStatus {
     }
 }
 
+/// Classification of the Git checkout / worktree hosting an active claim (`OQ001`, `R010`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeKind {
+    /// Primary repository checkout.
+    Primary,
+    /// Linked Git worktree created externally by a coding-agent harness.
+    LinkedHarness,
+    /// Isolated Git worktree managed directly by Anvil (`--worktree`).
+    AnvilManaged,
+}
+
+impl WorktreeKind {
+    /// All valid worktree kinds.
+    pub const ALL: [Self; 3] = [Self::Primary, Self::LinkedHarness, Self::AnvilManaged];
+
+    /// Canonical snake_case string representation.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::LinkedHarness => "linked_harness",
+            Self::AnvilManaged => "anvil_managed",
+        }
+    }
+
+    /// Parse a canonical snake_case worktree kind string.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "primary" => Some(Self::Primary),
+            "linked_harness" => Some(Self::LinkedHarness),
+            "anvil_managed" => Some(Self::AnvilManaged),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for WorktreeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Discriminator for typed proof records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -723,6 +767,8 @@ pub enum EventPayload {
     TaskClaimed(TaskClaimedData),
     /// Progress milestone recorded against an active claim.
     ClaimProgressRecorded(ClaimProgressRecordedData),
+    /// Generation-bound consume-once progress attestation (`progress.attested`) authorizing one renewal.
+    ProgressAttested(ProgressAttestedData),
     /// Progress-gated lease renewal recorded.
     ClaimRenewed(ClaimRenewedData),
     /// Claim voluntarily released.
@@ -755,6 +801,7 @@ impl EventPayload {
             Self::TaskStatusChanged(_) => "task_status_changed",
             Self::TaskClaimed(_) => "task_claimed",
             Self::ClaimProgressRecorded(_) => "claim_progress_recorded",
+            Self::ProgressAttested(_) => "progress_attested",
             Self::ClaimRenewed(_) => "claim_renewed",
             Self::ClaimReleased(_) => "claim_released",
             Self::ClaimReaped(_) => "claim_reaped",
@@ -895,6 +942,9 @@ pub struct TaskCreatedData {
     pub acceptance_criteria: Vec<String>,
     /// Normalized repository-relative files guarded by cross-PRD conflict locks.
     pub conflict_files: Vec<String>,
+    /// Optional cross-PRD conflict group identifiers exclusively locked while claimed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_groups: Vec<String>,
     /// Upstream dependency task IDs that must be `done` before claiming.
     pub depends_on: Vec<TaskId>,
     /// Declarative verification contract.
@@ -916,6 +966,10 @@ pub struct TaskStatusChangedData {
     pub reason: Option<String>,
 }
 
+const fn default_claim_generation() -> u64 {
+    1
+}
+
 /// Payload for `task_claimed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -928,12 +982,30 @@ pub struct TaskClaimedData {
     pub prd_id: PrdId,
     /// Claim holder actor ID.
     pub holder: ActorId,
+    /// Monotonic 1-based generation number per `task_id`.
+    #[serde(default = "default_claim_generation")]
+    pub generation: u64,
+    /// Harness name captured at claim time, if provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_name: Option<String>,
+    /// Session identifier captured at claim time, if provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Session tag for concurrent shared-checkout PRD targeting, if provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_tag: Option<String>,
+    /// Worktree classification captured at claim time, if provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_kind: Option<WorktreeKind>,
     /// Initial lease expiration timestamp.
     pub lease_expires_at: Timestamp,
     /// Hard upper cutoff timestamp beyond which renewal is forbidden.
     pub max_expires_at: Timestamp,
     /// Normalized files exclusively locked by this claim.
     pub conflict_files: Vec<String>,
+    /// Cross-PRD conflict groups exclusively locked by this claim.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_groups: Vec<String>,
 }
 
 /// Payload for `claim_progress_recorded`.
@@ -950,6 +1022,22 @@ pub struct ClaimProgressRecordedData {
     pub summary: String,
     /// Normalized files touched in this progress step.
     pub files_touched: Vec<String>,
+}
+
+/// Payload for `progress_attested` (generation-bound, consume-once renewal authorization).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressAttestedData {
+    /// Active claim ID.
+    pub claim_id: ClaimId,
+    /// Claimed task ID.
+    pub task_id: TaskId,
+    /// Exact claim generation bound to this attestation (`>= 1`).
+    pub generation: u64,
+    /// Canonical lowercase 64-hex SHA-256 digest of the attested progress/workspace context.
+    pub context_sha256: String,
+    /// Concise, secret-free attestation summary.
+    pub summary: String,
 }
 
 /// Payload for `claim_renewed`.

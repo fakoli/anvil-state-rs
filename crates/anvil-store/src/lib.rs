@@ -5,6 +5,7 @@
 //! and projects into a clean v2 bundled SQLite WAL database via `BEGIN IMMEDIATE`.
 
 pub mod backup;
+pub mod claims;
 pub mod error;
 pub mod prd_store;
 mod projection;
@@ -16,6 +17,13 @@ pub use backup::{
     BackupReport, RestoreReport, SNAPSHOT_DB_FILENAME, SNAPSHOT_EVENTS_FILENAME,
     SNAPSHOT_MANIFEST_FILENAME, SNAPSHOT_MANIFEST_SCHEMA_VERSION, SnapshotBackupManifest,
     restore_from_snapshot_backup, verify_snapshot_backup,
+};
+pub use claims::{
+    AttestProgressInput, CONFLICT_GROUP_LOCK_PREFIX, ClaimIdentity, ConflictHolderDiagnostics,
+    ConflictKind, MAX_ATTESTATION_SUMMARY_BYTES, MAX_CLAIM_AGE_MULTIPLIER,
+    MAX_CONFLICT_GROUP_BYTES, MAX_IDENTITY_FIELD_BYTES, RenewalOutcome, decode_conflict_group_lock,
+    encode_conflict_group_lock, normalize_conflict_group_id, normalize_unique_conflict_groups,
+    validate_lease_window,
 };
 pub use error::{EventLogCorruptionKind, StoreError};
 pub use prd_store::{

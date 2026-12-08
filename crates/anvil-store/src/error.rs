@@ -4,6 +4,8 @@ use std::fmt;
 
 use thiserror::Error;
 
+use crate::claims::ConflictHolderDiagnostics;
+
 /// Typed integrity violation category for [`StoreError::CorruptEventLog`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventLogCorruptionKind {
@@ -118,7 +120,10 @@ pub enum StoreError {
 
     /// Cross-PRD file conflict-group guard blocked claiming a task.
     #[error(
-        "file conflict on {file_path:?}: locked by active claim {blocking_claim_id} (task {blocking_task_id}, PRD {blocking_prd_id})"
+        "file conflict on {file_path:?}: locked by active claim {blocking_claim_id} (task {blocking_task_id}, PRD {blocking_prd_id}, actor {}, session={:?}, stale_reapable={})",
+        holder.actor,
+        holder.session_id,
+        holder.stale_reapable
     )]
     FileConflict {
         /// Conflicting normalized file path.
@@ -129,22 +134,66 @@ pub enum StoreError {
         blocking_task_id: String,
         /// PRD owning the blocking task.
         blocking_prd_id: String,
+        /// Rich structured holder diagnostics (actor, harness, session, worktree, heartbeat, reapability).
+        holder: Box<ConflictHolderDiagnostics>,
     },
 
-    /// Invalid lease parameters (for example, non-positive TTL or max_age < ttl).
-    #[error("invalid lease configuration: {0}")]
-    InvalidLease(String),
-
-    /// Claim renewal attempted without recording new progress since last grant/renewal.
+    /// Same-task or cross-PRD conflict-group contention blocked claiming a task.
     #[error(
-        "claim {claim_id} cannot renew without new progress since sequence {last_renewed_progress_seq}"
+        "{} conflict on {:?}: locked by active claim {} (task {}, PRD {}, actor {}, session={:?}, stale_reapable={})",
+        holder.conflict_kind,
+        holder.resource,
+        holder.claim_id,
+        holder.task_id,
+        holder.prd_id,
+        holder.actor,
+        holder.session_id,
+        holder.stale_reapable
     )]
-    RenewalRequiresProgress {
+    ClaimConflict {
+        /// Rich structured holder diagnostics (actor, harness, session, worktree, heartbeat, reapability).
+        holder: Box<ConflictHolderDiagnostics>,
+    },
+
+    /// Monotonic `(task_id, generation)` fail-fast discriminator rejected a stale claim operation.
+    #[error(
+        "claim {claim_id} on {task_id} generation mismatch: expected {expected_generation}, active generation is {actual_generation}"
+    )]
+    ClaimGenerationMismatch {
         /// Claim identifier.
         claim_id: String,
-        /// Progress sequence already consumed by the previous grant or renewal.
-        last_renewed_progress_seq: u64,
+        /// Task identifier.
+        task_id: String,
+        /// Caller-asserted generation.
+        expected_generation: u64,
+        /// Authoritative generation persisted in `state.db`.
+        actual_generation: u64,
     },
+
+    /// Session discriminator rejected a claim operation from a mismatched or missing session.
+    #[error(
+        "claim {claim_id} session mismatch: expected {expected_session_id:?}, got {got_session_id:?}"
+    )]
+    ClaimSessionMismatch {
+        /// Claim identifier.
+        claim_id: String,
+        /// Session ID recorded on the active claim.
+        expected_session_id: Option<String>,
+        /// Caller-supplied session ID (`None` if omitted on a session-bound claim).
+        got_session_id: Option<String>,
+    },
+
+    /// Invalid claim identity metadata or conflict-group identifier.
+    #[error("invalid claim metadata: {0}")]
+    InvalidClaimMetadata(String),
+
+    /// Invalid progress attestation payload.
+    #[error("invalid progress attestation: {0}")]
+    InvalidAttestation(String),
+
+    /// Invalid lease parameters (for example, non-positive TTL or max_age > 4x ttl).
+    #[error("invalid lease configuration: {0}")]
+    InvalidLease(String),
 
     /// Claim lease has already expired and must be reaped.
     #[error("claim {claim_id} expired at {expired_at}")]
@@ -214,4 +263,16 @@ pub enum StoreError {
         /// Specific integrity violation.
         reason: String,
     },
+}
+
+impl StoreError {
+    /// Extract rich structured conflict-holder diagnostics when this error represents
+    /// same-task, file-overlap, or cross-PRD conflict-group contention.
+    #[must_use]
+    pub fn conflict_holder(&self) -> Option<&ConflictHolderDiagnostics> {
+        match self {
+            Self::FileConflict { holder, .. } | Self::ClaimConflict { holder } => Some(holder),
+            _ => None,
+        }
+    }
 }

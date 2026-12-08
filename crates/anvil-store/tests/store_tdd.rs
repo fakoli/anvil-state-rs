@@ -12,9 +12,10 @@ use anvil_core::{
     verify_task_commands,
 };
 use anvil_store::{
-    BUSY_TIMEOUT_MS, ClaimTaskInput, CreateTaskInput, EVENTS_LOG_FILENAME, EventLogCorruptionKind,
-    REQUIRED_TABLES, RecordProgressInput, RenewClaimInput, SCHEMA_VERSION, SNAPSHOT_COVERED_TABLES,
-    STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, StoreError,
+    BUSY_TIMEOUT_MS, ClaimIdentity, ClaimTaskInput, ConflictKind, CreateTaskInput,
+    EVENTS_LOG_FILENAME, EventLogCorruptionKind, REQUIRED_TABLES, RecordProgressInput,
+    RenewClaimInput, RenewalOutcome, SCHEMA_VERSION, SNAPSHOT_COVERED_TABLES, STATE_DB_FILENAME,
+    STATE_LOCK_FILENAME, Store, StoreError,
 };
 use rusqlite::Connection;
 
@@ -139,6 +140,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
                     "Pure transitions enforce strict evidence gate".to_owned(),
                 ],
                 conflict_files: vec!["crates/anvil-core/src/lib.rs".to_owned()],
+                conflict_groups: Vec::new(),
                 depends_on: Vec::new(),
                 verification_contract: VerificationContract {
                     required_commands: vec![verify_cmd.clone()],
@@ -164,6 +166,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
                 ],
                 // Different spelling that normalizes to the exact same path!
                 conflict_files: vec!["./crates/anvil-core//src/lib.rs".to_owned()],
+                conflict_groups: Vec::new(),
                 depends_on: Vec::new(),
                 verification_contract: VerificationContract {
                     required_commands: vec![verify_cmd.clone()],
@@ -186,6 +189,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
                 title: "Dependent follow-up task".to_owned(),
                 acceptance_criteria: vec!["Blocked until upstream T001 reaches done".to_owned()],
                 conflict_files: vec!["crates/anvil-store/src/lib.rs".to_owned()],
+                conflict_groups: Vec::new(),
                 depends_on: vec![t1.clone()],
                 verification_contract: VerificationContract {
                     required_commands: vec![verify_cmd.clone()],
@@ -288,6 +292,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             task_id: t1.clone(),
             claim_id: clm1.clone(),
             holder: worker_a.clone(),
+            identity: ClaimIdentity::default(),
             lease_ttl_secs: 300,
             max_claim_age_secs: 900,
             now: claim_time,
@@ -300,6 +305,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             task_id: t2.clone(),
             claim_id: ClaimId::new("CLM-0002").unwrap(),
             holder: worker_b.clone(),
+            identity: ClaimIdentity::default(),
             lease_ttl_secs: 300,
             max_claim_age_secs: 900,
             now: claim_time.checked_add_secs(5).unwrap(),
@@ -312,10 +318,14 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             ref blocking_claim_id,
             ref blocking_task_id,
             ref blocking_prd_id,
+            ref holder,
         } if file_path == "crates/anvil-core/src/lib.rs"
             && blocking_claim_id == "CLM-0001"
             && blocking_task_id == "T001"
             && blocking_prd_id == "PRD-001"
+            && holder.conflict_kind == ConflictKind::FileOverlap
+            && holder.generation == 1
+            && !holder.stale_reapable
     ));
 
     // Dependency gate MUST block claiming T003 while T001 is not Done
@@ -324,6 +334,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             task_id: t3.clone(),
             claim_id: ClaimId::new("CLM-0003").unwrap(),
             holder: worker_b.clone(),
+            identity: ClaimIdentity::default(),
             lease_ttl_secs: 300,
             max_claim_age_secs: 900,
             now: claim_time.checked_add_secs(6).unwrap(),
@@ -334,26 +345,28 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         StoreError::Transition(TransitionError::UnmetDependencies { .. })
     ));
 
-    // Progress-gated renewal: renewing WITHOUT progress MUST fail
-    let no_prog_err = store
+    // Progress-gated renewal: renewing WITHOUT progress MUST no-op without changing lease
+    let no_prog_outcome = store
         .renew_claim(RenewClaimInput {
             claim_id: clm1.clone(),
             actor: worker_a.clone(),
+            expected_generation: None,
+            session_id: None,
             lease_ttl_secs: 300,
             now: claim_time.checked_add_secs(60).unwrap(),
         })
-        .unwrap_err();
-    assert!(matches!(
-        no_prog_err,
-        StoreError::RenewalRequiresProgress { .. }
-    ));
+        .unwrap();
+    assert!(matches!(no_prog_outcome, RenewalOutcome::NoOp { .. }));
+    assert_eq!(store.get_claim(&clm1).unwrap().renewed_count, 0);
 
-    // Record progress -> transitions Claimed -> InProgress, unlocks renewal
+    // Record observed file progress -> transitions Claimed -> InProgress, unlocks renewal
     store
         .record_progress(RecordProgressInput {
             claim_id: clm1.clone(),
             task_id: t1.clone(),
             actor: worker_a.clone(),
+            expected_generation: None,
+            session_id: None,
             phase: "green_impl".to_owned(),
             summary: "Implemented transition checks".to_owned(),
             files_touched: vec!["crates/anvil-core/src/lib.rs".to_owned()],
@@ -362,25 +375,31 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         .unwrap();
     assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::InProgress);
 
-    store
+    let renewed = store
         .renew_claim(RenewClaimInput {
             claim_id: clm1.clone(),
             actor: worker_a.clone(),
+            expected_generation: None,
+            session_id: None,
             lease_ttl_secs: 300,
             now: claim_time.checked_add_secs(150).unwrap(),
         })
         .unwrap();
+    assert!(renewed.is_renewed());
 
-    // Second immediate renewal without new progress MUST fail again
-    assert!(matches!(
-        store.renew_claim(RenewClaimInput {
+    // Second immediate renewal without new progress MUST no-op again (consume-once)
+    let second_noop = store
+        .renew_claim(RenewClaimInput {
             claim_id: clm1.clone(),
             actor: worker_a.clone(),
+            expected_generation: None,
+            session_id: None,
             lease_ttl_secs: 300,
             now: claim_time.checked_add_secs(160).unwrap(),
-        }),
-        Err(StoreError::RenewalRequiresProgress { .. })
-    ));
+        })
+        .unwrap();
+    assert!(second_noop.is_noop());
+    assert_eq!(store.get_claim(&clm1).unwrap().renewed_count, 1);
 
     // Submit evidence (strict gate requires both passing command and DiffProof)
     let ev_time = claim_time.checked_add_secs(200).unwrap();
@@ -579,6 +598,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             task_id: t2.clone(),
             claim_id: clm2a.clone(),
             holder: worker_b.clone(),
+            identity: ClaimIdentity::default(),
             lease_ttl_secs: 60,
             max_claim_age_secs: 100,
             now: t2_claim_time,
@@ -609,6 +629,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             task_id: t2.clone(),
             claim_id: clm2b.clone(),
             holder: worker_b.clone(),
+            identity: ClaimIdentity::default(),
             lease_ttl_secs: 60,
             max_claim_age_secs: 90,
             now: t2_reclaim,
@@ -619,9 +640,11 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             claim_id: clm2b.clone(),
             task_id: t2.clone(),
             actor: worker_b.clone(),
+            expected_generation: Some(2),
+            session_id: None,
             phase: "step1".to_owned(),
             summary: "Started".to_owned(),
-            files_touched: Vec::new(),
+            files_touched: vec!["crates/anvil-core/src/lib.rs".to_owned()],
             now: t2_reclaim.checked_add_secs(45).unwrap(),
         })
         .unwrap();
@@ -630,6 +653,8 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         .renew_claim(RenewClaimInput {
             claim_id: clm2b.clone(),
             actor: worker_b.clone(),
+            expected_generation: Some(2),
+            session_id: None,
             lease_ttl_secs: 60,
             now: t2_reclaim.checked_add_secs(50).unwrap(),
         })
@@ -643,9 +668,11 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             claim_id: clm2b.clone(),
             task_id: t2.clone(),
             actor: worker_b.clone(),
+            expected_generation: Some(2),
+            session_id: None,
             phase: "step2".to_owned(),
             summary: "More work".to_owned(),
-            files_touched: Vec::new(),
+            files_touched: vec!["crates/anvil-core/src/lib.rs".to_owned()],
             now: t2_reclaim.checked_add_secs(70).unwrap(),
         })
         .unwrap();
@@ -653,6 +680,8 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         store.renew_claim(RenewClaimInput {
             claim_id: clm2b.clone(),
             actor: worker_b.clone(),
+            expected_generation: Some(2),
+            session_id: None,
             lease_ttl_secs: 60,
             now: t2_reclaim.checked_add_secs(75).unwrap(),
         }),
@@ -667,6 +696,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             task_id: t3.clone(),
             claim_id: clm3.clone(),
             holder: worker_a.clone(),
+            identity: ClaimIdentity::default(),
             lease_ttl_secs: 300,
             max_claim_age_secs: 900,
             now: t3_time,
@@ -677,6 +707,8 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             claim_id: clm3.clone(),
             task_id: t3.clone(),
             actor: worker_a.clone(),
+            expected_generation: Some(1),
+            session_id: None,
             phase: "draft".to_owned(),
             summary: "First pass".to_owned(),
             files_touched: vec!["crates/anvil-store/src/lib.rs".to_owned()],
@@ -893,6 +925,7 @@ fn concurrent_writers_serialize_cleanly_via_sidecar_lock_and_replay_identically(
                             title: format!("Task {num}"),
                             acceptance_criteria: vec![format!("Task {num} passes verification")],
                             conflict_files: vec![format!("src/mod_{num}.rs")],
+                            conflict_groups: Vec::new(),
                             depends_on: Vec::new(),
                             verification_contract: VerificationContract {
                                 required_commands: vec!["true".to_owned()],
@@ -983,6 +1016,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
                     "All verification commands pass independently".to_owned(),
                 ],
                 conflict_files: vec!["src/lib.rs".to_owned()],
+                conflict_groups: Vec::new(),
                 depends_on: Vec::new(),
                 verification_contract: VerificationContract {
                     required_commands: vec![
@@ -1026,6 +1060,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             task_id: task_id.clone(),
             claim_id: claim_id.clone(),
             holder: worker.clone(),
+            identity: ClaimIdentity::default(),
             lease_ttl_secs: 60,
             max_claim_age_secs: 120,
             now: claim_t,
@@ -1036,6 +1071,8 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             claim_id: claim_id.clone(),
             task_id: task_id.clone(),
             actor: worker.clone(),
+            expected_generation: Some(1),
+            session_id: None,
             phase: "impl".to_owned(),
             summary: "Ready".to_owned(),
             files_touched: vec!["src/lib.rs".to_owned()],
@@ -1386,6 +1423,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
                 title: "Task 1".to_owned(),
                 acceptance_criteria: vec!["passes".to_owned()],
                 conflict_files: vec!["src/lib.rs".to_owned()],
+                conflict_groups: Vec::new(),
                 depends_on: Vec::new(),
                 verification_contract: VerificationContract {
                     required_commands: vec!["true".to_owned()],
@@ -1420,6 +1458,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
             task_id,
             claim_id,
             holder: actor("agent:w1"),
+            identity: ClaimIdentity::default(),
             lease_ttl_secs: 300,
             max_claim_age_secs: 1200,
             now: t0.checked_add_secs(7).unwrap(),
@@ -1451,7 +1490,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         ("bundle_members", 3),
         ("bundle_review_verdicts", 8),
         ("bundles", 10),
-        ("claims", 19),
+        ("claims", 20),
         ("conflict_locks", 4),
         ("events_index", 7),
         ("evidence_attempts", 12),
@@ -1461,7 +1500,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         ("prds", 13),
         ("progress_entries", 7),
         ("task_evidence", 7),
-        ("tasks", 12),
+        ("tasks", 13),
     ];
     for (table, expected_cols) in expected_col_counts {
         let mut col_stmt = conn

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use anvil_core::{
     ActorId, ClaimId, ClaimStatus, EventId, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId,
-    ProofId, TaskId, TaskStatus, Timestamp, VerificationContract,
+    ProofId, TaskId, TaskStatus, Timestamp, VerificationContract, WorktreeKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -159,6 +159,9 @@ pub struct TaskView {
     pub depends_on: Vec<TaskId>,
     /// Normalized conflict-group file paths.
     pub conflict_files: Vec<String>,
+    /// Normalized cross-PRD conflict-group identifiers.
+    #[serde(default)]
+    pub conflict_groups: Vec<String>,
     /// Active claim ID, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_claim_id: Option<ClaimId>,
@@ -201,7 +204,7 @@ pub struct ClaimView {
     pub session_tag: Option<String>,
     /// Optional worktree kind (`primary`, `linked_harness`, or `anvil_managed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree_kind: Option<String>,
+    pub worktree_kind: Option<WorktreeKind>,
     /// Acquisition timestamp.
     pub claimed_at: Timestamp,
     /// Current lease expiration timestamp.
@@ -216,6 +219,9 @@ pub struct ClaimView {
     pub renewed_count: u64,
     /// Normalized files locked by this claim.
     pub conflict_files: Vec<String>,
+    /// Cross-PRD conflict groups locked by this claim.
+    #[serde(default)]
+    pub conflict_groups: Vec<String>,
     /// Last update timestamp.
     pub updated_at: Timestamp,
 }

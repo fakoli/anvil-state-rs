@@ -12,7 +12,8 @@ use anvil_core::{
     sign_acceptance_proof, verify_task_commands,
 };
 use anvil_store::{
-    ClaimTaskInput, CreateTaskInput, RecordProgressInput, RenewClaimInput, Store, StoreError,
+    ClaimIdentity, ClaimTaskInput, CreateTaskInput, RecordProgressInput, RenewClaimInput,
+    RenewalOutcome, Store, StoreError,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -538,6 +539,7 @@ fn dispatch(command: Commands, state_dir: &Path) -> Result<(String, Value), CliE
                 holder,
                 lease_ttl_secs: args.ttl_secs,
                 max_claim_age_secs: args.max_age_secs,
+                identity: ClaimIdentity::default(),
                 now,
             })?;
             let claim = store.get_claim(&claim_id)?;
@@ -562,6 +564,8 @@ fn dispatch(command: Commands, state_dir: &Path) -> Result<(String, Value), CliE
                 claim_id: claim_id.clone(),
                 task_id: task_id.clone(),
                 actor,
+                expected_generation: None,
+                session_id: None,
                 phase: args.phase,
                 summary: args.summary,
                 files_touched: args.files,
@@ -582,18 +586,53 @@ fn dispatch(command: Commands, state_dir: &Path) -> Result<(String, Value), CliE
             let store = Store::open(state_dir)?;
             let claim_id = ClaimId::new(args.claim_id)?;
             let actor = ActorId::new(args.actor)?;
-            let ev = store.renew_claim(RenewClaimInput {
+            let outcome = store.renew_claim(RenewClaimInput {
                 claim_id: claim_id.clone(),
                 actor,
+                expected_generation: None,
+                session_id: None,
                 lease_ttl_secs: args.ttl_secs,
                 now,
             })?;
             let claim = store.get_claim(&claim_id)?;
-            let text = format!(
-                "Renewed {} until {}",
-                claim.claim_id, claim.lease_expires_at
-            );
-            Ok((text, json!({ "event_id": ev.id, "claim": claim })))
+            match outcome {
+                RenewalOutcome::Renewed { event, .. } => {
+                    let text = format!(
+                        "Renewed {} until {}",
+                        claim.claim_id, claim.lease_expires_at
+                    );
+                    Ok((
+                        text,
+                        json!({
+                            "renewed": true,
+                            "noop": false,
+                            "event_id": event.id,
+                            "claim": claim,
+                        }),
+                    ))
+                }
+                RenewalOutcome::NoOp {
+                    lease_expires_at,
+                    last_renewed_progress_seq,
+                    reason,
+                    ..
+                } => {
+                    let text = format!(
+                        "No-op renewal for {} (unchanged until {}): {}",
+                        claim.claim_id, lease_expires_at, reason
+                    );
+                    Ok((
+                        text,
+                        json!({
+                            "renewed": false,
+                            "noop": true,
+                            "reason": reason,
+                            "last_renewed_progress_seq": last_renewed_progress_seq,
+                            "claim": claim,
+                        }),
+                    ))
+                }
+            }
         }
         Commands::Reap(args) => {
             let store = Store::open(state_dir)?;
@@ -734,6 +773,7 @@ fn handle_task(
                     title: title.clone(),
                     acceptance_criteria,
                     conflict_files,
+                    conflict_groups: Vec::new(),
                     depends_on: deps,
                     verification_contract: VerificationContract {
                         required_commands: verify_cmds,

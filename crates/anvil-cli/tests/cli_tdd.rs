@@ -160,8 +160,8 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     );
     assert!(ok);
 
-    // Renew without progress MUST fail
-    let (ok_renew_early, _) = run_json(
+    // Renew without observed file progress MUST no-op without extending lease
+    let (ok_renew_early, renew_early_json) = run_json(
         &state_dir,
         &[
             "renew",
@@ -172,7 +172,10 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
             "1800",
         ],
     );
-    assert!(!ok_renew_early, "renew without progress must fail");
+    assert!(ok_renew_early, "renew without progress should return no-op");
+    assert_eq!(renew_early_json["data"]["renewed"], false);
+    assert_eq!(renew_early_json["data"]["noop"], true);
+    assert_eq!(renew_early_json["data"]["claim"]["renewed_count"], 0);
 
     let (ok, _) = run_json(
         &state_dir,
@@ -187,12 +190,14 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
             "impl",
             "--summary",
             "Wired CLI commands",
+            "--file",
+            "crates/anvil-cli/src/main.rs",
         ],
     );
     assert!(ok);
 
-    // Renew AFTER progress succeeds
-    let (ok_renew, _) = run_json(
+    // Renew AFTER observed file progress succeeds
+    let (ok_renew, renew_json) = run_json(
         &state_dir,
         &[
             "renew",
@@ -204,6 +209,8 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
         ],
     );
     assert!(ok_renew, "renew after progress should succeed");
+    assert_eq!(renew_json["data"]["renewed"], true);
+    assert_eq!(renew_json["data"]["claim"]["renewed_count"], 1);
 
     // Reap smoke check (0 expired claims)
     let (ok_reap, reap_json) = run_json(&state_dir, &["reap"]);
