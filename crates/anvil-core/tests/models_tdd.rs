@@ -12,7 +12,7 @@ use anvil_core::{
     TaskStatusChangedData, Timestamp, VerificationContract, VerificationRecordedData,
     VerifiedCommandResult, VerifiedProof, sha256_hex,
 };
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use proptest::prelude::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -438,6 +438,66 @@ fn models_timestamp_enforces_strict_rfc3339_z_and_rejects_malformed_inputs() {
     let near_min = Timestamp::parse_rfc3339_z("0000-01-01T00:00:00Z").unwrap();
     assert!(near_min.checked_add_secs(-1).is_none());
 
+    // Exact boundary values 0000-01-01T00:00:00Z and 9999-12-31T23:59:59.999999999Z roundtrip cleanly
+    let min_boundary = Timestamp::from_utc(
+        NaiveDate::from_ymd_opt(0, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc(),
+    )
+    .unwrap();
+    assert_eq!(min_boundary.to_rfc3339_z(), "0000-01-01T00:00:00Z");
+    assert_eq!(
+        Timestamp::parse_rfc3339_z(&min_boundary.to_rfc3339_z()).unwrap(),
+        min_boundary
+    );
+
+    let max_boundary = Timestamp::try_from(
+        NaiveDate::from_ymd_opt(9999, 12, 31)
+            .unwrap()
+            .and_hms_nano_opt(23, 59, 59, 999_999_999)
+            .unwrap()
+            .and_utc(),
+    )
+    .unwrap();
+    assert_eq!(
+        max_boundary.to_rfc3339_z(),
+        "9999-12-31T23:59:59.999999999Z"
+    );
+    assert_eq!(
+        Timestamp::parse_rfc3339_z(&max_boundary.to_rfc3339_z()).unwrap(),
+        max_boundary
+    );
+
+    // Timestamp::from_utc and TryFrom<DateTime<Utc>> MUST reject negative years, >9999 years, and leap seconds
+    let neg_year = NaiveDate::from_ymd_opt(-1, 12, 31)
+        .unwrap()
+        .and_hms_opt(23, 59, 59)
+        .unwrap()
+        .and_utc();
+    assert!(matches!(
+        Timestamp::from_utc(neg_year),
+        Err(CoreError::InvalidTimestamp { .. })
+    ));
+    assert!(matches!(
+        Timestamp::from_utc(DateTime::<Utc>::MAX_UTC),
+        Err(CoreError::InvalidTimestamp { .. })
+    ));
+    assert!(matches!(
+        Timestamp::try_from(DateTime::<Utc>::MIN_UTC),
+        Err(CoreError::InvalidTimestamp { .. })
+    ));
+    let leap_sec = NaiveDate::from_ymd_opt(2026, 12, 31)
+        .unwrap()
+        .and_hms_nano_opt(23, 59, 59, 1_500_000_000)
+        .unwrap()
+        .and_utc();
+    assert!(matches!(
+        Timestamp::from_utc(leap_sec),
+        Err(CoreError::InvalidTimestamp { .. })
+    ));
+
     let rejected = [
         "",
         "2026-12-08T10:15:30+00:00",
@@ -478,7 +538,7 @@ proptest! {
         nanos in 0u32..1_000_000_000u32,
     ) {
         let dt = Utc.timestamp_opt(secs, nanos).single().unwrap();
-        let ts = Timestamp::from_utc(dt);
+        let ts = Timestamp::from_utc(dt).unwrap();
         let formatted = ts.to_rfc3339_z();
         prop_assert_eq!(formatted.as_bytes().get(10), Some(&b'T'));
         prop_assert!(formatted.ends_with('Z'));
