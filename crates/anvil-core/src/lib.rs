@@ -119,6 +119,9 @@ pub use transitions::{
     validate_task_review, validate_task_status_transition,
 };
 pub use verify::{
-    CommandExecution, CommandRunner, CommandSpec, LocalCommandRunner, VerificationRequest,
-    verify_task_commands,
+    CommandExecution, CommandMismatch, CommandMismatchKind, CommandRunner, CommandSpec,
+    LocalCommandRunner, MAX_COMMAND_BYTES, MAX_COMMAND_TIMEOUT_SECS, MAX_DIAGNOSTIC_DETAIL_BYTES,
+    MAX_OUTPUT_BYTES, MAX_VERIFICATION_COMMANDS, MIN_COMMAND_TIMEOUT_SECS,
+    MIN_CONTRACT_OUTPUT_BYTES, VERIFICATION_FAILED_EVENT_ACTION, VerificationFailureReport,
+    VerificationOutcome, VerificationRequest, verify_task_commands, verify_task_commands_outcome,
 };

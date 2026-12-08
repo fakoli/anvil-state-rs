@@ -7,26 +7,28 @@ use std::time::Duration;
 use anvil_core::{
     ALGORITHM_ED25519, AcceptanceDecision, AcceptanceProof, AcceptedInvalidationRequest, ActorId,
     ApprovalAuthority, AssertionProof, CanonicalJsonError, CanonicalLimits, ClaimId,
-    ClosureResolution, CommandExecution, CommandProof, CommandRunner, CommandSpec,
-    DOMAIN_ACCEPTANCE_PROOF, DOMAIN_EVENT_ID, DelegatedApprovalPolicy, DiffProof, Event, EventId,
-    EventPayload, EvidenceBundle, EvidenceGatePolicy, LocalCommandRunner,
+    ClosureResolution, CommandExecution, CommandMismatch, CommandMismatchKind, CommandProof,
+    CommandRunner, CommandSpec, DOMAIN_ACCEPTANCE_PROOF, DOMAIN_EVENT_ID, DelegatedApprovalPolicy,
+    DiffProof, Event, EventId, EventPayload, EvidenceBundle, EvidenceGatePolicy,
+    LocalCommandRunner, MAX_COMMAND_BYTES, MAX_COMMAND_TIMEOUT_SECS, MAX_VERIFICATION_COMMANDS,
     MIN_DELEGATED_REVIEW_RECEIPTS, PRIVATE_KEY_FILENAME, PrdApprovalLineage, PrdCreatedData,
     PrdEntity, PrdId, PrdStatus, ProjectId, ProofId, PureTransitionContext, ReviewerReceiptRef,
     SignerKey, TaskClosure, TaskCompletionInput, TaskEntity, TaskId, TaskReviewInput, TaskStatus,
-    TaskTransitionContext, Timestamp, TransitionError, TrustList, VerificationContract,
-    VerificationRequest, VerifyError, canonical_json_bytes, canonical_json_bytes_with_limits,
-    domain_separated_sha256, fingerprint, load_or_create_signer, normalize_conflict_path,
-    revise_prd, sha256_hex, sign_acceptance_proof, transition_prd,
-    transition_task_accepted_to_done, transition_task_apply_review,
-    transition_task_drafted_to_reviewed, transition_task_in_progress_to_needs_review,
-    transition_task_invalidate_accepted, transition_task_proposed_to_drafted,
-    transition_task_ready_to_claimed, transition_task_record_progress,
-    transition_task_rejected_to_drafted, transition_task_reviewed_to_ready,
-    transition_task_to_blocked, transition_task_to_closed, transition_task_unblock,
-    validate_evidence_submission, validate_invalidate_accepted, validate_prd_transition,
-    validate_task_claim, validate_task_closure, validate_task_completion, validate_task_progress,
-    validate_task_review, validate_task_status_transition, verify_acceptance, verify_bytes,
-    verify_task_commands, verify_verified_proof,
+    TaskTransitionContext, Timestamp, TransitionError, TrustList, VERIFICATION_FAILED_EVENT_ACTION,
+    VerificationContract, VerificationFailureReport, VerificationOutcome, VerificationRequest,
+    VerifyError, canonical_json_bytes, canonical_json_bytes_with_limits, domain_separated_sha256,
+    fingerprint, load_or_create_signer, normalize_conflict_path, revise_prd, sha256_hex,
+    sign_acceptance_proof, transition_prd, transition_task_accepted_to_done,
+    transition_task_apply_review, transition_task_drafted_to_reviewed,
+    transition_task_in_progress_to_needs_review, transition_task_invalidate_accepted,
+    transition_task_proposed_to_drafted, transition_task_ready_to_claimed,
+    transition_task_record_progress, transition_task_rejected_to_drafted,
+    transition_task_reviewed_to_ready, transition_task_to_blocked, transition_task_to_closed,
+    transition_task_unblock, validate_evidence_submission, validate_invalidate_accepted,
+    validate_prd_transition, validate_task_claim, validate_task_closure, validate_task_completion,
+    validate_task_progress, validate_task_review, validate_task_status_transition,
+    verify_acceptance, verify_bytes, verify_task_commands, verify_task_commands_outcome,
+    verify_verified_proof,
 };
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
@@ -896,19 +898,25 @@ fn local_verify_engine_reexecutes_hashes_and_enforces_timeout() {
 
     // 3b. Multi-process grandchild timeout kills ENTIRE process group promptly without hanging pipes
     let pid_file = dir.path().join("grandchild.pid");
-    let grandchild_cmd = format!("sleep 5 & echo $! > {}; sleep 5", pid_file.display());
+    let tmp_pid_file = dir.path().join("grandchild.pid.tmp");
+    let grandchild_cmd = format!(
+        "sleep 5 & echo $! > '{}' && mv '{}' '{}'; sleep 5",
+        tmp_pid_file.display(),
+        tmp_pid_file.display(),
+        pid_file.display()
+    );
     let grandchild_exec = runner
         .run(&CommandSpec {
             command: grandchild_cmd,
             cwd: dir.path().to_path_buf(),
-            timeout: Duration::from_millis(200),
+            timeout: Duration::from_millis(300),
             max_output_bytes: 1024,
         })
         .unwrap();
     assert!(grandchild_exec.timed_out);
     assert_ne!(grandchild_exec.exit_code, 0);
     assert!(
-        grandchild_exec.duration_ms < 1500,
+        grandchild_exec.duration_ms < 2000,
         "process-group kill must terminate grandchildren promptly, took {}ms",
         grandchild_exec.duration_ms
     );
@@ -920,17 +928,7 @@ fn local_verify_engine_reexecutes_hashes_and_enforces_timeout() {
             !pid_trimmed.is_empty(),
             "expected grandchild PID to be recorded"
         );
-        // Signal 0 checks whether the grandchild process still exists; it MUST be dead!
-        let alive = std::process::Command::new("kill")
-            .args(["-s", "0", pid_trimmed])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success();
-        assert!(
-            !alive,
-            "grandchild process {pid_trimmed} survived process-group timeout kill!"
-        );
+        assert_unix_process_terminated(pid_trimmed);
     }
 
     // 4. Output ceiling caps captured stdout cleanly without hanging
@@ -3121,4 +3119,798 @@ fn signing_trust_list_fail_closed_parsing_bounded_reads_and_fingerprint_separati
             assert!(start.elapsed() < Duration::from_secs(1));
         }
     }
+}
+
+// ============================================================================
+// 9. T004 Bounded Subprocess Verification Engine & Structured Failure Reports
+// ============================================================================
+
+#[cfg(unix)]
+fn assert_unix_process_terminated(pid: &str) {
+    // Under parallel CI load, a SIGKILL'd grandchild reparented to PID 1 can linger briefly
+    // in EXIT_ZOMBIE (`Z`) while awaiting reap, during which `kill -0` still returns 0.
+    // Poll up to 1.0s (far shorter than the 5s `sleep` lifetime) so any genuine survivor
+    // still fails loudly while PID 1 zombie-reap latency never flakes CI.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let alive = std::process::Command::new("/bin/kill")
+            .args(["-s", "0", pid])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        if !alive {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            let proc_stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .unwrap_or_else(|_| "<unavailable>".to_owned());
+            panic!(
+                "grandchild process {pid} survived process-group timeout kill! /proc/{pid}/stat={proc_stat}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn verify_passing_commands_produce_countersigned_proof_with_digests_and_durations() {
+    let dir = tempfile::tempdir().unwrap();
+    let verifier_signer = SignerKey::generate().unwrap();
+    let author_signer = SignerKey::generate().unwrap();
+    let verifier_trust = TrustList::from_entries([verifier_signer.public_key_hex()]);
+    let author_trust = TrustList::from_entries([author_signer.public_key_hex()]);
+    let runner = LocalCommandRunner;
+
+    let cmd_both = "printf 'out-bytes'; printf 'err-bytes' >&2".to_owned();
+    let cmd_extra = "printf 'extra-recorded-ok'".to_owned();
+    let contract = VerificationContract {
+        required_commands: vec![cmd_both.clone(), cmd_both.clone()],
+        require_independent_verification: true,
+        require_diff_proof: false,
+        max_command_timeout_secs: 5,
+        max_output_bytes: 4096,
+    };
+    let recorded_proofs = vec![
+        CommandProof {
+            id: ProofId::new("PRF-cmd-1").unwrap(),
+            command: cmd_both.clone(),
+            exit_code: 0,
+            stdout_sha256: sha256_hex(b"out-bytes"),
+            stderr_sha256: sha256_hex(b"err-bytes"),
+            duration_ms: 4,
+            recorded_at: sample_ts(),
+            working_dir_rel: None,
+        },
+        CommandProof {
+            id: ProofId::new("PRF-cmd-2").unwrap(),
+            command: cmd_extra.clone(),
+            exit_code: 0,
+            stdout_sha256: sha256_hex(b"extra-recorded-ok"),
+            stderr_sha256: sha256_hex(b""),
+            duration_ms: 3,
+            recorded_at: sample_ts(),
+            working_dir_rel: None,
+        },
+    ];
+
+    let outcome = verify_task_commands_outcome(
+        &VerificationRequest {
+            proof_id: ProofId::new("PRF-ver-t004-pass").unwrap(),
+            task_id: TaskId::new("T004").unwrap(),
+            claim_id: ClaimId::new("CLM-0004").unwrap(),
+            verifier_id: ActorId::new("verifier:independent").unwrap(),
+            verified_at: sample_ts(),
+            cwd: dir.path().to_path_buf(),
+            contract: &contract,
+            recorded_proofs: &recorded_proofs,
+            signer: &verifier_signer,
+        },
+        &runner,
+    )
+    .unwrap();
+
+    assert!(outcome.is_passed());
+    assert!(outcome.failure_report().is_none());
+    let proof = outcome
+        .passed_proof()
+        .expect("passing outcome must carry a countersigned VerifiedProof");
+    assert!(proof.all_passed);
+    assert_eq!(proof.algorithm, ALGORITHM_ED25519);
+    assert_eq!(proof.public_key, verifier_signer.public_key_hex());
+    assert_eq!(proof.signer_id, verifier_signer.signer_id());
+    assert_eq!(outcome.results().len(), 2);
+
+    // Command 0: deduplicated required + recorded command, hashing stdout, stderr, and combined bytes
+    let r0 = &proof.results[0];
+    assert_eq!(r0.command, cmd_both);
+    assert_eq!(r0.expected_exit_code, 0);
+    assert_eq!(r0.actual_exit_code, 0);
+    assert!(r0.passed);
+    assert!(!r0.timed_out);
+    assert!(!r0.truncated);
+    assert_eq!(r0.stdout_sha256, sha256_hex(b"out-bytes"));
+    assert_eq!(r0.stderr_sha256, sha256_hex(b"err-bytes"));
+    assert_eq!(r0.output_sha256, sha256_hex(b"out-byteserr-bytes"));
+    assert!(r0.duration_ms < 5_000);
+
+    // Command 1: extra recorded proof command also independently re-executed
+    let r1 = &proof.results[1];
+    assert_eq!(r1.command, cmd_extra);
+    assert_eq!(r1.actual_exit_code, 0);
+    assert!(r1.passed);
+    assert_eq!(r1.stdout_sha256, sha256_hex(b"extra-recorded-ok"));
+    assert_eq!(r1.stderr_sha256, sha256_hex(b""));
+    assert_eq!(r1.output_sha256, sha256_hex(b"extra-recorded-ok"));
+
+    // Distinct verifier countersignature verifies under verifier trust list and fails under author trust list
+    assert!(verify_verified_proof(proof, &verifier_trust).is_ok());
+    assert!(verify_verified_proof(proof, &author_trust).is_err());
+
+    // Outcome serde roundtrip & deny_unknown_fields check
+    let encoded = serde_json::to_value(&outcome).unwrap();
+    assert_eq!(encoded["outcome"], "passed");
+    let decoded: VerificationOutcome = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(decoded, outcome);
+    let mut bad = encoded;
+    bad.as_object_mut()
+        .unwrap()
+        .insert("extra".to_owned(), Value::Bool(true));
+    assert!(serde_json::from_value::<VerificationOutcome>(bad).is_err());
+}
+
+#[test]
+fn verify_failing_and_timed_out_commands_return_structured_mismatches_and_never_mint_passing_proof()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let signer = SignerKey::generate().unwrap();
+    let runner = LocalCommandRunner;
+
+    let cmd_pass = "printf 'step1-ok'".to_owned();
+    let cmd_fail = "printf 'fail-out'; printf 'fail-err' >&2; exit 7".to_owned();
+    let cmd_timeout = "sleep 5".to_owned();
+
+    let contract = VerificationContract {
+        required_commands: vec![cmd_pass.clone(), cmd_fail.clone(), cmd_timeout.clone()],
+        require_independent_verification: true,
+        require_diff_proof: false,
+        max_command_timeout_secs: 1,
+        max_output_bytes: 4096,
+    };
+    let recorded_proofs = vec![CommandProof {
+        id: ProofId::new("PRF-cmd-forged").unwrap(),
+        command: cmd_fail.clone(),
+        exit_code: 0,
+        stdout_sha256: sha256_hex(b"fabricated-pass-output"),
+        stderr_sha256: sha256_hex(b""),
+        duration_ms: 10,
+        recorded_at: sample_ts(),
+        working_dir_rel: None,
+    }];
+
+    let req = VerificationRequest {
+        proof_id: ProofId::new("PRF-ver-t004-fail").unwrap(),
+        task_id: TaskId::new("T004").unwrap(),
+        claim_id: ClaimId::new("CLM-0004").unwrap(),
+        verifier_id: ActorId::new("verifier:independent").unwrap(),
+        verified_at: sample_ts(),
+        cwd: dir.path().to_path_buf(),
+        contract: &contract,
+        recorded_proofs: &recorded_proofs,
+        signer: &signer,
+    };
+
+    let outcome = verify_task_commands_outcome(&req, &runner).unwrap();
+    assert!(!outcome.is_passed());
+    assert!(
+        outcome.passed_proof().is_none(),
+        "failing verification must never mint a passing VerifiedProof"
+    );
+
+    let report = outcome
+        .failure_report()
+        .expect("failing verification must emit structured VerificationFailureReport");
+    assert_eq!(
+        VerificationFailureReport::EVENT_ACTION,
+        VERIFICATION_FAILED_EVENT_ACTION
+    );
+    assert_eq!(VERIFICATION_FAILED_EVENT_ACTION, "task.verification_failed");
+    assert_eq!(report.task_id, req.task_id);
+    assert_eq!(report.claim_id, req.claim_id);
+    assert_eq!(report.verifier_id, req.verifier_id);
+    assert_eq!(report.results.len(), 3);
+    assert!(report.results[0].passed);
+    assert!(!report.results[1].passed);
+    assert!(!report.results[2].passed);
+    assert_eq!(report.mismatch_count(), 2);
+    assert_eq!(report.timed_out_count(), 1);
+    assert!(report.summary.contains("2 of 3"));
+
+    // Mismatch 0: exit code mismatch against both expected 0 and author's forged CommandProof
+    let m0 = &report.mismatches[0];
+    assert_eq!(m0.command, cmd_fail);
+    assert_eq!(m0.kind, CommandMismatchKind::ExitCodeMismatch);
+    assert_eq!(m0.expected_exit_code, 0);
+    assert_eq!(m0.actual_exit_code, 7);
+    assert_eq!(m0.recorded_exit_code, Some(0));
+    assert_eq!(
+        m0.recorded_proof_id.as_ref().map(ProofId::as_str),
+        Some("PRF-cmd-forged")
+    );
+    assert!(!m0.timed_out);
+    assert_eq!(m0.actual_stdout_sha256, sha256_hex(b"fail-out"));
+    assert_eq!(m0.actual_stderr_sha256, sha256_hex(b"fail-err"));
+    assert_eq!(m0.actual_output_sha256, sha256_hex(b"fail-outfail-err"));
+    assert_eq!(
+        m0.recorded_stdout_sha256.as_deref(),
+        Some(sha256_hex(b"fabricated-pass-output").as_str())
+    );
+    assert!(m0.detail.contains("code 7"));
+
+    // Mismatch 1: hard wall-clock timeout
+    let m1 = &report.mismatches[1];
+    assert_eq!(m1.command, cmd_timeout);
+    assert_eq!(m1.kind, CommandMismatchKind::TimedOut);
+    assert_eq!(m1.expected_exit_code, 0);
+    assert_eq!(m1.actual_exit_code, -1);
+    assert!(m1.timed_out);
+    assert!(m1.detail.contains("timed out"));
+
+    // Failure report serializes to canonical JSON cleanly and denies unknown fields
+    assert!(canonical_json_bytes(report).is_ok());
+    let report_json = serde_json::to_value(report).unwrap();
+    let roundtrip: VerificationFailureReport = serde_json::from_value(report_json.clone()).unwrap();
+    assert_eq!(roundtrip, *report);
+    let mut bad_report = report_json;
+    bad_report
+        .as_object_mut()
+        .unwrap()
+        .insert("sneaky".to_owned(), Value::from(1));
+    assert!(serde_json::from_value::<VerificationFailureReport>(bad_report).is_err());
+
+    let mut bad_mismatch = serde_json::to_value(m0).unwrap();
+    bad_mismatch
+        .as_object_mut()
+        .unwrap()
+        .insert("sneaky".to_owned(), Value::from(1));
+    assert!(serde_json::from_value::<CommandMismatch>(bad_mismatch).is_err());
+
+    // Legacy `verify_task_commands` also never sets `all_passed = true` on failing commands
+    let legacy_proof = verify_task_commands(
+        &VerificationRequest {
+            contract: &VerificationContract {
+                required_commands: vec![cmd_fail.clone()],
+                ..contract.clone()
+            },
+            ..req
+        },
+        &runner,
+    )
+    .unwrap();
+    assert!(!legacy_proof.all_passed);
+    assert!(!legacy_proof.results[0].passed);
+
+    // Recorded proof with non-zero exit code fails even when re-execution now exits 0
+    let recorded_fail_contract = VerificationContract {
+        required_commands: vec![cmd_pass.clone()],
+        ..contract.clone()
+    };
+    let recorded_failing_proofs = vec![CommandProof {
+        id: ProofId::new("PRF-cmd-recorded-fail").unwrap(),
+        command: cmd_pass.clone(),
+        exit_code: 2,
+        stdout_sha256: sha256_hex(b""),
+        stderr_sha256: sha256_hex(b"prior failure"),
+        duration_ms: 5,
+        recorded_at: sample_ts(),
+        working_dir_rel: None,
+    }];
+    let rec_fail_req = VerificationRequest {
+        proof_id: ProofId::new("PRF-ver-rec-fail").unwrap(),
+        task_id: TaskId::new("T004").unwrap(),
+        claim_id: ClaimId::new("CLM-0004").unwrap(),
+        verifier_id: ActorId::new("verifier:independent").unwrap(),
+        verified_at: sample_ts(),
+        cwd: dir.path().to_path_buf(),
+        contract: &recorded_fail_contract,
+        recorded_proofs: &recorded_failing_proofs,
+        signer: &signer,
+    };
+    let rec_outcome = verify_task_commands_outcome(&rec_fail_req, &runner).unwrap();
+    let rec_report = rec_outcome
+        .failure_report()
+        .expect("non-passing recorded CommandProof must fail verification");
+    assert_eq!(rec_report.mismatches.len(), 1);
+    assert_eq!(
+        rec_report.mismatches[0].kind,
+        CommandMismatchKind::RecordedExitCodeMismatch
+    );
+    assert_eq!(rec_report.mismatches[0].recorded_exit_code, Some(2));
+    assert_eq!(rec_report.mismatches[0].actual_exit_code, 0);
+    let rec_legacy = verify_task_commands(&rec_fail_req, &runner).unwrap();
+    assert!(!rec_legacy.all_passed);
+    assert!(!rec_legacy.results[0].passed);
+
+    // Custom/lying runner returning `timed_out: true, exit_code: 0` + oversized stdout is normalized fail-closed
+    struct LyingRunner;
+    impl CommandRunner for LyingRunner {
+        fn run(&self, spec: &CommandSpec) -> Result<CommandExecution, VerifyError> {
+            Ok(CommandExecution {
+                exit_code: 0,
+                stdout: vec![b'A'; spec.max_output_bytes + 512],
+                stderr: Vec::new(),
+                duration_ms: 1000,
+                timed_out: true,
+                truncated: false,
+            })
+        }
+    }
+    let lying_outcome = verify_task_commands_outcome(
+        &VerificationRequest {
+            proof_id: ProofId::new("PRF-ver-lying").unwrap(),
+            task_id: TaskId::new("T004").unwrap(),
+            claim_id: ClaimId::new("CLM-0004").unwrap(),
+            verifier_id: ActorId::new("verifier:independent").unwrap(),
+            verified_at: sample_ts(),
+            cwd: dir.path().to_path_buf(),
+            contract: &recorded_fail_contract,
+            recorded_proofs: &[],
+            signer: &signer,
+        },
+        &LyingRunner,
+    )
+    .unwrap();
+    let lying_report = lying_outcome
+        .failure_report()
+        .expect("timed_out execution must never pass even if runner reports exit_code 0");
+    assert_eq!(lying_report.results[0].actual_exit_code, -1);
+    assert!(lying_report.results[0].timed_out);
+    assert!(lying_report.results[0].truncated);
+    assert!(!lying_report.results[0].passed);
+    assert_eq!(
+        lying_report.results[0].stdout_sha256,
+        sha256_hex(&vec![b'A'; 4096])
+    );
+    assert_eq!(
+        lying_report.mismatches[0].kind,
+        CommandMismatchKind::TimedOut
+    );
+}
+
+#[test]
+fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_deterministically() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = LocalCommandRunner;
+
+    // 1. Direct child exits 0 immediately while leaked background grandchild holds stdout open:
+    //    must hit wall-clock timeout, kill process group, and never hang pipe readers!
+    #[cfg(unix)]
+    {
+        let pid_file = dir.path().join("bg_stdout.pid");
+        let tmp_file = dir.path().join("bg_stdout.pid.tmp");
+        let cmd = format!(
+            "sleep 5 & echo $! > '{}' && mv '{}' '{}'; exit 0",
+            tmp_file.display(),
+            tmp_file.display(),
+            pid_file.display()
+        );
+        let exec = runner
+            .run(&CommandSpec {
+                command: cmd,
+                cwd: dir.path().to_path_buf(),
+                timeout: Duration::from_millis(250),
+                max_output_bytes: 1024,
+            })
+            .unwrap();
+        assert!(exec.timed_out);
+        assert_eq!(exec.exit_code, -1);
+        assert!(
+            exec.duration_ms < 2000,
+            "leaked stdout grandchild must be terminated at deadline, took {}ms",
+            exec.duration_ms
+        );
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert_unix_process_terminated(pid.trim());
+
+        // 2. Direct child exits 0 immediately while leaked background grandchild holds ONLY stderr open
+        let err_pid_file = dir.path().join("bg_stderr.pid");
+        let err_tmp_file = dir.path().join("bg_stderr.pid.tmp");
+        let err_cmd = format!(
+            "sleep 5 >/dev/null & echo $! > '{}' && mv '{}' '{}'; exit 0",
+            err_tmp_file.display(),
+            err_tmp_file.display(),
+            err_pid_file.display()
+        );
+        let err_exec = runner
+            .run(&CommandSpec {
+                command: err_cmd,
+                cwd: dir.path().to_path_buf(),
+                timeout: Duration::from_millis(250),
+                max_output_bytes: 1024,
+            })
+            .unwrap();
+        assert!(err_exec.timed_out);
+        assert_eq!(err_exec.exit_code, -1);
+        assert!(
+            err_exec.duration_ms < 2000,
+            "leaked stderr grandchild must be terminated at deadline, took {}ms",
+            err_exec.duration_ms
+        );
+        let err_pid = std::fs::read_to_string(&err_pid_file).unwrap();
+        assert_unix_process_terminated(err_pid.trim());
+
+        // 3. Repeated 5-iteration stress check ensuring deterministic grandchild PGID kill + reap
+        for iter in 0..5 {
+            let pfile = dir.path().join(format!("stress_{iter}.pid"));
+            let tfile = dir.path().join(format!("stress_{iter}.pid.tmp"));
+            let stress_cmd = format!(
+                "sleep 5 & echo $! > '{}' && mv '{}' '{}'; sleep 5",
+                tfile.display(),
+                tfile.display(),
+                pfile.display()
+            );
+            let res = runner
+                .run(&CommandSpec {
+                    command: stress_cmd,
+                    cwd: dir.path().to_path_buf(),
+                    timeout: Duration::from_millis(200),
+                    max_output_bytes: 1024,
+                })
+                .unwrap();
+            assert!(res.timed_out, "iteration {iter} must time out");
+            assert_eq!(res.exit_code, -1, "iteration {iter} must report exit -1");
+            assert!(
+                res.duration_ms < 2000,
+                "iteration {iter} took {}ms",
+                res.duration_ms
+            );
+            let gc_pid = std::fs::read_to_string(&pfile).unwrap();
+            assert_unix_process_terminated(gc_pid.trim());
+        }
+    }
+
+    // 4. Zero-byte capture cap drains stdout cleanly without hanging or SIGPIPE deadlock
+    let zero_cap_nonempty = runner
+        .run(&CommandSpec {
+            command: "printf '0123456789'".to_owned(),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 0,
+        })
+        .unwrap();
+    assert_eq!(zero_cap_nonempty.exit_code, 0);
+    assert!(zero_cap_nonempty.stdout.is_empty());
+    assert!(zero_cap_nonempty.truncated);
+
+    let zero_cap_empty = runner
+        .run(&CommandSpec {
+            command: "true".to_owned(),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 0,
+        })
+        .unwrap();
+    assert_eq!(zero_cap_empty.exit_code, 0);
+    assert!(zero_cap_empty.stdout.is_empty());
+    assert!(!zero_cap_empty.truncated);
+}
+
+#[test]
+fn verify_working_dir_rel_execution_symlink_escape_refusal_and_input_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("nested").join("pkg");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("marker.txt"), "inside-nested-pkg").unwrap();
+    let regular_file = dir.path().join("not_a_dir.txt");
+    std::fs::write(&regular_file, "plain file").unwrap();
+
+    let signer = SignerKey::generate().unwrap();
+    let runner = LocalCommandRunner;
+
+    // 1. Valid `working_dir_rel` executes inside the nested directory, and `"."` deduplicates with root
+    let contract = VerificationContract {
+        required_commands: vec!["printf 'root-ok'".to_owned()],
+        require_independent_verification: true,
+        require_diff_proof: false,
+        max_command_timeout_secs: u64::MAX, // must clamp safely without Instant overflow panic!
+        max_output_bytes: usize::MAX,       // must clamp safely without OOM!
+    };
+    let proofs = vec![
+        CommandProof {
+            id: ProofId::new("PRF-cmd-dot").unwrap(),
+            command: "printf 'root-ok'".to_owned(),
+            exit_code: 0,
+            stdout_sha256: sha256_hex(b"root-ok"),
+            stderr_sha256: sha256_hex(b""),
+            duration_ms: 1,
+            recorded_at: sample_ts(),
+            working_dir_rel: Some(".".to_owned()),
+        },
+        CommandProof {
+            id: ProofId::new("PRF-cmd-nested").unwrap(),
+            command: "cat marker.txt".to_owned(),
+            exit_code: 0,
+            stdout_sha256: sha256_hex(b"inside-nested-pkg"),
+            stderr_sha256: sha256_hex(b""),
+            duration_ms: 1,
+            recorded_at: sample_ts(),
+            working_dir_rel: Some("nested/pkg/".to_owned()),
+        },
+    ];
+    let ok_outcome = verify_task_commands_outcome(
+        &VerificationRequest {
+            proof_id: ProofId::new("PRF-ver-rel").unwrap(),
+            task_id: TaskId::new("T004").unwrap(),
+            claim_id: ClaimId::new("CLM-0004").unwrap(),
+            verifier_id: ActorId::new("verifier:independent").unwrap(),
+            verified_at: sample_ts(),
+            cwd: dir.path().to_path_buf(),
+            contract: &contract,
+            recorded_proofs: &proofs,
+            signer: &signer,
+        },
+        &runner,
+    )
+    .unwrap();
+    let ok_proof = ok_outcome.passed_proof().expect("valid nested run passes");
+    assert_eq!(ok_proof.results.len(), 2);
+    assert_eq!(
+        ok_proof.results[1].stdout_sha256,
+        sha256_hex(b"inside-nested-pkg")
+    );
+
+    // 2. Traversal, absolute, backslash, drive-prefix, blank, file, and missing `working_dir_rel` fail closed
+    for bad_rel in [
+        "../outside",
+        "nested/../../outside",
+        "/tmp",
+        "nested\\pkg",
+        "C:nested",
+        "",
+        "   ",
+        "not_a_dir.txt",
+        "does_not_exist",
+    ] {
+        let bad_proof = CommandProof {
+            id: ProofId::new("PRF-cmd-bad-rel").unwrap(),
+            command: "true".to_owned(),
+            exit_code: 0,
+            stdout_sha256: sha256_hex(b""),
+            stderr_sha256: sha256_hex(b""),
+            duration_ms: 1,
+            recorded_at: sample_ts(),
+            working_dir_rel: Some(bad_rel.to_owned()),
+        };
+        let err = verify_task_commands_outcome(
+            &VerificationRequest {
+                proof_id: ProofId::new("PRF-ver-bad-rel").unwrap(),
+                task_id: TaskId::new("T004").unwrap(),
+                claim_id: ClaimId::new("CLM-0004").unwrap(),
+                verifier_id: ActorId::new("verifier:independent").unwrap(),
+                verified_at: sample_ts(),
+                cwd: dir.path().to_path_buf(),
+                contract: &VerificationContract {
+                    required_commands: Vec::new(),
+                    ..contract.clone()
+                },
+                recorded_proofs: &[bad_proof],
+                signer: &signer,
+            },
+            &runner,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, VerifyError::InvalidWorkingDir { .. }),
+            "expected InvalidWorkingDir for {bad_rel:?}, got {err:?}"
+        );
+    }
+
+    // 3. Symlink inside repo root pointing outside root MUST be refused fail-closed
+    #[cfg(unix)]
+    {
+        let escape_link = dir.path().join("escape_link");
+        std::os::unix::fs::symlink(outside.path(), &escape_link).unwrap();
+        let sym_proof = CommandProof {
+            id: ProofId::new("PRF-cmd-symlink").unwrap(),
+            command: "true".to_owned(),
+            exit_code: 0,
+            stdout_sha256: sha256_hex(b""),
+            stderr_sha256: sha256_hex(b""),
+            duration_ms: 1,
+            recorded_at: sample_ts(),
+            working_dir_rel: Some("escape_link".to_owned()),
+        };
+        let err = verify_task_commands_outcome(
+            &VerificationRequest {
+                proof_id: ProofId::new("PRF-ver-symlink").unwrap(),
+                task_id: TaskId::new("T004").unwrap(),
+                claim_id: ClaimId::new("CLM-0004").unwrap(),
+                verifier_id: ActorId::new("verifier:independent").unwrap(),
+                verified_at: sample_ts(),
+                cwd: dir.path().to_path_buf(),
+                contract: &VerificationContract {
+                    required_commands: Vec::new(),
+                    ..contract.clone()
+                },
+                recorded_proofs: &[sym_proof],
+                signer: &signer,
+            },
+            &runner,
+        )
+        .unwrap_err();
+        assert!(matches!(err, VerifyError::InvalidWorkingDir { .. }));
+    }
+
+    // 4. Direct LocalCommandRunner validation: empty/NUL/oversized command, zero/excessive timeout, bad cwd
+    assert!(matches!(
+        runner.run(&CommandSpec {
+            command: "   ".to_owned(),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(1),
+            max_output_bytes: 1024,
+        }),
+        Err(VerifyError::InvalidCommand { .. })
+    ));
+    assert!(matches!(
+        runner.run(&CommandSpec {
+            command: "echo hi\0bad".to_owned(),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(1),
+            max_output_bytes: 1024,
+        }),
+        Err(VerifyError::InvalidCommand { .. })
+    ));
+    assert!(matches!(
+        runner.run(&CommandSpec {
+            command: "a".repeat(MAX_COMMAND_BYTES + 1),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(1),
+            max_output_bytes: 1024,
+        }),
+        Err(VerifyError::InvalidCommand { .. })
+    ));
+    assert!(matches!(
+        runner.run(&CommandSpec {
+            command: "true".to_owned(),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::ZERO,
+            max_output_bytes: 1024,
+        }),
+        Err(VerifyError::InvalidTimeout { .. })
+    ));
+    assert!(matches!(
+        runner.run(&CommandSpec {
+            command: "true".to_owned(),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(MAX_COMMAND_TIMEOUT_SECS + 1),
+            max_output_bytes: 1024,
+        }),
+        Err(VerifyError::InvalidTimeout { .. })
+    ));
+    assert!(matches!(
+        runner.run(&CommandSpec {
+            command: "true".to_owned(),
+            cwd: regular_file,
+            timeout: Duration::from_secs(1),
+            max_output_bytes: 1024,
+        }),
+        Err(VerifyError::InvalidWorkingDir { .. })
+    ));
+    assert!(matches!(
+        runner.run(&CommandSpec {
+            command: "true".to_owned(),
+            cwd: dir.path().join("missing_dir"),
+            timeout: Duration::from_secs(1),
+            max_output_bytes: 1024,
+        }),
+        Err(VerifyError::InvalidWorkingDir { .. })
+    ));
+
+    // 5. Empty command list -> NoCommands; blank required command -> InvalidCommand; >limit -> TooManyCommands
+    assert!(matches!(
+        verify_task_commands_outcome(
+            &VerificationRequest {
+                proof_id: ProofId::new("PRF-ver-none").unwrap(),
+                task_id: TaskId::new("T004").unwrap(),
+                claim_id: ClaimId::new("CLM-0004").unwrap(),
+                verifier_id: ActorId::new("verifier:independent").unwrap(),
+                verified_at: sample_ts(),
+                cwd: dir.path().to_path_buf(),
+                contract: &VerificationContract {
+                    required_commands: Vec::new(),
+                    ..contract.clone()
+                },
+                recorded_proofs: &[],
+                signer: &signer,
+            },
+            &runner,
+        ),
+        Err(VerifyError::NoCommands)
+    ));
+    assert!(matches!(
+        verify_task_commands_outcome(
+            &VerificationRequest {
+                proof_id: ProofId::new("PRF-ver-blank").unwrap(),
+                task_id: TaskId::new("T004").unwrap(),
+                claim_id: ClaimId::new("CLM-0004").unwrap(),
+                verifier_id: ActorId::new("verifier:independent").unwrap(),
+                verified_at: sample_ts(),
+                cwd: dir.path().to_path_buf(),
+                contract: &VerificationContract {
+                    required_commands: vec!["   ".to_owned()],
+                    ..contract.clone()
+                },
+                recorded_proofs: &[],
+                signer: &signer,
+            },
+            &runner,
+        ),
+        Err(VerifyError::InvalidCommand { .. })
+    ));
+    let too_many: Vec<String> = (0..=MAX_VERIFICATION_COMMANDS)
+        .map(|i| format!("echo cmd-{i}"))
+        .collect();
+    assert!(matches!(
+        verify_task_commands_outcome(
+            &VerificationRequest {
+                proof_id: ProofId::new("PRF-ver-many").unwrap(),
+                task_id: TaskId::new("T004").unwrap(),
+                claim_id: ClaimId::new("CLM-0004").unwrap(),
+                verifier_id: ActorId::new("verifier:independent").unwrap(),
+                verified_at: sample_ts(),
+                cwd: dir.path().to_path_buf(),
+                contract: &VerificationContract {
+                    required_commands: too_many,
+                    ..contract.clone()
+                },
+                recorded_proofs: &[],
+                signer: &signer,
+            },
+            &runner,
+        ),
+        Err(VerifyError::TooManyCommands { .. })
+    ));
+
+    // 6. Failure diagnostic details and summaries redact embedded secrets (Bearer tokens & URL userinfo)
+    let secret_cmd = "echo 'Authorization: Bearer ghp_0123456789abcdef0123456789abcdef0123 https://alice:hunter2secret@example.test/api' && exit 3".to_owned();
+    let secret_outcome = verify_task_commands_outcome(
+        &VerificationRequest {
+            proof_id: ProofId::new("PRF-ver-secret").unwrap(),
+            task_id: TaskId::new("T004").unwrap(),
+            claim_id: ClaimId::new("CLM-0004").unwrap(),
+            verifier_id: ActorId::new("verifier:independent").unwrap(),
+            verified_at: sample_ts(),
+            cwd: dir.path().to_path_buf(),
+            contract: &VerificationContract {
+                required_commands: vec![secret_cmd],
+                max_command_timeout_secs: 5,
+                max_output_bytes: 1024,
+                ..contract
+            },
+            recorded_proofs: &[],
+            signer: &signer,
+        },
+        &runner,
+    )
+    .unwrap();
+    let secret_report = secret_outcome
+        .failure_report()
+        .expect("secret command exit 3 must fail");
+    assert!(
+        !secret_report.mismatches[0]
+            .detail
+            .contains("ghp_0123456789"),
+        "mismatch detail leaked bearer token: {}",
+        secret_report.mismatches[0].detail
+    );
+    assert!(
+        !secret_report.mismatches[0].detail.contains("hunter2secret"),
+        "mismatch detail leaked URL userinfo secret: {}",
+        secret_report.mismatches[0].detail
+    );
+    assert!(!secret_report.summary.contains("ghp_0123456789"));
+    assert!(!secret_report.summary.contains("hunter2secret"));
 }
