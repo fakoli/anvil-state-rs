@@ -4,6 +4,7 @@ mod commands;
 mod describe;
 mod doctor;
 mod hooks;
+mod install;
 mod mcp;
 mod workspace;
 

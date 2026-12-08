@@ -1,0 +1,3311 @@
+//! Crash-safe multi-harness installer (`anvil-rs install`) and paste-ready MCP config
+//! generator (`anvil-rs mcp-config`) for Pi, Claude Code, Codex, and Antigravity
+//! (`R021`, `F006`, `OQ002`, `T015.3`).
+//!
+//! Safety & contract invariants:
+//! - Every generated MCP config and native delegation command emits the canonical **absolute**
+//!   path to `anvil-rs` (resolved from `std::env::current_exe()` or validated `--binary`),
+//!   preventing non-login daemon `ENOENT` failures.
+//! - Applies `OQ002` tool-surface defaults: deferred-loading harnesses (`claude-code`,
+//!   `antigravity`) configure full `39`-tool MCP mode (`--planning` + `ANVIL_MCP_PLANNING=1`);
+//!   non-deferred harnesses (`codex`, `pi`) default to lean `27`-tool execution mode unless
+//!   `--planning` is passed (and any target can force `27` via `--no-planning`).
+//! - Delegates natively to externally owned configs (`codex mcp add/remove`, `pi install/remove -l`,
+//!   `agy plugin install/uninstall`, opt-in `claude mcp add/remove`) without hand-editing
+//!   externally owned files such as `~/.codex/config.toml` or `.pi/settings.json`.
+//! - Dry-run by default unless `--write` is passed. All writes use step-by-step ancestor
+//!   symlink verification, `O_NOFOLLOW | O_NONBLOCK` bounded reads, duplicate-key-rejecting JSON
+//!   parsing, exclusive sidecar locking (`~/.anvil/install-log.lock`), pre-write manifest &
+//!   backup persistence, and atomic `create_new` + `sync_all` + `rename` + dir `fsync`.
+//! - Marker-based instruction splice and rollback parse Markdown code fences linearly and reject
+//!   stray, duplicate, nested, inline, indented, or code-fenced Anvil markers fail-closed while
+//!   preserving surrounding user prose and LF/CRLF line endings faithfully.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anvil_core::{Timestamp, contains_secret_literal, redact_json_value, redact_text};
+use anvil_mcp::{EXECUTION_TOOL_COUNT, HarnessKind, PLANNING_ENV_VAR, TOTAL_TOOL_COUNT};
+use clap::Args;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Number, Value, json};
+
+use crate::commands::CommandOutput;
+use crate::workspace::{CliError, GlobalOpts};
+
+/// Shared MCP server key registered in every harness config.
+pub const ANVIL_MCP_SERVER_ID: &str = "anvil";
+
+/// Canonical opening marker wrapping Anvil's managed block in user instruction files.
+pub const INSTRUCTION_BLOCK_BEGIN: &str =
+    "<!-- BEGIN ANVIL (managed by `anvil-rs install` — safe to delete this block) -->";
+
+/// Canonical closing marker wrapping Anvil's managed block in user instruction files.
+pub const INSTRUCTION_BLOCK_END: &str = "<!-- END ANVIL -->";
+
+const BEGIN_MARKER_TOKEN: &str = "<!-- BEGIN ANVIL";
+const END_MARKER_TOKEN: &str = "<!-- END ANVIL";
+const BACKUP_SUFFIX: &str = ".anvil-bak";
+const INSTALL_LOG_FILENAME: &str = "install-log.json";
+const INSTALL_LOCK_FILENAME: &str = "install-log.lock";
+const INSTALL_MANIFEST_SCHEMA_VERSION: u32 = 1;
+const MAX_INSTALL_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const NATIVE_CLI_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_NATIVE_OUTPUT_BYTES: usize = 64 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+#[cfg(unix)]
+const PGID_REAP_GRACE: Duration = Duration::from_millis(250);
+const ANVIL_PI_PACKAGE_ENV: &str = "ANVIL_PI_PACKAGE";
+const ANVIL_ANTIGRAVITY_PLUGIN_ENV: &str = "ANVIL_ANTIGRAVITY_PLUGIN";
+const ANVIL_ROOT_ENV: &str = "ANVIL_ROOT";
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const ANVIL_INSTRUCTION_BODY: &str = "\
+## Anvil State (`anvil-rs`)
+
+Use `anvil-rs` (or the configured `anvil` MCP server) as the source of truth for
+PRDs, task leases, verification evidence, and review gates:
+
+- **Core loop:** `anvil-rs next` -> `anvil-rs claim <TASK>` -> `anvil-rs packet <TASK>` -> `anvil-rs progress <TASK> <phase>` -> `anvil-rs submit <TASK> --commands ... --files-changed ...` -> `anvil-rs verify <TASK>` -> `anvil-rs apply <TASK>`.
+- **Status is downstream of proof:** never bypass verification commands, proof checks, or human/delegated acceptance gates.
+- **MCP tool surfaces (`OQ002`):** deferred-loading harnesses (`claude-code`, `antigravity`) expose all `39` tools (`--planning` / `ANVIL_MCP_PLANNING=1`); non-deferred harnesses (`codex`, `pi`) default to the lean `27`-tool execution surface and can opt into planning tools with `--planning`.
+- **Safe coordination:** check `anvil-rs status --json`, respect exclusive file/conflict-group leases, and use `--worktree` isolation when multiple tasks run concurrently.";
+
+/// CLI arguments for `anvil-rs mcp-config <target>`.
+#[derive(Debug, Clone, Args)]
+pub struct McpConfigArgs {
+    /// First-class target harness (`pi`, `claude-code`, `codex`, `antigravity`; aliases: `claude`, `agy`, `pi-coding-agent`).
+    pub target: String,
+
+    /// Force full 39-tool MCP surface (`--planning` + `ANVIL_MCP_PLANNING=1`) regardless of harness default.
+    #[arg(long, conflicts_with = "no_planning")]
+    pub planning: bool,
+
+    /// Force lean 27-tool execution-only MCP surface (`--no-planning`) regardless of harness default.
+    #[arg(long, conflicts_with = "planning")]
+    pub no_planning: bool,
+
+    /// Explicit absolute path to the `anvil-rs` executable (defaults to canonicalized current binary).
+    #[arg(long)]
+    pub binary: Option<PathBuf>,
+}
+
+/// CLI arguments for `anvil-rs install <target>`.
+#[derive(Debug, Clone, Args)]
+pub struct InstallArgs {
+    /// First-class target harness (`pi`, `claude-code`, `codex`, `antigravity`; aliases: `claude`, `agy`, `pi-coding-agent`).
+    pub target: String,
+
+    /// Apply planned writes and native harness registrations (omit for a safe dry-run).
+    #[arg(long, conflicts_with = "rollback")]
+    pub write: bool,
+
+    /// Surgically undo a prior `--write` for this target and project without discarding later user edits.
+    #[arg(long, conflicts_with = "write")]
+    pub rollback: bool,
+
+    /// Force full 39-tool MCP surface (`--planning` + `ANVIL_MCP_PLANNING=1`) regardless of harness default.
+    #[arg(long, conflicts_with = "no_planning")]
+    pub planning: bool,
+
+    /// Force lean 27-tool execution-only MCP surface (`--no-planning`) regardless of harness default.
+    #[arg(long, conflicts_with = "planning")]
+    pub no_planning: bool,
+
+    /// Explicit absolute path to the `anvil-rs` executable (defaults to canonicalized current binary).
+    #[arg(long)]
+    pub binary: Option<PathBuf>,
+
+    /// Pin `ANVIL_ROOT` to the resolved project root inside the emitted MCP server environment.
+    #[arg(long)]
+    pub pin_root: bool,
+
+    /// Skip splicing Anvil's marked instruction block into the project instruction file.
+    #[arg(long)]
+    pub no_instructions: bool,
+
+    /// Delegate natively to the harness's own CLI (`codex`, `claude`, `pi`, `agy`) instead of writing JSON files directly.
+    #[arg(long)]
+    pub native: bool,
+
+    /// Pi only: delegate via `pi install -l <spec>` (overrides `ANVIL_PI_PACKAGE`).
+    #[arg(long)]
+    pub package: Option<String>,
+
+    /// Antigravity only: delegate via `agy plugin install <dir>` (overrides `ANVIL_ANTIGRAVITY_PLUGIN`).
+    #[arg(long)]
+    pub plugin_dir: Option<PathBuf>,
+}
+
+/// First-class supported harness targets (`R021`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InstallTarget {
+    Pi,
+    ClaudeCode,
+    Codex,
+    Antigravity,
+}
+
+impl InstallTarget {
+    /// Parse a target harness name or accepted alias, failing closed on unknown values.
+    pub fn parse(raw: &str) -> Result<Self, CliError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+            || contains_secret_literal(trimmed)
+        {
+            return Err(CliError::InvalidInput(
+                "invalid target harness identifier; choose one of: pi, claude-code, codex, antigravity"
+                    .to_owned(),
+            ));
+        }
+        match HarnessKind::from_name(trimmed) {
+            Some(HarnessKind::Pi) => Ok(Self::Pi),
+            Some(HarnessKind::ClaudeCode) => Ok(Self::ClaudeCode),
+            Some(HarnessKind::Codex) => Ok(Self::Codex),
+            Some(HarnessKind::Antigravity) => Ok(Self::Antigravity),
+            _ => Err(CliError::InvalidInput(format!(
+                "unknown target harness '{}'; choose one of: pi, claude-code, codex, antigravity",
+                redact_text(trimmed)
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pi => "pi",
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Pi => "Pi",
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    #[must_use]
+    pub fn harness_kind(self) -> HarnessKind {
+        match self {
+            Self::Pi => HarnessKind::Pi,
+            Self::ClaudeCode => HarnessKind::ClaudeCode,
+            Self::Codex => HarnessKind::Codex,
+            Self::Antigravity => HarnessKind::Antigravity,
+        }
+    }
+
+    /// Whether this harness supports native deferred MCP tool loading (`OQ002`).
+    #[must_use]
+    pub fn supports_deferred_tool_loading(self) -> bool {
+        self.harness_kind().supports_deferred_tool_loading()
+    }
+
+    #[must_use]
+    pub const fn mcp_format(self) -> &'static str {
+        match self {
+            Self::Codex => "toml",
+            Self::Pi | Self::ClaudeCode | Self::Antigravity => "json",
+        }
+    }
+
+    #[must_use]
+    pub const fn mcp_top_key(self) -> &'static str {
+        match self {
+            Self::Codex => "mcp_servers",
+            Self::Pi | Self::ClaudeCode | Self::Antigravity => "mcpServers",
+        }
+    }
+
+    #[must_use]
+    pub const fn mcp_target_hint(self) -> &'static str {
+        match self {
+            Self::Pi => ".pi/mcp.json",
+            Self::ClaudeCode => ".mcp.json",
+            Self::Codex => "~/.codex/config.toml",
+            Self::Antigravity => "~/.gemini/config/mcp_config.json",
+        }
+    }
+
+    #[must_use]
+    pub const fn instruction_filename(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "CLAUDE.md",
+            Self::Pi | Self::Codex | Self::Antigravity => "AGENTS.md",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetScope {
+    Project,
+    Home,
+}
+
+impl TargetScope {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Home => "home",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct McpServerSpec {
+    target: InstallTarget,
+    binary_path: PathBuf,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    deferred_loading: bool,
+    planning_enabled: bool,
+    tool_count: usize,
+    tool_surface: &'static str,
+}
+
+impl McpServerSpec {
+    fn to_json_entry(&self) -> Value {
+        let mut obj = Map::new();
+        if self.target == InstallTarget::ClaudeCode {
+            obj.insert("type".to_owned(), Value::String("stdio".to_owned()));
+        }
+        obj.insert(
+            "command".to_owned(),
+            Value::String(self.binary_path.display().to_string()),
+        );
+        obj.insert(
+            "args".to_owned(),
+            Value::Array(self.args.iter().cloned().map(Value::String).collect()),
+        );
+        if !self.env.is_empty() {
+            let mut env_obj = Map::new();
+            for (k, v) in &self.env {
+                env_obj.insert(k.clone(), Value::String(v.clone()));
+            }
+            obj.insert("env".to_owned(), Value::Object(env_obj));
+        }
+        Value::Object(obj)
+    }
+
+    fn render_config_text(&self) -> Result<String, CliError> {
+        match self.target.mcp_format() {
+            "toml" => render_toml_config(self.target.mcp_top_key(), self),
+            "json" => {
+                let mut servers = Map::new();
+                servers.insert(ANVIL_MCP_SERVER_ID.to_owned(), self.to_json_entry());
+                let mut doc = Map::new();
+                doc.insert(self.target.mcp_top_key().to_owned(), Value::Object(servers));
+                let mut rendered = serde_json::to_string_pretty(&Value::Object(doc))?;
+                rendered.push('\n');
+                Ok(rendered)
+            }
+            other => Err(CliError::InvalidInput(format!(
+                "unsupported config format {other:?}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallManifest {
+    schema_version: u32,
+    installs: BTreeMap<String, InstallRecord>,
+    paths: BTreeMap<String, PathRecord>,
+}
+
+impl Default for InstallManifest {
+    fn default() -> Self {
+        Self {
+            schema_version: INSTALL_MANIFEST_SCHEMA_VERSION,
+            installs: BTreeMap::new(),
+            paths: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallRecord {
+    target: String,
+    project_root: String,
+    installed_at: String,
+    paths: Vec<String>,
+    #[serde(default)]
+    native_mode: Option<String>,
+    #[serde(default)]
+    native_package: Option<String>,
+    #[serde(default)]
+    native_cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathRecord {
+    created: bool,
+    backup: Option<String>,
+    kind: String,
+    scope: String,
+    #[serde(default)]
+    target_client: Option<String>,
+    #[serde(default)]
+    entry: Option<Value>,
+    refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NativeCommandOutcome {
+    argv: Vec<String>,
+    cmd: String,
+    ran: bool,
+    ok: Option<bool>,
+    detail: String,
+}
+
+#[derive(Debug, Clone)]
+struct PlannedFileWrite {
+    scope: TargetScope,
+    scope_root: PathBuf,
+    rel_subdirs: Vec<String>,
+    filename: String,
+    full_path: PathBuf,
+    kind: &'static str,
+    action: &'static str,
+    content: String,
+    target_client: Option<String>,
+    entry: Option<Value>,
+    private_mode: bool,
+}
+
+#[derive(Debug, Clone)]
+enum NativePlan {
+    None,
+    Codex {
+        argv: Vec<String>,
+    },
+    ClaudeCodeProject {
+        argv: Vec<String>,
+        cwd: PathBuf,
+    },
+    PiPackage {
+        argv: Vec<String>,
+        spec: String,
+        cwd: PathBuf,
+    },
+    AntigravityPlugin {
+        argv: Vec<String>,
+    },
+}
+
+impl NativePlan {
+    fn mode_label(&self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Codex { .. } => Some("codex"),
+            Self::ClaudeCodeProject { .. } => Some("claude-code"),
+            Self::PiPackage { .. } => Some("pi"),
+            Self::AntigravityPlugin { .. } => Some("antigravity"),
+        }
+    }
+
+    fn commands(&self) -> Vec<(Vec<String>, Option<PathBuf>)> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Codex { argv } | Self::AntigravityPlugin { argv } => vec![(argv.clone(), None)],
+            Self::ClaudeCodeProject { argv, cwd } | Self::PiPackage { argv, cwd, .. } => {
+                vec![(argv.clone(), Some(cwd.clone()))]
+            }
+        }
+    }
+
+    fn native_package(&self) -> Option<String> {
+        match self {
+            Self::PiPackage { spec, .. } => Some(spec.clone()),
+            _ => None,
+        }
+    }
+
+    fn native_cwd(&self) -> Option<String> {
+        match self {
+            Self::ClaudeCodeProject { cwd, .. } | Self::PiPackage { cwd, .. } => {
+                Some(cwd.display().to_string())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Read-only, project-free `anvil-rs mcp-config <target>` handler (`R021`, `OQ002`).
+pub fn handle_mcp_config(
+    args: McpConfigArgs,
+    global: &GlobalOpts,
+) -> Result<CommandOutput, CliError> {
+    let target = InstallTarget::parse(&args.target)?;
+    let binary_path = resolve_anvil_binary_path(args.binary.as_deref())?;
+    let pinned_root = match global.cwd.as_deref() {
+        Some(dir) => Some(resolve_pinned_root(dir)?),
+        None => None,
+    };
+    let planning_override = resolve_planning_override(args.planning, args.no_planning);
+    let spec = build_mcp_server_spec(
+        target,
+        binary_path,
+        planning_override,
+        pinned_root.as_deref(),
+    );
+    let config_text = spec.render_config_text()?;
+
+    let data = redact_json_value(&json!({
+        "target": target.as_str(),
+        "display_name": target.display_name(),
+        "format": target.mcp_format(),
+        "target_file": target.mcp_target_hint(),
+        "binary_path": spec.binary_path.display().to_string(),
+        "deferred_loading": spec.deferred_loading,
+        "planning_enabled": spec.planning_enabled,
+        "tool_surface": spec.tool_surface,
+        "tool_count": spec.tool_count,
+        "server_id": ANVIL_MCP_SERVER_ID,
+        "server_spec": spec.to_json_entry(),
+        "config_text": config_text,
+    }));
+
+    let paste_text = config_text
+        .strip_suffix('\n')
+        .unwrap_or(&config_text)
+        .to_owned();
+    let stderr_hint = if global.json {
+        None
+    } else {
+        Some(format!(
+            "# paste into {} ({}, {} tools)",
+            target.mcp_target_hint(),
+            spec.tool_surface,
+            spec.tool_count
+        ))
+    };
+
+    Ok(CommandOutput {
+        text: paste_text,
+        data,
+        exit_code: 0,
+        silent: false,
+        raw_stdout: false,
+        raw_stderr: stderr_hint,
+    })
+}
+
+/// Crash-safe multi-harness `anvil-rs install <target> [--write|--rollback]` handler (`R021`, `OQ002`).
+pub fn handle_install(
+    args: InstallArgs,
+    global: &GlobalOpts,
+    now: Timestamp,
+) -> Result<CommandOutput, CliError> {
+    let target = InstallTarget::parse(&args.target)?;
+    validate_target_specific_flags(target, &args)?;
+
+    let project_root = resolve_install_project_root(global)?;
+    let home_dir = resolve_home_dir()?;
+
+    if args.rollback {
+        return handle_install_rollback(target, &project_root, &home_dir);
+    }
+
+    let binary_path = resolve_anvil_binary_path(args.binary.as_deref())?;
+    let planning_override = resolve_planning_override(args.planning, args.no_planning);
+    let pinned_root = if args.pin_root {
+        Some(project_root.as_path())
+    } else {
+        None
+    };
+    let spec = build_mcp_server_spec(target, binary_path, planning_override, pinned_root);
+    let native_plan = build_native_plan(target, &args, &spec, &project_root)?;
+
+    let (mcp_write, instr_write, native_results) = if args.write {
+        // Serialize planning, backups, manifest persistence, and atomic writes under
+        // `~/.anvil/install-log.lock` so concurrent `--write` runs sharing a file never
+        // overwrite each other with stale pre-lock snapshots.
+        let lock = acquire_install_lock(&home_dir)?;
+        let mcp_write = plan_mcp_write(target, &spec, &native_plan, &project_root, &home_dir)?;
+        let instr_write = plan_instruction_write(target, &args, &native_plan, &project_root)?;
+        let mut planned_writes = Vec::new();
+        if let Some(ref w) = mcp_write {
+            planned_writes.push(w.clone());
+        }
+        if let Some(ref w) = instr_write {
+            planned_writes.push(w.clone());
+        }
+        let native_results = apply_install_writes_locked(
+            &lock,
+            target,
+            &project_root,
+            &home_dir,
+            &planned_writes,
+            &native_plan,
+            now,
+        )?;
+        (mcp_write, instr_write, native_results)
+    } else {
+        let mcp_write = plan_mcp_write(target, &spec, &native_plan, &project_root, &home_dir)?;
+        let instr_write = plan_instruction_write(target, &args, &native_plan, &project_root)?;
+        let native_results = native_plan
+            .commands()
+            .into_iter()
+            .map(|(argv, _)| NativeCommandOutcome {
+                cmd: format_argv_display(&argv),
+                argv,
+                ran: false,
+                ok: None,
+                detail: String::new(),
+            })
+            .collect();
+        (mcp_write, instr_write, native_results)
+    };
+
+    let mcp_summary = match &mcp_write {
+        Some(w) => json!({
+            "path": w.full_path.display().to_string(),
+            "action": display_action(w.action, args.write),
+            "mode": "direct_json_merge",
+        }),
+        None => json!({
+            "path": Value::Null,
+            "action": "delegated",
+            "mode": native_plan.mode_label().unwrap_or("skipped"),
+            "target_file": target.mcp_target_hint(),
+        }),
+    };
+    let instr_summary = match &instr_write {
+        Some(w) => json!({
+            "path": w.full_path.display().to_string(),
+            "action": display_action(w.action, args.write),
+        }),
+        None => json!({
+            "path": project_root.join(target.instruction_filename()).display().to_string(),
+            "action": "skipped",
+        }),
+    };
+
+    let mut lines = Vec::new();
+    let mode_tag = if args.write { "applied" } else { "dry-run" };
+    lines.push(format!(
+        "anvil-rs install {} ({mode_tag}): binary={}, surface={} ({} tools)",
+        target.as_str(),
+        spec.binary_path.display(),
+        spec.tool_surface,
+        spec.tool_count
+    ));
+    if let Some(ref w) = mcp_write {
+        lines.push(format!(
+            "  mcp-config: {} -> {}",
+            display_action(w.action, args.write),
+            w.full_path.display()
+        ));
+    } else if !native_results.is_empty() {
+        lines.push(format!(
+            "  mcp-config: delegated natively to {} (externally owned: {})",
+            target.display_name(),
+            target.mcp_target_hint()
+        ));
+    }
+    if let Some(ref w) = instr_write {
+        lines.push(format!(
+            "  instructions: {} -> {}",
+            display_action(w.action, args.write),
+            w.full_path.display()
+        ));
+    } else {
+        lines.push("  instructions: skipped".to_owned());
+    }
+    for outcome in &native_results {
+        let status = match (outcome.ran, outcome.ok) {
+            (false, _) => "would run (or run manually)",
+            (true, Some(true)) => "ran ok",
+            (true, Some(false)) => "ran failed",
+            (true, None) => "ran",
+        };
+        if outcome.detail.is_empty() {
+            lines.push(format!("  native [{status}]: {}", outcome.cmd));
+        } else {
+            lines.push(format!(
+                "  native [{status}]: {} ({})",
+                outcome.cmd, outcome.detail
+            ));
+        }
+    }
+    if !args.write {
+        lines.push("Dry-run only — nothing was written. Re-run with --write to apply.".to_owned());
+    } else {
+        lines.push(format!(
+            "Undo with: anvil-rs install {} --rollback",
+            target.as_str()
+        ));
+    }
+
+    let data = redact_json_value(&json!({
+        "target": target.as_str(),
+        "display_name": target.display_name(),
+        "write": args.write,
+        "rollback": false,
+        "project_root": project_root.display().to_string(),
+        "binary_path": spec.binary_path.display().to_string(),
+        "deferred_loading": spec.deferred_loading,
+        "planning_enabled": spec.planning_enabled,
+        "tool_surface": spec.tool_surface,
+        "tool_count": spec.tool_count,
+        "server_spec": spec.to_json_entry(),
+        "mcp": mcp_summary,
+        "instruction": instr_summary,
+        "native": native_results,
+    }));
+
+    Ok(CommandOutput::ok(redact_text(&lines.join("\n")), data))
+}
+
+fn validate_target_specific_flags(
+    target: InstallTarget,
+    args: &InstallArgs,
+) -> Result<(), CliError> {
+    if args.package.is_some() && target != InstallTarget::Pi {
+        return Err(CliError::InvalidInput(format!(
+            "--package is only valid for target 'pi', not '{}'",
+            target.as_str()
+        )));
+    }
+    if args.plugin_dir.is_some() && target != InstallTarget::Antigravity {
+        return Err(CliError::InvalidInput(format!(
+            "--plugin-dir is only valid for target 'antigravity', not '{}'",
+            target.as_str()
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_planning_override(planning: bool, no_planning: bool) -> Option<bool> {
+    if planning {
+        Some(true)
+    } else if no_planning {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn build_mcp_server_spec(
+    target: InstallTarget,
+    binary_path: PathBuf,
+    planning_override: Option<bool>,
+    pinned_root: Option<&Path>,
+) -> McpServerSpec {
+    let deferred_loading = target.supports_deferred_tool_loading();
+    let planning_enabled = planning_override.unwrap_or(deferred_loading);
+    let (tool_surface, tool_count) = if planning_enabled {
+        ("full_with_planning", TOTAL_TOOL_COUNT)
+    } else {
+        ("execution_only", EXECUTION_TOOL_COUNT)
+    };
+
+    let mut args = vec![
+        "mcp".to_owned(),
+        "--harness".to_owned(),
+        target.as_str().to_owned(),
+    ];
+    let mut env = BTreeMap::new();
+
+    if planning_enabled {
+        args.push("--planning".to_owned());
+        env.insert(PLANNING_ENV_VAR.to_owned(), "1".to_owned());
+    } else if planning_override == Some(false) {
+        args.push("--no-planning".to_owned());
+    }
+
+    if let Some(root) = pinned_root {
+        env.insert(ANVIL_ROOT_ENV.to_owned(), root.display().to_string());
+    }
+
+    McpServerSpec {
+        target,
+        binary_path,
+        args,
+        env,
+        deferred_loading,
+        planning_enabled,
+        tool_count,
+        tool_surface,
+    }
+}
+
+fn build_native_plan(
+    target: InstallTarget,
+    args: &InstallArgs,
+    spec: &McpServerSpec,
+    project_root: &Path,
+) -> Result<NativePlan, CliError> {
+    match target {
+        InstallTarget::Codex => {
+            // Codex owns `~/.codex/config.toml`; ALWAYS delegate natively via `codex mcp add`.
+            let mut argv = vec![
+                "codex".to_owned(),
+                "mcp".to_owned(),
+                "add".to_owned(),
+                ANVIL_MCP_SERVER_ID.to_owned(),
+            ];
+            for (k, v) in &spec.env {
+                argv.push("--env".to_owned());
+                argv.push(format!("{k}={v}"));
+            }
+            argv.push("--".to_owned());
+            argv.push(spec.binary_path.display().to_string());
+            argv.extend(spec.args.iter().cloned());
+            Ok(NativePlan::Codex { argv })
+        }
+        InstallTarget::ClaudeCode => {
+            if !args.native {
+                return Ok(NativePlan::None);
+            }
+            let mut argv = vec![
+                "claude".to_owned(),
+                "mcp".to_owned(),
+                "add".to_owned(),
+                "--scope".to_owned(),
+                "project".to_owned(),
+                "--transport".to_owned(),
+                "stdio".to_owned(),
+            ];
+            for (k, v) in &spec.env {
+                argv.push("--env".to_owned());
+                argv.push(format!("{k}={v}"));
+            }
+            argv.push(ANVIL_MCP_SERVER_ID.to_owned());
+            argv.push("--".to_owned());
+            argv.push(spec.binary_path.display().to_string());
+            argv.extend(spec.args.iter().cloned());
+            Ok(NativePlan::ClaudeCodeProject {
+                argv,
+                cwd: project_root.to_path_buf(),
+            })
+        }
+        InstallTarget::Pi => {
+            let env_pkg = std::env::var(ANVIL_PI_PACKAGE_ENV)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let selected = args
+                .package
+                .as_deref()
+                .map(str::trim)
+                .map(ToOwned::to_owned)
+                .or(env_pkg);
+            match selected {
+                Some(raw_spec) => {
+                    let valid = validate_package_spec(&raw_spec)?;
+                    Ok(NativePlan::PiPackage {
+                        argv: vec![
+                            "pi".to_owned(),
+                            "install".to_owned(),
+                            "-l".to_owned(),
+                            valid.clone(),
+                        ],
+                        spec: valid,
+                        cwd: project_root.to_path_buf(),
+                    })
+                }
+                None if args.native => Err(CliError::InvalidInput(format!(
+                    "pi native package delegation requires --package <spec> or {ANVIL_PI_PACKAGE_ENV}"
+                ))),
+                None => Ok(NativePlan::None),
+            }
+        }
+        InstallTarget::Antigravity => {
+            let env_dir = std::env::var(ANVIL_ANTIGRAVITY_PLUGIN_ENV)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let selected = args.plugin_dir.clone().or(env_dir);
+            match selected {
+                Some(raw_dir) => {
+                    let resolved_dir = resolve_plugin_dir(&raw_dir, project_root)?;
+                    Ok(NativePlan::AntigravityPlugin {
+                        argv: vec![
+                            "agy".to_owned(),
+                            "plugin".to_owned(),
+                            "install".to_owned(),
+                            resolved_dir.display().to_string(),
+                        ],
+                    })
+                }
+                None if args.native => Err(CliError::InvalidInput(format!(
+                    "antigravity native plugin delegation requires --plugin-dir <dir> or {ANVIL_ANTIGRAVITY_PLUGIN_ENV}"
+                ))),
+                None => Ok(NativePlan::None),
+            }
+        }
+    }
+}
+
+fn plan_mcp_write(
+    target: InstallTarget,
+    spec: &McpServerSpec,
+    native_plan: &NativePlan,
+    project_root: &Path,
+    home_dir: &Path,
+) -> Result<Option<PlannedFileWrite>, CliError> {
+    if !matches!(native_plan, NativePlan::None) {
+        return Ok(None);
+    }
+
+    let (scope, scope_root, rel_subdirs, filename, private_mode): (
+        TargetScope,
+        PathBuf,
+        Vec<String>,
+        String,
+        bool,
+    ) = match target {
+        InstallTarget::ClaudeCode => (
+            TargetScope::Project,
+            project_root.to_path_buf(),
+            Vec::new(),
+            ".mcp.json".to_owned(),
+            false,
+        ),
+        InstallTarget::Pi => (
+            TargetScope::Project,
+            project_root.to_path_buf(),
+            vec![".pi".to_owned()],
+            "mcp.json".to_owned(),
+            false,
+        ),
+        InstallTarget::Antigravity => (
+            TargetScope::Home,
+            home_dir.to_path_buf(),
+            vec![".gemini".to_owned(), "config".to_owned()],
+            "mcp_config.json".to_owned(),
+            true,
+        ),
+        InstallTarget::Codex => return Ok(None),
+    };
+
+    let full_path = validate_scoped_target_path(&scope_root, &rel_subdirs, &filename, scope)?;
+    let existed = match fs::symlink_metadata(&full_path) {
+        Ok(_) => true,
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    let merged = merge_json_mcp_config(&full_path, target, spec)?;
+
+    Ok(Some(PlannedFileWrite {
+        scope,
+        scope_root,
+        rel_subdirs,
+        filename,
+        full_path,
+        kind: "config",
+        action: if existed { "merged" } else { "wrote" },
+        content: merged,
+        target_client: Some(target.as_str().to_owned()),
+        entry: Some(spec.to_json_entry()),
+        private_mode,
+    }))
+}
+
+fn plan_instruction_write(
+    target: InstallTarget,
+    args: &InstallArgs,
+    native_plan: &NativePlan,
+    project_root: &Path,
+) -> Result<Option<PlannedFileWrite>, CliError> {
+    if args.no_instructions {
+        return Ok(None);
+    }
+    // Antigravity plugins bundle rules/AGENTS.md natively, so skip splicing in plugin mode.
+    if matches!(native_plan, NativePlan::AntigravityPlugin { .. }) {
+        return Ok(None);
+    }
+
+    let filename = target.instruction_filename().to_owned();
+    let full_path =
+        validate_scoped_target_path(project_root, &[], &filename, TargetScope::Project)?;
+    let existing = read_optional_regular_utf8(&full_path)?;
+    let action = if existing.is_some() {
+        "merged"
+    } else {
+        "wrote"
+    };
+    let spliced = splice_instruction_block(existing.as_deref(), ANVIL_INSTRUCTION_BODY)?;
+
+    Ok(Some(PlannedFileWrite {
+        scope: TargetScope::Project,
+        scope_root: project_root.to_path_buf(),
+        rel_subdirs: Vec::new(),
+        filename,
+        full_path,
+        kind: "instruction",
+        action,
+        content: spliced,
+        target_client: None,
+        entry: None,
+        private_mode: false,
+    }))
+}
+
+fn apply_install_writes_locked(
+    _lock: &InstallLockGuard,
+    target: InstallTarget,
+    project_root: &Path,
+    home_dir: &Path,
+    planned_writes: &[PlannedFileWrite],
+    native_plan: &NativePlan,
+    now: Timestamp,
+) -> Result<Vec<NativeCommandOutcome>, CliError> {
+    let mut manifest = load_install_manifest(home_dir)?;
+    let key = install_key(project_root, target);
+    let new_native_mode = native_plan.mode_label();
+    let new_native_pkg = native_plan.native_package();
+
+    // Fail closed on conflicting mode switches or Pi package changes so an existing
+    // installation's rollback identity is never silently clobbered.
+    let mut merged_path_keys: Vec<String> = Vec::new();
+    if let Some(existing_rec) = manifest.installs.get(&key) {
+        if existing_rec.native_mode.as_deref() != new_native_mode {
+            let old_label = existing_rec.native_mode.as_deref().unwrap_or("direct_json");
+            let new_label = new_native_mode.unwrap_or("direct_json");
+            return Err(CliError::InvalidInput(format!(
+                "project already has {} installed in '{}' mode; run `anvil-rs install {} --rollback` before switching to '{}' mode",
+                target.as_str(),
+                old_label,
+                target.as_str(),
+                new_label
+            )));
+        }
+        if existing_rec.native_package != new_native_pkg {
+            return Err(CliError::InvalidInput(format!(
+                "project already has pi package {:?} recorded; refusing to overwrite rollback identity — run `anvil-rs install pi --rollback` first",
+                existing_rec.native_package.as_deref().unwrap_or("")
+            )));
+        }
+        for existing_path in &existing_rec.paths {
+            if !merged_path_keys.contains(existing_path) {
+                merged_path_keys.push(existing_path.clone());
+            }
+        }
+    }
+
+    // Re-validate every target path and prepare backups under the lock BEFORE mutating anything.
+    for write in planned_writes {
+        let _ = validate_scoped_target_path(
+            &write.scope_root,
+            &write.rel_subdirs,
+            &write.filename,
+            write.scope,
+        )?;
+        let path_str = write.full_path.display().to_string();
+        let existed = fs::symlink_metadata(&write.full_path).is_ok();
+
+        let rec = manifest
+            .paths
+            .entry(path_str.clone())
+            .or_insert_with(|| PathRecord {
+                created: !existed,
+                backup: None,
+                kind: write.kind.to_owned(),
+                scope: write.scope.as_str().to_owned(),
+                target_client: write.target_client.clone(),
+                entry: write.entry.clone(),
+                refs: Vec::new(),
+            });
+
+        // First-touch-wins backup for pre-existing files (never clobber the user's pristine copy).
+        if !rec.created && rec.backup.is_none() && existed {
+            let bak_path = create_first_touch_backup(write)?;
+            rec.backup = Some(bak_path.display().to_string());
+        }
+        if !rec.refs.contains(&key) {
+            rec.refs.push(key.clone());
+        }
+        if let Some(ref entry) = write.entry {
+            rec.entry = Some(entry.clone());
+        }
+        if let Some(ref client) = write.target_client {
+            rec.target_client = Some(client.clone());
+        }
+        if !merged_path_keys.contains(&path_str) {
+            merged_path_keys.push(path_str);
+        }
+    }
+
+    // Persist install record BEFORE writing live files or spawning native CLIs (crash-safe).
+    let native_cmds = native_plan.commands();
+    if !merged_path_keys.is_empty() || !native_cmds.is_empty() {
+        manifest.installs.insert(
+            key,
+            InstallRecord {
+                target: target.as_str().to_owned(),
+                project_root: project_root.display().to_string(),
+                installed_at: now.to_rfc3339_z(),
+                paths: merged_path_keys,
+                native_mode: new_native_mode.map(ToOwned::to_owned),
+                native_package: new_native_pkg,
+                native_cwd: native_plan.native_cwd(),
+            },
+        );
+        save_install_manifest(home_dir, &manifest)?;
+    }
+
+    for write in planned_writes {
+        write_atomic_file_under(
+            &write.scope_root,
+            &write.rel_subdirs,
+            &write.filename,
+            write.content.as_bytes(),
+            write.private_mode,
+        )?;
+    }
+
+    let mut native_results = Vec::with_capacity(native_cmds.len());
+    for (argv, cwd) in native_cmds {
+        let outcome = run_native_cli_command(&argv, cwd.as_deref());
+        if outcome.ran && outcome.ok == Some(false) {
+            let detail = if outcome.detail.is_empty() {
+                "command exited non-zero".to_owned()
+            } else {
+                outcome.detail.clone()
+            };
+            return Err(CliError::InvalidInput(format!(
+                "native {} installer command failed (`{}`): {} — run `anvil-rs install {} --rollback` to undo",
+                target.display_name(),
+                outcome.cmd,
+                detail,
+                target.as_str()
+            )));
+        }
+        native_results.push(outcome);
+    }
+    Ok(native_results)
+}
+
+fn handle_install_rollback(
+    target: InstallTarget,
+    project_root: &Path,
+    home_dir: &Path,
+) -> Result<CommandOutput, CliError> {
+    let _lock = acquire_install_lock(home_dir)?;
+    let mut manifest = load_install_manifest(home_dir)?;
+    let key = install_key(project_root, target);
+
+    let Some(entry) = manifest.installs.get(&key).cloned() else {
+        let note = format!(
+            "nothing recorded to roll back for {} in {}",
+            target.as_str(),
+            project_root.display()
+        );
+        let data = redact_json_value(&json!({
+            "target": target.as_str(),
+            "write": false,
+            "rollback": true,
+            "project_root": project_root.display().to_string(),
+            "restored": [],
+            "native": [],
+            "note": note,
+        }));
+        return Ok(CommandOutput::ok(redact_text(&note), data));
+    };
+
+    // Pre-validate the entire manifest entry (native mode/args/cwd + every recorded path,
+    // allowlisted target, exact sibling `.anvil-bak`, target_client, and instruction markers)
+    // BEFORE mutating any file on disk or invoking any native CLI.
+    if let Some(ref native_mode) = entry.native_mode {
+        match native_mode.as_str() {
+            "codex" | "antigravity" => {}
+            "claude-code" => {
+                if let Some(ref raw_cwd) = entry.native_cwd {
+                    validate_recorded_native_cwd(raw_cwd, project_root)?;
+                }
+            }
+            "pi" => {
+                if let Some(ref raw_cwd) = entry.native_cwd {
+                    validate_recorded_native_cwd(raw_cwd, project_root)?;
+                }
+                if let Some(ref spec) = entry.native_package
+                    && !spec.is_empty()
+                {
+                    let _ = validate_package_spec(spec)?;
+                }
+            }
+            other => {
+                return Err(CliError::InvalidInput(format!(
+                    "invalid recorded native_mode {:?} in install manifest",
+                    redact_text(other)
+                )));
+            }
+        }
+    }
+
+    for path_str in &entry.paths {
+        let Some(rec) = manifest.paths.get(path_str) else {
+            continue;
+        };
+        let scope = parse_target_scope(&rec.scope)?;
+        if !matches!(rec.kind.as_str(), "config" | "instruction") {
+            return Err(CliError::InvalidInput(format!(
+                "invalid recorded path kind {:?} in install manifest",
+                redact_text(&rec.kind)
+            )));
+        }
+        if let Some(ref client_str) = rec.target_client {
+            let _ = InstallTarget::parse(client_str)?;
+        }
+        let scope_root = match scope {
+            TargetScope::Home => home_dir,
+            TargetScope::Project => project_root,
+        };
+        let target_path = PathBuf::from(path_str);
+        let (rel_subdirs, filename) =
+            decompose_and_validate_existing_scoped_path(scope_root, &target_path, scope)?;
+        if !is_allowed_anvil_install_target(scope, &rec.kind, &rel_subdirs, &filename) {
+            return Err(CliError::InvalidInput(format!(
+                "refusing rollback of non-Anvil recorded target path: {}",
+                target_path.display()
+            )));
+        }
+        if let Some(ref bp) = rec.backup {
+            validate_backup_path_for_target(scope_root, &target_path, Path::new(bp), scope)?;
+        }
+        let has_other_refs = rec.refs.iter().any(|r| r.as_str() != key.as_str());
+        if !has_other_refs
+            && rec.kind == "instruction"
+            && let Some(existing) = read_optional_regular_utf8(&target_path)?
+        {
+            let _ = strip_instruction_block(&existing)?;
+        }
+    }
+
+    // Undo file-side footprint now that all fail-closed validations succeeded.
+    let mut restored_items = Vec::new();
+    let mut paths_to_drop = Vec::new();
+
+    for path_str in &entry.paths {
+        let Some(rec) = manifest.paths.get_mut(path_str) else {
+            restored_items.push(json!({"path": path_str, "action": "absent"}));
+            continue;
+        };
+
+        let remaining_refs: Vec<String> = rec
+            .refs
+            .iter()
+            .filter(|r| r.as_str() != key.as_str())
+            .cloned()
+            .collect();
+        if !remaining_refs.is_empty() {
+            rec.refs = remaining_refs;
+            restored_items.push(json!({"path": path_str, "action": "kept (shared)"}));
+            continue;
+        }
+
+        let scope = parse_target_scope(&rec.scope)?;
+        let scope_root = match scope {
+            TargetScope::Home => home_dir,
+            TargetScope::Project => project_root,
+        };
+        let target_path = PathBuf::from(path_str);
+        let (rel_subdirs, filename) =
+            decompose_and_validate_existing_scoped_path(scope_root, &target_path, scope)?;
+
+        let bak_path = rec.backup.as_deref().map(PathBuf::from);
+        if let Some(ref bp) = bak_path {
+            validate_backup_path_for_target(scope_root, &target_path, bp, scope)?;
+        }
+
+        let outcome = if rec.kind == "instruction" {
+            rollback_instruction_file(
+                scope_root,
+                &rel_subdirs,
+                &filename,
+                &target_path,
+                bak_path.as_deref(),
+            )?
+        } else {
+            let client = rec
+                .target_client
+                .as_deref()
+                .map(InstallTarget::parse)
+                .transpose()?
+                .unwrap_or(target);
+            rollback_json_config_file(
+                scope_root,
+                &rel_subdirs,
+                &filename,
+                &target_path,
+                bak_path.as_deref(),
+                rec.created,
+                client,
+                rec.entry.as_ref(),
+                scope == TargetScope::Home,
+            )?
+        };
+
+        restored_items.push(outcome);
+        paths_to_drop.push(path_str.clone());
+    }
+
+    for p in paths_to_drop {
+        manifest.paths.remove(&p);
+    }
+
+    // Native harness rollback with cross-project refcounting for global harnesses.
+    let mut native_results = Vec::new();
+    let mut note: Option<String> = None;
+    let mut keep_install_record = false;
+
+    if let Some(ref native_mode) = entry.native_mode {
+        let other_projects_use_mode = manifest
+            .installs
+            .iter()
+            .any(|(k, r)| k != &key && r.native_mode.as_deref() == Some(native_mode.as_str()));
+
+        match native_mode.as_str() {
+            "codex" => {
+                if other_projects_use_mode {
+                    note = Some(
+                        "kept global Codex MCP registration — another project still uses it"
+                            .to_owned(),
+                    );
+                } else {
+                    let argv = vec![
+                        "codex".to_owned(),
+                        "mcp".to_owned(),
+                        "remove".to_owned(),
+                        ANVIL_MCP_SERVER_ID.to_owned(),
+                    ];
+                    let outcome = run_native_cli_command(&argv, None);
+                    if !outcome.ran || outcome.ok != Some(true) {
+                        keep_install_record = true;
+                        note = Some(format!(
+                            "codex MCP removal did not complete ({}); install record preserved — re-run `anvil-rs install codex --rollback` once resolved",
+                            if outcome.detail.is_empty() {
+                                "command failed"
+                            } else {
+                                outcome.detail.as_str()
+                            }
+                        ));
+                    }
+                    native_results.push(outcome);
+                }
+            }
+            "antigravity" => {
+                if other_projects_use_mode {
+                    note = Some(
+                        "kept global Antigravity plugin registration — another project still uses it"
+                            .to_owned(),
+                    );
+                } else {
+                    let argv = vec![
+                        "agy".to_owned(),
+                        "plugin".to_owned(),
+                        "uninstall".to_owned(),
+                        ANVIL_MCP_SERVER_ID.to_owned(),
+                    ];
+                    let outcome = run_native_cli_command(&argv, None);
+                    if !outcome.ran || outcome.ok != Some(true) {
+                        keep_install_record = true;
+                        note = Some(format!(
+                            "antigravity plugin removal did not complete ({}); install record preserved — re-run `anvil-rs install antigravity --rollback` once resolved",
+                            if outcome.detail.is_empty() {
+                                "command failed"
+                            } else {
+                                outcome.detail.as_str()
+                            }
+                        ));
+                    }
+                    native_results.push(outcome);
+                }
+            }
+            "claude-code" => {
+                let argv = vec![
+                    "claude".to_owned(),
+                    "mcp".to_owned(),
+                    "remove".to_owned(),
+                    "--scope".to_owned(),
+                    "project".to_owned(),
+                    ANVIL_MCP_SERVER_ID.to_owned(),
+                ];
+                let outcome = run_native_cli_command(&argv, Some(project_root));
+                if !outcome.ran || outcome.ok != Some(true) {
+                    keep_install_record = true;
+                    note = Some(format!(
+                        "claude-code MCP removal did not complete ({}); install record preserved — re-run `anvil-rs install claude-code --rollback` once resolved",
+                        if outcome.detail.is_empty() {
+                            "command failed"
+                        } else {
+                            outcome.detail.as_str()
+                        }
+                    ));
+                }
+                native_results.push(outcome);
+            }
+            "pi" => match entry.native_package.as_deref() {
+                None | Some("") => {
+                    keep_install_record = true;
+                    note = Some(
+                            "no recorded pi package identity — resolve manually and run `pi remove -l <spec>`; install record preserved"
+                                .to_owned(),
+                        );
+                }
+                Some(spec) => {
+                    let valid_spec = validate_package_spec(spec)?;
+                    let argv = vec![
+                        "pi".to_owned(),
+                        "remove".to_owned(),
+                        "-l".to_owned(),
+                        valid_spec.clone(),
+                    ];
+                    let outcome = run_native_cli_command(&argv, Some(project_root));
+                    let attempted = outcome.ran;
+                    let cli_ok = outcome.ok == Some(true);
+                    native_results.push(outcome);
+
+                    if !attempted {
+                        keep_install_record = true;
+                        note = Some(
+                                "pi CLI not on PATH — install record preserved; re-run rollback once `pi` is available"
+                                    .to_owned(),
+                            );
+                    } else {
+                        match pi_package_absent_in_settings(project_root, &valid_spec) {
+                            Some(true) => {
+                                if !cli_ok {
+                                    note = Some(
+                                            "pi remove exited non-zero, but persisted .pi/settings.json no longer lists the package — record cleared"
+                                                .to_owned(),
+                                        );
+                                }
+                            }
+                            Some(false) => {
+                                keep_install_record = true;
+                                note = Some(format!(
+                                    "persisted {} still lists pi package {valid_spec:?} — install record preserved",
+                                    project_root.join(".pi/settings.json").display()
+                                ));
+                            }
+                            None => {
+                                keep_install_record = true;
+                                note = Some(format!(
+                                    "could not verify persisted removal in {} — install record preserved",
+                                    project_root.join(".pi/settings.json").display()
+                                ));
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    if keep_install_record {
+        // Keep the install entry (with remaining paths cleared since file-side rollback succeeded)
+        // so the operator can re-run rollback once the native CLI/settings issue is resolved.
+        let mut kept = entry;
+        kept.paths.clear();
+        manifest.installs.insert(key, kept);
+    } else {
+        manifest.installs.remove(&key);
+    }
+    save_install_manifest(home_dir, &manifest)?;
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "anvil-rs install {} --rollback ({}):",
+        target.as_str(),
+        project_root.display()
+    ));
+    for item in &restored_items {
+        let action = item["action"].as_str().unwrap_or("unknown");
+        let path = item["path"].as_str().unwrap_or("");
+        lines.push(format!("  {action}: {path}"));
+        if let Some(item_note) = item["note"].as_str() {
+            lines.push(format!("    {item_note}"));
+        }
+    }
+    for outcome in &native_results {
+        let status = match (outcome.ran, outcome.ok) {
+            (false, _) => "run manually",
+            (true, Some(true)) => "ran ok",
+            (true, Some(false)) => "ran failed",
+            (true, None) => "ran",
+        };
+        lines.push(format!("  native [{status}]: {}", outcome.cmd));
+    }
+    if let Some(ref n) = note {
+        lines.push(format!("  note: {n}"));
+    }
+
+    let data = redact_json_value(&json!({
+        "target": target.as_str(),
+        "write": false,
+        "rollback": true,
+        "project_root": project_root.display().to_string(),
+        "record_preserved": keep_install_record,
+        "restored": restored_items,
+        "native": native_results,
+        "note": note,
+    }));
+
+    Ok(CommandOutput::ok(redact_text(&lines.join("\n")), data))
+}
+
+fn display_action(action: &str, write: bool) -> String {
+    if write {
+        action.to_owned()
+    } else {
+        match action {
+            "wrote" => "would write".to_owned(),
+            "merged" => "would merge".to_owned(),
+            other => other.to_owned(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Marker-based instruction splice & rollback (fence-aware, fail-closed)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MarkerSpan {
+    /// Byte offset of the start of the `BEGIN` marker line.
+    start: usize,
+    /// Byte offset of the end of the `END` marker line (excluding trailing `\r\n`/`\n`).
+    end_no_eol: usize,
+    /// Byte offset immediately after the `END` marker line's trailing newline (or EOF).
+    end_with_eol: usize,
+}
+
+/// Detect whether a trimmed-up-to-3-spaces Markdown line opens a fenced code block (CommonMark).
+fn parse_opening_fence(line: &str) -> Option<(char, usize)> {
+    let trimmed = strip_up_to_three_leading_spaces(line);
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    let info = &trimmed[count..];
+    // Per CommonMark, backtick fence info strings cannot contain backticks.
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+/// Detect whether a Markdown line closes an active fenced code block `(fence_ch, fence_len)`.
+fn is_closing_fence(line: &str, fence_ch: char, fence_len: usize) -> bool {
+    let trimmed = strip_up_to_three_leading_spaces(line);
+    let count = trimmed.chars().take_while(|&c| c == fence_ch).count();
+    if count < fence_len {
+        return false;
+    }
+    trimmed[count..].chars().all(|c| c == ' ' || c == '\t')
+}
+
+fn strip_up_to_three_leading_spaces(line: &str) -> &str {
+    let mut idx = 0;
+    for b in line.bytes().take(3) {
+        if b == b' ' {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    &line[idx..]
+}
+
+/// Scan an instruction file linearly for Anvil's managed block while tracking Markdown code fences.
+///
+/// Fails closed on:
+/// - Any Anvil marker inside a backtick or tilde fenced code block.
+/// - Any indented (`>= 4` spaces or tab), inline, partial, malformed, or legacy marker line.
+/// - Any stray `BEGIN` without `END`, stray `END` without `BEGIN`, or nested `BEGIN`.
+/// - Multiple (`> 1`) managed blocks in the same file.
+fn scan_instruction_markers(text: &str) -> Result<Option<MarkerSpan>, CliError> {
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut active_begin: Option<(usize, usize)> = None;
+    let mut spans: Vec<MarkerSpan> = Vec::new();
+
+    let mut offset = 0usize;
+    let mut line_no = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        line_no += 1;
+        let line_start = offset;
+        let line_end_with_eol = offset + raw_line.len();
+        offset = line_end_with_eol;
+
+        let line_no_eol = raw_line
+            .strip_suffix("\r\n")
+            .or_else(|| raw_line.strip_suffix('\n'))
+            .unwrap_or(raw_line);
+        let line_end_no_eol = line_start + line_no_eol.len();
+
+        let has_marker_token =
+            line_no_eol.contains(BEGIN_MARKER_TOKEN) || line_no_eol.contains(END_MARKER_TOKEN);
+
+        if let Some((fence_ch, fence_len)) = active_fence {
+            if is_closing_fence(line_no_eol, fence_ch, fence_len) {
+                active_fence = None;
+                continue;
+            }
+            if has_marker_token {
+                return Err(CliError::InvalidInput(format!(
+                    "instruction file contains a code-fenced Anvil marker on line {line_no}; remove or relocate it before running install/rollback"
+                )));
+            }
+            continue;
+        }
+
+        if let Some(fence) = parse_opening_fence(line_no_eol) {
+            active_fence = Some(fence);
+            if has_marker_token {
+                return Err(CliError::InvalidInput(format!(
+                    "instruction file contains a code-fenced Anvil marker on line {line_no}; remove or relocate it before running install/rollback"
+                )));
+            }
+            continue;
+        }
+
+        if !has_marker_token {
+            continue;
+        }
+
+        // Only unindented standalone canonical marker lines qualify as managed block boundaries.
+        let trimmed_end = line_no_eol.trim_end_matches([' ', '\t']);
+        if trimmed_end == INSTRUCTION_BLOCK_BEGIN {
+            if let Some((_, prev_line)) = active_begin {
+                return Err(CliError::InvalidInput(format!(
+                    "instruction file contains duplicate/nested Anvil BEGIN markers on lines {prev_line} and {line_no}; clean up markers before re-running"
+                )));
+            }
+            active_begin = Some((line_start, line_no));
+        } else if trimmed_end == INSTRUCTION_BLOCK_END {
+            let Some((begin_start, _)) = active_begin.take() else {
+                return Err(CliError::InvalidInput(format!(
+                    "instruction file contains a stray unmatched Anvil END marker on line {line_no}; clean up markers before re-running"
+                )));
+            };
+            spans.push(MarkerSpan {
+                start: begin_start,
+                end_no_eol: line_end_no_eol,
+                end_with_eol: line_end_with_eol,
+            });
+        } else {
+            return Err(CliError::InvalidInput(format!(
+                "instruction file contains a stray, indented, or malformed Anvil marker on line {line_no}; clean up markers before re-running"
+            )));
+        }
+    }
+
+    if active_fence.is_some() {
+        return Err(CliError::InvalidInput(
+            "instruction file ends inside an unclosed Markdown code fence; close the fence before running install/rollback"
+                .to_owned(),
+        ));
+    }
+
+    // Handle the case where `text` is non-empty and ends without a trailing `\n` — already covered
+    // by `split_inclusive('\n')` which yields the final non-`\n`-terminated slice too.
+    if let Some((_, open_line)) = active_begin {
+        return Err(CliError::InvalidInput(format!(
+            "instruction file contains an unclosed stray Anvil BEGIN marker on line {open_line}; clean up markers before re-running"
+        )));
+    }
+
+    if spans.len() > 1 {
+        return Err(CliError::InvalidInput(format!(
+            "instruction file contains {} duplicate Anvil managed blocks; keep at most one before re-running",
+            spans.len()
+        )));
+    }
+
+    Ok(spans.into_iter().next())
+}
+
+/// Splice Anvil's managed instruction block into an optional existing instruction file,
+/// preserving surrounding user prose and LF/CRLF line endings while rejecting stray,
+/// duplicate, or code-fenced markers.
+pub fn splice_instruction_block(existing: Option<&str>, body: &str) -> Result<String, CliError> {
+    if body.contains(BEGIN_MARKER_TOKEN) || body.contains(END_MARKER_TOKEN) {
+        return Err(CliError::InvalidInput(
+            "instruction payload cannot contain Anvil block markers".to_owned(),
+        ));
+    }
+
+    let Some(existing_text) = existing else {
+        let normalized_body = body.trim().replace("\r\n", "\n");
+        return Ok(format!(
+            "{INSTRUCTION_BLOCK_BEGIN}\n{normalized_body}\n{INSTRUCTION_BLOCK_END}\n"
+        ));
+    };
+
+    let eol = if existing_text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let normalized_body = body.trim().replace("\r\n", "\n").replace('\n', eol);
+    let block_no_eol =
+        format!("{INSTRUCTION_BLOCK_BEGIN}{eol}{normalized_body}{eol}{INSTRUCTION_BLOCK_END}");
+
+    match scan_instruction_markers(existing_text)? {
+        Some(span) => {
+            let mut out = String::with_capacity(existing_text.len() + block_no_eol.len());
+            out.push_str(&existing_text[..span.start]);
+            out.push_str(&block_no_eol);
+            out.push_str(&existing_text[span.end_no_eol..]);
+            Ok(out)
+        }
+        None => {
+            let trimmed_prefix = existing_text.trim_end_matches(['\r', '\n']);
+            if trimmed_prefix.is_empty() {
+                Ok(format!("{block_no_eol}{eol}"))
+            } else {
+                Ok(format!("{trimmed_prefix}{eol}{eol}{block_no_eol}{eol}"))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstructionStripOutcome {
+    /// File held only Anvil's managed block -> delete file cleanly.
+    DeleteFile,
+    /// Managed block removed; write remaining preserved user prose.
+    Updated(String),
+    /// No managed block found; leave file untouched.
+    Unchanged,
+}
+
+/// Surgically strip Anvil's managed block from an instruction file while preserving surrounding
+/// user prose (before and after the block) and LF/CRLF line endings, rejecting stray,
+/// duplicate, or code-fenced markers fail-closed.
+pub fn strip_instruction_block(existing_text: &str) -> Result<InstructionStripOutcome, CliError> {
+    let Some(span) = scan_instruction_markers(existing_text)? else {
+        return Ok(InstructionStripOutcome::Unchanged);
+    };
+
+    let eol = if existing_text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let before = &existing_text[..span.start];
+    let after = &existing_text[span.end_with_eol..];
+
+    if after.trim().is_empty() {
+        let cleaned_before = before.trim_end_matches(['\r', '\n']);
+        if cleaned_before.is_empty() {
+            return Ok(InstructionStripOutcome::DeleteFile);
+        }
+        return Ok(InstructionStripOutcome::Updated(format!(
+            "{cleaned_before}{eol}"
+        )));
+    }
+
+    if before.trim().is_empty() {
+        let cleaned_after = after.trim_start_matches(['\r', '\n']);
+        if cleaned_after.is_empty() {
+            return Ok(InstructionStripOutcome::DeleteFile);
+        }
+        return Ok(InstructionStripOutcome::Updated(cleaned_after.to_owned()));
+    }
+
+    // Block was mid-file: rejoin before and after cleanly without losing user prose,
+    // collapsing only a redundant blank separator line left by the splice seam.
+    let double_eol = format!("{eol}{eol}");
+    let adjusted_after = if before.ends_with(&double_eol) {
+        after
+            .strip_prefix("\r\n")
+            .or_else(|| after.strip_prefix('\n'))
+            .unwrap_or(after)
+    } else {
+        after
+    };
+    let combined = format!("{before}{adjusted_after}");
+    if combined.trim().is_empty() {
+        Ok(InstructionStripOutcome::DeleteFile)
+    } else {
+        Ok(InstructionStripOutcome::Updated(combined))
+    }
+}
+
+fn rollback_instruction_file(
+    scope_root: &Path,
+    rel_subdirs: &[String],
+    filename: &str,
+    path: &Path,
+    bak_path: Option<&Path>,
+) -> Result<Value, CliError> {
+    let Some(existing) = read_optional_regular_utf8(path)? else {
+        if let Some(bp) = bak_path {
+            let _ = remove_regular_file_if_present(bp);
+        }
+        return Ok(json!({"path": path.display().to_string(), "action": "absent"}));
+    };
+
+    let outcome = strip_instruction_block(&existing)?;
+    let (action, note) = match outcome {
+        InstructionStripOutcome::DeleteFile => {
+            remove_regular_file_if_present(path)?;
+            ("deleted", None)
+        }
+        InstructionStripOutcome::Updated(remaining) => {
+            write_atomic_file_under(
+                scope_root,
+                rel_subdirs,
+                filename,
+                remaining.as_bytes(),
+                false,
+            )?;
+            ("stripped", None)
+        }
+        InstructionStripOutcome::Unchanged => (
+            "skipped",
+            Some("no managed Anvil block found; left user file untouched"),
+        ),
+    };
+
+    if let Some(bp) = bak_path {
+        let _ = remove_regular_file_if_present(bp);
+    }
+
+    let mut obj = Map::new();
+    obj.insert("path".to_owned(), Value::String(path.display().to_string()));
+    obj.insert("action".to_owned(), Value::String(action.to_owned()));
+    if let Some(n) = note {
+        obj.insert("note".to_owned(), Value::String(n.to_owned()));
+    }
+    Ok(Value::Object(obj))
+}
+
+// ---------------------------------------------------------------------------
+// Strict unique-key JSON parser, merge, and surgical rollback
+// ---------------------------------------------------------------------------
+
+struct StrictUniqueJson(Value);
+
+impl<'de> Deserialize<'de> for StrictUniqueJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StrictVisitor;
+
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a valid JSON value with unique object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(Value::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Value::Number(Number::from(v)))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Value::Number(Number::from(v)))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Number::from_f64(v)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Value::String(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Value::String(v))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out = Vec::new();
+                while let Some(elem) = seq.next_element::<StrictUniqueJson>()? {
+                    out.push(elem.0);
+                }
+                Ok(Value::Array(out))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = Map::new();
+                let mut seen = BTreeSet::new();
+                while let Some((k, v)) = map.next_entry::<String, StrictUniqueJson>()? {
+                    if !seen.insert(k.clone()) {
+                        return Err(de::Error::custom(format!("duplicate JSON key {k:?}")));
+                    }
+                    out.insert(k, v.0);
+                }
+                Ok(Value::Object(out))
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor).map(Self)
+    }
+}
+
+fn parse_strict_json_object(
+    text: &str,
+    path: &Path,
+    target: InstallTarget,
+) -> Result<Map<String, Value>, CliError> {
+    if text.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    let parsed: StrictUniqueJson = serde_json::from_str(text).map_err(|err| {
+        CliError::InvalidInput(format!(
+            "{} is not mergeable plain JSON ({err}); run `anvil-rs mcp-config {}` and merge manually",
+            path.display(),
+            target.as_str()
+        ))
+    })?;
+    match parsed.0 {
+        Value::Object(map) => Ok(map),
+        _ => Err(CliError::InvalidInput(format!(
+            "{} does not hold a top-level JSON object; run `anvil-rs mcp-config {}` and merge manually",
+            path.display(),
+            target.as_str()
+        ))),
+    }
+}
+
+fn merge_json_mcp_config(
+    path: &Path,
+    target: InstallTarget,
+    spec: &McpServerSpec,
+) -> Result<String, CliError> {
+    let top_key = target.mcp_top_key();
+    let existing_text = read_optional_regular_utf8(path)?;
+    let mut doc = match existing_text {
+        None => Map::new(),
+        Some(ref text) => parse_strict_json_object(text, path, target)?,
+    };
+
+    let mut servers = match doc.remove(top_key) {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(CliError::InvalidInput(format!(
+                "key {top_key:?} in {} is not a JSON object; refusing to overwrite — run `anvil-rs mcp-config {}` to merge manually",
+                path.display(),
+                target.as_str()
+            )));
+        }
+    };
+
+    servers.insert(ANVIL_MCP_SERVER_ID.to_owned(), spec.to_json_entry());
+    doc.insert(top_key.to_owned(), Value::Object(servers));
+
+    let mut out = serde_json::to_string_pretty(&Value::Object(doc))?;
+    out.push('\n');
+    Ok(out)
+}
+
+fn split_anvil_from_json_doc(
+    text: &str,
+    top_key: &str,
+) -> Option<(Map<String, Value>, Option<Value>, bool)> {
+    let val = if text.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_str::<StrictUniqueJson>(text).ok()?.0
+    };
+    let mut doc = match val {
+        Value::Object(map) => map,
+        _ => return None,
+    };
+    let (entry, mergeable) = match doc.get_mut(top_key) {
+        None => (None, true),
+        Some(Value::Null) => {
+            doc.remove(top_key);
+            (None, true)
+        }
+        Some(Value::Object(servers)) => {
+            let removed = servers.remove(ANVIL_MCP_SERVER_ID);
+            if servers.is_empty() {
+                doc.remove(top_key);
+            }
+            (removed, true)
+        }
+        Some(_) => (None, false),
+    };
+    Some((doc, entry, mergeable))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rollback_json_config_file(
+    scope_root: &Path,
+    rel_subdirs: &[String],
+    filename: &str,
+    path: &Path,
+    bak_path: Option<&Path>,
+    created_by_anvil: bool,
+    client: InstallTarget,
+    installed_entry: Option<&Value>,
+    private_mode: bool,
+) -> Result<Value, CliError> {
+    let top_key = client.mcp_top_key();
+    let Some(live_text) = read_optional_regular_utf8(path)? else {
+        if let Some(bp) = bak_path {
+            let _ = remove_regular_file_if_present(bp);
+        }
+        return Ok(json!({"path": path.display().to_string(), "action": "absent"}));
+    };
+
+    let bak_bytes = match bak_path {
+        Some(bp) => read_optional_regular_bytes(bp)?,
+        None => None,
+    };
+
+    // If the live file is empty/blank and we have a backup, restore the backup byte-for-byte.
+    if live_text.trim().is_empty()
+        && let Some(ref raw_bak) = bak_bytes
+    {
+        write_atomic_file_under(scope_root, rel_subdirs, filename, raw_bak, private_mode)?;
+        if let Some(bp) = bak_path {
+            let _ = remove_regular_file_if_present(bp);
+        }
+        return Ok(json!({"path": path.display().to_string(), "action": "restored"}));
+    }
+
+    let Some((mut doc_without_anvil, _live_entry, live_mergeable)) =
+        split_anvil_from_json_doc(&live_text, top_key)
+    else {
+        let note = match bak_path {
+            Some(bp) => format!(
+                "file is no longer valid JSON; left untouched and kept backup at {}",
+                bp.display()
+            ),
+            None => "file is no longer valid JSON; left untouched".to_owned(),
+        };
+        return Ok(json!({
+            "path": path.display().to_string(),
+            "action": "skipped",
+            "note": note,
+        }));
+    };
+
+    if !live_mergeable {
+        let note = match bak_path {
+            Some(bp) => format!(
+                "key {top_key:?} is no longer a JSON object; left file untouched and kept backup at {}",
+                bp.display()
+            ),
+            None => format!("key {top_key:?} is no longer a JSON object; left file untouched"),
+        };
+        return Ok(json!({
+            "path": path.display().to_string(),
+            "action": "skipped",
+            "note": note,
+        }));
+    }
+
+    // Case 1: Anvil created this file and nothing else remains -> delete cleanly.
+    if created_by_anvil && bak_bytes.is_none() && doc_without_anvil.is_empty() {
+        remove_regular_file_if_present(path)?;
+        return Ok(json!({"path": path.display().to_string(), "action": "deleted"}));
+    }
+
+    // Case 2: Pre-existing backup exists; check whether user made post-install edits.
+    let mut note: Option<String> = None;
+    let mut keep_backup = false;
+    if let Some(ref raw_bak) = bak_bytes {
+        let bak_split = std::str::from_utf8(raw_bak)
+            .ok()
+            .and_then(|s| split_anvil_from_json_doc(s, top_key));
+        if let Some((bak_doc, bak_entry, bak_mergeable)) = bak_split {
+            let unchanged = bak_mergeable && doc_without_anvil == bak_doc;
+            let bak_held_anvils_own = bak_entry.is_some()
+                && installed_entry.is_some()
+                && bak_entry.as_ref() == installed_entry;
+            if unchanged && !bak_held_anvils_own {
+                write_atomic_file_under(scope_root, rel_subdirs, filename, raw_bak, private_mode)?;
+                if let Some(bp) = bak_path {
+                    let _ = remove_regular_file_if_present(bp);
+                }
+                return Ok(json!({"path": path.display().to_string(), "action": "restored"}));
+            }
+            if !bak_mergeable || !live_mergeable {
+                keep_backup = true;
+                if let Some(bp) = bak_path {
+                    note = Some(format!(
+                        "pre-install backup could not be merged cleanly and was kept at {}",
+                        bp.display()
+                    ));
+                }
+            } else if let Some(user_prev_entry) = bak_entry
+                && installed_entry != Some(&user_prev_entry)
+            {
+                let servers = doc_without_anvil
+                    .entry(top_key.to_owned())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(obj) = servers.as_object_mut() {
+                    obj.insert(ANVIL_MCP_SERVER_ID.to_owned(), user_prev_entry);
+                }
+                note = Some(format!(
+                    "restored user's pre-install `{ANVIL_MCP_SERVER_ID}` entry while preserving later edits"
+                ));
+            }
+        } else {
+            keep_backup = true;
+            if let Some(bp) = bak_path {
+                note = Some(format!(
+                    "pre-install backup was not plain JSON and was kept at {}",
+                    bp.display()
+                ));
+            }
+        }
+    }
+
+    let mut rewritten = serde_json::to_string_pretty(&Value::Object(doc_without_anvil))?;
+    rewritten.push('\n');
+    write_atomic_file_under(
+        scope_root,
+        rel_subdirs,
+        filename,
+        rewritten.as_bytes(),
+        private_mode,
+    )?;
+    if !keep_backup && let Some(bp) = bak_path {
+        let _ = remove_regular_file_if_present(bp);
+    }
+
+    let mut out = Map::new();
+    out.insert("path".to_owned(), Value::String(path.display().to_string()));
+    out.insert("action".to_owned(), Value::String("stripped".to_owned()));
+    if let Some(n) = note {
+        out.insert("note".to_owned(), Value::String(n));
+    }
+    Ok(Value::Object(out))
+}
+
+fn render_toml_config(top_key: &str, spec: &McpServerSpec) -> Result<String, CliError> {
+    let cmd_escaped = serde_json::to_string(&spec.binary_path.display().to_string())?;
+    let args_escaped = serde_json::to_string(&spec.args)?;
+    let mut lines = vec![
+        format!("[{top_key}.{ANVIL_MCP_SERVER_ID}]"),
+        format!("command = {cmd_escaped}"),
+        format!("args = {args_escaped}"),
+    ];
+    if !spec.env.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("[{top_key}.{ANVIL_MCP_SERVER_ID}.env]"));
+        for (k, v) in &spec.env {
+            let v_escaped = serde_json::to_string(v)?;
+            lines.push(format!("{k} = {v_escaped}"));
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Path, binary, package, and symlink-safe atomic filesystem helpers
+// ---------------------------------------------------------------------------
+
+fn resolve_anvil_binary_path(override_bin: Option<&Path>) -> Result<PathBuf, CliError> {
+    if let Some(raw) = override_bin {
+        let raw_str = raw.to_string_lossy();
+        if raw_str.trim().is_empty()
+            || raw_str.chars().any(|c| c.is_control())
+            || contains_secret_literal(&raw_str)
+        {
+            return Err(CliError::InvalidInput(
+                "invalid --binary path (cannot be empty, contain control characters, or embed secrets)"
+                    .to_owned(),
+            ));
+        }
+        if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(CliError::InvalidInput(
+                "binary path cannot contain '..' traversal segments".to_owned(),
+            ));
+        }
+        if !raw.is_absolute() {
+            return Err(CliError::InvalidInput(format!(
+                "binary path must be absolute to prevent non-login daemon ENOENT: {}",
+                raw.display()
+            )));
+        }
+        return match fs::symlink_metadata(raw) {
+            Ok(_) => match fs::metadata(raw) {
+                Ok(meta) => {
+                    if !meta.is_file() {
+                        return Err(CliError::InvalidInput(format!(
+                            "binary path does not point to a regular executable file: {}",
+                            raw.display()
+                        )));
+                    }
+                    Ok(fs::canonicalize(raw)?)
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => Err(CliError::InvalidInput(
+                    format!("binary path is a dangling symlink: {}", raw.display()),
+                )),
+                Err(err) => Err(CliError::Io(err)),
+            },
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(raw.to_path_buf()),
+            Err(err) => Err(CliError::Io(err)),
+        };
+    }
+
+    let current = std::env::current_exe().map_err(|err| {
+        CliError::InvalidInput(format!(
+            "unable to resolve current anvil-rs executable path: {err}"
+        ))
+    })?;
+    let resolved = fs::canonicalize(&current).unwrap_or(current);
+    if !resolved.is_absolute() {
+        return Err(CliError::InvalidInput(format!(
+            "resolved anvil-rs executable path is not absolute: {}",
+            resolved.display()
+        )));
+    }
+    Ok(resolved)
+}
+
+fn resolve_pinned_root(raw: &Path) -> Result<PathBuf, CliError> {
+    let raw_str = raw.to_string_lossy();
+    if raw_str.trim().is_empty()
+        || raw_str.chars().any(|c| c.is_control())
+        || contains_secret_literal(&raw_str)
+        || raw.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(CliError::InvalidInput(
+            "invalid project root path (cannot be empty, contain '..' or control characters, or embed secrets)"
+                .to_owned(),
+        ));
+    }
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(raw)
+    };
+    match fs::symlink_metadata(&abs) {
+        Ok(_) => {
+            let canon = fs::canonicalize(&abs).map_err(|err| {
+                CliError::InvalidInput(format!(
+                    "project root {} cannot be resolved (possibly dangling symlink): {err}",
+                    abs.display()
+                ))
+            })?;
+            if !canon.is_dir() {
+                return Err(CliError::InvalidInput(format!(
+                    "project root is not a directory: {}",
+                    canon.display()
+                )));
+            }
+            Ok(canon)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(abs),
+        Err(err) => Err(CliError::Io(err)),
+    }
+}
+
+fn resolve_install_project_root(global: &GlobalOpts) -> Result<PathBuf, CliError> {
+    let raw = if let Some(ref cwd) = global.cwd {
+        cwd.clone()
+    } else if let Ok(env_root) = std::env::var(ANVIL_ROOT_ENV)
+        && !env_root.trim().is_empty()
+    {
+        PathBuf::from(env_root.trim())
+    } else {
+        std::env::current_dir()?
+    };
+
+    let raw_str = raw.to_string_lossy();
+    if raw_str.trim().is_empty()
+        || raw_str.chars().any(|c| c.is_control())
+        || contains_secret_literal(&raw_str)
+    {
+        return Err(CliError::InvalidInput(
+            "invalid project root path".to_owned(),
+        ));
+    }
+    let abs = if raw.is_absolute() {
+        raw
+    } else {
+        std::env::current_dir()?.join(raw)
+    };
+    let canon = fs::canonicalize(&abs).map_err(|err| {
+        CliError::InvalidInput(format!(
+            "project root {} does not exist or cannot be resolved: {err}",
+            abs.display()
+        ))
+    })?;
+    if !canon.is_dir() {
+        return Err(CliError::InvalidInput(format!(
+            "project root is not a directory: {}",
+            canon.display()
+        )));
+    }
+    Ok(canon)
+}
+
+fn resolve_home_dir() -> Result<PathBuf, CliError> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .ok_or_else(|| {
+            CliError::InvalidInput(
+                "HOME (or USERPROFILE) is not set; cannot locate user config directory".to_owned(),
+            )
+        })?;
+    let home_path = PathBuf::from(home);
+    let canon = fs::canonicalize(&home_path).map_err(|err| {
+        CliError::InvalidInput(format!(
+            "HOME directory {} does not exist or cannot be resolved: {err}",
+            home_path.display()
+        ))
+    })?;
+    if !canon.is_dir() {
+        return Err(CliError::InvalidInput(format!(
+            "HOME path is not a directory: {}",
+            canon.display()
+        )));
+    }
+    Ok(canon)
+}
+
+fn validate_package_spec(raw: &str) -> Result<String, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || contains_secret_literal(trimmed)
+    {
+        return Err(CliError::InvalidInput(
+            "invalid pi package spec (must be non-empty, <=256 bytes, no leading '-', no whitespace/control chars, no secrets)"
+                .to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn resolve_plugin_dir(raw: &Path, project_root: &Path) -> Result<PathBuf, CliError> {
+    let raw_str = raw.to_string_lossy();
+    if raw_str.trim().is_empty()
+        || raw_str.starts_with('-')
+        || raw_str.chars().any(|c| c.is_control())
+        || contains_secret_literal(&raw_str)
+        || raw.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(CliError::InvalidInput(
+            "invalid Antigravity plugin directory path".to_owned(),
+        ));
+    }
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        project_root.join(raw)
+    };
+    let meta = fs::symlink_metadata(&abs).map_err(|err| {
+        CliError::InvalidInput(format!(
+            "Antigravity plugin directory {} is not accessible: {err}",
+            abs.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CliError::InvalidInput(format!(
+            "refusing symlink or non-directory Antigravity plugin path: {}",
+            abs.display()
+        )));
+    }
+    let canon = fs::canonicalize(&abs)?;
+    if canon.to_string_lossy().starts_with('-') {
+        return Err(CliError::InvalidInput(
+            "Antigravity plugin path cannot start with '-'".to_owned(),
+        ));
+    }
+    Ok(canon)
+}
+
+fn validate_path_component(seg: &str) -> Result<(), CliError> {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.chars().any(|c| c.is_control())
+    {
+        return Err(CliError::InvalidInput(format!(
+            "invalid path segment {seg:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Verify that `scope_root` is a non-symlink directory, that NO existing intermediate component
+/// under `scope_root` is a symlink or non-directory, and that the target leaf (if present) is
+/// a regular non-symlink file strictly within `scope_root`.
+fn validate_scoped_target_path(
+    scope_root: &Path,
+    rel_subdirs: &[String],
+    filename: &str,
+    scope: TargetScope,
+) -> Result<PathBuf, CliError> {
+    let root_meta = fs::symlink_metadata(scope_root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(CliError::InvalidInput(format!(
+            "refusing symlink or non-directory {} root: {}",
+            scope.as_str(),
+            scope_root.display()
+        )));
+    }
+    let mut cursor = scope_root.to_path_buf();
+    for seg in rel_subdirs {
+        validate_path_component(seg)?;
+        cursor.push(seg);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(CliError::InvalidInput(format!(
+                        "refusing symlink or non-directory {} ancestor: {}",
+                        scope.as_str(),
+                        cursor.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(CliError::Io(err)),
+        }
+    }
+    validate_path_component(filename)?;
+    let full_path = cursor.join(filename);
+    match fs::symlink_metadata(&full_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CliError::InvalidInput(format!(
+                    "refusing symlink or non-regular {} target file: {}",
+                    scope.as_str(),
+                    full_path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(CliError::Io(err)),
+    }
+    Ok(full_path)
+}
+
+fn decompose_and_validate_existing_scoped_path(
+    scope_root: &Path,
+    target_path: &Path,
+    scope: TargetScope,
+) -> Result<(Vec<String>, String), CliError> {
+    let rel = target_path.strip_prefix(scope_root).map_err(|_| {
+        CliError::InvalidInput(format!(
+            "recorded path {} escapes {} root {}",
+            target_path.display(),
+            scope.as_str(),
+            scope_root.display()
+        ))
+    })?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(os) => {
+                let s = os.to_str().ok_or_else(|| {
+                    CliError::InvalidInput(format!(
+                        "non-UTF-8 path component in {}",
+                        target_path.display()
+                    ))
+                })?;
+                validate_path_component(s)?;
+                parts.push(s.to_owned());
+            }
+            _ => {
+                return Err(CliError::InvalidInput(format!(
+                    "invalid path component in recorded path {}",
+                    target_path.display()
+                )));
+            }
+        }
+    }
+    let Some(filename) = parts.pop() else {
+        return Err(CliError::InvalidInput(format!(
+            "recorded path {} has no filename",
+            target_path.display()
+        )));
+    };
+    let _ = validate_scoped_target_path(scope_root, &parts, &filename, scope)?;
+    Ok((parts, filename))
+}
+
+fn parse_target_scope(raw: &str) -> Result<TargetScope, CliError> {
+    match raw {
+        "home" => Ok(TargetScope::Home),
+        "project" => Ok(TargetScope::Project),
+        other => Err(CliError::InvalidInput(format!(
+            "invalid recorded scope {:?} in install manifest",
+            redact_text(other)
+        ))),
+    }
+}
+
+fn is_allowed_anvil_install_target(
+    scope: TargetScope,
+    kind: &str,
+    rel_subdirs: &[String],
+    filename: &str,
+) -> bool {
+    let subdirs: Vec<&str> = rel_subdirs.iter().map(String::as_str).collect();
+    matches!(
+        (scope, kind, subdirs.as_slice(), filename),
+        (TargetScope::Project, "config", [], ".mcp.json")
+            | (TargetScope::Project, "config", [".pi"], "mcp.json")
+            | (
+                TargetScope::Home,
+                "config",
+                [".gemini", "config"],
+                "mcp_config.json"
+            )
+            | (TargetScope::Project, "instruction", [], "AGENTS.md")
+            | (TargetScope::Project, "instruction", [], "CLAUDE.md")
+    )
+}
+
+fn validate_recorded_native_cwd(raw_cwd: &str, project_root: &Path) -> Result<(), CliError> {
+    let canon = fs::canonicalize(raw_cwd).map_err(|err| {
+        CliError::InvalidInput(format!(
+            "recorded native_cwd {} cannot be resolved: {err}",
+            redact_text(raw_cwd)
+        ))
+    })?;
+    if canon != project_root {
+        return Err(CliError::InvalidInput(format!(
+            "refusing tampered recorded native_cwd {} (expected project root {})",
+            canon.display(),
+            project_root.display()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_backup_path_for_target(
+    scope_root: &Path,
+    target_path: &Path,
+    backup_path: &Path,
+    scope: TargetScope,
+) -> Result<(), CliError> {
+    let expected_parent = target_path.parent().ok_or_else(|| {
+        CliError::InvalidInput(format!(
+            "recorded target path {} has no parent directory",
+            target_path.display()
+        ))
+    })?;
+    let target_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            CliError::InvalidInput(format!(
+                "recorded target path {} has invalid filename",
+                target_path.display()
+            ))
+        })?;
+    let expected_backup = expected_parent.join(format!("{target_name}{BACKUP_SUFFIX}"));
+    if backup_path != expected_backup {
+        return Err(CliError::InvalidInput(format!(
+            "refusing tampered backup path {} (expected exact sibling {})",
+            backup_path.display(),
+            expected_backup.display()
+        )));
+    }
+    let _ = decompose_and_validate_existing_scoped_path(scope_root, backup_path, scope)?;
+    Ok(())
+}
+
+fn open_regular_readonly(path: &Path) -> Result<Option<File>, CliError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CliError::InvalidInput(format!(
+            "refusing to read symlink or non-regular file: {}",
+            path.display()
+        )));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    let opened_meta = file.metadata()?;
+    if !opened_meta.is_file() {
+        return Err(CliError::InvalidInput(format!(
+            "refusing to read non-regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(Some(file))
+}
+
+fn read_optional_regular_bytes(path: &Path) -> Result<Option<Vec<u8>>, CliError> {
+    let Some(file) = open_regular_readonly(path)? else {
+        return Ok(None);
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_INSTALL_FILE_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_INSTALL_FILE_BYTES {
+        return Err(CliError::InvalidInput(format!(
+            "file {} exceeds maximum supported size ({MAX_INSTALL_FILE_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    Ok(Some(buf))
+}
+
+fn read_optional_regular_utf8(path: &Path) -> Result<Option<String>, CliError> {
+    let Some(bytes) = read_optional_regular_bytes(path)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes).map_err(|_| {
+        CliError::InvalidInput(format!(
+            "{} is not valid UTF-8 text; refusing to rewrite",
+            path.display()
+        ))
+    })?;
+    Ok(Some(text))
+}
+
+struct AtomicTempGuard {
+    path: Option<PathBuf>,
+}
+
+impl AtomicTempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for AtomicTempGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Create missing intermediate subdirectories step-by-step under `scope_root` (rejecting any
+/// symlink or non-directory ancestor), then write `bytes` atomically via `create_new` +
+/// `O_NOFOLLOW` + `sync_all` + `rename` + parent dir `sync_all`.
+fn write_atomic_file_under(
+    scope_root: &Path,
+    rel_subdirs: &[String],
+    filename: &str,
+    bytes: &[u8],
+    private_mode: bool,
+) -> Result<PathBuf, CliError> {
+    let root_meta = fs::symlink_metadata(scope_root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(CliError::InvalidInput(format!(
+            "refusing to write under symlink or non-directory root {}",
+            scope_root.display()
+        )));
+    }
+
+    let mut parent = scope_root.to_path_buf();
+    for seg in rel_subdirs {
+        validate_path_component(seg)?;
+        parent.push(seg);
+        match fs::symlink_metadata(&parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(CliError::InvalidInput(format!(
+                        "refusing symlink or non-directory ancestor at {}",
+                        parent.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&parent)?;
+                let created_meta = fs::symlink_metadata(&parent)?;
+                if created_meta.file_type().is_symlink() || !created_meta.is_dir() {
+                    return Err(CliError::InvalidInput(format!(
+                        "refusing symlink or non-directory ancestor at {}",
+                        parent.display()
+                    )));
+                }
+            }
+            Err(err) => return Err(CliError::Io(err)),
+        }
+    }
+
+    let canon_parent = fs::canonicalize(&parent)?;
+    if !canon_parent.starts_with(scope_root) {
+        return Err(CliError::InvalidInput(format!(
+            "parent directory {} escapes allowed scope {}",
+            canon_parent.display(),
+            scope_root.display()
+        )));
+    }
+
+    validate_path_component(filename)?;
+    let target_path = parent.join(filename);
+    #[cfg(unix)]
+    let existing_mode: Option<u32> = match fs::symlink_metadata(&target_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CliError::InvalidInput(format!(
+                    "refusing to overwrite symlink or non-regular file at {}",
+                    target_path.display()
+                )));
+            }
+            Some(meta.permissions().mode() & 0o777)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    #[cfg(not(unix))]
+    if let Ok(meta) = fs::symlink_metadata(&target_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(CliError::InvalidInput(format!(
+            "refusing to overwrite symlink or non-regular file at {}",
+            target_path.display()
+        )));
+    }
+
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{filename}.{}.{seq}.tmp", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        let mode = if private_mode {
+            0o600
+        } else {
+            existing_mode.unwrap_or(0o644)
+        };
+        opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
+    }
+    let _ = private_mode;
+
+    let mut tmp = opts.open(&tmp_path)?;
+    let mut guard = AtomicTempGuard::new(tmp_path.clone());
+    tmp.write_all(bytes)?;
+    tmp.sync_all()?;
+    drop(tmp);
+
+    fs::rename(&tmp_path, &target_path)?;
+    guard.disarm();
+
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(&parent) {
+        let _ = dir.sync_all();
+    }
+
+    Ok(target_path)
+}
+
+fn remove_regular_file_if_present(path: &Path) -> Result<(), CliError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CliError::InvalidInput(format!(
+                    "refusing to remove symlink or non-regular file: {}",
+                    path.display()
+                )));
+            }
+            fs::remove_file(path)?;
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CliError::Io(err)),
+    }
+}
+
+fn create_first_touch_backup(write: &PlannedFileWrite) -> Result<PathBuf, CliError> {
+    let bak_filename = format!("{}{BACKUP_SUFFIX}", write.filename);
+    let bak_path = validate_scoped_target_path(
+        &write.scope_root,
+        &write.rel_subdirs,
+        &bak_filename,
+        write.scope,
+    )?;
+    if fs::symlink_metadata(&bak_path).is_ok() {
+        return Ok(bak_path);
+    }
+    let Some(orig_bytes) = read_optional_regular_bytes(&write.full_path)? else {
+        return Err(CliError::InvalidInput(format!(
+            "cannot back up missing source file {}",
+            write.full_path.display()
+        )));
+    };
+    write_atomic_file_under(
+        &write.scope_root,
+        &write.rel_subdirs,
+        &bak_filename,
+        &orig_bytes,
+        true,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Cross-project install manifest & sidecar lock (`~/.anvil/install-log.json`)
+// ---------------------------------------------------------------------------
+
+struct InstallLockGuard {
+    _file: File,
+}
+
+fn acquire_install_lock(home_dir: &Path) -> Result<InstallLockGuard, CliError> {
+    let anvil_dir = home_dir.join(".anvil");
+    match fs::symlink_metadata(&anvil_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CliError::InvalidInput(format!(
+                    "refusing symlink or non-directory ~/.anvil path: {}",
+                    anvil_dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            fs::create_dir(&anvil_dir)?;
+            let meta = fs::symlink_metadata(&anvil_dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CliError::InvalidInput(format!(
+                    "refusing symlink or non-directory ~/.anvil path: {}",
+                    anvil_dir.display()
+                )));
+            }
+        }
+        Err(err) => return Err(CliError::Io(err)),
+    }
+
+    let lock_path = anvil_dir.join(INSTALL_LOCK_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(CliError::InvalidInput(format!(
+            "refusing symlink or non-regular install lock file: {}",
+            lock_path.display()
+        )));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let file = opts.open(&lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(CliError::InvalidInput(format!(
+            "refusing non-regular install lock file: {}",
+            lock_path.display()
+        )));
+    }
+    file.lock()?;
+    Ok(InstallLockGuard { _file: file })
+}
+
+fn install_key(project_root: &Path, target: InstallTarget) -> String {
+    format!("{}::{}", project_root.display(), target.as_str())
+}
+
+fn load_install_manifest(home_dir: &Path) -> Result<InstallManifest, CliError> {
+    let log_path = validate_scoped_target_path(
+        home_dir,
+        &[".anvil".to_owned()],
+        INSTALL_LOG_FILENAME,
+        TargetScope::Home,
+    )?;
+    let Some(text) = read_optional_regular_utf8(&log_path)? else {
+        return Ok(InstallManifest::default());
+    };
+    let unique: StrictUniqueJson = serde_json::from_str(&text).map_err(|err| {
+        CliError::InvalidInput(format!(
+            "corrupt install manifest at {} ({err}); repair or inspect before retrying",
+            log_path.display()
+        ))
+    })?;
+    let manifest: InstallManifest = serde_json::from_value(unique.0).map_err(|err| {
+        CliError::InvalidInput(format!(
+            "corrupt install manifest at {} ({err}); repair or inspect before retrying",
+            log_path.display()
+        ))
+    })?;
+    if manifest.schema_version != INSTALL_MANIFEST_SCHEMA_VERSION {
+        return Err(CliError::InvalidInput(format!(
+            "unsupported install manifest schema_version {} at {}",
+            manifest.schema_version,
+            log_path.display()
+        )));
+    }
+    Ok(manifest)
+}
+
+fn save_install_manifest(home_dir: &Path, manifest: &InstallManifest) -> Result<(), CliError> {
+    let mut text = serde_json::to_string_pretty(manifest)?;
+    text.push('\n');
+    let _ = write_atomic_file_under(
+        home_dir,
+        &[".anvil".to_owned()],
+        INSTALL_LOG_FILENAME,
+        text.as_bytes(),
+        true,
+    )?;
+    Ok(())
+}
+
+fn pi_package_absent_in_settings(project_dir: &Path, spec: &str) -> Option<bool> {
+    let settings_path = validate_scoped_target_path(
+        project_dir,
+        &[".pi".to_owned()],
+        "settings.json",
+        TargetScope::Project,
+    )
+    .ok()?;
+    let text = match read_optional_regular_utf8(&settings_path) {
+        Ok(Some(t)) => t,
+        Ok(None) => return Some(true),
+        Err(_) => return None,
+    };
+    let doc: Value = serde_json::from_str::<StrictUniqueJson>(&text).ok()?.0;
+    let obj = doc.as_object()?;
+    let Some(packages) = obj.get("packages") else {
+        return Some(true);
+    };
+    match packages {
+        Value::Null => Some(true),
+        Value::Array(items) => {
+            let listed = items.iter().any(|item| match item {
+                Value::String(s) => s == spec,
+                Value::Object(m) => m
+                    .get("source")
+                    .or_else(|| m.get("spec"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s == spec),
+                _ => false,
+            });
+            Some(!listed)
+        }
+        Value::Object(map) => {
+            let listed = map.contains_key(spec)
+                || map.values().any(|v| v.as_str().is_some_and(|s| s == spec));
+            Some(!listed)
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timeout-wrapped native harness CLI runner (process-group safe)
+// ---------------------------------------------------------------------------
+
+fn find_executable_on_path(program: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{program}.{ext}"));
+                if is_executable_file(&with_ext) {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn format_argv_display(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            if arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '$' | '`' | ';'))
+            {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn run_native_cli_command(argv: &[String], cwd: Option<&Path>) -> NativeCommandOutcome {
+    let cmd_display = format_argv_display(argv);
+    let Some(program) = argv.first() else {
+        return NativeCommandOutcome {
+            argv: argv.to_vec(),
+            cmd: cmd_display,
+            ran: false,
+            ok: None,
+            detail: String::new(),
+        };
+    };
+
+    let Some(exe) = find_executable_on_path(program) else {
+        return NativeCommandOutcome {
+            argv: argv.to_vec(),
+            cmd: cmd_display,
+            ran: false,
+            ok: None,
+            detail: format!("{program} not found on PATH"),
+        };
+    };
+
+    let mut cmd = Command::new(exe);
+    cmd.args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        if !dir.is_dir() {
+            return NativeCommandOutcome {
+                argv: argv.to_vec(),
+                cmd: cmd_display,
+                ran: false,
+                ok: Some(false),
+                detail: redact_text(&format!(
+                    "working directory does not exist: {}",
+                    dir.display()
+                )),
+            };
+        }
+        cmd.current_dir(dir);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return NativeCommandOutcome {
+                argv: argv.to_vec(),
+                cmd: cmd_display,
+                ran: true,
+                ok: Some(false),
+                detail: redact_text(&format!("failed to spawn {program}: {err}")),
+            };
+        }
+    };
+    let pgid = child.id();
+    let stdout_rx = spawn_bounded_reader(child.stdout.take(), MAX_NATIVE_OUTPUT_BYTES);
+    let stderr_rx = spawn_bounded_reader(child.stderr.take(), MAX_NATIVE_OUTPUT_BYTES);
+
+    let deadline = Instant::now().checked_add(NATIVE_CLI_TIMEOUT);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                if deadline.is_none_or(|d| Instant::now() >= d) {
+                    terminate_process_tree(&mut child, pgid);
+                    let _ = child.wait();
+                    wait_for_process_group_exit(pgid);
+                    let _ = stdout_rx.recv_timeout(PIPE_DRAIN_GRACE);
+                    let _ = stderr_rx.recv_timeout(PIPE_DRAIN_GRACE);
+                    break Err(format!(
+                        "{program} timed out after {}s",
+                        NATIVE_CLI_TIMEOUT.as_secs()
+                    ));
+                }
+                let remaining = deadline
+                    .map(|d| d.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::ZERO);
+                thread::sleep(remaining.min(POLL_INTERVAL));
+            }
+            Err(err) => {
+                terminate_process_tree(&mut child, pgid);
+                let _ = child.wait();
+                wait_for_process_group_exit(pgid);
+                break Err(format!("failed waiting for {program}: {err}"));
+            }
+        }
+    };
+
+    match status {
+        Err(timeout_msg) => NativeCommandOutcome {
+            argv: argv.to_vec(),
+            cmd: cmd_display,
+            ran: true,
+            ok: Some(false),
+            detail: redact_text(&timeout_msg),
+        },
+        Ok(st) => {
+            let stdout = stdout_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
+            let stderr = stderr_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
+            let raw_detail = if !stderr.is_empty() {
+                String::from_utf8_lossy(&stderr).trim().to_owned()
+            } else {
+                String::from_utf8_lossy(&stdout).trim().to_owned()
+            };
+            let truncated: String = raw_detail.chars().take(240).collect();
+            NativeCommandOutcome {
+                argv: argv.to_vec(),
+                cmd: cmd_display,
+                ran: true,
+                ok: Some(st.success()),
+                detail: redact_text(&truncated),
+            }
+        }
+    }
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    stream: Option<R>,
+    max_bytes: usize,
+) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(mut reader) = stream {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let remaining = max_bytes.saturating_sub(out.len());
+                        if remaining > 0 {
+                            out.extend_from_slice(&buf[..n.min(remaining)]);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = tx.send(out);
+    });
+    rx
+}
+
+fn terminate_process_tree(child: &mut Child, pgid: u32) {
+    terminate_process_group(pgid);
+    let _ = child.kill();
+}
+
+#[cfg(unix)]
+fn resolve_kill_binary() -> &'static str {
+    if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else if Path::new("/usr/bin/kill").is_file() {
+        "/usr/bin/kill"
+    } else {
+        "kill"
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, signal: &str) -> Option<bool> {
+    if pgid <= 1 || i32::try_from(pgid).is_err() {
+        return None;
+    }
+    let target = format!("-{pgid}");
+    let status = Command::new(resolve_kill_binary())
+        .args(["-s", signal, "--", &target])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    Some(status.success())
+}
+
+fn terminate_process_group(pgid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = signal_process_group(pgid, "KILL");
+    }
+    #[cfg(windows)]
+    {
+        if pgid != 0 {
+            let pid_str = pgid.to_string();
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid_str, "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pgid;
+    }
+}
+
+fn wait_for_process_group_exit(pgid: u32) {
+    #[cfg(unix)]
+    {
+        let Some(reap_deadline) = Instant::now().checked_add(PGID_REAP_GRACE) else {
+            return;
+        };
+        loop {
+            match signal_process_group(pgid, "0") {
+                Some(false) | None => break,
+                Some(true) => {
+                    if Instant::now() >= reap_deadline {
+                        break;
+                    }
+                    let remaining = reap_deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(remaining.min(POLL_INTERVAL));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_embedded_instruction_body_has_no_markers() {
+        assert!(!ANVIL_INSTRUCTION_BODY.contains(BEGIN_MARKER_TOKEN));
+        assert!(!ANVIL_INSTRUCTION_BODY.contains(END_MARKER_TOKEN));
+    }
+
+    #[test]
+    fn install_marker_splice_and_strip_preserve_prose_and_crlf() -> Result<(), CliError> {
+        let orig = "# Project Rules\r\n\r\nKeep this line.\r\n";
+        let spliced = splice_instruction_block(Some(orig), "Anvil body line 1\nLine 2")?;
+        assert!(spliced.contains("\r\n"));
+        assert!(!spliced.replace("\r\n", "").contains('\n'));
+        assert!(spliced.starts_with("# Project Rules\r\n\r\nKeep this line.\r\n\r\n"));
+
+        // Idempotent re-splice produces identical bytes.
+        let respliced = splice_instruction_block(Some(&spliced), "Anvil body line 1\nLine 2")?;
+        assert_eq!(respliced, spliced);
+
+        // Surgical strip restores the exact original bytes!
+        let stripped = strip_instruction_block(&spliced)?;
+        assert_eq!(stripped, InstructionStripOutcome::Updated(orig.to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn install_marker_scanner_rejects_stray_duplicate_indented_and_code_fenced_markers() {
+        let stray_begin = format!("# Notes\n{INSTRUCTION_BLOCK_BEGIN}\nbody\n");
+        assert!(splice_instruction_block(Some(&stray_begin), "x").is_err());
+        assert!(strip_instruction_block(&stray_begin).is_err());
+
+        let stray_end = format!("# Notes\n{INSTRUCTION_BLOCK_END}\n");
+        assert!(splice_instruction_block(Some(&stray_end), "x").is_err());
+        assert!(strip_instruction_block(&stray_end).is_err());
+
+        let reversed = format!("{INSTRUCTION_BLOCK_END}\n{INSTRUCTION_BLOCK_BEGIN}\n");
+        assert!(splice_instruction_block(Some(&reversed), "x").is_err());
+        assert!(strip_instruction_block(&reversed).is_err());
+
+        let duplicate = format!(
+            "{INSTRUCTION_BLOCK_BEGIN}\na\n{INSTRUCTION_BLOCK_END}\n\n{INSTRUCTION_BLOCK_BEGIN}\nb\n{INSTRUCTION_BLOCK_END}\n"
+        );
+        assert!(splice_instruction_block(Some(&duplicate), "x").is_err());
+        assert!(strip_instruction_block(&duplicate).is_err());
+
+        let backtick_fenced = format!(
+            "# Docs\n```markdown\n{INSTRUCTION_BLOCK_BEGIN}\nexample\n{INSTRUCTION_BLOCK_END}\n```\n"
+        );
+        assert!(splice_instruction_block(Some(&backtick_fenced), "x").is_err());
+        assert!(strip_instruction_block(&backtick_fenced).is_err());
+
+        let tilde_fenced = format!("# Docs\n~~~html\n{INSTRUCTION_BLOCK_BEGIN}\n~~~\n");
+        assert!(splice_instruction_block(Some(&tilde_fenced), "x").is_err());
+        assert!(strip_instruction_block(&tilde_fenced).is_err());
+
+        let inline_code = format!("See `{INSTRUCTION_BLOCK_BEGIN}` for details.\n");
+        assert!(splice_instruction_block(Some(&inline_code), "x").is_err());
+        assert!(strip_instruction_block(&inline_code).is_err());
+
+        let indented =
+            format!("    {INSTRUCTION_BLOCK_BEGIN}\n    body\n    {INSTRUCTION_BLOCK_END}\n");
+        assert!(splice_instruction_block(Some(&indented), "x").is_err());
+        assert!(strip_instruction_block(&indented).is_err());
+    }
+}
