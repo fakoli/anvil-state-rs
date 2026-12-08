@@ -143,6 +143,19 @@ pub enum ProofKind {
     Acceptance,
 }
 
+impl fmt::Display for ProofKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Command => "command",
+            Self::Diff => "diff",
+            Self::Assertion => "assertion",
+            Self::Verified => "verified",
+            Self::Acceptance => "acceptance",
+        };
+        f.write_str(label)
+    }
+}
+
 /// Review decision carried inside an `AcceptanceProof`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -151,6 +164,16 @@ pub enum AcceptanceDecision {
     Approved,
     /// Task work rejected and returned for rework.
     Rejected,
+}
+
+impl fmt::Display for AcceptanceDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+        };
+        f.write_str(label)
+    }
 }
 
 /// Policy controlling strict evidence and verification gates.
@@ -568,7 +591,12 @@ impl Event {
 
 /// Tagged union of all Anvil State-RS v2 domain events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", content = "data", rename_all = "snake_case")]
+#[serde(
+    tag = "action",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum EventPayload {
     /// Project workspace initialized.
     ProjectInitialized(ProjectInitializedData),
