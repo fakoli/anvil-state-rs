@@ -10,7 +10,7 @@
 //! - Rejections, idempotent no-ops, and post-log projection failures are routed to sibling
 //!   `audit.jsonl` (never entering `events.jsonl` and never replayed into `state.db`).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
@@ -32,7 +32,7 @@ use anvil_core::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::error::StoreError;
+use crate::error::{EventLogCorruptionKind, StoreError};
 use crate::projection;
 use crate::snapshot::{
     CanonicalStateSnapshot, ClaimView, ConflictLockView, PrdView, ProjectStatus, ReplayReport,
@@ -293,7 +293,7 @@ impl Store {
             line_no + 1,
         )
         .map_err(|err| match err {
-            StoreError::CorruptEventLog { line, reason } => {
+            StoreError::CorruptEventLog { line, reason, .. } => {
                 StoreError::CorruptAuditLog { line, reason }
             }
             other => other,
@@ -994,6 +994,7 @@ impl Store {
         if events.is_empty() {
             return Err(StoreError::CorruptEventLog {
                 line: 0,
+                kind: EventLogCorruptionKind::EmptyLog,
                 reason: "events.jsonl is empty; missing ProjectInitialized genesis event"
                     .to_owned(),
             });
@@ -1003,42 +1004,15 @@ impl Store {
         let final_db = dir.join(STATE_DB_FILENAME);
         let _ = inspect_sqlite_files(&tmp_db)?;
         let _ = inspect_sqlite_files(&final_db)?;
-        cleanup_sqlite_files(&tmp_db)?;
+        replay_events_into_staging_db(&events, &tmp_db)?;
 
-        let build_res = (|| -> Result<(), StoreError> {
-            let mut conn = open_store_db(&tmp_db, true)?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for event in &events {
-                projection::apply_event_to_tx(&tx, event)?;
-            }
-            tx.commit()?;
-            let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
-                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?;
-            if busy != 0 || (log_frames >= 0 && checkpointed_frames != log_frames) {
-                return Err(StoreError::Io(std::io::Error::other(format!(
-                    "SQLite wal_checkpoint(TRUNCATE) incomplete during replay (busy={busy}, log={log_frames}, checkpointed={checkpointed_frames})"
-                ))));
-            }
-            drop(conn);
-            let (tmp_file, _) = open_regular_file(&tmp_db, RegularOpenMode::ReadWriteOrCreate)?;
-            tmp_file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = build_res {
-            let _ = cleanup_sqlite_files(&tmp_db);
-            return Err(err);
-        }
-
-        // Remove sidecar WAL/SHM files for temp and destination before atomic rename.
-        remove_wal_sidecars(&tmp_db)?;
+        // Remove sidecar WAL/SHM files for destination before atomic rename.
         remove_wal_sidecars(&final_db)?;
         fs::rename(&tmp_db, &final_db)?;
         sync_dir(&dir)?;
 
-        let conn = open_store_db(&final_db, false)?;
-        let snapshot = projection::build_canonical_snapshot(&conn)?;
+        let mut conn = open_store_db(&final_db, false)?;
+        let snapshot = projection::build_canonical_snapshot(&mut conn)?;
         let report = ReplayReport {
             events_replayed: u64::try_from(events.len()).unwrap_or(0),
             last_event_id: snapshot.document.status.last_event_id.clone(),
@@ -1046,6 +1020,67 @@ impl Store {
         };
 
         Ok((Self { state_dir: dir }, report))
+    }
+
+    /// Replay `events.jsonl` into a brand-new SQLite database at `target_db_path` without
+    /// modifying or opening raw OS descriptors on any active `state.db`.
+    ///
+    /// Returns the zero-skip-list canonical snapshot and replay report for online
+    /// equivalence verification.
+    pub fn replay_into_fresh_db(
+        events_path: impl AsRef<Path>,
+        target_db_path: impl AsRef<Path>,
+    ) -> Result<(CanonicalStateSnapshot, ReplayReport), StoreError> {
+        let events_path = events_path.as_ref();
+        let target_db = target_db_path.as_ref();
+        if !inspect_regular_file(events_path)? {
+            return Err(StoreError::NotInitialized(
+                events_path.display().to_string(),
+            ));
+        }
+        if inspect_sqlite_files(target_db)? {
+            return Err(StoreError::AlreadyInitialized(
+                target_db.display().to_string(),
+            ));
+        }
+
+        let events = read_and_verify_event_log(events_path)?;
+        if events.is_empty() {
+            return Err(StoreError::CorruptEventLog {
+                line: 0,
+                kind: EventLogCorruptionKind::EmptyLog,
+                reason: "events.jsonl is empty; missing ProjectInitialized genesis event"
+                    .to_owned(),
+            });
+        }
+
+        if let Some(parent) = target_db.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            ensure_real_directory(parent)?;
+        }
+
+        let staging_db = sqlite_sidecar_path(target_db, ".rebuilding");
+        let _ = inspect_sqlite_files(&staging_db)?;
+        replay_events_into_staging_db(&events, &staging_db)?;
+
+        remove_wal_sidecars(target_db)?;
+        fs::rename(&staging_db, target_db)?;
+        if let Some(parent) = target_db.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            sync_dir(parent)?;
+        }
+
+        let mut conn = open_store_db(target_db, false)?;
+        let snapshot = projection::build_canonical_snapshot(&mut conn)?;
+        let report = ReplayReport {
+            events_replayed: u64::try_from(events.len()).unwrap_or(0),
+            last_event_id: snapshot.document.status.last_event_id.clone(),
+            state_sha256: snapshot.state_sha256.clone(),
+        };
+
+        Ok((snapshot, report))
     }
 
     /// Read project status summary.
@@ -1116,8 +1151,8 @@ impl Store {
 
     /// Produce a deterministic canonical snapshot + SHA-256 digest of the entire SQLite projection.
     pub fn canonical_snapshot(&self) -> Result<CanonicalStateSnapshot, StoreError> {
-        let conn = open_store_db(&self.db_path(), false)?;
-        projection::build_canonical_snapshot(&conn)
+        let mut conn = open_store_db(&self.db_path(), false)?;
+        projection::build_canonical_snapshot(&mut conn)
     }
 
     /// Execute a mutating closure strictly inside `state.lock`, verifying log/DB head parity
@@ -1180,6 +1215,7 @@ impl Store {
             .checked_add(1)
             .ok_or_else(|| StoreError::CorruptEventLog {
                 line: 0,
+                kind: EventLogCorruptionKind::SequenceGap,
                 reason: "event sequence overflow".to_owned(),
             })?;
 
@@ -1362,6 +1398,20 @@ fn map_symlink_open_err(path: &Path, err: std::io::Error) -> StoreError {
 fn open_regular_file(path: &Path, mode: RegularOpenMode) -> Result<(File, bool), StoreError> {
     const MAX_OPEN_RETRIES: usize = 4;
 
+    if let Some(name) = path.file_name()
+        && (name == OsStr::new(STATE_DB_FILENAME)
+            || name == OsStr::new("state.db-wal")
+            || name == OsStr::new("state.db-shm"))
+    {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to open raw OS file descriptor on active SQLite database file {}",
+                path.display()
+            ),
+        )));
+    }
+
     for _ in 0..MAX_OPEN_RETRIES {
         match fs::symlink_metadata(path) {
             Ok(pre_meta) => {
@@ -1448,6 +1498,28 @@ fn open_regular_file(path: &Path, mode: RegularOpenMode) -> Result<(File, bool),
             path.display()
         ),
     )))
+}
+
+fn ensure_real_directory(dir: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        let _dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(dir)
+            .map_err(|e| map_symlink_open_err(dir, e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("expected non-symlink directory at {}", dir.display()),
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn sync_dir(dir: &Path) -> Result<(), StoreError> {
@@ -1593,17 +1665,20 @@ fn read_verified_log_tail(events_path: &Path) -> Result<Option<(u64, EventId)>, 
     };
     let tail: Event = serde_json::from_str(&line).map_err(|e| StoreError::CorruptEventLog {
         line: 0,
+        kind: EventLogCorruptionKind::MalformedJson,
         reason: format!("corrupt tail event in events.jsonl: {e}"),
     })?;
     if tail.seq == 0 {
         return Err(StoreError::CorruptEventLog {
             line: 0,
+            kind: EventLogCorruptionKind::SequenceGap,
             reason: "tail event has invalid seq 0".to_owned(),
         });
     }
     if (tail.seq == 1) != tail.parent_id.is_none() {
         return Err(StoreError::CorruptEventLog {
             line: 0,
+            kind: EventLogCorruptionKind::BrokenHashChain,
             reason: format!(
                 "tail event seq {} has invalid parent_id linkage ({:?})",
                 tail.seq, tail.parent_id
@@ -1620,11 +1695,13 @@ fn read_verified_log_tail(events_path: &Path) -> Result<Option<(u64, EventId)>, 
     )
     .map_err(|e| StoreError::CorruptEventLog {
         line: 0,
+        kind: EventLogCorruptionKind::EventIdMismatch,
         reason: format!("failed to recompute tail EventId: {e}"),
     })?;
     if recomputed_id != tail.id {
         return Err(StoreError::CorruptEventLog {
             line: 0,
+            kind: EventLogCorruptionKind::EventIdMismatch,
             reason: format!(
                 "tail EventId digest mismatch: expected {}, got {}",
                 recomputed_id, tail.id
@@ -1653,6 +1730,7 @@ fn read_last_event_line(events_path: &Path) -> Result<Option<String>, StoreError
     if last_byte[0] != b'\n' {
         return Err(StoreError::CorruptEventLog {
             line: 0,
+            kind: EventLogCorruptionKind::UnterminatedLine,
             reason: "events.jsonl ends with an unterminated line (missing trailing newline)"
                 .to_owned(),
         });
@@ -1689,6 +1767,7 @@ fn read_last_event_line(events_path: &Path) -> Result<Option<String>, StoreError
         if scanned_end.saturating_sub(chunk_start) > max_line_bytes {
             return Err(StoreError::CorruptEventLog {
                 line: 0,
+                kind: EventLogCorruptionKind::LineEncoding,
                 reason: format!(
                     "tail event line exceeds maximum allowed size ({MAX_EVENT_LINE_BYTES} bytes)"
                 ),
@@ -1709,6 +1788,7 @@ fn read_bounded_utf8_slice(file: &mut File, start: u64, end: u64) -> Result<Stri
     if byte_len > max_line_bytes {
         return Err(StoreError::CorruptEventLog {
             line: 0,
+            kind: EventLogCorruptionKind::LineEncoding,
             reason: format!(
                 "tail event line exceeds maximum allowed size ({MAX_EVENT_LINE_BYTES} bytes)"
             ),
@@ -1716,6 +1796,7 @@ fn read_bounded_utf8_slice(file: &mut File, start: u64, end: u64) -> Result<Stri
     }
     let slice_len = usize::try_from(byte_len).map_err(|_| StoreError::CorruptEventLog {
         line: 0,
+        kind: EventLogCorruptionKind::LineEncoding,
         reason: "tail event line length exceeds usize".to_owned(),
     })?;
     let mut raw = vec![0u8; slice_len];
@@ -1723,6 +1804,7 @@ fn read_bounded_utf8_slice(file: &mut File, start: u64, end: u64) -> Result<Stri
     file.read_exact(&mut raw)?;
     String::from_utf8(raw).map_err(|e| StoreError::CorruptEventLog {
         line: 0,
+        kind: EventLogCorruptionKind::LineEncoding,
         reason: format!("tail event line is not valid UTF-8: {e}"),
     })
 }
@@ -1744,6 +1826,7 @@ fn read_bounded_line<R: BufRead>(
     if buf.len() > max_bytes {
         return Err(StoreError::CorruptEventLog {
             line: line_no,
+            kind: EventLogCorruptionKind::LineEncoding,
             reason: format!("{label} line exceeds maximum allowed size ({max_bytes} bytes)"),
         });
     }
@@ -1757,11 +1840,12 @@ fn read_bounded_line<R: BufRead>(
         .map(Some)
         .map_err(|e| StoreError::CorruptEventLog {
             line: line_no,
+            kind: EventLogCorruptionKind::LineEncoding,
             reason: format!("{label} line is not valid UTF-8: {e}"),
         })
 }
 
-fn read_and_verify_event_log(events_path: &Path) -> Result<Vec<Event>, StoreError> {
+fn read_and_verify_event_log(events_path: &Path) -> Result<Vec<(usize, Event)>, StoreError> {
     let (mut file, _) = open_regular_file(events_path, RegularOpenMode::ReadOnly)?;
     let len = file.metadata()?.len();
     if len > 0 {
@@ -1771,6 +1855,7 @@ fn read_and_verify_event_log(events_path: &Path) -> Result<Vec<Event>, StoreErro
         if last_byte[0] != b'\n' {
             return Err(StoreError::CorruptEventLog {
                 line: 0,
+                kind: EventLogCorruptionKind::UnterminatedLine,
                 reason: "events.jsonl ends with an unterminated line (missing trailing newline)"
                     .to_owned(),
             });
@@ -1797,12 +1882,14 @@ fn read_and_verify_event_log(events_path: &Path) -> Result<Vec<Event>, StoreErro
         let event: Event =
             serde_json::from_str(&line).map_err(|e| StoreError::CorruptEventLog {
                 line: line_no,
+                kind: EventLogCorruptionKind::MalformedJson,
                 reason: format!("invalid event JSON: {e}"),
             })?;
 
         if event.seq != expected_seq {
             return Err(StoreError::CorruptEventLog {
                 line: line_no,
+                kind: EventLogCorruptionKind::SequenceGap,
                 reason: format!(
                     "non-monotonic sequence: expected {expected_seq}, got {}",
                     event.seq
@@ -1812,10 +1899,28 @@ fn read_and_verify_event_log(events_path: &Path) -> Result<Vec<Event>, StoreErro
         if event.parent_id != prev_id {
             return Err(StoreError::CorruptEventLog {
                 line: line_no,
+                kind: EventLogCorruptionKind::BrokenHashChain,
                 reason: format!(
                     "broken parent_id chain: expected {:?}, got {:?}",
                     prev_id, event.parent_id
                 ),
+            });
+        }
+        if expected_seq == 1 && !matches!(event.payload, EventPayload::ProjectInitialized(_)) {
+            return Err(StoreError::CorruptEventLog {
+                line: line_no,
+                kind: EventLogCorruptionKind::InvalidGenesis,
+                reason: format!(
+                    "event seq 1 must be project_initialized, got {}",
+                    event.payload.action_name()
+                ),
+            });
+        }
+        if expected_seq > 1 && matches!(event.payload, EventPayload::ProjectInitialized(_)) {
+            return Err(StoreError::CorruptEventLog {
+                line: line_no,
+                kind: EventLogCorruptionKind::InvalidGenesis,
+                reason: format!("duplicate project_initialized at seq {}", event.seq),
             });
         }
         let recomputed_id = Event::compute_id(
@@ -1827,11 +1932,13 @@ fn read_and_verify_event_log(events_path: &Path) -> Result<Vec<Event>, StoreErro
         )
         .map_err(|e| StoreError::CorruptEventLog {
             line: line_no,
+            kind: EventLogCorruptionKind::EventIdMismatch,
             reason: format!("failed to recompute EventId: {e}"),
         })?;
         if recomputed_id != event.id {
             return Err(StoreError::CorruptEventLog {
                 line: line_no,
+                kind: EventLogCorruptionKind::EventIdMismatch,
                 reason: format!(
                     "EventId digest mismatch: expected {}, got {}",
                     recomputed_id, event.id
@@ -1840,11 +1947,70 @@ fn read_and_verify_event_log(events_path: &Path) -> Result<Vec<Event>, StoreErro
         }
 
         prev_id = Some(event.id.clone());
-        expected_seq = expected_seq.saturating_add(1);
-        events.push(event);
+        expected_seq = expected_seq
+            .checked_add(1)
+            .ok_or_else(|| StoreError::CorruptEventLog {
+                line: line_no,
+                kind: EventLogCorruptionKind::SequenceGap,
+                reason: "event sequence overflow during replay".to_owned(),
+            })?;
+        events.push((line_no, event));
     }
 
     Ok(events)
+}
+
+fn replay_events_into_staging_db(
+    events: &[(usize, Event)],
+    staging_db: &Path,
+) -> Result<(), StoreError> {
+    cleanup_sqlite_files(staging_db)?;
+    let build_res = (|| -> Result<(), StoreError> {
+        let mut conn = open_store_db(staging_db, true)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (line_no, event) in events {
+            projection::apply_event_to_tx(&tx, event).map_err(|err| match err {
+                StoreError::CorruptEventLog {
+                    line: 0,
+                    kind,
+                    reason,
+                } => StoreError::CorruptEventLog {
+                    line: *line_no,
+                    kind,
+                    reason,
+                },
+                StoreError::Sqlite(sql_err) => StoreError::CorruptEventLog {
+                    line: *line_no,
+                    kind: EventLogCorruptionKind::ProjectionInvariant,
+                    reason: format!(
+                        "SQLite projection violation for event seq {}: {sql_err}",
+                        event.seq
+                    ),
+                },
+                other => other,
+            })?;
+        }
+        tx.commit()?;
+        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        if busy != 0 || (log_frames >= 0 && checkpointed_frames != log_frames) {
+            return Err(StoreError::Io(std::io::Error::other(format!(
+                "SQLite wal_checkpoint(TRUNCATE) incomplete during replay (busy={busy}, log={log_frames}, checkpointed={checkpointed_frames})"
+            ))));
+        }
+        drop(conn);
+        let (tmp_file, _) = open_regular_file(staging_db, RegularOpenMode::ReadWriteOrCreate)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = build_res {
+        let _ = cleanup_sqlite_files(staging_db);
+        return Err(err);
+    }
+    remove_wal_sidecars(staging_db)?;
+    Ok(())
 }
 
 fn cleanup_sqlite_files(db_path: &Path) -> Result<(), StoreError> {

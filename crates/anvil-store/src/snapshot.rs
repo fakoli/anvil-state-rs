@@ -1,4 +1,6 @@
-//! Read models and canonical state snapshot types for `replay_from_empty()` equivalence.
+//! Read models and zero-skip-list canonical state snapshot types for `replay_from_empty()` equivalence.
+
+use std::collections::BTreeMap;
 
 use anvil_core::{
     ActorId, ClaimId, ClaimStatus, EventId, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId,
@@ -6,7 +8,14 @@ use anvil_core::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Materialized PRD row.
+use crate::schema::REQUIRED_TABLES;
+
+/// Authoritative sorted list of all SQLite tables covered by [`CanonicalStateDocument`].
+///
+/// Always equals [`REQUIRED_TABLES`] with zero skip-lists.
+pub const SNAPSHOT_COVERED_TABLES: &[&str] = REQUIRED_TABLES;
+
+/// Materialized PRD row covering every column of `prds`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrdView {
@@ -18,13 +27,30 @@ pub struct PrdView {
     pub status: PrdStatus,
     /// Content SHA-256 hex digest.
     pub content_sha256: String,
+    /// Monotonic PRD content revision (`>= 1`).
+    pub revision: u64,
+    /// Optional title-invariant material SHA-256 digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_sha256: Option<String>,
+    /// Revision at which this PRD was approved, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_revision: Option<u64>,
+    /// Content SHA-256 captured when approved, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_content_sha256: Option<String>,
+    /// Material SHA-256 captured when approved, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_material_sha256: Option<String>,
+    /// EventId of the event that created or last revised the PRD content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_event_id: Option<EventId>,
     /// Creation timestamp.
     pub created_at: Timestamp,
     /// Last update timestamp.
     pub updated_at: Timestamp,
 }
 
-/// Materialized Task row.
+/// Materialized Task row covering every column of `tasks`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskView {
@@ -57,7 +83,7 @@ pub struct TaskView {
     pub updated_at: Timestamp,
 }
 
-/// Materialized Claim lease row.
+/// Materialized Claim lease row covering every column of `claims`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimView {
@@ -71,6 +97,23 @@ pub struct ClaimView {
     pub holder: ActorId,
     /// Current claim status.
     pub status: ClaimStatus,
+    /// Monotonic claim generation (`>= 1`).
+    pub generation: u64,
+    /// Owning bundle claim ID, if claimed via an execution bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_claim_id: Option<String>,
+    /// Optional harness name captured at claim time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_name: Option<String>,
+    /// Optional session identifier captured at claim time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Optional session tag captured at claim time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_tag: Option<String>,
+    /// Optional worktree kind (`primary`, `linked_harness`, or `anvil_managed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_kind: Option<String>,
     /// Acquisition timestamp.
     pub claimed_at: Timestamp,
     /// Current lease expiration timestamp.
@@ -89,7 +132,7 @@ pub struct ClaimView {
     pub updated_at: Timestamp,
 }
 
-/// Active cross-PRD conflict-group file lock entry.
+/// Active cross-PRD conflict-group file lock entry covering every column of `conflict_locks`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConflictLockView {
@@ -103,7 +146,7 @@ pub struct ConflictLockView {
     pub prd_id: PrdId,
 }
 
-/// Materialized progress log entry.
+/// Materialized progress log entry covering every column of `progress_entries`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProgressView {
@@ -123,7 +166,7 @@ pub struct ProgressView {
     pub recorded_at: Timestamp,
 }
 
-/// Materialized proof evidence record.
+/// Materialized proof evidence record covering every column of `task_evidence`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceRecordView {
@@ -139,6 +182,113 @@ pub struct EvidenceRecordView {
     pub proof_id: ProofId,
     /// Canonical proof JSON value.
     pub payload: serde_json::Value,
+    /// Timestamp recorded.
+    pub recorded_at: Timestamp,
+}
+
+/// Materialized hash-chained event index row covering every column of `events_index`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventIndexView {
+    /// Monotonic event sequence number.
+    pub seq: u64,
+    /// Canonical domain-separated `EventId`.
+    pub event_id: EventId,
+    /// Preceding `EventId`, or `None` for genesis (`seq == 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<EventId>,
+    /// Event UTC timestamp.
+    pub timestamp: Timestamp,
+    /// Event actor identifier.
+    pub actor: ActorId,
+    /// Stable snake_case action identifier.
+    pub action: String,
+    /// Canonical UTF-8 JSON payload persisted in `events_index`.
+    pub payload_json: String,
+}
+
+/// Materialized execution bundle row covering every column of `bundles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleView {
+    /// Bundle identifier.
+    pub bundle_id: String,
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Bundle coordinator actor identifier.
+    pub coordinator: ActorId,
+    /// Current bundle status.
+    pub status: String,
+    /// Replacement bundle ID if superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    /// Active bundle claim ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_claim_id: Option<String>,
+    /// Canonical JSON review policy string.
+    pub review_policy_json: String,
+    /// Optional checkpoint JSON string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_json: Option<String>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Materialized execution bundle claim lease row covering every column of `bundle_claims`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleClaimView {
+    /// Bundle claim identifier.
+    pub bundle_claim_id: String,
+    /// Target bundle identifier.
+    pub bundle_id: String,
+    /// Claim holder actor identifier.
+    pub holder: ActorId,
+    /// Current claim status.
+    pub status: ClaimStatus,
+    /// Acquisition timestamp.
+    pub claimed_at: Timestamp,
+    /// Lease expiration timestamp.
+    pub lease_expires_at: Timestamp,
+    /// Hard maximum age cutoff timestamp.
+    pub max_expires_at: Timestamp,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Materialized bundle member ordering row covering every column of `bundle_members`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleMemberView {
+    /// Owning bundle identifier.
+    pub bundle_id: String,
+    /// Member task identifier.
+    pub task_id: TaskId,
+    /// Deterministic 0-based position inside the bundle.
+    pub position: u64,
+}
+
+/// Materialized bundle review verdict row covering every column of `bundle_review_verdicts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleReviewVerdictView {
+    /// Verdict identifier.
+    pub verdict_id: String,
+    /// Target bundle identifier.
+    pub bundle_id: String,
+    /// 1-based review round number.
+    pub review_round: u64,
+    /// Review angle label.
+    pub angle: String,
+    /// Independent reviewer actor identifier.
+    pub reviewer_id: ActorId,
+    /// Decision (`approved` or `rejected`).
+    pub decision: String,
+    /// Optional review notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
     /// Timestamp recorded.
     pub recorded_at: Timestamp,
 }
@@ -170,12 +320,15 @@ pub struct ProjectStatus {
     pub conflict_lock_count: usize,
 }
 
-/// Full deterministic projection payload used for `replay_from_empty()` equivalence checks.
+/// Full zero-skip-list deterministic projection payload covering all 12 v2 SQLite tables
+/// for `replay_from_empty()` equivalence checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalStateDocument {
     /// Project status header.
     pub status: ProjectStatus,
+    /// Complete sorted `meta` key-value table.
+    pub meta: BTreeMap<String, String>,
     /// All PRDs sorted by `prd_id`.
     pub prds: Vec<PrdView>,
     /// All tasks sorted by `task_id`.
@@ -188,13 +341,23 @@ pub struct CanonicalStateDocument {
     pub progress_entries: Vec<ProgressView>,
     /// All evidence records sorted by `(seq, kind, proof_id)`.
     pub evidence_records: Vec<EvidenceRecordView>,
+    /// All projected events sorted by `seq`.
+    pub events_index: Vec<EventIndexView>,
+    /// All execution bundles sorted by `bundle_id`.
+    pub bundles: Vec<BundleView>,
+    /// All execution bundle claims sorted by `bundle_claim_id`.
+    pub bundle_claims: Vec<BundleClaimView>,
+    /// All execution bundle members sorted by `(bundle_id, position, task_id)`.
+    pub bundle_members: Vec<BundleMemberView>,
+    /// All execution bundle review verdicts sorted by `verdict_id`.
+    pub bundle_review_verdicts: Vec<BundleReviewVerdictView>,
 }
 
 /// Canonical serialized snapshot + domain-separated SHA-256 digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalStateSnapshot {
-    /// Structured projection state.
+    /// Structured projection state covering all 12 v2 tables.
     pub document: CanonicalStateDocument,
     /// Canonical compact UTF-8 JSON representation of `document`.
     pub canonical_json: String,
@@ -202,7 +365,8 @@ pub struct CanonicalStateSnapshot {
     pub state_sha256: String,
 }
 
-/// Summary returned by [`crate::Store::replay_from_empty`].
+/// Summary returned by [`crate::Store::replay_from_empty`] and
+/// [`crate::Store::replay_into_fresh_db`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplayReport {
