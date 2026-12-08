@@ -763,6 +763,13 @@ impl Store {
                         },
                     ));
                 }
+                crate::bundles::verify_member_claim_coordinator_guard(
+                    conn,
+                    &claim,
+                    &input.actor,
+                    input.now,
+                    false,
+                )?;
                 if input.now >= claim.lease_expires_at || input.now >= claim.max_expires_at {
                     return Err(StoreError::ClaimExpired {
                         claim_id: claim.claim_id.to_string(),

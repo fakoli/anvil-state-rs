@@ -473,19 +473,37 @@ fn validate_pr_url(raw: Option<&str>) -> Result<Option<String>, StoreError> {
             format!("pr_url length must be 1..={MAX_BUNDLE_PR_URL_BYTES}"),
         ));
     }
-    let scheme_ok = trimmed.starts_with("https://") || trimmed.starts_with("http://127.0.0.1");
-    if !scheme_ok {
-        return Err(invariant(
+    let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
+        invariant(
             "invalid_bundle_checkpoint",
             "pr_url must use https:// (or http://127.0.0.1 for local tests)",
+        )
+    })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(invariant(
+            "invalid_bundle_checkpoint",
+            "pr_url must have a valid host without embedded userinfo credentials",
         ));
     }
-    if let Some((_, rest)) = trimmed.split_once("://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.is_empty() || authority.contains('@') {
+    match scheme {
+        "https" => {}
+        "http" => {
+            let valid_loopback = authority == "127.0.0.1"
+                || authority
+                    .strip_prefix("127.0.0.1:")
+                    .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok());
+            if !valid_loopback {
+                return Err(invariant(
+                    "invalid_bundle_checkpoint",
+                    "http:// pr_url is restricted strictly to loopback host 127.0.0.1[:port]",
+                ));
+            }
+        }
+        _ => {
             return Err(invariant(
                 "invalid_bundle_checkpoint",
-                "pr_url must have a valid host without embedded userinfo credentials",
+                "pr_url must use https:// (or http://127.0.0.1 for local tests)",
             ));
         }
     }
@@ -812,8 +830,8 @@ pub fn evaluate_bundle_review_gate(
     }
 }
 
-/// Detect cross-boundary deadlocks where an external dependency transitively depends back
-/// on a task inside `member_set`.
+/// Iteratively detect cross-boundary deadlocks where an external dependency transitively
+/// depends back on a task inside `member_set` (heap-backed stack, zero recursion risk).
 fn detect_external_deadlock_cycle(
     conn: &Connection,
     start_member: &TaskId,
@@ -822,46 +840,44 @@ fn detect_external_deadlock_cycle(
 ) -> Result<Option<Vec<TaskId>>, StoreError> {
     let mut visited: BTreeSet<TaskId> = BTreeSet::new();
     let mut path: Vec<TaskId> = vec![start_member.clone()];
+    let mut frames: Vec<(TaskId, Vec<TaskId>, usize)> = Vec::new();
 
-    fn walk(
-        conn: &Connection,
-        cur: &TaskId,
-        member_set: &BTreeSet<TaskId>,
-        visited: &mut BTreeSet<TaskId>,
-        path: &mut Vec<TaskId>,
-    ) -> Result<bool, StoreError> {
-        if !visited.insert(cur.clone()) {
-            return Ok(false);
+    let load_sorted_deps = |tid: &TaskId| -> Result<Vec<TaskId>, StoreError> {
+        match projection::load_task(conn, tid) {
+            Ok(mut task) => {
+                task.depends_on.sort();
+                Ok(task.depends_on)
+            }
+            Err(StoreError::NotFound { .. }) => Ok(Vec::new()),
+            Err(err) => Err(err),
         }
-        path.push(cur.clone());
-        let task = match projection::load_task(conn, cur) {
-            Ok(t) => t,
-            Err(StoreError::NotFound { .. }) => {
-                let _ = path.pop();
-                return Ok(false);
-            }
-            Err(err) => return Err(err),
-        };
-        let mut sorted_deps = task.depends_on;
-        sorted_deps.sort();
-        for next in sorted_deps {
-            if member_set.contains(&next) {
-                path.push(next);
-                return Ok(true);
-            }
-            if walk(conn, &next, member_set, visited, path)? {
-                return Ok(true);
-            }
+    };
+
+    visited.insert(external_dep.clone());
+    path.push(external_dep.clone());
+    frames.push((external_dep.clone(), load_sorted_deps(external_dep)?, 0));
+
+    while let Some((_, deps, next_idx)) = frames.last_mut() {
+        if *next_idx >= deps.len() {
+            let _ = frames.pop();
+            let _ = path.pop();
+            continue;
         }
-        let _ = path.pop();
-        Ok(false)
+        let next = deps[*next_idx].clone();
+        *next_idx += 1;
+
+        if member_set.contains(&next) {
+            path.push(next);
+            return Ok(Some(path));
+        }
+        if visited.insert(next.clone()) {
+            let child_deps = load_sorted_deps(&next)?;
+            path.push(next.clone());
+            frames.push((next, child_deps, 0));
+        }
     }
 
-    if walk(conn, external_dep, member_set, &mut visited, &mut path)? {
-        Ok(Some(path))
-    } else {
-        Ok(None)
-    }
+    Ok(None)
 }
 
 /// Shared eligibility, deadlock/cycle, external dependency, and external lock contention gate
@@ -908,15 +924,14 @@ fn validate_bundle_members_and_graph(
                 ),
             ));
         }
-        if matches!(
-            src.status.as_str(),
-            "completed" | "superseded" | "withdrawn"
-        ) {
+        let is_replaceable_source = src.status == BundleStatus::ReplanRequired.as_str()
+            || (src.status == BundleStatus::InReview.as_str() && src.active_claim_id.is_none());
+        if !is_replaceable_source {
             return Err(invariant(
                 "bundle_replace_invalid_source",
                 format!(
-                    "replaces_bundle_id {src_id} is {}, which cannot be replaced",
-                    src.status
+                    "replaces_bundle_id {src_id} is {} (active_claim={:?}); only replan_required or stranded in_review bundles can be replaced",
+                    src.status, src.active_claim_id
                 ),
             ));
         }
@@ -969,10 +984,10 @@ fn validate_bundle_members_and_graph(
         member_tasks.push(task);
     }
 
-    // 4. Member ownership, status, and readiness checks.
+    // 4. Member ownership, status, and readiness checks (inspect ALL blocking bundles, zero LIMIT 1 masking).
     for task in &member_tasks {
-        if let Some((other_bid, other_status)) =
-            projection::find_blocking_bundle_for_task(conn, &task.task_id, true)?
+        for (other_bid, other_status) in
+            projection::list_blocking_bundles_for_task(conn, &task.task_id, true)?
         {
             let is_self = bundle_id_opt == Some(other_bid.as_str());
             let is_allowed_replace =
@@ -1194,7 +1209,10 @@ pub(crate) fn reap_stale_bundle_claims_locked(
         let mut reaped_member_claim_ids = Vec::new();
         for mc in active_member_claims {
             let task = projection::load_task(conn, &mc.task_id)?;
-            if matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress) {
+            if matches!(
+                task.status,
+                TaskStatus::Claimed | TaskStatus::InProgress | TaskStatus::Blocked
+            ) {
                 reaped_member_claim_ids.push(mc.claim_id);
             }
         }
@@ -1209,11 +1227,16 @@ pub(crate) fn reap_stale_bundle_claims_locked(
                 bc.lease_expires_at.to_rfc3339_z()
             )
         };
+        let target_status = if bundle.status == BundleStatus::InReview.as_str() {
+            BundleStatus::InReview
+        } else {
+            BundleStatus::ReplanRequired
+        };
         let payload = EventPayload::BundleClaimReaped(BundleClaimReapedData {
             bundle_claim_id: bc.bundle_claim_id,
             bundle_id: bundle.bundle_id,
             reason,
-            target_status: BundleStatus::ReplanRequired,
+            target_status,
             reaped_member_claim_ids,
         });
         let ev = store.append_and_project_locked(lock, conn, actor.clone(), now, payload)?;
@@ -1595,18 +1618,34 @@ impl Store {
                 let active_members =
                     projection::list_active_claims_for_bundle_claim(conn, &bc.bundle_claim_id)?;
 
-                // Progress gate while `active`: at least one active member claim must have new
+                // Filter to renewable member claims FIRST (excluding `Accepted`, `Done`, `Closed`)
+                // so unconsumed progress on an already-accepted member can never be replayed across
+                // unlimited renewals without being consumed.
+                let mut hard_cap = bc.max_expires_at;
+                let mut renewable_members = Vec::with_capacity(active_members.len());
+                for mc in active_members {
+                    let task = projection::load_task(conn, &mc.task_id)?;
+                    if !matches!(
+                        task.status,
+                        TaskStatus::Accepted | TaskStatus::Done | TaskStatus::Closed
+                    ) {
+                        hard_cap = hard_cap.min(mc.max_expires_at);
+                        renewable_members.push(mc);
+                    }
+                }
+
+                // Progress gate while `active`: at least one renewable member claim must have new
                 // observed file progress or generation-bound attestation (free-text `bundle progress`
                 // notes never authorize lease renewal).
                 if bundle.status == BundleStatus::Active.as_str() {
-                    let has_real_progress = active_members
+                    let has_real_progress = renewable_members
                         .iter()
                         .any(|c| c.last_progress_seq > c.last_renewed_progress_seq);
                     if !has_real_progress {
                         return Err(invariant(
                             "bundle_renewal_requires_progress",
                             format!(
-                                "bundle {} has no unconsumed member file progress or progress attestation since last renewal",
+                                "bundle {} has no unconsumed renewable member file progress or progress attestation since last renewal",
                                 bundle.bundle_id
                             ),
                         ));
@@ -1616,18 +1655,8 @@ impl Store {
                 let requested = now.checked_add_secs(input.lease_ttl_secs).ok_or_else(|| {
                     StoreError::InvalidLease("new_lease_expires_at overflow".to_owned())
                 })?;
-                let mut hard_cap = bc.max_expires_at;
-                let mut renewed_member_claim_ids = Vec::with_capacity(active_members.len());
-                for mc in active_members {
-                    let task = projection::load_task(conn, &mc.task_id)?;
-                    if !matches!(
-                        task.status,
-                        TaskStatus::Accepted | TaskStatus::Done | TaskStatus::Closed
-                    ) {
-                        hard_cap = hard_cap.min(mc.max_expires_at);
-                        renewed_member_claim_ids.push(mc.claim_id);
-                    }
-                }
+                let renewed_member_claim_ids: Vec<ClaimId> =
+                    renewable_members.into_iter().map(|c| c.claim_id).collect();
                 if now >= hard_cap || bc.lease_expires_at >= hard_cap {
                     return Err(StoreError::MaxClaimAgeExceeded {
                         claim_id: bc.bundle_claim_id,
@@ -1692,16 +1721,24 @@ impl Store {
                 let mut released_member_claim_ids = Vec::new();
                 for mc in active_members {
                     let task = projection::load_task(conn, &mc.task_id)?;
-                    if matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress) {
+                    if matches!(
+                        task.status,
+                        TaskStatus::Claimed | TaskStatus::InProgress | TaskStatus::Blocked
+                    ) {
                         released_member_claim_ids.push(mc.claim_id);
                     }
                 }
 
+                let target_status = if bundle.status == BundleStatus::InReview.as_str() {
+                    BundleStatus::InReview
+                } else {
+                    BundleStatus::ReplanRequired
+                };
                 let payload = EventPayload::BundleClaimReleased(BundleClaimReleasedData {
                     bundle_claim_id: bc_id,
                     bundle_id: bundle.bundle_id,
                     reason,
-                    target_status: BundleStatus::ReplanRequired,
+                    target_status,
                     released_member_claim_ids,
                 });
                 self.append_and_project_locked(lock, conn, input.actor, now, payload)
@@ -1923,6 +1960,28 @@ impl Store {
                             bundle.bundle_id, bundle.status
                         ),
                     ));
+                }
+                let bc_id = bundle.active_claim_id.as_deref().ok_or_else(|| {
+                    invariant(
+                        "bundle_claim_not_active",
+                        format!(
+                            "bundle {} has no active bundle claim; stranded in_review bundles require replanning",
+                            bundle.bundle_id
+                        ),
+                    )
+                })?;
+                let bc = projection::load_bundle_claim(conn, bc_id)?;
+                if bc.status != ClaimStatus::Active {
+                    return Err(invariant(
+                        "bundle_claim_not_active",
+                        format!("bundle claim {bc_id} is {}, not active", bc.status),
+                    ));
+                }
+                if now >= bc.lease_expires_at || now >= bc.max_expires_at {
+                    return Err(StoreError::ClaimExpired {
+                        claim_id: bc.bundle_claim_id,
+                        expired_at: bc.lease_expires_at.to_rfc3339_z(),
+                    });
                 }
                 if input.reviewer == bundle.coordinator {
                     return Err(invariant(
@@ -2175,7 +2234,10 @@ impl Store {
                     let mut to_release = Vec::new();
                     for mc in active_members {
                         let task = projection::load_task(conn, &mc.task_id)?;
-                        if matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress) {
+                        if matches!(
+                            task.status,
+                            TaskStatus::Claimed | TaskStatus::InProgress | TaskStatus::Blocked
+                        ) {
                             to_release.push(mc.claim_id);
                         }
                     }
@@ -2233,6 +2295,17 @@ impl Store {
                         format!(
                             "bundle {} is {}, expected completed before checkpointing delivery",
                             bundle.bundle_id, bundle.status
+                        ),
+                    ));
+                }
+                let checkpoint =
+                    projection::decode_bundle_checkpoint(bundle.checkpoint_json.as_deref())?;
+                if checkpoint.delivery_stage == Some(BundleDeliveryStage::Merged) {
+                    return Err(invariant(
+                        "bundle_already_merged",
+                        format!(
+                            "bundle {} is already reconciled as merged; delivery checkpoint is immutable",
+                            bundle.bundle_id
                         ),
                     ));
                 }
@@ -2358,8 +2431,8 @@ impl Store {
                         });
                     }
                     (Some(BundleDeliveryStage::Integrated), BundleDeliveryStage::Integrated)
-                        if commit_sha.as_deref() == checkpoint.commit_sha.as_deref()
-                            && pr_url.as_deref() == checkpoint.pr_url.as_deref() =>
+                        if effective_sha.as_deref() == checkpoint.commit_sha.as_deref()
+                            && effective_pr.as_deref() == checkpoint.pr_url.as_deref() =>
                     {
                         self.append_audit_locked(
                             lock,
@@ -2513,7 +2586,10 @@ impl Store {
                 let task = projection::load_task(conn, &mc.task_id)?;
                 if matches!(
                     task.status,
-                    TaskStatus::Claimed | TaskStatus::InProgress | TaskStatus::NeedsReview
+                    TaskStatus::Claimed
+                        | TaskStatus::InProgress
+                        | TaskStatus::NeedsReview
+                        | TaskStatus::Blocked
                 ) {
                     if task.status == TaskStatus::NeedsReview {
                         reopened_task_set.insert(task.task_id.clone());

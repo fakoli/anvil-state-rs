@@ -693,4 +693,95 @@ fn bundle_cli_replan_supersede_and_pristine_withdraw_guards() {
     );
     assert!(!ok_c);
     assert_eq!(err_c["error"]["code"], "bundle_member_not_ready");
+
+    // `drift` & `doctor` MUST ignore `<state_dir>/packets/bundles/` subdir (zero false orphan_packet)!
+    let (ok_drift, drift_j, out, err) = run_cli(home, &["--cwd", repo_s, "--json", "drift"]);
+    assert!(ok_drift, "drift failed: {out} / {err}");
+    let orphan_packets: Vec<&Value> = drift_j["data"]["discrepancies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["kind"] == "orphan_packet")
+        .collect();
+    assert!(
+        orphan_packets.is_empty(),
+        "bundle packets subdir must not trigger orphan_packet drift: {orphan_packets:?}"
+    );
+    let (ok_doc, doc_j, out, err) = run_cli(home, &["--cwd", repo_s, "--json", "doctor"]);
+    assert!(ok_doc, "doctor failed: {out} / {err}");
+    let doc_orphan: Vec<&Value> = doc_j["data"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["detail"].as_str().unwrap_or("").contains("orphan_packet"))
+        .collect();
+    assert!(
+        doc_orphan.is_empty(),
+        "doctor must not flag bundle packets subdir as orphan_packet: {doc_orphan:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bundle_cli_packet_write_rejects_symlinked_packets_ancestor_directory() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let fake_home = temp.path().join("home");
+    let repo = temp.path().join("repo-sym");
+    let outside = temp.path().join("outside-target");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let home = fake_home.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+    setup_repo(home, &repo);
+
+    let (ok, status_j, out, err) = run_cli(home, &["--cwd", repo_s, "--json", "status"]);
+    assert!(ok, "status failed: {out} / {err}");
+    let state_dir = Path::new(status_j["data"]["state_dir"].as_str().unwrap()).to_path_buf();
+
+    let (ok, _, out, err) = run_cli(
+        home,
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "bundle",
+            "create",
+            "B-SYM",
+            "T001",
+            "--coordinator",
+            "lead",
+        ],
+    );
+    assert!(ok, "bundle create failed: {out} / {err}");
+
+    // Plant a symlink at `<state_dir>/packets` pointing outside `<state_dir>`.
+    let packets_link = state_dir.join("packets");
+    symlink(&outside, &packets_link).unwrap();
+
+    let (ok_pkt, err_pkt, _, _) = run_cli(
+        home,
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "bundle",
+            "packet",
+            "B-SYM",
+            "--write-to-packets-dir",
+        ],
+    );
+    assert!(
+        !ok_pkt,
+        "bundle packet --write-to-packets-dir MUST fail closed on symlinked packets ancestor: {err_pkt}"
+    );
+    assert_eq!(err_pkt["error"]["code"], "invalid_input");
+    assert!(
+        fs::read_dir(&outside).unwrap().next().is_none(),
+        "external symlink target directory MUST remain completely untouched"
+    );
 }

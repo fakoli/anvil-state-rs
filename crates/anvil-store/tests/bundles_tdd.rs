@@ -1728,3 +1728,824 @@ fn bundles_enforce_progress_gated_renew_single_lifecycle_shared_lock_transfer_an
         }
     ));
 }
+
+#[test]
+fn bundles_regression_reap_preserves_needs_review_and_blocks_dual_bundle_ownership() {
+    let (_dir, store, prd_id) = setup_store_with_approved_prd();
+    let t0 = ts("2026-12-08T10:00:00Z");
+    let t1 = ts("2026-12-08T10:05:00Z");
+    let t_exp = ts("2026-12-08T12:00:00Z");
+    let t_later = ts("2026-12-08T14:00:00Z");
+    let lead = ActorId::new("lead").unwrap();
+
+    // 1. Expired active bundle with T001 in `needs_review` + T002 in `claimed`:
+    //    `reap_stale_claims` MUST preserve T001 (`needs_review`, claim, lock) while reaping T002!
+    let t001 = add_ready_task(
+        &store,
+        &prd_id,
+        "T001",
+        &[],
+        &["src/nr1.rs"],
+        &[],
+        "printf 1",
+        t0,
+    );
+    let t002 = add_ready_task(
+        &store,
+        &prd_id,
+        "T002",
+        &[],
+        &["src/c2.rs"],
+        &[],
+        "printf 2",
+        t0,
+    );
+    store
+        .create_bundle(CreateBundleInput {
+            bundle_id: "B-REAP".to_owned(),
+            prd_id: prd_id.clone(),
+            coordinator: lead.clone(),
+            member_task_ids: vec![t001.clone(), t002.clone()],
+            review_policy: BundleReviewPolicy::default(),
+            replaces_bundle_id: None,
+            actor: lead.clone(),
+            now: t0,
+        })
+        .unwrap();
+
+    // `replaces_bundle_id` MUST fail closed on a still-`planned` source bundle!
+    let repl_planned_err = store
+        .create_bundle(CreateBundleInput {
+            bundle_id: "B-REPL-PLANNED".to_owned(),
+            prd_id: prd_id.clone(),
+            coordinator: lead.clone(),
+            member_task_ids: vec![t001.clone()],
+            review_policy: BundleReviewPolicy::default(),
+            replaces_bundle_id: Some("B-REAP".to_owned()),
+            actor: lead.clone(),
+            now: t0,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        repl_planned_err,
+        StoreError::BundleInvariant {
+            code: "bundle_replace_invalid_source",
+            ..
+        }
+    ));
+
+    store
+        .claim_bundle(ClaimBundleInput {
+            bundle_id: "B-REAP".to_owned(),
+            bundle_claim_id: "BCLM-R1".to_owned(),
+            actor: lead.clone(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            identity: ClaimIdentity::default(),
+            now: t0,
+        })
+        .unwrap();
+
+    // `replaces_bundle_id` MUST fail closed on an `active` source bundle too!
+    let repl_active_err = store
+        .create_bundle(CreateBundleInput {
+            bundle_id: "B-REPL-ACTIVE".to_owned(),
+            prd_id: prd_id.clone(),
+            coordinator: lead.clone(),
+            member_task_ids: vec![t002.clone()],
+            review_policy: BundleReviewPolicy::default(),
+            replaces_bundle_id: Some("B-REAP".to_owned()),
+            actor: lead.clone(),
+            now: t0,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        repl_active_err,
+        StoreError::BundleInvariant {
+            code: "bundle_replace_invalid_source",
+            ..
+        }
+    ));
+
+    let c1 = store.get_task(&t001).unwrap().active_claim_id.unwrap();
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: c1.clone(),
+            task_id: t001.clone(),
+            actor: lead.clone(),
+            phase: "impl".to_owned(),
+            summary: "T001 ready for review".to_owned(),
+            files_touched: vec!["src/nr1.rs".to_owned()],
+            expected_generation: None,
+            session_id: None,
+            now: t1,
+        })
+        .unwrap();
+    store
+        .submit_evidence(
+            &t001,
+            &c1,
+            make_passing_bundle("PRF-NR1", "printf 1", b"1", t1),
+            lead.clone(),
+            t1,
+        )
+        .unwrap();
+
+    // Reap after expiry: MUST emit ONLY BundleClaimReaped, NOT ClaimReaped on T001!
+    let reaped = store.reap_stale_claims(lead.clone(), t_exp).unwrap();
+    assert_eq!(
+        reaped.len(),
+        1,
+        "expected only bundle reap event: {reaped:?}"
+    );
+    assert_eq!(
+        store.get_bundle("B-REAP").unwrap().bundle.status,
+        "replan_required"
+    );
+    assert_eq!(
+        store.get_task(&t001).unwrap().status,
+        TaskStatus::NeedsReview
+    );
+    assert_eq!(
+        store.get_task(&t001).unwrap().active_claim_id.as_ref(),
+        Some(&c1)
+    );
+    assert_eq!(store.get_task(&t002).unwrap().status, TaskStatus::Ready);
+    let locks = store.list_conflict_locks().unwrap();
+    assert!(
+        locks
+            .iter()
+            .any(|l| l.file_path == "src/nr1.rs" && l.claim_id == c1),
+        "preserved needs_review member lock MUST survive reap: {locks:?}"
+    );
+    assert!(
+        !locks.iter().any(|l| l.file_path == "src/c2.rs"),
+        "reaped claimed member lock must be released: {locks:?}"
+    );
+
+    // Subsequent reap even much later MUST STILL preserve T001!
+    let reaped_again = store.reap_stale_claims(lead.clone(), t_later).unwrap();
+    assert!(reaped_again.is_empty());
+    assert_eq!(
+        store.get_task(&t001).unwrap().status,
+        TaskStatus::NeedsReview
+    );
+    assert_eq!(
+        store.get_task(&t001).unwrap().active_claim_id.as_ref(),
+        Some(&c1)
+    );
+
+    // 2. Post-release TTL reap MUST also preserve a `needs_review` member + its locks,
+    //    AND dual-ownership via `claim_bundle(B2)` before supersede OR duplicate `B3 --replaces B1`
+    //    at the exact same timestamp MUST fail closed!
+    let t003 = add_ready_task(
+        &store,
+        &prd_id,
+        "T003",
+        &[],
+        &["src/t3.rs"],
+        &[],
+        "printf 3",
+        t0,
+    );
+    let t004 = add_ready_task(
+        &store,
+        &prd_id,
+        "T004",
+        &[],
+        &["src/t4.rs"],
+        &[],
+        "printf 4",
+        t0,
+    );
+    store
+        .create_bundle(CreateBundleInput {
+            bundle_id: "B-SRC".to_owned(),
+            prd_id: prd_id.clone(),
+            coordinator: lead.clone(),
+            member_task_ids: vec![t003.clone(), t004.clone()],
+            review_policy: BundleReviewPolicy::default(),
+            replaces_bundle_id: None,
+            actor: lead.clone(),
+            now: t0,
+        })
+        .unwrap();
+    store
+        .claim_bundle(ClaimBundleInput {
+            bundle_id: "B-SRC".to_owned(),
+            bundle_claim_id: "BCLM-SRC".to_owned(),
+            actor: lead.clone(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            identity: ClaimIdentity::default(),
+            now: t0,
+        })
+        .unwrap();
+    store
+        .release_bundle_claim(ReleaseBundleClaimInput {
+            bundle_id: "B-SRC".to_owned(),
+            actor: lead.clone(),
+            reason: "replan".to_owned(),
+            now: t1,
+        })
+        .unwrap();
+
+    // Create replacement B-NEW1 at t1.
+    store
+        .create_bundle(CreateBundleInput {
+            bundle_id: "B-NEW1".to_owned(),
+            prd_id: prd_id.clone(),
+            coordinator: lead.clone(),
+            member_task_ids: vec![t003.clone(), t004.clone()],
+            review_policy: BundleReviewPolicy::default(),
+            replaces_bundle_id: Some("B-SRC".to_owned()),
+            actor: lead.clone(),
+            now: t1,
+        })
+        .unwrap();
+
+    // Creating a competing second replacement B-NEW2 at the EXACT SAME timestamp MUST fail closed!
+    let dup_repl_err = store
+        .create_bundle(CreateBundleInput {
+            bundle_id: "B-NEW2".to_owned(),
+            prd_id,
+            coordinator: lead.clone(),
+            member_task_ids: vec![t003, t004],
+            review_policy: BundleReviewPolicy::default(),
+            replaces_bundle_id: Some("B-SRC".to_owned()),
+            actor: lead.clone(),
+            now: t1,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            dup_repl_err,
+            StoreError::BundleInvariant {
+                code: "bundle_member_already_bundled",
+                ..
+            }
+        ),
+        "duplicate replacement bundle must fail closed: {dup_repl_err}"
+    );
+
+    // Attempting to claim B-NEW1 BEFORE superseding B-SRC MUST fail closed even though T003 & T004 are `ready`!
+    let claim_before_sup_err = store
+        .claim_bundle(ClaimBundleInput {
+            bundle_id: "B-NEW1".to_owned(),
+            bundle_claim_id: "BCLM-NEW1".to_owned(),
+            actor: lead.clone(),
+            lease_ttl_secs: 1800,
+            max_claim_age_secs: 7200,
+            identity: ClaimIdentity::default(),
+            now: t1,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            claim_before_sup_err,
+            StoreError::BundleInvariant {
+                code: "bundle_member_already_bundled",
+                ..
+            }
+        ),
+        "claiming replacement before superseding source must fail closed: {claim_before_sup_err}"
+    );
+
+    // Superseding B-SRC with B-NEW1 unblocks claiming B-NEW1 cleanly!
+    store
+        .supersede_bundle(SupersedeBundleInput {
+            bundle_id: "B-SRC".to_owned(),
+            replacement_bundle_id: "B-NEW1".to_owned(),
+            actor: lead.clone(),
+            now: t1,
+        })
+        .unwrap();
+    store
+        .claim_bundle(ClaimBundleInput {
+            bundle_id: "B-NEW1".to_owned(),
+            bundle_claim_id: "BCLM-NEW1".to_owned(),
+            actor: lead,
+            lease_ttl_secs: 1800,
+            max_claim_age_secs: 7200,
+            identity: ClaimIdentity::default(),
+            now: t1,
+        })
+        .unwrap();
+
+    // Replay equivalence check!
+    let live = store.canonical_snapshot().unwrap();
+    let (_rs, rep) = Store::replay_from_empty(store.state_dir()).unwrap();
+    assert_eq!(live.state_sha256, rep.state_sha256);
+}
+
+#[test]
+fn bundles_regression_ownership_blocked_members_accepted_renew_and_delivery_contracts() {
+    let (dir, store, prd_id) = setup_store_with_approved_prd();
+    let t0 = ts("2026-12-08T10:00:00Z");
+    let t1 = ts("2026-12-08T10:05:00Z");
+    let t2 = ts("2026-12-08T10:10:00Z");
+    let t_exp = ts("2026-12-08T12:00:00Z");
+    let lead = ActorId::new("lead").unwrap();
+    let rogue = ActorId::new("rogue-actor").unwrap();
+    let verifier = ActorId::new("verifier-1").unwrap();
+    let human = ActorId::new("human-reviewer").unwrap();
+
+    // 1. Coordinator ownership in `transition_task` & `record_evidence_attempt`,
+    //    plus `Blocked` member release without zombie claims/locks!
+    let t001 = add_ready_task(
+        &store,
+        &prd_id,
+        "T001",
+        &[],
+        &["src/b1.rs"],
+        &[],
+        "printf 1",
+        t0,
+    );
+    let t002 = add_ready_task(
+        &store,
+        &prd_id,
+        "T002",
+        &[],
+        &["src/b2.rs"],
+        &[],
+        "printf 2",
+        t0,
+    );
+    store
+        .create_bundle(CreateBundleInput {
+            bundle_id: "B-OWN".to_owned(),
+            prd_id: prd_id.clone(),
+            coordinator: lead.clone(),
+            member_task_ids: vec![t001.clone(), t002.clone()],
+            review_policy: BundleReviewPolicy::default(),
+            replaces_bundle_id: None,
+            actor: lead.clone(),
+            now: t0,
+        })
+        .unwrap();
+    // Non-coordinator MUST NOT transition a planned bundle member!
+    let rogue_tr_err = store
+        .transition_task(
+            &t001,
+            TaskStatus::Closed,
+            Some("rogue close".to_owned()),
+            rogue.clone(),
+            t0,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        rogue_tr_err,
+        StoreError::BundleInvariant {
+            code: "bundle_coordinator_required",
+            ..
+        }
+    ));
+
+    store
+        .claim_bundle(ClaimBundleInput {
+            bundle_id: "B-OWN".to_owned(),
+            bundle_claim_id: "BCLM-OWN".to_owned(),
+            actor: lead.clone(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            identity: ClaimIdentity::default(),
+            now: t0,
+        })
+        .unwrap();
+    let c1 = store.get_task(&t001).unwrap().active_claim_id.unwrap();
+    let c2 = store.get_task(&t002).unwrap().active_claim_id.unwrap();
+
+    // Non-coordinator `record_evidence_attempt` MUST fail closed!
+    let rogue_att_err = store
+        .record_evidence_attempt(anvil_store::RecordEvidenceAttemptInput {
+            attempt_id: ProofId::new("PRF-ATT-ROGUE").unwrap(),
+            task_id: t001.clone(),
+            claim_id: c1.clone(),
+            actor: rogue.clone(),
+            command: "printf 1".to_owned(),
+            exit_code: 0,
+            passed: true,
+            duration_ms: 1,
+            stdout_sha256: sha256_hex(b"1"),
+            stderr_sha256: sha256_hex(b""),
+            working_dir_rel: None,
+            now: t1,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        rogue_att_err,
+        StoreError::BundleInvariant {
+            code: "bundle_coordinator_required",
+            ..
+        }
+    ));
+
+    // Out-of-band coordinator `Closed` MUST fail closed (`bundle_use_bundle_lifecycle`).
+    let coord_close_err = store
+        .transition_task(
+            &t001,
+            TaskStatus::Closed,
+            Some("bypass".to_owned()),
+            lead.clone(),
+            t1,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        coord_close_err,
+        StoreError::BundleInvariant {
+            code: "bundle_use_bundle_lifecycle",
+            ..
+        }
+    ));
+
+    // Coordinator MAY mark an active member `Blocked`; releasing the bundle MUST clear its claim & lock
+    // while preserving `status == Blocked` and `block_reason` (zero zombie lock stranding!).
+    store
+        .transition_task(
+            &t002,
+            TaskStatus::Blocked,
+            Some("upstream API outage".to_owned()),
+            lead.clone(),
+            t1,
+        )
+        .unwrap();
+    store
+        .release_bundle_claim(ReleaseBundleClaimInput {
+            bundle_id: "B-OWN".to_owned(),
+            actor: lead.clone(),
+            reason: "blocked member".to_owned(),
+            now: t1,
+        })
+        .unwrap();
+    let blocked_t2 = store.get_task(&t002).unwrap();
+    assert_eq!(blocked_t2.status, TaskStatus::Blocked);
+    assert_eq!(
+        blocked_t2.block_reason.as_deref(),
+        Some("upstream API outage")
+    );
+    assert!(blocked_t2.active_claim_id.is_none());
+    assert_eq!(store.get_claim(&c2).unwrap().status, ClaimStatus::Released);
+    assert!(store.list_conflict_locks().unwrap().is_empty());
+
+    // 2. Unconsumed progress on an `Accepted` member MUST NOT bypass progress-gated `renew_bundle_claim`!
+    let t003 = add_ready_task(
+        &store,
+        &prd_id,
+        "T003",
+        &[],
+        &["src/a3.rs"],
+        &[],
+        "printf 3",
+        t0,
+    );
+    let t004 = add_ready_task(
+        &store,
+        &prd_id,
+        "T004",
+        &[],
+        &["src/a4.rs"],
+        &[],
+        "printf 4",
+        t0,
+    );
+    store
+        .create_bundle(CreateBundleInput {
+            bundle_id: "B-ACCREN".to_owned(),
+            prd_id: prd_id.clone(),
+            coordinator: lead.clone(),
+            member_task_ids: vec![t003.clone(), t004.clone()],
+            review_policy: BundleReviewPolicy::default(),
+            replaces_bundle_id: None,
+            actor: lead.clone(),
+            now: t0,
+        })
+        .unwrap();
+    store
+        .claim_bundle(ClaimBundleInput {
+            bundle_id: "B-ACCREN".to_owned(),
+            bundle_claim_id: "BCLM-ACCREN".to_owned(),
+            actor: lead.clone(),
+            lease_ttl_secs: 1800,
+            max_claim_age_secs: 7200,
+            identity: ClaimIdentity::default(),
+            now: t0,
+        })
+        .unwrap();
+    let c3 = store.get_task(&t003).unwrap().active_claim_id.unwrap();
+    let c4 = store.get_task(&t004).unwrap().active_claim_id.unwrap();
+
+    // Advance T003 all the way to `Accepted` (WITHOUT calling `renew_bundle_claim`),
+    // leaving c3.last_progress_seq > c3.last_renewed_progress_seq, while T004 has zero progress.
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: c3.clone(),
+            task_id: t003.clone(),
+            actor: lead.clone(),
+            phase: "impl".to_owned(),
+            summary: "T003".to_owned(),
+            files_touched: vec!["src/a3.rs".to_owned()],
+            expected_generation: None,
+            session_id: None,
+            now: t1,
+        })
+        .unwrap();
+    store
+        .submit_evidence(
+            &t003,
+            &c3,
+            make_passing_bundle("PRF-A3", "printf 3", b"3", t1),
+            lead.clone(),
+            t1,
+        )
+        .unwrap();
+    let v_signer = load_or_create_signer(&dir.path().join("v2-keys")).unwrap();
+    let r_signer = load_or_create_signer(&dir.path().join("r2-keys")).unwrap();
+    let v_trust = TrustList::from_entries([v_signer.public_key_hex()]);
+    let r_trust = TrustList::from_entries([r_signer.public_key_hex()]);
+    let runner = LocalCommandRunner;
+    let task3 = store.get_task(&t003).unwrap();
+    let submitted3 = store.get_submitted_command_proofs(&t003, &c3).unwrap();
+    let vp3 = match verify_task_commands_outcome(
+        &VerificationRequest {
+            proof_id: ProofId::new("PRF-VP3").unwrap(),
+            task_id: t003.clone(),
+            claim_id: c3.clone(),
+            verifier_id: verifier.clone(),
+            verified_at: t1,
+            cwd: dir.path().to_path_buf(),
+            contract: &task3.verification_contract,
+            recorded_proofs: &submitted3,
+            signer: &v_signer,
+        },
+        &runner,
+    )
+    .unwrap()
+    {
+        VerificationOutcome::Passed { proof } => proof,
+        VerificationOutcome::Failed { report } => panic!("verify failed: {report:?}"),
+    };
+    store
+        .record_verification(vp3.clone(), &v_trust, verifier.clone(), t1)
+        .unwrap();
+    let ev3 = store.get_evidence_bundle(&t003, &c3).unwrap();
+    let mut acc3 = AcceptanceProof {
+        id: ProofId::new("PRF-ACC3").unwrap(),
+        project_id: store.status().unwrap().project_id,
+        prd_id: prd_id.clone(),
+        task_id: t003.clone(),
+        claim_id: c3.clone(),
+        decision: AcceptanceDecision::Approved,
+        reviewer_id: human.clone(),
+        accepted_at: t1,
+        evidence_digest: ev3.digest().unwrap(),
+        verified_proof_id: Some(vp3.id),
+        rationale: Some("ok".to_owned()),
+        algorithm: String::new(),
+        public_key: String::new(),
+        signer_id: String::new(),
+        signature: String::new(),
+    };
+    sign_acceptance_proof(&r_signer, &mut acc3).unwrap();
+    let human_auth = ApprovalAuthority::human_confirmed(human.clone());
+    store
+        .apply_review(
+            acc3,
+            &r_trust,
+            &v_trust,
+            Some(&human_auth),
+            human.clone(),
+            t1,
+        )
+        .unwrap();
+    assert_eq!(store.get_task(&t003).unwrap().status, TaskStatus::Accepted);
+
+    // Renewing the bundle now MUST FAIL CLOSED because only `Accepted` T003 had unconsumed progress!
+    let acc_renew_err = store
+        .renew_bundle_claim(RenewBundleClaimInput {
+            bundle_id: "B-ACCREN".to_owned(),
+            actor: lead.clone(),
+            lease_ttl_secs: 1800,
+            now: t1,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        acc_renew_err,
+        StoreError::BundleInvariant {
+            code: "bundle_renewal_requires_progress",
+            ..
+        }
+    ));
+
+    // Finish T004 -> enter review -> test expired `record_bundle_review`, `http://127.0.0.1.evil.test`,
+    // `Integrated` idempotent retry with omitted flags, and `checkpoint_bundle` rejection post-merge!
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: c4.clone(),
+            task_id: t004.clone(),
+            actor: lead.clone(),
+            phase: "impl".to_owned(),
+            summary: "T004".to_owned(),
+            files_touched: vec!["src/a4.rs".to_owned()],
+            expected_generation: None,
+            session_id: None,
+            now: t1,
+        })
+        .unwrap();
+    store
+        .submit_evidence(
+            &t004,
+            &c4,
+            make_passing_bundle("PRF-A4", "printf 4", b"4", t1),
+            lead.clone(),
+            t1,
+        )
+        .unwrap();
+    store
+        .complete_bundle(CompleteBundleInput {
+            bundle_id: "B-ACCREN".to_owned(),
+            actor: lead.clone(),
+            now: t2,
+        })
+        .unwrap();
+
+    // `record_bundle_review` after lease expiry MUST fail closed with `ClaimExpired`!
+    let exp_rev_err = store
+        .record_bundle_review(RecordBundleReviewInput {
+            bundle_id: "B-ACCREN".to_owned(),
+            review_round: 1,
+            angle: "security".to_owned(),
+            decision: AcceptanceDecision::Approved,
+            notes: None,
+            reviewer: ActorId::new("rev-late").unwrap(),
+            now: t_exp,
+        })
+        .unwrap_err();
+    assert!(matches!(exp_rev_err, StoreError::ClaimExpired { .. }));
+
+    // Record 3 valid independent reviews before expiry -> finalize -> complete both tasks!
+    for (r, a) in [
+        ("rev-1", "architecture"),
+        ("rev-2", "correctness"),
+        ("rev-3", "security"),
+    ] {
+        store
+            .record_bundle_review(RecordBundleReviewInput {
+                bundle_id: "B-ACCREN".to_owned(),
+                review_round: 1,
+                angle: a.to_owned(),
+                decision: AcceptanceDecision::Approved,
+                notes: None,
+                reviewer: ActorId::new(r).unwrap(),
+                now: t2,
+            })
+            .unwrap();
+    }
+    store
+        .finalize_bundle_review(FinalizeBundleReviewInput {
+            bundle_id: "B-ACCREN".to_owned(),
+            actor: lead.clone(),
+            now: t2,
+        })
+        .unwrap();
+
+    // Reject spoofed `http://127.0.0.1.evil.test/pull/1` loopback prefix URL!
+    let bad_loopback_err = store
+        .checkpoint_bundle(BundleCheckpointInput {
+            bundle_id: "B-ACCREN".to_owned(),
+            actor: lead.clone(),
+            commit_sha: None,
+            pr_url: Some("http://127.0.0.1.evil.test/pull/1".to_owned()),
+            now: t2,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        bad_loopback_err,
+        StoreError::BundleInvariant {
+            code: "invalid_bundle_checkpoint",
+            ..
+        }
+    ));
+
+    // Reconcile integrated, then retry with omitted commit/pr -> `idempotent_noop == true`!
+    let rec1 = store
+        .reconcile_bundle(BundleReconcileInput {
+            bundle_id: "B-ACCREN".to_owned(),
+            actor: lead.clone(),
+            commit_sha: Some("0123456789abcdef".to_owned()),
+            pr_url: Some("https://example.test/pull/55".to_owned()),
+            merged: false,
+            now: t2,
+        })
+        .unwrap();
+    assert!(!rec1.idempotent_noop);
+    let rec2 = store
+        .reconcile_bundle(BundleReconcileInput {
+            bundle_id: "B-ACCREN".to_owned(),
+            actor: lead.clone(),
+            commit_sha: None,
+            pr_url: None,
+            merged: false,
+            now: t2,
+        })
+        .unwrap();
+    assert!(
+        rec2.idempotent_noop,
+        "retrying integrated with omitted flags must be idempotent_noop"
+    );
+
+    // Complete T003 + verify/apply/complete T004 -> reconcile --merged -> checkpoint MUST fail closed!
+    store
+        .complete_task(&t003, &c3, &r_trust, &v_trust, human.clone(), t2)
+        .unwrap();
+    let task4 = store.get_task(&t004).unwrap();
+    let submitted4 = store.get_submitted_command_proofs(&t004, &c4).unwrap();
+    let vp4 = match verify_task_commands_outcome(
+        &VerificationRequest {
+            proof_id: ProofId::new("PRF-VP4").unwrap(),
+            task_id: t004.clone(),
+            claim_id: c4.clone(),
+            verifier_id: verifier.clone(),
+            verified_at: t2,
+            cwd: dir.path().to_path_buf(),
+            contract: &task4.verification_contract,
+            recorded_proofs: &submitted4,
+            signer: &v_signer,
+        },
+        &runner,
+    )
+    .unwrap()
+    {
+        VerificationOutcome::Passed { proof } => proof,
+        VerificationOutcome::Failed { report } => panic!("verify failed: {report:?}"),
+    };
+    store
+        .record_verification(vp4.clone(), &v_trust, verifier, t2)
+        .unwrap();
+    let ev4 = store.get_evidence_bundle(&t004, &c4).unwrap();
+    let mut acc4 = AcceptanceProof {
+        id: ProofId::new("PRF-ACC4").unwrap(),
+        project_id: store.status().unwrap().project_id,
+        prd_id,
+        task_id: t004.clone(),
+        claim_id: c4.clone(),
+        decision: AcceptanceDecision::Approved,
+        reviewer_id: human.clone(),
+        accepted_at: t2,
+        evidence_digest: ev4.digest().unwrap(),
+        verified_proof_id: Some(vp4.id),
+        rationale: Some("ok".to_owned()),
+        algorithm: String::new(),
+        public_key: String::new(),
+        signer_id: String::new(),
+        signature: String::new(),
+    };
+    sign_acceptance_proof(&r_signer, &mut acc4).unwrap();
+    store
+        .apply_review(
+            acc4,
+            &r_trust,
+            &v_trust,
+            Some(&human_auth),
+            human.clone(),
+            t2,
+        )
+        .unwrap();
+    store
+        .complete_task(&t004, &c4, &r_trust, &v_trust, human, t2)
+        .unwrap();
+
+    store
+        .reconcile_bundle(BundleReconcileInput {
+            bundle_id: "B-ACCREN".to_owned(),
+            actor: lead.clone(),
+            commit_sha: None,
+            pr_url: None,
+            merged: true,
+            now: t2,
+        })
+        .unwrap();
+
+    // Post-merge `checkpoint_bundle` MUST fail closed (`bundle_already_merged`)!
+    let post_merge_err = store
+        .checkpoint_bundle(BundleCheckpointInput {
+            bundle_id: "B-ACCREN".to_owned(),
+            actor: lead,
+            commit_sha: Some("ffffffffffffffff".to_owned()),
+            pr_url: None,
+            now: t2,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        post_merge_err,
+        StoreError::BundleInvariant {
+            code: "bundle_already_merged",
+            ..
+        }
+    ));
+
+    // Replay equivalence across every transition above!
+    let live = store.canonical_snapshot().unwrap();
+    let (_rs, rep) = Store::replay_from_empty(store.state_dir()).unwrap();
+    assert_eq!(live.state_sha256, rep.state_sha256);
+}

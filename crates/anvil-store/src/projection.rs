@@ -1603,10 +1603,12 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                      SET active_claim_id = NULL,
                          status = CASE
                              WHEN status IN ('claimed', 'in_progress', 'needs_review') THEN 'ready'
+                             WHEN status = 'blocked' THEN 'blocked'
                              ELSE status
                          END,
                          updated_at = ?1
-                     WHERE active_claim_id = ?2",
+                     WHERE active_claim_id = ?2
+                       AND status IN ('claimed', 'in_progress', 'needs_review', 'blocked')",
                     params![&ts_str, cid.as_str()],
                 )?;
                 expect_one_row(t_rows, event.seq, "bundle_superseded_member_task")?;
@@ -1791,17 +1793,25 @@ fn release_bundle_member_claims(
                  SET active_claim_id = NULL,
                      status = CASE
                          WHEN status IN ('claimed', 'in_progress', 'needs_review') THEN 'ready'
+                         WHEN status = 'blocked' THEN 'blocked'
                          ELSE status
                      END,
                      updated_at = ?1
-                 WHERE active_claim_id = ?2",
+                 WHERE active_claim_id = ?2
+                   AND status IN ('claimed', 'in_progress', 'needs_review', 'blocked')",
                 params![ts_str, cid.as_str()],
             )?
         } else {
             tx.execute(
                 "UPDATE tasks
-                 SET active_claim_id = NULL, status = 'ready', updated_at = ?1
-                 WHERE active_claim_id = ?2 AND status IN ('claimed', 'in_progress')",
+                 SET active_claim_id = NULL,
+                     status = CASE
+                         WHEN status IN ('claimed', 'in_progress') THEN 'ready'
+                         WHEN status = 'blocked' THEN 'blocked'
+                         ELSE status
+                     END,
+                     updated_at = ?1
+                 WHERE active_claim_id = ?2 AND status IN ('claimed', 'in_progress', 'blocked')",
                 params![ts_str, cid.as_str()],
             )?
         };
@@ -3006,33 +3016,35 @@ pub(crate) fn list_bundle_verdicts_for_bundle(
     Ok(out)
 }
 
-pub(crate) fn find_blocking_bundle_for_task(
+pub(crate) fn list_blocking_bundles_for_task(
     conn: &Connection,
     task_id: &TaskId,
     include_replan_required: bool,
-) -> Result<Option<(String, String)>, StoreError> {
+) -> Result<Vec<(String, String)>, StoreError> {
     let sql = if include_replan_required {
         "SELECT b.bundle_id, b.status
          FROM bundle_members bm
          INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
          WHERE bm.task_id = ?1
            AND b.status NOT IN ('superseded', 'withdrawn')
-         ORDER BY b.created_at DESC, b.bundle_id ASC
-         LIMIT 1"
+         ORDER BY b.bundle_id ASC"
     } else {
         "SELECT b.bundle_id, b.status
          FROM bundle_members bm
          INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
          WHERE bm.task_id = ?1
            AND b.status IN ('planned', 'active', 'in_review')
-         ORDER BY b.created_at DESC, b.bundle_id ASC
-         LIMIT 1"
+         ORDER BY b.bundle_id ASC"
     };
-    conn.query_row(sql, params![task_id.as_str()], |r| {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![task_id.as_str()], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })
-    .optional()
-    .map_err(StoreError::from)
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 pub(crate) fn bundle_has_claims_or_verdicts(
@@ -3470,10 +3482,9 @@ pub(crate) fn find_stale_active_claims(
                 c.conflict_groups_json, c.updated_at
          FROM claims c
          INNER JOIN tasks t ON t.task_id = c.task_id
-         LEFT JOIN bundle_claims bc ON bc.bundle_claim_id = c.bundle_claim_id
          WHERE c.status = 'active'
+           AND c.bundle_claim_id IS NULL
            AND t.status NOT IN ('accepted', 'done', 'closed')
-           AND (c.bundle_claim_id IS NULL OR bc.status != 'active')
          ORDER BY c.claim_id ASC",
     )?;
     let rows = stmt.query_map([], read_raw_claim_row)?;

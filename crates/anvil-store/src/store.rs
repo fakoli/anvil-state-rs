@@ -485,6 +485,31 @@ impl Store {
             task_id.as_str(),
             now,
             |lock, conn| {
+                let owning_bundles =
+                    projection::list_blocking_bundles_for_task(conn, task_id, false)?;
+                if let Some((bundle_id, bundle_status)) = owning_bundles.first() {
+                    let bundle = projection::load_bundle(conn, bundle_id)?;
+                    if actor != bundle.coordinator {
+                        return Err(StoreError::BundleInvariant {
+                            code: "bundle_coordinator_required",
+                            reason: format!(
+                                "actor {actor} cannot transition task {task_id} owned by bundle {bundle_id} (status={bundle_status}, coordinator={})",
+                                bundle.coordinator
+                            ),
+                        });
+                    }
+                    let task = projection::load_task(conn, task_id)?;
+                    let allow_coordinator_block = to == TaskStatus::Blocked
+                        && matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress);
+                    if !allow_coordinator_block {
+                        return Err(StoreError::BundleInvariant {
+                            code: "bundle_use_bundle_lifecycle",
+                            reason: format!(
+                                "task {task_id} is owned by bundle {bundle_id} (status={bundle_status}); withdraw, release, or supersede the bundle before directly transitioning member status"
+                            ),
+                        });
+                    }
+                }
                 let policy = projection::load_policy(conn)?;
                 let ctx = projection::load_task_transition_context(conn, task_id)?;
                 validate_task_status_transition(&ctx, to, reason.as_deref(), policy)?;
@@ -562,7 +587,9 @@ impl Store {
 
                 let task = projection::load_task(&tx, &input.task_id)?;
                 if let Some((bundle_id, bundle_status)) =
-                    projection::find_blocking_bundle_for_task(&tx, &input.task_id, false)?
+                    projection::list_blocking_bundles_for_task(&tx, &input.task_id, false)?
+                        .into_iter()
+                        .next()
                 {
                     return Err(StoreError::BundleInvariant {
                         code: "bundle_member_owned",

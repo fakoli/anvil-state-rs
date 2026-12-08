@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use crate::commands::tasks::{DecisionArg, WorktreeKindArg};
 use crate::workspace::{
     CliError, GlobalOpts, ResolvedWorkspace, build_claim_identity, normalize_prd_input,
-    resolve_actor, resolve_task_id, write_symlink_safe_file,
+    resolve_actor, resolve_task_id, write_symlink_safe_file_under,
 };
 
 const DEFAULT_BUNDLE_LIST_LIMIT: usize = 50;
@@ -540,12 +540,12 @@ pub fn handle_bundle(
             let markdown = render_bundle_packet_markdown(&detail);
             let packet_path = if write_to_packets_dir {
                 let safe_id = validate_bundle_id(&detail.bundle.bundle_id, "bundle_id")?;
-                let out_path = ws
-                    .state_dir
-                    .join("packets")
-                    .join("bundles")
-                    .join(format!("{safe_id}.md"));
-                write_symlink_safe_file(&out_path, &markdown)?;
+                let out_path = write_symlink_safe_file_under(
+                    &ws.state_dir,
+                    &["packets", "bundles"],
+                    &format!("{safe_id}.md"),
+                    &markdown,
+                )?;
                 Some(out_path.display().to_string())
             } else {
                 None

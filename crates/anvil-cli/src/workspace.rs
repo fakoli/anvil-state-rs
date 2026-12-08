@@ -1137,6 +1137,72 @@ impl Drop for TempFileCleanupGuard {
     }
 }
 
+/// Create nested subdirectories one level at a time under `base_dir`, failing closed if `base_dir`
+/// or any intermediate component is a symlink or non-directory, then atomically write `filename`
+/// (`0600` + `O_NOFOLLOW` + unique temp + rename).
+pub fn write_symlink_safe_file_under(
+    base_dir: &Path,
+    subdirs: &[&str],
+    filename: &str,
+    content: &str,
+) -> Result<PathBuf, CliError> {
+    let base_meta = fs::symlink_metadata(base_dir)?;
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return Err(CliError::InvalidInput(format!(
+            "refusing to write under symlink or non-directory root {}",
+            base_dir.display()
+        )));
+    }
+    let mut cur = base_dir.to_path_buf();
+    for segment in subdirs {
+        if segment.is_empty()
+            || *segment == "."
+            || *segment == ".."
+            || segment.contains('/')
+            || segment.contains('\\')
+        {
+            return Err(CliError::InvalidInput(format!(
+                "invalid subdirectory component {segment:?}"
+            )));
+        }
+        cur.push(segment);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(CliError::InvalidInput(format!(
+                        "refusing to traverse symlink or non-directory component at {}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)?;
+                let created_meta = fs::symlink_metadata(&cur)?;
+                if created_meta.file_type().is_symlink() || !created_meta.is_dir() {
+                    return Err(CliError::InvalidInput(format!(
+                        "refusing to traverse symlink or non-directory component at {}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) => return Err(CliError::Io(err)),
+        }
+    }
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+    {
+        return Err(CliError::InvalidInput(format!(
+            "invalid output filename {filename:?}"
+        )));
+    }
+    let out_path = cur.join(filename);
+    write_symlink_safe_file(&out_path, content)?;
+    Ok(out_path)
+}
+
 /// Write UTF-8 text atomically and symlink-safely (`0600` + `O_NOFOLLOW` + unique temp + rename).
 pub fn write_symlink_safe_file(path: &Path, content: &str) -> Result<(), CliError> {
     use std::io::Write;
