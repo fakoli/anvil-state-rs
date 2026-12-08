@@ -7,7 +7,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::canonical::{
-    DOMAIN_ACCEPTANCE_PROOF, DOMAIN_EVIDENCE_BUNDLE, DOMAIN_EVENT_ID, DOMAIN_VERIFIED_PROOF,
+    DOMAIN_ACCEPTANCE_PROOF, DOMAIN_EVENT_ID, DOMAIN_EVIDENCE_BUNDLE, DOMAIN_VERIFIED_PROOF,
     canonical_json_bytes, domain_separated_sha256,
 };
 use crate::error::{CanonicalJsonError, CoreError};

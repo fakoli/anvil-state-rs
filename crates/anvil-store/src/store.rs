@@ -370,9 +370,11 @@ impl Store {
 
         let claim = projection::load_claim(&conn, &input.claim_id)?;
         if claim.status != ClaimStatus::Active {
-            return Err(StoreError::Transition(TransitionError::ClaimInvariantFailed {
-                reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
-            }));
+            return Err(StoreError::Transition(
+                TransitionError::ClaimInvariantFailed {
+                    reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
+                },
+            ));
         }
         if input.now >= claim.lease_expires_at || input.now >= claim.max_expires_at {
             return Err(StoreError::ClaimExpired {
@@ -408,17 +410,21 @@ impl Store {
 
         let claim = projection::load_claim(&conn, &input.claim_id)?;
         if claim.status != ClaimStatus::Active {
-            return Err(StoreError::Transition(TransitionError::ClaimInvariantFailed {
-                reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
-            }));
+            return Err(StoreError::Transition(
+                TransitionError::ClaimInvariantFailed {
+                    reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
+                },
+            ));
         }
         if claim.holder != input.actor {
-            return Err(StoreError::Transition(TransitionError::ClaimInvariantFailed {
-                reason: format!(
-                    "actor {} cannot renew claim {} held by {}",
-                    input.actor, claim.claim_id, claim.holder
-                ),
-            }));
+            return Err(StoreError::Transition(
+                TransitionError::ClaimInvariantFailed {
+                    reason: format!(
+                        "actor {} cannot renew claim {} held by {}",
+                        input.actor, claim.claim_id, claim.holder
+                    ),
+                },
+            ));
         }
         if input.now >= claim.lease_expires_at {
             return Err(StoreError::ClaimExpired {
@@ -466,18 +472,22 @@ impl Store {
         let mut conn = projection::open_connection(&self.db_path(), false)?;
         let claim = projection::load_claim(&conn, claim_id)?;
         if claim.status != ClaimStatus::Active {
-            return Err(StoreError::Transition(TransitionError::ClaimInvariantFailed {
-                reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
-            }));
+            return Err(StoreError::Transition(
+                TransitionError::ClaimInvariantFailed {
+                    reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
+                },
+            ));
         }
         let task = projection::load_task(&conn, &claim.task_id)?;
         if task.status == TaskStatus::Accepted {
-            return Err(StoreError::Transition(TransitionError::ClaimInvariantFailed {
-                reason: format!(
-                    "cannot release claim {} while task {} is accepted; complete the task instead",
-                    claim.claim_id, task.task_id
-                ),
-            }));
+            return Err(StoreError::Transition(
+                TransitionError::ClaimInvariantFailed {
+                    reason: format!(
+                        "cannot release claim {} while task {} is accepted; complete the task instead",
+                        claim.claim_id, task.task_id
+                    ),
+                },
+            ));
         }
 
         let payload = EventPayload::ClaimReleased(ClaimReleasedData {
@@ -506,10 +516,7 @@ impl Store {
                     claim.max_expires_at.to_rfc3339_z()
                 )
             } else {
-                format!(
-                    "lease expired ({})",
-                    claim.lease_expires_at.to_rfc3339_z()
-                )
+                format!("lease expired ({})", claim.lease_expires_at.to_rfc3339_z())
             };
             let payload = EventPayload::ClaimReaped(ClaimReapedData {
                 claim_id: claim.claim_id,
@@ -537,9 +544,11 @@ impl Store {
         let policy = projection::load_policy(&conn)?;
         let claim = projection::load_claim(&conn, claim_id)?;
         if claim.status != ClaimStatus::Active {
-            return Err(StoreError::Transition(TransitionError::ClaimInvariantFailed {
-                reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
-            }));
+            return Err(StoreError::Transition(
+                TransitionError::ClaimInvariantFailed {
+                    reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
+                },
+            ));
         }
         if now >= claim.lease_expires_at || now >= claim.max_expires_at {
             return Err(StoreError::ClaimExpired {
@@ -579,12 +588,14 @@ impl Store {
             ));
         }
         if ctx.active_claim_id.as_ref() != Some(&verified_proof.claim_id) {
-            return Err(StoreError::Transition(TransitionError::ClaimInvariantFailed {
-                reason: format!(
-                    "VerifiedProof claim {} does not match active claim for {}",
-                    verified_proof.claim_id, verified_proof.task_id
-                ),
-            }));
+            return Err(StoreError::Transition(
+                TransitionError::ClaimInvariantFailed {
+                    reason: format!(
+                        "VerifiedProof claim {} does not match active claim for {}",
+                        verified_proof.claim_id, verified_proof.task_id
+                    ),
+                },
+            ));
         }
         if policy.forbid_self_review
             && ctx.active_claim_holder.as_ref() == Some(&verified_proof.verifier_id)
@@ -634,8 +645,11 @@ impl Store {
                 },
             ));
         }
-        let verified_proof =
-            projection::load_latest_verified_proof(&conn, &acceptance.task_id, &acceptance.claim_id)?;
+        let verified_proof = projection::load_latest_verified_proof(
+            &conn,
+            &acceptance.task_id,
+            &acceptance.claim_id,
+        )?;
 
         let target_status = validate_task_review(
             &ctx,
@@ -809,12 +823,12 @@ impl Store {
     ) -> Result<Event, StoreError> {
         let (last_seq, last_event_id) = projection::load_head(conn)?;
         verify_log_head_matches_db(&self.events_log_path(), last_seq, last_event_id.as_ref())?;
-        let next_seq = last_seq.checked_add(1).ok_or_else(|| {
-            StoreError::CorruptEventLog {
+        let next_seq = last_seq
+            .checked_add(1)
+            .ok_or_else(|| StoreError::CorruptEventLog {
                 line: 0,
                 reason: "event sequence overflow".to_owned(),
-            }
-        })?;
+            })?;
 
         let event = Event::new(next_seq, last_event_id, now, actor, payload)?;
         let mut line = canonical_json_bytes(&event)?;
@@ -910,10 +924,11 @@ fn read_and_verify_event_log(events_path: &Path) -> Result<Vec<Event>, StoreErro
         if line.trim().is_empty() {
             continue;
         }
-        let event: Event = serde_json::from_str(&line).map_err(|e| StoreError::CorruptEventLog {
-            line: line_no,
-            reason: format!("invalid event JSON: {e}"),
-        })?;
+        let event: Event =
+            serde_json::from_str(&line).map_err(|e| StoreError::CorruptEventLog {
+                line: line_no,
+                reason: format!("invalid event JSON: {e}"),
+            })?;
 
         if event.seq != expected_seq {
             return Err(StoreError::CorruptEventLog {

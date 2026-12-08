@@ -1,5 +1,6 @@
 //! Zero-cost validated domain identifiers and safe conflict-path normalization.
 
+use std::borrow::Borrow;
 use std::fmt;
 use std::str::FromStr;
 
@@ -41,6 +42,12 @@ macro_rules! define_validated_id {
 
         impl AsRef<str> for $name {
             fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl Borrow<str> for $name {
+            fn borrow(&self) -> &str {
                 &self.0
             }
         }
@@ -102,7 +109,7 @@ define_validated_id! {
 }
 
 define_validated_id! {
-    /// Validated Task identifier (`^T[0-9]{3,9}$`).
+    /// Validated Task identifier (`^T[0-9]{3,9}(\.[0-9]{1,4}){0,4}$`).
     pub struct TaskId;
     kind = "TaskId";
     validator = validate_task_id;
@@ -178,14 +185,26 @@ fn validate_prd_id(s: &str) -> Result<(), &'static str> {
 }
 
 fn validate_task_id(s: &str) -> Result<(), &'static str> {
-    let Some(digits) = s.strip_prefix('T') else {
+    let Some(rest) = s.strip_prefix('T') else {
         return Err("must start with 'T'");
     };
-    if !(3..=9).contains(&digits.len()) {
+    let mut parts = rest.split('.');
+    let Some(root) = parts.next() else {
+        return Err("missing numeric root after 'T'");
+    };
+    if !(3..=9).contains(&root.len()) || !root.bytes().all(|b| b.is_ascii_digit()) {
         return Err("must have 3..=9 ASCII digits after 'T'");
     }
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("must contain only ASCII digits after 'T'");
+
+    let mut depth = 0usize;
+    for seg in parts {
+        depth += 1;
+        if depth > 4 {
+            return Err("subtask nesting depth exceeds 4");
+        }
+        if !(1..=4).contains(&seg.len()) || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("each subtask segment must contain 1..=4 ASCII digits");
+        }
     }
     Ok(())
 }
@@ -218,8 +237,13 @@ fn validate_actor_id(s: &str) -> Result<(), &'static str> {
     if s.is_empty() || s.len() > 128 {
         return Err("length must be 1..=128");
     }
-    if s.contains("..") || s.contains("//") || s.ends_with('/') {
-        return Err("path traversal or trailing slash is forbidden");
+    if s.contains("..") {
+        return Err("path traversal is forbidden");
+    }
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("empty or dot path segments are forbidden");
+        }
     }
     let mut bytes = s.bytes();
     let Some(first) = bytes.next() else {
@@ -228,30 +252,46 @@ fn validate_actor_id(s: &str) -> Result<(), &'static str> {
     if !first.is_ascii_alphanumeric() {
         return Err("must start with ASCII alphanumeric");
     }
-    if !bytes.all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(b, b'.' | b'_' | b':' | b'@' | b'/' | b'-')
-    }) {
+    if !bytes
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'/' | b'-'))
+    {
         return Err("contains forbidden character or whitespace");
     }
     Ok(())
 }
 
-/// Normalize and validate a repository-relative conflict-group file path.
+fn has_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Normalize and validate a repository-relative conflict-group file path without filesystem I/O.
 pub fn normalize_conflict_path(raw: &str) -> Result<String, CoreError> {
     let fail = |reason: &'static str| CoreError::InvalidConflictPath {
         path: raw.to_owned(),
         reason,
     };
 
-    if raw.is_empty() {
-        return Err(fail("path cannot be empty"));
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err(fail("path cannot be empty or whitespace-only"));
     }
     if raw.len() > 512 {
         return Err(fail("path exceeds 512 bytes"));
     }
-    if raw.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(fail("path contains NUL or control character"));
+    if raw
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || is_bidi_control(c))
+    {
+        return Err(fail(
+            "path contains NUL, control, or bidi override character",
+        ));
     }
     if raw.contains('\\') {
         return Err(fail("backslashes are forbidden; use forward slashes"));
@@ -259,8 +299,10 @@ pub fn normalize_conflict_path(raw: &str) -> Result<String, CoreError> {
     if raw.starts_with('/') {
         return Err(fail("absolute paths are forbidden"));
     }
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    if raw.ends_with('/') {
+        return Err(fail("trailing slash is forbidden for file paths"));
+    }
+    if has_drive_prefix(raw) {
         return Err(fail("drive-prefixed paths are forbidden"));
     }
 
@@ -269,14 +311,20 @@ pub fn normalize_conflict_path(raw: &str) -> Result<String, CoreError> {
         if seg.is_empty() || seg == "." {
             continue;
         }
+        if seg.trim().is_empty() {
+            return Err(fail("path segment cannot be whitespace-only"));
+        }
         if seg == ".." {
             return Err(fail("parent directory traversal ('..') is forbidden"));
         }
         segments.push(seg);
     }
 
-    if segments.is_empty() {
+    let Some(first) = segments.first() else {
         return Err(fail("path resolves to empty repository root"));
+    };
+    if has_drive_prefix(first) {
+        return Err(fail("drive-prefixed paths are forbidden"));
     }
 
     Ok(segments.join("/"))

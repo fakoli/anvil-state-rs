@@ -42,7 +42,9 @@ pub enum StoreError {
     NotInitialized(String),
 
     /// SQLite database has an unsupported schema version (clean v2 floor only).
-    #[error("unsupported SQLite schema version {found}; expected {expected} (run replay to rebuild from events.jsonl)")]
+    #[error(
+        "unsupported SQLite schema version {found}; expected {expected} (run replay to rebuild from events.jsonl)"
+    )]
     UnsupportedSchemaVersion {
         /// Version stored in `PRAGMA user_version`.
         found: u32,
@@ -88,7 +90,9 @@ pub enum StoreError {
     InvalidLease(String),
 
     /// Claim renewal attempted without recording new progress since last grant/renewal.
-    #[error("claim {claim_id} cannot renew without new progress since sequence {last_renewed_progress_seq}")]
+    #[error(
+        "claim {claim_id} cannot renew without new progress since sequence {last_renewed_progress_seq}"
+    )]
     RenewalRequiresProgress {
         /// Claim identifier.
         claim_id: String,

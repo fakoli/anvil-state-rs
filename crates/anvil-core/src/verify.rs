@@ -186,10 +186,7 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<Bou
     Ok((captured, truncated))
 }
 
-fn join_reader(
-    handle: Option<ReaderHandle>,
-    command: &str,
-) -> Result<BoundedOutput, VerifyError> {
+fn join_reader(handle: Option<ReaderHandle>, command: &str) -> Result<BoundedOutput, VerifyError> {
     let Some(h) = handle else {
         return Ok((Vec::new(), false));
     };

@@ -15,7 +15,7 @@ pub mod transitions;
 pub mod verify;
 
 pub use canonical::{
-    CanonicalLimits, DOMAIN_ACCEPTANCE_PROOF, DOMAIN_EVIDENCE_BUNDLE, DOMAIN_EVENT_ID,
+    CanonicalLimits, DOMAIN_ACCEPTANCE_PROOF, DOMAIN_EVENT_ID, DOMAIN_EVIDENCE_BUNDLE,
     DOMAIN_STATE_SNAPSHOT, DOMAIN_VERIFIED_PROOF, canonical_json_bytes,
     canonical_json_bytes_with_limits, canonical_json_value_bytes, domain_separated_sha256,
     sha256_hex,
