@@ -32,9 +32,9 @@ use anvil_core::{
 use anvil_store::{
     ANVIL_STATE_DIRNAME, AttestProgressInput, ClaimIdentity, ClaimTaskInput,
     ConflictHolderDiagnostics, CreateTaskInput, EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME,
-    ParsedPrdSyncMetadata, PrdSyncOutcome, RecordEvidenceAttemptInput, RecordProgressInput,
-    RenewClaimInput, RenewalOutcome, STATE_DB_FILENAME, Store, StoreError, TaskView,
-    canonicalize_repo_root, resolve_workspace_paths, workspace_key_for_root,
+    ParsedPrdSyncMetadata, PrdSyncOutcome, ReadOnlyStore, RecordEvidenceAttemptInput,
+    RecordProgressInput, RenewClaimInput, RenewalOutcome, STATE_DB_FILENAME, Store, StoreError,
+    TaskView, canonicalize_repo_root, resolve_workspace_paths, workspace_key_for_root,
 };
 use rmcp::model::CallToolResult;
 use rmcp::schemars::JsonSchema;
@@ -1313,7 +1313,7 @@ fn resolve_from_repo_path(
     let checkout_root = fs::canonicalize(repo_candidate)?;
     let canonical_repo_root = canonicalize_repo_root(repo_candidate)?;
     let local_state_dir = canonical_repo_root.join(ANVIL_STATE_DIRNAME);
-    let preliminary_config = load_config_best_effort(&canonical_repo_root, &local_state_dir, env)?;
+    let mut cached_local_config: Option<AnvilConfig> = None;
 
     let effective_layout = if let Some(explicit) = layout_override {
         explicit
@@ -1322,7 +1322,10 @@ fn resolve_from_repo_path(
     } else if is_initialized_state_dir(&local_state_dir) {
         StateLayout::Local
     } else {
-        preliminary_config.state_layout
+        let cfg = load_config_best_effort(&canonical_repo_root, &local_state_dir, env)?;
+        let layout = cfg.state_layout;
+        cached_local_config = Some(cfg);
+        layout
     };
 
     let paths = match effective_layout {
@@ -1344,7 +1347,13 @@ fn resolve_from_repo_path(
         }
     };
 
-    let config = load_config_best_effort(&paths.canonical_repo_root, &paths.state_dir, env)?;
+    let config = if paths.state_dir == local_state_dir
+        && let Some(cfg) = cached_local_config
+    {
+        cfg
+    } else {
+        load_config_best_effort(&paths.canonical_repo_root, &paths.state_dir, env)?
+    };
     Ok(ResolvedWorkspace {
         working_dir: working_dir.to_path_buf(),
         checkout_root,
@@ -1918,8 +1927,33 @@ fn resolve_target_prd(store: &Store, explicit_prd: Option<&str>) -> Result<PrdId
     })
 }
 
-fn resolve_task_id(
-    store: &Store,
+trait TaskLookup {
+    fn get_task(&self, task_id: &TaskId) -> Result<TaskView, StoreError>;
+    fn list_tasks(&self) -> Result<Vec<TaskView>, StoreError>;
+}
+
+impl TaskLookup for Store {
+    fn get_task(&self, task_id: &TaskId) -> Result<TaskView, StoreError> {
+        Self::get_task(self, task_id)
+    }
+
+    fn list_tasks(&self) -> Result<Vec<TaskView>, StoreError> {
+        Self::list_tasks(self)
+    }
+}
+
+impl TaskLookup for ReadOnlyStore {
+    fn get_task(&self, task_id: &TaskId) -> Result<TaskView, StoreError> {
+        Self::get_task(self, task_id)
+    }
+
+    fn list_tasks(&self) -> Result<Vec<TaskView>, StoreError> {
+        Self::list_tasks(self)
+    }
+}
+
+fn resolve_task_id<S: TaskLookup>(
+    store: &S,
     raw_task_id: &str,
     explicit_prd: Option<&str>,
 ) -> Result<TaskId, ToolError> {
@@ -2057,6 +2091,7 @@ fn resolve_claim_for_task(
 }
 
 fn load_managed_prd_if_present(
+    server: &AnvilMcpServer,
     ws: &ResolvedWorkspace,
     prd_id: &PrdId,
 ) -> Result<Option<ParsedPrd>, ToolError> {
@@ -2069,8 +2104,15 @@ fn load_managed_prd_if_present(
                     path.display()
                 )));
             }
-            let (_, parsed) = read_and_parse_prd_file(&path)?;
-            Ok(Some(parsed))
+            let raw = read_bounded_utf8_with_limit(&path, MAX_PRD_BYTES)?;
+            match server.cached_parse_prd(&raw) {
+                Ok(parsed) => Ok(Some(parsed)),
+                Err(err) => Err(ToolError::PrdParseFailed {
+                    count: err.diagnostics.len(),
+                    summary: err.to_string(),
+                    diagnostics: serde_json::to_value(&err.diagnostics)?,
+                }),
+            }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(ToolError::Io(err)),
@@ -2262,27 +2304,23 @@ pub(crate) fn handle_get_project_status(
         ..ScopeArgs::default()
     };
     let ws = resolve_workspace(server, &scope, None)?;
-    let store = Store::open(&ws.state_dir)?;
+    let store = ReadOnlyStore::open(&ws.state_dir)?;
     let status = store.status()?;
     let prds = store.list_prds()?;
     let prd_filter = match effective_prd(scope.prd, server.env_lookup()) {
         Some(raw) => Some(normalize_prd_input(&raw)?),
         None => None,
     };
-    let tasks = match prd_filter {
-        Some(ref pid) => store.list_tasks_for_prd(pid)?,
-        None => store.list_tasks()?,
+    let all_tasks = store.list_tasks()?;
+    let tasks: Vec<TaskView> = match prd_filter {
+        Some(ref pid) => all_tasks.into_iter().filter(|t| &t.prd_id == pid).collect(),
+        None => all_tasks,
     };
     let scoped_task_ids: BTreeSet<&TaskId> = tasks.iter().map(|t| &t.task_id).collect();
-    let snap = store.canonical_snapshot()?;
-    let active_claims: Vec<_> = snap
-        .document
-        .claims
+    let active_claims: Vec<_> = store
+        .list_active_claims()?
         .into_iter()
-        .filter(|c| {
-            c.status == ClaimStatus::Active
-                && (prd_filter.is_none() || scoped_task_ids.contains(&c.task_id))
-        })
+        .filter(|c| prd_filter.is_none() || scoped_task_ids.contains(&c.task_id))
         .collect();
     let default_prd_id = PrdId::new("PRD-default")?;
     let active_prd_id = prd_filter.as_ref().unwrap_or(&default_prd_id);
@@ -2342,10 +2380,11 @@ pub(crate) fn handle_get_project_summary(
         ..ScopeArgs::default()
     };
     let ws = resolve_workspace(server, &scope, None)?;
-    let store = Store::open(&ws.state_dir)?;
+    let store = ReadOnlyStore::open(&ws.state_dir)?;
     let status = store.status()?;
     let prds = store.list_prds()?;
-    let snap = store.canonical_snapshot()?;
+    let all_tasks = store.list_tasks()?;
+    let all_active_claims = store.list_active_claims()?;
     let prd_filter = match effective_prd(scope.prd, server.env_lookup()) {
         Some(raw) => Some(normalize_prd_input(&raw)?),
         None => None,
@@ -2358,20 +2397,14 @@ pub(crate) fn handle_get_project_summary(
         {
             continue;
         }
-        let tasks: Vec<TaskView> = snap
-            .document
-            .tasks
+        let tasks: Vec<TaskView> = all_tasks
             .iter()
             .filter(|t| t.prd_id == prd.prd_id)
             .cloned()
             .collect();
-        let active_claims = snap
-            .document
-            .claims
+        let active_claims = all_active_claims
             .iter()
-            .filter(|c| {
-                c.status == ClaimStatus::Active && tasks.iter().any(|t| t.task_id == c.task_id)
-            })
+            .filter(|c| tasks.iter().any(|t| t.task_id == c.task_id))
             .count();
         per_prd.push(json!({
             "prd_id": prd.prd_id,
@@ -2386,14 +2419,12 @@ pub(crate) fn handle_get_project_summary(
     }
 
     let scoped_tasks: Vec<TaskView> = match prd_filter {
-        Some(ref filter) => snap
-            .document
-            .tasks
+        Some(ref filter) => all_tasks
             .iter()
             .filter(|t| &t.prd_id == filter)
             .cloned()
             .collect(),
-        None => snap.document.tasks.clone(),
+        None => all_tasks,
     };
 
     Ok(json!({
@@ -2494,7 +2525,7 @@ pub(crate) fn handle_get_task(
         .active_claim_id
         .as_ref()
         .and_then(|cid| store.get_claim(cid).ok());
-    let parsed_prd = load_managed_prd_if_present(&ws, &task.prd_id)?;
+    let parsed_prd = load_managed_prd_if_present(server, &ws, &task.prd_id)?;
     let scores = score_store_task(&task, parsed_prd.as_ref());
     let review_tier = derive_review_tier(
         &scores,
@@ -2545,7 +2576,7 @@ pub(crate) fn handle_get_next_task(
         if !prd_cache.contains_key(&task.prd_id) {
             prd_cache.insert(
                 task.prd_id.clone(),
-                load_managed_prd_if_present(&ws, &task.prd_id)?,
+                load_managed_prd_if_present(server, &ws, &task.prd_id)?,
             );
         }
         let parsed_prd = prd_cache.get(&task.prd_id).and_then(Option::as_ref);
@@ -2780,7 +2811,7 @@ pub(crate) fn handle_generate_work_packet(
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
     let task = store.get_task(&task_id)?;
     let snap = store.canonical_snapshot()?;
-    let parsed_prd = load_managed_prd_if_present(&ws, &task.prd_id)?;
+    let parsed_prd = load_managed_prd_if_present(server, &ws, &task.prd_id)?;
     let parsed_task = parsed_prd.as_ref().and_then(|p| {
         p.tasks
             .iter()
@@ -3009,7 +3040,7 @@ pub(crate) fn handle_read_evidence_preflight(
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
     let task = store.get_task(&task_id)?;
     let prd = store.get_prd(&task.prd_id)?;
-    let parsed_prd = load_managed_prd_if_present(&ws, &task.prd_id)?;
+    let parsed_prd = load_managed_prd_if_present(server, &ws, &task.prd_id)?;
 
     let active_claim = task
         .active_claim_id
@@ -3192,12 +3223,34 @@ pub(crate) fn handle_submit_completion_evidence(
         ..ScopeArgs::default()
     };
     let ws = resolve_workspace(server, &scope, None)?;
-    let store = Store::open(&ws.state_dir)?;
-    let status = store.status()?;
+    let ro = ReadOnlyStore::open(&ws.state_dir)?;
+    let status = ro.status()?;
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
-    let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
-    let task = store.get_task(&task_id)?;
-    let claim_id = resolve_claim_for_task(&store, &task, params.claim.as_deref())?;
+    let task_id = resolve_task_id(&ro, &params.task_id, prd_opt.as_deref())?;
+    let task = ro.get_task(&task_id)?;
+    let claims = ro.list_claims()?;
+    let claim_id = if let Some(raw) = params
+        .claim
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ClaimId::new(raw)?
+    } else if let Some(ref active) = task.active_claim_id {
+        active.clone()
+    } else {
+        claims
+            .iter()
+            .rev()
+            .find(|c| c.task_id == task.task_id)
+            .map(|c| c.claim_id.clone())
+            .ok_or_else(|| {
+                ToolError::NotFound(format!(
+                    "no claim found for task {}; pass `claim` explicitly",
+                    task.task_id
+                ))
+            })?
+    };
     let actor = resolve_actor(server, scope.actor, "agent")?;
     let category: EvidenceCategory = params.category.into();
 
@@ -3222,7 +3275,15 @@ pub(crate) fn handle_submit_completion_evidence(
         }
     }
 
-    let claim = store.get_claim(&claim_id)?;
+    let claim = claims
+        .into_iter()
+        .find(|c| c.claim_id == claim_id)
+        .ok_or_else(|| {
+            ToolError::Store(StoreError::NotFound {
+                kind: "Claim",
+                id: claim_id.to_string(),
+            })
+        })?;
     if claim.task_id != task_id {
         return Err(ToolError::Transition(
             TransitionError::ClaimInvariantFailed {
@@ -3307,12 +3368,12 @@ pub(crate) fn handle_submit_completion_evidence(
     }
 
     // Fail closed on symlinked/corrupted managed PRD before executing any verification commands.
-    let parsed_prd = load_managed_prd_if_present(&ws, &task.prd_id)?;
+    let parsed_prd = load_managed_prd_if_present(server, &ws, &task.prd_id)?;
 
+    let existing_attempt_count = ro.list_evidence_attempts(&task_id, Some(&claim_id))?.len();
+    drop(ro);
+    let store = Store::open(&ws.state_dir)?;
     let runner = LocalCommandRunner;
-    let existing_attempt_count = store
-        .list_evidence_attempts(&task_id, Some(&claim_id))?
-        .len();
     let mut command_proofs = Vec::with_capacity(params.commands.len());
     let mut command_results = Vec::with_capacity(params.commands.len());
 
@@ -4232,7 +4293,7 @@ pub(crate) fn handle_score_tasks(
         if !prd_cache.contains_key(&task.prd_id) {
             prd_cache.insert(
                 task.prd_id.clone(),
-                load_managed_prd_if_present(&ws, &task.prd_id)?,
+                load_managed_prd_if_present(server, &ws, &task.prd_id)?,
             );
         }
         let parsed = prd_cache.get(&task.prd_id).and_then(Option::as_ref);
@@ -4497,6 +4558,7 @@ pub(crate) fn handle_apply_review_decision(
 
     for raw_tid in &target_ids {
         let single_outcome = apply_single_task(
+            server,
             &store,
             &status,
             &ws,
@@ -4543,6 +4605,7 @@ pub(crate) fn handle_apply_review_decision(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_single_task(
+    server: &AnvilMcpServer,
     store: &Store,
     status: &anvil_store::ProjectStatus,
     ws: &ResolvedWorkspace,
@@ -4571,7 +4634,7 @@ fn apply_single_task(
     let latest_vp = store.get_latest_verified_proof(&task_id, &claim_id)?;
 
     if decision == AcceptanceDecision::Approved {
-        let parsed_prd = load_managed_prd_if_present(ws, &task.prd_id)?;
+        let parsed_prd = load_managed_prd_if_present(server, ws, &task.prd_id)?;
         let contract = build_task_evidence_contract(
             &task,
             parsed_prd.as_ref(),

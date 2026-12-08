@@ -25,8 +25,12 @@ pub mod tools;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
-use anvil_core::{Timestamp, contains_secret_literal, redact_json_value, redact_text};
+use anvil_core::{
+    ParsedPrd, PrdParseError, Timestamp, contains_secret_literal, parse_prd, redact_json_value,
+    redact_text, sha256_hex,
+};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig, Tool};
@@ -67,6 +71,7 @@ pub const HARNESS_ENV_VAR: &str = "ANVIL_HARNESS";
 
 /// Maximum byte length permitted for a custom harness identifier.
 pub const MAX_HARNESS_NAME_BYTES: usize = 64;
+const MAX_PARSED_PRD_CACHE_ENTRIES: usize = 16;
 
 const SNAPSHOT_ENV_KEYS: &[&str] = &[
     PLANNING_ENV_VAR,
@@ -551,6 +556,7 @@ pub struct AnvilMcpServer {
     config: McpServerConfig,
     resolution: SurfaceResolution,
     env: EnvLookup,
+    prd_parse_cache: Arc<Mutex<BTreeMap<String, ParsedPrd>>>,
 }
 
 impl AnvilMcpServer {
@@ -565,6 +571,7 @@ impl AnvilMcpServer {
             config,
             resolution,
             env: EnvLookup::Process,
+            prd_parse_cache: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -583,6 +590,7 @@ impl AnvilMcpServer {
             config,
             resolution,
             env,
+            prd_parse_cache: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -614,6 +622,29 @@ impl AnvilMcpServer {
 
     pub(crate) fn env_lookup(&self) -> &EnvLookup {
         &self.env
+    }
+
+    /// Parse Markdown PRD bytes through a bounded SHA-256 content-addressed cache.
+    ///
+    /// Callers MUST always read fresh bytes via `O_NOFOLLOW` symlink-safe I/O before
+    /// calling this pure parser helper; parse failures are never cached.
+    pub(crate) fn cached_parse_prd(&self, raw: &str) -> Result<ParsedPrd, PrdParseError> {
+        let digest = sha256_hex(raw.as_bytes());
+        if let Ok(guard) = self.prd_parse_cache.lock()
+            && let Some(hit) = guard.get(&digest)
+        {
+            return Ok(hit.clone());
+        }
+        let parsed = parse_prd(raw)?;
+        if let Ok(mut guard) = self.prd_parse_cache.lock() {
+            if guard.len() >= MAX_PARSED_PRD_CACHE_ENTRIES
+                && let Some(oldest) = guard.keys().next().cloned()
+            {
+                guard.remove(&oldest);
+            }
+            guard.insert(digest, parsed.clone());
+        }
+        Ok(parsed)
     }
 
     /// Return a reference to the underlying `rmcp` [`ToolRouter`].
