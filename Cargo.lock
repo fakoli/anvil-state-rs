@@ -198,6 +198,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil-sync"
+version = "0.1.0"
+dependencies = [
+ "anvil-core",
+ "anvil-store",
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
