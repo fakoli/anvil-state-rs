@@ -1,0 +1,488 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::str::FromStr;
+
+use anvil_core::{
+    AcceptanceDecision, AcceptanceProof, ActorId, AssertionProof, ClaimId,
+    ClaimProgressRecordedData, ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus,
+    CommandProof, CoreError, DiffProof, Event, EventId, EventPayload, EvidenceBundle,
+    EvidenceGatePolicy, EvidenceSubmittedData, PrdCreatedData, PrdId, PrdStatus,
+    PrdStatusChangedData, ProjectId, ProjectInitializedData, ProofId, ProofKind, TaskClaimedData,
+    TaskCompletedData, TaskCreatedData, TaskId, TaskReviewedData, TaskStatus,
+    TaskStatusChangedData, Timestamp, VerificationContract, VerificationRecordedData,
+    VerifiedCommandResult, VerifiedProof, sha256_hex,
+};
+use chrono::{TimeZone, Utc};
+use proptest::prelude::*;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+fn ts(s: &str) -> Timestamp {
+    Timestamp::parse_rfc3339_z(s).unwrap()
+}
+
+fn assert_roundtrip_and_deny_unknown<T>(value: &T, label: &str)
+where
+    T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let mut json_val = serde_json::to_value(value).unwrap();
+    let roundtrip: T = serde_json::from_value(json_val.clone()).unwrap();
+    assert_eq!(&roundtrip, value, "{label} roundtrip mismatch");
+
+    let obj = json_val
+        .as_object_mut()
+        .expect("domain struct must serialize as JSON object");
+    obj.insert("__unexpected_extra_field".to_owned(), Value::Bool(true));
+
+    let err = serde_json::from_value::<T>(json_val);
+    assert!(
+        err.is_err(),
+        "{label} MUST reject unknown field during deserialization"
+    );
+}
+
+fn sample_command_proof() -> CommandProof {
+    CommandProof {
+        id: ProofId::new("PRF-cmd-1").unwrap(),
+        command: "cargo test -p anvil-core models".to_owned(),
+        exit_code: 0,
+        stdout_sha256: sha256_hex(b"ok"),
+        stderr_sha256: sha256_hex(b""),
+        duration_ms: 12,
+        recorded_at: ts("2026-12-08T12:00:00Z"),
+        working_dir_rel: Some("crates/anvil-core".to_owned()),
+    }
+}
+
+fn sample_diff_proof() -> DiffProof {
+    DiffProof {
+        id: ProofId::new("PRF-diff-1").unwrap(),
+        base_commit: Some("0000000".to_owned()),
+        head_commit: Some("1111111".to_owned()),
+        files_changed: vec!["crates/anvil-core/src/models.rs".to_owned()],
+        diff_sha256: sha256_hex(b"diff"),
+        recorded_at: ts("2026-12-08T12:00:01Z"),
+    }
+}
+
+fn sample_assertion_proof() -> AssertionProof {
+    AssertionProof {
+        id: ProofId::new("PRF-assert-1").unwrap(),
+        criterion: "deny_unknown_fields".to_owned(),
+        passed: true,
+        detail: "Verified across all structs".to_owned(),
+        recorded_at: ts("2026-12-08T12:00:02Z"),
+    }
+}
+
+fn sample_verified_command_result() -> VerifiedCommandResult {
+    VerifiedCommandResult {
+        command: "cargo test -p anvil-core models".to_owned(),
+        expected_exit_code: 0,
+        actual_exit_code: 0,
+        stdout_sha256: sha256_hex(b"ok"),
+        stderr_sha256: sha256_hex(b""),
+        output_sha256: sha256_hex(b"ok"),
+        duration_ms: 10,
+        timed_out: false,
+        truncated: false,
+        passed: true,
+    }
+}
+
+fn sample_verified_proof() -> VerifiedProof {
+    VerifiedProof {
+        id: ProofId::new("PRF-ver-1").unwrap(),
+        task_id: TaskId::new("T001.2").unwrap(),
+        claim_id: ClaimId::new("CLM-0001").unwrap(),
+        verifier_id: ActorId::new("agent:verifier").unwrap(),
+        verified_at: ts("2026-12-08T12:00:03Z"),
+        results: vec![sample_verified_command_result()],
+        all_passed: true,
+        algorithm: "ed25519".to_owned(),
+        public_key: "0".repeat(64),
+        signer_id: "0".repeat(16),
+        signature: "0".repeat(128),
+    }
+}
+
+fn sample_acceptance_proof() -> AcceptanceProof {
+    AcceptanceProof {
+        id: ProofId::new("PRF-acc-1").unwrap(),
+        project_id: ProjectId::new("anvil-state-rs").unwrap(),
+        prd_id: PrdId::new("PRD-001").unwrap(),
+        task_id: TaskId::new("T001.2").unwrap(),
+        claim_id: ClaimId::new("CLM-0001").unwrap(),
+        decision: AcceptanceDecision::Approved,
+        reviewer_id: ActorId::new("human:reviewer").unwrap(),
+        accepted_at: ts("2026-12-08T12:00:04Z"),
+        evidence_digest: sha256_hex(b"bundle"),
+        verified_proof_id: Some(ProofId::new("PRF-ver-1").unwrap()),
+        rationale: Some("Verified cleanly".to_owned()),
+        algorithm: "ed25519".to_owned(),
+        public_key: "0".repeat(64),
+        signer_id: "0".repeat(16),
+        signature: "0".repeat(128),
+    }
+}
+
+fn sample_evidence_bundle() -> EvidenceBundle {
+    EvidenceBundle {
+        command_proofs: vec![sample_command_proof()],
+        diff_proofs: vec![sample_diff_proof()],
+        assertion_proofs: vec![sample_assertion_proof()],
+    }
+}
+
+#[test]
+fn models_all_core_structs_roundtrip_and_deny_unknown_fields() {
+    assert_roundtrip_and_deny_unknown(&EvidenceGatePolicy::default(), "EvidenceGatePolicy");
+    assert_roundtrip_and_deny_unknown(
+        &VerificationContract {
+            required_commands: vec!["cargo test -p anvil-core models".to_owned()],
+            ..VerificationContract::default()
+        },
+        "VerificationContract",
+    );
+    assert_roundtrip_and_deny_unknown(&sample_command_proof(), "CommandProof");
+    assert_roundtrip_and_deny_unknown(&sample_diff_proof(), "DiffProof");
+    assert_roundtrip_and_deny_unknown(&sample_assertion_proof(), "AssertionProof");
+    assert_roundtrip_and_deny_unknown(&sample_verified_command_result(), "VerifiedCommandResult");
+    assert_roundtrip_and_deny_unknown(&sample_verified_proof(), "VerifiedProof");
+    assert_roundtrip_and_deny_unknown(&sample_acceptance_proof(), "AcceptanceProof");
+    assert_roundtrip_and_deny_unknown(&sample_evidence_bundle(), "EvidenceBundle");
+
+    let ev = Event::new(
+        1,
+        None,
+        ts("2026-12-08T12:00:00Z"),
+        ActorId::new("agent:builder").unwrap(),
+        EventPayload::PrdCreated(PrdCreatedData {
+            prd_id: PrdId::new("PRD-001").unwrap(),
+            title: "Core Models".to_owned(),
+            content_sha256: sha256_hex(b"# PRD"),
+        }),
+    )
+    .unwrap();
+    assert_roundtrip_and_deny_unknown(&ev, "Event");
+}
+
+#[test]
+fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
+    let t0 = ts("2026-12-08T12:00:00Z");
+    let t1 = ts("2026-12-08T12:30:00Z");
+    let t2 = ts("2026-12-08T14:00:00Z");
+
+    let variants: Vec<(&str, EventPayload)> = vec![
+        (
+            "project_initialized",
+            EventPayload::ProjectInitialized(ProjectInitializedData {
+                project_id: ProjectId::new("anvil-state-rs").unwrap(),
+                name: "Anvil State RS".to_owned(),
+                policy: EvidenceGatePolicy::default(),
+            }),
+        ),
+        (
+            "prd_created",
+            EventPayload::PrdCreated(PrdCreatedData {
+                prd_id: PrdId::new("PRD-001").unwrap(),
+                title: "Core".to_owned(),
+                content_sha256: sha256_hex(b"prd"),
+            }),
+        ),
+        (
+            "prd_status_changed",
+            EventPayload::PrdStatusChanged(PrdStatusChangedData {
+                prd_id: PrdId::new("PRD-001").unwrap(),
+                from: PrdStatus::Draft,
+                to: PrdStatus::Reviewed,
+                note: Some("Reviewed".to_owned()),
+            }),
+        ),
+        (
+            "task_created",
+            EventPayload::TaskCreated(TaskCreatedData {
+                task_id: TaskId::new("T001.2").unwrap(),
+                prd_id: PrdId::new("PRD-001").unwrap(),
+                title: "Strict models".to_owned(),
+                conflict_files: vec!["crates/anvil-core/src/models.rs".to_owned()],
+                depends_on: vec![TaskId::new("T001.1").unwrap()],
+                verification_contract: VerificationContract::default(),
+            }),
+        ),
+        (
+            "task_status_changed",
+            EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                task_id: TaskId::new("T001.2").unwrap(),
+                from: TaskStatus::Drafted,
+                to: TaskStatus::Reviewed,
+                reason: None,
+            }),
+        ),
+        (
+            "task_claimed",
+            EventPayload::TaskClaimed(TaskClaimedData {
+                claim_id: ClaimId::new("CLM-0001").unwrap(),
+                task_id: TaskId::new("T001.2").unwrap(),
+                prd_id: PrdId::new("PRD-001").unwrap(),
+                holder: ActorId::new("rust-builder").unwrap(),
+                lease_expires_at: t1,
+                max_expires_at: t2,
+                conflict_files: vec!["crates/anvil-core/src/models.rs".to_owned()],
+            }),
+        ),
+        (
+            "claim_progress_recorded",
+            EventPayload::ClaimProgressRecorded(ClaimProgressRecordedData {
+                claim_id: ClaimId::new("CLM-0001").unwrap(),
+                task_id: TaskId::new("T001.2").unwrap(),
+                phase: "green".to_owned(),
+                summary: "Tests passing".to_owned(),
+                files_touched: vec!["crates/anvil-core/src/models.rs".to_owned()],
+            }),
+        ),
+        (
+            "claim_renewed",
+            EventPayload::ClaimRenewed(ClaimRenewedData {
+                claim_id: ClaimId::new("CLM-0001").unwrap(),
+                task_id: TaskId::new("T001.2").unwrap(),
+                new_lease_expires_at: t1,
+                progress_seq: 5,
+            }),
+        ),
+        (
+            "claim_released",
+            EventPayload::ClaimReleased(ClaimReleasedData {
+                claim_id: ClaimId::new("CLM-0001").unwrap(),
+                task_id: TaskId::new("T001.2").unwrap(),
+                reason: "handoff".to_owned(),
+            }),
+        ),
+        (
+            "claim_reaped",
+            EventPayload::ClaimReaped(ClaimReapedData {
+                claim_id: ClaimId::new("CLM-0001").unwrap(),
+                task_id: TaskId::new("T001.2").unwrap(),
+                reason: "expired".to_owned(),
+            }),
+        ),
+        (
+            "evidence_submitted",
+            EventPayload::EvidenceSubmitted(EvidenceSubmittedData {
+                task_id: TaskId::new("T001.2").unwrap(),
+                claim_id: ClaimId::new("CLM-0001").unwrap(),
+                evidence: sample_evidence_bundle(),
+            }),
+        ),
+        (
+            "verification_recorded",
+            EventPayload::VerificationRecorded(VerificationRecordedData {
+                task_id: TaskId::new("T001.2").unwrap(),
+                claim_id: ClaimId::new("CLM-0001").unwrap(),
+                verified_proof: sample_verified_proof(),
+            }),
+        ),
+        (
+            "task_reviewed",
+            EventPayload::TaskReviewed(TaskReviewedData {
+                task_id: TaskId::new("T001.2").unwrap(),
+                claim_id: ClaimId::new("CLM-0001").unwrap(),
+                acceptance_proof: sample_acceptance_proof(),
+                target_status: TaskStatus::Accepted,
+            }),
+        ),
+        (
+            "task_completed",
+            EventPayload::TaskCompleted(TaskCompletedData {
+                task_id: TaskId::new("T001.2").unwrap(),
+                claim_id: ClaimId::new("CLM-0001").unwrap(),
+                acceptance_proof_id: ProofId::new("PRF-acc-1").unwrap(),
+            }),
+        ),
+    ];
+
+    for (expected_action, payload) in variants {
+        assert_eq!(payload.action_name(), expected_action);
+
+        let serialized = serde_json::to_value(&payload).unwrap();
+        assert_eq!(serialized["action"], expected_action);
+        let roundtrip: EventPayload = serde_json::from_value(serialized.clone()).unwrap();
+        assert_eq!(roundtrip, payload);
+
+        // Outer EventPayload envelope MUST deny unknown sibling fields
+        let mut bad_outer = serialized.clone();
+        bad_outer
+            .as_object_mut()
+            .unwrap()
+            .insert("sneaky_outer".to_owned(), Value::from(1));
+        assert!(
+            serde_json::from_value::<EventPayload>(bad_outer).is_err(),
+            "EventPayload outer envelope for {expected_action} must reject unknown fields"
+        );
+
+        // Inner variant data struct MUST deny unknown fields
+        let mut bad_inner = serialized;
+        bad_inner["data"]
+            .as_object_mut()
+            .unwrap()
+            .insert("sneaky_inner".to_owned(), Value::from(1));
+        assert!(
+            serde_json::from_value::<EventPayload>(bad_inner).is_err(),
+            "EventPayload inner data for {expected_action} must reject unknown fields"
+        );
+
+        // Hash-chained Event ID generation works cleanly for every variant
+        let ev = Event::new(
+            2,
+            Some(EventId::new("E-0123456789abcdef").unwrap()),
+            t0,
+            ActorId::new("rust-builder").unwrap(),
+            payload,
+        )
+        .unwrap();
+        assert!(ev.id.as_str().starts_with("E-"));
+        assert_eq!(ev.id.as_str().len(), 18);
+    }
+}
+
+#[test]
+fn models_enums_serialize_snake_case_match_display_and_reject_unknown_variants() {
+    for status in [
+        PrdStatus::Draft,
+        PrdStatus::Reviewed,
+        PrdStatus::Approved,
+        PrdStatus::Superseded,
+        PrdStatus::Archived,
+    ] {
+        let s = serde_json::to_string(&status).unwrap();
+        assert_eq!(s, format!("\"{status}\""));
+        assert_eq!(serde_json::from_str::<PrdStatus>(&s).unwrap(), status);
+    }
+    assert!(serde_json::from_str::<PrdStatus>(r#""unknown""#).is_err());
+
+    for status in [
+        TaskStatus::Drafted,
+        TaskStatus::Reviewed,
+        TaskStatus::Ready,
+        TaskStatus::Claimed,
+        TaskStatus::InProgress,
+        TaskStatus::NeedsReview,
+        TaskStatus::Accepted,
+        TaskStatus::Done,
+        TaskStatus::Blocked,
+        TaskStatus::Rejected,
+        TaskStatus::Closed,
+    ] {
+        let s = serde_json::to_string(&status).unwrap();
+        assert_eq!(s, format!("\"{status}\""));
+        assert_eq!(serde_json::from_str::<TaskStatus>(&s).unwrap(), status);
+    }
+    assert!(TaskStatus::Done.is_terminal());
+    assert!(TaskStatus::Closed.is_terminal());
+    assert!(!TaskStatus::Accepted.is_terminal());
+    assert!(serde_json::from_str::<TaskStatus>(r#""pending""#).is_err());
+
+    for status in [
+        ClaimStatus::Active,
+        ClaimStatus::Completed,
+        ClaimStatus::Released,
+        ClaimStatus::Expired,
+        ClaimStatus::Superseded,
+    ] {
+        let s = serde_json::to_string(&status).unwrap();
+        assert_eq!(s, format!("\"{status}\""));
+        assert_eq!(serde_json::from_str::<ClaimStatus>(&s).unwrap(), status);
+    }
+
+    for kind in [
+        ProofKind::Command,
+        ProofKind::Diff,
+        ProofKind::Assertion,
+        ProofKind::Verified,
+        ProofKind::Acceptance,
+    ] {
+        let s = serde_json::to_string(&kind).unwrap();
+        assert_eq!(s, format!("\"{kind}\""));
+        assert_eq!(serde_json::from_str::<ProofKind>(&s).unwrap(), kind);
+    }
+
+    for dec in [AcceptanceDecision::Approved, AcceptanceDecision::Rejected] {
+        let s = serde_json::to_string(&dec).unwrap();
+        assert_eq!(s, format!("\"{dec}\""));
+        assert_eq!(serde_json::from_str::<AcceptanceDecision>(&s).unwrap(), dec);
+    }
+}
+
+#[test]
+fn models_timestamp_enforces_strict_rfc3339_z_and_rejects_malformed_inputs() {
+    let whole = Timestamp::from_str("2026-12-08T10:15:30Z").unwrap();
+    assert_eq!(whole.to_string(), "2026-12-08T10:15:30Z");
+
+    let millis = Timestamp::parse_rfc3339_z("2026-12-08T10:15:30.250Z").unwrap();
+    assert_eq!(millis.to_rfc3339_z(), "2026-12-08T10:15:30.250Z");
+
+    let micros = Timestamp::parse_rfc3339_z("2026-12-08T10:15:30.123456Z").unwrap();
+    assert_eq!(micros.to_rfc3339_z(), "2026-12-08T10:15:30.123456Z");
+
+    let nanos = Timestamp::parse_rfc3339_z("2026-12-08T10:15:30.123456789Z").unwrap();
+    assert_eq!(nanos.to_rfc3339_z(), "2026-12-08T10:15:30.123456789Z");
+
+    assert!(whole < millis);
+    assert!(millis > micros);
+    assert!(micros < nanos);
+
+    // Checked year bounds (no 5-digit year formatting that breaks RFC 3339 4-digit year invariant)
+    let near_max = Timestamp::parse_rfc3339_z("9999-12-31T23:59:59Z").unwrap();
+    assert!(near_max.checked_add_secs(1).is_none());
+    let near_min = Timestamp::parse_rfc3339_z("0000-01-01T00:00:00Z").unwrap();
+    assert!(near_min.checked_add_secs(-1).is_none());
+
+    let rejected = [
+        "",
+        "2026-12-08T10:15:30+00:00",
+        "2026-12-08T10:15:30-00:00",
+        "2026-12-08T10:15:30+02:00",
+        "2026-12-08T10:15:30-05:00",
+        "2026-12-08T10:15:30z",
+        "2026-12-08t10:15:30Z",
+        "2026-12-08 10:15:30Z",
+        "2026-12-08T10:15:30",
+        " 2026-12-08T10:15:30Z",
+        "2026-12-08T10:15:30Z ",
+        "2026-12-08T10:15:30.Z",
+        "2026-12-08T10:15:30.1234567890Z",
+        "2026-12-31T23:59:60Z",
+        "+002026-12-08T10:15:30Z",
+        "2026-13-08T10:15:30Z",
+        "2026-02-30T10:15:30Z",
+    ];
+    for raw in rejected {
+        let err = Timestamp::parse_rfc3339_z(raw).unwrap_err();
+        assert!(
+            matches!(err, CoreError::InvalidTimestamp { .. }),
+            "expected InvalidTimestamp for {raw:?}, got {err:?}"
+        );
+        let serde_err = serde_json::from_value::<Timestamp>(json!(raw));
+        assert!(
+            serde_err.is_err(),
+            "Timestamp Deserialize must reject {raw:?}"
+        );
+    }
+}
+
+proptest! {
+    #[test]
+    fn models_timestamp_roundtrips_and_formats_canonically(
+        secs in 0i64..=16_000_000_000i64,
+        nanos in 0u32..1_000_000_000u32,
+    ) {
+        let dt = Utc.timestamp_opt(secs, nanos).single().unwrap();
+        let ts = Timestamp::from_utc(dt);
+        let formatted = ts.to_rfc3339_z();
+        prop_assert_eq!(formatted.as_bytes().get(10), Some(&b'T'));
+        prop_assert!(formatted.ends_with('Z'));
+        let reparsed = Timestamp::parse_rfc3339_z(&formatted).unwrap();
+        prop_assert_eq!(reparsed, ts);
+    }
+}
