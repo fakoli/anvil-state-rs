@@ -32,6 +32,19 @@ use gix::status::{Item as StatusItem, UntrackedFiles};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod worktree;
+
+pub use worktree::{
+    ClaimIsolationInput, ClaimIsolationMode, ClaimIsolationPlan, ClaimWorktreeRequest,
+    DEFAULT_GIT_TIMEOUT_SECS, GitCommandConfig, IsolationAction, MAX_GIT_OUTPUT_BYTES,
+    MAX_GIT_TIMEOUT_SECS, MAX_SLUG_BYTES, MergeCheckReport, MergeCheckStatus,
+    OperatorForceConfirmation, OrphanReconciliationReport, OrphanWorktreeStatus,
+    PreparedClaimWorktree, RemovalBlockReason, RemovedWorktree, WORKTREE_BRANCH_PREFIX,
+    check_shared_tree_clean, format_agent_branch_name, format_worktree_dir_name,
+    inspect_orphan_worktrees, merge_check, plan_claim_isolation, prepare_claim_worktree,
+    reconcile_orphan_worktrees, remove_orphan_worktree, slugify_title,
+};
+
 /// Domain prefix for deterministic canonical Git repository identifiers.
 pub const DOMAIN_REPOSITORY_ID: &str = "anvil.v2.repository_id\0";
 
@@ -105,6 +118,62 @@ pub enum GitError {
     StatusFailed {
         /// Redacted failure reason.
         reason: String,
+    },
+
+    /// Shared working tree has uncommitted changes outside `.worktrees/`.
+    #[error("dirty_shared_tree at {repo_root}: {} dirty path(s)", dirty_paths.len())]
+    DirtySharedTree {
+        /// Canonical working-tree root path.
+        repo_root: PathBuf,
+        /// Sorted repo-relative dirty paths (excluding `.worktrees/`).
+        dirty_paths: Vec<String>,
+        /// True when status output hit the entry cap.
+        truncated: bool,
+    },
+
+    /// Target worktree directory already exists on disk.
+    #[error("worktree path already exists: {path}")]
+    WorktreeAlreadyExists {
+        /// Conflicting filesystem path.
+        path: PathBuf,
+    },
+
+    /// Target `agent/<task>-<slug>` branch already exists.
+    #[error("branch already exists: {branch}")]
+    BranchAlreadyExists {
+        /// Existing local branch name.
+        branch: String,
+    },
+
+    /// Destructive worktree removal was refused to prevent data loss (`R019`).
+    #[error("refused destructive removal of worktree {name:?} at {worktree_root}: {reasons:?}")]
+    DestructiveRemovalRefused {
+        /// Administrative worktree name.
+        name: String,
+        /// Registered checkout path.
+        worktree_root: PathBuf,
+        /// Explicit blocking reasons preventing unattended or force removal.
+        reasons: Vec<RemovalBlockReason>,
+    },
+
+    /// Timeout-wrapped `git` mutation subprocess exceeded its wall-clock deadline.
+    #[error("git command timed out after {timeout_secs}s: {args:?}")]
+    GitCommandTimedOut {
+        /// Invoked `git` arguments.
+        args: Vec<String>,
+        /// Enforced timeout in seconds.
+        timeout_secs: u64,
+    },
+
+    /// Timeout-wrapped `git` mutation subprocess exited non-zero.
+    #[error("git command {args:?} failed (exit {exit_code}): {stderr}")]
+    GitCommandFailed {
+        /// Invoked `git` arguments.
+        args: Vec<String>,
+        /// Process exit code (`-1` if terminated by signal).
+        exit_code: i32,
+        /// Redacted bounded stderr diagnostic.
+        stderr: String,
     },
 
     /// Underlying `gix` library failure.
@@ -544,12 +613,22 @@ impl GitRepo {
         let ancestor_oid = self.resolve_commit_oid(ancestor)?;
         let descendant_oid = self.resolve_commit_oid(descendant)?;
 
-        let base = self
-            .repo
-            .merge_base(ancestor_oid, descendant_oid)
-            .map_err(|err| GitError::Gix(redact_text(&err.to_string())))?;
+        self.repo
+            .is_ancestor(ancestor_oid, descendant_oid)
+            .map_err(|err| GitError::Gix(redact_text(&err.to_string())))
+    }
 
-        Ok(base.is_some_and(|id| id.detach() == ancestor_oid))
+    /// Count commits reachable exclusively from `tip` (`ahead`) and exclusively from `base`
+    /// (`behind`), matching `git rev-list --left-right --count <tip>...<base>` natively via `gix`.
+    pub fn ahead_behind_counts(&self, tip: &str, base: &str) -> Result<(usize, usize), GitError> {
+        let tip_oid = self.resolve_commit_oid(tip)?;
+        let base_oid = self.resolve_commit_oid(base)?;
+
+        let outcome = self
+            .repo
+            .ahead_behind_counts(tip_oid, base_oid)
+            .map_err(|err| GitError::Gix(redact_text(&err.to_string())))?;
+        Ok((outcome.ahead, outcome.behind))
     }
 
     /// Compute strictly read-only working-tree and index status via `gix` without touching
