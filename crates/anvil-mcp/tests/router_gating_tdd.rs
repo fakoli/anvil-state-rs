@@ -612,7 +612,9 @@ fn rmcp_features_exclude_reqwest_oauth2_and_preserve_order() {
         );
     }
 
-    // 3. Cargo.lock contains rmcp 3.12 and excludes reqwest, oauth2, and banned YAML crates.
+    // 3. Cargo.lock contains rmcp 3.12, excludes oauth2 and banned YAML crates globally,
+    //    and proves rmcp / anvil-mcp / core offline crates never transitively depend on
+    //    `reqwest`, `oauth2`, or opt-in `anvil-llm` (A006).
     let lock =
         std::fs::read_to_string(repo_root().join("Cargo.lock")).expect("read root Cargo.lock");
     assert!(
@@ -620,17 +622,107 @@ fn rmcp_features_exclude_reqwest_oauth2_and_preserve_order() {
         "Cargo.lock must contain rmcp"
     );
     for forbidden in [
-        "name = \"reqwest\"",
         "name = \"oauth2\"",
         "name = \"serde_yaml\"",
         "name = \"serde_yml\"",
         "name = \"serde_yaml_ng\"",
         "name = \"serde_norway\"",
         "name = \"yaml_serde\"",
+        "name = \"unsafe_libyaml\"",
     ] {
         assert!(
             !lock.contains(forbidden),
             "Cargo.lock must NOT pull forbidden crate {forbidden}"
         );
     }
+
+    let lock_deps = parse_cargo_lock_dependency_graph(&lock);
+    for root_pkg in [
+        "rmcp",
+        "anvil-mcp",
+        "anvil-core",
+        "anvil-store",
+        "anvil-cli",
+    ] {
+        let reachable = transitive_closure(&lock_deps, root_pkg);
+        assert!(
+            reachable.contains(root_pkg),
+            "Cargo.lock must include package {root_pkg}"
+        );
+        for forbidden in ["reqwest", "oauth2", "anvil-llm"] {
+            assert!(
+                !reachable.contains(forbidden),
+                "core package {root_pkg} must NOT transitively depend on {forbidden} (A006)"
+            );
+        }
+    }
+}
+
+fn parse_cargo_lock_dependency_graph(
+    lock: &str,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut graph: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut current_name: Option<String> = None;
+    let mut in_deps = false;
+
+    for raw_line in lock.lines() {
+        let line = raw_line.trim();
+        if line == "[[package]]" {
+            current_name = None;
+            in_deps = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name = \"")
+            && let Some(name) = rest.strip_suffix('"')
+        {
+            current_name = Some(name.to_owned());
+            graph.entry(name.to_owned()).or_default();
+            in_deps = false;
+            continue;
+        }
+        if line == "dependencies = [" {
+            in_deps = true;
+            continue;
+        }
+        if in_deps {
+            if line == "]" {
+                in_deps = false;
+                continue;
+            }
+            let dep_entry = line.trim_end_matches(',').trim_matches('"');
+            if let Some(dep_name) = dep_entry.split_whitespace().next()
+                && !dep_name.is_empty()
+                && let Some(ref owner) = current_name
+            {
+                graph
+                    .entry(owner.clone())
+                    .or_default()
+                    .push(dep_name.to_owned());
+            }
+        }
+    }
+
+    graph
+}
+
+fn transitive_closure(
+    graph: &std::collections::BTreeMap<String, Vec<String>>,
+    start: &str,
+) -> std::collections::BTreeSet<String> {
+    let mut visited = std::collections::BTreeSet::new();
+    let mut stack = vec![start.to_owned()];
+    while let Some(pkg) = stack.pop() {
+        if !visited.insert(pkg.clone()) {
+            continue;
+        }
+        if let Some(deps) = graph.get(&pkg) {
+            for dep in deps {
+                if !visited.contains(dep) {
+                    stack.push(dep.clone());
+                }
+            }
+        }
+    }
+    visited
 }
