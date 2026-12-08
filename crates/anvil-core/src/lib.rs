@@ -24,16 +24,16 @@ pub use canonical::{
 };
 pub use config::{
     AnvilConfig, ConfigLayer, ConfigLoadOptions, DEFAULT_AUTO_EXPAND_THRESHOLD,
-    DEFAULT_DELEGATED_REVIEW_MIN_REVIEWERS, DEFAULT_FAST_LANE_BLAST_RADIUS_MAX,
-    DEFAULT_FAST_LANE_COMPLEXITY_MAX, DEFAULT_HEARTBEAT_SECS, DEFAULT_LEASE_SECS,
-    DEFAULT_LEASE_WARNING_SECS, DEFAULT_MAX_CLAIM_AGE_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
-    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_REVIEW_TIER_LIGHT_RISK_MAX, DEFAULT_REVIEW_TIER_MAX_MIN,
-    EvidenceGatePolicyLayer, GitProvenanceChecker, MAX_CONFIG_BYTES, MAX_YAML_EVENTS,
-    MAX_YAML_NESTING_DEPTH, MAX_YAML_NODES, MAX_YAML_SCALAR_BYTES, MergeCheckMode,
-    RepoProvenanceChecker, StateLayout, WorktreeIsolation, YamlLimits, global_config_path,
-    load_config, load_config_layer_from_path, load_config_layer_from_str, load_config_with_checker,
-    merge_config_layers, parse_bounded_yaml, parse_bounded_yaml_default, read_bounded_utf8_file,
-    resolve_global_config_path, validate_yaml_events,
+    DEFAULT_FAST_LANE_BLAST_RADIUS_MAX, DEFAULT_FAST_LANE_COMPLEXITY_MAX, DEFAULT_HEARTBEAT_SECS,
+    DEFAULT_LEASE_SECS, DEFAULT_LEASE_WARNING_SECS, DEFAULT_MAX_CLAIM_AGE_SECS,
+    DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_REVIEW_TIER_LIGHT_RISK_MAX,
+    DEFAULT_REVIEW_TIER_MAX_MIN, DelegatedApprovalPolicyLayer, EvidenceGatePolicyLayer,
+    GitProvenanceChecker, MAX_CONFIG_BYTES, MAX_YAML_EVENTS, MAX_YAML_NESTING_DEPTH,
+    MAX_YAML_NODES, MAX_YAML_SCALAR_BYTES, MergeCheckMode, RepoProvenanceChecker, StateLayout,
+    WorktreeIsolation, YamlLimits, global_config_path, load_config, load_config_layer_from_path,
+    load_config_layer_from_str, load_config_with_checker, merge_config_layers, parse_bounded_yaml,
+    parse_bounded_yaml_default, read_bounded_utf8_file, resolve_global_config_path,
+    validate_yaml_events,
 };
 pub use error::{
     CanonicalJsonError, ConfigError, CoreError, SigningError, TransitionError, VerifyError,

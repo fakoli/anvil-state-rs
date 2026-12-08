@@ -1,15 +1,19 @@
 //! Deterministic, strictly linear-time (`O(N)`) secret redaction.
 //!
-//! Scrubs PEM private key blocks, URL userinfo credentials, `Authorization` /
+//! Scrubs PEM/PGP private key blocks, URL userinfo credentials, `Authorization` /
 //! `Proxy-Authorization` headers, bare `Bearer` tokens, provider API keys and
 //! tokens, compact JWTs, sensitive key-value assignments, CLI secret flags, and
-//! sensitive JSON object keys before command excerpts, diagnostics, or logs are
-//! persisted.
+//! sensitive JSON object keys/subtrees before command excerpts, diagnostics, or
+//! logs are persisted.
 //!
 //! # Security properties
 //!
 //! - **Strictly linear time (`O(N)`)**: zero backtracking regexes; every pass
-//!   advances monotonically across the input bytes with bounded token lengths.
+//!   advances monotonically across the input bytes.
+//! - **Exact sentinel & strict env-var exemptions only**: only exact `[REDACTED]` /
+//!   `[REDACTED:DEPTH_LIMIT]` values and strict POSIX env references (`$VAR` /
+//!   `${VAR}` matching `^[A-Z_][A-Z0-9_]*$`) are skipped, preventing bypasses via
+//!   `$2b$12$...` hashes, `$`-prefixed passwords, or `[REDACTED]secret` prefixes.
 //! - **Identity on clean text**: inputs containing no recognizable secret shape
 //!   return `Cow::Borrowed` untouched.
 //! - **Idempotent**: `redact_text(&redact_text(s)) == redact_text(s)` for all
@@ -30,19 +34,21 @@ pub const REDACTED_DEPTH_LIMIT: &str = "[REDACTED:DEPTH_LIMIT]";
 /// Default maximum recursion depth for [`redact_json_value`].
 pub const DEFAULT_REDACT_MAX_DEPTH: usize = 64;
 
-/// Advisory upper bound constant for legacy callers inspecting redaction constants.
-/// Note: scanners consume complete tokens to their delimiter in strictly `O(N)` time
-/// so secrets longer than this value never leak trailing bytes.
+/// Advisory upper bound constant retained for callers inspecting redaction constants.
+/// Scanners consume complete tokens to their delimiter in strictly `O(N)` time
+/// so arbitrarily long secrets never leak trailing bytes.
 pub const MAX_SECRET_VALUE_BYTES: usize = 4096;
 
 /// Advisory constant for URL authority userinfo scanning.
-/// Note: URL authority scanning runs to the authority delimiter in strictly `O(N)` time
-/// so userinfo credentials longer than this value never leak trailing bytes.
+/// URL authority scanning runs to the authority delimiter in strictly `O(N)` time
+/// so arbitrarily long userinfo credentials never leak trailing bytes.
 pub const MAX_USERINFO_BYTES: usize = 1024;
 
 const MAX_PEM_LABEL_BYTES: usize = 40;
 const MAX_KEY_NAME_BYTES: usize = 128;
+const MAX_ENV_VAR_NAME_BYTES: usize = 128;
 const MAX_SCHEME_BYTES: usize = 32;
+const MAX_SENSITIVE_SUFFIX_BYTES: usize = 16;
 
 const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
 const PEM_END_PREFIX: &str = "-----END ";
@@ -97,6 +103,25 @@ const EXACT_SENSITIVE_KEYS: &[&str] = &[
     "secrets",
 ];
 
+const SENSITIVE_KEY_SUFFIXES: &[&str] = &[
+    "_token",
+    "_tokens",
+    "_secret",
+    "_secrets",
+    "_password",
+    "_passwords",
+    "_passwd",
+    "_api_key",
+    "_api_keys",
+    "_apikey",
+    "_apikeys",
+    "_private_key",
+    "_private_keys",
+    "_credential",
+    "_credentials",
+    "_authorization",
+];
+
 const NON_SECRET_SENTINELS: &[&str] = &[
     "null", "none", "true", "false", "str", "int", "bool", "float", "string", "option", "any",
 ];
@@ -128,44 +153,80 @@ pub fn contains_secret_literal(input: &str) -> bool {
 }
 
 /// Return `true` if `key` names a sensitive credential/secret field (case- and hyphen-insensitive).
+///
+/// Works in bounded `O(1)` space for arbitrarily long keys so >128-byte keys ending in
+/// `_api_key`, `_secret`, `_token`, `_password`, etc. never fail open.
 #[must_use]
 pub fn is_sensitive_key(key: &str) -> bool {
     let trimmed = key.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_KEY_NAME_BYTES {
+    if trimmed.is_empty() {
         return false;
     }
-    let normalized: String = trimmed
-        .chars()
-        .map(|c| {
-            if c == '-' {
-                '_'
+
+    // Exact match check (all exact names are ASCII and <= 21 bytes).
+    if trimmed.len() <= 32 && trimmed.is_ascii() {
+        let mut buf = [0u8; 32];
+        for (dst, &b) in buf.iter_mut().zip(trimmed.as_bytes()) {
+            *dst = if b == b'-' {
+                b'_'
             } else {
-                c.to_ascii_lowercase()
-            }
-        })
-        .collect();
-    if EXACT_SENSITIVE_KEYS.contains(&normalized.as_str()) {
-        return true;
+                b.to_ascii_lowercase()
+            };
+        }
+        if let Ok(norm) = std::str::from_utf8(&buf[..trimmed.len()])
+            && EXACT_SENSITIVE_KEYS.contains(&norm)
+        {
+            return true;
+        }
     }
-    const SUFFIXES: &[&str] = &[
-        "_token",
-        "_tokens",
-        "_secret",
-        "_secrets",
-        "_password",
-        "_passwords",
-        "_passwd",
-        "_api_key",
-        "_api_keys",
-        "_apikey",
-        "_apikeys",
-        "_private_key",
-        "_private_keys",
-        "_credential",
-        "_credentials",
-        "_authorization",
-    ];
-    SUFFIXES.iter().any(|suffix| normalized.ends_with(suffix))
+
+    // Tail suffix check using a bounded 16-byte stack buffer (handles arbitrarily long keys).
+    let bytes = trimmed.as_bytes();
+    let tail_len = bytes.len().min(MAX_SENSITIVE_SUFFIX_BYTES);
+    let tail = &bytes[bytes.len() - tail_len..];
+    let mut norm_tail = [0u8; MAX_SENSITIVE_SUFFIX_BYTES];
+    for (dst, &b) in norm_tail.iter_mut().zip(tail) {
+        *dst = if b == b'-' {
+            b'_'
+        } else {
+            b.to_ascii_lowercase()
+        };
+    }
+    let norm_slice = &norm_tail[..tail_len];
+    SENSITIVE_KEY_SUFFIXES
+        .iter()
+        .any(|suffix| norm_slice.ends_with(suffix.as_bytes()))
+}
+
+/// Return `true` iff `val` is an exact redaction placeholder sentinel.
+fn is_exact_redacted_sentinel(val: &str) -> bool {
+    val == REDACTED || val == REDACTED_DEPTH_LIMIT
+}
+
+/// Return `true` iff `val` is a strict POSIX environment variable reference (`$VAR` or `${VAR}`)
+/// where `VAR` matches `^[A-Z_][A-Z0-9_]{0,127}$`.
+fn is_strict_env_var_ref(val: &str) -> bool {
+    let inner = if let Some(braced) = val.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        braced
+    } else if let Some(bare) = val.strip_prefix('$') {
+        bare
+    } else {
+        return false;
+    };
+
+    let bytes = inner.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_ENV_VAR_NAME_BYTES {
+        return false;
+    }
+    (bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn is_already_redacted_or_env_ref(val: &str) -> bool {
+    let trimmed = val.trim();
+    trimmed.is_empty() || is_exact_redacted_sentinel(trimmed) || is_strict_env_var_ref(trimmed)
 }
 
 /// Return a deep redacted copy of a JSON `Value` using [`DEFAULT_REDACT_MAX_DEPTH`].
@@ -177,13 +238,31 @@ pub fn redact_json_value(value: &Value) -> Value {
 /// Return a deep redacted copy of a JSON `Value`, bounding recursion at `max_depth`.
 #[must_use]
 pub fn redact_json_value_with_max_depth(value: &Value, max_depth: usize) -> Value {
-    redact_json_recursive(value, 0, max_depth.max(1))
+    redact_json_recursive(value, 0, max_depth.max(1), false)
 }
 
-fn redact_json_recursive(value: &Value, depth: usize, max_depth: usize) -> Value {
+fn redact_json_recursive(
+    value: &Value,
+    depth: usize,
+    max_depth: usize,
+    in_sensitive_subtree: bool,
+) -> Value {
     match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
-        Value::String(s) => Value::String(redact_text(s)),
+        Value::Null | Value::Bool(_) => value.clone(),
+        Value::Number(_) => {
+            if in_sensitive_subtree {
+                Value::String(REDACTED.to_owned())
+            } else {
+                value.clone()
+            }
+        }
+        Value::String(s) => {
+            if in_sensitive_subtree && !is_already_redacted_or_env_ref(s) {
+                Value::String(REDACTED.to_owned())
+            } else {
+                Value::String(redact_text(s))
+            }
+        }
         Value::Array(items) => {
             if depth >= max_depth {
                 return Value::String(REDACTED_DEPTH_LIMIT.to_owned());
@@ -192,7 +271,9 @@ fn redact_json_recursive(value: &Value, depth: usize, max_depth: usize) -> Value
             Value::Array(
                 items
                     .iter()
-                    .map(|item| redact_json_recursive(item, next_depth, max_depth))
+                    .map(|item| {
+                        redact_json_recursive(item, next_depth, max_depth, in_sensitive_subtree)
+                    })
                     .collect(),
             )
         }
@@ -204,33 +285,8 @@ fn redact_json_recursive(value: &Value, depth: usize, max_depth: usize) -> Value
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
                 let red_key = redact_text(k);
-                let sensitive = is_sensitive_key(k);
-                let red_val = match v {
-                    Value::String(s) if sensitive && !is_already_redacted_or_env_ref(s) => {
-                        Value::String(REDACTED.to_owned())
-                    }
-                    Value::Array(items) if sensitive => {
-                        if next_depth >= max_depth {
-                            Value::String(REDACTED_DEPTH_LIMIT.to_owned())
-                        } else {
-                            let elem_depth = next_depth.saturating_add(1);
-                            Value::Array(
-                                items
-                                    .iter()
-                                    .map(|item| match item {
-                                        Value::String(s) if !is_already_redacted_or_env_ref(s) => {
-                                            Value::String(REDACTED.to_owned())
-                                        }
-                                        other => {
-                                            redact_json_recursive(other, elem_depth, max_depth)
-                                        }
-                                    })
-                                    .collect(),
-                            )
-                        }
-                    }
-                    _ => redact_json_recursive(v, next_depth, max_depth),
-                };
+                let child_sensitive = in_sensitive_subtree || is_sensitive_key(k);
+                let red_val = redact_json_recursive(v, next_depth, max_depth, child_sensitive);
                 out.insert(red_key, red_val);
             }
             Value::Object(out)
@@ -249,7 +305,7 @@ fn apply_pass<'a>(prev: Cow<'a, str>, pass: for<'b> fn(&'b str) -> Cow<'b, str>)
 }
 
 // ============================================================================
-// Pass 1: PEM Private Key Blocks (strictly O(N), including truncated blocks)
+// Pass 1: PEM & PGP Private Key Blocks (strictly O(N), including truncated)
 // ============================================================================
 
 fn find_pem_marker(input: &str, from: usize, prefix: &str) -> Option<(usize, usize)> {
@@ -361,13 +417,7 @@ fn has_valid_url_scheme(bytes: &[u8], sep: usize) -> bool {
         return false;
     }
     // RFC 3986: scheme starts with ALPHA and is not preceded by an identifier character.
-    if !bytes[start].is_ascii_alphabetic() {
-        return false;
-    }
-    if start > 0 && is_scheme_char(bytes[start - 1]) {
-        return false;
-    }
-    true
+    bytes[start].is_ascii_alphabetic() && (start == 0 || !is_scheme_char(bytes[start - 1]))
 }
 
 fn is_authority_terminator(b: u8) -> bool {
@@ -415,11 +465,14 @@ fn redact_url_userinfo(input: &str) -> Cow<'_, str> {
         // Scan the entire authority once up to a delimiter (strictly O(N) since `cursor`
         // advances past `scan`), tracking the LAST '@' so passwords containing '@'
         // (e.g. `user:p@ss@host`) and arbitrarily long tokens are redacted in full.
+        // Note: allow `]` inside authority when userinfo starts with `[` (for `[REDACTED]`
+        // or `[REDACTED]admin:pass@host`) so prefix-bypass attacks cannot terminate early!
+        let allow_brackets = bytes.get(auth_start) == Some(&b'[');
         let mut scan = auth_start;
         let mut last_at: Option<usize> = None;
         while scan < bytes.len() {
             let b = bytes[scan];
-            if is_authority_terminator(b) {
+            if is_authority_terminator(b) && !(allow_brackets && b == b']') {
                 break;
             }
             if b == b'@' {
@@ -431,7 +484,7 @@ fn redact_url_userinfo(input: &str) -> Cow<'_, str> {
         if let Some(at_idx) = last_at
             && at_idx > auth_start
             && let Some(userinfo) = input.get(auth_start..at_idx)
-            && !userinfo.starts_with("[REDACTED")
+            && !is_exact_redacted_sentinel(userinfo)
         {
             let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
             if let Some(chunk) = input.get(emitted..auth_start) {
@@ -465,16 +518,22 @@ fn is_word_boundary_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-fn is_bearer_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
-}
-
 fn is_header_token_terminator(b: u8) -> bool {
     b.is_ascii_whitespace()
         || matches!(
             b,
             b'"' | b'\'' | b',' | b';' | b'}' | b']' | b'\\' | b'<' | b'>' | b')'
         )
+}
+
+fn is_bare_bearer_terminator(b: u8, allow_brackets: bool, allow_braces: bool) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'"' | b'\'' | b',' | b';' | b'\\' | b'<' | b'>' | b')' | b'('
+        )
+        || (b == b']' && !allow_brackets)
+        || (b == b'}' && !allow_braces)
 }
 
 fn starts_with_ascii_ci(bytes: &[u8], pos: usize, needle: &[u8]) -> bool {
@@ -494,7 +553,7 @@ fn skip_spaces_tabs(bytes: &[u8], mut pos: usize, max: usize) -> (usize, usize) 
 }
 
 fn looks_like_bearer_token(tok: &str) -> bool {
-    if tok.is_empty() || tok.starts_with("[REDACTED") || tok.starts_with('$') {
+    if is_already_redacted_or_env_ref(tok) {
         return false;
     }
     if tok.len() >= 16 {
@@ -508,14 +567,10 @@ fn looks_like_bearer_token(tok: &str) -> bool {
     {
         return true;
     }
-    if tok.len() >= 4
-        && tok
-            .bytes()
-            .any(|b| b.is_ascii_digit() || matches!(b, b'_' | b'+' | b'/' | b'='))
-    {
-        return true;
-    }
-    false
+    tok.len() >= 4
+        && tok.bytes().any(|b| {
+            b.is_ascii_digit() || matches!(b, b'_' | b'+' | b'/' | b'=' | b'$' | b'!' | b'[' | b']')
+        })
 }
 
 fn try_match_auth_header(input: &str, start: usize) -> Option<(usize, usize)> {
@@ -559,22 +614,28 @@ fn try_match_auth_header(input: &str, start: usize) -> Option<(usize, usize)> {
     if spaces == 0 || val_start >= bytes.len() {
         return None;
     }
-    if input
-        .get(val_start..)
-        .is_some_and(|s| s.starts_with("[REDACTED") || s.starts_with('$'))
-    {
-        return None;
-    }
 
+    // Scan to the complete delimiter FIRST, allowing `]` when starting with `[`
+    // (for `[REDACTED]` vs `[REDACTED]leaked`) and `}` when starting with `${`.
+    let allow_brackets = bytes[val_start] == b'[';
+    let allow_braces = bytes[val_start] == b'$' && bytes.get(val_start + 1) == Some(&b'{');
     let mut val_end = val_start;
-    while val_end < bytes.len() && !is_header_token_terminator(bytes[val_end]) {
+    while val_end < bytes.len() {
+        let b = bytes[val_end];
+        if is_header_token_terminator(b)
+            && !(allow_brackets && b == b']')
+            && !(allow_braces && b == b'}')
+        {
+            break;
+        }
         val_end += 1;
     }
-    if val_end > val_start && input.is_char_boundary(val_end) {
-        Some((val_start, val_end))
-    } else {
-        None
+
+    let val = input.get(val_start..val_end)?;
+    if val.is_empty() || is_already_redacted_or_env_ref(val) {
+        return None;
     }
+    Some((val_start, val_end))
 }
 
 fn try_match_bare_bearer(input: &str, start: usize) -> Option<(usize, usize)> {
@@ -587,15 +648,13 @@ fn try_match_bare_bearer(input: &str, start: usize) -> Option<(usize, usize)> {
     if spaces == 0 || val_start >= bytes.len() {
         return None;
     }
-    if input
-        .get(val_start..)
-        .is_some_and(|s| s.starts_with("[REDACTED") || s.starts_with('$'))
-    {
-        return None;
-    }
 
+    let allow_brackets = bytes[val_start] == b'[';
+    let allow_braces = bytes[val_start] == b'$' && bytes.get(val_start + 1) == Some(&b'{');
     let mut val_end = val_start;
-    while val_end < bytes.len() && is_bearer_token_char(bytes[val_end]) {
+    while val_end < bytes.len()
+        && !is_bare_bearer_terminator(bytes[val_end], allow_brackets, allow_braces)
+    {
         val_end += 1;
     }
     let token = input.get(val_start..val_end)?;
@@ -684,11 +743,6 @@ fn key_has_sensitive_keyword(raw_key: &str) -> bool {
     SENSITIVE_KEY_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
-fn is_already_redacted_or_env_ref(val: &str) -> bool {
-    let trimmed = val.trim();
-    trimmed.is_empty() || trimmed.starts_with("[REDACTED") || trimmed.starts_with('$')
-}
-
 fn is_auth_scheme_redacted(val: &str) -> bool {
     let trimmed = val.trim();
     for prefix in [
@@ -700,8 +754,8 @@ fn is_auth_scheme_redacted(val: &str) -> bool {
                 .get(..prefix.len())
                 .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
         {
-            let rest = trimmed.get(prefix.len()..).unwrap_or("").trim_start();
-            if rest.starts_with("[REDACTED") || rest.starts_with('$') {
+            let rest = trimmed.get(prefix.len()..).unwrap_or("").trim();
+            if is_exact_redacted_sentinel(rest) || is_strict_env_var_ref(rest) {
                 return true;
             }
         }
@@ -712,6 +766,32 @@ fn is_auth_scheme_redacted(val: &str) -> bool {
 fn is_non_secret_sentinel(val: &str) -> bool {
     let lower = val.trim().to_ascii_lowercase();
     NON_SECRET_SENTINELS.contains(&lower.as_str())
+}
+
+/// Extract the next whitespace/header-delimited token starting at `start` (used to verify
+/// whether an unquoted `Bearer`/`Basic`/`Token` word is followed by an exact sentinel or env ref).
+fn next_exact_token(input: &str, mut start: usize) -> Option<&str> {
+    let bytes = input.as_bytes();
+    while start < bytes.len() && matches!(bytes[start], b' ' | b'\t') {
+        start += 1;
+    }
+    if start >= bytes.len() {
+        return None;
+    }
+    let allow_brackets = bytes[start] == b'[';
+    let allow_braces = bytes[start] == b'$' && bytes.get(start + 1) == Some(&b'{');
+    let mut end = start;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if is_header_token_terminator(b)
+            && !(allow_brackets && b == b']')
+            && !(allow_braces && b == b'}')
+        {
+            break;
+        }
+        end += 1;
+    }
+    input.get(start..end)
 }
 
 /// Parse a value starting at `val_start`, returning `(replace_start, replace_end, next_cursor)`.
@@ -749,45 +829,68 @@ fn scan_secret_value(
             cursor += 1;
         }
         let inner = input.get(inner_start..cursor)?;
+        let next = if closed { cursor + 1 } else { cursor };
         if is_already_redacted_or_env_ref(inner) || is_auth_scheme_redacted(inner) {
-            let next = if closed { cursor + 1 } else { cursor };
             return Some((next, next, next)); // sentinel no-op handled by caller
         }
-        let next = if closed { cursor + 1 } else { cursor };
         return Some((inner_start, cursor, next));
     }
 
     if !allow_dash_start && first == b'-' {
         return None;
     }
-    if is_unquoted_value_stop(first) {
-        return None;
+
+    // Handle values starting with `[REDACTED...` carefully so exact `[REDACTED]` stays
+    // untouched (idempotent), while prefix-bypass values like `password=[REDACTED]hunter2`
+    // are scanned to the full delimiter and completely redacted!
+    if first == b'[' {
+        if !input
+            .get(val_start..)
+            .is_some_and(|s| s.starts_with("[REDACTED"))
+        {
+            return None;
+        }
+        let mut cursor = val_start;
+        while cursor < bytes.len() {
+            let b = bytes[cursor];
+            if is_unquoted_value_stop(b) && !matches!(b, b'[' | b']') {
+                break;
+            }
+            cursor += 1;
+        }
+        let val = input.get(val_start..cursor)?;
+        if is_exact_redacted_sentinel(val) {
+            return Some((cursor, cursor, cursor));
+        }
+        return Some((val_start, cursor, cursor));
     }
 
-    // If value starts with `[REDACTED`, skip past the closing `]` so it stays untouched.
-    if input
-        .get(val_start..)
-        .is_some_and(|s| s.starts_with("[REDACTED"))
-    {
+    // Allow `${VAR}` (or `${...}trailing`) so valid braced env refs stay exempt while
+    // forged `${...}secret` values are scanned and redacted completely.
+    let allow_braces = first == b'$' && bytes.get(val_start + 1) == Some(&b'{');
+    if !allow_braces && is_unquoted_value_stop(first) {
         return None;
     }
 
     let mut cursor = val_start;
-    while cursor < bytes.len() && !is_unquoted_value_stop(bytes[cursor]) {
+    while cursor < bytes.len() {
+        let b = bytes[cursor];
+        if is_unquoted_value_stop(b) && !(allow_braces && matches!(b, b'{' | b'}')) {
+            break;
+        }
         cursor += 1;
     }
     let val = input.get(val_start..cursor)?;
     if is_already_redacted_or_env_ref(val) || is_non_secret_sentinel(val) {
         return None;
     }
-    // Avoid redacting `Authorization: Bearer [REDACTED]` where `Bearer` is the auth scheme.
+    // Avoid redacting `Authorization: Bearer [REDACTED]` (or `Bearer $VAR`) where `Bearer`
+    // is the auth scheme followed by an exact sentinel or strict env ref.
     if (val.eq_ignore_ascii_case("bearer")
         || val.eq_ignore_ascii_case("basic")
         || val.eq_ignore_ascii_case("token"))
-        && input
-            .get(cursor..)
-            .map(str::trim_start)
-            .is_some_and(|rest| rest.starts_with("[REDACTED") || rest.starts_with('$'))
+        && next_exact_token(input, cursor)
+            .is_some_and(|tok| is_exact_redacted_sentinel(tok) || is_strict_env_var_ref(tok))
     {
         return None;
     }
@@ -868,10 +971,7 @@ fn redact_assignments_and_flags(input: &str) -> Cow<'_, str> {
         };
 
         let mut key_end = key_start;
-        let key_limit = key_start
-            .saturating_add(MAX_KEY_NAME_BYTES)
-            .min(bytes.len());
-        while key_end < key_limit && is_key_char(bytes[key_end]) {
+        while key_end < bytes.len() && is_key_char(bytes[key_end]) {
             key_end += 1;
         }
 
@@ -969,8 +1069,7 @@ fn match_jwt(bytes: &[u8], start: usize) -> Option<usize> {
         return None;
     }
     let mut pos = start + 3;
-    let seg1_limit = start.saturating_add(3 + 2048).min(bytes.len());
-    while pos < seg1_limit && is_jwt_segment_char(bytes[pos]) {
+    while pos < bytes.len() && is_jwt_segment_char(bytes[pos]) {
         pos += 1;
     }
     if pos - (start + 3) < 6 || bytes.get(pos) != Some(&b'.') {
@@ -979,8 +1078,7 @@ fn match_jwt(bytes: &[u8], start: usize) -> Option<usize> {
     pos += 1;
 
     let seg2_start = pos;
-    let seg2_limit = seg2_start.saturating_add(4096).min(bytes.len());
-    while pos < seg2_limit && is_jwt_segment_char(bytes[pos]) {
+    while pos < bytes.len() && is_jwt_segment_char(bytes[pos]) {
         pos += 1;
     }
     if pos - seg2_start < 6 || bytes.get(pos) != Some(&b'.') {
@@ -989,8 +1087,7 @@ fn match_jwt(bytes: &[u8], start: usize) -> Option<usize> {
     pos += 1;
 
     let seg3_start = pos;
-    let seg3_limit = seg3_start.saturating_add(2048).min(bytes.len());
-    while pos < seg3_limit && is_jwt_segment_char(bytes[pos]) {
+    while pos < bytes.len() && is_jwt_segment_char(bytes[pos]) {
         pos += 1;
     }
     if pos - seg3_start < 6 {
@@ -1007,14 +1104,17 @@ fn match_prefixed_token(
     start: usize,
     prefix: &[u8],
     min_body: usize,
-    max_body: usize,
+    max_body: Option<usize>,
     allow_byte: fn(u8) -> bool,
 ) -> Option<usize> {
     if bytes.get(start..start.saturating_add(prefix.len())) != Some(prefix) {
         return None;
     }
     let body_start = start + prefix.len();
-    let limit = body_start.saturating_add(max_body).min(bytes.len());
+    let limit = match max_body {
+        Some(max) => body_start.saturating_add(max).min(bytes.len()),
+        None => bytes.len(),
+    };
     let mut end = body_start;
     while end < limit && allow_byte(bytes[end]) {
         end += 1;
@@ -1045,26 +1145,26 @@ fn is_aws_key_char(b: u8) -> bool {
 fn match_standalone_token(bytes: &[u8], start: usize) -> Option<usize> {
     match bytes.get(start).copied()? {
         b'e' => match_jwt(bytes, start),
-        b'g' => match_prefixed_token(bytes, start, b"github_pat_", 6, 255, is_alnum_underscore)
-            .or_else(|| match_prefixed_token(bytes, start, b"ghp_", 6, 255, is_alnum_underscore))
-            .or_else(|| match_prefixed_token(bytes, start, b"gho_", 6, 255, is_alnum_underscore))
-            .or_else(|| match_prefixed_token(bytes, start, b"ghu_", 6, 255, is_alnum_underscore))
-            .or_else(|| match_prefixed_token(bytes, start, b"ghs_", 6, 255, is_alnum_underscore))
-            .or_else(|| match_prefixed_token(bytes, start, b"ghr_", 6, 255, is_alnum_underscore))
-            .or_else(|| match_prefixed_token(bytes, start, b"glpat-", 10, 255, is_token_char)),
-        b's' => match_prefixed_token(bytes, start, b"sk-ant-", 8, 512, is_token_char)
-            .or_else(|| match_prefixed_token(bytes, start, b"sk-proj-", 8, 512, is_token_char))
-            .or_else(|| match_prefixed_token(bytes, start, b"sk_live_", 12, 512, is_token_char))
-            .or_else(|| match_prefixed_token(bytes, start, b"sk_test_", 12, 512, is_token_char))
-            .or_else(|| match_prefixed_token(bytes, start, b"sk-", 20, 512, is_token_char)),
-        b'A' => match_prefixed_token(bytes, start, b"AKIA", 16, 16, is_aws_key_char)
-            .or_else(|| match_prefixed_token(bytes, start, b"ASIA", 16, 16, is_aws_key_char))
-            .or_else(|| match_prefixed_token(bytes, start, b"AIza", 20, 64, is_token_char)),
-        b'x' => match_prefixed_token(bytes, start, b"xoxb-", 10, 255, is_alnum_dash)
-            .or_else(|| match_prefixed_token(bytes, start, b"xoxp-", 10, 255, is_alnum_dash))
-            .or_else(|| match_prefixed_token(bytes, start, b"xoxa-", 10, 255, is_alnum_dash))
-            .or_else(|| match_prefixed_token(bytes, start, b"xoxr-", 10, 255, is_alnum_dash))
-            .or_else(|| match_prefixed_token(bytes, start, b"xoxs-", 10, 255, is_alnum_dash)),
+        b'g' => match_prefixed_token(bytes, start, b"github_pat_", 6, None, is_alnum_underscore)
+            .or_else(|| match_prefixed_token(bytes, start, b"ghp_", 6, None, is_alnum_underscore))
+            .or_else(|| match_prefixed_token(bytes, start, b"gho_", 6, None, is_alnum_underscore))
+            .or_else(|| match_prefixed_token(bytes, start, b"ghu_", 6, None, is_alnum_underscore))
+            .or_else(|| match_prefixed_token(bytes, start, b"ghs_", 6, None, is_alnum_underscore))
+            .or_else(|| match_prefixed_token(bytes, start, b"ghr_", 6, None, is_alnum_underscore))
+            .or_else(|| match_prefixed_token(bytes, start, b"glpat-", 10, None, is_token_char)),
+        b's' => match_prefixed_token(bytes, start, b"sk-ant-", 8, None, is_token_char)
+            .or_else(|| match_prefixed_token(bytes, start, b"sk-proj-", 8, None, is_token_char))
+            .or_else(|| match_prefixed_token(bytes, start, b"sk_live_", 12, None, is_token_char))
+            .or_else(|| match_prefixed_token(bytes, start, b"sk_test_", 12, None, is_token_char))
+            .or_else(|| match_prefixed_token(bytes, start, b"sk-", 20, None, is_token_char)),
+        b'A' => match_prefixed_token(bytes, start, b"AKIA", 16, Some(16), is_aws_key_char)
+            .or_else(|| match_prefixed_token(bytes, start, b"ASIA", 16, Some(16), is_aws_key_char))
+            .or_else(|| match_prefixed_token(bytes, start, b"AIza", 20, None, is_token_char)),
+        b'x' => match_prefixed_token(bytes, start, b"xoxb-", 10, None, is_alnum_dash)
+            .or_else(|| match_prefixed_token(bytes, start, b"xoxp-", 10, None, is_alnum_dash))
+            .or_else(|| match_prefixed_token(bytes, start, b"xoxa-", 10, None, is_alnum_dash))
+            .or_else(|| match_prefixed_token(bytes, start, b"xoxr-", 10, None, is_alnum_dash))
+            .or_else(|| match_prefixed_token(bytes, start, b"xoxs-", 10, None, is_alnum_dash)),
         _ => None,
     }
 }

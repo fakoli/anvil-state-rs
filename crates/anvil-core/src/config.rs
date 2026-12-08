@@ -35,7 +35,7 @@ use serde_saphyr::{DuplicateKeyPolicy, MergeKeyPolicy, NonFiniteFloatPolicy, Opt
 
 use crate::error::{ConfigError, YamlReferenceKind};
 use crate::ids::ProjectId;
-use crate::models::EvidenceGatePolicy;
+use crate::models::{DelegatedApprovalPolicy, EvidenceGatePolicy, MIN_DELEGATED_REVIEW_RECEIPTS};
 use crate::redact::{contains_secret_literal, redact_text};
 
 /// Hard maximum size in bytes for a single YAML configuration file (`128 KiB`).
@@ -86,9 +86,6 @@ pub const DEFAULT_REVIEW_TIER_MAX_MIN: u8 = 4;
 /// Default confirmed risk ceiling eligible for the `light` review tier (`1..=5`).
 pub const DEFAULT_REVIEW_TIER_LIGHT_RISK_MAX: u8 = 2;
 
-/// Default minimum distinct-angle independent reviewer receipts for delegated approval.
-pub const DEFAULT_DELEGATED_REVIEW_MIN_REVIEWERS: u8 = 3;
-
 const MAX_SYMLINK_HOPS: usize = 40;
 const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_READ_CAPACITY_CAP: usize = 8 * 1024;
@@ -107,6 +104,19 @@ const GIT_REDIRECTING_ENV: &[&str] = &[
     "GIT_GLOB_PATHSPECS",
     "GIT_NOGLOB_PATHSPECS",
     "GIT_ICASE_PATHSPECS",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_EXEC_PATH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_TEMPLATE_DIR",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "GIT_PAGER",
+    "GIT_DIFF_OPTS",
 ];
 
 /// Resource limits enforced at both the YAML event layer and Serde deserializer.
@@ -175,6 +185,49 @@ pub enum MergeCheckMode {
     Strict,
 }
 
+/// Partial overlay for [`DelegatedApprovalPolicy`] enabling field-level merges.
+///
+/// Fail-closed default: `enabled = false`, `min_independent_reviews = 3` (`A005`/`OQ003`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegatedApprovalPolicyLayer {
+    /// Override whether delegated multi-review task acceptance is enabled.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Override minimum distinct-angle independent reviewer receipts (`3..=10`).
+    #[serde(default)]
+    pub min_independent_reviews: Option<u32>,
+}
+
+impl DelegatedApprovalPolicyLayer {
+    /// Apply `higher` over `self`, preserving unset fields from `self`.
+    #[must_use]
+    pub const fn merge_over(self, higher: Self) -> Self {
+        Self {
+            enabled: match higher.enabled {
+                Some(v) => Some(v),
+                None => self.enabled,
+            },
+            min_independent_reviews: match higher.min_independent_reviews {
+                Some(v) => Some(v),
+                None => self.min_independent_reviews,
+            },
+        }
+    }
+
+    /// Resolve against fail-closed [`DelegatedApprovalPolicy::default()`].
+    #[must_use]
+    pub fn resolve(self) -> DelegatedApprovalPolicy {
+        let base = DelegatedApprovalPolicy::default();
+        DelegatedApprovalPolicy {
+            enabled: self.enabled.unwrap_or(base.enabled),
+            min_independent_reviews: self
+                .min_independent_reviews
+                .unwrap_or(base.min_independent_reviews),
+        }
+    }
+}
+
 /// Partial overlay for [`EvidenceGatePolicy`] enabling field-level layer merges.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -188,12 +241,21 @@ pub struct EvidenceGatePolicyLayer {
     /// Override `forbid_self_review`.
     #[serde(default)]
     pub forbid_self_review: Option<bool>,
+    /// Override opt-in delegated multi-review approval policy.
+    #[serde(default)]
+    pub delegated_approval: Option<DelegatedApprovalPolicyLayer>,
 }
 
 impl EvidenceGatePolicyLayer {
     /// Apply `higher` over `self`, preserving unset fields from `self`.
     #[must_use]
     pub const fn merge_over(self, higher: Self) -> Self {
+        let delegated_approval = match (self.delegated_approval, higher.delegated_approval) {
+            (Some(lo), Some(hi)) => Some(lo.merge_over(hi)),
+            (None, Some(hi)) => Some(hi),
+            (Some(lo), None) => Some(lo),
+            (None, None) => None,
+        };
         Self {
             strict_evidence_gate: match higher.strict_evidence_gate {
                 Some(v) => Some(v),
@@ -207,6 +269,7 @@ impl EvidenceGatePolicyLayer {
                 Some(v) => Some(v),
                 None => self.forbid_self_review,
             },
+            delegated_approval,
         }
     }
 
@@ -222,6 +285,10 @@ impl EvidenceGatePolicyLayer {
                 .require_independent_verification
                 .unwrap_or(base.require_independent_verification),
             forbid_self_review: self.forbid_self_review.unwrap_or(base.forbid_self_review),
+            delegated_approval: self
+                .delegated_approval
+                .map(DelegatedApprovalPolicyLayer::resolve)
+                .unwrap_or(base.delegated_approval),
         }
     }
 }
@@ -291,9 +358,6 @@ pub struct ConfigLayer {
     /// Maximum confirmed risk score (`1..=5`) eligible for `light` review tier.
     #[serde(default)]
     pub review_tier_light_risk_max: Option<u8>,
-    /// Minimum distinct-angle reviewer receipts for delegated approval (`3..=10`).
-    #[serde(default)]
-    pub delegated_review_min_reviewers: Option<u8>,
 
     // --- Operator-only security, credential, key-storage, and execution paths ---
     // Refused when present in any git-tracked / repository-controlled config file.
@@ -369,6 +433,16 @@ impl ConfigLayer {
             if gate.forbid_self_review == Some(false) {
                 keys.push("evidence_gate.forbid_self_review".to_owned());
             }
+            if let Some(delegated) = gate.delegated_approval {
+                if delegated.enabled == Some(true) {
+                    keys.push("evidence_gate.delegated_approval.enabled".to_owned());
+                }
+                if delegated.min_independent_reviews.is_some() {
+                    keys.push(
+                        "evidence_gate.delegated_approval.min_independent_reviews".to_owned(),
+                    );
+                }
+            }
         }
         keys.sort();
         keys
@@ -418,9 +492,6 @@ impl ConfigLayer {
             review_tier_light_risk_max: higher
                 .review_tier_light_risk_max
                 .or(self.review_tier_light_risk_max),
-            delegated_review_min_reviewers: higher
-                .delegated_review_min_reviewers
-                .or(self.delegated_review_min_reviewers),
             keys_dir: higher.keys_dir.clone().or_else(|| self.keys_dir.clone()),
             trust_list_path: higher
                 .trust_list_path
@@ -497,8 +568,6 @@ pub struct AnvilConfig {
     pub review_tier_max_min: u8,
     /// Confirmed risk ceiling (`1..=5`) eligible for `light` review tier.
     pub review_tier_light_risk_max: u8,
-    /// Minimum distinct-angle reviewer receipts for delegated approval (`3..=10`).
-    pub delegated_review_min_reviewers: u8,
 
     /// Operator-only signing keys directory override.
     pub keys_dir: Option<PathBuf>,
@@ -541,7 +610,6 @@ impl Default for AnvilConfig {
             fast_lane_blast_radius_max: DEFAULT_FAST_LANE_BLAST_RADIUS_MAX,
             review_tier_max_min: DEFAULT_REVIEW_TIER_MAX_MIN,
             review_tier_light_risk_max: DEFAULT_REVIEW_TIER_LIGHT_RISK_MAX,
-            delegated_review_min_reviewers: DEFAULT_DELEGATED_REVIEW_MIN_REVIEWERS,
             keys_dir: None,
             trust_list_path: None,
             credentials_path: None,
@@ -628,10 +696,15 @@ impl AnvilConfig {
             "review_tier_light_risk_max",
             self.review_tier_light_risk_max,
         )?;
-        if !(3..=10).contains(&self.delegated_review_min_reviewers) {
+        if !(MIN_DELEGATED_REVIEW_RECEIPTS..=10).contains(
+            &self
+                .evidence_gate
+                .delegated_approval
+                .min_independent_reviews,
+        ) {
             return Err(ConfigError::InvalidValue {
-                field: "delegated_review_min_reviewers",
-                reason: "must be between 3 and 10".to_owned(),
+                field: "evidence_gate.delegated_approval.min_independent_reviews",
+                reason: format!("must be between {MIN_DELEGATED_REVIEW_RECEIPTS} and 10"),
             });
         }
 
@@ -855,7 +928,7 @@ pub fn validate_yaml_events(yaml: &str, limits: YamlLimits) -> Result<(), Config
             && !tag.is_yaml_core_schema()
         {
             return Err(ConfigError::UnsupportedYamlTag {
-                tag: tag.original(),
+                tag: redact_text(&tag.original()),
                 line,
                 column,
             });
@@ -1255,9 +1328,6 @@ pub fn merge_config_layers(
         review_tier_light_risk_max: merged
             .review_tier_light_risk_max
             .unwrap_or(defaults.review_tier_light_risk_max),
-        delegated_review_min_reviewers: merged
-            .delegated_review_min_reviewers
-            .unwrap_or(defaults.delegated_review_min_reviewers),
         keys_dir: merged.keys_dir,
         trust_list_path: merged.trust_list_path,
         credentials_path: merged.credentials_path,
@@ -1543,14 +1613,36 @@ fn sanitized_git_command(cwd: &Path) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("LC_ALL", "C");
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
     for var in GIT_REDIRECTING_ENV {
         cmd.env_remove(var);
     }
     cmd
 }
 
+fn terminate_probe_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{}", child.id());
+        let _ = Command::new("kill")
+            .args(["-s", "KILL", "--", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
 fn run_command_bounded(mut cmd: Command, timeout: Duration) -> Option<(i32, Vec<u8>, Vec<u8>)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
     let mut child = cmd.spawn().ok()?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -1564,14 +1656,14 @@ fn run_command_bounded(mut cmd: Command, timeout: Duration) -> Option<(i32, Vec<
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
+                    terminate_probe_process_tree(&mut child);
                     let _ = child.wait();
                     break None;
                 }
                 thread::sleep(Duration::from_millis(5));
             }
             Err(_) => {
-                let _ = child.kill();
+                terminate_probe_process_tree(&mut child);
                 let _ = child.wait();
                 break None;
             }

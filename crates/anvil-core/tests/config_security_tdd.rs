@@ -8,13 +8,14 @@ mod config_security {
     use std::time::{Duration, Instant};
 
     use anvil_core::{
-        AnvilConfig, ConfigError, ConfigLayer, ConfigLoadOptions, EvidenceGatePolicy,
-        EvidenceGatePolicyLayer, GitProvenanceChecker, MAX_CONFIG_BYTES, MAX_YAML_NESTING_DEPTH,
-        MergeCheckMode, ProjectId, REDACTED, REDACTED_DEPTH_LIMIT, RepoProvenanceChecker,
-        StateLayout, WorktreeIsolation, YamlLimits, YamlReferenceKind, contains_secret_literal,
-        is_sensitive_key, load_config, load_config_layer_from_path, load_config_layer_from_str,
-        load_config_with_checker, merge_config_layers, parse_bounded_yaml,
-        parse_bounded_yaml_default, read_bounded_utf8_file, redact_json_value,
+        AnvilConfig, ConfigError, ConfigLayer, ConfigLoadOptions, DelegatedApprovalPolicy,
+        DelegatedApprovalPolicyLayer, EvidenceGatePolicy, EvidenceGatePolicyLayer,
+        GitProvenanceChecker, MAX_CONFIG_BYTES, MAX_YAML_NESTING_DEPTH,
+        MIN_DELEGATED_REVIEW_RECEIPTS, MergeCheckMode, ProjectId, REDACTED, REDACTED_DEPTH_LIMIT,
+        RepoProvenanceChecker, StateLayout, WorktreeIsolation, YamlLimits, YamlReferenceKind,
+        contains_secret_literal, is_sensitive_key, load_config, load_config_layer_from_path,
+        load_config_layer_from_str, load_config_with_checker, merge_config_layers,
+        parse_bounded_yaml, parse_bounded_yaml_default, read_bounded_utf8_file, redact_json_value,
         redact_json_value_with_max_depth, redact_text, redact_text_cow, resolve_global_config_path,
         validate_yaml_events,
     };
@@ -458,7 +459,7 @@ capture_evidence: !!bool true
             }
         }
 
-        // Parse errors must NOT leak secrets embedded in malformed config values
+        // Parse errors and unsupported-tag diagnostics must NOT leak embedded secrets
         let secret = "ghp_superSecretTokenValue9876543210";
         let bad_yaml_with_secret = format!("default_lease_secs: {secret}\n");
         let err =
@@ -467,6 +468,13 @@ capture_evidence: !!bool true
         assert!(
             !msg.contains(secret),
             "config parse error must never leak raw secrets: {msg}"
+        );
+        let tagged_secret = format!("project_name: !{secret} value\n");
+        let err = load_config_layer_from_str(&tagged_secret, YamlLimits::default()).unwrap_err();
+        assert!(matches!(err, ConfigError::UnsupportedYamlTag { .. }));
+        assert!(
+            !err.to_string().contains(secret),
+            "unsupported tag error must never leak raw secrets: {err}"
         );
     }
 
@@ -507,6 +515,9 @@ api_key_env: ANVIL_GLOBAL_KEY
 evidence_gate:
   strict_evidence_gate: true
   require_independent_verification: false
+  delegated_approval:
+    enabled: true
+    min_independent_reviews: 4
 "#,
         )
         .unwrap();
@@ -552,19 +563,22 @@ evidence_gate:
         assert_eq!(cfg.keys_dir, Some(PathBuf::from("/operator/global/keys")));
         assert_eq!(cfg.api_key_env.as_deref(), Some("ANVIL_GLOBAL_KEY"));
         assert_eq!(cfg.state_layout, StateLayout::Home); // default
-        assert_eq!(cfg.delegated_review_min_reviewers, 3); // default
 
-        // Field-level evidence_gate merge preserved global's false while applying project's true
+        // Field-level evidence_gate + delegated_approval merge preserved global values while applying project's true
         assert_eq!(
             cfg.evidence_gate,
             EvidenceGatePolicy {
                 strict_evidence_gate: true,
                 require_independent_verification: false,
                 forbid_self_review: true,
+                delegated_approval: DelegatedApprovalPolicy {
+                    enabled: true,
+                    min_independent_reviews: 4,
+                },
             }
         );
 
-        // Empty/comment-only config resolves cleanly to strict defaults
+        // Empty/comment-only config resolves cleanly to strict defaults (delegated_approval disabled, N >= 3)
         let empty_file = dir.path().join("empty.yaml");
         fs::write(&empty_file, "# comment only\n\n").unwrap();
         let default_cfg = load_config(&ConfigLoadOptions {
@@ -579,6 +593,14 @@ evidence_gate:
         assert!(default_cfg.evidence_gate.strict_evidence_gate);
         assert!(default_cfg.evidence_gate.require_independent_verification);
         assert!(default_cfg.evidence_gate.forbid_self_review);
+        assert!(!default_cfg.evidence_gate.delegated_approval.enabled);
+        assert_eq!(
+            default_cfg
+                .evidence_gate
+                .delegated_approval
+                .min_independent_reviews,
+            MIN_DELEGATED_REVIEW_RECEIPTS
+        );
 
         // Missing required project config returns FileNotFound
         let err = load_config(&ConfigLoadOptions {
@@ -660,9 +682,15 @@ evidence_gate:
             }
         ));
 
-        // `delegated_review_min_reviewers` below 3 must be refused
+        // `evidence_gate.delegated_approval.min_independent_reviews` below 3 must be refused
         let low_reviewers = ConfigLayer {
-            delegated_review_min_reviewers: Some(2),
+            evidence_gate: Some(EvidenceGatePolicyLayer {
+                delegated_approval: Some(DelegatedApprovalPolicyLayer {
+                    enabled: Some(true),
+                    min_independent_reviews: Some(2),
+                }),
+                ..EvidenceGatePolicyLayer::default()
+            }),
             ..ConfigLayer::default()
         };
         let err = merge_config_layers(
@@ -674,7 +702,7 @@ evidence_gate:
         assert!(matches!(
             err,
             ConfigError::InvalidValue {
-                field: "delegated_review_min_reviewers",
+                field: "evidence_gate.delegated_approval.min_independent_reviews",
                 ..
             }
         ));
@@ -733,6 +761,14 @@ evidence_gate:
                 "evidence_gate.forbid_self_review",
                 "evidence_gate:\n  forbid_self_review: false\n",
             ),
+            (
+                "evidence_gate.delegated_approval.enabled",
+                "evidence_gate:\n  delegated_approval:\n    enabled: true\n",
+            ),
+            (
+                "evidence_gate.delegated_approval.min_independent_reviews",
+                "evidence_gate:\n  delegated_approval:\n    min_independent_reviews: 3\n",
+            ),
         ];
 
         // Commit the config file so git tracks it
@@ -740,10 +776,10 @@ evidence_gate:
         run_git(repo.path(), &["add", ".anvil/config.yaml"]);
         run_git(repo.path(), &["commit", "-q", "-m", "track config"]);
 
-        // Safe non-sensitive keys + restrictive `llm_allow_api: false` MUST succeed
+        // Safe non-sensitive keys + restrictive settings (`llm_allow_api: false`, `delegated_approval.enabled: false`) MUST succeed
         fs::write(
             &tracked_cfg,
-            "default_lease_secs: 3600\nllm_allow_api: false\nevidence_gate:\n  strict_evidence_gate: true\n",
+            "default_lease_secs: 3600\nllm_allow_api: false\nevidence_gate:\n  strict_evidence_gate: true\n  delegated_approval:\n    enabled: false\n",
         )
         .unwrap();
         let safe_cfg = load_config(&ConfigLoadOptions {
@@ -1152,6 +1188,9 @@ evidence_gate:
             "tests/test_token.py::test_x passed",
             "if token == expected_token { ok }",
             "export OPENAI_API_KEY=$OPENAI_API_KEY",
+            "export OPENAI_API_KEY=${OPENAI_API_KEY}",
+            "Authorization: Bearer $API_TOKEN",
+            "Authorization: Bearer ${API_TOKEN}",
             "api_key: null",
             "token: true",
             "Authorization: Bearer [REDACTED]",
@@ -1164,6 +1203,64 @@ evidence_gate:
                 "clean input should stay untouched: `{clean}`"
             );
         }
+
+        // Prefix-bypass hardening: `$`-prefixed passwords/hashes and `[REDACTED`-prefixed secrets MUST NOT bypass!
+        let bypass_cases = [
+            (
+                "password=$2b$12$LQv3c1yqBWVHxkd0LHAkCO",
+                "password=[REDACTED]",
+            ),
+            ("password=\"$up3rS3cr3t!\"", "password=\"[REDACTED]\""),
+            ("Bearer $tok1234", "Bearer [REDACTED]"),
+            (
+                "Authorization: Bearer $2b$12$secretHash",
+                "Authorization: Bearer [REDACTED]",
+            ),
+            (
+                "Authorization: Bearer [REDACTED]leaked",
+                "Authorization: Bearer [REDACTED]",
+            ),
+            (
+                r#"{"Authorization": "Bearer [REDACTED]leaked"}"#,
+                r#"{"Authorization": "Bearer [REDACTED]"}"#,
+            ),
+            ("Bearer [REDACTED]leaked", "Bearer [REDACTED]"),
+            (
+                "https://[REDACTED]admin:hunter2@example.test/db",
+                "https://[REDACTED]@example.test/db",
+            ),
+            ("password=[REDACTED]hunter2", "password=[REDACTED]"),
+            ("password=\"[REDACTED]hunter2\"", "password=\"[REDACTED]\""),
+            ("API_KEY=${not_valid}secret", "API_KEY=[REDACTED]"),
+        ];
+        for (raw, expected) in bypass_cases {
+            let out = redact_text(raw);
+            assert_eq!(out, expected, "bypass regression failed for `{raw}`");
+            assert!(
+                contains_secret_literal(raw),
+                "contains_secret_literal must detect bypass input `{raw}`"
+            );
+            assert_eq!(redact_text(&out), out, "idempotency failed for `{raw}`");
+        }
+
+        // Oversized variable-length provider tokens (>512 B) & large JWTs (>4 KiB payload) MUST NOT leak
+        let oversized_sk = format!("sk-proj-{}", "a".repeat(1_024));
+        let oversized_ghp = format!("ghp_{}", "B".repeat(512));
+        let oversized_pat = format!("github_pat_{}", "c".repeat(512));
+        let oversized_aiza = format!("AIza{}", "d".repeat(128));
+        let oversized_jwt = format!("eyJhbGciOiJIUzI1NiJ9.{}.sig1234567890", "e".repeat(6_000));
+        for big_tok in [
+            oversized_sk,
+            oversized_ghp,
+            oversized_pat,
+            oversized_aiza,
+            oversized_jwt,
+        ] {
+            let line = format!("value {big_tok} end");
+            let out = redact_text(&line);
+            assert_eq!(out, "value [REDACTED] end");
+            assert!(contains_secret_literal(&big_tok));
+        }
     }
 
     #[test]
@@ -1173,19 +1270,43 @@ evidence_gate:
         assert!(is_sensitive_key("client-secret"));
         assert!(is_sensitive_key("Authorization"));
         assert!(!is_sensitive_key("project_name"));
+        // >128-byte keys ending in sensitive suffixes MUST NOT fail open
+        let long_api_key = format!("{}_api_key", "a".repeat(200));
+        let long_secret_key = format!("{}-secret", "b".repeat(200));
+        assert!(is_sensitive_key(&long_api_key));
+        assert!(is_sensitive_key(&long_secret_key));
 
-        let input = json!({
-            "project": "anvil-state-rs",
-            "api_key": "raw-short-secret",
-            "api_keys": ["raw-key-1", "$ENV_KEY_2", "[REDACTED]"],
-            "client-secret": "another-secret",
-            "env_ref_token": "$MY_TOKEN",
-            "already_secret": "[REDACTED]",
-            "nested": {
+        let mut map = serde_json::Map::new();
+        map.insert("project".to_owned(), json!("anvil-state-rs"));
+        map.insert("api_key".to_owned(), json!("raw-short-secret"));
+        map.insert(
+            "api_keys".to_owned(),
+            json!(["raw-key-1", "$ENV_KEY_2", "[REDACTED]"]),
+        );
+        map.insert("client-secret".to_owned(), json!("[REDACTED]leaked-suffix"));
+        map.insert("password".to_owned(), json!(123_456));
+        map.insert("bcrypt_secret".to_owned(), json!("$2b$12$hashvalue"));
+        map.insert(long_api_key.clone(), json!("long-key-secret"));
+        map.insert("env_ref_token".to_owned(), json!("$MY_TOKEN"));
+        map.insert("already_secret".to_owned(), json!("[REDACTED]"));
+        map.insert(
+            "credentials".to_owned(),
+            json!({
+                "user": "alice",
+                "pass": "hunter2",
+                "pin": 9999,
+                "env": "${DB_PASS}",
+                "enabled": true
+            }),
+        );
+        map.insert(
+            "nested".to_owned(),
+            json!({
                 "url": "https://alice:hunter2@example.test/db",
                 "note": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig123456"
-            }
-        });
+            }),
+        );
+        let input = Value::Object(map);
         let redacted = redact_json_value(&input);
         assert_eq!(redacted["project"], "anvil-state-rs");
         assert_eq!(redacted["api_key"], REDACTED);
@@ -1194,8 +1315,16 @@ evidence_gate:
             json!([REDACTED, "$ENV_KEY_2", REDACTED])
         );
         assert_eq!(redacted["client-secret"], REDACTED);
+        assert_eq!(redacted["password"], REDACTED);
+        assert_eq!(redacted["bcrypt_secret"], REDACTED);
+        assert_eq!(redacted[&long_api_key], REDACTED);
         assert_eq!(redacted["env_ref_token"], "$MY_TOKEN");
         assert_eq!(redacted["already_secret"], REDACTED);
+        assert_eq!(redacted["credentials"]["user"], REDACTED);
+        assert_eq!(redacted["credentials"]["pass"], REDACTED);
+        assert_eq!(redacted["credentials"]["pin"], REDACTED);
+        assert_eq!(redacted["credentials"]["env"], "${DB_PASS}");
+        assert_eq!(redacted["credentials"]["enabled"], true);
         assert_eq!(
             redacted["nested"]["url"],
             "https://[REDACTED]@example.test/db"
