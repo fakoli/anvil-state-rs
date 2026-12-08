@@ -1,0 +1,575 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Preflight Quality, Audit & Version Parity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run cargo audit
+        run: cargo audit
+
+      - name: Enforce dependency and feature policies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tree_serde="$(cargo tree --locked --workspace -e features -i serde_json --prefix none)"
+          if printf '%s\n' "$tree_serde" | grep -Fxq 'serde_json feature "preserve_order"'; then
+            echo "ERROR: serde_json/preserve_order is active in the workspace dependency graph:" >&2
+            printf '%s\n' "$tree_serde" >&2
+            exit 1
+          fi
+
+          tree_all="$(cargo tree --locked --workspace --prefix none --format '{p}')"
+          crates_all="$(printf '%s\n' "$tree_all" | awk '{print $1}' | sort -u)"
+          banned_yaml_re='^(serde[-_]yaml|serde[-_]yml|serde[-_]yaml[-_]ng|serde[-_]norway|yaml[-_]serde|unsafe[-_]libyaml)$'
+          if printf '%s\n' "$crates_all" | grep -Eq "$banned_yaml_re"; then
+            echo "ERROR: banned YAML crate detected in workspace dependency tree:" >&2
+            printf '%s\n' "$crates_all" | grep -E "$banned_yaml_re" >&2
+            exit 1
+          fi
+
+          tree_cli="$(cargo tree --locked -p anvil-cli --prefix none --format '{p}')"
+          crates_cli="$(printf '%s\n' "$tree_cli" | awk '{print $1}' | sort -u)"
+          if printf '%s\n' "$crates_cli" | grep -Eq '^(reqwest|oauth2)$'; then
+            echo "ERROR: forbidden network/OAuth crate detected in anvil-cli dependency tree:" >&2
+            printf '%s\n' "$crates_cli" | grep -E '^(reqwest|oauth2)$' >&2
+            exit 1
+          fi
+
+      - name: Verify packaging metadata and release tag version parity
+        shell: bash
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import tomllib
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+
+          ws_version = cargo["workspace"]["package"]["version"]
+          project = pyproject["project"]
+          maturin = pyproject["tool"]["maturin"]
+
+          assert pyproject["build-system"]["build-backend"] == "maturin"
+          assert project["name"] == "anvil-state-rs"
+          assert project["version"] == ws_version, (project["version"], ws_version)
+          assert project["dependencies"] == []
+          assert maturin["bindings"] == "bin"
+          assert maturin["manifest-path"] == "crates/anvil-cli/Cargo.toml"
+          assert maturin["locked"] is True
+          assert maturin["strip"] is True
+
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+          git_ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if event_name == "push" and git_ref.startswith("refs/tags/v"):
+              expected_tag = f"v{ws_version}"
+              assert ref_name == expected_tag, (
+                  f"Release tag {ref_name!r} does not match Cargo.toml/pyproject.toml version {expected_tag!r}"
+              )
+          print(f"Preflight version parity passed (version={ws_version}, ref={ref_name})")
+          PY
+
+  wheels:
+    name: Build py3-none-* Wheel (${{ matrix.target }})
+    needs: [preflight]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            manylinux: auto
+            native_smoke: "true"
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            manylinux: auto
+            native_smoke: "true"
+          - os: macos-14
+            target: aarch64-apple-darwin
+            manylinux: ""
+            native_smoke: "true"
+          - os: macos-14
+            target: x86_64-apple-darwin
+            manylinux: ""
+            native_smoke: "false"
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            manylinux: ""
+            native_smoke: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build maturin bindings = "bin" wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --locked --out dist
+          manylinux: ${{ matrix.manylinux }}
+
+      - name: Set up Python for wheel smoke test
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify py3-none-* wheel contract and smoke-test anvil-rs
+        shell: bash
+        env:
+          NATIVE_SMOKE: ${{ matrix.native_smoke }}
+          PYTHON_BIN: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          "$PYTHON_BIN" - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+          import venv
+          import zipfile
+
+          wheels = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected exactly 1 wheel in dist/, found {wheels}"
+          wheel = wheels[0]
+          assert wheel.name.startswith("anvil_state_rs-"), f"Unexpected wheel prefix: {wheel.name}"
+          assert "-py3-none-" in wheel.name, f"Wheel must carry py3-none-* tag, got: {wheel.name}"
+
+          with zipfile.ZipFile(wheel) as zf:
+              names = zf.namelist()
+          script_entries = [
+              n for n in names
+              if ".data/scripts/anvil-rs" in n or n.endswith(".data/scripts/anvil-rs.exe")
+          ]
+          assert script_entries, f"Wheel {wheel.name} is missing anvil-rs console binary script: {names}"
+          print(f"Verified wheel contract: {wheel.name} -> {script_entries}")
+
+          if os.environ.get("NATIVE_SMOKE") == "true":
+              with tempfile.TemporaryDirectory() as tmpdir:
+                  venv_dir = pathlib.Path(tmpdir) / "venv"
+                  venv.create(venv_dir, with_pip=True)
+                  bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+                  pip_exe = bin_dir / ("pip.exe" if os.name == "nt" else "pip")
+                  anvil_exe = bin_dir / ("anvil-rs.exe" if os.name == "nt" else "anvil-rs")
+                  subprocess.run(
+                      [str(pip_exe), "install", "--no-deps", "--no-index", str(wheel)],
+                      check=True,
+                  )
+                  res = subprocess.run(
+                      [str(anvil_exe), "--version"],
+                      check=True,
+                      capture_output=True,
+                      text=True,
+                  )
+                  assert res.stdout.strip().startswith("anvil-rs "), res.stdout
+                  print(f"Wheel binary smoke passed: {res.stdout.strip()}")
+          PY
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  binaries:
+    name: Build Native Binary (${{ matrix.target }})
+    needs: [preflight]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin_ext: ""
+            native_smoke: "true"
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            bin_ext: ""
+            native_smoke: "true"
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin_ext: ""
+            native_smoke: "true"
+          - os: macos-14
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            bin_ext: ""
+            native_smoke: "false"
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin_ext: ".exe"
+            native_smoke: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "$TARGET_TRIPLE" -p anvil-cli
+
+      - name: Smoke-test native binary
+        if: matrix.native_smoke == 'true'
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          BIN_EXT: ${{ matrix.bin_ext }}
+        run: |
+          set -euo pipefail
+          "target/$TARGET_TRIPLE/release/anvil-rs$BIN_EXT" --version
+
+      - name: macOS Developer ID codesign and notarization readiness hook
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          ANVIL_REQUIRE_SIGNING: ${{ vars.ANVIL_REQUIRE_SIGNING }}
+          APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_DEVELOPER_ID_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_API_KEY_P8: ${{ secrets.APPLE_NOTARY_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          BIN_PATH="target/$TARGET_TRIPLE/release/anvil-rs"
+          has_any=0
+          for v in "$APPLE_DEVELOPER_ID_CERT_P12" "$APPLE_DEVELOPER_ID_CERT_PASSWORD" "$APPLE_DEVELOPER_ID_IDENTITY"; do
+            if [ -n "$v" ]; then has_any=1; fi
+          done
+          if [ "$has_any" -eq 0 ]; then
+            if [ "$ANVIL_REQUIRE_SIGNING" = "true" ] || [ "$ANVIL_REQUIRE_SIGNING" = "1" ]; then
+              echo "ERROR: ANVIL_REQUIRE_SIGNING is enabled but macOS Developer ID signing secrets are absent." >&2
+              exit 1
+            fi
+            echo "[signing-hook] macOS Developer ID credentials not configured; continuing unsigned (set vars.ANVIL_REQUIRE_SIGNING=true to enforce)."
+            exit 0
+          fi
+
+          if [ -z "$APPLE_DEVELOPER_ID_CERT_P12" ] || [ -z "$APPLE_DEVELOPER_ID_CERT_PASSWORD" ] || [ -z "$APPLE_DEVELOPER_ID_IDENTITY" ]; then
+            echo "ERROR: partial macOS Developer ID signing configuration detected; aborting fail-closed." >&2
+            exit 1
+          fi
+
+          umask 077
+          WORK_DIR="$(mktemp -d)"
+          KEYCHAIN_PATH="$WORK_DIR/signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          cleanup() {
+            security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+            rm -rf "$WORK_DIR"
+          }
+          trap cleanup EXIT
+
+          printf '%s' "$APPLE_DEVELOPER_ID_CERT_P12" | base64 --decode > "$WORK_DIR/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 1800 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$WORK_DIR/cert.p12" -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$APPLE_DEVELOPER_ID_IDENTITY" "$BIN_PATH"
+          codesign --verify --strict --verbose=2 "$BIN_PATH"
+
+          if [ -n "$APPLE_NOTARY_KEY_ID" ] || [ -n "$APPLE_NOTARY_ISSUER_ID" ] || [ -n "$APPLE_NOTARY_API_KEY_P8" ]; then
+            if [ -z "$APPLE_NOTARY_KEY_ID" ] || [ -z "$APPLE_NOTARY_ISSUER_ID" ] || [ -z "$APPLE_NOTARY_API_KEY_P8" ]; then
+              echo "ERROR: partial macOS notarytool credentials detected; aborting fail-closed." >&2
+              exit 1
+            fi
+            printf '%s' "$APPLE_NOTARY_API_KEY_P8" | base64 --decode > "$WORK_DIR/notary.p8"
+            ditto -c -k --keepParent "$BIN_PATH" "$WORK_DIR/anvil-rs-notarize.zip"
+            xcrun notarytool submit "$WORK_DIR/anvil-rs-notarize.zip" \
+              --key "$WORK_DIR/notary.p8" \
+              --key-id "$APPLE_NOTARY_KEY_ID" \
+              --issuer "$APPLE_NOTARY_ISSUER_ID" \
+              --wait
+          elif [ "$ANVIL_REQUIRE_SIGNING" = "true" ] || [ "$ANVIL_REQUIRE_SIGNING" = "1" ]; then
+            echo "ERROR: ANVIL_REQUIRE_SIGNING is enabled but macOS notarytool secrets are absent." >&2
+            exit 1
+          fi
+
+      - name: Windows Authenticode and Artifact Signing readiness hook
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          ANVIL_REQUIRE_SIGNING: ${{ vars.ANVIL_REQUIRE_SIGNING }}
+          WINDOWS_SIGNING_ENDPOINT: ${{ secrets.WINDOWS_SIGNING_ENDPOINT }}
+          WINDOWS_SIGNING_ACCOUNT: ${{ secrets.WINDOWS_SIGNING_ACCOUNT }}
+          WINDOWS_SIGNING_CERT_PROFILE: ${{ secrets.WINDOWS_SIGNING_CERT_PROFILE }}
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          BIN_PATH="target/$TARGET_TRIPLE/release/anvil-rs.exe"
+
+          has_pfx=0
+          if [ -n "$WINDOWS_CERT_PFX_B64" ] || [ -n "$WINDOWS_CERT_PASSWORD" ]; then
+            has_pfx=1
+          fi
+          has_azure=0
+          if [ -n "$WINDOWS_SIGNING_ENDPOINT" ] || [ -n "$WINDOWS_SIGNING_ACCOUNT" ] || [ -n "$WINDOWS_SIGNING_CERT_PROFILE" ]; then
+            has_azure=1
+          fi
+
+          if [ "$has_pfx" -eq 0 ] && [ "$has_azure" -eq 0 ]; then
+            if [ "$ANVIL_REQUIRE_SIGNING" = "true" ] || [ "$ANVIL_REQUIRE_SIGNING" = "1" ]; then
+              echo "ERROR: ANVIL_REQUIRE_SIGNING is enabled but Windows signing secrets are absent." >&2
+              exit 1
+            fi
+            echo "[signing-hook] Windows Authenticode / Artifact Signing credentials not configured; continuing unsigned (set vars.ANVIL_REQUIRE_SIGNING=true to enforce)."
+            exit 0
+          fi
+
+          if [ "$has_pfx" -eq 1 ]; then
+            if [ -z "$WINDOWS_CERT_PFX_B64" ] || [ -z "$WINDOWS_CERT_PASSWORD" ]; then
+              echo "ERROR: partial Windows PFX signing configuration detected; aborting fail-closed." >&2
+              exit 1
+            fi
+            umask 077
+            WORK_DIR="$(mktemp -d)"
+            trap 'rm -rf "$WORK_DIR"' EXIT
+            printf '%s' "$WINDOWS_CERT_PFX_B64" | base64 --decode > "$WORK_DIR/codesign.pfx"
+            SIGNTOOL="$(command -v signtool.exe || ls -1 "/c/Program Files (x86)/Windows Kits/10/bin"/*/x64/signtool.exe 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -z "$SIGNTOOL" ]; then
+              echo "ERROR: signtool.exe not found on runner; aborting fail-closed." >&2
+              exit 1
+            fi
+            PFX_WIN="$(cygpath -w "$WORK_DIR/codesign.pfx")"
+            BIN_WIN="$(cygpath -w "$BIN_PATH")"
+            MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*" "$SIGNTOOL" sign /fd SHA256 /f "$PFX_WIN" /p "$WINDOWS_CERT_PASSWORD" /tr https://timestamp.digicert.com /td SHA256 "$BIN_WIN"
+            MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*" "$SIGNTOOL" verify /pa "$BIN_WIN"
+          elif [ "$has_azure" -eq 1 ]; then
+            if [ -z "$WINDOWS_SIGNING_ENDPOINT" ] || [ -z "$WINDOWS_SIGNING_ACCOUNT" ] || [ -z "$WINDOWS_SIGNING_CERT_PROFILE" ]; then
+              echo "ERROR: partial Windows Artifact Signing configuration detected; aborting fail-closed." >&2
+              exit 1
+            fi
+            echo "ERROR: Azure Artifact Signing secrets configured; wire azure/artifact-signing-action before enforcing signed Windows releases." >&2
+            exit 1
+          fi
+
+      - name: Package standalone native archive
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          ARCHIVE_FORMAT: ${{ matrix.archive }}
+          BIN_EXT: ${{ matrix.bin_ext }}
+        run: |
+          set -euo pipefail
+          VERSION="$(awk -F'"' '/^\[workspace\.package\]/{in_ws=1;next} /^\[/{in_ws=0} in_ws && /^version[[:space:]]*=/{print $2;exit}' Cargo.toml)"
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: failed to read [workspace.package].version from Cargo.toml" >&2
+            exit 1
+          fi
+          STAGE_DIR="dist/anvil-rs-${VERSION}-${TARGET_TRIPLE}"
+          mkdir -p "$STAGE_DIR"
+          cp "target/$TARGET_TRIPLE/release/anvil-rs$BIN_EXT" "$STAGE_DIR/"
+          cp README.md "$STAGE_DIR/"
+
+          if [ "$ARCHIVE_FORMAT" = "tar.gz" ]; then
+            tar -C dist -czf "dist/anvil-rs-${VERSION}-${TARGET_TRIPLE}.tar.gz" "anvil-rs-${VERSION}-${TARGET_TRIPLE}"
+          elif [ "$ARCHIVE_FORMAT" = "zip" ]; then
+            (cd dist && 7z a -tzip "anvil-rs-${VERSION}-${TARGET_TRIPLE}.zip" "anvil-rs-${VERSION}-${TARGET_TRIPLE}" >/dev/null)
+          else
+            echo "ERROR: unsupported archive format: $ARCHIVE_FORMAT" >&2
+            exit 1
+          fi
+          rm -rf "$STAGE_DIR"
+
+      - name: Upload native archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  package-and-attest:
+    name: Generate Checksums & Build Provenance Attestations
+    needs: [preflight, wheels, binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download built release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and verify deterministic SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          shopt -s nullglob
+          files=( *.whl *.tar.gz *.zip )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "ERROR: no release artifacts found to checksum" >&2
+            exit 1
+          fi
+          mapfile -t sorted < <(printf '%s\n' "${files[@]}" | LC_ALL=C sort)
+          sha256sum -- "${sorted[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest SLSA build provenance for release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.whl
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt
+
+      - name: Upload attested release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release-assets/
+          if-no-files-found: error
+
+  publish-github-release:
+    name: Publish GitHub Release
+    needs: [package-and-attest]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download attested release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: release-assets
+
+      - name: Verify SHA256SUMS before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create GitHub Release with wheels, binaries, and checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create --repo "$GH_REPO" --verify-tag --generate-notes -- "$GITHUB_REF_NAME" release-assets/*
+
+  publish-pypi:
+    name: Publish Binary Wheels to PyPI (OIDC Trusted Publishing)
+    needs: [package-and-attest]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download attested release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: release-assets
+
+      - name: Verify SHA256SUMS and isolate py3-none-* wheels for PyPI upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+          mkdir -p pypi-wheels
+          shopt -s nullglob
+          wheels=( release-assets/anvil_state_rs-*-py3-none-*.whl )
+          if [ "${#wheels[@]}" -eq 0 ]; then
+            echo "ERROR: no py3-none-* wheels found for PyPI upload" >&2
+            exit 1
+          fi
+          cp "${wheels[@]}" pypi-wheels/
+          ls -la pypi-wheels/
+
+      - name: Publish wheels via PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: pypi-wheels/

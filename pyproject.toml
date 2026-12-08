@@ -1,0 +1,46 @@
+[build-system]
+requires = ["maturin>=1.8,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "anvil-state-rs"
+version = "0.1.0"
+description = "Clean-slate Rust event-sourced project-state engine (anvil-rs native binary distribution)"
+readme = "README.md"
+requires-python = ">=3.8"
+license = "MIT OR Apache-2.0"
+authors = [
+    { name = "Fakoli" },
+]
+keywords = [
+    "agent-coordination",
+    "claims",
+    "evidence-based",
+    "local-first",
+    "mcp",
+    "project-state",
+    "rust",
+    "sqlite",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Build Tools",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/fakoli/anvil-state-rs"
+Repository = "https://github.com/fakoli/anvil-state-rs"
+Issues = "https://github.com/fakoli/anvil-state-rs/issues"
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "crates/anvil-cli/Cargo.toml"
+strip = true
+locked = true
