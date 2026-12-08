@@ -36,7 +36,10 @@ fn cli_version_and_hook_smoke_work() {
     let ver = anvil_bin().arg("--version").output().unwrap();
     assert!(ver.status.success());
     let text = String::from_utf8_lossy(&ver.stdout);
-    assert!(text.contains("anvil-rs"), "unexpected --version output: {text}");
+    assert!(
+        text.contains("anvil-rs"),
+        "unexpected --version output: {text}"
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let (ok, payload) = run_json(dir.path(), &["hook", "smoke"]);
@@ -63,7 +66,10 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
         &["keygen", "--keys-dir", verifier_keys.to_str().unwrap()],
     );
     assert!(ok, "verifier keygen failed: {v_key_json}");
-    let v_pub = v_key_json["data"]["public_key"].as_str().unwrap().to_owned();
+    let v_pub = v_key_json["data"]["public_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let (ok, r_key_json) = run_json(
         &state_dir,
@@ -155,7 +161,14 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     // Renew without progress MUST fail
     let (ok_renew_early, _) = run_json(
         &state_dir,
-        &["renew", "CLM-0001", "--actor", "agent:worker", "--ttl-secs", "1800"],
+        &[
+            "renew",
+            "CLM-0001",
+            "--actor",
+            "agent:worker",
+            "--ttl-secs",
+            "1800",
+        ],
     );
     assert!(!ok_renew_early, "renew without progress must fail");
 
@@ -179,7 +192,14 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     // Renew AFTER progress succeeds
     let (ok_renew, _) = run_json(
         &state_dir,
-        &["renew", "CLM-0001", "--actor", "agent:worker", "--ttl-secs", "1800"],
+        &[
+            "renew",
+            "CLM-0001",
+            "--actor",
+            "agent:worker",
+            "--ttl-secs",
+            "1800",
+        ],
     );
     assert!(ok_renew, "renew after progress should succeed");
 

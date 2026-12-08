@@ -40,8 +40,7 @@ impl SignerKey {
     /// Generate a fresh Ed25519 keypair from OS cryptographic randomness.
     pub fn generate() -> Result<Self, SigningError> {
         let mut seed = Zeroizing::new([0u8; 32]);
-        getrandom::fill(seed.as_mut())
-            .map_err(|e| SigningError::RandomFailure(e.to_string()))?;
+        getrandom::fill(seed.as_mut()).map_err(|e| SigningError::RandomFailure(e.to_string()))?;
         Ok(Self {
             inner: SigningKey::from_bytes(&seed),
         })
@@ -49,8 +48,8 @@ impl SignerKey {
 
     /// Parse a PKCS#8 PEM-encoded Ed25519 private key.
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, SigningError> {
-        let inner = SigningKey::from_pkcs8_pem(pem)
-            .map_err(|e| SigningError::Pkcs8Error(e.to_string()))?;
+        let inner =
+            SigningKey::from_pkcs8_pem(pem).map_err(|e| SigningError::Pkcs8Error(e.to_string()))?;
         Ok(Self { inner })
     }
 
@@ -310,11 +309,10 @@ fn create_and_write_signer(path: &Path) -> Result<SignerKey, SigningError> {
                 file.set_permissions(fs::Permissions::from_mode(0o600))?;
                 Ok(signer)
             }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                read_existing_signer(path)?.ok_or_else(|| {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => read_existing_signer(path)?
+                .ok_or_else(|| {
                     SigningError::Pkcs8Error("key disappeared during concurrent load".to_owned())
-                })
-            }
+                }),
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(SigningError::UnsafeKeyFile {
                 path: path.display().to_string(),
                 reason: "refusing to create private key through symlink".to_owned(),
@@ -331,11 +329,10 @@ fn create_and_write_signer(path: &Path) -> Result<SignerKey, SigningError> {
                 file.sync_all()?;
                 Ok(signer)
             }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                read_existing_signer(path)?.ok_or_else(|| {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => read_existing_signer(path)?
+                .ok_or_else(|| {
                     SigningError::Pkcs8Error("key disappeared during concurrent load".to_owned())
-                })
-            }
+                }),
             Err(e) => Err(SigningError::Io(e)),
         }
     }
@@ -355,10 +352,7 @@ pub fn sign_acceptance_proof(
 }
 
 /// Verify a portable `AcceptanceProof` off-host against a fail-closed `TrustList`.
-pub fn verify_acceptance(
-    proof: &AcceptanceProof,
-    trust: &TrustList,
-) -> Result<(), Vec<String>> {
+pub fn verify_acceptance(proof: &AcceptanceProof, trust: &TrustList) -> Result<(), Vec<String>> {
     verify_signed_envelope(
         &proof.algorithm,
         &proof.public_key,
@@ -383,10 +377,7 @@ pub fn sign_verified_proof(
 }
 
 /// Verify a countersigned `VerifiedProof` against a fail-closed `TrustList`.
-pub fn verify_verified_proof(
-    proof: &VerifiedProof,
-    trust: &TrustList,
-) -> Result<(), Vec<String>> {
+pub fn verify_verified_proof(proof: &VerifiedProof, trust: &TrustList) -> Result<(), Vec<String>> {
     verify_signed_envelope(
         &proof.algorithm,
         &proof.public_key,
@@ -426,7 +417,8 @@ fn verify_signed_envelope(
     match fingerprint(public_key) {
         Ok(fp) => {
             if fp != signer_id {
-                problems.push("signer_id does not match fingerprint of embedded public key".to_owned());
+                problems
+                    .push("signer_id does not match fingerprint of embedded public key".to_owned());
             }
         }
         Err(e) => problems.push(format!("invalid embedded public key: {e}")),

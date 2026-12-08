@@ -70,7 +70,9 @@ fn sqlite_uses_wal_foreign_keys_v2_schema_and_sidecar_lock() {
 
     // Verify foreign_keys enforcement inside SQLite schema (direct bad FK insert must fail)
     let fk_conn = Connection::open(store.db_path()).unwrap();
-    fk_conn.pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
+    fk_conn
+        .pragma_update(None, "user_version", SCHEMA_VERSION)
+        .unwrap();
     fk_conn.pragma_update(None, "foreign_keys", "ON").unwrap();
     let bad_fk = fk_conn.execute(
         "INSERT INTO tasks (task_id, prd_id, title, status, verification_contract_json, depends_on_json, conflict_files_json, created_at, updated_at)
@@ -414,7 +416,9 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             actor("human:reviewer"),
             ev_time.checked_add_secs(30).unwrap(),
         ),
-        Err(StoreError::Transition(TransitionError::EvidenceGateFailed { .. }))
+        Err(StoreError::Transition(
+            TransitionError::EvidenceGateFailed { .. }
+        ))
     ));
 
     // Run independent S1 verification and persist countersigned VerifiedProof
@@ -456,7 +460,9 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             actor("human:reviewer"),
             ev_time.checked_add_secs(29).unwrap(),
         ),
-        Err(StoreError::Transition(TransitionError::EvidenceGateFailed { .. }))
+        Err(StoreError::Transition(
+            TransitionError::EvidenceGateFailed { .. }
+        ))
     ));
 
     // Now apply_review -> Accepted, complete_task -> Done (releases conflict lock!)
@@ -480,7 +486,10 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         )
         .unwrap();
     assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::Done);
-    assert_eq!(store.get_claim(&clm1).unwrap().status, ClaimStatus::Completed);
+    assert_eq!(
+        store.get_claim(&clm1).unwrap().status,
+        ClaimStatus::Completed
+    );
     assert!(store.list_conflict_locks().unwrap().is_empty());
 
     // Now T002 in PRD-002 can claim the file! Test lease expiry -> reap_stale_claims -> re-claim + max age cutoff
@@ -500,10 +509,16 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
 
     // Reap after lease expires (t + 65s)
     let reaped = store
-        .reap_stale_claims(actor("system:reaper"), t2_claim_time.checked_add_secs(65).unwrap())
+        .reap_stale_claims(
+            actor("system:reaper"),
+            t2_claim_time.checked_add_secs(65).unwrap(),
+        )
         .unwrap();
     assert_eq!(reaped.len(), 1);
-    assert_eq!(store.get_claim(&clm2a).unwrap().status, ClaimStatus::Expired);
+    assert_eq!(
+        store.get_claim(&clm2a).unwrap().status,
+        ClaimStatus::Expired
+    );
     assert_eq!(store.get_task(&t2).unwrap().status, TaskStatus::Ready);
     assert!(store.list_conflict_locks().unwrap().is_empty());
 
@@ -935,7 +950,9 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             worker.clone(),
             claim_t.checked_add_secs(15).unwrap(),
         ),
-        Err(StoreError::Transition(TransitionError::EvidenceGateFailed { .. }))
+        Err(StoreError::Transition(
+            TransitionError::EvidenceGateFailed { .. }
+        ))
     ));
     let lines_after = fs::read_to_string(store.events_log_path())
         .unwrap()
@@ -1032,7 +1049,9 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             worker,
             claim_t.checked_add_secs(25).unwrap(),
         ),
-        Err(StoreError::Transition(TransitionError::SelfReviewForbidden { .. }))
+        Err(StoreError::Transition(
+            TransitionError::SelfReviewForbidden { .. }
+        ))
     ));
 
     // Independent verification succeeds
@@ -1088,7 +1107,10 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             claim_t.checked_add_secs(30).unwrap(),
         )
         .unwrap();
-    assert_eq!(store.get_task(&task_id).unwrap().status, TaskStatus::Accepted);
+    assert_eq!(
+        store.get_task(&task_id).unwrap().status,
+        TaskStatus::Accepted
+    );
 
     // 6. Reaping stale claims or releasing claim while task is Accepted MUST NOT strand the task!
     let reaped = store
@@ -1108,7 +1130,9 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             actor("human:lead"),
             claim_t.checked_add_secs(501).unwrap(),
         ),
-        Err(StoreError::Transition(TransitionError::ClaimInvariantFailed { .. }))
+        Err(StoreError::Transition(
+            TransitionError::ClaimInvariantFailed { .. }
+        ))
     ));
     // Task can still complete cleanly!
     store

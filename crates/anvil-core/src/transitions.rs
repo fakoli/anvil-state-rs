@@ -303,7 +303,10 @@ pub fn validate_task_review(
 
     if ctx.active_claim_id.as_ref() != Some(claim_id) {
         return Err(TransitionError::ClaimInvariantFailed {
-            reason: format!("claim {claim_id} is not the active claim for {}", ctx.task_id),
+            reason: format!(
+                "claim {claim_id} is not the active claim for {}",
+                ctx.task_id
+            ),
         });
     }
 
@@ -414,7 +417,10 @@ pub fn validate_task_completion(
     }
     if ctx.active_claim_id.as_ref() != Some(claim_id) {
         return Err(TransitionError::ClaimInvariantFailed {
-            reason: format!("claim {claim_id} is not the active claim for {}", ctx.task_id),
+            reason: format!(
+                "claim {claim_id} is not the active claim for {}",
+                ctx.task_id
+            ),
         });
     }
     Ok(())
@@ -449,7 +455,10 @@ fn require_matching_active_claim(
 ) -> Result<(), TransitionError> {
     if ctx.active_claim_id.as_ref() != Some(claim_id) {
         return Err(TransitionError::ClaimInvariantFailed {
-            reason: format!("claim {claim_id} is not the active claim for {}", ctx.task_id),
+            reason: format!(
+                "claim {claim_id} is not the active claim for {}",
+                ctx.task_id
+            ),
         });
     }
     if ctx.active_claim_holder.as_ref() != Some(actor) {

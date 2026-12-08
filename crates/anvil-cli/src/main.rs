@@ -412,9 +412,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let cmd_label = command_label(&cli.command);
     let json_mode = cli.json;
-    let state_dir = cli
-        .state_dir
-        .unwrap_or_else(|| PathBuf::from(".anvil-rs"));
+    let state_dir = cli.state_dir.unwrap_or_else(|| PathBuf::from(".anvil-rs"));
 
     match dispatch(cli.command, &state_dir) {
         Ok((text, data)) => {
@@ -526,12 +524,7 @@ fn dispatch(command: Commands, state_dir: &Path) -> Result<(String, Value), CliE
             let claim_id = match args.claim_id {
                 Some(raw) => ClaimId::new(raw)?,
                 None => {
-                    let seed = format!(
-                        "{}:{}:{}",
-                        task_id,
-                        holder,
-                        now.to_rfc3339_z()
-                    );
+                    let seed = format!("{}:{}:{}", task_id, holder, now.to_rfc3339_z());
                     let digest = sha256_hex(seed.as_bytes());
                     let short = digest.get(..12).unwrap_or("000000000000");
                     ClaimId::new(format!("CLM-{short}"))?
@@ -548,9 +541,7 @@ fn dispatch(command: Commands, state_dir: &Path) -> Result<(String, Value), CliE
             let claim = store.get_claim(&claim_id)?;
             let text = format!(
                 "Claimed {} as {} (expires {})",
-                task_id,
-                claim.claim_id,
-                claim.lease_expires_at
+                task_id, claim.claim_id, claim.lease_expires_at
             );
             Ok((
                 text,
@@ -658,7 +649,11 @@ fn dispatch(command: Commands, state_dir: &Path) -> Result<(String, Value), CliE
     }
 }
 
-fn handle_prd(action: PrdCommand, state_dir: &Path, now: Timestamp) -> Result<(String, Value), CliError> {
+fn handle_prd(
+    action: PrdCommand,
+    state_dir: &Path,
+    now: Timestamp,
+) -> Result<(String, Value), CliError> {
     let store = Store::open(state_dir)?;
     match action {
         PrdCommand::Create {

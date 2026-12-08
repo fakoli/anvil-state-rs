@@ -150,7 +150,12 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     "UPDATE tasks
                      SET status = ?1, block_reason = ?2, active_claim_id = NULL, updated_at = ?3
                      WHERE task_id = ?4",
-                    params![data.to.to_string(), block_reason, &ts_str, data.task_id.as_str()],
+                    params![
+                        data.to.to_string(),
+                        block_reason,
+                        &ts_str,
+                        data.task_id.as_str()
+                    ],
                 )?;
             } else {
                 tx.execute(
@@ -236,12 +241,11 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             )?;
         }
         EventPayload::ClaimRenewed(data) => {
-            let prog_seq = i64::try_from(data.progress_seq).map_err(|_| {
-                StoreError::CorruptEventLog {
+            let prog_seq =
+                i64::try_from(data.progress_seq).map_err(|_| StoreError::CorruptEventLog {
                     line: 0,
                     reason: "progress_seq exceeds i64::MAX".to_owned(),
-                }
-            })?;
+                })?;
             tx.execute(
                 "UPDATE claims
                  SET lease_expires_at = ?1,
@@ -408,7 +412,11 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             } else {
                 tx.execute(
                     "UPDATE tasks SET status = ?1, updated_at = ?2 WHERE task_id = ?3",
-                    params![data.target_status.to_string(), &ts_str, data.task_id.as_str()],
+                    params![
+                        data.target_status.to_string(),
+                        &ts_str,
+                        data.task_id.as_str()
+                    ],
                 )?;
             }
         }
@@ -527,11 +535,9 @@ pub(crate) fn load_policy(conn: &Connection) -> Result<EvidenceGatePolicy, Store
 
 pub(crate) fn load_status(conn: &Connection) -> Result<ProjectStatus, StoreError> {
     let project_id_raw: String = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'project_id'",
-            [],
-            |r| r.get(0),
-        )
+        .query_row("SELECT value FROM meta WHERE key = 'project_id'", [], |r| {
+            r.get(0)
+        })
         .optional()?
         .ok_or_else(|| StoreError::NotFound {
             kind: "Project",
@@ -928,11 +934,9 @@ pub(crate) fn load_task_transition_context(
     task_id: &TaskId,
 ) -> Result<TaskTransitionContext, StoreError> {
     let project_id_raw: String = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'project_id'",
-            [],
-            |r| r.get(0),
-        )
+        .query_row("SELECT value FROM meta WHERE key = 'project_id'", [], |r| {
+            r.get(0)
+        })
         .optional()?
         .ok_or_else(|| StoreError::NotFound {
             kind: "Project",
@@ -1076,12 +1080,13 @@ pub(crate) fn check_conflict_locks(
     conn: &Connection,
     normalized_files: &[String],
 ) -> Result<(), StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT claim_id, task_id, prd_id FROM conflict_locks WHERE file_path = ?1",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT claim_id, task_id, prd_id FROM conflict_locks WHERE file_path = ?1")?;
     for file_path in normalized_files {
         let conflict: Option<(String, String, String)> = stmt
-            .query_row(params![file_path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_row(params![file_path], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()?;
         if let Some((blocking_claim_id, blocking_task_id, blocking_prd_id)) = conflict {
             return Err(StoreError::FileConflict {

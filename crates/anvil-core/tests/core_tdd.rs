@@ -395,7 +395,10 @@ fn ed25519_keygen_permissions_symlink_guard_and_fail_closed_trust_list() {
     assert!(verify_acceptance(&proof, &TrustList::empty()).is_err());
 
     // Trust list matched by fingerprint OR full public key hex passes
-    let trust_by_fp = TrustList::parse(&format!("# trusted reviewers\n{} primary\n", signer1.signer_id()));
+    let trust_by_fp = TrustList::parse(&format!(
+        "# trusted reviewers\n{} primary\n",
+        signer1.signer_id()
+    ));
     assert!(verify_acceptance(&proof, &trust_by_fp).is_ok());
 
     let trust_by_hex = TrustList::from_entries([signer1.public_key_hex()]);
@@ -439,7 +442,10 @@ fn strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle() {
     // Readiness gate: strict policy rejects empty verification_contract.required_commands
     ctx.prd_status = PrdStatus::Approved;
     let mut empty_cmd_ctx = ctx.clone();
-    empty_cmd_ctx.verification_contract.required_commands.clear();
+    empty_cmd_ctx
+        .verification_contract
+        .required_commands
+        .clear();
     assert!(matches!(
         validate_task_status_transition(&empty_cmd_ctx, TaskStatus::Ready, None, policy),
         Err(TransitionError::ReadinessGateFailed { .. })
@@ -491,7 +497,9 @@ fn strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle() {
     ));
 
     let passing_ev = make_passing_evidence();
-    assert!(validate_evidence_submission(&in_prog, &claim_id, &worker, &passing_ev, policy).is_ok());
+    assert!(
+        validate_evidence_submission(&in_prog, &claim_id, &worker, &passing_ev, policy).is_ok()
+    );
 
     // Independent verification + signed acceptance
     let mut needs_review = in_prog.clone();
@@ -688,8 +696,13 @@ fn strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle() {
     // Blocked, Rejected -> Drafted, Closed, and Terminal immutability
     assert!(validate_task_status_transition(&in_prog, TaskStatus::Blocked, None, policy).is_err());
     assert!(
-        validate_task_status_transition(&in_prog, TaskStatus::Blocked, Some("waiting on API"), policy)
-            .is_ok()
+        validate_task_status_transition(
+            &in_prog,
+            TaskStatus::Blocked,
+            Some("waiting on API"),
+            policy
+        )
+        .is_ok()
     );
     let rejected = make_context(TaskStatus::Rejected, PrdStatus::Approved);
     assert!(validate_task_status_transition(&rejected, TaskStatus::Drafted, None, policy).is_ok());
@@ -784,10 +797,7 @@ fn local_verify_engine_reexecutes_hashes_and_enforces_timeout() {
 
     // 3b. Multi-process grandchild timeout kills ENTIRE process group promptly without hanging pipes
     let pid_file = dir.path().join("grandchild.pid");
-    let grandchild_cmd = format!(
-        "sleep 5 & echo $! > {}; sleep 5",
-        pid_file.display()
-    );
+    let grandchild_cmd = format!("sleep 5 & echo $! > {}; sleep 5", pid_file.display());
     let grandchild_exec = runner
         .run(&CommandSpec {
             command: grandchild_cmd,
@@ -807,7 +817,10 @@ fn local_verify_engine_reexecutes_hashes_and_enforces_timeout() {
     {
         let grandchild_pid = std::fs::read_to_string(&pid_file).unwrap();
         let pid_trimmed = grandchild_pid.trim();
-        assert!(!pid_trimmed.is_empty(), "expected grandchild PID to be recorded");
+        assert!(
+            !pid_trimmed.is_empty(),
+            "expected grandchild PID to be recorded"
+        );
         // Signal 0 checks whether the grandchild process still exists; it MUST be dead!
         let alive = std::process::Command::new("kill")
             .args(["-s", "0", pid_trimmed])
