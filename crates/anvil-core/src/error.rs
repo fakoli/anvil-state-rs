@@ -292,10 +292,42 @@ pub enum VerifyError {
     #[error("no verification commands specified")]
     NoCommands,
 
+    /// A verification command string was empty, contained NUL bytes, or exceeded length bounds.
+    #[error("invalid verification command: {reason}")]
+    InvalidCommand {
+        /// Secret-redacted validation failure reason.
+        reason: String,
+    },
+
+    /// Command execution timeout was zero or exceeded the maximum permitted ceiling.
+    #[error("invalid verification timeout: {reason}")]
+    InvalidTimeout {
+        /// Human-readable timeout validation failure reason.
+        reason: String,
+    },
+
+    /// Working directory was invalid, missing, non-directory, or attempted path traversal/escape.
+    #[error("invalid verification working directory {path:?}: {reason}")]
+    InvalidWorkingDir {
+        /// Secret-redacted rejected path.
+        path: String,
+        /// Specific safety or filesystem reason.
+        reason: String,
+    },
+
+    /// Unique command count exceeded the verification ceiling.
+    #[error("too many verification commands ({count}, maximum {limit})")]
+    TooManyCommands {
+        /// Observed unique command count.
+        count: usize,
+        /// Hard maximum permitted.
+        limit: usize,
+    },
+
     /// Subprocess spawn or pipe I/O failed.
     #[error("command execution I/O error for {command:?}: {source}")]
     CommandIo {
-        /// Command string attempted.
+        /// Secret-redacted command string attempted.
         command: String,
         /// Underlying OS I/O error.
         #[source]
