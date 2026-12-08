@@ -49,6 +49,10 @@ pub enum CoreError {
     /// Independent command verification failed.
     #[error(transparent)]
     Verify(#[from] VerifyError),
+
+    /// Bounded YAML configuration loading or validation failed.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
 }
 
 /// Errors produced by canonical JSON encoding and domain-separated hashing.
@@ -301,4 +305,148 @@ pub enum VerifyError {
     /// Signing the resulting `VerifiedProof` failed.
     #[error(transparent)]
     Signing(#[from] SigningError),
+}
+
+/// Kind of forbidden YAML reference construct encountered during event scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YamlReferenceKind {
+    /// Anchor definition (`&name`).
+    Anchor,
+    /// Alias reference (`*name`).
+    Alias,
+}
+
+impl std::fmt::Display for YamlReferenceKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Anchor => f.write_str("anchor (&name)"),
+            Self::Alias => f.write_str("alias (*name)"),
+        }
+    }
+}
+
+/// Errors produced by bounded `serde-saphyr` YAML configuration loading and validation.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ConfigError {
+    /// Required configuration file does not exist.
+    #[error("configuration file not found: {path}")]
+    FileNotFound {
+        /// Missing file path.
+        path: String,
+    },
+
+    /// Target configuration path is not a regular file (for example, directory, FIFO, or device).
+    #[error("configuration path is not a regular file: {path}")]
+    NotRegularFile {
+        /// Rejected path.
+        path: String,
+    },
+
+    /// Reading configuration bytes from disk failed.
+    #[error("configuration I/O error for {path}: {reason}")]
+    Io {
+        /// File path being read.
+        path: String,
+        /// Sanitized I/O error reason.
+        reason: String,
+    },
+
+    /// Configuration file or YAML input exceeded the maximum byte limit.
+    #[error("YAML input exceeded maximum byte limit ({limit} bytes)")]
+    InputTooLarge {
+        /// Configured byte ceiling.
+        limit: usize,
+        /// Observed byte count (capped at `limit + 1` for streaming reads).
+        observed: usize,
+    },
+
+    /// Configuration file was not valid UTF-8.
+    #[error("configuration file is not valid UTF-8: {path}")]
+    InvalidUtf8 {
+        /// Path that failed UTF-8 decoding.
+        path: String,
+    },
+
+    /// YAML anchor (`&name`) or alias (`*name`) was encountered and refused.
+    #[error("YAML {kind} is forbidden at line {line}, column {column}")]
+    YamlAliasOrAnchorForbidden {
+        /// Whether an anchor or alias triggered the refusal.
+        kind: YamlReferenceKind,
+        /// 1-based line number (0 if unavailable).
+        line: usize,
+        /// 1-based column number (0 if unavailable).
+        column: usize,
+    },
+
+    /// YAML nesting depth exceeded the configured ceiling (default `32`).
+    #[error("YAML nesting depth exceeded limit ({limit} levels, observed {observed})")]
+    NestingDepthExceeded {
+        /// Maximum allowed container nesting depth.
+        limit: usize,
+        /// Depth reached when rejected.
+        observed: usize,
+    },
+
+    /// A non-standard YAML tag (such as `!!omap`, `!!pairs`, `!!set`, `!custom`) was refused.
+    #[error("unsupported YAML tag {tag:?} at line {line}, column {column}")]
+    UnsupportedYamlTag {
+        /// Rejected tag spelling.
+        tag: String,
+        /// 1-based line number (0 if unavailable).
+        line: usize,
+        /// 1-based column number (0 if unavailable).
+        column: usize,
+    },
+
+    /// YAML merge key (`<<`) was encountered and refused.
+    #[error("YAML merge key (<<) is forbidden at line {line}, column {column}")]
+    MergeKeyForbidden {
+        /// 1-based line number (0 if unavailable).
+        line: usize,
+        /// 1-based column number (0 if unavailable).
+        column: usize,
+    },
+
+    /// Duplicate mapping key was encountered in YAML.
+    #[error("duplicate YAML mapping key: {key}")]
+    DuplicateKey {
+        /// Duplicate key description.
+        key: String,
+    },
+
+    /// Multiple YAML documents (`---`) are forbidden in single-document configuration files.
+    #[error("multiple YAML documents are forbidden in configuration")]
+    MultipleDocumentsForbidden,
+
+    /// YAML event, node, or scalar-byte DoS budget was exceeded.
+    #[error("YAML resource budget exceeded: {reason}")]
+    BudgetExceeded {
+        /// Human-readable budget failure reason.
+        reason: String,
+    },
+
+    /// YAML syntax or deserialization failed (error text is secret-redacted).
+    #[error("YAML parse/deserialize error: {reason}")]
+    YamlParse {
+        /// Redacted parse/deserialize diagnostic without raw source snippets.
+        reason: String,
+    },
+
+    /// A git-tracked / repository-controlled config file attempted to set operator-only keys.
+    #[error("git-tracked configuration {path} cannot set operator-only key(s): {keys:?}")]
+    TrackedConfigForbiddenKeys {
+        /// Path of the repository-controlled config file.
+        path: String,
+        /// Sorted list of forbidden keys present in the file.
+        keys: Vec<String>,
+    },
+
+    /// A resolved configuration field violated domain bounds or safety invariants.
+    #[error("invalid configuration value for {field}: {reason}")]
+    InvalidValue {
+        /// Field name.
+        field: &'static str,
+        /// Validation failure explanation.
+        reason: String,
+    },
 }

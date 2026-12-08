@@ -6,9 +6,11 @@
 //! with fail-closed trust lists, and bounded independent command verification.
 
 pub mod canonical;
+pub mod config;
 pub mod error;
 pub mod ids;
 pub mod models;
+pub mod redact;
 pub mod signing;
 pub mod time;
 pub mod transitions;
@@ -20,7 +22,23 @@ pub use canonical::{
     canonical_json_bytes_with_limits, canonical_json_value_bytes, domain_separated_sha256,
     sha256_hex,
 };
-pub use error::{CanonicalJsonError, CoreError, SigningError, TransitionError, VerifyError};
+pub use config::{
+    AnvilConfig, ConfigLayer, ConfigLoadOptions, DEFAULT_AUTO_EXPAND_THRESHOLD,
+    DEFAULT_FAST_LANE_BLAST_RADIUS_MAX, DEFAULT_FAST_LANE_COMPLEXITY_MAX, DEFAULT_HEARTBEAT_SECS,
+    DEFAULT_LEASE_SECS, DEFAULT_LEASE_WARNING_SECS, DEFAULT_MAX_CLAIM_AGE_SECS,
+    DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_REVIEW_TIER_LIGHT_RISK_MAX,
+    DEFAULT_REVIEW_TIER_MAX_MIN, DelegatedApprovalPolicyLayer, EvidenceGatePolicyLayer,
+    GitProvenanceChecker, MAX_CONFIG_BYTES, MAX_YAML_EVENTS, MAX_YAML_NESTING_DEPTH,
+    MAX_YAML_NODES, MAX_YAML_SCALAR_BYTES, MergeCheckMode, RepoProvenanceChecker, StateLayout,
+    WorktreeIsolation, YamlLimits, global_config_path, load_config, load_config_layer_from_path,
+    load_config_layer_from_str, load_config_with_checker, merge_config_layers, parse_bounded_yaml,
+    parse_bounded_yaml_default, read_bounded_utf8_file, resolve_global_config_path,
+    validate_yaml_events,
+};
+pub use error::{
+    CanonicalJsonError, ConfigError, CoreError, SigningError, TransitionError, VerifyError,
+    YamlReferenceKind,
+};
 pub use ids::{
     ActorId, ClaimId, EventId, PrdId, ProjectId, ProofId, TaskId, normalize_conflict_path,
 };
@@ -32,6 +50,11 @@ pub use models::{
     PrdStatusChangedData, ProjectInitializedData, ProofKind, TaskClaimedData, TaskCompletedData,
     TaskCreatedData, TaskReviewedData, TaskStatus, TaskStatusChangedData, VerificationContract,
     VerificationRecordedData, VerifiedCommandResult, VerifiedProof,
+};
+pub use redact::{
+    DEFAULT_REDACT_MAX_DEPTH, MAX_SECRET_VALUE_BYTES, MAX_USERINFO_BYTES, REDACTED,
+    REDACTED_DEPTH_LIMIT, contains_secret_literal, is_sensitive_key, redact_json_value,
+    redact_json_value_with_max_depth, redact_text, redact_text_cow,
 };
 pub use signing::{
     ALGORITHM_ED25519, PRIVATE_KEY_FILENAME, SignerKey, TrustList, fingerprint,
