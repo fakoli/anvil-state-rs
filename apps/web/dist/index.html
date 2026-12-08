@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en" data-theme="forge_dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Anvil State · Multi-Repo Work Board</title>
+    <link rel="stylesheet" href="/assets/app.css" />
+  </head>
+  <body>
+    <div id="root" class="workbench-shell">
+      <aside class="nav-rail" aria-label="Enrolled repositories">
+        <div class="rail-header">
+          <div class="rail-brand">
+            <span class="rail-mark" aria-hidden="true">A</span>
+            <span>Anvil State</span>
+          </div>
+          <span id="live-status" class="live-pill" data-status="connecting">Connecting</span>
+        </div>
+        <div class="rail-section">
+          <div class="rail-section-label">Repositories</div>
+          <nav id="repo-list" class="repo-list"></nav>
+        </div>
+      </aside>
+      <main class="board-pane">
+        <header class="titlebar">
+          <div class="titlebar-title">
+            <h1 id="active-repo-title">Anvil State</h1>
+            <span id="active-repo-meta" class="titlebar-subtitle">Loopback API v2</span>
+          </div>
+          <button id="refresh-btn" type="button" class="btn-secondary">Refresh</button>
+        </header>
+        <div id="status-banner" class="status-banner" role="alert" hidden></div>
+        <section id="kanban-board" class="kanban-board" aria-label="Kanban board"></section>
+      </main>
+    </div>
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>

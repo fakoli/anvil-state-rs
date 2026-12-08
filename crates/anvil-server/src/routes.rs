@@ -1,8 +1,6 @@
 //! Complete Axum 0.8 router implementing all 43 frozen API v2 HTTP/SSE endpoints (`R022`, `T017.2`).
 
 use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,15 +33,14 @@ use anvil_store::{TaskView, analyze_bundle_graph};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path as AxumPath, Request, State};
 use axum::http::{StatusCode, Uri};
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router, middleware};
-use futures_core::Stream;
 use rusqlite::{OptionalExtension, params};
 use serde::de::DeserializeOwned;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
+use crate::assets::serve_embedded_web;
 use crate::error::{ApiError, map_store_error};
 use crate::read_pool::ReadOnlyPool;
 use crate::security::{
@@ -57,10 +54,11 @@ use crate::snapshot::{
     build_bundles, build_conflicts, build_inbox, build_merge_check, build_prd_document,
     build_repository_snapshot_json_bytes, build_task_inspection, compute_selection_digest,
     compute_snapshot_digest_in_conn, compute_task_version, extract_prd_decisions, normalize_prd_id,
-    read_managed_prd_markdown, repository_summary, resolve_stored_task_id_in_conn, scan_frontier,
+    read_managed_prd_markdown, repository_summary, resolve_stored_task_id_in_conn,
     starter_prd_markdown, task_id_matches, validate_bundle_id, validate_entity_id, validate_job_id,
     validate_repo_id, validate_sha256_hex, validate_task_id_param,
 };
+use crate::sse::{FrontierWatcher, build_sse_response};
 use crate::writer::{
     WriteActorHandle, WriteCommand, prepare_validated_plan_tasks, validate_bundle_create_policy,
 };
@@ -80,7 +78,9 @@ pub struct AppState {
     pub previews: Arc<PreviewStore>,
     pub read_pool: Arc<ReadOnlyPool>,
     pub writer: WriteActorHandle,
+    pub _watcher: Arc<FrontierWatcher>,
     pub frontier_tx: broadcast::Sender<FrontierNotification>,
+    pub shutdown_tx: watch::Sender<bool>,
     pub sse_permits: Arc<Semaphore>,
     pub host_logs: Arc<HostLogRing>,
     pub score_jobs: Arc<ScoreJobRegistry>,
@@ -367,6 +367,9 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
         .route("/api/v2/settings", get(get_settings))
         .route("/api/v2/settings/preview", post(preview_settings_update))
         .route("/api/v2/settings/confirm", post(confirm_settings_update))
+        // Embedded pre-built `apps/web/dist` UI & SPA fallback (never shadows `/api/*`).
+        .route("/", any(serve_embedded_web))
+        .fallback(serve_embedded_web)
         .with_state(state)
         .layer(DefaultBodyLimit::max(max_body))
         .layer(middleware::from_fn_with_state(
@@ -613,148 +616,15 @@ async fn stream_events(State(state): State<Arc<AppState>>, uri: Uri) -> Result<R
             )
         })?;
 
-    let rx = state.frontier_tx.subscribe();
-    let repos = state.repositories.clone();
-    let initial = scan_frontier(repos.clone(), filter_repo_id.clone()).await;
-    let initial_json = serde_json::to_string(&initial)
-        .map_err(|e| ApiError::bad_gateway("sse_serialize_failed", e.to_string(), &[]))?;
-    let initial_id: String = sha256_hex(initial_json.as_bytes())
-        .chars()
-        .take(16)
-        .collect();
-    let keepalive = state.sse_keepalive_interval;
-
-    let stream = make_sse_stream(permit, initial_id, initial_json, rx, repos, filter_repo_id);
-    let sse = Sse::new(stream).keep_alive(KeepAlive::new().interval(keepalive).text("keepalive"));
-    let mut resp = sse.into_response();
-    resp.headers_mut().insert(
-        axum::http::header::HeaderName::from_static("x-accel-buffering"),
-        axum::http::HeaderValue::from_static("no"),
-    );
-    Ok(resp)
-}
-
-fn make_sse_stream(
-    permit: OwnedSemaphorePermit,
-    initial_id: String,
-    initial_json: String,
-    rx: broadcast::Receiver<FrontierNotification>,
-    repos: Vec<EnrolledRepository>,
-    filter_repo_id: Option<String>,
-) -> Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible>> + Send>> {
-    struct InnerState {
-        _permit: OwnedSemaphorePermit,
-        rx: broadcast::Receiver<FrontierNotification>,
-        repos: Vec<EnrolledRepository>,
-        filter_repo_id: Option<String>,
-    }
-
-    type NextFut =
-        Pin<Box<dyn std::future::Future<Output = Option<(SseEvent, InnerState)>> + Send>>;
-
-    async fn wait_next_frontier(mut state: InnerState) -> Option<(SseEvent, InnerState)> {
-        loop {
-            match state.rx.recv().await {
-                Ok(notif) => {
-                    let matches = state.filter_repo_id.is_none()
-                        || notif.repository_id.is_none()
-                        || notif.repository_id == state.filter_repo_id;
-                    if !matches {
-                        continue;
-                    }
-                    let snap =
-                        scan_frontier(state.repos.clone(), state.filter_repo_id.clone()).await;
-                    if let Ok(json) = serde_json::to_string(&snap) {
-                        let id: String = sha256_hex(json.as_bytes()).chars().take(16).collect();
-                        let ev = SseEvent::default().id(id).event("frontier").data(json);
-                        return Some((ev, state));
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let snap =
-                        scan_frontier(state.repos.clone(), state.filter_repo_id.clone()).await;
-                    if let Ok(json) = serde_json::to_string(&snap) {
-                        let id: String = sha256_hex(json.as_bytes()).chars().take(16).collect();
-                        let ev = SseEvent::default().id(id).event("frontier").data(json);
-                        return Some((ev, state));
-                    }
-                }
-                Err(broadcast::error::RecvError::Closed) => return None,
-            }
-        }
-    }
-
-    enum Phase {
-        Initial {
-            id: String,
-            json: String,
-            state: Option<InnerState>,
-        },
-        Idle(Option<InnerState>),
-        Waiting(NextFut),
-        Done,
-    }
-
-    struct FrontierStream {
-        phase: Phase,
-    }
-
-    impl Stream for FrontierStream {
-        type Item = Result<SseEvent, Infallible>;
-
-        fn poll_next(
-            mut self: Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Option<Self::Item>> {
-            use std::task::Poll;
-
-            loop {
-                match &mut self.phase {
-                    Phase::Initial { id, json, state } => {
-                        let ev = SseEvent::default()
-                            .id(std::mem::take(id))
-                            .event("hello")
-                            .data(std::mem::take(json));
-                        let next_state = state.take();
-                        self.phase = Phase::Idle(next_state);
-                        return Poll::Ready(Some(Ok(ev)));
-                    }
-                    Phase::Idle(opt_state) => {
-                        let Some(st) = opt_state.take() else {
-                            self.phase = Phase::Done;
-                            return Poll::Ready(None);
-                        };
-                        self.phase = Phase::Waiting(Box::pin(wait_next_frontier(st)));
-                    }
-                    Phase::Waiting(fut) => match fut.as_mut().poll(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Some((ev, st))) => {
-                            self.phase = Phase::Idle(Some(st));
-                            return Poll::Ready(Some(Ok(ev)));
-                        }
-                        Poll::Ready(None) => {
-                            self.phase = Phase::Done;
-                            return Poll::Ready(None);
-                        }
-                    },
-                    Phase::Done => return Poll::Ready(None),
-                }
-            }
-        }
-    }
-
-    Box::pin(FrontierStream {
-        phase: Phase::Initial {
-            id: initial_id,
-            json: initial_json,
-            state: Some(InnerState {
-                _permit: permit,
-                rx,
-                repos,
-                filter_repo_id,
-            }),
-        },
-    })
+    build_sse_response(
+        permit,
+        &state.frontier_tx,
+        state.shutdown_tx.subscribe(),
+        state.repositories.clone(),
+        filter_repo_id,
+        state.sse_keepalive_interval,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------

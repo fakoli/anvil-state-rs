@@ -1855,10 +1855,23 @@ async fn live_loopback_bind_and_sse_frontier_stream_work_end_to_end() {
     assert_eq!(hello.repositories[0].repository_id, h.repo_id);
     assert!(hello.repositories[0].available);
 
-    // Broadcast a frontier change and verify a `frontier` event arrives immediately.
+    // Append a real event and broadcast a frontier change; verify a `frontier` event arrives
+    // immediately with the incremented event_count and updated frontier SHA-256.
+    {
+        let store = Store::open(&h.state_dir).expect("open store for sse mutation");
+        store
+            .transition_task(
+                &TaskId::new("T001").expect("T001"),
+                TaskStatus::Reviewed,
+                None,
+                h.actor.clone(),
+                Timestamp::now(),
+            )
+            .expect("transition T001 for sse");
+    }
     let _ = frontier_tx.send(anvil_server::FrontierNotification {
         repository_id: Some(h.repo_id.clone()),
-        reason: "mutation".to_owned(),
+        reason: "task_action".to_owned(),
     });
 
     event_name.clear();
@@ -1885,6 +1898,14 @@ async fn live_loopback_bind_and_sse_frontier_stream_work_end_to_end() {
     assert_eq!(event_name, "frontier");
     let update: FrontierEventV2 = serde_json::from_str(&data_line).expect("parse frontier update");
     assert_eq!(update.repositories.len(), 1);
+    assert_eq!(
+        update.repositories[0].event_count,
+        hello.repositories[0].event_count.map(|c| c + 1)
+    );
+    assert_ne!(
+        update.repositories[0].frontier_sha256,
+        hello.repositories[0].frontier_sha256
+    );
 
     let _ = tx_shutdown.send(());
     let _ = tokio::time::timeout(Duration::from_secs(3), serve_handle).await;

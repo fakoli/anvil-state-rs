@@ -2,12 +2,14 @@
 //! bulk SQL read pool, single-use preview/confirm tokens, and strict security guards
 //! for Anvil State-RS (`R022`, `A003`, `T017.2`).
 
+pub mod assets;
 pub mod error;
 pub mod read_pool;
 pub mod routes;
 pub mod security;
 pub mod settings;
 pub mod snapshot;
+pub mod sse;
 pub mod writer;
 
 use std::collections::HashSet;
@@ -21,13 +23,19 @@ use anvil_core::{ActorId, sha256_hex};
 use anvil_protocol::v2::{MachineIdentityV2, RemoteHostSummaryV2};
 use axum::Router;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Semaphore, broadcast, watch};
 
+pub use assets::{WEB_UI_CSP_HEADER, WebAssets, embedded_asset_paths};
 pub use error::{API_CSP_HEADER, ApiError, ServerError};
 use read_pool::ReadOnlyPool;
 use routes::{AppState, build_api_v2_router};
 use security::{HostLogRing, PreviewStore, ScoreJobRegistry, SecurityPolicy};
 use snapshot::validate_repo_id;
+pub use sse::{
+    DEFAULT_FRONTIER_RESCAN_MS, DEFAULT_WATCHER_DEBOUNCE_MS, FrontierWatcher,
+    MAX_FRONTIER_RESCAN_MS, MAX_WATCHER_DEBOUNCE_MS, MIN_FRONTIER_RESCAN_MS,
+    MIN_WATCHER_DEBOUNCE_MS,
+};
 use writer::WriteActorHandle;
 
 /// Default maximum HTTP request body size (`1 MiB`).
@@ -141,6 +149,12 @@ pub struct ServerConfig {
     pub read_pool_size: usize,
     /// Interval between SSE keepalive comments.
     pub sse_keepalive_interval: Duration,
+    /// Periodic fallback interval for scanning enrolled repositories when filesystem watches miss events.
+    pub frontier_rescan_interval: Duration,
+    /// Debounce coalescing window for parent-directory `notify` filesystem events.
+    pub watcher_debounce: Duration,
+    /// Enable live `notify` parent-directory watching (`true` by default; `false` forces periodic rescan only).
+    pub enable_fs_watcher: bool,
 }
 
 impl ServerConfig {
@@ -166,6 +180,9 @@ impl ServerConfig {
             preview_ttl: Duration::from_secs(DEFAULT_PREVIEW_TTL_SECS),
             read_pool_size: DEFAULT_READ_POOL_SIZE,
             sse_keepalive_interval: Duration::from_secs(DEFAULT_SSE_KEEPALIVE_SECS),
+            frontier_rescan_interval: Duration::from_millis(DEFAULT_FRONTIER_RESCAN_MS),
+            watcher_debounce: Duration::from_millis(DEFAULT_WATCHER_DEBOUNCE_MS),
+            enable_fs_watcher: true,
         }
     }
 
@@ -212,6 +229,20 @@ impl ServerConfig {
                 "sse_keepalive_interval must be between {MIN_SSE_KEEPALIVE_SECS}s and {MAX_SSE_KEEPALIVE_SECS}s"
             )));
         }
+        if self.frontier_rescan_interval < Duration::from_millis(MIN_FRONTIER_RESCAN_MS)
+            || self.frontier_rescan_interval > Duration::from_millis(MAX_FRONTIER_RESCAN_MS)
+        {
+            return Err(ServerError::InvalidConfig(format!(
+                "frontier_rescan_interval must be between {MIN_FRONTIER_RESCAN_MS}ms and {MAX_FRONTIER_RESCAN_MS}ms"
+            )));
+        }
+        if self.watcher_debounce < Duration::from_millis(MIN_WATCHER_DEBOUNCE_MS)
+            || self.watcher_debounce > Duration::from_millis(MAX_WATCHER_DEBOUNCE_MS)
+        {
+            return Err(ServerError::InvalidConfig(format!(
+                "watcher_debounce must be between {MIN_WATCHER_DEBOUNCE_MS}ms and {MAX_WATCHER_DEBOUNCE_MS}ms"
+            )));
+        }
         let mut seen_ids = HashSet::with_capacity(self.repositories.len());
         for repo in &self.repositories {
             validate_repo_id(&repo.id).map_err(|_| {
@@ -248,6 +279,7 @@ impl AnvilServer {
             config.allow_writes,
         )?);
         let (frontier_tx, _) = broadcast::channel(128);
+        let (shutdown_tx, _) = watch::channel(false);
         let host_logs = Arc::new(HostLogRing::new());
         let score_jobs = Arc::new(ScoreJobRegistry::default());
         let writer = WriteActorHandle::spawn(
@@ -255,6 +287,14 @@ impl AnvilServer {
             Arc::clone(&host_logs),
             Arc::clone(&score_jobs),
         )?;
+        let watcher = Arc::new(FrontierWatcher::spawn(
+            config.repositories.clone(),
+            frontier_tx.clone(),
+            Arc::clone(&host_logs),
+            config.frontier_rescan_interval,
+            config.watcher_debounce,
+            config.enable_fs_watcher,
+        )?);
         let previews = Arc::new(PreviewStore::new(
             config.max_pending_previews,
             config.preview_ttl,
@@ -274,7 +314,9 @@ impl AnvilServer {
             previews,
             read_pool,
             writer,
+            _watcher: watcher,
             frontier_tx,
+            shutdown_tx,
             sse_permits,
             host_logs,
             score_jobs,
@@ -368,13 +410,20 @@ impl BoundServer {
     }
 
     /// Serve HTTP/SSE requests until the provided graceful shutdown future resolves.
+    ///
+    /// Automatically signals all active `/api/v2/events` SSE streams to close cleanly so
+    /// graceful shutdown never hangs waiting on long-lived browser EventSource connections.
     pub async fn serve_with_graceful_shutdown<F>(self, signal: F) -> Result<(), ServerError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let shutdown_tx = self.state.shutdown_tx.clone();
         let router = build_api_v2_router(Arc::clone(&self.state));
         axum::serve(self.listener, router)
-            .with_graceful_shutdown(signal)
+            .with_graceful_shutdown(async move {
+                signal.await;
+                let _ = shutdown_tx.send(true);
+            })
             .await?;
         Ok(())
     }
