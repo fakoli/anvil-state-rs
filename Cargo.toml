@@ -4,6 +4,7 @@ members = [
     "crates/anvil-core",
     "crates/anvil-protocol",
     "crates/anvil-store",
+    "crates/anvil-git",
     "crates/anvil-cli",
 ]
 exclude = [
@@ -19,6 +20,7 @@ description = "Clean-slate Rust event-sourced project-state engine for Anvil Sta
 
 [workspace.dependencies]
 anvil-core = { path = "crates/anvil-core" }
+anvil-git = { path = "crates/anvil-git" }
 anvil-protocol = { path = "crates/anvil-protocol" }
 anvil-store = { path = "crates/anvil-store" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }

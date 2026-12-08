@@ -1,0 +1,20 @@
+[package]
+name = "anvil-git"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+license.workspace = true
+description = "Hybrid gix read-only Git plumbing and linked-worktree isolation for Anvil State-RS"
+
+[dependencies]
+anvil-core.workspace = true
+gix = { version = "0.91", default-features = false, features = ["sha1", "revision", "status", "dirwalk", "excludes"] }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
