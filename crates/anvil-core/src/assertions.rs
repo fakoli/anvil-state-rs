@@ -18,6 +18,7 @@ const MAX_JSON_CONVERT_DEPTH: usize = 128;
 const MAX_FAILURE_MESSAGE_CHARS: usize = 512;
 const MAX_DECIMAL_LEN: usize = 256;
 const MAX_DECIMAL_EXP: i64 = 10_000;
+const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Deterministic, float-free outcome of evaluating one [`ArtifactAssertion`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +308,8 @@ enum PathResolution<'a> {
     Found {
         wildcard: bool,
         values: Vec<&'a AssertionValue>,
+        /// True when a post-wildcard segment was missing on at least one expanded element.
+        partial_missing: bool,
     },
 }
 
@@ -346,31 +349,45 @@ fn resolve_path<'a>(doc: &'a AssertionValue, path: &str) -> PathResolution<'a> {
     }
 
     let mut values: Vec<&'a AssertionValue> = vec![doc];
+    let mut after_wildcard = false;
+    let mut partial_missing = false;
+
     for (key, wildcard) in parsed_segments {
         let mut next_values = Vec::new();
         for current in values {
             let step = if key.is_empty() {
-                current
+                Some(current)
             } else {
                 match current {
-                    AssertionValue::Object(map) => match map.get(key) {
-                        Some(v) => v,
-                        None => return PathResolution::NotFound,
-                    },
-                    _ => return PathResolution::NotFound,
+                    AssertionValue::Object(map) => map.get(key),
+                    _ => None,
                 }
             };
 
+            let Some(step_val) = step else {
+                if after_wildcard {
+                    // Heterogeneous list after `[*]`: keep scanning remaining elements so
+                    // `not_contains`/`not_equals`/`contains`/`check_phases` inspect every
+                    // matched value while universal quantifiers fail closed via `partial_missing`.
+                    partial_missing = true;
+                    continue;
+                }
+                return PathResolution::NotFound;
+            };
+
             if wildcard {
-                match step {
+                match step_val {
                     AssertionValue::List(items) => {
                         next_values.extend(items.iter());
                     }
                     _ => return PathResolution::NotFound,
                 }
             } else {
-                next_values.push(step);
+                next_values.push(step_val);
             }
+        }
+        if wildcard {
+            after_wildcard = true;
         }
         values = next_values;
     }
@@ -378,6 +395,7 @@ fn resolve_path<'a>(doc: &'a AssertionValue, path: &str) -> PathResolution<'a> {
     PathResolution::Found {
         wildcard: saw_wildcard,
         values,
+        partial_missing,
     }
 }
 
@@ -394,7 +412,7 @@ fn check_predicate(
     pred: &Predicate,
 ) -> (bool, Option<String>, AssertionValue) {
     let op = pred.op;
-    let (wildcard, values) = match resolve_path(doc, &pred.path) {
+    let (wildcard, values, partial_missing) = match resolve_path(doc, &pred.path) {
         PathResolution::InvalidSyntax(reason) => {
             return (
                 false,
@@ -406,8 +424,22 @@ fn check_predicate(
             );
         }
         PathResolution::NotFound => {
-            // Vacuous-truth operators: an unresolved valid path proves absence.
+            // Vacuous-truth operators: an unresolved valid path proves absence ONLY when the
+            // predicate itself carries an expected comparison value.
             if matches!(op, PredicateOp::NotContains | PredicateOp::NotEquals) {
+                if pred.value.is_none() {
+                    return (
+                        false,
+                        Some(sanitize_bounded(
+                            &format!(
+                                "predicate '{}' missing expected value for {op:?}",
+                                pred.path
+                            ),
+                            MAX_FAILURE_MESSAGE_CHARS,
+                        )),
+                        AssertionValue::Null,
+                    );
+                }
                 return (true, None, AssertionValue::Null);
             }
             return (
@@ -419,21 +451,44 @@ fn check_predicate(
                 AssertionValue::Null,
             );
         }
-        PathResolution::Found { wildcard, values } => (wildcard, values),
+        PathResolution::Found {
+            wildcard,
+            values,
+            partial_missing,
+        } => (wildcard, values, partial_missing),
     };
 
     let obs = observed_summary(&values, wildcard);
 
     match op {
-        PredicateOp::Exists => (true, None, obs),
-        PredicateOp::NotNull => {
-            if !values.is_empty() && values.iter().all(|v| !matches!(v, AssertionValue::Null)) {
+        PredicateOp::Exists => {
+            if !partial_missing {
                 (true, None, obs)
             } else {
                 (
                     false,
                     Some(sanitize_bounded(
-                        &format!("'{}' is null or empty", pred.path),
+                        &format!("path '{}' missing on one or more list elements", pred.path),
+                        MAX_FAILURE_MESSAGE_CHARS,
+                    )),
+                    obs,
+                )
+            }
+        }
+        PredicateOp::NotNull => {
+            if !partial_missing
+                && !values.is_empty()
+                && values.iter().all(|v| !matches!(v, AssertionValue::Null))
+            {
+                (true, None, obs)
+            } else {
+                (
+                    false,
+                    Some(sanitize_bounded(
+                        &format!(
+                            "'{}' is null, empty, or missing on a list element",
+                            pred.path
+                        ),
                         MAX_FAILURE_MESSAGE_CHARS,
                     )),
                     obs,
@@ -451,7 +506,10 @@ fn check_predicate(
                     obs,
                 );
             };
-            if !values.is_empty() && values.iter().all(|v| values_equal(v, expected)) {
+            if !partial_missing
+                && !values.is_empty()
+                && values.iter().all(|v| values_equal(v, expected))
+            {
                 (true, None, obs)
             } else {
                 (
@@ -552,11 +610,14 @@ fn check_predicate(
                     obs,
                 );
             };
-            if values.is_empty() {
+            if partial_missing || values.is_empty() {
                 return (
                     false,
                     Some(sanitize_bounded(
-                        &format!("'{}' resolved to zero values for {op:?}", pred.path),
+                        &format!(
+                            "'{}' missing on one or more elements or resolved to zero values for {op:?}",
+                            pred.path
+                        ),
                         MAX_FAILURE_MESSAGE_CHARS,
                     )),
                     obs,
@@ -869,6 +930,100 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+fn classify_dangling_symlink(
+    canonical_root: &Path,
+    start_link: &Path,
+    declared_artifact: &str,
+) -> ConfinedReadError {
+    let escape_err = || {
+        ConfinedReadError::Escape(sanitize_bounded(
+            &format!("artifact path '{declared_artifact}' escapes the project root"),
+            MAX_FAILURE_MESSAGE_CHARS,
+        ))
+    };
+    let missing_err = || {
+        ConfinedReadError::Missing(sanitize_bounded(
+            &format!("artifact '{declared_artifact}' does not exist"),
+            MAX_FAILURE_MESSAGE_CHARS,
+        ))
+    };
+
+    let mut link_path = start_link.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let target = match fs::read_link(&link_path) {
+            Ok(t) => t,
+            Err(err) if err.kind() == IoErrorKind::NotFound => return missing_err(),
+            Err(err) => {
+                return ConfinedReadError::Unreadable(sanitize_bounded(
+                    &format!("artifact '{declared_artifact}' unreadable: {err}"),
+                    MAX_FAILURE_MESSAGE_CHARS,
+                ));
+            }
+        };
+
+        let parent = link_path.parent().unwrap_or(canonical_root);
+        let raw_target = if target.is_absolute() {
+            target
+        } else {
+            parent.join(target)
+        };
+        let next_path = normalize_lexical(&raw_target);
+        if !next_path.starts_with(canonical_root) {
+            return escape_err();
+        }
+
+        // Walk the relative tail of `next_path` from `canonical_root` to detect both
+        // intermediate symlinked directories escaping root and chained dangling symlinks.
+        let Ok(rel_tail) = next_path.strip_prefix(canonical_root) else {
+            return escape_err();
+        };
+        let mut step = canonical_root.to_path_buf();
+        let mut next_dangling_link: Option<PathBuf> = None;
+        for comp in rel_tail.components() {
+            step.push(comp.as_os_str());
+            match fs::symlink_metadata(&step) {
+                Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(&step) {
+                    Ok(resolved) => {
+                        if !resolved.starts_with(canonical_root) {
+                            return escape_err();
+                        }
+                        step = resolved;
+                    }
+                    Err(err) if err.kind() == IoErrorKind::NotFound => {
+                        next_dangling_link = Some(step);
+                        break;
+                    }
+                    Err(err) => {
+                        return ConfinedReadError::Unreadable(sanitize_bounded(
+                            &format!("artifact '{declared_artifact}' unreadable: {err}"),
+                            MAX_FAILURE_MESSAGE_CHARS,
+                        ));
+                    }
+                },
+                Ok(_) => {}
+                Err(err) if err.kind() == IoErrorKind::NotFound => return missing_err(),
+                Err(err) => {
+                    return ConfinedReadError::Unreadable(sanitize_bounded(
+                        &format!("artifact '{declared_artifact}' unreadable: {err}"),
+                        MAX_FAILURE_MESSAGE_CHARS,
+                    ));
+                }
+            }
+        }
+
+        if let Some(chained) = next_dangling_link {
+            link_path = chained;
+        } else {
+            return missing_err();
+        }
+    }
+
+    ConfinedReadError::Unreadable(sanitize_bounded(
+        &format!("artifact '{declared_artifact}' exceeded maximum symlink hop depth"),
+        MAX_FAILURE_MESSAGE_CHARS,
+    ))
+}
+
 fn read_confined_artifact_file(
     project_root: &Path,
     declared_artifact: &str,
@@ -908,29 +1063,11 @@ fn read_confined_artifact_file(
                             cursor = resolved;
                         }
                         Err(err) if err.kind() == IoErrorKind::NotFound => {
-                            // Dangling symlink: resolve lexically (collapsing `..`) so relative
-                            // escapes like `../../../etc/nonexistent` fail loudly as Escape.
-                            if let Ok(target) = fs::read_link(&cursor) {
-                                let parent = cursor.parent().unwrap_or(&canonical_root);
-                                let raw_target = if target.is_absolute() {
-                                    target
-                                } else {
-                                    parent.join(target)
-                                };
-                                let resolved_guess = normalize_lexical(&raw_target);
-                                if !resolved_guess.starts_with(&canonical_root) {
-                                    return Err(ConfinedReadError::Escape(sanitize_bounded(
-                                        &format!(
-                                            "artifact path '{declared_artifact}' escapes the project root"
-                                        ),
-                                        MAX_FAILURE_MESSAGE_CHARS,
-                                    )));
-                                }
-                            }
-                            return Err(ConfinedReadError::Missing(sanitize_bounded(
-                                &format!("artifact '{declared_artifact}' does not exist"),
-                                MAX_FAILURE_MESSAGE_CHARS,
-                            )));
+                            return Err(classify_dangling_symlink(
+                                &canonical_root,
+                                &cursor,
+                                declared_artifact,
+                            ));
                         }
                         Err(err) => {
                             return Err(ConfinedReadError::Unreadable(sanitize_bounded(

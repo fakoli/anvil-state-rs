@@ -239,6 +239,113 @@ fn assertions_all_12_operators_wildcards_vacuous_truth_and_exact_decimals() {
     let bad_path_res = evaluate_assertion_value(&malformed_paths, &doc);
     assert!(!bad_path_res.passed);
     assert_eq!(bad_path_res.failures.len(), 4);
+
+    // Malformed NotContains/NotEquals with value: None MUST fail closed even on NotFound path
+    let missing_val_vacuous = ArtifactAssertion {
+        artifact: "report.json".to_owned(),
+        format: ArtifactFormat::Json,
+        claim: None,
+        assertions: vec![
+            pred("nonexistent_field", PredicateOp::NotContains, None),
+            pred("nonexistent_field", PredicateOp::NotEquals, None),
+        ],
+        stage_order: vec![],
+        stage_path: None,
+        must_reach: None,
+        must_not_fail_before: None,
+    };
+    let mv_res = evaluate_assertion_value(&missing_val_vacuous, &doc);
+    assert!(!mv_res.passed);
+    assert_eq!(mv_res.failures.len(), 2);
+
+    // Heterogeneous post-wildcard lists: missing field on an earlier element MUST NOT hide
+    // later entries from not_contains/not_equals/contains, and universal quantifiers MUST fail closed!
+    let hetero_doc = json_value_to_assertion_value(&serde_json::json!({
+        "errors": [
+            { "message": "advisory note without stage" },
+            { "stage": "stt", "score": 10 }
+        ]
+    }));
+    let hetero_must_fail = ArtifactAssertion {
+        artifact: "hetero.json".to_owned(),
+        format: ArtifactFormat::Json,
+        claim: None,
+        assertions: vec![
+            pred(
+                "errors[*].stage",
+                PredicateOp::NotContains,
+                Some(AssertionValue::String("stt".to_owned())),
+            ),
+            pred(
+                "errors[*].stage",
+                PredicateOp::NotEquals,
+                Some(AssertionValue::String("stt".to_owned())),
+            ),
+            pred("errors[*].stage", PredicateOp::Exists, None),
+            pred("errors[*].stage", PredicateOp::NotNull, None),
+            pred(
+                "errors[*].stage",
+                PredicateOp::Equals,
+                Some(AssertionValue::String("stt".to_owned())),
+            ),
+            pred(
+                "errors[*].score",
+                PredicateOp::Gt,
+                Some(AssertionValue::Int(1)),
+            ),
+            pred(
+                "errors[*].score",
+                PredicateOp::Gte,
+                Some(AssertionValue::Int(1)),
+            ),
+            pred(
+                "errors[*].score",
+                PredicateOp::Lt,
+                Some(AssertionValue::Int(100)),
+            ),
+            pred(
+                "errors[*].score",
+                PredicateOp::Lte,
+                Some(AssertionValue::Int(100)),
+            ),
+        ],
+        stage_order: vec![],
+        stage_path: None,
+        must_reach: None,
+        must_not_fail_before: None,
+    };
+    let hf_res = evaluate_assertion_value(&hetero_must_fail, &hetero_doc);
+    assert!(!hf_res.passed);
+    assert_eq!(hf_res.failures.len(), 9, "failures: {:?}", hf_res.failures);
+
+    let hetero_must_pass = ArtifactAssertion {
+        artifact: "hetero.json".to_owned(),
+        format: ArtifactFormat::Json,
+        claim: None,
+        assertions: vec![
+            pred(
+                "errors[*].stage",
+                PredicateOp::Contains,
+                Some(AssertionValue::String("stt".to_owned())),
+            ),
+            pred(
+                "errors[*].stage",
+                PredicateOp::NotContains,
+                Some(AssertionValue::String("tts".to_owned())),
+            ),
+            pred(
+                "errors[*].stage",
+                PredicateOp::NotEquals,
+                Some(AssertionValue::String("tts".to_owned())),
+            ),
+        ],
+        stage_order: vec![],
+        stage_path: None,
+        must_reach: None,
+        must_not_fail_before: None,
+    };
+    let hp_res = evaluate_assertion_value(&hetero_must_pass, &hetero_doc);
+    assert!(hp_res.passed, "expected pass, got {:?}", hp_res.failures);
 }
 
 #[test]
@@ -288,6 +395,40 @@ fn assertions_phase_predicates_enforce_stage_order_and_loudly_reject_unknown_sta
     let r_unk = evaluate_assertion_value(&base_assertion, &doc_unknown_stage);
     assert!(!r_unk.passed);
     assert!(r_unk.failures.iter().any(|f| f.contains("unknown stage")));
+
+    // Heterogeneous errors list where an earlier object lacks `stage` MUST still catch later
+    // stage failures and unknown stage typos (no silent early-return bypass!)
+    let doc_hetero_stt = json_value_to_assertion_value(&serde_json::json!({
+        "errors": [{ "message": "note" }, { "stage": "stt" }]
+    }));
+    let r_hetero_before = evaluate_assertion_value(&base_assertion, &doc_hetero_stt);
+    assert!(!r_hetero_before.passed);
+    assert!(
+        r_hetero_before
+            .failures
+            .iter()
+            .any(|f| f.contains("before"))
+    );
+    let r_hetero_reach = evaluate_assertion_value(&must_reach_llm, &doc_hetero_stt);
+    assert!(!r_hetero_reach.passed);
+    assert!(
+        r_hetero_reach
+            .failures
+            .iter()
+            .any(|f| f.contains("never completed"))
+    );
+
+    let doc_hetero_unknown = json_value_to_assertion_value(&serde_json::json!({
+        "errors": [{ "message": "note" }, { "stage": "llm_typo" }]
+    }));
+    let r_hetero_unk = evaluate_assertion_value(&base_assertion, &doc_hetero_unknown);
+    assert!(!r_hetero_unk.passed);
+    assert!(
+        r_hetero_unk
+            .failures
+            .iter()
+            .any(|f| f.contains("unknown stage"))
+    );
 
     // Unknown stage declared in must_reach / must_not_fail_before MUST fail loudly
     let mut bad_target = base_assertion;
@@ -419,12 +560,44 @@ fn assertions_path_escape_symlinks_oversized_and_missing_artifacts_fail_loudly()
             .unwrap();
         assert!(status.success(), "mkfifo failed");
 
+        // Multi-hop chained dangling symlinks escaping project_root -> Escape (not Missing)
+        symlink(
+            "chained_hop2.json",
+            root.path().join("evidence/chained_hop1.json"),
+        )
+        .unwrap();
+        symlink(
+            "../../../nonexistent_chained_escape.json",
+            root.path().join("evidence/chained_hop2.json"),
+        )
+        .unwrap();
+        // Dangling symlink targeting a missing file through an outside-escaping symlink dir -> Escape
+        symlink(
+            "symlink_dir/nonexistent_outside.json",
+            root.path().join("evidence/dangling_via_dir.json"),
+        )
+        .unwrap();
+        // Multi-hop chained dangling symlink staying inside project_root -> missing_artifact == true
+        symlink(
+            "in_root_hop2.json",
+            root.path().join("evidence/in_root_hop1.json"),
+        )
+        .unwrap();
+        symlink(
+            "still_not_written.json",
+            root.path().join("evidence/in_root_hop2.json"),
+        )
+        .unwrap();
+
         for art in [
             "evidence/symlink_escape.json",
             "evidence/symlink_dir/secret.json",
             "evidence/dangling_escape.json",
             "evidence/dangling_in_root.json",
             "evidence/trap.fifo",
+            "evidence/chained_hop1.json",
+            "evidence/dangling_via_dir.json",
+            "evidence/in_root_hop1.json",
         ] {
             cases.push(ArtifactAssertion {
                 artifact: art.to_owned(),
@@ -462,6 +635,11 @@ fn assertions_path_escape_symlinks_oversized_and_missing_artifacts_fail_loudly()
         assert!(!results[9].passed && results[9].missing_artifact);
         assert!(!results[10].passed && !results[10].missing_artifact);
         assert!(results[10].failures[0].contains("not a regular file"));
+        assert!(!results[11].passed && !results[11].missing_artifact);
+        assert!(results[11].failures[0].contains("escapes the project root"));
+        assert!(!results[12].passed && !results[12].missing_artifact);
+        assert!(results[12].failures[0].contains("escapes the project root"));
+        assert!(!results[13].passed && results[13].missing_artifact);
     }
 }
 
