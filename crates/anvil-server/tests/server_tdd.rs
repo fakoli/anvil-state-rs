@@ -23,8 +23,8 @@ use anvil_protocol::v2::{
     TaskActionKind, TaskActionPreviewRequestV2,
 };
 use anvil_server::{
-    API_CSP_HEADER, AnvilServer, EnrolledRepository, ServerConfig, ServerError, WEB_UI_CSP_HEADER,
-    embedded_asset_paths,
+    API_CSP_HEADER, AnvilServer, EnrolledRepository, FrontierNotification, ServerConfig,
+    ServerError, WEB_UI_CSP_HEADER, embedded_asset_paths,
 };
 use anvil_store::{
     ClaimIdentity, ClaimTaskInput, CreateTaskInput, EVENTS_LOG_FILENAME, ParsedPrdSyncMetadata,
@@ -462,6 +462,21 @@ async fn server_tdd_sse_recovers_via_periodic_rescan_fallback_when_fs_watcher_di
 async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state_dir() {
     let seeded = SeededRepo::new("dedup-repo", "dedup-proj");
     let settings_dir = TempDir::new().expect("settings tmp");
+    // Pre-advance T001 to `Reviewed` so `TaskActionKind::Ready` appends exactly 1 atomic event
+    // (`Reviewed -> Ready`), avoiding an intermediate multi-event state between fsyncs.
+    {
+        let store = Store::open(&seeded.state_dir).expect("open store");
+        store
+            .transition_task(
+                &TaskId::new("T001").expect("T001"),
+                TaskStatus::Reviewed,
+                None,
+                seeded.actor.clone(),
+                Timestamp::now(),
+            )
+            .expect("drafted -> reviewed");
+    }
+
     let mut cfg = ServerConfig::loopback(settings_dir.path().join("settings.yaml"));
     cfg.allow_writes = true;
     cfg.actor = Some(seeded.actor.clone());
@@ -474,6 +489,7 @@ async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state
     let bound = server.bind_loopback().await.expect("bind");
     let addr = bound.local_addr();
     let router = bound.router();
+    let frontier_tx = bound.frontier_sender();
     let csrf = bound.csrf_token().expect("csrf").to_owned();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let task_handle = tokio::spawn(async move {
@@ -485,11 +501,17 @@ async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state
     });
 
     let mut sse = connect_sse(addr, "/api/v2/events").await;
-    let (ev0, _) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
+    let (ev0, hello) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
     assert_eq!(ev0, "hello");
+    let count0 = hello.repositories[0].event_count.expect("hello count");
+    let sha0 = hello.repositories[0]
+        .frontier_sha256
+        .clone()
+        .expect("hello sha");
 
-    // In-process mutation triggers BOTH WriteActorHandle broadcast AND fs watcher;
-    // stream deduplication guarantees the client receives exactly ONE frontier event.
+    // Ordering 1 (watcher-after-writer): single-event HTTP mutation triggers WriteActorHandle
+    // broadcast AND subsequent fs watcher + periodic rescan; stream deduplication guarantees
+    // the client receives exactly ONE frontier event.
     let (_, snap): (_, RepositorySnapshotResponseV2) = read_json(
         router
             .clone()
@@ -552,10 +574,12 @@ async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state
 
     let (ev1, f1) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
     assert_eq!(ev1, "frontier");
-    let sha1 = f1.repositories[0].frontier_sha256.clone();
+    assert_eq!(f1.repositories[0].event_count, Some(count0 + 1));
+    let sha1 = f1.repositories[0].frontier_sha256.clone().expect("sha1");
+    assert_ne!(sha1, sha0);
 
     // Wait past debounce + periodic rescan: no duplicate identical frontier frame should arrive.
-    let dup = tokio::time::timeout(Duration::from_millis(350), async {
+    let dup1 = tokio::time::timeout(Duration::from_millis(350), async {
         loop {
             let mut line = String::new();
             let n = sse.reader.read_line(&mut line).await.expect("read");
@@ -569,8 +593,53 @@ async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state
     })
     .await;
     assert!(
-        dup.is_err(),
-        "unexpected duplicate SSE frontier frame for unchanged state (sha={sha1:?}): {dup:?}"
+        dup1.is_err(),
+        "unexpected duplicate SSE frontier frame in watcher-after-writer ordering (sha={sha1}): {dup1:?}"
+    );
+
+    // Ordering 2 (writer-after-watcher): external single-event store write lets `fs_notify`
+    // deliver the new frontier first; subsequent real writer notifications (`task_action`,
+    // `claim_renew`, `periodic_rescan`) for the same frontier MUST be deduplicated.
+    {
+        let store = Store::open(&seeded.state_dir).expect("open store for block");
+        store
+            .transition_task(
+                &TaskId::new("T001").expect("T001"),
+                TaskStatus::Blocked,
+                Some("waiting on external check".to_owned()),
+                seeded.actor.clone(),
+                Timestamp::now(),
+            )
+            .expect("ready -> blocked");
+    }
+    let (ev2, f2) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
+    assert_eq!(ev2, "frontier");
+    assert_eq!(f2.repositories[0].event_count, Some(count0 + 2));
+    let sha2 = f2.repositories[0].frontier_sha256.clone().expect("sha2");
+    assert_ne!(sha2, sha1);
+
+    for reason in ["task_action", "claim_renew", "periodic_rescan"] {
+        let _ = frontier_tx.send(FrontierNotification {
+            repository_id: Some(seeded.enrolled.id.clone()),
+            reason: reason.to_owned(),
+        });
+    }
+    let dup2 = tokio::time::timeout(Duration::from_millis(350), async {
+        loop {
+            let mut line = String::new();
+            let n = sse.reader.read_line(&mut line).await.expect("read");
+            if n == 0 {
+                return None;
+            }
+            if line.starts_with("data:") {
+                return Some(line);
+            }
+        }
+    })
+    .await;
+    assert!(
+        dup2.is_err(),
+        "unexpected duplicate SSE frontier frame in writer-after-watcher ordering (sha={sha2}): {dup2:?}"
     );
 
     let _ = shutdown_tx.send(());
@@ -681,6 +750,13 @@ async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_an
     );
     assert!(js_body.contains("/api/v2/catalog"));
     assert!(js_body.contains("/api/v2/events"));
+    for status in TaskStatus::ALL {
+        let needle = format!("\"{status}\"");
+        assert!(
+            js_body.contains(&needle),
+            "embedded app.js Kanban columns must include canonical status {status}"
+        );
+    }
 
     // 2. Router-level checks: CSS, HEAD, SPA client routes, missing asset 404,
     //    `/api/*` non-shadowing, path traversal refusal, and 405 on POST to static asset.
@@ -787,25 +863,35 @@ async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_an
         assert_eq!(err.error.code, "invalid_path");
     }
 
-    // Mutating method on embedded static path returns 405 Method Not Allowed with Allow header.
-    let post_static = router
-        .clone()
-        .oneshot(post_json_req_port(
-            "/assets/app.js",
-            port,
-            &csrf,
-            &serde_json::json!({}),
-        ))
-        .await
-        .expect("post static");
-    assert_eq!(post_static.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(
-        post_static
-            .headers()
-            .get(header::ALLOW)
-            .and_then(|v| v.to_str().ok()),
-        Some("GET, HEAD")
-    );
+    // Mutating methods on root `/` and embedded static assets MUST return 405 JSON
+    // `method_not_allowed` with `Allow: GET, HEAD`.
+    for target in ["/", "/assets/app.js"] {
+        let post_resp = router
+            .clone()
+            .oneshot(post_json_req_port(
+                target,
+                port,
+                &csrf,
+                &serde_json::json!({}),
+            ))
+            .await
+            .expect("post static");
+        assert_eq!(
+            post_resp
+                .headers()
+                .get(header::ALLOW)
+                .and_then(|v| v.to_str().ok()),
+            Some("GET, HEAD"),
+            "expected Allow: GET, HEAD on POST {target}"
+        );
+        let (st, err): (_, ApiV2ErrorEnvelope) = read_json(post_resp).await;
+        assert_eq!(
+            st,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "expected 405 on POST {target}"
+        );
+        assert_eq!(err.error.code, "method_not_allowed");
+    }
 
     let _ = shutdown_tx.send(());
     let _ = jh.await;

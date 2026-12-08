@@ -34,13 +34,13 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path as AxumPath, Request, State};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router, middleware};
 use rusqlite::{OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
-use crate::assets::{serve_embedded_index, serve_embedded_web};
+use crate::assets::serve_embedded_web;
 use crate::error::{ApiError, map_store_error};
 use crate::read_pool::ReadOnlyPool;
 use crate::security::{
@@ -368,7 +368,7 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
         .route("/api/v2/settings/preview", post(preview_settings_update))
         .route("/api/v2/settings/confirm", post(confirm_settings_update))
         // Embedded pre-built `apps/web/dist` UI & SPA fallback (never shadows `/api/*`).
-        .route("/", get(serve_embedded_index))
+        .route("/", any(serve_embedded_web))
         .fallback(serve_embedded_web)
         .with_state(state)
         .layer(DefaultBodyLimit::max(max_body))

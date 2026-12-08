@@ -1,7 +1,7 @@
 //! Live `/api/v2/events` SSE streaming backed by `notify 9.0` parent-directory watching
 //! (surviving atomic `events.jsonl` renames) plus periodic rescan fallback (`R022`, `T017.3`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -204,18 +204,14 @@ fn run_watcher_loop(
         None
     };
 
-    let mut watched_repo_ids: HashSet<String> = HashSet::with_capacity(repositories.len());
+    let mut watched_repos: HashMap<String, Option<PathBuf>> =
+        HashMap::with_capacity(repositories.len());
     let mut last_seen: HashMap<String, FrontierSignature> =
         HashMap::with_capacity(repositories.len());
 
     // Seed initial watches (symlink-checked!) and baseline frontier signatures so startup
     // doesn't emit spurious change notifications before any mutation occurs.
-    refresh_watches(
-        &mut watcher,
-        &repositories,
-        &mut watched_repo_ids,
-        &host_logs,
-    );
+    refresh_watches(&mut watcher, &repositories, &mut watched_repos, &host_logs);
     for repo in &repositories {
         if shutdown.load(Ordering::Acquire) {
             return;
@@ -278,15 +274,11 @@ fn run_watcher_loop(
                     break;
                 }
                 if rescan_all {
-                    refresh_watches(
-                        &mut watcher,
-                        &repositories,
-                        &mut watched_repo_ids,
-                        &host_logs,
-                    );
+                    refresh_watches(&mut watcher, &repositories, &mut watched_repos, &host_logs);
                 }
                 scan_and_broadcast_changes(
                     &repositories,
+                    &watched_repos,
                     &mut last_seen,
                     &frontier_tx,
                     if rescan_all {
@@ -303,14 +295,10 @@ fn run_watcher_loop(
                     break;
                 }
                 // Periodic rescan fallback: also self-heal any missing directory watches.
-                refresh_watches(
-                    &mut watcher,
-                    &repositories,
-                    &mut watched_repo_ids,
-                    &host_logs,
-                );
+                refresh_watches(&mut watcher, &repositories, &mut watched_repos, &host_logs);
                 scan_and_broadcast_changes(
                     &repositories,
+                    &watched_repos,
                     &mut last_seen,
                     &frontier_tx,
                     None,
@@ -354,23 +342,52 @@ fn is_relevant_fs_event(event: &NotifyEvent) -> bool {
     })
 }
 
+fn strip_verbatim_prefix(path: &Path) -> &Path {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(stripped) => Path::new(stripped),
+        None => path,
+    }
+}
+
+fn path_matches_dir(event_path: &Path, dir: &Path) -> bool {
+    let norm_event = strip_verbatim_prefix(event_path);
+    let norm_dir = strip_verbatim_prefix(dir);
+    event_path == dir
+        || event_path.starts_with(dir)
+        || norm_event == norm_dir
+        || norm_event.starts_with(norm_dir)
+}
+
+fn path_matches_state_dir(
+    event_path: &Path,
+    raw_state_dir: &Path,
+    canonical_state_dir: Option<&Path>,
+) -> bool {
+    if path_matches_dir(event_path, raw_state_dir) {
+        return true;
+    }
+    canonical_state_dir.is_some_and(|canon| path_matches_dir(event_path, canon))
+}
+
 fn refresh_watches(
     watcher: &mut Option<RecommendedWatcher>,
     repositories: &[EnrolledRepository],
-    watched_repo_ids: &mut HashSet<String>,
+    watched_repos: &mut HashMap<String, Option<PathBuf>>,
     host_logs: &HostLogRing,
 ) {
     let Some(w) = watcher.as_mut() else {
         return;
     };
     for repo in repositories {
-        if watched_repo_ids.contains(&repo.id) {
+        if watched_repos.contains_key(&repo.id) {
             // If state_dir disappeared or became a symlink, unwatch and mark unwatched.
-            if ensure_no_symlink_under(&repo.state_dir, Path::new(EVENTS_LOG_FILENAME)).is_err()
-                || !repo.state_dir.is_dir()
-            {
+            let invalid = ensure_no_symlink_under(&repo.state_dir, Path::new(EVENTS_LOG_FILENAME))
+                .is_err()
+                || std::fs::symlink_metadata(&repo.state_dir)
+                    .map_or(true, |m| m.file_type().is_symlink() || !m.is_dir());
+            if invalid {
                 let _ = w.unwatch(&repo.state_dir);
-                watched_repo_ids.remove(&repo.id);
+                watched_repos.remove(&repo.id);
             }
             continue;
         }
@@ -384,9 +401,10 @@ fn refresh_watches(
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
+        let canonical = std::fs::canonicalize(&repo.state_dir).ok();
         match w.watch(&repo.state_dir, RecursiveMode::NonRecursive) {
             Ok(()) => {
-                watched_repo_ids.insert(repo.id.clone());
+                watched_repos.insert(repo.id.clone(), canonical);
             }
             Err(err) => {
                 let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
@@ -411,8 +429,10 @@ fn refresh_watches(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_and_broadcast_changes(
     repositories: &[EnrolledRepository],
+    watched_repos: &HashMap<String, Option<PathBuf>>,
     last_seen: &mut HashMap<String, FrontierSignature>,
     frontier_tx: &broadcast::Sender<FrontierNotification>,
     affected_paths: Option<&[PathBuf]>,
@@ -424,9 +444,10 @@ fn scan_and_broadcast_changes(
             return;
         }
         if let Some(paths) = affected_paths {
+            let canonical = watched_repos.get(&repo.id).and_then(Option::as_deref);
             let repo_matches = paths
                 .iter()
-                .any(|p| p == &repo.state_dir || p.starts_with(&repo.state_dir));
+                .any(|p| path_matches_state_dir(p, &repo.state_dir, canonical));
             if !repo_matches {
                 continue;
             }
@@ -545,9 +566,7 @@ fn make_sse_stream(
                     }
                     let ev = scan_frontier(state.repos.clone(), state.filter_repo_id.clone()).await;
                     let sig = frontier_states_signature(&ev.repositories);
-                    let is_watcher_event =
-                        notif.reason == "fs_notify" || notif.reason == "periodic_rescan";
-                    if is_watcher_event && sig == state.last_sent {
+                    if sig == state.last_sent {
                         continue;
                     }
                     state.last_sent = sig;
@@ -641,4 +660,73 @@ fn make_sse_stream(
             }),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_matches_raw_canonical_and_windows_verbatim_state_dirs() {
+        let raw_macos = Path::new("/var/folders/ab/repo/.anvil");
+        let canon_macos = Path::new("/private/var/folders/ab/repo/.anvil");
+
+        assert!(path_matches_state_dir(
+            Path::new("/var/folders/ab/repo/.anvil/events.jsonl"),
+            raw_macos,
+            Some(canon_macos),
+        ));
+        assert!(path_matches_state_dir(
+            Path::new("/private/var/folders/ab/repo/.anvil/events.jsonl"),
+            raw_macos,
+            Some(canon_macos),
+        ));
+        assert!(path_matches_state_dir(
+            canon_macos,
+            raw_macos,
+            Some(canon_macos),
+        ));
+        assert!(!path_matches_state_dir(
+            Path::new("/private/var/folders/ab/other/.anvil/events.jsonl"),
+            raw_macos,
+            Some(canon_macos),
+        ));
+        assert!(!path_matches_state_dir(
+            Path::new("/private/var/folders/ab/repo/.anvil2/events.jsonl"),
+            raw_macos,
+            Some(canon_macos),
+        ));
+
+        let raw_tmp = Path::new("/tmp/anvil-demo/.anvil");
+        let canon_tmp = Path::new("/private/tmp/anvil-demo/.anvil");
+        assert!(path_matches_state_dir(
+            Path::new("/private/tmp/anvil-demo/.anvil/events.jsonl"),
+            raw_tmp,
+            Some(canon_tmp),
+        ));
+
+        let raw_win = Path::new(r"C:\work\repo\.anvil");
+        let canon_win = Path::new(r"\\?\C:\work\repo\.anvil");
+        assert_eq!(strip_verbatim_prefix(canon_win), raw_win);
+        assert!(path_matches_state_dir(canon_win, raw_win, Some(canon_win)));
+        assert!(path_matches_state_dir(raw_win, canon_win, Some(raw_win)));
+        assert!(path_matches_state_dir(
+            Path::new(r"\\?\C:/work/repo/.anvil/events.jsonl"),
+            Path::new("C:/work/repo/.anvil"),
+            Some(Path::new(r"\\?\C:/work/repo/.anvil")),
+        ));
+        #[cfg(windows)]
+        {
+            assert!(path_matches_state_dir(
+                Path::new(r"\\?\C:\work\repo\.anvil\events.jsonl"),
+                raw_win,
+                Some(canon_win),
+            ));
+            assert!(path_matches_state_dir(
+                Path::new(r"C:\work\repo\.anvil\events.jsonl"),
+                canon_win,
+                Some(raw_win),
+            ));
+        }
+    }
 }

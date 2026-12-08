@@ -30,12 +30,7 @@ pub fn embedded_asset_paths() -> Vec<String> {
     paths
 }
 
-/// Serve `GET /` / `HEAD /` directly from embedded `apps/web/dist/index.html`.
-pub async fn serve_embedded_index(method: Method, headers: HeaderMap) -> Response {
-    serve_asset_response(&method, &headers, "index.html", true)
-}
-
-/// Fallback handler serving embedded `apps/web/dist` static assets and SPA routes.
+/// Handler serving embedded `apps/web/dist` root (`/`), static assets, and SPA routes.
 ///
 /// - Never shadows `/api` or `/api/*` (always returns `404 JSON` [`ApiError::not_found`]).
 /// - Strictly refuses path traversal, NUL/control chars, backslashes, and encoded traversal tokens.

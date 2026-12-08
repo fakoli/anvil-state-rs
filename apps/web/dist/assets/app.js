@@ -1,13 +1,16 @@
 const KANBAN_COLUMNS = [
+  "proposed",
   "drafted",
   "reviewed",
   "ready",
   "claimed",
   "in_progress",
-  "needs_review",
   "blocked",
+  "needs_review",
   "accepted",
   "done",
+  "rejected",
+  "closed",
 ];
 
 let activeRepoId = null;
@@ -65,20 +68,22 @@ function renderBoard(snapshotResp) {
   const tasks = snapshotResp.snapshot?.payload?.tasks ?? [];
   const grouped = new Map(KANBAN_COLUMNS.map((col) => [col, []]));
   for (const task of tasks) {
-    const col = grouped.has(task.status) ? task.status : "drafted";
+    const col = typeof task.status === "string" && task.status.length > 0 ? task.status : "unknown";
+    if (!grouped.has(col)) {
+      grouped.set(col, []);
+    }
     grouped.get(col).push(task);
   }
 
   board.replaceChildren();
-  for (const col of KANBAN_COLUMNS) {
+  for (const [col, items] of grouped.entries()) {
     const colEl = document.createElement("div");
     colEl.className = "kanban-column";
     const header = document.createElement("div");
     header.className = "kanban-column-header";
     const nameSpan = document.createElement("span");
-    nameSpan.textContent = col.replace("_", " ");
+    nameSpan.textContent = col.replaceAll("_", " ");
     const countSpan = document.createElement("span");
-    const items = grouped.get(col) ?? [];
     countSpan.textContent = String(items.length);
     header.append(nameSpan, countSpan);
     colEl.appendChild(header);
