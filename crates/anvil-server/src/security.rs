@@ -493,7 +493,13 @@ impl PreviewStore {
         let preview_id = generate_hex_token(32)
             .map_err(|e| ApiError::bad_gateway("csprng_failed", e.to_string(), &[]))?;
         let now_inst = Instant::now();
-        let expires_at = now_inst + self.ttl;
+        let expires_at = now_inst.checked_add(self.ttl).ok_or_else(|| {
+            ApiError::bad_gateway(
+                "clock_overflow",
+                "Preview TTL overflowed monotonic clock.",
+                &[],
+            )
+        })?;
         let expires_ts = Timestamp::now()
             .checked_add_secs(i64::try_from(self.ttl.as_secs()).unwrap_or(300))
             .unwrap_or_else(Timestamp::now);

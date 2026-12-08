@@ -6,7 +6,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anvil_core::{ActorId, MAX_PRD_BYTES, TaskId, Timestamp, parse_prd, sha256_hex};
+use anvil_core::{
+    ActorId, ClaimId, MAX_PRD_BYTES, PrdId, TaskId, TaskStatus, Timestamp, VerificationContract,
+    parse_prd, sha256_hex,
+};
 use anvil_protocol::v2::{
     API_V2_HOSTS_SCHEMA_ID, API_V2_VERSION, ActionConfirmation, BundleCheckpointConfirmRequestV2,
     BundleCheckpointOutcomeV2, BundleCheckpointPreviewRequestV2, BundleClaimConfirmRequestV2,
@@ -28,7 +31,7 @@ use anvil_protocol::v2::{
     SettingsUpdatePreviewRequestV2, TaskActionKind, TaskActionPreviewRequestV2,
     TaskInspectionResponseV2, TaskReviseRequestV2,
 };
-use anvil_store::{Store, analyze_bundle_graph};
+use anvil_store::{TaskView, analyze_bundle_graph};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path as AxumPath, Request, State};
 use axum::http::{StatusCode, Uri};
@@ -53,11 +56,14 @@ use crate::settings::{
 use crate::snapshot::{
     build_bundles, build_conflicts, build_inbox, build_merge_check, build_prd_document,
     build_repository_snapshot_json_bytes, build_task_inspection, compute_selection_digest,
-    compute_task_version, normalize_prd_id, read_managed_prd_markdown, repository_summary,
-    resolve_stored_task_id_in_conn, scan_frontier, starter_prd_markdown, validate_bundle_id,
-    validate_entity_id, validate_job_id, validate_repo_id,
+    compute_snapshot_digest_in_conn, compute_task_version, extract_prd_decisions, normalize_prd_id,
+    read_managed_prd_markdown, repository_summary, resolve_stored_task_id_in_conn, scan_frontier,
+    starter_prd_markdown, task_id_matches, validate_bundle_id, validate_entity_id, validate_job_id,
+    validate_repo_id, validate_sha256_hex, validate_task_id_param,
 };
-use crate::writer::{WriteActorHandle, WriteCommand};
+use crate::writer::{
+    WriteActorHandle, WriteCommand, prepare_validated_plan_tasks, validate_bundle_create_policy,
+};
 use crate::{EnrolledRepository, FrontierNotification};
 
 /// Shared application state held inside `Arc<AppState>` across all 43 Axum handlers.
@@ -466,7 +472,10 @@ async fn list_harnesses(
     uri: Uri,
 ) -> Result<Json<HarnessesResponseV2>, ApiError> {
     reject_any_query(&uri)?;
-    let (settings, _) = load_global_settings(&state.settings_path)?;
+    let settings_path = state.settings_path.clone();
+    let (settings, _) = tokio::task::spawn_blocking(move || load_global_settings(&settings_path))
+        .await
+        .map_err(|e| ApiError::bad_gateway("settings_worker_failed", e.to_string(), &[]))??;
     let active_provider = match settings.llm_provider {
         Some(LlmProviderNameV2::AgentSdk) | None => "agent-sdk",
         Some(LlmProviderNameV2::Codex) => "codex",
@@ -894,27 +903,31 @@ async fn preview_task_action(
     reject_any_query(&uri)?;
     let (repo, _) = state.lookup_writable_repo(&repository_id)?;
     validate_entity_id(&prd_id, "prd_id")?;
-    validate_entity_id(&task_id, "task_id")?;
-    if req.task_version.len() != 64 || !req.task_version.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "task_version must be a 64-character hex SHA-256 digest.",
-        ));
-    }
-    if let Some(ref sd) = req.snapshot_digest
-        && (sd.len() != 64 || !sd.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "snapshot_digest must be a 64-character hex SHA-256 digest.",
-        ));
+    validate_task_id_param(&task_id, "task_id")?;
+    validate_sha256_hex(&req.task_version, "task_version")?;
+    if let Some(ref sd) = req.snapshot_digest {
+        validate_sha256_hex(sd, "snapshot_digest")?;
     }
 
     let prd_c = prd_id.clone();
     let task_c = task_id.clone();
+    let repo_root_c = repo.repo_root.clone();
+    let state_dir_c = repo.state_dir.clone();
+    let req_sd = req.snapshot_digest.clone();
+    let req_action = req.action;
     let (stored_task_id, live_version, title) = state
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
+            if let Some(ref expected_sd) = req_sd {
+                let live_sd = compute_snapshot_digest_in_conn(conn, &forbidden)?;
+                if &live_sd != expected_sd {
+                    return Err(ApiError::conflict(
+                        "stale_state",
+                        "Repository snapshot changed since read. Refresh and preview again.",
+                    ));
+                }
+            }
             let Some(stored) = resolve_stored_task_id_in_conn(conn, &prd_c, &task_c)? else {
                 return Err(ApiError::not_found(
                     "task_not_found",
@@ -933,7 +946,37 @@ async fn preview_task_action(
                     params![stored],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            if req_action == TaskActionKind::Ready {
+                if !matches!(status.as_str(), "drafted" | "reviewed") {
+                    return Err(ApiError::conflict(
+                        "state_conflict",
+                        format!("Task in status '{status}' cannot transition to 'ready'."),
+                    ));
+                }
+                if active_claim.is_some() {
+                    return Err(ApiError::conflict(
+                        "state_conflict",
+                        "Cannot mark a task ready while it has an active claim.",
+                    ));
+                }
+                let prd_status: Option<String> = conn
+                    .query_row(
+                        "SELECT status FROM prds WHERE prd_id = ?1",
+                        params![stored_prd],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                if prd_status.as_deref() != Some("approved") {
+                    return Err(ApiError::conflict(
+                        "state_conflict",
+                        "Owning PRD must be approved before promoting tasks to ready.",
+                    ));
+                }
+            }
             let ev_seq: Option<u64> = conn
                 .query_row(
                     "SELECT MAX(seq) FROM task_evidence WHERE task_id = ?1",
@@ -1029,7 +1072,14 @@ async fn confirm_task_action(
     reject_any_query(&uri)?;
     let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
     validate_entity_id(&prd_id, "prd_id")?;
-    validate_entity_id(&task_id, "task_id")?;
+    validate_task_id_param(&task_id, "task_id")?;
+    if let Some(ref r) = req.reason {
+        reject_secret_or_control(r, "reason")?;
+    }
+    if let Some(ref dup) = req.duplicate_of {
+        reject_secret_or_control(dup, "duplicate_of")?;
+        validate_task_id_param(dup, "duplicate_of")?;
+    }
     let binding =
         state
             .previews
@@ -1040,7 +1090,7 @@ async fn confirm_task_action(
         stored_task_id,
         action,
         task_version,
-        ..
+        snapshot_digest,
     } = binding
     else {
         return Err(ApiError::conflict(
@@ -1065,6 +1115,7 @@ async fn confirm_task_action(
             stored_task_id,
             action,
             expected_task_version: task_version,
+            expected_snapshot_digest: snapshot_digest,
             reason: req.reason,
             resolution: req.resolution,
             duplicate_of: req.duplicate_of,
@@ -1083,20 +1134,30 @@ async fn preview_claim_renew(
     reject_any_query(&uri)?;
     let (repo, _) = state.lookup_writable_repo(&repository_id)?;
     validate_entity_id(&prd_id, "prd_id")?;
-    validate_entity_id(&task_id, "task_id")?;
+    validate_task_id_param(&task_id, "task_id")?;
 
     let lease_secs = match req.lease_minutes {
-        Some(mins) => (mins * 60.0).round() as i64,
+        Some(mins) => {
+            if !mins.is_finite() || mins <= 0.0 || mins > 1440.0 {
+                return Err(ApiError::bad_request(
+                    "invalid_request",
+                    "lease_minutes must be finite and in (0, 1440].",
+                ));
+            }
+            ((mins * 60.0).round() as i64).max(1)
+        }
         None => 3600,
-    }
-    .clamp(60, 86_400);
+    };
 
     let prd_c = prd_id.clone();
     let task_c = task_id.clone();
     let req_cid = req.claim_id.clone();
+    let repo_root_c = repo.repo_root.clone();
+    let state_dir_c = repo.state_dir.clone();
     let (stored_task_id, claim_id, generation) = state
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
             let Some(stored) = resolve_stored_task_id_in_conn(conn, &prd_c, &task_c)? else {
                 return Err(ApiError::not_found("task_not_found", "Task does not exist."));
             };
@@ -1107,7 +1168,7 @@ async fn preview_claim_renew(
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let Some((cid, gen_i64)) = row else {
                 return Err(ApiError::conflict(
                     "claim_not_active",
@@ -1162,7 +1223,7 @@ async fn confirm_claim_renew(
     reject_any_query(&uri)?;
     let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
     validate_entity_id(&prd_id, "prd_id")?;
-    validate_entity_id(&task_id, "task_id")?;
+    validate_task_id_param(&task_id, "task_id")?;
     let binding =
         state
             .previews
@@ -1212,7 +1273,7 @@ async fn revise_task(
     reject_any_query(&uri)?;
     let (repo, _) = state.lookup_writable_repo(&repository_id)?;
     validate_entity_id(&prd_id, "prd_id")?;
-    validate_entity_id(&task_id, "task_id")?;
+    validate_task_id_param(&task_id, "task_id")?;
     if req.title.is_none()
         && req.description.is_none()
         && req.priority.is_none()
@@ -1285,15 +1346,18 @@ async fn preview_prd_create(
 
     let pid_c = canon_prd.to_string();
     let raw_pid = req.prd_id.clone();
+    let repo_root_c = repo.repo_root.clone();
+    let state_dir_c = repo.state_dir.clone();
     let exists = state
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM prds WHERE prd_id = ?1 OR prd_id = ?2)",
                 params![pid_c, raw_pid],
                 |r| r.get::<_, bool>(0),
             )
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))
         })
         .await?;
     if exists {
@@ -1368,6 +1432,9 @@ async fn revise_prd(
     reject_any_query(&uri)?;
     let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
     validate_entity_id(&prd_id, "prd_id")?;
+    if let Some(ref exp_sha) = req.expected_source_digest {
+        validate_sha256_hex(exp_sha, "expected_source_digest")?;
+    }
     if req.markdown.is_empty() || req.markdown.contains('\0') || req.markdown.len() > MAX_PRD_BYTES
     {
         return Err(ApiError::bad_request(
@@ -1400,6 +1467,15 @@ async fn preview_prd_action(
     reject_any_query(&uri)?;
     let (repo, _) = state.lookup_writable_repo(&repository_id)?;
     let canon_prd = normalize_prd_id(&prd_id)?;
+    if let Some(ref n) = req.notes {
+        reject_secret_or_control(n, "notes")?;
+    }
+    if let Some(ref res_text) = req.resolution {
+        reject_secret_or_control(res_text, "resolution")?;
+    }
+    if let Some(ref dec_id) = req.decision_id {
+        reject_secret_or_control(dec_id, "decision_id")?;
+    }
     if req.action == PrdActionKind::ResolveDecision && req.decision_id.is_none() {
         return Err(ApiError::bad_request(
             "invalid_request",
@@ -1409,9 +1485,14 @@ async fn preview_prd_action(
 
     let pid_c = canon_prd.to_string();
     let raw_pid = prd_id.clone();
+    let repo_root_c = repo.repo_root.clone();
+    let state_dir_c = repo.state_dir.clone();
+    let req_action = req.action;
+    let req_dec_id = req.decision_id.clone();
     let (rev, status, sha) = state
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
             let row: Option<(i64, String, String)> = conn
                 .query_row(
                     "SELECT revision, status, content_sha256 FROM prds WHERE prd_id = ?1 OR prd_id = ?2 LIMIT 1",
@@ -1419,10 +1500,32 @@ async fn preview_prd_action(
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let Some((r, st, sha)) = row else {
                 return Err(ApiError::not_found("prd_not_found", "PRD does not exist."));
             };
+            if req_action == PrdActionKind::ResolveDecision {
+                let dec_id = req_dec_id.as_deref().map(str::trim).unwrap_or("");
+                if dec_id.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "invalid_request",
+                        "decision_id is required when resolving a PRD decision.",
+                    ));
+                }
+                let Some(md) = read_managed_prd_markdown(&state_dir_c, &pid_c)? else {
+                    return Err(ApiError::conflict(
+                        "content_unavailable",
+                        "Managed PRD markdown is unavailable.",
+                    ));
+                };
+                let (open_decisions, _, _) = extract_prd_decisions(&pid_c, &md);
+                if !open_decisions.iter().any(|item| item.id == dec_id) {
+                    return Err(ApiError::not_found(
+                        "decision_not_found",
+                        format!("Open decision {dec_id} was not found in this PRD."),
+                    ));
+                }
+            }
             Ok((u64::try_from(r).unwrap_or(1), st, sha))
         })
         .await?;
@@ -1480,6 +1583,12 @@ async fn confirm_prd_action(
     reject_any_query(&uri)?;
     let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
     validate_entity_id(&prd_id, "prd_id")?;
+    if let Some(ref n) = req.notes {
+        reject_secret_or_control(n, "notes")?;
+    }
+    if let Some(ref r) = req.resolution {
+        reject_secret_or_control(r, "resolution")?;
+    }
     let binding =
         state
             .previews
@@ -1534,13 +1643,19 @@ async fn preview_plan_prd(
     let (repo, _) = state.lookup_writable_repo(&repository_id)?;
     let prd_id = req.prd_id.unwrap_or_else(|| "PRD-default".to_owned());
     let canon_prd = normalize_prd_id(&prd_id)?;
+    if let Some(ref exp_sha) = req.expected_source_digest {
+        validate_sha256_hex(exp_sha, "expected_source_digest")?;
+    }
 
     let pid_c = canon_prd.to_string();
+    let canon_prd_c = canon_prd.clone();
     let raw_pid = prd_id.clone();
+    let repo_root_c = repo.repo_root.clone();
     let state_dir_c = repo.state_dir.clone();
     let (rev, sha, task_count) = state
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
             let row: Option<(i64, String)> = conn
                 .query_row(
                     "SELECT revision, content_sha256 FROM prds WHERE prd_id = ?1 OR prd_id = ?2 LIMIT 1",
@@ -1548,7 +1663,7 @@ async fn preview_plan_prd(
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let Some((r, sha)) = row else {
                 return Err(ApiError::not_found("prd_not_found", "PRD does not exist."));
             };
@@ -1560,6 +1675,7 @@ async fn preview_plan_prd(
             };
             let parsed = parse_prd(&md)
                 .map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
+            let _ = prepare_validated_plan_tasks(&canon_prd_c, &parsed)?;
             Ok((u64::try_from(r).unwrap_or(1), sha, parsed.tasks.len()))
         })
         .await?;
@@ -1654,13 +1770,21 @@ async fn preview_review_tasks(
         Some(pid) => Some(normalize_prd_id(pid)?.to_string()),
         None => None,
     };
+    if let Some(ref want_ids) = req.task_ids {
+        for raw_tid in want_ids {
+            validate_task_id_param(raw_tid, "task_id")?;
+        }
+    }
 
     let prd_opt = req.prd_id.clone();
     let all_prds = req.all_prds;
     let explicit_ids = req.task_ids.clone();
+    let repo_root_c = repo.repo_root.clone();
+    let state_dir_c = repo.state_dir.clone();
     let (selected_ids, selection_digest) = state
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT task_id, prd_id, status, updated_at
@@ -1668,7 +1792,7 @@ async fn preview_review_tasks(
                      WHERE status IN ('drafted', 'reviewed')
                      ORDER BY prd_id, task_id",
                 )
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let rows = stmt
                 .query_map([], |r| {
                     Ok((
@@ -1678,21 +1802,22 @@ async fn preview_review_tasks(
                         r.get::<_, String>(3)?,
                     ))
                 })
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let mut items = Vec::new();
             let mut ids = Vec::new();
             for r in rows {
-                let (tid, pid, st, upd) =
-                    r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
-                if let Some(ref want_ids) = explicit_ids
-                    && !want_ids.iter().any(|w| w == &tid)
-                {
-                    continue;
-                }
+                let (tid, pid, st, upd) = r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?;
                 if !all_prds
                     && let Some(ref want_prd) = prd_canon
                     && &pid != want_prd
                     && prd_opt.as_deref() != Some(pid.as_str())
+                {
+                    continue;
+                }
+                if let Some(ref want_ids) = explicit_ids
+                    && !want_ids.iter().any(|w| task_id_matches(&tid, &pid, w))
                 {
                     continue;
                 }
@@ -1781,7 +1906,7 @@ async fn preview_score_tasks(
         None => None,
     };
     if let Some(ref tid) = req.task_id {
-        validate_entity_id(tid, "task_id")?;
+        validate_task_id_param(tid, "task_id")?;
     }
     if let Some(ref m) = req.model {
         reject_secret_or_control(m, "model")?;
@@ -1790,12 +1915,15 @@ async fn preview_score_tasks(
     let prd_opt = req.prd_id.clone();
     let task_opt = req.task_id.clone();
     let all_prds = req.all_prds;
+    let repo_root_c = repo.repo_root.clone();
+    let state_dir_c = repo.state_dir.clone();
     let (count, scope_digest) = state
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
             let mut stmt = conn
                 .prepare_cached("SELECT task_id, prd_id, status, updated_at FROM tasks")
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let rows = stmt
                 .query_map([], |r| {
                     Ok((
@@ -1805,19 +1933,21 @@ async fn preview_score_tasks(
                         r.get::<_, String>(3)?,
                     ))
                 })
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let mut items = Vec::new();
             for r in rows {
-                let (tid, pid, st, upd) =
-                    r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
-                if let Some(ref want_tid) = task_opt {
-                    if &tid != want_tid {
-                        continue;
-                    }
-                } else if !all_prds
+                let (tid, pid, st, upd) = r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?;
+                if !all_prds
                     && let Some(ref want_prd) = prd_canon
                     && &pid != want_prd
                     && prd_opt.as_deref() != Some(pid.as_str())
+                {
+                    continue;
+                }
+                if let Some(ref want_tid) = task_opt
+                    && !task_id_matches(&tid, &pid, want_tid)
                 {
                     continue;
                 }
@@ -1918,46 +2048,222 @@ async fn preview_bundle_create(
     reject_any_query(&uri)?;
     let (repo, _) = state.lookup_writable_repo(&repository_id)?;
     validate_bundle_id(&req.bundle_id)?;
-    validate_entity_id(&req.prd_id, "prd_id")?;
-    if req.task_ids.is_empty() {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "Bundle must include at least one member task.",
-        ));
-    }
+    let canon_prd = normalize_prd_id(&req.prd_id)?;
+    let (_, _, max_stages) = validate_bundle_create_policy(&req)?;
 
-    let state_dir = repo.state_dir.clone();
-    let repo_root = repo.repo_root.clone();
+    let repo_root_c = repo.repo_root.clone();
+    let state_dir_c = repo.state_dir.clone();
     let req_c = req.clone();
-    let scope_digest = tokio::task::spawn_blocking(move || -> Result<String, ApiError> {
-        let forbidden = [repo_root.as_path(), state_dir.as_path()];
-        let store = Store::open(&state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
-        let mut member_views = Vec::with_capacity(req_c.task_ids.len());
-        let mut items = Vec::with_capacity(req_c.task_ids.len());
-        for raw_tid in &req_c.task_ids {
-            let tid = TaskId::new(raw_tid.clone())
-                .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
-            let task = store
-                .get_task(&tid)
+    let canon_prd_str = canon_prd.to_string();
+    let scope_digest = state
+        .read_pool
+        .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
+            let prd_status: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM prds WHERE prd_id = ?1 OR prd_id = ?2 LIMIT 1",
+                    params![canon_prd_str, req_c.prd_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let Some(prd_st) = prd_status else {
+                return Err(ApiError::not_found("prd_not_found", "PRD does not exist."));
+            };
+            if prd_st != "approved" {
+                return Err(ApiError::conflict(
+                    "state_conflict",
+                    "Owning PRD must be approved before creating an execution bundle.",
+                ));
+            }
+
+            let bundle_exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bundles WHERE bundle_id = ?1)",
+                    params![req_c.bundle_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            if bundle_exists {
+                return Err(ApiError::conflict(
+                    "bundle_already_exists",
+                    format!("Bundle {} already exists.", req_c.bundle_id),
+                ));
+            }
+
+            let mut member_views = Vec::with_capacity(req_c.task_ids.len());
+            let mut items = Vec::with_capacity(req_c.task_ids.len());
+            let mut seen_ids = HashSet::with_capacity(req_c.task_ids.len());
+
+            for raw_tid in &req_c.task_ids {
+                let Some(stored_tid) =
+                    resolve_stored_task_id_in_conn(conn, &req_c.prd_id, raw_tid)?
+                else {
+                    return Err(ApiError::not_found(
+                        "task_not_found",
+                        format!("Task {raw_tid} was not found in campaign {}.", req_c.prd_id),
+                    ));
+                };
+                if !seen_ids.insert(stored_tid.clone()) {
+                    return Err(ApiError::bad_request(
+                        "duplicate_task_id",
+                        format!("Duplicate bundle member task {stored_tid}."),
+                    ));
+                }
+                struct BundleMemberSqlRow {
+                    tid_s: String,
+                    pid_s: String,
+                    title: String,
+                    status_s: String,
+                    ac_json: String,
+                    vc_json: String,
+                    deps_json: String,
+                    cf_json: String,
+                    cg_json: String,
+                    active_cid_s: Option<String>,
+                    block_reason: Option<String>,
+                    created_s: String,
+                    updated_s: String,
+                }
+                let row = conn
+                    .query_row(
+                        "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
+                                verification_contract_json, depends_on_json, conflict_files_json,
+                                conflict_groups_json, active_claim_id, block_reason, created_at,
+                                updated_at
+                         FROM tasks WHERE task_id = ?1",
+                        params![stored_tid],
+                        |r| {
+                            Ok(BundleMemberSqlRow {
+                                tid_s: r.get(0)?,
+                                pid_s: r.get(1)?,
+                                title: r.get(2)?,
+                                status_s: r.get(3)?,
+                                ac_json: r.get(4)?,
+                                vc_json: r.get(5)?,
+                                deps_json: r.get(6)?,
+                                cf_json: r.get(7)?,
+                                cg_json: r.get(8)?,
+                                active_cid_s: r.get(9)?,
+                                block_reason: r.get(10)?,
+                                created_s: r.get(11)?,
+                                updated_s: r.get(12)?,
+                            })
+                        },
+                    )
+                    .map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+
+                let BundleMemberSqlRow {
+                    tid_s,
+                    pid_s,
+                    title,
+                    status_s,
+                    ac_json,
+                    vc_json,
+                    deps_json,
+                    cf_json,
+                    cg_json,
+                    active_cid_s,
+                    block_reason,
+                    created_s,
+                    updated_s,
+                } = row;
+
+                if pid_s != canon_prd_str {
+                    return Err(ApiError::conflict(
+                        "task_prd_mismatch",
+                        format!("Task {tid_s} belongs to {pid_s} rather than {canon_prd_str}."),
+                    ));
+                }
+                if status_s != "ready" {
+                    return Err(ApiError::conflict(
+                        "state_conflict",
+                        format!("Bundle member task {tid_s} must be in 'ready' status (found '{status_s}')."),
+                    ));
+                }
+                if active_cid_s.is_some() {
+                    return Err(ApiError::conflict(
+                        "state_conflict",
+                        format!("Bundle member task {tid_s} already has an active claim."),
+                    ));
+                }
+                let in_active_bundle: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM bundle_members bm
+                             INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
+                             WHERE bm.task_id = ?1
+                               AND b.status NOT IN ('completed', 'superseded', 'withdrawn')
+                         )",
+                        params![tid_s],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                if in_active_bundle {
+                    return Err(ApiError::conflict(
+                        "state_conflict",
+                        format!("Task {tid_s} already belongs to a non-terminal execution bundle."),
+                    ));
+                }
+
+                let task_id = TaskId::new(tid_s.clone()).map_err(|e| {
+                    ApiError::bad_gateway("invalid_stored_task_id", e.to_string(), &forbidden)
+                })?;
+                let prd_id_v = PrdId::new(pid_s).map_err(|e| {
+                    ApiError::bad_gateway("invalid_stored_prd_id", e.to_string(), &forbidden)
+                })?;
+                let status: TaskStatus = serde_json::from_str(&format!("\"{status_s}\""))
+                    .map_err(|e| ApiError::bad_gateway("invalid_stored_status", e.to_string(), &forbidden))?;
+                let acceptance_criteria: Vec<String> =
+                    serde_json::from_str(&ac_json).unwrap_or_default();
+                let verification_contract: VerificationContract =
+                    serde_json::from_str(&vc_json).unwrap_or_default();
+                let depends_on: Vec<TaskId> =
+                    serde_json::from_str(&deps_json).unwrap_or_default();
+                let conflict_files: Vec<String> =
+                    serde_json::from_str(&cf_json).unwrap_or_default();
+                let conflict_groups: Vec<String> =
+                    serde_json::from_str(&cg_json).unwrap_or_default();
+                let active_claim_id = active_cid_s
+                    .map(ClaimId::new)
+                    .transpose()
+                    .map_err(|e| ApiError::bad_gateway("invalid_claim_id", e.to_string(), &forbidden))?;
+                let created_at = Timestamp::parse_rfc3339_z(&created_s)
+                    .map_err(|e| ApiError::bad_gateway("invalid_timestamp", e.to_string(), &forbidden))?;
+                let updated_at = Timestamp::parse_rfc3339_z(&updated_s)
+                    .map_err(|e| ApiError::bad_gateway("invalid_timestamp", e.to_string(), &forbidden))?;
+
+                items.push((tid_s, status_s, updated_s));
+                member_views.push(TaskView {
+                    task_id,
+                    prd_id: prd_id_v,
+                    title,
+                    status,
+                    acceptance_criteria,
+                    verification_contract,
+                    depends_on,
+                    conflict_files,
+                    conflict_groups,
+                    active_claim_id,
+                    block_reason,
+                    created_at,
+                    updated_at,
+                });
+            }
+
+            let _ = analyze_bundle_graph(&member_views, max_stages)
                 .map_err(|e| map_store_error(&e, &forbidden))?;
-            items.push((
-                task.task_id.to_string(),
-                task.status.to_string(),
-                task.updated_at.to_rfc3339_z(),
-            ));
-            member_views.push(task);
-        }
-        let max_stages = u32::try_from(req_c.max_serial_stages.clamp(1, 64)).unwrap_or(6);
-        let _ = analyze_bundle_graph(&member_views, max_stages)
-            .map_err(|e| map_store_error(&e, &forbidden))?;
-        items.sort();
-        Ok(compute_selection_digest(
-            b"anvil.v2.bundle_create\0",
-            &items,
-        ))
-    })
-    .await
-    .map_err(|e| ApiError::bad_gateway("preview_worker_failed", e.to_string(), &[]))??;
+            items.sort();
+            Ok(compute_selection_digest(
+                b"anvil.v2.bundle_create\0",
+                &items,
+            ))
+        })
+        .await?;
 
     let bundle_id = req.bundle_id.clone();
     let member_count = req.task_ids.len();
@@ -2036,9 +2342,12 @@ async fn preview_bundle_claim(
     }
 
     let bid_c = bundle_id.clone();
+    let repo_root_c = repo.repo_root.clone();
+    let state_dir_c = repo.state_dir.clone();
     let (status, updated_at) = state
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
             let row: Option<(String, String)> = conn
                 .query_row(
                     "SELECT status, updated_at FROM bundles WHERE bundle_id = ?1",
@@ -2046,7 +2355,7 @@ async fn preview_bundle_claim(
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             row.ok_or_else(|| ApiError::not_found("bundle_not_found", "Bundle does not exist."))
         })
         .await?;
@@ -2142,9 +2451,12 @@ async fn preview_bundle_checkpoint(
     }
 
     let bid_c = bundle_id.clone();
+    let repo_root_c = repo.repo_root.clone();
+    let state_dir_c = repo.state_dir.clone();
     let (status, updated_at) = state
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
             let row: Option<(String, String)> = conn
                 .query_row(
                     "SELECT status, updated_at FROM bundles WHERE bundle_id = ?1",
@@ -2152,7 +2464,7 @@ async fn preview_bundle_checkpoint(
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             row.ok_or_else(|| ApiError::not_found("bundle_not_found", "Bundle does not exist."))
         })
         .await?;
@@ -2238,13 +2550,8 @@ async fn preview_execution(
     reject_any_query(&uri)?;
     let (repo, _) = state.lookup_writable_repo(&repository_id)?;
     validate_entity_id(&req.prd_id, "prd_id")?;
-    validate_entity_id(&req.task_id, "task_id")?;
-    if req.task_version.len() != 64 || !req.task_version.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "task_version must be a 64-character hex digest.",
-        ));
-    }
+    validate_task_id_param(&req.task_id, "task_id")?;
+    validate_sha256_hex(&req.task_version, "task_version")?;
     if let Some(ref opts) = req.options {
         if let Some(ref p) = opts.provider {
             reject_secret_or_control(p, "provider")?;
@@ -2259,9 +2566,12 @@ async fn preview_execution(
 
     let prd_c = req.prd_id.clone();
     let task_c = req.task_id.clone();
+    let repo_root_c = repo.repo_root.clone();
+    let state_dir_c = repo.state_dir.clone();
     let (stored_task_id, live_version) = state
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
             let Some(stored) = resolve_stored_task_id_in_conn(conn, &prd_c, &task_c)? else {
                 return Err(ApiError::not_found("task_not_found", "Task does not exist."));
             };
@@ -2277,7 +2587,7 @@ async fn preview_execution(
                     params![stored],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let ev_seq: Option<u64> = conn
                 .query_row(
                     "SELECT MAX(seq) FROM task_evidence WHERE task_id = ?1",
@@ -2460,7 +2770,11 @@ async fn get_settings(
     uri: Uri,
 ) -> Result<Json<GlobalSettingsResponseV2>, ApiError> {
     reject_any_query(&uri)?;
-    let (settings, exists) = load_global_settings(&state.settings_path)?;
+    let settings_path = state.settings_path.clone();
+    let (settings, exists) =
+        tokio::task::spawn_blocking(move || load_global_settings(&settings_path))
+            .await
+            .map_err(|e| ApiError::bad_gateway("settings_worker_failed", e.to_string(), &[]))??;
     let resp = settings.to_response(exists, state.security.allow_writes())?;
     Ok(Json(resp))
 }
@@ -2472,7 +2786,14 @@ async fn preview_settings_update(
 ) -> Result<Json<SettingsPreviewResponseV2>, ApiError> {
     reject_any_query(&uri)?;
     let actor = state.require_write_actor()?;
-    let (current, exists) = load_global_settings(&state.settings_path)?;
+    if let Some(ref expected) = req.expected_config_digest {
+        validate_sha256_hex(expected, "expected_config_digest")?;
+    }
+    let settings_path = state.settings_path.clone();
+    let (current, exists) =
+        tokio::task::spawn_blocking(move || load_global_settings(&settings_path))
+            .await
+            .map_err(|e| ApiError::bad_gateway("settings_worker_failed", e.to_string(), &[]))??;
     let live_digest = current.config_digest(exists)?;
     if let Some(ref expected) = req.expected_config_digest
         && expected != &live_digest

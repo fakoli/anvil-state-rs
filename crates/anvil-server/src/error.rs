@@ -3,12 +3,13 @@
 use std::net::SocketAddr;
 use std::path::Path;
 
-use anvil_core::redact_text;
+use anvil_core::{redact_json_value, redact_text};
 use anvil_protocol::v2::{ApiV2ErrorDetail, ApiV2ErrorEnvelope};
 use anvil_store::StoreError;
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use serde_json::Value;
 use thiserror::Error;
 
 /// Strict Content-Security-Policy header applied to all API v2 responses.
@@ -174,6 +175,47 @@ pub fn sanitize_message(raw: &str, forbidden_paths: &[&Path]) -> String {
     cleaned
 }
 
+/// Recursively redact secret literals and local filesystem paths inside any JSON value.
+#[must_use]
+pub fn sanitize_json_value(raw: &Value, forbidden_paths: &[&Path]) -> Value {
+    let redacted = redact_json_value(raw);
+    scrub_paths_in_json(redacted, forbidden_paths)
+}
+
+fn scrub_paths_in_json(val: Value, forbidden_paths: &[&Path]) -> Value {
+    match val {
+        Value::String(s) => Value::String(scrub_paths_untruncated(&s, forbidden_paths)),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| scrub_paths_in_json(item, forbidden_paths))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, scrub_paths_in_json(v, forbidden_paths)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn scrub_paths_untruncated(raw: &str, forbidden_paths: &[&Path]) -> String {
+    let mut cleaned = redact_text(raw);
+    for path in forbidden_paths {
+        let text = path.to_string_lossy();
+        if !text.is_empty() {
+            cleaned = cleaned.replace(text.as_ref(), "[path]");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        cleaned = cleaned.replace(&home, "[home]");
+    }
+    cleaned
+}
+
 /// Map an [`anvil_store::StoreError`] to a redacted [`ApiError`] with appropriate HTTP status.
 #[must_use]
 pub fn map_store_error(err: &StoreError, forbidden_paths: &[&Path]) -> ApiError {
@@ -222,6 +264,12 @@ pub fn map_store_error(err: &StoreError, forbidden_paths: &[&Path]) -> ApiError 
         | StoreError::MaxClaimAgeExceeded { .. } => ApiError::with_forbidden_paths(
             StatusCode::CONFLICT,
             "state_conflict",
+            err.to_string(),
+            forbidden_paths,
+        ),
+        StoreError::Signing(_) => ApiError::with_forbidden_paths(
+            StatusCode::FORBIDDEN,
+            "trust_verification_failed",
             err.to_string(),
             forbidden_paths,
         ),

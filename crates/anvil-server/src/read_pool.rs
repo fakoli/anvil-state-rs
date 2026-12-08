@@ -18,6 +18,7 @@ use rusqlite::Connection;
 use tokio::sync::Semaphore;
 
 use crate::error::ApiError;
+use crate::settings::ensure_no_symlink_under;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
@@ -130,6 +131,15 @@ impl ReadOnlyPool {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let forbidden = [slot.repo_root.as_path(), slot.state_dir.as_path()];
+            if let Err(err) = ensure_no_symlink_under(&slot.state_dir, Path::new(STATE_DB_FILENAME))
+            {
+                let mut guard = slot
+                    .conns
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.clear();
+                return Err(err);
+            }
             let Some(live_id) = current_file_identity(&slot.db_path) else {
                 return Err(ApiError::bad_gateway(
                     "repository_unavailable",

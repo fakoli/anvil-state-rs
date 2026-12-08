@@ -31,9 +31,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::EnrolledRepository;
-use crate::error::{ApiError, sanitize_message};
+use crate::error::{ApiError, sanitize_json_value, sanitize_message};
 use crate::read_pool::ReadOnlyPool;
-use crate::settings::ensure_no_symlink_under;
+use crate::settings::{ensure_no_symlink_under, reject_secret_or_control};
 
 const BUNDLES_PAGE_LIMIT: usize = 50;
 const FRONTIER_FULL_HASH_MAX_BYTES: u64 = 33_554_432;
@@ -81,6 +81,137 @@ pub fn validate_entity_id<'a>(raw: &'a str, field: &str) -> Result<&'a str, ApiE
             format!("Invalid {field} identifier."),
         ))
     }
+}
+
+/// Validate a strict lowercase 64-character hex SHA-256 digest (`^[0-9a-f]{64}$`).
+pub fn validate_sha256_hex<'a>(raw: &'a str, field: &str) -> Result<&'a str, ApiError> {
+    if raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(raw)
+    } else {
+        Err(ApiError::bad_request(
+            "invalid_request",
+            format!("{field} must be a 64-character lowercase hex SHA-256 digest."),
+        ))
+    }
+}
+
+/// Validate a task identifier (either bare `T001` or PRD-qualified `auth-v2:T001`, no `..`).
+pub fn validate_task_id_param<'a>(raw: &'a str, field: &str) -> Result<&'a str, ApiError> {
+    let bytes = raw.as_bytes();
+    let colon_count = bytes.iter().filter(|&&b| b == b':').count();
+    let ok = !bytes.is_empty()
+        && bytes.len() <= 128
+        && colon_count <= 1
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+        && !raw.contains("..")
+        && !raw.ends_with(':');
+    if ok {
+        Ok(raw)
+    } else {
+        Err(ApiError::bad_request(
+            "invalid_identifier",
+            format!("Invalid {field} identifier."),
+        ))
+    }
+}
+
+/// Return `true` when `stored_task_id` (belonging to `stored_prd_id`) matches a caller-supplied
+/// bare or qualified `requested_task_id`.
+#[must_use]
+pub fn task_id_matches(stored_task_id: &str, stored_prd_id: &str, requested_task_id: &str) -> bool {
+    if stored_task_id == requested_task_id {
+        return true;
+    }
+    if requested_task_id.contains(':') {
+        let slug = stored_prd_id.strip_prefix("PRD-").unwrap_or(stored_prd_id);
+        let bare = local_task_id(stored_task_id, stored_prd_id);
+        return requested_task_id == format!("{slug}:{bare}")
+            || requested_task_id == format!("{stored_prd_id}:{bare}");
+    }
+    local_task_id(stored_task_id, stored_prd_id) == requested_task_id
+}
+
+/// Compute the live 64-hex board `snapshot.digest` inside a read-only SQLite connection,
+/// matching [`build_repository_snapshot_json_bytes`] byte-for-byte.
+pub fn compute_snapshot_digest_in_conn(
+    conn: &Connection,
+    forbidden: &[&Path],
+) -> Result<String, ApiError> {
+    let frontier: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT seq, event_id FROM events_index ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+    let (last_event_seq, last_event_id) = match frontier {
+        Some((seq, id)) => (u64::try_from(seq).unwrap_or(0), Some(id)),
+        None => (0, None),
+    };
+
+    let mut latest_evidence_seq: HashMap<String, u64> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare_cached("SELECT task_id, MAX(seq) FROM task_evidence GROUP BY task_id")
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let seq: i64 = row.get(1)?;
+                Ok((row.get::<_, String>(0)?, u64::try_from(seq).unwrap_or(0)))
+            })
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        for r in rows {
+            let (tid, seq) =
+                r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+            latest_evidence_seq.insert(tid, seq);
+        }
+    }
+
+    let mut snap_hasher = Sha256::new();
+    snap_hasher.update(b"anvil.v2.snapshot\0");
+    snap_hasher.update(last_event_seq.to_be_bytes());
+    if let Some(ref eid) = last_event_id {
+        snap_hasher.update(eid.as_bytes());
+    }
+
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT task_id, prd_id, title, status, updated_at, active_claim_id
+             FROM tasks ORDER BY prd_id, task_id",
+        )
+        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })
+        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+    for r in rows {
+        let (tid, pid, title, status, updated_at, active_claim) =
+            r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        let ev_seq = latest_evidence_seq.get(&tid).copied();
+        let ver = compute_task_version(
+            &tid,
+            &pid,
+            &title,
+            &status,
+            &updated_at,
+            active_claim.as_deref(),
+            ev_seq,
+        );
+        snap_hasher.update(ver.as_bytes());
+    }
+    Ok(hex::encode(snap_hasher.finalize()))
 }
 
 /// Validate `bundle_id` (`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`, no `..`).
@@ -241,7 +372,14 @@ pub fn starter_prd_markdown(prd_id: &str, title: Option<&str>, summary: Option<&
     )
 }
 
+/// Reason reported when inline task revision is requested over API v2.
+pub const TASK_REVISION_UNSUPPORTED_REASON: &str =
+    "Inline task metadata revision requires a v2 TaskRevised event; revise via PRD and re-plan.";
+
 /// Compute whether a task is editable inline based on status, active claim, and bundle ownership.
+///
+/// Reports `editable: false` honestly because inline task metadata revision is not yet backed
+/// by a v2 `TaskRevised` event (revisions happen via PRD edit and re-plan).
 #[must_use]
 pub fn evaluate_task_editability(
     status: &str,
@@ -279,8 +417,8 @@ pub fn evaluate_task_editability(
         };
     }
     TaskEditabilityV2 {
-        editable: true,
-        reason: None,
+        editable: false,
+        reason: Some(TASK_REVISION_UNSUPPORTED_REASON.to_owned()),
     }
 }
 
@@ -513,7 +651,7 @@ pub async fn build_repository_snapshot_json_bytes(
     const ACT_CLOSE: &[u8] =
         br#"{"id":"close","label":"Close Task","column":"closed","requires_reason":true}"#;
 
-    const EDIT_YES: &[u8] = br#"{"editable":true,"reason":null}"#;
+    const EDIT_UNSUPPORTED: &[u8] = br#"{"editable":false,"reason":"Inline task metadata revision requires a v2 TaskRevised event; revise via PRD and re-plan."}"#;
     const EDIT_LOCKED_STATUS: &[u8] = br#"{"editable":false,"reason":"Task cannot be edited while claimed, under review, or terminal."}"#;
     const EDIT_BUNDLE: &[u8] =
         br#"{"editable":false,"reason":"Task belongs to a non-terminal execution bundle."}"#;
@@ -538,12 +676,12 @@ pub async fn build_repository_snapshot_json_bytes(
         claim_id: &'a str,
         task_id: &'a str,
         prd_id: &'a str,
-        holder: &'a str,
-        session_id: Option<&'a str>,
+        holder: String,
+        session_id: Option<String>,
         claimed_at: &'a str,
         lease_expires_at: &'a str,
         renewed_count: u64,
-        latest_progress_phase: Option<&'a str>,
+        latest_progress_phase: Option<String>,
     }
 
     let writable = allow_writes && repo.native_writer;
@@ -809,7 +947,7 @@ pub async fn build_repository_snapshot_json_bytes(
             } else if !writable {
                 EDIT_READONLY
             } else {
-                EDIT_YES
+                EDIT_UNSUPPORTED
             };
             edit_buf.extend_from_slice(edit_json);
 
@@ -1002,12 +1140,18 @@ pub async fn build_repository_snapshot_json_bytes(
                 claim_id: &c.claim_id,
                 task_id: &c.task_id,
                 prd_id: &c.prd_id,
-                holder: &c.holder,
-                session_id: c.session_id.as_deref(),
+                holder: sanitize_message(&c.holder, &forbidden),
+                session_id: c
+                    .session_id
+                    .as_deref()
+                    .map(|s| sanitize_message(s, &forbidden)),
                 claimed_at: &c.claimed_at,
                 lease_expires_at: &c.lease_expires_at,
                 renewed_count: c.renewed_count,
-                latest_progress_phase: c.latest_progress_phase.as_deref(),
+                latest_progress_phase: c
+                    .latest_progress_phase
+                    .as_deref()
+                    .map(|s| sanitize_message(s, &forbidden)),
             })
             .collect();
 
@@ -1160,7 +1304,26 @@ pub fn read_managed_prd_markdown(
     Ok(Some(text))
 }
 
-/// Extract open questions / decisions from PRD markdown cleanly.
+/// Extract an explicit leading decision ID token (such as `"OQ001"` in `"OQ001: ..."`).
+fn extract_leading_decision_id(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    let (prefix, _) = trimmed.split_once(':')?;
+    let id = prefix.trim();
+    if id.len() >= 3
+        && id.len() <= 64
+        && id.as_bytes()[0].is_ascii_alphabetic()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(id.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Extract open questions / decisions from PRD markdown, excluding any decision IDs
+/// already recorded under `## Decisions`.
 #[must_use]
 pub fn extract_prd_decisions(
     prd_id: &str,
@@ -1172,8 +1335,27 @@ pub fn extract_prd_decisions(
 
     match parse_prd(markdown) {
         Ok(parsed) => {
-            for (idx, question) in parsed.open_questions.iter().enumerate() {
-                let id = format!("OQ{:03}", idx + 1);
+            let resolved_ids: HashSet<String> = parsed
+                .decisions
+                .iter()
+                .filter_map(|d| extract_leading_decision_id(d))
+                .collect();
+            let mut next_auto: usize = 1;
+            for question in &parsed.open_questions {
+                let id = if let Some(explicit) = extract_leading_decision_id(question) {
+                    if resolved_ids.contains(&explicit) {
+                        continue;
+                    }
+                    explicit
+                } else {
+                    loop {
+                        let candidate = format!("OQ{next_auto:03}");
+                        next_auto += 1;
+                        if !resolved_ids.contains(&candidate) {
+                            break candidate;
+                        }
+                    }
+                };
                 decisions.push(PrdDecisionItemV2 {
                     id: id.clone(),
                     kind: "open_question".to_owned(),
@@ -1194,6 +1376,261 @@ pub fn extract_prd_decisions(
     }
 
     (decisions, counts, warnings)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FenceState {
+    marker: u8,
+    len: usize,
+}
+
+fn update_fence_state(line: &str, fence: &mut Option<FenceState>) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return false;
+    }
+    let ch = bytes[i];
+    if ch != b'`' && ch != b'~' {
+        return false;
+    }
+    let mut run = 0usize;
+    while i + run < bytes.len() && bytes[i + run] == ch {
+        run += 1;
+    }
+    if run < 3 {
+        return false;
+    }
+    let rest = &line[i + run..];
+    match *fence {
+        None => {
+            if ch == b'`' && rest.contains('`') {
+                return false;
+            }
+            *fence = Some(FenceState {
+                marker: ch,
+                len: run,
+            });
+            true
+        }
+        Some(active) => {
+            if active.marker == ch && run >= active.len && rest.trim().is_empty() {
+                *fence = None;
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn parse_h2_heading_normalized(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
+        i += 1;
+    }
+    let rest = line.get(i..)?;
+    let after_hashes = rest.strip_prefix("##")?;
+    if !after_hashes.starts_with(' ') && !after_hashes.starts_with('\t') {
+        return None;
+    }
+    let trimmed = after_hashes.trim().trim_end_matches('#').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn is_top_level_bullet_line(line: &str) -> bool {
+    let trimmed_left = line.trim_start_matches(' ');
+    let leading_spaces = line.len().saturating_sub(trimmed_left.len());
+    if leading_spaces > 3 {
+        return false;
+    }
+    trimmed_left.starts_with("- ")
+        || trimmed_left.starts_with("* ")
+        || trimmed_left.starts_with("+ ")
+}
+
+/// Fence-aware PRD decision resolver: validates that `decision_id` exists in open decisions,
+/// removes the matched bullet from `## Open Questions`, and appends `- {decision_id}: {resolution}`
+/// inside the top-level `## Decisions` section (never corrupting later `## Tasks` sections).
+pub fn apply_prd_decision_resolution(
+    prd_id: &str,
+    markdown: &str,
+    decision_id: &str,
+    resolution: &str,
+) -> Result<String, ApiError> {
+    reject_secret_or_control(decision_id, "decision_id")?;
+    reject_secret_or_control(resolution, "resolution")?;
+    let dec_id = decision_id.trim();
+    let res_text = resolution.trim();
+    if dec_id.is_empty() || dec_id.len() > 128 {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "decision_id must be between 1 and 128 characters.",
+        ));
+    }
+    if res_text.is_empty() || res_text.len() > 8192 {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "resolution must be between 1 and 8192 characters.",
+        ));
+    }
+
+    let parsed =
+        parse_prd(markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
+    let (open_items, _, _) = extract_prd_decisions(prd_id, markdown);
+    let Some(matched_item) = open_items.iter().find(|item| item.id == dec_id) else {
+        return Err(ApiError::not_found(
+            "decision_not_found",
+            format!("Open decision {dec_id} was not found in this PRD."),
+        ));
+    };
+
+    // Determine which 0-based open-question bullet corresponds to `matched_item`.
+    let resolved_ids: HashSet<String> = parsed
+        .decisions
+        .iter()
+        .filter_map(|d| extract_leading_decision_id(d))
+        .collect();
+    let mut target_oq_idx: Option<usize> = None;
+    let mut next_auto: usize = 1;
+    for (idx, q) in parsed.open_questions.iter().enumerate() {
+        let q_id = if let Some(explicit) = extract_leading_decision_id(q) {
+            if resolved_ids.contains(&explicit) {
+                continue;
+            }
+            explicit
+        } else {
+            loop {
+                let candidate = format!("OQ{next_auto:03}");
+                next_auto += 1;
+                if !resolved_ids.contains(&candidate) {
+                    break candidate;
+                }
+            }
+        };
+        if q_id == matched_item.id {
+            target_oq_idx = Some(idx);
+            break;
+        }
+    }
+
+    let mut lines: Vec<String> = markdown.lines().map(ToOwned::to_owned).collect();
+
+    // Locate top-level `##` section ranges outside fenced code blocks.
+    let locate_sections = |ls: &[String]| -> Vec<(String, usize, usize)> {
+        let mut h2s: Vec<(String, usize)> = Vec::new();
+        let mut fence: Option<FenceState> = None;
+        for (i, line) in ls.iter().enumerate() {
+            if update_fence_state(line, &mut fence) || fence.is_some() {
+                continue;
+            }
+            if let Some(title) = parse_h2_heading_normalized(line) {
+                h2s.push((title, i));
+            }
+        }
+        let mut ranges = Vec::with_capacity(h2s.len());
+        for (idx, (title, start)) in h2s.iter().enumerate() {
+            let end = h2s.get(idx + 1).map_or(ls.len(), |(_, next_s)| *next_s);
+            ranges.push((title.clone(), *start, end));
+        }
+        ranges
+    };
+
+    // Step 1: Remove the matched bullet (and any indented continuation lines) from `## Open Questions`.
+    if let Some(target_idx) = target_oq_idx {
+        let sections = locate_sections(&lines);
+        if let Some((_, oq_start, oq_end)) = sections.iter().find(|(t, _, _)| t == "open questions")
+        {
+            let mut fence: Option<FenceState> = None;
+            let mut bullet_idx: usize = 0;
+            let mut remove_range: Option<(usize, usize)> = None;
+            let mut i = oq_start + 1;
+            while i < *oq_end {
+                if update_fence_state(&lines[i], &mut fence) || fence.is_some() {
+                    i += 1;
+                    continue;
+                }
+                if is_top_level_bullet_line(&lines[i]) {
+                    if bullet_idx == target_idx {
+                        let start_rm = i;
+                        let mut end_rm = i + 1;
+                        while end_rm < *oq_end {
+                            let next_l = &lines[end_rm];
+                            if next_l.trim().is_empty()
+                                || is_top_level_bullet_line(next_l)
+                                || parse_h2_heading_normalized(next_l).is_some()
+                            {
+                                break;
+                            }
+                            end_rm += 1;
+                        }
+                        remove_range = Some((start_rm, end_rm));
+                        break;
+                    }
+                    bullet_idx += 1;
+                }
+                i += 1;
+            }
+            if let Some((rm_start, rm_end)) = remove_range {
+                lines.drain(rm_start..rm_end);
+            }
+        }
+    }
+
+    // Step 2: Insert `- {dec_id}: {res_text}` inside the top-level `## Decisions` section
+    // (or create a clean `## Decisions` section right after `## Open Questions` or before `## Features`/`## Tasks`).
+    let decision_bullet = format!("- {dec_id}: {res_text}");
+    let sections = locate_sections(&lines);
+    if let Some((_, dec_start, dec_end)) = sections.iter().find(|(t, _, _)| t == "decisions") {
+        let mut insert_at = *dec_end;
+        while insert_at > dec_start + 1 && lines[insert_at - 1].trim().is_empty() {
+            insert_at -= 1;
+        }
+        if insert_at == dec_start + 1 {
+            // Section had only heading (and optional blank lines): ensure one blank line after heading.
+            lines.insert(insert_at, String::new());
+            insert_at += 1;
+        }
+        lines.insert(insert_at, decision_bullet);
+        // Ensure a blank line separates this section from a following `## ` heading.
+        if insert_at + 1 < lines.len() && !lines[insert_at + 1].trim().is_empty() {
+            lines.insert(insert_at + 1, String::new());
+        }
+    } else {
+        let insert_at = sections
+            .iter()
+            .find(|(t, _, _)| t == "open questions")
+            .map(|(_, _, end)| *end)
+            .or_else(|| {
+                sections
+                    .iter()
+                    .find(|(t, _, _)| t == "features" || t == "tasks")
+                    .map(|(_, start, _)| *start)
+            })
+            .unwrap_or(lines.len());
+        let mut block = Vec::with_capacity(4);
+        if insert_at > 0 && !lines[insert_at - 1].trim().is_empty() {
+            block.push(String::new());
+        }
+        block.push("## Decisions".to_owned());
+        block.push(String::new());
+        block.push(decision_bullet);
+        if insert_at < lines.len() && !lines[insert_at].trim().is_empty() {
+            block.push(String::new());
+        }
+        lines.splice(insert_at..insert_at, block);
+    }
+
+    let mut updated = lines.join("\n");
+    updated.push('\n');
+    let _ = parse_prd(&updated).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
+    Ok(updated)
 }
 
 /// Build [`PrdDocumentResponseV2`] for `GET /api/v2/repositories/{id}/prds/{prd_id}`.
@@ -1473,7 +1910,7 @@ pub async fn build_task_inspection(
     actor: Option<String>,
 ) -> Result<TaskInspectionResponseV2, ApiError> {
     validate_entity_id(prd_id, "prd_id")?;
-    validate_entity_id(task_id, "task_id")?;
+    validate_task_id_param(task_id, "task_id")?;
     let writable = allow_writes && repo.native_writer;
     let prd_owned = prd_id.to_owned();
     let task_owned = task_id.to_owned();
@@ -1590,8 +2027,9 @@ pub async fn build_task_inspection(
                 let (seq, cid, kind, pid, payload_json, rec_at) = r.map_err(|e| {
                     ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
                 })?;
-                let payload: Value =
+                let raw_payload: Value =
                     serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
+                let payload = sanitize_json_value(&raw_payload, &forbidden);
                 let item = json!({
                     "seq": seq,
                     "claim_id": cid,
@@ -1804,7 +2242,7 @@ pub async fn build_merge_check(
     task_id: &str,
 ) -> Result<MergeCheckResponseV2, ApiError> {
     validate_entity_id(prd_id, "prd_id")?;
-    validate_entity_id(task_id, "task_id")?;
+    validate_task_id_param(task_id, "task_id")?;
     let prd_owned = prd_id.to_owned();
     let task_owned = task_id.to_owned();
     let repo_clone = repo.clone();
@@ -1864,8 +2302,8 @@ pub async fn build_merge_check(
                 remote_checked: false,
                 base_reason: None,
                 behind_count: Some(u64::try_from(report.behind_base).unwrap_or(u64::MAX)),
-                has_conflicts: Some(false),
-                conflict_probe: Some("gix-readonly".to_owned()),
+                has_conflicts: None,
+                conflict_probe: None,
                 reason: if report.fresh {
                     None
                 } else {
@@ -2227,8 +2665,7 @@ pub async fn scan_frontier(
             if filter_repo_id.as_deref().is_some_and(|id| id != repo.id) {
                 continue;
             }
-            let events_path = repo.state_dir.join(EVENTS_LOG_FILENAME);
-            states.push(scan_single_repo_frontier(&repo.id, &events_path));
+            states.push(scan_single_repo_frontier(&repo.id, &repo.state_dir));
         }
         FrontierEventV2 {
             api_version: API_V2_VERSION.to_owned(),
@@ -2244,63 +2681,51 @@ pub async fn scan_frontier(
     })
 }
 
-fn scan_single_repo_frontier(repo_id: &str, events_path: &Path) -> FrontierRepoStateV2 {
-    let Ok(meta) = std::fs::symlink_metadata(events_path) else {
-        return FrontierRepoStateV2 {
-            repository_id: repo_id.to_owned(),
-            available: false,
-            event_count: None,
-            frontier_sha256: None,
-            size_bytes: None,
-        };
+fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> FrontierRepoStateV2 {
+    let unavailable = |size_bytes: Option<u64>| FrontierRepoStateV2 {
+        repository_id: repo_id.to_owned(),
+        available: false,
+        event_count: None,
+        frontier_sha256: None,
+        size_bytes,
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return FrontierRepoStateV2 {
-            repository_id: repo_id.to_owned(),
-            available: false,
-            event_count: None,
-            frontier_sha256: None,
-            size_bytes: None,
-        };
-    }
 
-    let size = meta.len();
+    if ensure_no_symlink_under(state_dir, Path::new(EVENTS_LOG_FILENAME)).is_err() {
+        return unavailable(None);
+    }
+    let events_path = state_dir.join(EVENTS_LOG_FILENAME);
+
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let Ok(mut file) = opts.open(events_path) else {
-        return FrontierRepoStateV2 {
-            repository_id: repo_id.to_owned(),
-            available: false,
-            event_count: None,
-            frontier_sha256: None,
-            size_bytes: None,
-        };
+    let Ok(mut file) = opts.open(&events_path) else {
+        return unavailable(None);
     };
+
+    // Use post-open descriptor metadata (never pre-open stat) to avoid TOCTOU races.
+    let Ok(meta) = file.metadata() else {
+        return unavailable(None);
+    };
+    if !meta.is_file() {
+        return unavailable(None);
+    }
+    let size = meta.len();
 
     let mut hasher = Sha256::new();
     if size > FRONTIER_FULL_HASH_MAX_BYTES {
         use std::io::{Seek, SeekFrom};
         let seek_pos = size.saturating_sub(FRONTIER_TAIL_HASH_BYTES as u64);
         if file.seek(SeekFrom::Start(seek_pos)).is_err() {
-            return FrontierRepoStateV2 {
-                repository_id: repo_id.to_owned(),
-                available: false,
-                event_count: None,
-                frontier_sha256: None,
-                size_bytes: Some(size),
-            };
+            return unavailable(Some(size));
         }
         let mut tail = Vec::with_capacity(FRONTIER_TAIL_HASH_BYTES);
-        if file.read_to_end(&mut tail).is_err() {
-            return FrontierRepoStateV2 {
-                repository_id: repo_id.to_owned(),
-                available: false,
-                event_count: None,
-                frontier_sha256: None,
-                size_bytes: Some(size),
-            };
+        if std::io::Read::by_ref(&mut file)
+            .take(FRONTIER_TAIL_HASH_BYTES as u64)
+            .read_to_end(&mut tail)
+            .is_err()
+        {
+            return unavailable(Some(size));
         }
         hasher.update(format!("tail:{size}:").as_bytes());
         hasher.update(&tail);
@@ -2313,26 +2738,27 @@ fn scan_single_repo_frontier(repo_id: &str, events_path: &Path) -> FrontierRepoS
         };
     }
 
+    let mut bounded =
+        std::io::Read::by_ref(&mut file).take(FRONTIER_FULL_HASH_MAX_BYTES.saturating_add(1));
     let mut buf = [0u8; 16_384];
+    let mut total_read: u64 = 0;
     let mut lines: u64 = 0;
     let mut last_byte: Option<u8> = None;
     loop {
-        match file.read(&mut buf) {
+        match bounded.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                total_read = total_read.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                if total_read > FRONTIER_FULL_HASH_MAX_BYTES {
+                    return unavailable(Some(total_read));
+                }
                 let slice = &buf[..n];
                 hasher.update(slice);
                 lines += u64::try_from(slice.iter().filter(|&&b| b == b'\n').count()).unwrap_or(0);
                 last_byte = slice.last().copied();
             }
             Err(_) => {
-                return FrontierRepoStateV2 {
-                    repository_id: repo_id.to_owned(),
-                    available: false,
-                    event_count: None,
-                    frontier_sha256: None,
-                    size_bytes: None,
-                };
+                return unavailable(None);
             }
         }
     }
@@ -2345,7 +2771,7 @@ fn scan_single_repo_frontier(repo_id: &str, events_path: &Path) -> FrontierRepoS
         available: true,
         event_count: Some(lines),
         frontier_sha256: Some(hex::encode(hasher.finalize())),
-        size_bytes: Some(size),
+        size_bytes: Some(total_read),
     }
 }
 

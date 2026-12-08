@@ -137,8 +137,9 @@ impl StoredGlobalSettings {
     }
 }
 
-/// Refuse symlink traversal on the target path and its immediate parent directory
-/// without tripping over OS-level temp root symlinks (such as `/var -> /private/var`).
+/// Refuse symlink traversal on the target path and all existing ancestor directories
+/// (allowing only standard depth-1 Unix OS root symlinks such as `/var -> /private/var`,
+/// `/tmp -> /private/tmp`, and `/etc -> /private/etc`).
 pub fn ensure_no_symlink_target(target: &Path) -> Result<(), ApiError> {
     if target
         .components()
@@ -149,22 +150,49 @@ pub fn ensure_no_symlink_target(target: &Path) -> Result<(), ApiError> {
             "Parent directory traversal is forbidden.",
         ));
     }
-    if let Some(parent) = target.parent()
-        && let Ok(meta) = fs::symlink_metadata(parent)
-        && meta.file_type().is_symlink()
-    {
-        return Err(ApiError::bad_request(
-            "symlink_refused",
-            "Refusing to access symlinked parent configuration directory.",
-        ));
-    }
-    if let Ok(meta) = fs::symlink_metadata(target)
-        && meta.file_type().is_symlink()
-    {
-        return Err(ApiError::bad_request(
-            "symlink_refused",
-            "Refusing to access symlinked configuration or state path.",
-        ));
+
+    let mut prefix = std::path::PathBuf::new();
+    let mut normal_depth: usize = 0;
+    let is_abs = target.is_absolute();
+    let total_normals = target
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+
+    for comp in target.components() {
+        prefix.push(comp);
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        normal_depth += 1;
+        let is_final = normal_depth == total_normals;
+        // On Unix (notably macOS), depth-1 OS directories like `/var`, `/tmp`, `/etc`
+        // may be system symlinks to `/private/*`. Every deeper ancestor and the final
+        // target itself MUST never be a symlink.
+        if is_abs && !is_final && normal_depth == 1 {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ApiError::bad_request(
+                    "symlink_refused",
+                    if is_final {
+                        "Refusing to access symlinked configuration or state path."
+                    } else {
+                        "Refusing to traverse symlinked ancestor configuration directory."
+                    },
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(ApiError::bad_gateway(
+                    "io_error",
+                    err.to_string(),
+                    &[target],
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -288,6 +316,20 @@ pub fn load_global_settings(path: &Path) -> Result<(StoredGlobalSettings, bool),
     }
     let parsed: StoredGlobalSettings = parse_bounded_yaml_default(&text)
         .map_err(|e| ApiError::bad_gateway("settings_parse_failed", e.to_string(), &[path]))?;
+    if let Err(err) = validate_stored_settings_invariants(&parsed) {
+        if err.code == "secret_literal_forbidden" {
+            return Err(ApiError::bad_gateway(
+                "settings_secret_rejected",
+                "Global settings file contains a disallowed secret or credential literal.",
+                &[path],
+            ));
+        }
+        return Err(ApiError::bad_gateway(
+            "settings_invalid",
+            err.message,
+            &[path],
+        ));
+    }
     Ok((parsed, true))
 }
 
@@ -436,10 +478,10 @@ fn validate_env_var_name(value: &str) -> Result<(), ApiError> {
 fn validate_custom_base_url(raw: &str) -> Result<(), ApiError> {
     reject_secret_or_control(raw, "custom_base_url")?;
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_whitespace) {
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_whitespace) {
         return Err(ApiError::bad_request(
             "invalid_request",
-            "custom_base_url must be a compact URL without whitespace.",
+            "custom_base_url must be a compact URL (1..=512 chars) without whitespace.",
         ));
     }
     let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
@@ -551,6 +593,20 @@ fn validate_stored_settings_invariants(settings: &StoredGlobalSettings) -> Resul
     if let Some(ref model) = settings.llm_model {
         validate_model_id(model)?;
     }
+    if !(1..=5).contains(&settings.auto_expand_threshold) {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "auto_expand_threshold must be between 1 and 5.",
+        ));
+    }
+    if let Some(ceiling) = settings.score_ceiling
+        && !(1..=5).contains(&ceiling)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "score_ceiling must be between 1 and 5.",
+        ));
+    }
     if let Some(ref actor) = settings.default_actor {
         reject_secret_or_control(actor, "default_actor")?;
         ActorId::new(actor.clone())
@@ -577,23 +633,29 @@ pub fn validate_and_apply_settings_patch(
     current: &StoredGlobalSettings,
     req: &SettingsUpdatePreviewRequestV2,
 ) -> Result<(StoredGlobalSettings, Vec<String>), ApiError> {
+    if req.clear_fields.len() > 16 {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "clear_fields cannot exceed 16 items.",
+        ));
+    }
     if let Some(ref model) = req.llm_model {
         validate_model_id(model)?;
     }
     if let Some(threshold) = req.auto_expand_threshold
-        && !(1..=100).contains(&threshold)
+        && !(1..=5).contains(&threshold)
     {
         return Err(ApiError::bad_request(
             "invalid_request",
-            "auto_expand_threshold must be between 1 and 100.",
+            "auto_expand_threshold must be between 1 and 5.",
         ));
     }
     if let Some(ceiling) = req.score_ceiling
-        && !(1..=100).contains(&ceiling)
+        && !(1..=5).contains(&ceiling)
     {
         return Err(ApiError::bad_request(
             "invalid_request",
-            "score_ceiling must be between 1 and 100.",
+            "score_ceiling must be between 1 and 5.",
         ));
     }
     if let Some(ref actor) = req.default_actor {

@@ -5,15 +5,17 @@
 //! zero CLI subprocess spawning, live optimistic CAS verification inside the serialized
 //! writer, and immediate SSE frontier broadcast upon every committed mutation.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
 use anvil_core::{
     AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, BundleReviewPolicy, ClaimId,
-    MIN_DELEGATED_REVIEW_RECEIPTS, PrdId, PrdStatus, ProofId, ScoringInput, TaskId, TaskStatus,
-    Timestamp, TrustList, VerificationContract, load_or_create_signer, parse_prd, score_task,
-    sha256_hex, sign_acceptance_proof,
+    ConfigError, ConfigLayer, DependencyEdit, DependencyGraph, MIN_DELEGATED_REVIEW_RECEIPTS,
+    ParsedPrd, PrdId, PrdStatus, ProofId, ScoringInput, TaskId, TaskStatus, Timestamp, TrustList,
+    VerificationContract, YamlLimits, apply_dependency_edits, load_config_layer_from_path,
+    load_or_create_signer, parse_prd, score_task, sha256_hex, sign_acceptance_proof,
 };
 use anvil_protocol::v2::{
     API_V2_ACCEPTANCE_NOT_GRANTED, API_V2_VERSION, ActionOutcomeV2, BundleCheckpointOutcomeV2,
@@ -28,20 +30,24 @@ use anvil_protocol::v2::{
 };
 use anvil_store::{
     BundleCheckpointInput, ClaimBundleInput, ClaimIdentity, ClaimTaskInput, CreateBundleInput,
-    CreateTaskInput, ParsedPrdSyncMetadata, RecordProgressInput, RenewClaimInput, Store,
-    StoreError, analyze_bundle_graph,
+    CreateTaskInput, MAX_BUNDLE_REVIEW_ROUNDS, MAX_BUNDLE_SERIAL_STAGES, MAX_BUNDLE_TASKS,
+    ParsedPrdSyncMetadata, RecordProgressInput, RenewClaimInput, Store, StoreError,
+    analyze_bundle_graph, open_readonly_connection,
 };
+use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::error::{ApiError, ServerError, map_store_error, sanitize_message};
 use crate::security::{HostLogRing, ScoreJobRegistry, generate_hex_token};
 use crate::settings::{
-    load_global_settings, save_global_settings, validate_and_apply_settings_patch,
+    ensure_no_symlink_target, ensure_no_symlink_under, load_global_settings,
+    reject_secret_or_control, save_global_settings, validate_and_apply_settings_patch,
 };
 use crate::snapshot::{
-    compute_selection_digest, compute_task_version, evaluate_task_editability,
-    extract_prd_decisions, normalize_prd_id, read_managed_prd_markdown,
+    TASK_REVISION_UNSUPPORTED_REASON, apply_prd_decision_resolution, compute_selection_digest,
+    compute_snapshot_digest_in_conn, compute_task_version, extract_prd_decisions, normalize_prd_id,
+    read_managed_prd_markdown, task_id_matches, validate_task_id_param,
 };
 use crate::{EnrolledRepository, FrontierNotification};
 
@@ -59,6 +65,7 @@ pub enum WriteCommand {
         stored_task_id: String,
         action: TaskActionKind,
         expected_task_version: String,
+        expected_snapshot_digest: Option<String>,
         reason: Option<String>,
         resolution: Option<CloseResolution>,
         duplicate_of: Option<String>,
@@ -291,6 +298,7 @@ fn handle_command(
             stored_task_id,
             action,
             expected_task_version,
+            expected_snapshot_digest,
             reason,
             resolution,
             duplicate_of,
@@ -303,6 +311,7 @@ fn handle_command(
                 &stored_task_id,
                 action,
                 &expected_task_version,
+                expected_snapshot_digest.as_deref(),
                 reason,
                 resolution,
                 duplicate_of,
@@ -723,6 +732,203 @@ fn handle_command(
     }
 }
 
+/// Validate `BundleCreatePreviewRequestV2` policy limits and fields strictly without silent clamping.
+pub(crate) fn validate_bundle_create_policy(
+    req: &BundleCreatePreviewRequestV2,
+) -> Result<(u32, u32, u32), ApiError> {
+    if req.task_ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "Bundle must include at least one member task.",
+        ));
+    }
+    if req.task_ids.len() > MAX_BUNDLE_TASKS as usize {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            format!("Bundle cannot exceed {MAX_BUNDLE_TASKS} member tasks."),
+        ));
+    }
+    for raw_tid in &req.task_ids {
+        validate_task_id_param(raw_tid, "task_id")?;
+    }
+    if !(1..=u64::from(MAX_BUNDLE_REVIEW_ROUNDS)).contains(&req.max_reviews) {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            format!("max_reviews must be between 1 and {MAX_BUNDLE_REVIEW_ROUNDS}."),
+        ));
+    }
+    if !(1..=u64::from(MAX_BUNDLE_TASKS)).contains(&req.max_tasks) {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            format!("max_tasks must be between 1 and {MAX_BUNDLE_TASKS}."),
+        ));
+    }
+    if !(1..=u64::from(MAX_BUNDLE_SERIAL_STAGES)).contains(&req.max_serial_stages) {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            format!("max_serial_stages must be between 1 and {MAX_BUNDLE_SERIAL_STAGES}."),
+        ));
+    }
+    if req.task_ids.len() as u64 > req.max_tasks {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "Bundle task_ids count cannot exceed max_tasks.",
+        ));
+    }
+    if req.required_angles.len() > 20 {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "required_angles cannot exceed 20 items.",
+        ));
+    }
+    let mut seen_angles = HashSet::with_capacity(req.required_angles.len());
+    for angle in &req.required_angles {
+        reject_secret_or_control(angle, "required_angles")?;
+        let trimmed = angle.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err(ApiError::bad_request(
+                "invalid_request",
+                "Each required_angles entry must be between 1 and 64 characters.",
+            ));
+        }
+        if !seen_angles.insert(trimmed.to_ascii_lowercase()) {
+            return Err(ApiError::bad_request(
+                "invalid_request",
+                "required_angles cannot contain duplicate entries.",
+            ));
+        }
+    }
+    if let Some(ref coord) = req.coordinator {
+        reject_secret_or_control(coord, "coordinator")?;
+        ActorId::new(coord.clone())
+            .map_err(|e| ApiError::bad_request("invalid_request", e.to_string()))?;
+    }
+    let max_reviews = u32::try_from(req.max_reviews)
+        .map_err(|_| ApiError::bad_request("invalid_request", "max_reviews out of range."))?;
+    let max_tasks = u32::try_from(req.max_tasks)
+        .map_err(|_| ApiError::bad_request("invalid_request", "max_tasks out of range."))?;
+    let max_stages = u32::try_from(req.max_serial_stages)
+        .map_err(|_| ApiError::bad_request("invalid_request", "max_serial_stages out of range."))?;
+    Ok((max_reviews, max_tasks, max_stages))
+}
+
+/// Validated task creation tuple prepared from a parsed PRD before any store write.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedPlanTask {
+    pub(crate) task_id: TaskId,
+    pub(crate) depends_on: Vec<TaskId>,
+    pub(crate) conflict_files: Vec<String>,
+}
+
+/// Prepare and DAG-validate all tasks parsed from a PRD before any store mutation, matching `anvil-cli`.
+pub(crate) fn prepare_validated_plan_tasks(
+    pid: &PrdId,
+    parsed: &ParsedPrd,
+) -> Result<Vec<PreparedPlanTask>, ApiError> {
+    let qualify_ids = pid.as_str() != "PRD-default";
+    let slug = pid.as_str().strip_prefix("PRD-").unwrap_or(pid.as_str());
+    let map_id = |bare: &TaskId| -> Result<TaskId, ApiError> {
+        if qualify_ids && bare.prd_prefix().is_none() {
+            TaskId::qualify(slug, bare.as_str())
+                .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))
+        } else {
+            Ok(bare.clone())
+        }
+    };
+
+    let mut graph = DependencyGraph::default();
+    let mut edits = Vec::new();
+    let mut prepared = Vec::with_capacity(parsed.tasks.len());
+    for pt in &parsed.tasks {
+        let qid = map_id(&pt.id)?;
+        graph.edges.entry(qid.clone()).or_default();
+        let mut deps = Vec::with_capacity(pt.dependencies.len());
+        for dep in &pt.dependencies {
+            let qdep = map_id(dep)?;
+            edits.push(DependencyEdit::Add {
+                task_id: qid.clone(),
+                depends_on: qdep.clone(),
+            });
+            deps.push(qdep);
+        }
+        let conflict_files: Vec<String> = pt
+            .likely_files
+            .iter()
+            .filter_map(|p| {
+                let trimmed = p.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            })
+            .collect();
+        prepared.push(PreparedPlanTask {
+            task_id: qid,
+            depends_on: deps,
+            conflict_files,
+        });
+    }
+    let _validated = apply_dependency_edits(&graph, &edits)
+        .map_err(|e| ApiError::bad_request("dependency_cycle", e.to_string()))?;
+    Ok(prepared)
+}
+
+/// Resolve symlink-safe `keys_dir` and `trust_list_path` for a repository, honoring `<state_dir>/config.yaml`
+/// overrides if present and matching `anvil-cli` (`<state_dir>/keys` and `<state_dir>/trusted_reviewers.txt`).
+fn resolve_signing_and_trust_paths(
+    repo: &EnrolledRepository,
+    forbidden: &[&Path],
+) -> Result<(PathBuf, PathBuf), ApiError> {
+    ensure_no_symlink_under(&repo.state_dir, Path::new("config.yaml"))?;
+    let cfg_path = repo.state_dir.join("config.yaml");
+    let layer = match load_config_layer_from_path(&cfg_path, YamlLimits::default()) {
+        Ok(layer) => layer,
+        Err(ConfigError::FileNotFound { .. }) => ConfigLayer::default(),
+        Err(err) => {
+            return Err(ApiError::bad_gateway(
+                "config_error",
+                err.to_string(),
+                forbidden,
+            ));
+        }
+    };
+
+    let keys_dir = match layer.keys_dir {
+        Some(custom) => {
+            if custom.is_absolute() {
+                ensure_no_symlink_target(&custom)?;
+                custom
+            } else {
+                ensure_no_symlink_under(&repo.state_dir, &custom)?;
+                repo.state_dir.join(custom)
+            }
+        }
+        None => {
+            ensure_no_symlink_under(&repo.state_dir, Path::new("keys"))?;
+            repo.state_dir.join("keys")
+        }
+    };
+
+    let trust_list_path = match layer.trust_list_path {
+        Some(custom) => {
+            if custom.is_absolute() {
+                ensure_no_symlink_target(&custom)?;
+                custom
+            } else {
+                ensure_no_symlink_under(&repo.state_dir, &custom)?;
+                repo.state_dir.join(custom)
+            }
+        }
+        None => {
+            ensure_no_symlink_under(&repo.state_dir, Path::new("trusted_reviewers.txt"))?;
+            repo.state_dir.join("trusted_reviewers.txt")
+        }
+    };
+
+    Ok((keys_dir, trust_list_path))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_confirm_task_action(
     repo: &EnrolledRepository,
@@ -731,14 +937,35 @@ fn exec_confirm_task_action(
     stored_task_id: &str,
     action: TaskActionKind,
     expected_task_version: &str,
+    expected_snapshot_digest: Option<&str>,
     reason: Option<String>,
     resolution: Option<CloseResolution>,
     duplicate_of: Option<String>,
 ) -> Result<ConfirmTaskActionOutcomeV2, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    if let Some(ref r) = reason {
+        reject_secret_or_control(r, "reason")?;
+    }
+    if let Some(ref dup) = duplicate_of {
+        reject_secret_or_control(dup, "duplicate_of")?;
+        validate_task_id_param(dup, "duplicate_of")?;
+    }
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
     let tid = TaskId::new(stored_task_id.to_owned())
         .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
+
+    if let Some(exp_sd) = expected_snapshot_digest {
+        let ro_conn = open_readonly_connection(&store.db_path()).map_err(|e| {
+            ApiError::bad_gateway("repository_unavailable", e.to_string(), &forbidden)
+        })?;
+        let live_sd = compute_snapshot_digest_in_conn(&ro_conn, &forbidden)?;
+        if live_sd != exp_sd {
+            return Err(ApiError::conflict(
+                "stale_state",
+                "Repository snapshot changed since preview. Refresh and preview the action again.",
+            ));
+        }
+    }
 
     let live_ver = live_task_version_from_store(&store, &tid)?;
     if live_ver != expected_task_version {
@@ -768,6 +995,32 @@ fn exec_confirm_task_action(
 
     match action {
         TaskActionKind::Ready => {
+            if !matches!(task.status, TaskStatus::Drafted | TaskStatus::Reviewed) {
+                return Err(ApiError::conflict(
+                    "state_conflict",
+                    format!(
+                        "Task in status '{}' cannot transition to 'ready'.",
+                        task.status
+                    ),
+                ));
+            }
+            if task.active_claim_id.is_some() {
+                return Err(ApiError::conflict(
+                    "state_conflict",
+                    "Cannot mark a task ready while it has an active claim.",
+                ));
+            }
+            // Pre-validate owning PRD approval BEFORE committing Drafted -> Reviewed so a
+            // rejected Ready transition never leaves a partial state mutation behind.
+            let owning_prd = store
+                .get_prd(&task.prd_id)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            if owning_prd.status != PrdStatus::Approved {
+                return Err(ApiError::conflict(
+                    "state_conflict",
+                    "Owning PRD must be approved before promoting tasks to ready.",
+                ));
+            }
             if task.status == TaskStatus::Drafted {
                 store
                     .transition_task(&tid, TaskStatus::Reviewed, None, actor.clone(), now)
@@ -933,9 +1186,33 @@ fn exec_confirm_task_action(
             let verified_opt = store
                 .get_latest_verified_proof(&tid, &active_cid)
                 .map_err(|e| map_store_error(&e, &forbidden))?;
-            let signer = load_or_create_signer(&repo.state_dir)
-                .map_err(|e| ApiError::bad_gateway("signer_error", e.to_string(), &forbidden))?;
-            let trust = TrustList::from_entries([signer.public_key_hex()]);
+            let (keys_dir, trust_list_path) = resolve_signing_and_trust_paths(repo, &forbidden)?;
+            // Fail closed BEFORE touching keys_dir when trusted_reviewers.txt is missing/empty/invalid.
+            let reviewer_trust = TrustList::load_from_path(&trust_list_path).map_err(|e| {
+                ApiError::with_forbidden_paths(
+                    StatusCode::FORBIDDEN,
+                    "trust_verification_failed",
+                    e.to_string(),
+                    &forbidden,
+                )
+            })?;
+            if reviewer_trust.is_empty() {
+                return Err(ApiError::with_forbidden_paths(
+                    StatusCode::FORBIDDEN,
+                    "trust_verification_failed",
+                    "Fail-closed trust list is missing or empty; configure trusted_reviewers.txt before approving or rejecting tasks.",
+                    &forbidden,
+                ));
+            }
+            let verifier_trust = reviewer_trust.clone();
+            let signer = load_or_create_signer(&keys_dir).map_err(|e| {
+                ApiError::with_forbidden_paths(
+                    StatusCode::FORBIDDEN,
+                    "signer_error",
+                    e.to_string(),
+                    &forbidden,
+                )
+            })?;
             let prf_hex = generate_hex_token(8)
                 .map_err(|e| ApiError::bad_gateway("csprng_failed", e.to_string(), &forbidden))?
                 .to_ascii_uppercase();
@@ -972,7 +1249,14 @@ fn exec_confirm_task_action(
                 None
             };
             store
-                .apply_review(acceptance, &trust, &trust, authority.as_ref(), actor, now)
+                .apply_review(
+                    acceptance,
+                    &reviewer_trust,
+                    &verifier_trust,
+                    authority.as_ref(),
+                    actor,
+                    now,
+                )
                 .map_err(|e| map_store_error(&e, &forbidden))?;
             Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
                 ok: true,
@@ -1083,18 +1367,44 @@ fn exec_revise_task(
             "Task does not exist in this campaign.",
         ));
     }
-    let editability = evaluate_task_editability(
-        &task.status.to_string(),
-        task.active_claim_id.is_some(),
-        false,
-        true,
-    );
-    if !editability.editable {
+    if matches!(
+        task.status,
+        TaskStatus::Claimed
+            | TaskStatus::InProgress
+            | TaskStatus::Blocked
+            | TaskStatus::NeedsReview
+            | TaskStatus::Accepted
+            | TaskStatus::Done
+            | TaskStatus::Closed
+    ) {
         return Err(ApiError::conflict(
             "task_not_editable",
-            editability
-                .reason
-                .unwrap_or_else(|| "Task is not editable in its current state.".to_owned()),
+            "Task cannot be edited while claimed, under review, or terminal.",
+        ));
+    }
+    let bundle_owned = open_readonly_connection(&store.db_path())
+        .map_err(|e| ApiError::bad_gateway("repository_unavailable", e.to_string(), &forbidden))?
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM bundle_members bm
+                 INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
+                 WHERE bm.task_id = ?1
+                   AND b.status NOT IN ('completed', 'superseded', 'withdrawn')
+             )",
+            rusqlite::params![task.task_id.as_str()],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+    if bundle_owned {
+        return Err(ApiError::conflict(
+            "task_not_editable",
+            "Task belongs to a non-terminal execution bundle.",
+        ));
+    }
+    if task.active_claim_id.is_some() {
+        return Err(ApiError::conflict(
+            "task_not_editable",
+            "Release the active claim before revising task specification.",
         ));
     }
     if req.expected_revision != 1
@@ -1109,7 +1419,7 @@ fn exec_revise_task(
     // Fail closed without ever mutating state.db out of band of events.jsonl.
     Err(ApiError::conflict(
         "task_revision_unsupported",
-        "Inline task metadata revision requires a v2 TaskRevised event; revise via PRD and re-plan.",
+        TASK_REVISION_UNSUPPORTED_REASON,
     ))
 }
 
@@ -1248,6 +1558,9 @@ fn exec_confirm_prd_action(
     notes: Option<String>,
 ) -> Result<PrdDocumentResponseV2, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    if let Some(ref n) = notes {
+        reject_secret_or_control(n, "notes")?;
+    }
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
     let pid = normalize_prd_id(prd_id)?;
     let current = store
@@ -1293,11 +1606,8 @@ fn exec_confirm_prd_action(
                     "Managed PRD markdown is unavailable.",
                 ));
             };
-            let updated_md = if existing_md.contains("\n## Decisions") {
-                format!("{existing_md}\n- {dec_id}: {res_text}\n")
-            } else {
-                format!("{existing_md}\n## Decisions\n\n- {dec_id}: {res_text}\n")
-            };
+            let updated_md =
+                apply_prd_decision_resolution(pid.as_str(), &existing_md, dec_id, res_text)?;
             let parsed = parse_prd(&updated_md)
                 .map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
             store
@@ -1342,51 +1652,32 @@ fn exec_confirm_plan_prd(
     };
     let parsed =
         parse_prd(&markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
+    let prepared = prepare_validated_plan_tasks(&pid, &parsed)?;
 
     let existing_tasks = store
-        .list_tasks_for_prd(&pid)
+        .list_tasks()
         .map_err(|e| map_store_error(&e, &forbidden))?;
-    let existing_ids: std::collections::HashSet<String> = existing_tasks
+    let existing_ids: HashSet<String> = existing_tasks
         .into_iter()
         .map(|t| t.task_id.to_string())
         .collect();
 
     let now = Timestamp::now();
     let mut created_ids = Vec::new();
-    let slug = pid.as_str().strip_prefix("PRD-").unwrap_or(pid.as_str());
-    for pt in &parsed.tasks {
-        let qualified = if pid.as_str() == "PRD-default" {
-            pt.id.clone()
-        } else {
-            TaskId::qualify(slug, pt.id.as_str())
-                .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?
-        };
-        if existing_ids.contains(qualified.as_str()) || existing_ids.contains(pt.id.as_str()) {
+    for (pt, prep) in parsed.tasks.iter().zip(prepared) {
+        if existing_ids.contains(prep.task_id.as_str()) {
             continue;
         }
-        let deps: Vec<TaskId> = pt
-            .dependencies
-            .iter()
-            .map(|d| {
-                if pid.as_str() == "PRD-default" {
-                    Ok(d.clone())
-                } else {
-                    TaskId::qualify(slug, d.as_str())
-                }
-            })
-            .collect::<Result<_, _>>()
-            .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
-
         store
             .create_task(
                 CreateTaskInput {
-                    task_id: qualified.clone(),
+                    task_id: prep.task_id.clone(),
                     prd_id: pid.clone(),
                     title: pt.title.clone(),
                     acceptance_criteria: pt.acceptance_criteria.clone(),
-                    conflict_files: pt.likely_files.clone(),
+                    conflict_files: prep.conflict_files,
                     conflict_groups: Vec::new(),
-                    depends_on: deps,
+                    depends_on: prep.depends_on,
                     verification_contract: VerificationContract {
                         required_commands: pt.verification_commands.clone(),
                         ..VerificationContract::default()
@@ -1396,7 +1687,7 @@ fn exec_confirm_plan_prd(
                 now,
             )
             .map_err(|e| map_store_error(&e, &forbidden))?;
-        created_ids.push(qualified.to_string());
+        created_ids.push(prep.task_id.to_string());
     }
 
     Ok(PlanOutcomeV2 {
@@ -1540,12 +1831,15 @@ fn exec_confirm_score_tasks(
     let filtered: Vec<_> = all_tasks
         .into_iter()
         .filter(|t| {
-            if let Some(ref tid) = task_id {
-                return t.task_id.as_str() == tid.as_str();
+            if !all_prds
+                && let Some(ref pid) = canon_prd_filter
+                && t.prd_id.as_str() != pid.as_str()
+                && prd_id.as_deref() != Some(t.prd_id.as_str())
+            {
+                return false;
             }
-            if !all_prds && let Some(ref pid) = canon_prd_filter {
-                return t.prd_id.as_str() == pid.as_str()
-                    || prd_id.as_deref() == Some(t.prd_id.as_str());
+            if let Some(ref tid) = task_id {
+                return task_id_matches(t.task_id.as_str(), t.prd_id.as_str(), tid.as_str());
             }
             true
         })
@@ -1633,24 +1927,52 @@ fn exec_confirm_bundle_create(
     expected_scope_digest: &str,
 ) -> Result<BundleCreateOutcomeV2, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let (max_reviews, max_tasks, max_stages) = validate_bundle_create_policy(req)?;
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
     let pid = normalize_prd_id(&req.prd_id)?;
+    let slug = pid.as_str().strip_prefix("PRD-").unwrap_or(pid.as_str());
 
     let mut member_ids = Vec::with_capacity(req.task_ids.len());
+    let mut seen_member_ids = HashSet::with_capacity(req.task_ids.len());
     let mut member_views = Vec::with_capacity(req.task_ids.len());
     let mut digest_items = Vec::with_capacity(req.task_ids.len());
     for raw_tid in &req.task_ids {
-        let tid = TaskId::new(raw_tid.clone())
+        let parsed_tid = TaskId::new(raw_tid.clone())
             .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
-        let task = store
-            .get_task(&tid)
-            .map_err(|e| map_store_error(&e, &forbidden))?;
+        let candidate_tid = if pid.as_str() != "PRD-default" && parsed_tid.prd_prefix().is_none() {
+            TaskId::qualify(slug, parsed_tid.as_str())
+                .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?
+        } else {
+            parsed_tid.clone()
+        };
+        let task = match store.get_task(&candidate_tid) {
+            Ok(t) => t,
+            Err(_) if candidate_tid != parsed_tid => store
+                .get_task(&parsed_tid)
+                .map_err(|e| map_store_error(&e, &forbidden))?,
+            Err(e) => return Err(map_store_error(&e, &forbidden)),
+        };
+        if task.prd_id != pid {
+            return Err(ApiError::conflict(
+                "task_prd_mismatch",
+                format!(
+                    "Task {} belongs to {} rather than {}.",
+                    task.task_id, task.prd_id, pid
+                ),
+            ));
+        }
+        if !seen_member_ids.insert(task.task_id.clone()) {
+            return Err(ApiError::bad_request(
+                "duplicate_task_id",
+                format!("Duplicate bundle member task {}.", task.task_id),
+            ));
+        }
         digest_items.push((
             task.task_id.to_string(),
             task.status.to_string(),
             task.updated_at.to_rfc3339_z(),
         ));
-        member_ids.push(tid);
+        member_ids.push(task.task_id.clone());
         member_views.push(task);
     }
     digest_items.sort();
@@ -1670,14 +1992,17 @@ fn exec_confirm_bundle_create(
     let required_angles = if req.required_angles.is_empty() {
         BundleReviewPolicy::default().required_angles
     } else {
-        req.required_angles.clone()
+        req.required_angles
+            .iter()
+            .map(|a| a.trim().to_owned())
+            .collect()
     };
     let policy = BundleReviewPolicy {
         required_angles,
         min_independent_reviewers: MIN_DELEGATED_REVIEW_RECEIPTS,
-        max_review_rounds: u32::try_from(req.max_reviews.clamp(1, 10)).unwrap_or(3),
-        max_tasks: u32::try_from(req.max_tasks.clamp(1, 64)).unwrap_or(12),
-        max_serial_stages: u32::try_from(req.max_serial_stages.clamp(1, 64)).unwrap_or(6),
+        max_review_rounds: max_reviews,
+        max_tasks,
+        max_serial_stages: max_stages,
     };
 
     let graph = analyze_bundle_graph(&member_views, policy.max_serial_stages)

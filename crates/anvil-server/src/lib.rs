@@ -38,10 +38,18 @@ pub const DEFAULT_MAX_SSE_CONNECTIONS: usize = 32;
 pub const DEFAULT_MAX_PENDING_PREVIEWS: usize = 128;
 /// Default TTL for single-use preview tokens (5 minutes).
 pub const DEFAULT_PREVIEW_TTL_SECS: u64 = 300;
+/// Minimum permitted preview token TTL (`1` second).
+pub const MIN_PREVIEW_TTL_SECS: u64 = 1;
+/// Maximum permitted preview token TTL (`24` hours).
+pub const MAX_PREVIEW_TTL_SECS: u64 = 86_400;
 /// Default per-repository read-only SQLite connection pool size.
 pub const DEFAULT_READ_POOL_SIZE: usize = 4;
 /// Default SSE keepalive interval in seconds.
 pub const DEFAULT_SSE_KEEPALIVE_SECS: u64 = 15;
+/// Minimum permitted SSE keepalive interval (`1` second).
+pub const MIN_SSE_KEEPALIVE_SECS: u64 = 1;
+/// Maximum permitted SSE keepalive interval (`1` hour).
+pub const MAX_SSE_KEEPALIVE_SECS: u64 = 3_600;
 
 /// Notification broadcast when a repository's event frontier or score job changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +197,20 @@ impl ServerConfig {
             return Err(ServerError::InvalidConfig(
                 "read_pool_size must be >= 1".to_owned(),
             ));
+        }
+        if self.preview_ttl < Duration::from_secs(MIN_PREVIEW_TTL_SECS)
+            || self.preview_ttl > Duration::from_secs(MAX_PREVIEW_TTL_SECS)
+        {
+            return Err(ServerError::InvalidConfig(format!(
+                "preview_ttl must be between {MIN_PREVIEW_TTL_SECS}s and {MAX_PREVIEW_TTL_SECS}s"
+            )));
+        }
+        if self.sse_keepalive_interval < Duration::from_secs(MIN_SSE_KEEPALIVE_SECS)
+            || self.sse_keepalive_interval > Duration::from_secs(MAX_SSE_KEEPALIVE_SECS)
+        {
+            return Err(ServerError::InvalidConfig(format!(
+                "sse_keepalive_interval must be between {MIN_SSE_KEEPALIVE_SECS}s and {MAX_SSE_KEEPALIVE_SECS}s"
+            )));
         }
         let mut seen_ids = HashSet::with_capacity(self.repositories.len());
         for repo in &self.repositories {
