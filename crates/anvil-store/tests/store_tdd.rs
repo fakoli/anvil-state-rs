@@ -1271,7 +1271,14 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             claim_t.checked_add_secs(601).unwrap(),
         )
         .unwrap_err();
-    assert!(matches!(desync_err, StoreError::CorruptEventLog { .. }));
+    assert!(matches!(
+        desync_err,
+        StoreError::LogDbDivergence {
+            log_seq,
+            db_seq,
+            ..
+        } if log_seq == next_seq && db_seq == next_seq - 1
+    ));
 
     // And replay_from_empty cleanly recovers the committed log-ahead event!
     let (recovered, report) = Store::replay_from_empty(state_dir.path()).unwrap();

@@ -20,6 +20,7 @@ pub use snapshot::{
     EvidenceRecordView, PrdView, ProgressView, ProjectStatus, ReplayReport, TaskView,
 };
 pub use store::{
-    ClaimTaskInput, CreateTaskInput, EVENTS_LOG_FILENAME, RecordProgressInput, RenewClaimInput,
-    STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store,
+    AUDIT_LOG_FILENAME, AuditKind, AuditRecord, ClaimTaskInput, CreateTaskInput,
+    EVENTS_LOG_FILENAME, RecordProgressInput, RenewClaimInput, STATE_DB_FILENAME,
+    STATE_LOCK_FILENAME, Store,
 };

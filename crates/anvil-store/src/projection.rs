@@ -501,6 +501,28 @@ pub(crate) fn load_head(conn: &Connection) -> Result<(u64, Option<EventId>), Sto
     Ok((seq, event_id))
 }
 
+pub(crate) fn load_events_index_head(
+    conn: &Connection,
+) -> Result<(u64, Option<EventId>), StoreError> {
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT seq, event_id FROM events_index ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((raw_seq, raw_id)) => {
+            let seq = u64::try_from(raw_seq).map_err(|_| StoreError::CorruptEventLog {
+                line: 0,
+                reason: format!("negative seq {raw_seq} in events_index"),
+            })?;
+            Ok((seq, Some(EventId::new(raw_id)?)))
+        }
+        None => Ok((0, None)),
+    }
+}
+
 pub(crate) fn load_policy(conn: &Connection) -> Result<EvidenceGatePolicy, StoreError> {
     let json: Option<String> = conn
         .query_row(
