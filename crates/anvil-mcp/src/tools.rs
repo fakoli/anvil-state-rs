@@ -7,7 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -47,6 +47,9 @@ use crate::{AnvilMcpServer, EnvLookup, HarnessKind, detect_harness_from_env};
 const MAX_GITDIR_POINTER_BYTES: usize = 4 * 1024;
 const MAX_LOCAL_JSON_FILE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_COMPACT_TASK_LIMIT: usize = 50;
+const ANVIL_MANAGED_WORKTREE_MARKER: &str = "anvil-managed";
+const ANVIL_WORKTREES_DIRNAME: &str = ".worktrees";
+const HARNESS_WORKTREE_PARENT_DIRS: &[&str] = &[".claude", ".codex", ".cursor", ".agy", ".pi"];
 static TEMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Typed error returned by MCP tool handlers before rendering into a redacted
@@ -1212,19 +1215,23 @@ fn is_initialized_state_dir(dir: &Path) -> bool {
     dir.join(EVENTS_LOG_FILENAME).is_file() || dir.join(STATE_DB_FILENAME).is_file()
 }
 
-fn discover_project_anchor(start: &Path) -> PathBuf {
+fn discover_project_anchor(start: &Path, env: &EnvLookup) -> PathBuf {
+    let home = env_home_dir(env).ok();
     let mut cur = Some(start);
-    let mut git_root: Option<PathBuf> = None;
     while let Some(dir) = cur {
-        if is_initialized_state_dir(&dir.join(ANVIL_STATE_DIRNAME)) {
+        if dir.join(".git").exists() || is_initialized_state_dir(&dir.join(ANVIL_STATE_DIRNAME)) {
             return dir.to_path_buf();
         }
-        if git_root.is_none() && dir.join(".git").exists() {
-            git_root = Some(dir.to_path_buf());
+        if let Some(ref home_dir) = home
+            && let Ok(canon) = fs::canonicalize(dir)
+            && let Ok(paths) = resolve_workspace_paths(&canon, home_dir, StateLayout::Home)
+            && is_initialized_state_dir(&paths.state_dir)
+        {
+            return dir.to_path_buf();
         }
         cur = dir.parent();
     }
-    git_root.unwrap_or_else(|| start.to_path_buf())
+    start.to_path_buf()
 }
 
 fn env_home_dir(env: &EnvLookup) -> Result<PathBuf, ToolError> {
@@ -1418,7 +1425,7 @@ fn resolve_workspace(
                 dir.display()
             )));
         }
-        let anchor = discover_project_anchor(&working_dir);
+        let anchor = discover_project_anchor(&working_dir, env);
         return resolve_from_repo_path(&working_dir, &anchor, layout_override, env);
     }
 
@@ -1439,7 +1446,7 @@ fn resolve_workspace(
                 .unwrap_or_else(|| canonical_target.clone());
             let workspace_key = workspace_key_for_root(&workspace_dir);
             let managed_prds_dir = canonical_target.join(MANAGED_PRDS_DIRNAME);
-            let checkout_anchor = discover_project_anchor(&working_dir);
+            let checkout_anchor = discover_project_anchor(&working_dir, env);
             let checkout_root = fs::canonicalize(&checkout_anchor).unwrap_or(checkout_anchor);
             let config = load_config_best_effort(&checkout_root, &canonical_target, env)?;
             return Ok(ResolvedWorkspace {
@@ -1454,12 +1461,12 @@ fn resolve_workspace(
                 config,
             });
         }
-        let anchor = discover_project_anchor(&canonical_target);
+        let anchor = discover_project_anchor(&canonical_target, env);
         return resolve_from_repo_path(&canonical_target, &anchor, layout_override, env);
     }
 
     // Priority 4: CWD walk-up.
-    let anchor = discover_project_anchor(&working_dir);
+    let anchor = discover_project_anchor(&working_dir, env);
     resolve_from_repo_path(&working_dir, &anchor, layout_override, env)
 }
 
@@ -1580,7 +1587,60 @@ fn read_small_text(path: &Path, max_bytes: usize) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-/// Detect `WorktreeKind` (`primary | linked_harness | anvil_managed`) for `working_dir` (`OQ001`).
+fn has_anvil_managed_marker(git_dir: &Path) -> bool {
+    let marker = git_dir.join(ANVIL_MANAGED_WORKTREE_MARKER);
+    fs::symlink_metadata(marker)
+        .is_ok_and(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink())
+}
+
+fn is_under_anvil_worktrees_dir(worktree_root: &Path, canonical_repo_root: &Path) -> bool {
+    let Ok(rel) = worktree_root.strip_prefix(canonical_repo_root) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    matches!(comps.next(), Some(Component::Normal(first)) if first == ANVIL_WORKTREES_DIRNAME)
+        && comps.next().is_some()
+}
+
+fn is_under_harness_worktrees_dir(worktree_root: &Path) -> bool {
+    let components: Vec<&str> = worktree_root
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(seg) => seg.to_str(),
+            _ => None,
+        })
+        .collect();
+    components.windows(2).any(|pair| {
+        HARNESS_WORKTREE_PARENT_DIRS
+            .iter()
+            .any(|dir| pair[0].eq_ignore_ascii_case(dir))
+            && pair[1].eq_ignore_ascii_case("worktrees")
+    })
+}
+
+fn is_anvil_worktree_name(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("anvil-wt-") {
+        return !rest.is_empty()
+            && rest
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric());
+    }
+    if let Some(rest) = name.strip_prefix("wt-") {
+        let mut bytes = rest.bytes();
+        let Some(prefix) = bytes.next() else {
+            return false;
+        };
+        let Some(second) = bytes.next() else {
+            return false;
+        };
+        return matches!(prefix, b't' | b'T' | b'b' | b'B') && second.is_ascii_digit();
+    }
+    false
+}
+
+/// Detect `WorktreeKind` (`primary | linked_harness | anvil_managed`) for `working_dir` (`OQ001`),
+/// matching `anvil-git`'s exact classification precedence.
 #[must_use]
 pub fn detect_worktree_kind(working_dir: &Path) -> WorktreeKind {
     let mut cur = Some(working_dir);
@@ -1591,35 +1651,62 @@ pub fn detect_worktree_kind(working_dir: &Path) -> WorktreeKind {
                 return WorktreeKind::Primary;
             }
             if meta.is_file() && !meta.file_type().is_symlink() {
-                let dir_str = dir.to_string_lossy();
-                let basename = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-                let is_anvil_named = basename.starts_with("wt-")
-                    || basename.starts_with("anvil-wt-")
-                    || dir_str.contains("/.worktrees/")
-                    || dir_str.contains("\\.worktrees\\");
-                if is_anvil_named {
-                    return WorktreeKind::AnvilManaged;
-                }
-                if let Some(gitdir) = read_small_text(&dot_git, MAX_GITDIR_POINTER_BYTES) {
-                    if let Some(raw_gd) = gitdir.trim().strip_prefix("gitdir:") {
-                        let gd_path = PathBuf::from(raw_gd.trim());
-                        let resolved_gd = if gd_path.is_absolute() {
+                let resolved_gd: Option<PathBuf> =
+                    read_small_text(&dot_git, MAX_GITDIR_POINTER_BYTES).and_then(|gitdir| {
+                        let raw_gd = gitdir.trim().strip_prefix("gitdir:")?.trim();
+                        if raw_gd.is_empty() {
+                            return None;
+                        }
+                        let gd_path = PathBuf::from(raw_gd);
+                        Some(if gd_path.is_absolute() {
                             gd_path
                         } else {
                             dir.join(gd_path)
-                        };
-                        if let Ok(marker_meta) =
-                            fs::symlink_metadata(resolved_gd.join("anvil-managed"))
-                            && marker_meta.is_file()
-                            && !marker_meta.file_type().is_symlink()
-                        {
-                            return WorktreeKind::AnvilManaged;
-                        }
-                    }
-                    if gitdir.contains("wt-") || gitdir.contains(".worktrees") {
-                        return WorktreeKind::AnvilManaged;
-                    }
+                        })
+                    });
+
+                // 1. Explicit non-symlink `<git_dir>/anvil-managed` marker.
+                if resolved_gd.as_deref().is_some_and(has_anvil_managed_marker) {
+                    return WorktreeKind::AnvilManaged;
                 }
+
+                let canonical_wt = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+                let canonical_repo =
+                    canonicalize_repo_root(dir).unwrap_or_else(|_| canonical_wt.clone());
+
+                // 2. Explicit `<repo>/.worktrees/<name>` directory layout.
+                if is_under_anvil_worktrees_dir(&canonical_wt, &canonical_repo) {
+                    return WorktreeKind::AnvilManaged;
+                }
+
+                // 3. Explicit harness-managed worktree parent directories
+                //    (`.claude/.codex/.cursor/.agy/.pi/worktrees/...`).
+                if is_under_harness_worktrees_dir(&canonical_wt)
+                    || is_under_harness_worktrees_dir(dir)
+                {
+                    return WorktreeKind::LinkedHarness;
+                }
+
+                // 4. Strict sibling Anvil worktree naming convention
+                //    (`anvil-wt-<alnum>...` or `wt-[tTbB]<digit>...`) on basename or worktree name.
+                let basename = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                let worktree_name = resolved_gd.as_deref().and_then(|gd| {
+                    let parent_is_worktrees = gd
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n == "worktrees");
+                    parent_is_worktrees
+                        .then(|| gd.file_name().and_then(|n| n.to_str()))
+                        .flatten()
+                });
+                if is_anvil_worktree_name(basename)
+                    || worktree_name.is_some_and(is_anvil_worktree_name)
+                {
+                    return WorktreeKind::AnvilManaged;
+                }
+
+                // 5. Fallback for all other linked worktrees.
                 return WorktreeKind::LinkedHarness;
             }
         }
@@ -1649,13 +1736,18 @@ fn build_claim_identity(
             })?;
             Some(parsed.as_str().to_owned())
         }
-        None => server
+        None => match server
             .config()
             .harness_override
             .as_deref()
-            .and_then(HarnessKind::from_name)
-            .or_else(|| detect_harness_from_env(&|k| env.get(k)))
-            .map(|h| h.as_str().to_owned()),
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(override_raw) => {
+                HarnessKind::from_name(override_raw).map(|h| h.as_str().to_owned())
+            }
+            None => detect_harness_from_env(&|k| env.get(k)).map(|h| h.as_str().to_owned()),
+        },
     };
 
     let session_id = explicit_session_id
@@ -1964,10 +2056,25 @@ fn resolve_claim_for_task(
         })
 }
 
-fn try_load_parsed_prd(ws: &ResolvedWorkspace, prd_id: &PrdId) -> Option<ParsedPrd> {
+fn load_managed_prd_if_present(
+    ws: &ResolvedWorkspace,
+    prd_id: &PrdId,
+) -> Result<Option<ParsedPrd>, ToolError> {
     let path = ws.managed_prd_path(prd_id);
-    let raw = read_bounded_utf8_with_limit(&path, MAX_PRD_BYTES).ok()?;
-    parse_prd(&raw).ok()
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(ToolError::InvalidInput(format!(
+                    "managed PRD path is a symlink or non-regular file: {}",
+                    path.display()
+                )));
+            }
+            let (_, parsed) = read_and_parse_prd_file(&path)?;
+            Ok(Some(parsed))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(ToolError::Io(err)),
+    }
 }
 
 fn resolve_prd_source_file(
@@ -2166,16 +2273,22 @@ pub(crate) fn handle_get_project_status(
         Some(ref pid) => store.list_tasks_for_prd(pid)?,
         None => store.list_tasks()?,
     };
+    let scoped_task_ids: BTreeSet<&TaskId> = tasks.iter().map(|t| &t.task_id).collect();
     let snap = store.canonical_snapshot()?;
     let active_claims: Vec<_> = snap
         .document
         .claims
         .into_iter()
-        .filter(|c| c.status == ClaimStatus::Active)
+        .filter(|c| {
+            c.status == ClaimStatus::Active
+                && (prd_filter.is_none() || scoped_task_ids.contains(&c.task_id))
+        })
         .collect();
     let default_prd_id = PrdId::new("PRD-default")?;
+    let active_prd_id = prd_filter.as_ref().unwrap_or(&default_prd_id);
     let managed_prds: Vec<Value> = prds
         .iter()
+        .filter(|p| prd_filter.as_ref().is_none_or(|pid| &p.prd_id == pid))
         .map(|p| {
             json!({
                 "prd_id": p.prd_id,
@@ -2193,8 +2306,8 @@ pub(crate) fn handle_get_project_status(
         "layout": ws.layout,
         "workspace_key": ws.workspace_key,
         "state_dir": ws.state_dir.display().to_string(),
-        "prd_path": ws.managed_prd_path(&default_prd_id).display().to_string(),
-        "managed_prd_path": ws.managed_prd_path(&default_prd_id).display().to_string(),
+        "prd_path": ws.managed_prd_path(active_prd_id).display().to_string(),
+        "managed_prd_path": ws.managed_prd_path(active_prd_id).display().to_string(),
         "schema_version": status.schema_version,
         "last_event_seq": status.last_event_seq,
         "last_event_id": status.last_event_id,
@@ -2272,13 +2385,24 @@ pub(crate) fn handle_get_project_summary(
         }));
     }
 
+    let scoped_tasks: Vec<TaskView> = match prd_filter {
+        Some(ref filter) => snap
+            .document
+            .tasks
+            .iter()
+            .filter(|t| &t.prd_id == filter)
+            .cloned()
+            .collect(),
+        None => snap.document.tasks.clone(),
+    };
+
     Ok(json!({
         "project_id": status.project_id,
         "name": status.name,
         "state_dir": ws.state_dir.display().to_string(),
         "prd_count": per_prd.len(),
-        "total_tasks": snap.document.tasks.len(),
-        "task_counts": count_tasks_by_status(&snap.document.tasks),
+        "total_tasks": scoped_tasks.len(),
+        "task_counts": count_tasks_by_status(&scoped_tasks),
         "prds": per_prd,
     }))
 }
@@ -2370,7 +2494,7 @@ pub(crate) fn handle_get_task(
         .active_claim_id
         .as_ref()
         .and_then(|cid| store.get_claim(cid).ok());
-    let parsed_prd = try_load_parsed_prd(&ws, &task.prd_id);
+    let parsed_prd = load_managed_prd_if_present(&ws, &task.prd_id)?;
     let scores = score_store_task(&task, parsed_prd.as_ref());
     let review_tier = derive_review_tier(
         &scores,
@@ -2418,10 +2542,13 @@ pub(crate) fn handle_get_next_task(
     let mut candidates = Vec::with_capacity(snap.document.tasks.len());
 
     for task in &snap.document.tasks {
-        let parsed_prd = prd_cache
-            .entry(task.prd_id.clone())
-            .or_insert_with(|| try_load_parsed_prd(&ws, &task.prd_id))
-            .as_ref();
+        if !prd_cache.contains_key(&task.prd_id) {
+            prd_cache.insert(
+                task.prd_id.clone(),
+                load_managed_prd_if_present(&ws, &task.prd_id)?,
+            );
+        }
+        let parsed_prd = prd_cache.get(&task.prd_id).and_then(Option::as_ref);
         let parsed_task = parsed_prd.and_then(|p| {
             p.tasks
                 .iter()
@@ -2653,7 +2780,7 @@ pub(crate) fn handle_generate_work_packet(
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
     let task = store.get_task(&task_id)?;
     let snap = store.canonical_snapshot()?;
-    let parsed_prd = try_load_parsed_prd(&ws, &task.prd_id);
+    let parsed_prd = load_managed_prd_if_present(&ws, &task.prd_id)?;
     let parsed_task = parsed_prd.as_ref().and_then(|p| {
         p.tasks
             .iter()
@@ -2882,7 +3009,7 @@ pub(crate) fn handle_read_evidence_preflight(
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
     let task = store.get_task(&task_id)?;
     let prd = store.get_prd(&task.prd_id)?;
-    let parsed_prd = try_load_parsed_prd(&ws, &task.prd_id);
+    let parsed_prd = load_managed_prd_if_present(&ws, &task.prd_id)?;
 
     let active_claim = task
         .active_claim_id
@@ -3158,14 +3285,34 @@ pub(crate) fn handle_submit_completion_evidence(
         ));
     }
 
+    let max_timeout = ws.config.max_command_timeout_secs.max(1);
+    let timeout_secs = match params.timeout_secs {
+        Some(0) => {
+            return Err(ToolError::InvalidInput(
+                "`timeout_secs` must be >= 1".to_owned(),
+            ));
+        }
+        Some(v) if v > max_timeout => {
+            return Err(ToolError::InvalidInput(format!(
+                "`timeout_secs` ({v}) exceeds configured max_command_timeout_secs ({max_timeout})"
+            )));
+        }
+        Some(v) => v,
+        None => max_timeout,
+    };
+
+    let mut normalized_files = Vec::with_capacity(params.files_changed.len());
+    for f in &params.files_changed {
+        normalized_files.push(normalize_conflict_path(f)?);
+    }
+
+    // Fail closed on symlinked/corrupted managed PRD before executing any verification commands.
+    let parsed_prd = load_managed_prd_if_present(&ws, &task.prd_id)?;
+
     let runner = LocalCommandRunner;
     let existing_attempt_count = store
         .list_evidence_attempts(&task_id, Some(&claim_id))?
         .len();
-    let timeout_secs = params
-        .timeout_secs
-        .unwrap_or(ws.config.max_command_timeout_secs)
-        .max(1);
     let mut command_proofs = Vec::with_capacity(params.commands.len());
     let mut command_results = Vec::with_capacity(params.commands.len());
 
@@ -3223,11 +3370,7 @@ pub(crate) fn handle_submit_completion_evidence(
     }
 
     let mut diff_proofs = Vec::new();
-    let mut normalized_files = Vec::new();
-    if !params.files_changed.is_empty() {
-        for f in &params.files_changed {
-            normalized_files.push(normalize_conflict_path(f)?);
-        }
+    if !normalized_files.is_empty() {
         let digest = sha256_hex(normalized_files.join("\n").as_bytes());
         let diff_seed = format!("{task_id}:{claim_id}:diff:{}:{digest}", now.to_rfc3339_z());
         let diff_hash = sha256_hex(diff_seed.as_bytes());
@@ -3249,7 +3392,6 @@ pub(crate) fn handle_submit_completion_evidence(
     };
     let digest = bundle.digest()?;
 
-    let parsed_prd = try_load_parsed_prd(&ws, &task.prd_id);
     let contract = build_task_evidence_contract(
         &task,
         parsed_prd.as_ref(),
@@ -3500,21 +3642,29 @@ pub(crate) fn handle_get_dependency_graph(
     };
     let ws = resolve_workspace(server, &scope, None)?;
     let store = Store::open(&ws.state_dir)?;
-    let tasks = match effective_prd(scope.prd, server.env_lookup()) {
-        Some(raw) => {
-            let pid = normalize_prd_input(&raw)?;
-            store.list_tasks_for_prd(&pid)?
-        }
-        None => store.list_tasks()?,
+    let all_tasks = store.list_tasks()?;
+    let prd_filter = match effective_prd(scope.prd, server.env_lookup()) {
+        Some(raw) => Some(normalize_prd_input(&raw)?),
+        None => None,
+    };
+    let tasks: Vec<TaskView> = match prd_filter {
+        Some(ref pid) => all_tasks
+            .iter()
+            .filter(|t| &t.prd_id == pid)
+            .cloned()
+            .collect(),
+        None => all_tasks.clone(),
     };
 
     let mut graph = DependencyGraph::default();
     let mut status_by_id: BTreeMap<TaskId, TaskStatus> = BTreeMap::new();
+    for t in &all_tasks {
+        status_by_id.insert(t.task_id.clone(), t.status);
+    }
     let mut nodes = Vec::with_capacity(tasks.len());
     let mut edges = Vec::new();
 
     for t in &tasks {
-        status_by_id.insert(t.task_id.clone(), t.status);
         let deps: BTreeSet<TaskId> = t.depends_on.iter().cloned().collect();
         for dep in &t.depends_on {
             edges.push(json!({ "task_id": t.task_id, "depends_on": dep }));
@@ -3699,7 +3849,22 @@ pub(crate) fn handle_init_project(
         now,
         policy,
     )?;
+    if let Ok(meta) = fs::symlink_metadata(&ws.managed_prds_dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(ToolError::InvalidInput(format!(
+            "refusing to initialize managed PRDs under symlink or non-directory path: {}",
+            ws.managed_prds_dir.display()
+        )));
+    }
     fs::create_dir_all(&ws.managed_prds_dir)?;
+    let prds_meta = fs::symlink_metadata(&ws.managed_prds_dir)?;
+    if prds_meta.file_type().is_symlink() || !prds_meta.is_dir() {
+        return Err(ToolError::InvalidInput(format!(
+            "refusing to initialize managed PRDs under symlink or non-directory path: {}",
+            ws.managed_prds_dir.display()
+        )));
+    }
     let default_prd_id = PrdId::new("PRD-default")?;
     let managed_prd_path = store.managed_prd_path(&default_prd_id);
 
@@ -4064,10 +4229,13 @@ pub(crate) fn handle_score_tasks(
     let mut prd_cache: BTreeMap<PrdId, Option<ParsedPrd>> = BTreeMap::new();
     let mut rows = Vec::with_capacity(tasks.len());
     for task in &tasks {
-        let parsed = prd_cache
-            .entry(task.prd_id.clone())
-            .or_insert_with(|| try_load_parsed_prd(&ws, &task.prd_id))
-            .as_ref();
+        if !prd_cache.contains_key(&task.prd_id) {
+            prd_cache.insert(
+                task.prd_id.clone(),
+                load_managed_prd_if_present(&ws, &task.prd_id)?,
+            );
+        }
+        let parsed = prd_cache.get(&task.prd_id).and_then(Option::as_ref);
         let score = score_store_task(task, parsed);
         let tier = derive_review_tier(&score, &thresholds);
         let within_ceiling = within_risk_ceiling(&score, &ceiling);
@@ -4403,7 +4571,7 @@ fn apply_single_task(
     let latest_vp = store.get_latest_verified_proof(&task_id, &claim_id)?;
 
     if decision == AcceptanceDecision::Approved {
-        let parsed_prd = try_load_parsed_prd(ws, &task.prd_id);
+        let parsed_prd = load_managed_prd_if_present(ws, &task.prd_id)?;
         let contract = build_task_evidence_contract(
             &task,
             parsed_prd.as_ref(),

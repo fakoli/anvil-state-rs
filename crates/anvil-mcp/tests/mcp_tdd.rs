@@ -2000,3 +2000,704 @@ async fn security_fail_closed_invariants_multi_prd_delegation_cycles_redaction_a
 
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guards() {
+    let (tmp, home, repo, mut env) = make_repo_and_home();
+    env.insert("ANVIL_ACTOR".to_owned(), "builder-reg".to_owned());
+
+    // -----------------------------------------------------------------------
+    // 1. OQ001 `detect_worktree_kind` precedence regression tests
+    // -----------------------------------------------------------------------
+    let make_linked = |wt_dir: &Path, gd_name: &str| -> PathBuf {
+        let gd = repo.join(".git/worktrees").join(gd_name);
+        fs::create_dir_all(wt_dir).expect("create wt dir");
+        fs::create_dir_all(&gd).expect("create gitdir");
+        fs::write(wt_dir.join(".git"), format!("gitdir: {}\n", gd.display()))
+            .expect("write .git pointer");
+        gd
+    };
+
+    // Harness worktree under `.claude/worktrees/wt-t001` MUST classify as `LinkedHarness`,
+    // NOT `AnvilManaged`, even though its basename starts with `wt-t001`.
+    let claude_wt_t001 = tmp.path().join(".claude/worktrees/wt-t001");
+    make_linked(&claude_wt_t001, "claude-session-1");
+    assert_eq!(
+        detect_worktree_kind(&claude_wt_t001),
+        WorktreeKind::LinkedHarness
+    );
+
+    // Harness worktree under `.codex/worktrees/anvil-wt-001` -> `LinkedHarness`.
+    let codex_wt = tmp.path().join(".codex/worktrees/anvil-wt-001");
+    make_linked(&codex_wt, "codex-session-1");
+    assert_eq!(detect_worktree_kind(&codex_wt), WorktreeKind::LinkedHarness);
+
+    // Non-task `wt-harness` basename -> `LinkedHarness` (not `wt-[tTbB]<digit>`).
+    let wt_harness = tmp.path().join("wt-harness");
+    make_linked(&wt_harness, "wt-harness");
+    assert_eq!(
+        detect_worktree_kind(&wt_harness),
+        WorktreeKind::LinkedHarness
+    );
+
+    // Unrelated parent dir containing `wt-` in path -> `LinkedHarness`.
+    let wt_parent_child = tmp.path().join("wt-container/my-linked-checkout");
+    let wt_parent_gd = tmp
+        .path()
+        .join("wt-container-repo/.git/worktrees/my-linked");
+    fs::create_dir_all(&wt_parent_child).expect("create child");
+    fs::create_dir_all(&wt_parent_gd).expect("create gd");
+    fs::write(
+        wt_parent_child.join(".git"),
+        format!("gitdir: {}\n", wt_parent_gd.display()),
+    )
+    .expect("write .git");
+    assert_eq!(
+        detect_worktree_kind(&wt_parent_child),
+        WorktreeKind::LinkedHarness
+    );
+
+    // `<repo>/.worktrees/<name>` -> `AnvilManaged`.
+    let repo_dot_worktrees = repo.join(".worktrees/feature-a");
+    make_linked(&repo_dot_worktrees, "feature-a");
+    assert_eq!(
+        detect_worktree_kind(&repo_dot_worktrees),
+        WorktreeKind::AnvilManaged
+    );
+
+    // Strict `wt-b002` and `anvil-wt-alpha` -> `AnvilManaged`.
+    let wt_b002 = tmp.path().join("wt-b002");
+    make_linked(&wt_b002, "wt-b002");
+    assert_eq!(detect_worktree_kind(&wt_b002), WorktreeKind::AnvilManaged);
+
+    let anvil_wt_alpha = tmp.path().join("anvil-wt-alpha");
+    make_linked(&anvil_wt_alpha, "anvil-wt-alpha");
+    assert_eq!(
+        detect_worktree_kind(&anvil_wt_alpha),
+        WorktreeKind::AnvilManaged
+    );
+
+    // Explicit non-symlink `<git_dir>/anvil-managed` wins precedence 1 even under `.claude/worktrees/`.
+    let claude_marked = tmp.path().join(".claude/worktrees/marked-wt");
+    let claude_marked_gd = make_linked(&claude_marked, "marked-wt");
+    fs::write(claude_marked_gd.join("anvil-managed"), "1\n").expect("write marker");
+    assert_eq!(
+        detect_worktree_kind(&claude_marked),
+        WorktreeKind::AnvilManaged
+    );
+
+    // Symlinked `<git_dir>/anvil-managed` marker is ignored fail-closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_wt = tmp.path().join("symlink-marker-wt");
+        let sym_gd = make_linked(&sym_wt, "symlink-marker-wt");
+        let target_marker = tmp.path().join("real-marker");
+        fs::write(&target_marker, "1\n").expect("write target marker");
+        symlink(&target_marker, sym_gd.join("anvil-managed")).expect("symlink marker");
+        assert_eq!(detect_worktree_kind(&sym_wt), WorktreeKind::LinkedHarness);
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. `discover_project_anchor`: `.git` boundary + non-git HOME-workspace subdir
+    // -----------------------------------------------------------------------
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            planning_override: Some(true),
+            ..McpServerConfig::default()
+        },
+        env.clone(),
+    )
+    .await;
+
+    // Case 2a: Parent dir has local `.anvil/`, child dir is a separate uninitialized `.git` repo.
+    // Querying inside the child git repo MUST NOT escape `.git` into the parent `.anvil/`.
+    let parent_with_local = tmp.path().join("parent-local");
+    fs::create_dir_all(&parent_with_local).expect("create parent");
+    client
+        .call_ok(
+            "init_project",
+            json!({
+                "name": "Parent Local",
+                "layout": "local",
+                "cwd": parent_with_local.display().to_string()
+            }),
+        )
+        .await;
+    let child_git_repo = parent_with_local.join("child-git-repo");
+    fs::create_dir_all(child_git_repo.join(".git")).expect("create child .git");
+    let child_status_err = client
+        .call_tool_err(
+            "get_project_status",
+            json!({ "cwd": child_git_repo.display().to_string() }),
+        )
+        .await;
+    assert_eq!(child_status_err["code"], "not_initialized");
+
+    // Case 2b: Non-git project initialized in HOME layout, queried from a nested subdir.
+    let nongit_proj = tmp.path().join("nongit-home-proj");
+    let nongit_subdir = nongit_proj.join("packages/deep/sub");
+    fs::create_dir_all(&nongit_subdir).expect("create non-git subdirs");
+    let nongit_init = client
+        .call_ok(
+            "init_project",
+            json!({
+                "name": "NonGit Home Proj",
+                "cwd": nongit_proj.display().to_string()
+            }),
+        )
+        .await;
+    assert_eq!(nongit_init["layout"], "home");
+    let subdir_status = client
+        .call_ok(
+            "get_project_status",
+            json!({ "cwd": nongit_subdir.display().to_string() }),
+        )
+        .await;
+    assert_eq!(subdir_status["project_id"], nongit_init["project_id"]);
+    assert_eq!(subdir_status["state_dir"], nongit_init["state_dir"]);
+
+    // -----------------------------------------------------------------------
+    // 3. Multi-PRD scoping in `get_project_status`, `get_project_summary`,
+    //    and cross-PRD `Done` dependencies in `get_dependency_graph`
+    // -----------------------------------------------------------------------
+    let scoped_repo = tmp.path().join("scoped-repo");
+    fs::create_dir_all(scoped_repo.join(".git")).expect("create scoped repo");
+    let scoped_init = client
+        .call_ok(
+            "init_project",
+            json!({
+                "name": "Scoped MultiPRD",
+                "cwd": scoped_repo.display().to_string()
+            }),
+        )
+        .await;
+    let scoped_state_dir = PathBuf::from(scoped_init["state_dir"].as_str().expect("state_dir"));
+    let prd_def_path = scoped_repo.join("prd-default.md");
+    let prd_fx_path = scoped_repo.join("prd-fx.md");
+    fs::write(&prd_def_path, SAMPLE_PRD_V1).expect("write def prd");
+    fs::write(
+        &prd_fx_path,
+        SAMPLE_PRD_FEATURE_X.replace("src/lib.rs", "src/feature_x_only.rs"),
+    )
+    .expect("write fx prd");
+
+    client
+        .call_ok(
+            "parse_prd",
+            json!({ "cwd": scoped_repo.display().to_string(), "file": prd_def_path.display().to_string() }),
+        )
+        .await;
+    client
+        .call_ok(
+            "parse_prd",
+            json!({
+                "cwd": scoped_repo.display().to_string(),
+                "id": "feature-x",
+                "file": prd_fx_path.display().to_string()
+            }),
+        )
+        .await;
+    client
+        .call_ok(
+            "review_prd",
+            json!({ "cwd": scoped_repo.display().to_string(), "id": "default" }),
+        )
+        .await;
+    client
+        .call_ok(
+            "review_prd",
+            json!({ "cwd": scoped_repo.display().to_string(), "id": "feature-x" }),
+        )
+        .await;
+    client
+        .call_ok(
+            "review_prd",
+            json!({
+                "cwd": scoped_repo.display().to_string(),
+                "all_reviewed": true,
+                "confirm": true,
+                "actor": "human:lead"
+            }),
+        )
+        .await;
+    client
+        .call_ok(
+            "plan_tasks",
+            json!({ "cwd": scoped_repo.display().to_string(), "prd": "default" }),
+        )
+        .await;
+    client
+        .call_ok(
+            "plan_tasks",
+            json!({ "cwd": scoped_repo.display().to_string(), "prd": "feature-x" }),
+        )
+        .await;
+
+    // Create a cross-PRD task `feature-x:T002` depending on `T001` (from `PRD-default`).
+    {
+        let store = Store::open(&scoped_state_dir).expect("open scoped store");
+        let actor = ActorId::new("builder-reg").expect("actor");
+        let now = Timestamp::now();
+        store
+            .create_task(
+                anvil_store::CreateTaskInput {
+                    task_id: TaskId::new("feature-x:T002").expect("fx:T002"),
+                    prd_id: anvil_core::PrdId::new("PRD-feature-x").expect("PRD-feature-x"),
+                    title: "Cross-PRD dependent".to_owned(),
+                    acceptance_criteria: vec!["depends on default T001".to_owned()],
+                    conflict_files: vec!["src/fx_t002.rs".to_owned()],
+                    conflict_groups: Vec::new(),
+                    depends_on: vec![TaskId::new("T001").expect("T001")],
+                    verification_contract: anvil_core::VerificationContract {
+                        required_commands: vec!["echo ok-fx-t002".to_owned()],
+                        require_independent_verification: false,
+                        require_diff_proof: false,
+                        ..anvil_core::VerificationContract::default()
+                    },
+                },
+                actor,
+                now,
+            )
+            .expect("create cross-PRD task");
+    }
+
+    client
+        .call_ok(
+            "review_tasks",
+            json!({ "cwd": scoped_repo.display().to_string(), "ready": true }),
+        )
+        .await;
+
+    // Claim `default:T001` AND `feature-x:T001` (disjoint files).
+    let def_claim = client
+        .call_ok(
+            "claim_task",
+            json!({
+                "cwd": scoped_repo.display().to_string(),
+                "task_id": "T001",
+                "prd": "default"
+            }),
+        )
+        .await;
+    let def_claim_id = def_claim["claim"]["claim_id"]
+        .as_str()
+        .expect("def claim_id")
+        .to_owned();
+    client
+        .call_ok(
+            "claim_task",
+            json!({
+                "cwd": scoped_repo.display().to_string(),
+                "task_id": "feature-x:T001"
+            }),
+        )
+        .await;
+
+    // `get_project_status(prd: "feature-x")` MUST scope PRDs, tasks, and active_claims to `PRD-feature-x`.
+    let fx_status = client
+        .call_ok(
+            "get_project_status",
+            json!({
+                "cwd": scoped_repo.display().to_string(),
+                "prd": "feature-x"
+            }),
+        )
+        .await;
+    assert_eq!(fx_status["task_total"], 2);
+    assert_eq!(fx_status["active_claims_count"], 1);
+    assert_eq!(fx_status["active_claims"][0]["task_id"], "feature-x:T001");
+    assert_eq!(fx_status["prds"].as_array().expect("prds").len(), 1);
+    assert_eq!(fx_status["prds"][0]["prd_id"], "PRD-feature-x");
+
+    // `get_project_summary(prd: "feature-x")` MUST scope `total_tasks` & `task_counts` to `PRD-feature-x`.
+    let fx_summary = client
+        .call_ok(
+            "get_project_summary",
+            json!({
+                "cwd": scoped_repo.display().to_string(),
+                "prd": "feature-x"
+            }),
+        )
+        .await;
+    assert_eq!(fx_summary["prd_count"], 1);
+    assert_eq!(fx_summary["total_tasks"], 2);
+    assert_eq!(fx_summary["task_counts"]["claimed"], 1);
+    assert_eq!(fx_summary["task_counts"]["ready"], 1);
+
+    // Complete `T001` (`PRD-default`), then verify `get_dependency_graph(prd: "feature-x")`
+    // sees `T001` as `Done` and marks `feature-x:T002`'s cross-PRD dependency satisfied!
+    fs::create_dir_all(scoped_repo.join("artifacts")).expect("artifacts dir");
+    fs::write(
+        scoped_repo.join("artifacts/t001.json"),
+        r#"{"status":"ready"}"#,
+    )
+    .expect("write t001 artifact");
+    client
+        .call_ok(
+            "submit_progress",
+            json!({
+                "cwd": scoped_repo.display().to_string(),
+                "task_id": "T001",
+                "prd": "default",
+                "phase": "impl",
+                "summary": "done",
+                "files": ["src/lib.rs"]
+            }),
+        )
+        .await;
+
+    // -----------------------------------------------------------------------
+    // 4. Pre-execution `timeout_secs` and `files_changed` guards on
+    //    `submit_completion_evidence` (must reject BEFORE running commands!)
+    // -----------------------------------------------------------------------
+    let probe = scoped_repo.join("preexec-probe.txt");
+    let probe_cmd = format!("echo executed > {}", probe.display());
+
+    let zero_timeout_err = client
+        .call_tool_err(
+            "submit_completion_evidence",
+            json!({
+                "cwd": scoped_repo.display().to_string(),
+                "task_id": "T001",
+                "prd": "default",
+                "timeout_secs": 0,
+                "commands": [probe_cmd]
+            }),
+        )
+        .await;
+    assert_eq!(zero_timeout_err["code"], "invalid_input");
+    assert!(!probe.exists(), "timeout_secs=0 must not run commands");
+
+    let over_timeout_err = client
+        .call_tool_err(
+            "submit_completion_evidence",
+            json!({
+                "cwd": scoped_repo.display().to_string(),
+                "task_id": "T001",
+                "prd": "default",
+                "timeout_secs": 999_999,
+                "commands": [format!("echo executed > {}", probe.display())]
+            }),
+        )
+        .await;
+    assert_eq!(over_timeout_err["code"], "invalid_input");
+    assert!(
+        !probe.exists(),
+        "timeout_secs > max_command_timeout_secs must not run commands"
+    );
+
+    let bad_path_err = client
+        .call_tool_err(
+            "submit_completion_evidence",
+            json!({
+                "cwd": scoped_repo.display().to_string(),
+                "task_id": "T001",
+                "prd": "default",
+                "commands": [format!("echo executed > {}", probe.display())],
+                "files_changed": ["../escape.rs"]
+            }),
+        )
+        .await;
+    assert_eq!(bad_path_err["code"], "core_error");
+    assert!(
+        !probe.exists(),
+        "invalid files_changed path must fail closed before running commands"
+    );
+
+    // Finish `T001` cleanly and verify cross-PRD dependency satisfaction in `get_dependency_graph(prd: "feature-x")`.
+    client
+        .call_ok(
+            "submit_completion_evidence",
+            json!({
+                "cwd": scoped_repo.display().to_string(),
+                "task_id": "T001",
+                "prd": "default",
+                "commands": ["echo ok-t001"],
+                "files_changed": ["src/lib.rs"]
+            }),
+        )
+        .await;
+    let ver_keys = tmp.path().join("reg-ver-keys");
+    let ver_trust = tmp.path().join("reg-ver-trust.txt");
+    record_independent_verification(
+        &scoped_state_dir,
+        &scoped_repo,
+        "T001",
+        &def_claim_id,
+        "reg-verifier",
+        &ver_keys,
+        &ver_trust,
+    );
+    let rev_keys = tmp.path().join("reg-rev-keys");
+    let rev_signer = load_or_create_signer(&rev_keys).expect("rev signer");
+    let rev_trust = tmp.path().join("reg-rev-trust.txt");
+    write_trust_list_for_signer(&rev_trust, &rev_signer);
+    client
+        .call_ok(
+            "apply_review_decision",
+            json!({
+                "cwd": scoped_repo.display().to_string(),
+                "task_id": "T001",
+                "prd": "default",
+                "reviewer": "human:lead",
+                "decision": "approved",
+                "keys_dir": rev_keys.display().to_string(),
+                "trust_list": rev_trust.display().to_string(),
+                "verifier_trust_list": ver_trust.display().to_string()
+            }),
+        )
+        .await;
+
+    let fx_graph = client
+        .call_ok(
+            "get_dependency_graph",
+            json!({
+                "cwd": scoped_repo.display().to_string(),
+                "prd": "feature-x"
+            }),
+        )
+        .await;
+    let fx_t2_node = fx_graph["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|n| n["task_id"] == "feature-x:T002")
+        .expect("feature-x:T002 node");
+    assert_eq!(fx_t2_node["dependencies_satisfied"], true);
+    assert_eq!(fx_t2_node["unsatisfied_dependencies"], json!([]));
+
+    let _ = home;
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn security_regressions_managed_prd_fail_closed_harness_override_and_symlink_prds_dir() {
+    let (tmp, _home, repo, mut env) = make_repo_and_home();
+    env.insert("ANVIL_ACTOR".to_owned(), "builder-sec2".to_owned());
+    // Ambient Claude Code session is present in env, but explicit invalid `harness_override`
+    // MUST fail closed to `None` rather than falling through to `"claude-code"`.
+    env.insert(
+        "CLAUDE_CODE_SESSION_ID".to_owned(),
+        "ambient-claude-sess".to_owned(),
+    );
+
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            planning_override: Some(true),
+            harness_override: Some("bad harness name".to_owned()),
+            ..McpServerConfig::default()
+        },
+        env,
+    )
+    .await;
+
+    let init = client
+        .call_ok("init_project", json!({ "name": "Sec2 Demo" }))
+        .await;
+    let state_dir = PathBuf::from(init["state_dir"].as_str().expect("state_dir"));
+    let prd_file = repo.join("prd.md");
+    fs::write(&prd_file, SAMPLE_PRD_SIMPLE).expect("write prd");
+
+    let parsed = client.call_ok("parse_prd", json!({})).await;
+    let managed_prd = PathBuf::from(
+        parsed["managed_prd_path"]
+            .as_str()
+            .expect("managed_prd_path"),
+    );
+    client.call_ok("review_prd", json!({})).await;
+    client
+        .call_ok(
+            "review_prd",
+            json!({ "approve": true, "actor": "human:lead" }),
+        )
+        .await;
+    client.call_ok("plan_tasks", json!({})).await;
+    client
+        .call_ok("review_tasks", json!({ "ready": true }))
+        .await;
+
+    // 1. Invalid `harness_override` MUST fail closed to `null` (never ambient `"claude-code"`).
+    let claimed = client
+        .call_ok("claim_task", json!({ "task_id": "T001" }))
+        .await;
+    assert!(
+        claimed["claim"]["harness_name"].is_null(),
+        "invalid explicit harness_override must fail closed to None, got: {}",
+        claimed["claim"]
+    );
+    let claim_id = claimed["claim"]["claim_id"]
+        .as_str()
+        .expect("claim_id")
+        .to_owned();
+
+    // Advance T001 to `needs_review` + independent verification while `artifacts/result.json`
+    // is INTENTIONALLY MISSING (so artifact assertion fails if managed PRD is honored).
+    client
+        .call_ok(
+            "submit_progress",
+            json!({
+                "task_id": "T001",
+                "phase": "impl",
+                "summary": "code done",
+                "files": ["src/main.rs"]
+            }),
+        )
+        .await;
+    client
+        .call_ok(
+            "submit_completion_evidence",
+            json!({
+                "task_id": "T001",
+                "commands": ["echo verified-t001"],
+                "files_changed": ["src/main.rs"]
+            }),
+        )
+        .await;
+
+    // Also move T002 to `in_progress` to test `submit_completion_evidence` fail-closed on tampered PRD.
+    client
+        .call_ok("claim_task", json!({ "task_id": "T002" }))
+        .await;
+    client
+        .call_ok(
+            "submit_progress",
+            json!({
+                "task_id": "T002",
+                "phase": "impl",
+                "summary": "t2 code done",
+                "files": ["src/other.rs"]
+            }),
+        )
+        .await;
+
+    let ver_keys = tmp.path().join("sec2-ver-keys");
+    let ver_trust = tmp.path().join("sec2-ver-trust.txt");
+    record_independent_verification(
+        &state_dir,
+        &repo,
+        "T001",
+        &claim_id,
+        "sec2-verifier",
+        &ver_keys,
+        &ver_trust,
+    );
+
+    let rev_keys = tmp.path().join("sec2-rev-keys");
+    let rev_signer = load_or_create_signer(&rev_keys).expect("rev signer");
+    let rev_trust = tmp.path().join("sec2-rev-trust.txt");
+    write_trust_list_for_signer(&rev_trust, &rev_signer);
+
+    // Baseline: `apply_review_decision` rejects approval because `artifacts/result.json` is missing.
+    let baseline_reject = client
+        .call_tool_err(
+            "apply_review_decision",
+            json!({
+                "task_id": "T001",
+                "reviewer": "human:lead",
+                "decision": "approved",
+                "keys_dir": rev_keys.display().to_string(),
+                "trust_list": rev_trust.display().to_string(),
+                "verifier_trust_list": ver_trust.display().to_string()
+            }),
+        )
+        .await;
+    assert_eq!(baseline_reject["code"], "evidence_gate_failed");
+
+    // 2a. Corrupt the managed PRD: preflight, submit, and apply MUST ALL fail closed (never drop assertions!).
+    fs::write(
+        &managed_prd,
+        "corrupted unparseable markdown without sections\n",
+    )
+    .expect("corrupt managed prd");
+    let corrupt_preflight = client
+        .call_tool_err("read_evidence_preflight", json!({ "task_id": "T001" }))
+        .await;
+    assert_eq!(corrupt_preflight["code"], "prd_parse_failed");
+
+    let corrupt_apply = client
+        .call_tool_err(
+            "apply_review_decision",
+            json!({
+                "task_id": "T001",
+                "reviewer": "human:lead",
+                "decision": "approved",
+                "keys_dir": rev_keys.display().to_string(),
+                "trust_list": rev_trust.display().to_string(),
+                "verifier_trust_list": ver_trust.display().to_string()
+            }),
+        )
+        .await;
+    assert_eq!(corrupt_apply["code"], "prd_parse_failed");
+
+    // 2b. Replace managed PRD with a symlink (Unix): preflight, submit, and apply MUST ALL fail closed!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let external_prd = tmp.path().join("external-prd.md");
+        fs::write(&external_prd, SAMPLE_PRD_SIMPLE).expect("write external prd");
+        fs::remove_file(&managed_prd).expect("remove managed prd");
+        symlink(&external_prd, &managed_prd).expect("symlink managed prd");
+
+        let sym_preflight = client
+            .call_tool_err("read_evidence_preflight", json!({ "task_id": "T001" }))
+            .await;
+        assert_eq!(sym_preflight["code"], "invalid_input");
+
+        let sym_submit = client
+            .call_tool_err(
+                "submit_completion_evidence",
+                json!({
+                    "task_id": "T002",
+                    "commands": ["echo verified-t002"],
+                    "files_changed": ["src/other.rs"]
+                }),
+            )
+            .await;
+        assert_eq!(sym_submit["code"], "invalid_input");
+
+        let sym_apply = client
+            .call_tool_err(
+                "apply_review_decision",
+                json!({
+                    "task_id": "T001",
+                    "reviewer": "human:lead",
+                    "decision": "approved",
+                    "keys_dir": rev_keys.display().to_string(),
+                    "trust_list": rev_trust.display().to_string(),
+                    "verifier_trust_list": ver_trust.display().to_string()
+                }),
+            )
+            .await;
+        assert_eq!(sym_apply["code"], "invalid_input");
+
+        // Verify T001 was NOT approved fail-open!
+        let store = Store::open(&state_dir).expect("open store");
+        let t1 = store
+            .get_task(&TaskId::new("T001").expect("T001"))
+            .expect("get T001");
+        assert_eq!(t1.status.to_string(), "needs_review");
+
+        // 3. `init_project` refuses a symlinked `managed_prds_dir` (`<state_dir>/prds`).
+        let symlink_state = tmp.path().join("sym-prds-state/.anvil");
+        fs::create_dir_all(&symlink_state).expect("create sym state dir");
+        let external_dir = tmp.path().join("external-prds-dir");
+        fs::create_dir_all(&external_dir).expect("create external dir");
+        symlink(&external_dir, symlink_state.join("prds")).expect("symlink prds dir");
+
+        let init_sym_err = client
+            .call_tool_err(
+                "init_project",
+                json!({
+                    "name": "Symlink Prds",
+                    "state_dir": symlink_state.display().to_string()
+                }),
+            )
+            .await;
+        assert_eq!(init_sym_err["code"], "invalid_input");
+    }
+
+    client.shutdown().await;
+}

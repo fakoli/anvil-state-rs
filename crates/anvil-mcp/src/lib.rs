@@ -666,6 +666,24 @@ impl AnvilMcpServer {
         Ok(())
     }
 
+    async fn run_blocking<F>(&self, command: &'static str, f: F) -> CallToolResult
+    where
+        F: FnOnce(Self, Timestamp) -> Result<Value, ToolError> + Send + 'static,
+    {
+        let server = self.clone();
+        let now = Timestamp::now();
+        match tokio::task::spawn_blocking(move || f(server, now)).await {
+            Ok(outcome) => finish_result(command, outcome),
+            Err(join_err) => err_result(
+                command,
+                ToolError::InvalidInput(format!(
+                    "MCP blocking worker failed: {}",
+                    redact_text(&join_err.to_string())
+                )),
+            ),
+        }
+    }
+
     fn describe_surface_payload(&self) -> Value {
         redact_json_value(&json!({
             "ok": true,
@@ -700,10 +718,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<ProjectScopeParams>,
     ) -> CallToolResult {
-        finish_result(
-            "get_project_status",
-            tools::handle_get_project_status(self, params),
-        )
+        self.run_blocking("get_project_status", move |server, _| {
+            tools::handle_get_project_status(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -715,10 +733,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<ProjectScopeParams>,
     ) -> CallToolResult {
-        finish_result(
-            "get_project_summary",
-            tools::handle_get_project_summary(self, params),
-        )
+        self.run_blocking("get_project_summary", move |server, _| {
+            tools::handle_get_project_summary(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -727,7 +745,10 @@ impl AnvilMcpServer {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_tasks(&self, Parameters(params): Parameters<ListTasksParams>) -> CallToolResult {
-        finish_result("list_tasks", tools::handle_list_tasks(self, params))
+        self.run_blocking("list_tasks", move |server, _| {
+            tools::handle_list_tasks(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -736,7 +757,10 @@ impl AnvilMcpServer {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_task(&self, Parameters(params): Parameters<GetTaskParams>) -> CallToolResult {
-        finish_result("get_task", tools::handle_get_task(self, params))
+        self.run_blocking("get_task", move |server, _| {
+            tools::handle_get_task(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -748,10 +772,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<GetNextTaskParams>,
     ) -> CallToolResult {
-        finish_result(
-            "get_next_task",
-            tools::handle_get_next_task(self, params, Timestamp::now()),
-        )
+        self.run_blocking("get_next_task", move |server, now| {
+            tools::handle_get_next_task(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -764,10 +788,10 @@ impl AnvilMcpServer {
         )
     )]
     async fn claim_task(&self, Parameters(params): Parameters<ClaimTaskParams>) -> CallToolResult {
-        finish_result(
-            "claim_task",
-            tools::handle_claim_task(self, params, Timestamp::now()),
-        )
+        self.run_blocking("claim_task", move |server, now| {
+            tools::handle_claim_task(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -783,10 +807,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<ReleaseTaskParams>,
     ) -> CallToolResult {
-        finish_result(
-            "release_task",
-            tools::handle_release_task(self, params, Timestamp::now()),
-        )
+        self.run_blocking("release_task", move |server, now| {
+            tools::handle_release_task(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -802,10 +826,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<RenewClaimParams>,
     ) -> CallToolResult {
-        finish_result(
-            "renew_claim",
-            tools::handle_renew_claim(self, params, Timestamp::now()),
-        )
+        self.run_blocking("renew_claim", move |server, now| {
+            tools::handle_renew_claim(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -817,10 +841,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<GenerateWorkPacketParams>,
     ) -> CallToolResult {
-        finish_result(
-            "generate_work_packet",
-            tools::handle_generate_work_packet(self, params),
-        )
+        self.run_blocking("generate_work_packet", move |server, _| {
+            tools::handle_generate_work_packet(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -832,10 +856,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<TaskReadParams>,
     ) -> CallToolResult {
-        finish_result(
-            "get_attempt_view",
-            tools::handle_get_attempt_view(self, params, Timestamp::now()),
-        )
+        self.run_blocking("get_attempt_view", move |server, now| {
+            tools::handle_get_attempt_view(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -847,10 +871,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<TaskReadParams>,
     ) -> CallToolResult {
-        finish_result(
-            "read_evidence_preflight",
-            tools::handle_read_evidence_preflight(self, params, Timestamp::now()),
-        )
+        self.run_blocking("read_evidence_preflight", move |server, now| {
+            tools::handle_read_evidence_preflight(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -866,10 +890,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<SubmitProgressParams>,
     ) -> CallToolResult {
-        finish_result(
-            "submit_progress",
-            tools::handle_submit_progress(self, params, Timestamp::now()),
-        )
+        self.run_blocking("submit_progress", move |server, now| {
+            tools::handle_submit_progress(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -885,22 +909,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<SubmitCompletionEvidenceParams>,
     ) -> CallToolResult {
-        let server = self.clone();
-        let now = Timestamp::now();
-        match tokio::task::spawn_blocking(move || {
+        self.run_blocking("submit_completion_evidence", move |server, now| {
             tools::handle_submit_completion_evidence(&server, params, now)
         })
         .await
-        {
-            Ok(outcome) => finish_result("submit_completion_evidence", outcome),
-            Err(join_err) => err_result(
-                "submit_completion_evidence",
-                ToolError::InvalidInput(format!(
-                    "verification runner task failed: {}",
-                    redact_text(&join_err.to_string())
-                )),
-            ),
-        }
     }
 
     #[tool(
@@ -916,10 +928,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<UpdateTaskStatusParams>,
     ) -> CallToolResult {
-        finish_result(
-            "update_task_status",
-            tools::handle_update_task_status(self, params, Timestamp::now()),
-        )
+        self.run_blocking("update_task_status", move |server, now| {
+            tools::handle_update_task_status(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -931,10 +943,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<CheckConflictsParams>,
     ) -> CallToolResult {
-        finish_result(
-            "check_conflicts",
-            tools::handle_check_conflicts(self, params, Timestamp::now()),
-        )
+        self.run_blocking("check_conflicts", move |server, now| {
+            tools::handle_check_conflicts(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -946,10 +958,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<ProjectScopeParams>,
     ) -> CallToolResult {
-        finish_result(
-            "get_dependency_graph",
-            tools::handle_get_dependency_graph(self, params),
-        )
+        self.run_blocking("get_dependency_graph", move |server, _| {
+            tools::handle_get_dependency_graph(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -961,7 +973,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<ProjectScopeParams>,
     ) -> CallToolResult {
-        finish_result("list_bundles", tools::handle_list_bundles(self, params))
+        self.run_blocking("list_bundles", move |server, _| {
+            tools::handle_list_bundles(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -970,7 +985,10 @@ impl AnvilMcpServer {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_bundle(&self, Parameters(params): Parameters<BundleIdParams>) -> CallToolResult {
-        finish_result("get_bundle", tools::handle_get_bundle(self, params))
+        self.run_blocking("get_bundle", move |server, _| {
+            tools::handle_get_bundle(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -1001,10 +1019,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<BundleIdParams>,
     ) -> CallToolResult {
-        finish_result(
-            "generate_bundle_packet",
-            tools::handle_generate_bundle_packet(self, params),
-        )
+        self.run_blocking("generate_bundle_packet", move |server, _| {
+            tools::handle_generate_bundle_packet(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -1156,10 +1174,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<InitProjectParams>,
     ) -> CallToolResult {
-        finish_result(
-            "init_project",
-            tools::handle_init_project(self, params, Timestamp::now()),
-        )
+        self.run_blocking("init_project", move |server, now| {
+            tools::handle_init_project(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -1172,10 +1190,10 @@ impl AnvilMcpServer {
         )
     )]
     async fn parse_prd(&self, Parameters(params): Parameters<PrdFileParams>) -> CallToolResult {
-        finish_result(
-            "parse_prd",
-            tools::handle_parse_prd(self, params, Timestamp::now()),
-        )
+        self.run_blocking("parse_prd", move |server, now| {
+            tools::handle_parse_prd(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -1184,7 +1202,10 @@ impl AnvilMcpServer {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn assess_prd(&self, Parameters(params): Parameters<PrdFileParams>) -> CallToolResult {
-        finish_result("assess_prd", tools::handle_assess_prd(self, params))
+        self.run_blocking("assess_prd", move |server, _| {
+            tools::handle_assess_prd(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -1197,10 +1218,10 @@ impl AnvilMcpServer {
         )
     )]
     async fn review_prd(&self, Parameters(params): Parameters<ReviewPrdParams>) -> CallToolResult {
-        finish_result(
-            "review_prd",
-            tools::handle_review_prd(self, params, Timestamp::now()),
-        )
+        self.run_blocking("review_prd", move |server, now| {
+            tools::handle_review_prd(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -1213,10 +1234,10 @@ impl AnvilMcpServer {
         )
     )]
     async fn plan_tasks(&self, Parameters(params): Parameters<PlanTasksParams>) -> CallToolResult {
-        finish_result(
-            "plan_tasks",
-            tools::handle_plan_tasks(self, params, Timestamp::now()),
-        )
+        self.run_blocking("plan_tasks", move |server, now| {
+            tools::handle_plan_tasks(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -1228,7 +1249,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<ScoreTasksParams>,
     ) -> CallToolResult {
-        finish_result("score_tasks", tools::handle_score_tasks(self, params))
+        self.run_blocking("score_tasks", move |server, _| {
+            tools::handle_score_tasks(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -1244,10 +1268,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<ReviewTasksParams>,
     ) -> CallToolResult {
-        finish_result(
-            "review_tasks",
-            tools::handle_review_tasks(self, params, Timestamp::now()),
-        )
+        self.run_blocking("review_tasks", move |server, now| {
+            tools::handle_review_tasks(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -1263,10 +1287,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<ApplyReviewDecisionParams>,
     ) -> CallToolResult {
-        finish_result(
-            "apply_review_decision",
-            tools::handle_apply_review_decision(self, params, Timestamp::now()),
-        )
+        self.run_blocking("apply_review_decision", move |server, now| {
+            tools::handle_apply_review_decision(&server, params, now)
+        })
+        .await
     }
 
     #[tool(
@@ -1278,10 +1302,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<EditDependenciesParams>,
     ) -> CallToolResult {
-        finish_result(
-            "edit_dependencies",
-            tools::handle_edit_dependencies(self, params),
-        )
+        self.run_blocking("edit_dependencies", move |server, _| {
+            tools::handle_edit_dependencies(&server, params)
+        })
+        .await
     }
 
     #[tool(
@@ -1293,7 +1317,10 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<PrdFileParams>,
     ) -> CallToolResult {
-        finish_result("find_decisions", tools::handle_find_decisions(self, params))
+        self.run_blocking("find_decisions", move |server, _| {
+            tools::handle_find_decisions(&server, params)
+        })
+        .await
     }
 
     #[tool(
