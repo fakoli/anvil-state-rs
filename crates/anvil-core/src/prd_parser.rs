@@ -1,0 +1,2852 @@
+//! Pure offline CommonMark PRD parser, typed `A###` assumptions, YAML evidence contracts,
+//! and title-invariant `material_sha256` computation.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use pulldown_cmark::{Event as MdEvent, HeadingLevel, Parser as MdParser, Tag, TagEnd};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_saphyr::granit_parser::{
+    Event as YamlEvent, Options as YamlParserOptions, Parser as YamlEventParser,
+};
+use serde_saphyr::options::AliasLimits;
+use serde_saphyr::{
+    Budget, DuplicateKeyPolicy, MergeKeyPolicy, NonFiniteFloatPolicy, Options as YamlOptions,
+};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::canonical::sha256_hex;
+use crate::ids::{TaskId, normalize_conflict_path};
+
+/// Maximum accepted PRD markdown size in bytes (`4 MiB`).
+pub const MAX_PRD_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum canonical H1 project title size in UTF-8 bytes.
+pub const MAX_TITLE_BYTES: usize = 512;
+/// Maximum number of typed `A###` assumptions per PRD.
+pub const MAX_ASSUMPTIONS: usize = 100;
+/// Maximum statement length in Unicode scalar characters for an assumption.
+pub const MAX_ASSUMPTION_STATEMENT_CHARS: usize = 500;
+/// Maximum rationale length in Unicode scalar characters for an assumption.
+pub const MAX_ASSUMPTION_RATIONALE_CHARS: usize = 1_000;
+/// Maximum requirement references per assumption.
+pub const MAX_ASSUMPTION_REQUIREMENTS: usize = 100;
+/// Maximum YAML byte size for a single `**Artifact assertions:**` block.
+pub const MAX_ASSERTIONS_YAML_BYTES: usize = 65_536;
+/// Maximum diagnostics returned in a single [`PrdParseError`].
+pub const MAX_DIAGNOSTICS: usize = 64;
+/// Maximum Unicode scalar characters in a single diagnostic message.
+pub const MAX_DIAGNOSTIC_MESSAGE_CHARS: usize = 512;
+/// Fixed sentinel substituted for the H1 title when computing `material_sha256`.
+pub const PRD_MATERIAL_TITLE_SENTINEL: &str = "__ANVIL_PRD_TITLE__";
+/// Domain prefix for PRD material SHA-256 hashing.
+pub const DOMAIN_PRD_MATERIAL: &str = "anvil.v2.prd_material\0";
+
+/// Typed error code for a PRD parse diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrdErrorCode {
+    /// PRD exceeded size bounds.
+    InputTooLarge,
+    /// Input or title contained forbidden control or bidi override characters.
+    UnsafeControlChar,
+    /// A required top-level section (`# Project`, `## Summary`, `## Goals`, `## Requirements`) is absent.
+    MissingRequiredSection,
+    /// Heading syntax or section nesting is malformed.
+    InvalidHeading,
+    /// Entity ID failed strict format validation (for example, suffixed `R003a`).
+    InvalidId,
+    /// Duplicate entity ID in the same PRD.
+    DuplicateId,
+    /// Reference points to an undefined requirement, feature, or task.
+    UnknownReference,
+    /// Typed `A###` assumption block is malformed or exceeds bounds.
+    MalformedAssumption,
+    /// Task or feature structured field is malformed.
+    MalformedField,
+    /// Fenced YAML block under `**Artifact assertions:**` is missing, unclosed, or invalid.
+    MalformedYamlBlock,
+    /// Task lists itself as a dependency.
+    SelfDependency,
+}
+
+/// One bounded, source-anchored PRD parse diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdParseDiagnostic {
+    /// Logical section name (for example, `"# Project"`, `"requirements"`, `"assumptions"`, `"tasks"`).
+    pub section: String,
+    /// 1-based line number in the markdown source (`0` for whole-document errors).
+    pub line: usize,
+    /// Machine-readable error code.
+    pub code: PrdErrorCode,
+    /// Bounded human-readable diagnostic message (never echoes unsafe title bytes).
+    pub message: String,
+}
+
+/// Structured, bounded failure returned by [`parse_prd`] and [`compute_material_sha256`].
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdParseError {
+    /// Bounded diagnostics collected during parsing.
+    pub diagnostics: Vec<PrdParseDiagnostic>,
+    /// True if additional diagnostics were omitted after hitting [`MAX_DIAGNOSTICS`].
+    pub truncated: bool,
+}
+
+impl fmt::Display for PrdParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PRD parse failed with {} error(s)",
+            self.diagnostics.len()
+        )?;
+        if let Some(first) = self.diagnostics.first() {
+            write!(
+                f,
+                ": [{} line {}] {}",
+                first.section, first.line, first.message
+            )?;
+        }
+        if self.truncated {
+            write!(f, " (additional diagnostics truncated)")?;
+        }
+        Ok(())
+    }
+}
+
+/// Optional release target metadata parsed from `**Release:**` or `## Release`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParsedRelease {
+    /// Human-facing version string.
+    pub version: String,
+    /// Optional git milestone/release tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+}
+
+/// One parsed requirement from `## Requirements`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParsedRequirement {
+    /// Strict `R<digits>` identifier (for example, `"R001"`).
+    pub id: String,
+    /// Requirement statement text.
+    pub text: String,
+    /// 1-based source line number.
+    pub line: usize,
+}
+
+/// One typed `A###` assumption block from `## Assumptions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParsedAssumption {
+    /// Strict `A<digits>` identifier (for example, `"A001"`).
+    pub id: String,
+    /// Bounded assumption statement.
+    pub statement: String,
+    /// Bounded single-line rationale.
+    pub rationale: String,
+    /// Optional referenced requirement IDs (empty means global assumption).
+    pub requirements: Vec<String>,
+    /// 1-based heading line number.
+    pub line: usize,
+}
+
+/// One feature grouping from `## Features`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParsedFeature {
+    /// Strict `F<3+ digits>` identifier (for example, `"F001"`).
+    pub id: String,
+    /// Feature title.
+    pub title: String,
+    /// Optional prose description.
+    pub description: String,
+    /// Referenced requirement IDs.
+    pub requirements: Vec<String>,
+    /// 1-based heading line number.
+    pub line: usize,
+}
+
+/// Priority level of a parsed task.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPriority {
+    /// Low priority.
+    Low,
+    /// Medium priority (default).
+    #[default]
+    Medium,
+    /// High priority.
+    High,
+    /// Critical priority.
+    Critical,
+}
+
+/// Category of a parsed task.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskType {
+    /// Net-new feature work (default).
+    #[default]
+    Feature,
+    /// Defect fix.
+    Bugfix,
+    /// Internal restructuring without external behavior change.
+    Refactor,
+    /// Modification of existing behavior.
+    Modify,
+}
+
+/// Strict canonical claim kinds inside a task's `**Claims:**` contract
+/// (matching `docs/prd-template.md` and `TaskClaim`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskClaimKind {
+    /// Quantitative benchmark, timing, or metric measurement.
+    Measurement,
+    /// Schema, replay, migration, or data-integrity guarantee.
+    DataIntegrity,
+    /// Behavioral end-to-end or contract validation.
+    BehavioralValidation,
+    /// Independent review or audit verdict.
+    ReviewVerdict,
+    /// Default generic claim kind when omitted in `**Claims:**`.
+    #[default]
+    Generic,
+}
+
+/// One claim entry parsed from `**Claims:**`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskClaimSpec {
+    /// Stable claim token ID.
+    pub id: String,
+    /// Canonical claim kind (defaults to [`TaskClaimKind::Generic`] when omitted).
+    #[serde(default)]
+    pub kind: TaskClaimKind,
+    /// Optional subject descriptor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+}
+
+/// Supported artifact serialization formats in `**Artifact assertions:**`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactFormat {
+    /// JSON artifact format (default).
+    #[default]
+    Json,
+}
+
+/// All 12 canonical predicate operators for declarative JSON artifact assertions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PredicateOp {
+    /// Path resolves to at least one value (even if `null`).
+    Exists,
+    /// Path resolves to a non-null value.
+    NotNull,
+    /// Value equals `value`.
+    Equals,
+    /// Value does not equal `value`.
+    NotEquals,
+    /// String/list value contains `value`.
+    Contains,
+    /// String/list value does not contain `value`.
+    NotContains,
+    /// Numeric value is strictly greater than `value`.
+    Gt,
+    /// Numeric value is greater than or equal to `value`.
+    Gte,
+    /// Numeric value is strictly less than `value`.
+    Lt,
+    /// Numeric value is less than or equal to `value`.
+    Lte,
+    /// Collection/string length equals non-negative integer `value`.
+    LenEq,
+    /// Collection/string length is at least non-negative integer `value`.
+    LenGte,
+}
+
+/// Float-free canonical value stored in [`Predicate`] so [`ParsedPrd`] always
+/// serializes cleanly via [`crate::canonical::canonical_json_bytes`] (`R003`).
+///
+/// Finite YAML decimals are encoded as canonical decimal strings (`Decimal(String)`)
+/// rather than raw IEEE-754 `f64`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum AssertionValue {
+    /// JSON `null`.
+    Null,
+    /// Boolean scalar.
+    Bool(bool),
+    /// Signed 64-bit integer scalar.
+    Int(i64),
+    /// Canonical finite decimal string (for example, `"0.95"`, `"-12.5"`).
+    Decimal(String),
+    /// UTF-8 string scalar.
+    String(String),
+    /// Ordered list of nested assertion values.
+    List(Vec<AssertionValue>),
+    /// Sorted map of nested assertion values.
+    Object(BTreeMap<String, AssertionValue>),
+}
+
+/// One machine-checkable predicate inside [`ArtifactAssertion::assertions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Predicate {
+    /// Dotted JSON path with optional single-level `[*]` wildcard (for example, `errors[*].stage`).
+    pub path: String,
+    /// Canonical predicate operator.
+    pub op: PredicateOp,
+    /// Optional comparison value (omitted for `exists`/`not_null`; float-free canonical representation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<AssertionValue>,
+}
+
+/// One declarative artifact assertion entry parsed from a fenced YAML block
+/// under `**Artifact assertions:**` (aligned with `docs/prd-template.md`, `R006`, and `T005`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactAssertion {
+    /// Normalized repository-relative artifact path.
+    pub artifact: String,
+    /// Artifact format (defaults to [`ArtifactFormat::Json`]).
+    #[serde(default)]
+    pub format: ArtifactFormat,
+    /// Optional bound claim ID declared in the task's `**Claims:**`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
+    /// Content predicates evaluated over the artifact.
+    #[serde(default)]
+    pub assertions: Vec<Predicate>,
+    /// Optional ordered pipeline stages for phase predicates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_order: Vec<String>,
+    /// Optional dotted path locating failure or reached stage values in the artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_path: Option<String>,
+    /// Optional stage the artifact must reach (must appear in `stage_order`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub must_reach: Option<String>,
+    /// Optional stage before which failure is forbidden (must appear in `stage_order`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub must_not_fail_before: Option<String>,
+}
+
+/// One task block parsed from `## Tasks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParsedTask {
+    /// Strict validated task/subtask ID (`T001`, `T001.1`, ...).
+    pub id: TaskId,
+    /// Owning feature ID (`F001`, ...).
+    pub feature_id: String,
+    /// Task title.
+    pub title: String,
+    /// Task priority.
+    pub priority: TaskPriority,
+    /// Task type.
+    pub task_type: TaskType,
+    /// Optional free-form prose description.
+    pub description: String,
+    /// Normalized likely modified files.
+    pub likely_files: Vec<String>,
+    /// Upstream semantic dependencies.
+    pub dependencies: Vec<TaskId>,
+    /// Per-task acceptance criteria bullets.
+    pub acceptance_criteria: Vec<String>,
+    /// Literal shell verification commands.
+    pub verification_commands: Vec<String>,
+    /// Optional evidence claims.
+    pub claims: Vec<TaskClaimSpec>,
+    /// Optional declarative artifact assertions parsed from fenced YAML.
+    pub artifact_assertions: Vec<ArtifactAssertion>,
+    /// 1-based heading line number.
+    pub line: usize,
+}
+
+/// Complete deterministic parse output of a CommonMark PRD document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParsedPrd {
+    /// Canonical H1 display title.
+    pub title: String,
+    /// Prose summary.
+    pub summary: String,
+    /// Optional release marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<ParsedRelease>,
+    /// Project goals.
+    pub goals: Vec<String>,
+    /// Declared non-goals.
+    pub non_goals: Vec<String>,
+    /// Parsed requirements.
+    pub requirements: Vec<ParsedRequirement>,
+    /// Project-level acceptance criteria.
+    pub acceptance_criteria: Vec<String>,
+    /// Declared risks.
+    pub risks: Vec<String>,
+    /// Open questions.
+    pub open_questions: Vec<String>,
+    /// Resolved decisions.
+    pub decisions: Vec<String>,
+    /// Typed `A###` assumptions.
+    pub assumptions: Vec<ParsedAssumption>,
+    /// Parsed feature blocks.
+    pub features: Vec<ParsedFeature>,
+    /// Parsed task blocks.
+    pub tasks: Vec<ParsedTask>,
+    /// Exact SHA-256 of raw UTF-8 source markdown.
+    pub source_sha256: String,
+    /// Title-invariant SHA-256 replacing only the first root-level ATX H1 title with a fixed sentinel.
+    pub material_sha256: String,
+}
+
+#[derive(Default)]
+struct DiagCollector {
+    diagnostics: Vec<PrdParseDiagnostic>,
+    truncated: bool,
+}
+
+impl DiagCollector {
+    fn push(
+        &mut self,
+        section: impl Into<String>,
+        line: usize,
+        code: PrdErrorCode,
+        message: impl Into<String>,
+    ) {
+        if self.diagnostics.len() < MAX_DIAGNOSTICS {
+            let safe_section = sanitize_diagnostic_text(&section.into(), 128);
+            let safe_message =
+                sanitize_diagnostic_text(&message.into(), MAX_DIAGNOSTIC_MESSAGE_CHARS);
+            self.diagnostics.push(PrdParseDiagnostic {
+                section: safe_section,
+                line,
+                code,
+                message: safe_message,
+            });
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.diagnostics.is_empty()
+    }
+
+    fn into_error(self) -> PrdParseError {
+        PrdParseError {
+            diagnostics: self.diagnostics,
+            truncated: self.truncated,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RootHeading {
+    level: u8,
+    start: usize,
+    end: usize,
+    line: usize,
+    text: String,
+    title_span: Option<(usize, usize)>,
+}
+
+/// Compute the pure title-invariant `material_sha256` of a PRD document.
+pub fn compute_material_sha256(markdown: &str) -> Result<String, PrdParseError> {
+    let mut diags = DiagCollector::default();
+    validate_raw_input(markdown, &mut diags);
+    if !diags.is_empty() {
+        return Err(diags.into_error());
+    }
+
+    let line_starts = compute_line_starts(markdown);
+    let headings = extract_root_atx_headings(markdown, &line_starts);
+    let Some(h1) = headings.iter().find(|h| h.level == 1) else {
+        diags.push(
+            "# Project",
+            1,
+            PrdErrorCode::MissingRequiredSection,
+            "Missing required root-level ATX '# Project: <Name>' H1 heading.",
+        );
+        return Err(diags.into_error());
+    };
+
+    let (_title, (title_start, title_end)) = parse_h1_title(markdown, h1, &mut diags)?;
+    Ok(hash_material_bytes(markdown, title_start, title_end))
+}
+
+/// Parse and strictly validate a CommonMark PRD document offline with zero I/O.
+pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
+    let mut diags = DiagCollector::default();
+    validate_raw_input(markdown, &mut diags);
+    if !diags.is_empty() {
+        return Err(diags.into_error());
+    }
+
+    let source_sha256 = sha256_hex(markdown.as_bytes());
+    let line_starts = compute_line_starts(markdown);
+    let headings = extract_root_atx_headings(markdown, &line_starts);
+
+    // 1. Parse and validate the first root-level ATX H1 title
+    let h1_opt = headings.iter().find(|h| h.level == 1);
+    let (title, material_sha256) = match h1_opt {
+        Some(h1) => match parse_h1_title(markdown, h1, &mut diags) {
+            Ok((t, (ts, te))) => (t, hash_material_bytes(markdown, ts, te)),
+            Err(_) => (String::new(), String::new()),
+        },
+        None => {
+            diags.push(
+                "# Project",
+                1,
+                PrdErrorCode::MissingRequiredSection,
+                "Missing required root-level ATX '# Project: <Name>' H1 heading.",
+            );
+            (String::new(), String::new())
+        }
+    };
+
+    // 2. Partition document into root-level H2 sections
+    let h2_indices: Vec<usize> = headings
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, h)| (h.level == 2).then_some(idx))
+        .collect();
+
+    let mut sections: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+    for (pos, &heading_idx) in h2_indices.iter().enumerate() {
+        let h2 = &headings[heading_idx];
+        let norm_name = normalize_section_name(&h2.text);
+        let body_start = h2.end;
+        let body_end = if let Some(&next_h2_idx) = h2_indices.get(pos + 1) {
+            headings[next_h2_idx].start
+        } else {
+            markdown.len()
+        };
+        if sections.contains_key(&norm_name) {
+            diags.push(
+                &h2.text,
+                h2.line,
+                PrdErrorCode::DuplicateId,
+                format!("Duplicate H2 section '## {}'", h2.text),
+            );
+            continue;
+        }
+        sections.insert(norm_name, (h2.line, body_start, body_end));
+    }
+
+    // 3. Check required H2 sections
+    for (key, display) in [
+        ("summary", "## Summary"),
+        ("goals", "## Goals"),
+        ("requirements", "## Requirements"),
+    ] {
+        if !sections.contains_key(key) {
+            diags.push(
+                display,
+                0,
+                PrdErrorCode::MissingRequiredSection,
+                format!("Missing required '{display}' section."),
+            );
+        }
+    }
+
+    // 4. Parse Summary & optional Release
+    let mut release: Option<ParsedRelease> = None;
+    let summary = if let Some(&(_line, start, end)) = sections.get("summary") {
+        let start_line = byte_offset_to_line(&line_starts, start);
+        let body = strip_html_comments_preserving_lines(&markdown[start..end]);
+        parse_summary_section(&body, start_line, &mut release, &mut diags)
+    } else {
+        String::new()
+    };
+
+    if let Some(&(_line, start, end)) = sections.get("release") {
+        let start_line = byte_offset_to_line(&line_starts, start);
+        let body = strip_html_comments_preserving_lines(&markdown[start..end]);
+        parse_release_section(&body, start_line, &mut release, &mut diags);
+    }
+
+    // 5. Parse bullet sections
+    let goals = parse_optional_bullet_section(markdown, &sections, "goals");
+    let non_goals = parse_optional_bullet_section(markdown, &sections, "non-goals");
+    let acceptance_criteria =
+        parse_optional_bullet_section(markdown, &sections, "acceptance criteria");
+    let risks = parse_optional_bullet_section(markdown, &sections, "risks");
+    let open_questions = parse_optional_bullet_section(markdown, &sections, "open questions");
+    let decisions = parse_optional_bullet_section(markdown, &sections, "decisions");
+
+    // 6. Parse Requirements (strict RNNN, no suffixes, no duplicates)
+    let requirements = if let Some(&(_line, start, end)) = sections.get("requirements") {
+        let start_line = byte_offset_to_line(&line_starts, start);
+        let body = strip_html_comments_preserving_lines(&markdown[start..end]);
+        parse_requirements_section(&body, start_line, &mut diags)
+    } else {
+        Vec::new()
+    };
+    let known_req_ids: BTreeSet<String> = requirements.iter().map(|r| r.id.clone()).collect();
+
+    // 7. Parse Typed A### Assumptions (single-line fields, bounds, unknown req refs)
+    let assumptions = if let Some(&(_line, start, end)) = sections.get("assumptions") {
+        let section_h3s: Vec<&RootHeading> = headings
+            .iter()
+            .filter(|h| h.level == 3 && h.start >= start && h.start < end)
+            .collect();
+        parse_assumptions_section(
+            markdown,
+            start,
+            end,
+            &section_h3s,
+            &line_starts,
+            &known_req_ids,
+            &mut diags,
+        )
+    } else {
+        Vec::new()
+    };
+
+    // 8. Parse Features (strict FNNN, known req refs)
+    let features = if let Some(&(_line, start, end)) = sections.get("features") {
+        let section_h3s: Vec<&RootHeading> = headings
+            .iter()
+            .filter(|h| h.level == 3 && h.start >= start && h.start < end)
+            .collect();
+        parse_features_section(
+            markdown,
+            start,
+            end,
+            &section_h3s,
+            &line_starts,
+            &known_req_ids,
+            &mut diags,
+        )
+    } else {
+        Vec::new()
+    };
+    let known_feature_ids: BTreeSet<String> = features.iter().map(|f| f.id.clone()).collect();
+
+    // 9. Parse Tasks (strict TaskId, known feature, claims, bounded YAML artifact assertions)
+    let tasks = if let Some(&(_line, start, end)) = sections.get("tasks") {
+        let section_h3s: Vec<&RootHeading> = headings
+            .iter()
+            .filter(|h| h.level == 3 && h.start >= start && h.start < end)
+            .collect();
+        parse_tasks_section(
+            markdown,
+            start,
+            end,
+            &section_h3s,
+            &line_starts,
+            &known_feature_ids,
+            &mut diags,
+        )
+    } else {
+        Vec::new()
+    };
+
+    if !diags.is_empty() {
+        return Err(diags.into_error());
+    }
+
+    Ok(ParsedPrd {
+        title,
+        summary,
+        release,
+        goals,
+        non_goals,
+        requirements,
+        acceptance_criteria,
+        risks,
+        open_questions,
+        decisions,
+        assumptions,
+        features,
+        tasks,
+        source_sha256,
+        material_sha256,
+    })
+}
+
+fn validate_raw_input(markdown: &str, diags: &mut DiagCollector) {
+    if markdown.len() > MAX_PRD_BYTES {
+        diags.push(
+            "document",
+            0,
+            PrdErrorCode::InputTooLarge,
+            format!(
+                "PRD size {} bytes exceeds maximum ceiling of {MAX_PRD_BYTES} bytes.",
+                markdown.len()
+            ),
+        );
+    }
+    if markdown.contains('\0') {
+        diags.push(
+            "document",
+            0,
+            PrdErrorCode::UnsafeControlChar,
+            "PRD source contains forbidden NUL byte.",
+        );
+    }
+}
+
+fn compute_line_starts(markdown: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (idx, b) in markdown.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn byte_offset_to_line(line_starts: &[usize], offset: usize) -> usize {
+    line_starts.partition_point(|&start| start <= offset).max(1)
+}
+
+fn extract_root_atx_headings(markdown: &str, line_starts: &[usize]) -> Vec<RootHeading> {
+    let mut out = Vec::new();
+    let mut container_depth = 0usize;
+
+    for (event, range) in MdParser::new(markdown).into_offset_iter() {
+        match event {
+            MdEvent::Start(
+                Tag::BlockQuote(_) | Tag::List(_) | Tag::Item | Tag::CodeBlock(_) | Tag::HtmlBlock,
+            ) => {
+                container_depth = container_depth.saturating_add(1);
+            }
+            MdEvent::End(
+                TagEnd::BlockQuote(_)
+                | TagEnd::List(_)
+                | TagEnd::Item
+                | TagEnd::CodeBlock
+                | TagEnd::HtmlBlock,
+            ) => {
+                container_depth = container_depth.saturating_sub(1);
+            }
+            MdEvent::Start(Tag::Heading { level, .. }) if container_depth == 0 => {
+                let level_num = heading_level_u8(level);
+                if let Some((text, title_span)) =
+                    parse_atx_heading_slice(markdown, range.start, range.end, level_num)
+                {
+                    let line = byte_offset_to_line(line_starts, range.start);
+                    out.push(RootHeading {
+                        level: level_num,
+                        start: range.start,
+                        end: range.end,
+                        line,
+                        text,
+                        title_span,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+const fn heading_level_u8(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
+}
+
+/// Verify `markdown[start..end]` is a CommonMark ATX heading of `level` (not Setext),
+/// returning `(cleaned_text, Option<(abs_content_start, abs_content_end)>)`.
+fn parse_atx_heading_slice(
+    markdown: &str,
+    start: usize,
+    end: usize,
+    level: u8,
+) -> Option<(String, Option<(usize, usize)>)> {
+    let slice = markdown.get(start..end)?;
+    let raw_line = slice.trim_end_matches(['\r', '\n']);
+    // Reject multi-line Setext headings (`Title\n=====`)
+    if raw_line.contains('\n') || raw_line.contains('\r') {
+        return None;
+    }
+
+    let leading_spaces = raw_line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let after_indent = raw_line.get(leading_spaces..)?;
+    let hashes = after_indent.bytes().take_while(|&b| b == b'#').count();
+    if hashes != usize::from(level) {
+        return None;
+    }
+    let after_hashes = after_indent.get(hashes..)?;
+    if !after_hashes.is_empty() && !after_hashes.starts_with([' ', '\t']) {
+        return None;
+    }
+
+    let content_base = start + leading_spaces + hashes;
+    let lead_ws = after_hashes
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let trimmed_left = after_hashes.get(lead_ws..)?;
+    let trimmed_both = trimmed_left.trim_end_matches([' ', '\t']);
+
+    // Strip optional CommonMark ATX closing `#` sequence preceded by space/tab
+    let core = strip_atx_closing_hashes(trimmed_both);
+    let core_start = content_base + lead_ws;
+    let core_end = core_start + core.len();
+
+    Some((core.to_owned(), Some((core_start, core_end))))
+}
+
+fn strip_atx_closing_hashes(s: &str) -> &str {
+    let without_hashes = s.trim_end_matches('#');
+    if without_hashes.len() == s.len() {
+        return s;
+    }
+    if without_hashes.is_empty() {
+        return "";
+    }
+    if without_hashes.ends_with([' ', '\t']) {
+        without_hashes.trim_end_matches([' ', '\t'])
+    } else {
+        s
+    }
+}
+
+fn parse_h1_title(
+    markdown: &str,
+    h1: &RootHeading,
+    diags: &mut DiagCollector,
+) -> Result<(String, (usize, usize)), PrdParseError> {
+    let Some((core_start, core_end)) = h1.title_span else {
+        diags.push(
+            "# Project",
+            h1.line,
+            PrdErrorCode::InvalidHeading,
+            "Malformed H1 heading span.",
+        );
+        return Err(diags.diagnostics_clone_error());
+    };
+    let core = markdown.get(core_start..core_end).unwrap_or("");
+
+    // Strip optional case-insensitive `Project:` prefix + spaces/tabs
+    // Check bytes so multi-byte UTF-8 near byte 8 can never panic on a char boundary.
+    let prefix_len = if core
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"project:"))
+    {
+        let rest = &core[8..];
+        let ws = rest
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        8 + ws
+    } else {
+        0
+    };
+
+    let title_start = core_start + prefix_len;
+    let title_raw = markdown.get(title_start..core_end).unwrap_or("");
+    let title = title_raw.trim_end_matches([' ', '\t']);
+    let title_end = title_start + title.len();
+
+    if title.is_empty() {
+        diags.push(
+            "# Project",
+            h1.line,
+            PrdErrorCode::InvalidHeading,
+            "H1 project title cannot be empty.",
+        );
+        return Err(diags.diagnostics_clone_error());
+    }
+    if title.len() > MAX_TITLE_BYTES {
+        diags.push(
+            "# Project",
+            h1.line,
+            PrdErrorCode::InvalidHeading,
+            format!("H1 project title exceeds maximum length of {MAX_TITLE_BYTES} UTF-8 bytes."),
+        );
+        return Err(diags.diagnostics_clone_error());
+    }
+    if contains_unsafe_title_control(title) {
+        diags.push(
+            "# Project",
+            h1.line,
+            PrdErrorCode::UnsafeControlChar,
+            "H1 project title contains forbidden control, separator, or bidi override characters.",
+        );
+        return Err(diags.diagnostics_clone_error());
+    }
+
+    Ok((title.to_owned(), (title_start, title_end)))
+}
+
+impl DiagCollector {
+    fn diagnostics_clone_error(&self) -> PrdParseError {
+        PrdParseError {
+            diagnostics: self.diagnostics.clone(),
+            truncated: self.truncated,
+        }
+    }
+}
+
+fn contains_unsafe_title_control(s: &str) -> bool {
+    s.chars().any(is_unsafe_control_or_format_char)
+}
+
+/// Reject Unicode control (`Cc`), line/paragraph separators (`Zl`/`Zp`), and invisible
+/// format controls (`Cf`) except ZWNJ (`\u{200C}`) and ZWJ (`\u{200D}`), which are
+/// required by legitimate scripts and emoji sequences.
+fn is_unsafe_control_or_format_char(c: char) -> bool {
+    if c.is_control() {
+        return true;
+    }
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+fn sanitize_diagnostic_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (count, ch) in raw.chars().enumerate() {
+        if count >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        if is_unsafe_control_or_format_char(ch) {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Parse a CommonMark fenced code block opening delimiter (0..=3 leading spaces,
+/// 3+ `` ` `` or `~`; backtick info strings cannot contain `` ` ``).
+fn parse_fence_open(line: &str) -> Option<(char, usize, &str)> {
+    let raw = line.trim_end_matches(['\r', '\n']);
+    let leading_spaces = raw.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = raw.get(leading_spaces..)?;
+    let first = rest.as_bytes().first().copied()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    let info = rest.get(len..)?.trim();
+    if first == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((char::from(first), len, info))
+}
+
+/// Check whether `line` closes an open CommonMark fenced code block.
+fn is_fence_close(line: &str, fence_ch: char, min_len: usize) -> bool {
+    let raw = line.trim_end_matches(['\r', '\n']);
+    let leading_spaces = raw.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let Some(rest) = raw.get(leading_spaces..) else {
+        return false;
+    };
+    let fence_byte = fence_ch as u8;
+    let count = rest.bytes().take_while(|&b| b == fence_byte).count();
+    if count < min_len {
+        return false;
+    }
+    rest.get(count..)
+        .is_some_and(|after| after.bytes().all(|b| b == b' ' || b == b'\t'))
+}
+
+fn hash_material_bytes(markdown: &str, title_start: usize, title_end: usize) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN_PRD_MATERIAL.as_bytes());
+    hasher.update(&markdown.as_bytes()[..title_start]);
+    hasher.update(PRD_MATERIAL_TITLE_SENTINEL.as_bytes());
+    hasher.update(&markdown.as_bytes()[title_end..]);
+    hex::encode(hasher.finalize())
+}
+
+fn normalize_section_name(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "non goals" | "non-goals" => "non-goals".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Strip HTML comments (`<!-- ... -->`) outside fenced code blocks while preserving newline count.
+fn strip_html_comments_preserving_lines(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_comment = false;
+
+    for raw_line in input.split_inclusive('\n') {
+        if !in_comment {
+            if let Some((ch, min_len)) = fence {
+                if is_fence_close(raw_line, ch, min_len) {
+                    fence = None;
+                }
+                out.push_str(raw_line);
+                continue;
+            }
+            if let Some((ch, len, _info)) = parse_fence_open(raw_line) {
+                fence = Some((ch, len));
+                out.push_str(raw_line);
+                continue;
+            }
+        }
+
+        let mut rest = raw_line;
+        while !rest.is_empty() {
+            if in_comment {
+                if let Some(pos) = rest.find("-->") {
+                    for b in rest[..pos + 3].bytes() {
+                        if b == b'\n' {
+                            out.push('\n');
+                        }
+                    }
+                    rest = &rest[pos + 3..];
+                    in_comment = false;
+                } else {
+                    for b in rest.bytes() {
+                        if b == b'\n' {
+                            out.push('\n');
+                        }
+                    }
+                    rest = "";
+                }
+            } else if let Some(pos) = rest.find("<!--") {
+                out.push_str(&rest[..pos]);
+                rest = &rest[pos + 4..];
+                in_comment = true;
+            } else {
+                out.push_str(rest);
+                rest = "";
+            }
+        }
+    }
+
+    out
+}
+
+fn parse_summary_section(
+    body: &str,
+    section_start_line: usize,
+    release: &mut Option<ParsedRelease>,
+    diags: &mut DiagCollector,
+) -> String {
+    let mut kept = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for (idx, line) in body.lines().enumerate() {
+        if let Some((ch, min_len)) = fence {
+            if is_fence_close(line, ch, min_len) {
+                fence = None;
+            }
+            kept.push(line);
+            continue;
+        }
+        if let Some((ch, len, _info)) = parse_fence_open(line) {
+            fence = Some((ch, len));
+            kept.push(line);
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(val) = strip_bold_field(trimmed, "Release") {
+            match parse_inline_release(val) {
+                Some(parsed) => *release = Some(parsed),
+                None => diags.push(
+                    "summary",
+                    section_start_line + idx,
+                    PrdErrorCode::MalformedField,
+                    "Malformed **Release:** line; expected '<version>' or '<version> (tag: <tag>)'.",
+                ),
+            }
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n").trim().to_owned()
+}
+
+fn parse_inline_release(val: &str) -> Option<ParsedRelease> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((ver_part, rest)) = trimmed.split_once('(') {
+        let version = ver_part.trim();
+        let inner = rest.trim().strip_suffix(')')?.trim();
+        let tag_str = inner
+            .strip_prefix("tag:")
+            .or_else(|| inner.strip_prefix("Tag:"))
+            .unwrap_or(inner)
+            .trim();
+        if version.is_empty() || tag_str.is_empty() {
+            return None;
+        }
+        Some(ParsedRelease {
+            version: version.to_owned(),
+            tag: Some(tag_str.to_owned()),
+        })
+    } else {
+        Some(ParsedRelease {
+            version: trimmed.to_owned(),
+            tag: None,
+        })
+    }
+}
+
+fn parse_release_section(
+    body: &str,
+    section_start_line: usize,
+    release: &mut Option<ParsedRelease>,
+    diags: &mut DiagCollector,
+) {
+    let mut version: Option<String> = None;
+    let mut tag: Option<String> = None;
+    let mut saw_version = false;
+    let mut saw_tag = false;
+    let mut saw_any = false;
+    for (idx, line) in body.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        let line_no = section_start_line + idx;
+        if let Some(v) = strip_bold_field(trimmed, "Version") {
+            if saw_version {
+                diags.push(
+                    "release",
+                    line_no,
+                    PrdErrorCode::MalformedField,
+                    "Duplicate **Version:** field in ## Release section.",
+                );
+            } else {
+                saw_version = true;
+                if v.is_empty() {
+                    diags.push(
+                        "release",
+                        line_no,
+                        PrdErrorCode::MalformedField,
+                        "**Version:** in ## Release section cannot be empty.",
+                    );
+                } else {
+                    version = Some(v.to_owned());
+                }
+            }
+        } else if let Some(t) = strip_bold_field(trimmed, "Tag") {
+            if saw_tag {
+                diags.push(
+                    "release",
+                    line_no,
+                    PrdErrorCode::MalformedField,
+                    "Duplicate **Tag:** field in ## Release section.",
+                );
+            } else {
+                saw_tag = true;
+                if t.is_empty() {
+                    diags.push(
+                        "release",
+                        line_no,
+                        PrdErrorCode::MalformedField,
+                        "**Tag:** in ## Release section cannot be empty.",
+                    );
+                } else {
+                    tag = Some(t.to_owned());
+                }
+            }
+        } else {
+            diags.push(
+                "release",
+                line_no,
+                PrdErrorCode::MalformedField,
+                "Unexpected line in ## Release section; expected **Version:** or **Tag:**.",
+            );
+        }
+    }
+    if let Some(ver) = version {
+        if release.is_some() {
+            diags.push(
+                "release",
+                section_start_line,
+                PrdErrorCode::MalformedField,
+                "Duplicate release metadata: defined in both ## Summary (**Release:**) and ## Release.",
+            );
+        } else {
+            *release = Some(ParsedRelease { version: ver, tag });
+        }
+    } else if saw_tag || (saw_any && !saw_version) {
+        diags.push(
+            "release",
+            section_start_line,
+            PrdErrorCode::MalformedField,
+            "## Release section requires a non-empty **Version:** field.",
+        );
+    }
+}
+
+fn parse_optional_bullet_section(
+    markdown: &str,
+    sections: &BTreeMap<String, (usize, usize, usize)>,
+    key: &str,
+) -> Vec<String> {
+    let Some(&(_line, start, end)) = sections.get(key) else {
+        return Vec::new();
+    };
+    let body = strip_html_comments_preserving_lines(&markdown[start..end]);
+    extract_bullets(&body)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect()
+}
+
+fn extract_bullets(body: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for (idx, line) in body.lines().enumerate() {
+        if let Some((ch, min_len)) = fence {
+            if is_fence_close(line, ch, min_len) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some((ch, len, _info)) = parse_fence_open(line) {
+            fence = Some((ch, len));
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            let text = rest.trim();
+            if !text.is_empty() {
+                out.push((idx, text.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+fn parse_requirements_section(
+    body: &str,
+    section_start_line: usize,
+    diags: &mut DiagCollector,
+) -> Vec<ParsedRequirement> {
+    let mut reqs = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut auto_num = 1usize;
+
+    for (rel_idx, item) in extract_bullets(body) {
+        let line_no = section_start_line + rel_idx;
+        if let Some((prefix, rest)) = item.split_once(':') {
+            let trimmed_prefix = prefix.trim();
+            // Treat explicit ID-like prefixes (R + digits/punctuation, e.g. R001, R003a, r001, R-001)
+            // as requirement IDs while allowing prose prefixes like `Retry: ...` or `Runtime: ...`.
+            if is_attempted_req_id(trimmed_prefix) {
+                if !is_strict_req_id(trimmed_prefix) {
+                    diags.push(
+                        "requirements",
+                        line_no,
+                        PrdErrorCode::InvalidId,
+                        format!(
+                            "Invalid requirement ID '{trimmed_prefix}'; expected strict 'R<digits>' (no suffixes)."
+                        ),
+                    );
+                    continue;
+                }
+                if !seen.insert(trimmed_prefix.to_owned()) {
+                    diags.push(
+                        "requirements",
+                        line_no,
+                        PrdErrorCode::DuplicateId,
+                        format!("Duplicate requirement ID '{trimmed_prefix}'."),
+                    );
+                    continue;
+                }
+                let text = rest.trim();
+                if text.is_empty() {
+                    diags.push(
+                        "requirements",
+                        line_no,
+                        PrdErrorCode::MalformedField,
+                        format!("Requirement '{trimmed_prefix}' cannot have an empty description."),
+                    );
+                    continue;
+                }
+                reqs.push(ParsedRequirement {
+                    id: trimmed_prefix.to_owned(),
+                    text: text.to_owned(),
+                    line: line_no,
+                });
+                continue;
+            }
+        }
+
+        // Auto-assign next free R### ID
+        let mut candidate = format!("R{auto_num:03}");
+        while seen.contains(&candidate) {
+            auto_num += 1;
+            candidate = format!("R{auto_num:03}");
+        }
+        auto_num += 1;
+        seen.insert(candidate.clone());
+        reqs.push(ParsedRequirement {
+            id: candidate,
+            text: item,
+            line: line_no,
+        });
+    }
+
+    reqs
+}
+
+fn is_attempted_req_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || s.contains(char::is_whitespace) {
+        return false;
+    }
+    if !matches!(bytes[0], b'R' | b'r') {
+        return false;
+    }
+    if bytes.len() == 1 {
+        return true;
+    }
+    bytes[1].is_ascii_digit()
+        || (matches!(bytes[1], b'-' | b'_') && bytes.get(2).is_some_and(u8::is_ascii_digit))
+}
+
+fn is_strict_req_id(s: &str) -> bool {
+    let Some(digits) = s.strip_prefix('R') else {
+        return false;
+    };
+    (1..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_strict_assumption_id(s: &str) -> bool {
+    if s.len() > 32 {
+        return false;
+    }
+    let Some(digits) = s.strip_prefix('A') else {
+        return false;
+    };
+    (3..=31).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_strict_feature_id(s: &str) -> bool {
+    let Some(digits) = s.strip_prefix('F') else {
+        return false;
+    };
+    (3..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_assumptions_section(
+    markdown: &str,
+    section_start: usize,
+    section_end: usize,
+    h3s: &[&RootHeading],
+    line_starts: &[usize],
+    known_req_ids: &BTreeSet<String>,
+    diags: &mut DiagCollector,
+) -> Vec<ParsedAssumption> {
+    let preamble_end = h3s.first().map_or(section_end, |h| h.start);
+    let preamble = strip_html_comments_preserving_lines(&markdown[section_start..preamble_end]);
+    if !preamble.trim().is_empty() {
+        diags.push(
+            "assumptions",
+            byte_offset_to_line(line_starts, section_start),
+            PrdErrorCode::MalformedAssumption,
+            "Unexpected unlabelled content in ## Assumptions before first '### A###:' block.",
+        );
+    }
+
+    if h3s.len() > MAX_ASSUMPTIONS {
+        diags.push(
+            "assumptions",
+            h3s[MAX_ASSUMPTIONS].line,
+            PrdErrorCode::MalformedAssumption,
+            format!(
+                "PRD defines {} assumptions; maximum allowed is {MAX_ASSUMPTIONS}.",
+                h3s.len()
+            ),
+        );
+    }
+
+    let mut out = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for (idx, h3) in h3s.iter().enumerate() {
+        let block_end = h3s.get(idx + 1).map_or(section_end, |next| next.start);
+        let Some((raw_id, raw_stmt)) = h3.text.split_once(':') else {
+            diags.push(
+                "assumptions",
+                h3.line,
+                PrdErrorCode::MalformedAssumption,
+                "Assumption heading must use format '### A###: <statement>'.",
+            );
+            continue;
+        };
+        let id = raw_id.trim();
+        let statement = raw_stmt.trim();
+
+        if !is_strict_assumption_id(id) {
+            diags.push(
+                "assumptions",
+                h3.line,
+                PrdErrorCode::InvalidId,
+                format!("Invalid assumption ID '{id}'; expected strict 'A<digits>' (<=32 chars)."),
+            );
+            continue;
+        }
+        if !seen_ids.insert(id.to_owned()) {
+            diags.push(
+                "assumptions",
+                h3.line,
+                PrdErrorCode::DuplicateId,
+                format!("Duplicate assumption ID '{id}'."),
+            );
+            continue;
+        }
+        if statement.is_empty() || statement.chars().count() > MAX_ASSUMPTION_STATEMENT_CHARS {
+            diags.push(
+                "assumptions",
+                h3.line,
+                PrdErrorCode::MalformedAssumption,
+                format!(
+                    "Assumption '{id}' statement must be 1..={MAX_ASSUMPTION_STATEMENT_CHARS} characters."
+                ),
+            );
+        }
+
+        let block_start_line = byte_offset_to_line(line_starts, h3.end);
+        let body = strip_html_comments_preserving_lines(&markdown[h3.end..block_end]);
+        let mut rationale: Option<String> = None;
+        let mut req_refs: Vec<String> = Vec::new();
+        let mut saw_reqs_field = false;
+
+        for (rel_idx, line) in body.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let line_no = block_start_line + rel_idx;
+            if let Some(val) = strip_bold_field(trimmed, "Rationale") {
+                if rationale.is_some() {
+                    diags.push(
+                        "assumptions",
+                        line_no,
+                        PrdErrorCode::MalformedAssumption,
+                        format!("Assumption '{id}' defines duplicate **Rationale:** field."),
+                    );
+                } else if val.is_empty() || val.chars().count() > MAX_ASSUMPTION_RATIONALE_CHARS {
+                    diags.push(
+                        "assumptions",
+                        line_no,
+                        PrdErrorCode::MalformedAssumption,
+                        format!(
+                            "Assumption '{id}' rationale must be 1..={MAX_ASSUMPTION_RATIONALE_CHARS} characters."
+                        ),
+                    );
+                } else {
+                    rationale = Some(val.to_owned());
+                }
+            } else if let Some(val) = strip_bold_field(trimmed, "Requirements") {
+                if saw_reqs_field {
+                    diags.push(
+                        "assumptions",
+                        line_no,
+                        PrdErrorCode::MalformedAssumption,
+                        format!("Assumption '{id}' defines duplicate **Requirements:** field."),
+                    );
+                    continue;
+                }
+                saw_reqs_field = true;
+                req_refs = parse_req_ref_list(val, "assumptions", line_no, known_req_ids, diags);
+                if req_refs.len() > MAX_ASSUMPTION_REQUIREMENTS {
+                    diags.push(
+                        "assumptions",
+                        line_no,
+                        PrdErrorCode::MalformedAssumption,
+                        format!(
+                            "Assumption '{id}' references {} requirements; maximum is {MAX_ASSUMPTION_REQUIREMENTS}.",
+                            req_refs.len()
+                        ),
+                    );
+                }
+            } else {
+                // Single-line rule: wrapped continuations or unlabelled lines fail closed
+                diags.push(
+                    "assumptions",
+                    line_no,
+                    PrdErrorCode::MalformedAssumption,
+                    format!(
+                        "Assumption '{id}' contains unlabelled or multi-line content; each typed field must fit on one line."
+                    ),
+                );
+            }
+        }
+
+        let Some(rationale_val) = rationale else {
+            diags.push(
+                "assumptions",
+                h3.line,
+                PrdErrorCode::MalformedAssumption,
+                format!("Assumption '{id}' is missing required **Rationale:** field."),
+            );
+            continue;
+        };
+
+        out.push(ParsedAssumption {
+            id: id.to_owned(),
+            statement: statement.to_owned(),
+            rationale: rationale_val,
+            requirements: req_refs,
+            line: h3.line,
+        });
+    }
+
+    out
+}
+
+fn parse_features_section(
+    markdown: &str,
+    section_start: usize,
+    section_end: usize,
+    h3s: &[&RootHeading],
+    line_starts: &[usize],
+    known_req_ids: &BTreeSet<String>,
+    diags: &mut DiagCollector,
+) -> Vec<ParsedFeature> {
+    let preamble_end = h3s.first().map_or(section_end, |h| h.start);
+    let preamble = strip_html_comments_preserving_lines(&markdown[section_start..preamble_end]);
+    if !preamble.trim().is_empty() {
+        diags.push(
+            "features",
+            byte_offset_to_line(line_starts, section_start),
+            PrdErrorCode::MalformedField,
+            "Unexpected unlabelled content in ## Features outside '### F###:' headings.",
+        );
+    }
+
+    let mut out = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for (idx, h3) in h3s.iter().enumerate() {
+        let block_end = h3s.get(idx + 1).map_or(section_end, |next| next.start);
+        let Some((raw_id, raw_title)) = h3.text.split_once(':') else {
+            diags.push(
+                "features",
+                h3.line,
+                PrdErrorCode::InvalidHeading,
+                "Feature heading must use format '### F###: <Title>'.",
+            );
+            continue;
+        };
+        let id = raw_id.trim();
+        let title = raw_title.trim();
+
+        if !is_strict_feature_id(id) {
+            diags.push(
+                "features",
+                h3.line,
+                PrdErrorCode::InvalidId,
+                format!("Invalid feature ID '{id}'; expected strict 'F<3+ digits>'."),
+            );
+            continue;
+        }
+        if !seen_ids.insert(id.to_owned()) {
+            diags.push(
+                "features",
+                h3.line,
+                PrdErrorCode::DuplicateId,
+                format!("Duplicate feature ID '{id}'."),
+            );
+            continue;
+        }
+        if title.is_empty() {
+            diags.push(
+                "features",
+                h3.line,
+                PrdErrorCode::InvalidHeading,
+                format!("Feature '{id}' title cannot be empty."),
+            );
+            continue;
+        }
+
+        let block_start_line = byte_offset_to_line(line_starts, h3.end);
+        let body = strip_html_comments_preserving_lines(&markdown[h3.end..block_end]);
+        let mut req_refs = Vec::new();
+        let mut saw_requirements = false;
+        let mut desc_lines = Vec::new();
+        let mut fence: Option<(char, usize)> = None;
+
+        for (rel_idx, line) in body.lines().enumerate() {
+            if let Some((ch, min_len)) = fence {
+                if is_fence_close(line, ch, min_len) {
+                    fence = None;
+                }
+                desc_lines.push(line);
+                continue;
+            }
+            if let Some((ch, len, _info)) = parse_fence_open(line) {
+                fence = Some((ch, len));
+                desc_lines.push(line);
+                continue;
+            }
+            let trimmed = line.trim();
+            if let Some(val) = strip_bold_field(trimmed, "Requirements") {
+                let line_no = block_start_line + rel_idx;
+                if saw_requirements {
+                    diags.push(
+                        "features",
+                        line_no,
+                        PrdErrorCode::MalformedField,
+                        format!("Feature '{id}' defines duplicate **Requirements:** field."),
+                    );
+                } else {
+                    saw_requirements = true;
+                    req_refs = parse_req_ref_list(val, "features", line_no, known_req_ids, diags);
+                }
+            } else {
+                desc_lines.push(line);
+            }
+        }
+
+        out.push(ParsedFeature {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            description: desc_lines.join("\n").trim().to_owned(),
+            requirements: req_refs,
+            line: h3.line,
+        });
+    }
+
+    out
+}
+
+fn parse_tasks_section(
+    markdown: &str,
+    section_start: usize,
+    section_end: usize,
+    h3s: &[&RootHeading],
+    line_starts: &[usize],
+    known_feature_ids: &BTreeSet<String>,
+    diags: &mut DiagCollector,
+) -> Vec<ParsedTask> {
+    let preamble_end = h3s.first().map_or(section_end, |h| h.start);
+    let preamble = strip_html_comments_preserving_lines(&markdown[section_start..preamble_end]);
+    if !preamble.trim().is_empty() {
+        diags.push(
+            "tasks",
+            byte_offset_to_line(line_starts, section_start),
+            PrdErrorCode::MalformedField,
+            "Unexpected unlabelled content in ## Tasks outside '### T###:' headings.",
+        );
+    }
+
+    let mut tasks = Vec::new();
+    let mut seen_task_ids: BTreeSet<TaskId> = BTreeSet::new();
+
+    for (idx, h3) in h3s.iter().enumerate() {
+        let block_end = h3s.get(idx + 1).map_or(section_end, |next| next.start);
+        let Some((raw_id, raw_title)) = h3.text.split_once(':') else {
+            diags.push(
+                "tasks",
+                h3.line,
+                PrdErrorCode::InvalidHeading,
+                "Task heading must use format '### T###: <Title>' or '### T###.N: <Title>'.",
+            );
+            continue;
+        };
+        let id_str = raw_id.trim();
+        let title = raw_title.trim();
+        let Ok(task_id) = TaskId::new(id_str) else {
+            diags.push(
+                "tasks",
+                h3.line,
+                PrdErrorCode::InvalidId,
+                format!(
+                    "Invalid task ID '{id_str}'; expected strict 'T<3-9 digits>(.<1-4 digits>)*'."
+                ),
+            );
+            continue;
+        };
+        if !seen_task_ids.insert(task_id.clone()) {
+            diags.push(
+                "tasks",
+                h3.line,
+                PrdErrorCode::DuplicateId,
+                format!("Duplicate task ID '{task_id}'."),
+            );
+            continue;
+        }
+        if title.is_empty() {
+            diags.push(
+                "tasks",
+                h3.line,
+                PrdErrorCode::InvalidHeading,
+                format!("Task '{task_id}' title cannot be empty."),
+            );
+            continue;
+        }
+
+        let block_start_line = byte_offset_to_line(line_starts, h3.end);
+        let body = strip_html_comments_preserving_lines(&markdown[h3.end..block_end]);
+        let lines: Vec<&str> = body.lines().collect();
+
+        let mut feature_id: Option<String> = None;
+        let mut saw_feature = false;
+        let mut saw_priority = false;
+        let mut saw_type = false;
+        let mut priority = TaskPriority::default();
+        let mut task_type = TaskType::default();
+        let mut likely_files = Vec::new();
+        let mut dependencies = Vec::new();
+        let mut acceptance_criteria = Vec::new();
+        let mut verification_commands = Vec::new();
+        let mut claims = Vec::new();
+        let mut seen_claim_ids: BTreeSet<String> = BTreeSet::new();
+        let mut artifact_assertions = Vec::new();
+        let mut desc_lines = Vec::new();
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ListMode {
+            None,
+            AcceptanceCriteria,
+            Verification,
+        }
+        let mut list_mode = ListMode::None;
+        let mut desc_fence: Option<(char, usize)> = None;
+
+        let mut i = 0usize;
+        while i < lines.len() {
+            let line = lines[i];
+            let trimmed = line.trim();
+            let line_no = block_start_line + i;
+
+            if let Some((ch, min_len)) = desc_fence {
+                if is_fence_close(line, ch, min_len) {
+                    desc_fence = None;
+                }
+                desc_lines.push(line);
+                i += 1;
+                continue;
+            }
+            if let Some((ch, len, _info)) = parse_fence_open(line) {
+                list_mode = ListMode::None;
+                desc_fence = Some((ch, len));
+                desc_lines.push(line);
+                i += 1;
+                continue;
+            }
+
+            if let Some(val) = strip_bold_field(trimmed, "Feature") {
+                list_mode = ListMode::None;
+                if saw_feature {
+                    diags.push(
+                        "tasks",
+                        line_no,
+                        PrdErrorCode::MalformedField,
+                        format!("Task '{task_id}' defines duplicate **Feature:** field."),
+                    );
+                } else {
+                    saw_feature = true;
+                    let fid = val.trim();
+                    if !known_feature_ids.contains(fid) {
+                        diags.push(
+                            "tasks",
+                            line_no,
+                            PrdErrorCode::UnknownReference,
+                            format!("Task '{task_id}' references unknown feature '{fid}'."),
+                        );
+                    } else {
+                        feature_id = Some(fid.to_owned());
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(val) = strip_bold_field(trimmed, "Priority") {
+                list_mode = ListMode::None;
+                if saw_priority {
+                    diags.push(
+                        "tasks",
+                        line_no,
+                        PrdErrorCode::MalformedField,
+                        format!("Task '{task_id}' defines duplicate **Priority:** field."),
+                    );
+                } else {
+                    saw_priority = true;
+                    match val.trim().to_ascii_lowercase().as_str() {
+                        "low" => priority = TaskPriority::Low,
+                        "medium" => priority = TaskPriority::Medium,
+                        "high" => priority = TaskPriority::High,
+                        "critical" => priority = TaskPriority::Critical,
+                        other => diags.push(
+                            "tasks",
+                            line_no,
+                            PrdErrorCode::MalformedField,
+                            format!("Task '{task_id}' has unknown priority '{other}'."),
+                        ),
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(val) = strip_bold_field(trimmed, "Type") {
+                list_mode = ListMode::None;
+                if saw_type {
+                    diags.push(
+                        "tasks",
+                        line_no,
+                        PrdErrorCode::MalformedField,
+                        format!("Task '{task_id}' defines duplicate **Type:** field."),
+                    );
+                } else {
+                    saw_type = true;
+                    match val.trim().to_ascii_lowercase().as_str() {
+                        "feature" => task_type = TaskType::Feature,
+                        "bugfix" => task_type = TaskType::Bugfix,
+                        "refactor" => task_type = TaskType::Refactor,
+                        "modify" => task_type = TaskType::Modify,
+                        other => diags.push(
+                            "tasks",
+                            line_no,
+                            PrdErrorCode::MalformedField,
+                            format!("Task '{task_id}' has unknown task type '{other}'."),
+                        ),
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(val) = strip_bold_field(trimmed, "Likely files") {
+                list_mode = ListMode::None;
+                for raw_path in val.split(',') {
+                    let p = raw_path.trim().trim_matches('`');
+                    if p.is_empty() {
+                        continue;
+                    }
+                    match normalize_likely_file_path(p) {
+                        Ok(norm) => likely_files.push(norm),
+                        Err(e) => diags.push(
+                            "tasks",
+                            line_no,
+                            PrdErrorCode::MalformedField,
+                            format!("Task '{task_id}' has invalid likely file: {e}"),
+                        ),
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(val) = strip_bold_field(trimmed, "Dependencies") {
+                list_mode = ListMode::None;
+                for raw_dep in val.split(',') {
+                    let dep = raw_dep.trim().trim_matches('`');
+                    if dep.is_empty() || dep.eq_ignore_ascii_case("none") {
+                        continue;
+                    }
+                    match TaskId::new(dep) {
+                        Ok(dep_id) => dependencies.push(dep_id),
+                        Err(_) => diags.push(
+                            "tasks",
+                            line_no,
+                            PrdErrorCode::InvalidId,
+                            format!("Task '{task_id}' has invalid dependency ID '{dep}'."),
+                        ),
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(val) = strip_bold_field(trimmed, "Claims") {
+                list_mode = ListMode::None;
+                parse_claims_field(
+                    val,
+                    &task_id,
+                    line_no,
+                    &mut seen_claim_ids,
+                    &mut claims,
+                    diags,
+                );
+                i += 1;
+                continue;
+            }
+            if strip_bold_field(trimmed, "Acceptance criteria").is_some() {
+                list_mode = ListMode::AcceptanceCriteria;
+                i += 1;
+                continue;
+            }
+            if strip_bold_field(trimmed, "Verification").is_some() {
+                list_mode = ListMode::Verification;
+                i += 1;
+                continue;
+            }
+            if strip_bold_field(trimmed, "Artifact assertions").is_some() {
+                list_mode = ListMode::None;
+                let consumed = parse_artifact_assertions_block(
+                    &lines,
+                    i + 1,
+                    &task_id,
+                    line_no,
+                    &mut artifact_assertions,
+                    diags,
+                );
+                i += 1 + consumed;
+                continue;
+            }
+
+            if trimmed.is_empty() {
+                if list_mode == ListMode::None && !desc_lines.is_empty() {
+                    desc_lines.push("");
+                }
+                i += 1;
+                continue;
+            }
+
+            if let Some(bullet) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+            {
+                let item = bullet.trim();
+                match list_mode {
+                    ListMode::AcceptanceCriteria => {
+                        if !item.is_empty() {
+                            acceptance_criteria.push(item.to_owned());
+                        }
+                    }
+                    ListMode::Verification => {
+                        let cmd = unwrap_backticks(item);
+                        if !cmd.is_empty() {
+                            verification_commands.push(cmd.to_owned());
+                        }
+                    }
+                    ListMode::None => desc_lines.push(line),
+                }
+                i += 1;
+                continue;
+            }
+
+            list_mode = ListMode::None;
+            desc_lines.push(line);
+            i += 1;
+        }
+
+        // Cross-validate bound claim references on artifact assertions after all
+        // task fields have been parsed (field order within a task block is flexible).
+        for (idx, assertion) in artifact_assertions.iter().enumerate() {
+            if let Some(ref claim_id) = assertion.claim
+                && !seen_claim_ids.contains(claim_id)
+            {
+                diags.push(
+                    "tasks",
+                    h3.line,
+                    PrdErrorCode::UnknownReference,
+                    format!(
+                        "Task '{task_id}': artifact assertion #{} references undeclared claim '{claim_id}'.",
+                        idx + 1
+                    ),
+                );
+            }
+        }
+
+        let Some(fid) = feature_id else {
+            if !saw_feature {
+                diags.push(
+                    "tasks",
+                    h3.line,
+                    PrdErrorCode::MalformedField,
+                    format!("Task '{task_id}' is missing required **Feature:** field."),
+                );
+            }
+            continue;
+        };
+
+        tasks.push(ParsedTask {
+            id: task_id,
+            feature_id: fid,
+            title: title.to_owned(),
+            priority,
+            task_type,
+            description: desc_lines.join("\n").trim().to_owned(),
+            likely_files,
+            dependencies,
+            acceptance_criteria,
+            verification_commands,
+            claims,
+            artifact_assertions,
+            line: h3.line,
+        });
+    }
+
+    // Cross-validate task dependencies now that all task IDs are known
+    for task in &tasks {
+        for dep in &task.dependencies {
+            if dep == &task.id {
+                diags.push(
+                    "tasks",
+                    task.line,
+                    PrdErrorCode::SelfDependency,
+                    format!("Task '{}' cannot depend on itself.", task.id),
+                );
+            } else if !seen_task_ids.contains(dep) {
+                diags.push(
+                    "tasks",
+                    task.line,
+                    PrdErrorCode::UnknownReference,
+                    format!("Task '{}' depends on unknown task '{}'.", task.id, dep),
+                );
+            }
+        }
+    }
+
+    tasks
+}
+
+fn parse_req_ref_list(
+    val: &str,
+    section: &str,
+    line_no: usize,
+    known_req_ids: &BTreeSet<String>,
+    diags: &mut DiagCollector,
+) -> Vec<String> {
+    let mut refs = Vec::new();
+    for raw in val.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if !is_strict_req_id(token) {
+            diags.push(
+                section,
+                line_no,
+                PrdErrorCode::InvalidId,
+                format!("Invalid requirement reference '{token}'; expected strict 'R<digits>'."),
+            );
+            continue;
+        }
+        if !known_req_ids.contains(token) {
+            diags.push(
+                section,
+                line_no,
+                PrdErrorCode::UnknownReference,
+                format!("Unknown requirement reference '{token}'."),
+            );
+            continue;
+        }
+        refs.push(token.to_owned());
+    }
+    refs
+}
+
+fn parse_claims_field(
+    val: &str,
+    task_id: &TaskId,
+    line_no: usize,
+    seen_claim_ids: &mut BTreeSet<String>,
+    out: &mut Vec<TaskClaimSpec>,
+    diags: &mut DiagCollector,
+) {
+    for raw_token in val.split(',') {
+        let token = raw_token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let (id_part, detail_opt) = if let Some((left, right)) = token.split_once('(') {
+            let Some(inner) = right.strip_suffix(')') else {
+                diags.push(
+                    "tasks",
+                    line_no,
+                    PrdErrorCode::MalformedField,
+                    format!("Task '{task_id}' has unclosed parenthesis in **Claims:** token."),
+                );
+                continue;
+            };
+            (left.trim(), Some(inner.trim()))
+        } else {
+            (token, None)
+        };
+
+        if id_part.is_empty()
+            || !id_part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            diags.push(
+                "tasks",
+                line_no,
+                PrdErrorCode::MalformedField,
+                format!("Task '{task_id}' has malformed **Claims:** token ID '{id_part}'."),
+            );
+            continue;
+        }
+
+        let (kind, subject) = match detail_opt {
+            None | Some("") => (TaskClaimKind::Generic, None),
+            Some(detail) => {
+                let (kind_raw, subj_opt) = match detail.split_once(':') {
+                    Some((k, s)) => (k.trim(), Some(s.trim())),
+                    None => (detail.trim(), None),
+                };
+                let parsed_kind = match kind_raw.to_ascii_lowercase().as_str() {
+                    "measurement" => TaskClaimKind::Measurement,
+                    "data_integrity" => TaskClaimKind::DataIntegrity,
+                    "behavioral_validation" => TaskClaimKind::BehavioralValidation,
+                    "review_verdict" => TaskClaimKind::ReviewVerdict,
+                    "generic" => TaskClaimKind::Generic,
+                    other => {
+                        diags.push(
+                            "tasks",
+                            line_no,
+                            PrdErrorCode::MalformedField,
+                            format!(
+                                "Task '{task_id}' claim '{id_part}' has unknown claim kind '{other}'; expected measurement, data_integrity, behavioral_validation, review_verdict, or generic."
+                            ),
+                        );
+                        continue;
+                    }
+                };
+                let subj = subj_opt.filter(|s| !s.is_empty()).map(str::to_owned);
+                (parsed_kind, subj)
+            }
+        };
+
+        if !seen_claim_ids.insert(id_part.to_owned()) {
+            diags.push(
+                "tasks",
+                line_no,
+                PrdErrorCode::DuplicateId,
+                format!("Task '{task_id}' defines duplicate **Claims:** ID '{id_part}'."),
+            );
+            continue;
+        }
+
+        out.push(TaskClaimSpec {
+            id: id_part.to_owned(),
+            kind,
+            subject,
+        });
+    }
+}
+
+fn parse_artifact_assertions_block(
+    lines: &[&str],
+    start: usize,
+    task_id: &TaskId,
+    field_line: usize,
+    out: &mut Vec<ArtifactAssertion>,
+    diags: &mut DiagCollector,
+) -> usize {
+    let mut j = start;
+    while j < lines.len() && lines[j].trim().is_empty() {
+        j += 1;
+    }
+    if j >= lines.len() {
+        diags.push(
+            "tasks",
+            field_line,
+            PrdErrorCode::MalformedYamlBlock,
+            format!("Task '{task_id}': **Artifact assertions:** must be followed by a fenced ```yaml block."),
+        );
+        return j - start;
+    }
+    let Some((fence_ch, fence_len, info)) = parse_fence_open(lines[j]) else {
+        diags.push(
+            "tasks",
+            field_line,
+            PrdErrorCode::MalformedYamlBlock,
+            format!("Task '{task_id}': **Artifact assertions:** must be followed by a fenced ```yaml block."),
+        );
+        return j - start;
+    };
+    let bad_info =
+        !info.is_empty() && !info.eq_ignore_ascii_case("yaml") && !info.eq_ignore_ascii_case("yml");
+    if bad_info {
+        diags.push(
+            "tasks",
+            field_line,
+            PrdErrorCode::MalformedYamlBlock,
+            format!(
+                "Task '{task_id}': **Artifact assertions:** fence must use yaml/yml info string."
+            ),
+        );
+    }
+
+    j += 1;
+    let mut yaml_body = String::new();
+    let mut exceeded_bytes = false;
+    let mut closed = false;
+    while j < lines.len() {
+        if is_fence_close(lines[j], fence_ch, fence_len) {
+            closed = true;
+            j += 1;
+            break;
+        }
+        if !exceeded_bytes {
+            let next_len = yaml_body
+                .len()
+                .saturating_add(lines[j].len())
+                .saturating_add(1);
+            if next_len > MAX_ASSERTIONS_YAML_BYTES {
+                exceeded_bytes = true;
+            } else {
+                yaml_body.push_str(lines[j]);
+                yaml_body.push('\n');
+            }
+        }
+        j += 1;
+    }
+    let consumed = j - start;
+
+    if !closed {
+        diags.push(
+            "tasks",
+            field_line,
+            PrdErrorCode::MalformedYamlBlock,
+            format!("Task '{task_id}': unclosed ```yaml block under **Artifact assertions:**."),
+        );
+        return consumed;
+    }
+
+    if bad_info {
+        return consumed;
+    }
+
+    if exceeded_bytes {
+        diags.push(
+            "tasks",
+            field_line,
+            PrdErrorCode::MalformedYamlBlock,
+            format!(
+                "Task '{task_id}': **Artifact assertions:** YAML exceeds {MAX_ASSERTIONS_YAML_BYTES} bytes."
+            ),
+        );
+        return consumed;
+    }
+
+    if let Err(reason) = prevalidate_assertion_yaml_events(&yaml_body) {
+        diags.push(
+            "tasks",
+            field_line,
+            PrdErrorCode::MalformedYamlBlock,
+            format!("Task '{task_id}': invalid YAML in **Artifact assertions:** block: {reason}"),
+        );
+        return consumed;
+    }
+
+    let mut budget = Budget::default();
+    budget.max_reader_input_bytes = Some(MAX_ASSERTIONS_YAML_BYTES);
+    budget.max_events = 8_192;
+    budget.max_aliases = 0;
+    budget.max_anchors = 0;
+    budget.max_merge_keys = 0;
+    budget.max_depth = 16;
+    budget.flow_nesting_limit = 17;
+    budget.max_documents = 1;
+    budget.max_nodes = 2_000;
+    budget.max_total_scalar_bytes = MAX_ASSERTIONS_YAML_BYTES;
+    budget.max_recorded_anchor_events = 0;
+    budget.max_recorded_anchor_bytes = 0;
+    budget.max_inclusion_depth = 0;
+
+    let mut alias_limits = AliasLimits::default();
+    alias_limits.max_total_replayed_events = 0;
+    alias_limits.max_replay_stack_depth = 0;
+    alias_limits.max_alias_expansions_per_anchor = 0;
+
+    let mut options = YamlOptions::default();
+    options.budget = Some(budget);
+    options.alias_limits = alias_limits;
+    options.duplicate_keys = DuplicateKeyPolicy::Error;
+    options.merge_keys = MergeKeyPolicy::Error;
+    options.non_finite_float_policy = NonFiniteFloatPolicy::Reject;
+    options.reject_unsupported_tags = true;
+    options.reject_tagged_field_names = true;
+    options.strict_booleans = true;
+    options.with_snippet = false;
+
+    let parsed: Result<Option<Vec<RawArtifactAssertion>>, _> =
+        serde_saphyr::from_str_with_options(&yaml_body, options);
+
+    match parsed {
+        Ok(Some(items)) => {
+            for (idx, raw) in items.into_iter().enumerate() {
+                if let Some(validated) =
+                    validate_raw_artifact_assertion(raw, idx + 1, task_id, field_line, diags)
+                {
+                    out.push(validated);
+                }
+            }
+        }
+        Ok(None) => {
+            diags.push(
+                "tasks",
+                field_line,
+                PrdErrorCode::MalformedYamlBlock,
+                format!(
+                    "Task '{task_id}': **Artifact assertions:** YAML block must contain a YAML list."
+                ),
+            );
+        }
+        Err(e) => {
+            diags.push(
+                "tasks",
+                field_line,
+                PrdErrorCode::MalformedYamlBlock,
+                format!("Task '{task_id}': invalid YAML in **Artifact assertions:** block: {e}"),
+            );
+        }
+    }
+
+    consumed
+}
+
+const MAX_ASSERTION_YAML_EVENTS: usize = 8_192;
+const MAX_ASSERTION_YAML_DEPTH: usize = 16;
+
+/// Event-layer YAML pre-validation rejecting directives, anchors, aliases,
+/// non-Core-Schema tags (`!custom`, `!include`, `!!omap`, `!!pairs`, `!!set`,
+/// `!!binary`, `!!timestamp`, `!!merge`), multi-doc streams, and depth/event bombs
+/// before Serde deserialization runs.
+fn prevalidate_assertion_yaml_events(yaml: &str) -> Result<(), &'static str> {
+    let mut parser_opts = YamlParserOptions::default();
+    parser_opts.disallow_directives = true;
+    parser_opts.flow_nesting_limit = MAX_ASSERTION_YAML_DEPTH + 1;
+    parser_opts.block_nesting_limit = MAX_ASSERTION_YAML_DEPTH + 1;
+
+    let mut events = 0usize;
+    let mut depth = 0usize;
+    let mut documents = 0usize;
+
+    for item in YamlEventParser::new_from_str_with_options(yaml, parser_opts) {
+        let (event, _span) = item.map_err(|_| "YAML scan error or disallowed directive")?;
+        events += 1;
+        if events > MAX_ASSERTION_YAML_EVENTS {
+            return Err("YAML event limit exceeded");
+        }
+        match event {
+            YamlEvent::DocumentStart { .. } => {
+                documents += 1;
+                if documents > 1 {
+                    return Err("multiple YAML documents are forbidden");
+                }
+            }
+            YamlEvent::Alias { .. } | YamlEvent::UnresolvedAlias { .. } => {
+                return Err("YAML aliases are forbidden");
+            }
+            YamlEvent::Scalar { anchor_id, tag, .. } => {
+                if anchor_id != 0 {
+                    return Err("YAML anchors are forbidden");
+                }
+                if let Some(t) = tag
+                    && !t.is_yaml_core_schema()
+                {
+                    return Err("non-Core-Schema YAML tag is forbidden");
+                }
+            }
+            YamlEvent::SequenceStart { anchor_id, tag, .. }
+            | YamlEvent::MappingStart { anchor_id, tag, .. } => {
+                if anchor_id != 0 {
+                    return Err("YAML anchors are forbidden");
+                }
+                if let Some(t) = tag
+                    && !t.is_yaml_core_schema()
+                {
+                    return Err("non-Core-Schema YAML tag is forbidden");
+                }
+                depth += 1;
+                if depth > MAX_ASSERTION_YAML_DEPTH {
+                    return Err("YAML nesting depth limit exceeded");
+                }
+            }
+            YamlEvent::SequenceEnd { .. } | YamlEvent::MappingEnd { .. } => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+enum RawOptionalValue {
+    #[default]
+    Absent,
+    Present(AssertionValue),
+}
+
+impl<'de> Deserialize<'de> for RawOptionalValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = deserialize_yaml_assertion_value(deserializer)?;
+        Ok(Self::Present(value))
+    }
+}
+
+struct RawYamlAssertionValue(AssertionValue);
+
+impl<'de> Deserialize<'de> for RawYamlAssertionValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_yaml_assertion_value(deserializer).map(Self)
+    }
+}
+
+fn deserialize_yaml_assertion_value<'de, D>(deserializer: D) -> Result<AssertionValue, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct AssertionValueVisitor;
+
+    impl<'de> Visitor<'de> for AssertionValueVisitor {
+        type Value = AssertionValue;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a YAML null, boolean, integer, finite decimal, string, list, or map")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(AssertionValue::Null)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(AssertionValue::Null)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(AssertionValue::Bool(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(AssertionValue::Int(v))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            i64::try_from(v)
+                .map(AssertionValue::Int)
+                .map_err(|_| de::Error::custom("integer value exceeds signed i64 canonical range"))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            if !v.is_finite() {
+                return Err(de::Error::custom("non-finite float is forbidden"));
+            }
+            let canonical = if v == 0.0 {
+                "0".to_owned()
+            } else {
+                v.to_string()
+            };
+            Ok(AssertionValue::Decimal(canonical))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(AssertionValue::String(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(AssertionValue::String(v))
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut items = Vec::new();
+            while let Some(elem) = seq.next_element::<RawYamlAssertionValue>()? {
+                items.push(elem.0);
+            }
+            Ok(AssertionValue::List(items))
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) = map.next_entry::<String, RawYamlAssertionValue>()? {
+                out.insert(k, v.0);
+            }
+            Ok(AssertionValue::Object(out))
+        }
+    }
+
+    deserializer.deserialize_any(AssertionValueVisitor)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPredicate {
+    path: String,
+    op: PredicateOp,
+    #[serde(default)]
+    value: RawOptionalValue,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawArtifactAssertion {
+    artifact: String,
+    #[serde(default)]
+    format: ArtifactFormat,
+    #[serde(default)]
+    claim: Option<String>,
+    #[serde(default)]
+    assertions: Vec<RawPredicate>,
+    #[serde(default)]
+    stage_order: Vec<String>,
+    #[serde(default)]
+    stage_path: Option<String>,
+    #[serde(default)]
+    must_reach: Option<String>,
+    #[serde(default)]
+    must_not_fail_before: Option<String>,
+}
+
+fn validate_raw_artifact_assertion(
+    raw: RawArtifactAssertion,
+    entry_num: usize,
+    task_id: &TaskId,
+    field_line: usize,
+    diags: &mut DiagCollector,
+) -> Option<ArtifactAssertion> {
+    let mut ok = true;
+
+    let artifact = match normalize_conflict_path(&raw.artifact) {
+        Ok(norm) => norm,
+        Err(e) => {
+            diags.push(
+                "tasks",
+                field_line,
+                PrdErrorCode::MalformedYamlBlock,
+                format!(
+                    "Task '{task_id}': artifact assertion #{entry_num} has invalid artifact path: {e}"
+                ),
+            );
+            ok = false;
+            String::new()
+        }
+    };
+
+    let claim = match raw.claim {
+        Some(c) => {
+            let trimmed = c.trim();
+            if trimmed.is_empty() {
+                diags.push(
+                    "tasks",
+                    field_line,
+                    PrdErrorCode::MalformedYamlBlock,
+                    format!(
+                        "Task '{task_id}': artifact assertion #{entry_num} has empty 'claim' ID."
+                    ),
+                );
+                ok = false;
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        None => None,
+    };
+
+    let mut assertions = Vec::with_capacity(raw.assertions.len());
+    for (p_idx, pred) in raw.assertions.into_iter().enumerate() {
+        let p_num = p_idx + 1;
+        if !is_valid_predicate_path(&pred.path) {
+            diags.push(
+                "tasks",
+                field_line,
+                PrdErrorCode::MalformedYamlBlock,
+                format!(
+                    "Task '{task_id}': artifact assertion #{entry_num} predicate #{p_num} has invalid dotted path '{}'.",
+                    pred.path
+                ),
+            );
+            ok = false;
+            continue;
+        }
+
+        let validated_val = match (pred.op, pred.value) {
+            (PredicateOp::Exists | PredicateOp::NotNull, RawOptionalValue::Absent) => None,
+            (PredicateOp::Exists | PredicateOp::NotNull, RawOptionalValue::Present(_)) => {
+                diags.push(
+                    "tasks",
+                    field_line,
+                    PrdErrorCode::MalformedYamlBlock,
+                    format!(
+                        "Task '{task_id}': artifact assertion #{entry_num} predicate #{p_num} does not accept 'value' for exists/not_null."
+                    ),
+                );
+                ok = false;
+                continue;
+            }
+            (PredicateOp::Equals | PredicateOp::NotEquals, RawOptionalValue::Present(v)) => Some(v),
+            (PredicateOp::Contains | PredicateOp::NotContains, RawOptionalValue::Present(v))
+                if !matches!(v, AssertionValue::Null) =>
+            {
+                Some(v)
+            }
+            (
+                PredicateOp::Gt | PredicateOp::Gte | PredicateOp::Lt | PredicateOp::Lte,
+                RawOptionalValue::Present(
+                    v @ (AssertionValue::Int(_) | AssertionValue::Decimal(_)),
+                ),
+            ) => Some(v),
+            (
+                PredicateOp::LenEq | PredicateOp::LenGte,
+                RawOptionalValue::Present(AssertionValue::Int(n)),
+            ) if n >= 0 => Some(AssertionValue::Int(n)),
+            (op, _) => {
+                diags.push(
+                    "tasks",
+                    field_line,
+                    PrdErrorCode::MalformedYamlBlock,
+                    format!(
+                        "Task '{task_id}': artifact assertion #{entry_num} predicate #{p_num} has missing or incompatible 'value' for operator '{op:?}'."
+                    ),
+                );
+                ok = false;
+                continue;
+            }
+        };
+
+        assertions.push(Predicate {
+            path: pred.path,
+            op: pred.op,
+            value: validated_val,
+        });
+    }
+
+    let mut stage_set = BTreeSet::new();
+    let mut stage_order = Vec::with_capacity(raw.stage_order.len());
+    for stage in raw.stage_order {
+        let s = stage.trim();
+        if s.is_empty() || contains_unsafe_title_control(s) {
+            diags.push(
+                "tasks",
+                field_line,
+                PrdErrorCode::MalformedYamlBlock,
+                format!(
+                    "Task '{task_id}': artifact assertion #{entry_num} contains empty or unsafe stage name in 'stage_order'."
+                ),
+            );
+            ok = false;
+            continue;
+        }
+        if !stage_set.insert(s.to_owned()) {
+            diags.push(
+                "tasks",
+                field_line,
+                PrdErrorCode::MalformedYamlBlock,
+                format!(
+                    "Task '{task_id}': artifact assertion #{entry_num} has duplicate stage '{s}' in 'stage_order'."
+                ),
+            );
+            ok = false;
+            continue;
+        }
+        stage_order.push(s.to_owned());
+    }
+
+    if let Some(ref sp) = raw.stage_path
+        && !is_valid_predicate_path(sp)
+    {
+        diags.push(
+            "tasks",
+            field_line,
+            PrdErrorCode::MalformedYamlBlock,
+            format!(
+                "Task '{task_id}': artifact assertion #{entry_num} has invalid 'stage_path' '{sp}'."
+            ),
+        );
+        ok = false;
+    }
+
+    if let Some(ref target) = raw.must_reach
+        && !stage_set.contains(target)
+    {
+        diags.push(
+            "tasks",
+            field_line,
+            PrdErrorCode::MalformedYamlBlock,
+            format!(
+                "Task '{task_id}': artifact assertion #{entry_num} 'must_reach' stage '{target}' is not declared in 'stage_order'."
+            ),
+        );
+        ok = false;
+    }
+
+    if let Some(ref target) = raw.must_not_fail_before
+        && !stage_set.contains(target)
+    {
+        diags.push(
+            "tasks",
+            field_line,
+            PrdErrorCode::MalformedYamlBlock,
+            format!(
+                "Task '{task_id}': artifact assertion #{entry_num} 'must_not_fail_before' stage '{target}' is not declared in 'stage_order'."
+            ),
+        );
+        ok = false;
+    }
+
+    if (raw.must_reach.is_some() || raw.must_not_fail_before.is_some()) && raw.stage_path.is_none()
+    {
+        diags.push(
+            "tasks",
+            field_line,
+            PrdErrorCode::MalformedYamlBlock,
+            format!(
+                "Task '{task_id}': artifact assertion #{entry_num} uses phase predicates without 'stage_path'."
+            ),
+        );
+        ok = false;
+    }
+
+    ok.then_some(ArtifactAssertion {
+        artifact,
+        format: raw.format,
+        claim,
+        assertions,
+        stage_order,
+        stage_path: raw.stage_path,
+        must_reach: raw.must_reach,
+        must_not_fail_before: raw.must_not_fail_before,
+    })
+}
+
+fn is_valid_predicate_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.len() > 256
+        || path.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let mut wildcards = 0usize;
+    for segment in path.split('.') {
+        if segment.is_empty() {
+            return false;
+        }
+        if let Some(base) = segment.strip_suffix("[*]") {
+            wildcards += 1;
+            if wildcards > 1 || base.contains('[') || base.contains(']') {
+                return false;
+            }
+        } else if segment.contains('[') || segment.contains(']') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Normalize a `**Likely files:**` entry, permitting a single trailing `/` on directory
+/// scopes (for example, `crates/anvil-cli/src/commands/` or `benchmarks/`) while still
+/// rejecting bare `/`, `//`, `./`, `../`, multi-trailing slashes, drives, backslashes,
+/// and unsafe control characters.
+fn normalize_likely_file_path(raw: &str) -> Result<String, crate::error::CoreError> {
+    if raw.ends_with("//") {
+        return Err(crate::error::CoreError::InvalidConflictPath {
+            path: raw.to_owned(),
+            reason: "trailing double slash is forbidden",
+        });
+    }
+    if let Some(stripped) = raw.strip_suffix('/') {
+        if stripped.is_empty() || stripped == "." || stripped == ".." {
+            return Err(crate::error::CoreError::InvalidConflictPath {
+                path: raw.to_owned(),
+                reason: "directory path must name a concrete relative directory",
+            });
+        }
+        normalize_conflict_path(stripped)
+    } else {
+        normalize_conflict_path(raw)
+    }
+}
+
+fn strip_bold_field<'a>(line: &'a str, label: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix("**")?;
+    let label_len = label.len();
+    if rest.len() <= label_len || !rest.is_char_boundary(label_len) {
+        return None;
+    }
+    if !rest[..label_len].eq_ignore_ascii_case(label) {
+        return None;
+    }
+    let after_label = &rest[label_len..];
+    if let Some(val) = after_label.strip_prefix(":**") {
+        Some(val.trim())
+    } else if let Some(val) = after_label.strip_prefix("**:") {
+        Some(val.trim())
+    } else {
+        None
+    }
+}
+
+fn unwrap_backticks(s: &str) -> &str {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('`') && trimmed.ends_with('`') {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+}
