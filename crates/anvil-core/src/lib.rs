@@ -5,9 +5,11 @@
 //! transitions with strict evidence gating ON by default, Ed25519 signing/verification
 //! with fail-closed trust lists, and bounded independent command verification.
 
+pub mod assertions;
 pub mod canonical;
 pub mod config;
 pub mod error;
+pub mod gates;
 pub mod governor;
 pub mod ids;
 pub mod models;
@@ -21,6 +23,10 @@ pub mod time;
 pub mod transitions;
 pub mod verify;
 
+pub use assertions::{
+    AssertionResult, MAX_ARTIFACT_FILE_BYTES, evaluate_assertion_value, evaluate_assertions,
+    json_value_to_assertion_value,
+};
 pub use canonical::{
     CanonicalLimits, DOMAIN_ACCEPTANCE_PROOF, DOMAIN_EVENT_ID, DOMAIN_EVIDENCE_BUNDLE,
     DOMAIN_STATE_SNAPSHOT, DOMAIN_VERIFIED_PROOF, canonical_json_bytes,
@@ -43,6 +49,15 @@ pub use config::{
 pub use error::{
     CanonicalJsonError, ConfigError, CoreError, SigningError, TransitionError, VerifyError,
     YamlReferenceKind,
+};
+pub use gates::{
+    ClaimBoundProofRequirement, ClaimVerdict, ClaimVerdictStatus, DelegatedReviewGateInput,
+    DelegatedReviewGateReport, DoubleSubmitOutcome, EvidenceCategory, EvidenceCompletenessReport,
+    EvidenceGateReport, EvidenceGateSubmission, GateError, GateMode, GateVerdict,
+    PriorEvidenceSubmission, ReceiptViolation, ReceiptViolationCode, ReviewerReceipt,
+    TaskEvidenceContract, check_double_submit_conflict, enforce_evidence_gate, evaluate_claims,
+    evaluate_delegated_review_receipts, evaluate_evidence_gate, evidence_complete,
+    is_collect_only_test_command, is_valid_test_command, lint_intent, preview_evidence_gate,
 };
 pub use governor::{
     ActiveClaimRef, BASIS_POINTS_SCALE, DEFAULT_ACCEPT_RATE_FLOOR_BPS,
