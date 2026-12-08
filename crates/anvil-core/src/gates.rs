@@ -18,11 +18,17 @@ use crate::packets::RequiredProofSpec;
 use crate::prd_parser::{ArtifactAssertion, TaskClaimSpec};
 use crate::transitions::ReviewerReceiptRef;
 
-const TEST_RUNNERS: &[&str] = &[
+/// Shared test-runner command phrases recognized by both the evidence gate (`evidence_complete`,
+/// `gate-check`) and coalesced `hook post-bash` capture (`R006`, `R017`).
+pub const TEST_RUNNERS: &[&str] = &[
     "pytest",
     "cargo test",
     "npm test",
     "npx jest",
+    "bun test",
+    "vitest",
+    "pnpm test",
+    "yarn test",
     "python -m pytest",
     "python -m unittest",
     "go test",
@@ -30,6 +36,16 @@ const TEST_RUNNERS: &[&str] = &[
     "gradle test",
     "make test",
     "uv run pytest",
+];
+
+/// Shared static-analysis / lint / typecheck verification runners recognized alongside
+/// [`TEST_RUNNERS`] by [`is_verification_command`] (`R017`).
+pub const VERIFICATION_LINT_RUNNERS: &[&str] = &[
+    "cargo clippy",
+    "ruff check",
+    "mypy",
+    "tsc --noemit",
+    "eslint",
 ];
 
 const INTENT_FAMILIES: &[(&str, &[&str])] = &[
@@ -434,12 +450,69 @@ pub fn is_collect_only_test_command(cmd: &str) -> bool {
     false
 }
 
+fn is_cmd_left_boundary(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(
+            byte,
+            b'/' | b'\\' | b';' | b'&' | b'|' | b'(' | b'=' | b'\'' | b'"' | b'`'
+        )
+}
+
+fn is_cmd_right_boundary(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || matches!(byte, b';' | b'&' | b'|' | b')' | b'\'' | b'"' | b'`')
+}
+
+/// Linear-time word/shell-boundary matcher for a lowercased command phrase (zero regex / ReDoS).
+fn contains_runner_phrase(lower_cmd: &str, phrase: &str) -> bool {
+    let bytes = lower_cmd.as_bytes();
+    let plen = phrase.len();
+    if plen == 0 || bytes.len() < plen {
+        return false;
+    }
+    let mut offset = 0;
+    while let Some(rel) = lower_cmd[offset..].find(phrase) {
+        let start = offset + rel;
+        let end = start + plen;
+        let left_ok = start == 0 || is_cmd_left_boundary(bytes[start - 1]);
+        let right_ok = end == bytes.len() || is_cmd_right_boundary(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 /// True iff `cmd` invokes a recognized test runner AND is NOT a collect-only invocation.
 #[must_use]
 pub fn is_valid_test_command(cmd: &str) -> bool {
     let lower = cmd.to_ascii_lowercase();
-    let has_runner = TEST_RUNNERS.iter().any(|r| lower.contains(r));
+    let has_runner = TEST_RUNNERS
+        .iter()
+        .any(|r| contains_runner_phrase(&lower, r));
     has_runner && !is_collect_only_test_command(cmd)
+}
+
+/// Shared verification-command matcher used by BOTH the evidence gate (`gate-check`, `stop-gate`)
+/// and coalesced `hook post-bash` capture (`R006`, `R017`).
+///
+/// Always rejects collect-only gaming invocations (`pytest --collect-only` / `--co`). Matches any
+/// pinned `required_commands` entry (exact trimmed match), any recognized [`TEST_RUNNERS`] command,
+/// or any [`VERIFICATION_LINT_RUNNERS`] static verification command.
+#[must_use]
+pub fn is_verification_command(cmd: &str, required_commands: &[String]) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || is_collect_only_test_command(trimmed) {
+        return false;
+    }
+    if required_commands.iter().any(|req| req.trim() == trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    TEST_RUNNERS
+        .iter()
+        .chain(VERIFICATION_LINT_RUNNERS.iter())
+        .any(|r| contains_runner_phrase(&lower, r))
 }
 
 /// Detect double-submit conflicts on the same claim/attempt (`evidence_id` / `evidence_digest`).

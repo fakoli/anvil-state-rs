@@ -386,6 +386,64 @@ pub fn open_connection(db_path: &Path, create_if_missing: bool) -> Result<Connec
     Ok(conn)
 }
 
+/// Open an existing v2 SQLite database strictly read-only (`SQLITE_OPEN_READ_ONLY`) with
+/// `PRAGMA query_only = ON`, verifying `user_version == SCHEMA_VERSION` and required tables
+/// without creating files, touching `journal_mode`, or mutating the database (`R017`).
+pub fn open_readonly_connection(db_path: &Path) -> Result<Connection, StoreError> {
+    if db_path.as_os_str().is_empty() || db_path == Path::new(":memory:") {
+        return Err(StoreError::InvalidSchema(
+            "SQLite v2 projection requires a file-backed database path".to_owned(),
+        ));
+    }
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags)?;
+    configure_connection_local_pragmas(&conn)?;
+    conn.pragma_update(None, "query_only", "ON")?;
+
+    retry_on_busy(|| {
+        let version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        if version != SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found: version,
+                expected: SCHEMA_VERSION,
+            });
+        }
+        verify_required_tables(&conn)?;
+        Ok(())
+    })?;
+
+    Ok(conn)
+}
+
+/// Inspect `PRAGMA user_version` strictly read-only (`SQLITE_OPEN_READ_ONLY`) without
+/// failing on unsupported versions (used by `doctor` to report exact schema drift).
+pub fn inspect_readonly_schema_version(db_path: &Path) -> Result<u32, StoreError> {
+    if db_path.as_os_str().is_empty() || db_path == Path::new(":memory:") {
+        return Err(StoreError::InvalidSchema(
+            "SQLite v2 projection requires a file-backed database path".to_owned(),
+        ));
+    }
+    let meta = std::fs::symlink_metadata(db_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to open symlink or non-regular SQLite file at {}",
+                db_path.display()
+            ),
+        )));
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags)?;
+    configure_connection_local_pragmas(&conn)?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    retry_on_busy(|| {
+        let version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        Ok(version)
+    })
+}
+
 fn init_or_verify_connection(
     conn: &mut Connection,
     create_if_missing: bool,

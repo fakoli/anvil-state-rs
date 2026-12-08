@@ -447,7 +447,7 @@ fn resolve_claim_for_task(
     )))
 }
 
-fn build_task_evidence_contract(
+pub(crate) fn build_task_evidence_contract(
     task: &TaskView,
     parsed_prd: Option<&ParsedPrd>,
     strict_evidence: bool,

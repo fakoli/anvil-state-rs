@@ -54,10 +54,11 @@ pub use gates::{
     ClaimBoundProofRequirement, ClaimVerdict, ClaimVerdictStatus, DelegatedReviewGateInput,
     DelegatedReviewGateReport, DoubleSubmitOutcome, EvidenceCategory, EvidenceCompletenessReport,
     EvidenceGateReport, EvidenceGateSubmission, GateError, GateMode, GateVerdict,
-    PriorEvidenceSubmission, ReceiptViolation, ReceiptViolationCode, ReviewerReceipt,
-    TaskEvidenceContract, check_double_submit_conflict, enforce_evidence_gate, evaluate_claims,
-    evaluate_delegated_review_receipts, evaluate_evidence_gate, evidence_complete,
-    is_collect_only_test_command, is_valid_test_command, lint_intent, preview_evidence_gate,
+    PriorEvidenceSubmission, ReceiptViolation, ReceiptViolationCode, ReviewerReceipt, TEST_RUNNERS,
+    TaskEvidenceContract, VERIFICATION_LINT_RUNNERS, check_double_submit_conflict,
+    enforce_evidence_gate, evaluate_claims, evaluate_delegated_review_receipts,
+    evaluate_evidence_gate, evidence_complete, is_collect_only_test_command, is_valid_test_command,
+    is_verification_command, lint_intent, preview_evidence_gate,
 };
 pub use governor::{
     ActiveClaimRef, BASIS_POINTS_SCALE, DEFAULT_ACCEPT_RATE_FLOOR_BPS,

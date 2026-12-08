@@ -177,7 +177,7 @@ pub fn try_load_parsed_prd(ws: &ResolvedWorkspace, prd_id: &PrdId) -> Option<Par
     parse_prd(&raw).ok()
 }
 
-fn resolve_prd_source_file(
+pub(crate) fn resolve_prd_source_file(
     ws: &ResolvedWorkspace,
     prd_id: &PrdId,
     explicit: Option<&Path>,
@@ -210,7 +210,7 @@ fn resolve_prd_source_file(
 
 /// Read and parse a PRD Markdown file once (`MAX_PRD_BYTES`, `O_NOFOLLOW | O_NONBLOCK`) so
 /// callers can both inspect the parsed AST and persist the exact same bytes without TOCTOU drift.
-fn read_and_parse_prd_file(path: &Path) -> Result<(String, ParsedPrd), CliError> {
+pub(crate) fn read_and_parse_prd_file(path: &Path) -> Result<(String, ParsedPrd), CliError> {
     let raw = read_bounded_utf8_with_limit(path, MAX_PRD_BYTES)?;
     let parsed = parse_prd(&raw).map_err(|err| {
         let count = err.diagnostics.len();

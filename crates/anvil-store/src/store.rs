@@ -37,9 +37,10 @@ use crate::claims::{
 };
 use crate::error::{EventLogCorruptionKind, StoreError};
 use crate::projection;
+use crate::schema::{SCHEMA_V2_DDL, SCHEMA_VERSION, open_readonly_connection};
 use crate::snapshot::{
-    CanonicalStateSnapshot, ClaimView, ConflictLockView, PrdView, ProjectStatus, ReplayReport,
-    TaskView,
+    CanonicalStateSnapshot, ClaimView, ConflictLockView, EvidenceAttemptView, PrdView,
+    ProjectStatus, ReplayReport, TaskView,
 };
 
 /// Event log filename inside a state directory.
@@ -2262,6 +2263,174 @@ pub(crate) fn replay_events_into_staging_db(
     }
     remove_wal_sidecars(staging_db)?;
     Ok(())
+}
+
+/// Result of read-only replay equivalence verification (`doctor` probe).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayEquivalenceReport {
+    /// Number of events verified and replayed from `events.jsonl`.
+    pub events_replayed: u64,
+    /// Canonical SHA-256 digest of the live read-only `state.db` projection.
+    pub live_state_sha256: String,
+    /// Canonical SHA-256 digest produced by replaying `events.jsonl` from empty into memory.
+    pub replayed_state_sha256: String,
+    /// `true` iff `live_state_sha256 == replayed_state_sha256`.
+    pub matches: bool,
+}
+
+/// Strictly read-only handle backed by a `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`
+/// SQLite connection (`R017`). Never creates files, acquires `state.lock`, or mutates `state.db`.
+pub struct ReadOnlyStore {
+    state_dir: PathBuf,
+    conn: Connection,
+}
+
+impl std::fmt::Debug for ReadOnlyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadOnlyStore")
+            .field("state_dir", &self.state_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReadOnlyStore {
+    /// Open an initialized v2 state directory strictly read-only (`SQLITE_OPEN_READ_ONLY`).
+    pub fn open(state_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let dir = state_dir.as_ref().to_path_buf();
+        let events_path = dir.join(EVENTS_LOG_FILENAME);
+        let db_path = dir.join(STATE_DB_FILENAME);
+        let events_exists = inspect_regular_file(&events_path)?;
+        let db_exists = inspect_sqlite_files(&db_path)?;
+        if !events_exists || !db_exists {
+            return Err(StoreError::NotInitialized(dir.display().to_string()));
+        }
+        let conn = open_readonly_connection(&db_path)?;
+        Ok(Self {
+            state_dir: dir,
+            conn,
+        })
+    }
+
+    /// Return the root state directory path.
+    #[must_use]
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Return the path to `events.jsonl`.
+    #[must_use]
+    pub fn events_log_path(&self) -> PathBuf {
+        self.state_dir.join(EVENTS_LOG_FILENAME)
+    }
+
+    /// Read project status summary.
+    pub fn status(&self) -> Result<ProjectStatus, StoreError> {
+        projection::load_status(&self.conn)
+    }
+
+    /// List all PRDs ordered by `prd_id`.
+    pub fn list_prds(&self) -> Result<Vec<PrdView>, StoreError> {
+        projection::list_prds(&self.conn)
+    }
+
+    /// List all tasks ordered by `task_id`.
+    pub fn list_tasks(&self) -> Result<Vec<TaskView>, StoreError> {
+        projection::list_tasks(&self.conn)
+    }
+
+    /// Load a single task by ID.
+    pub fn get_task(&self, task_id: &TaskId) -> Result<TaskView, StoreError> {
+        projection::load_task(&self.conn, task_id)
+    }
+
+    /// List all claims ordered by `claim_id`.
+    pub fn list_claims(&self) -> Result<Vec<ClaimView>, StoreError> {
+        projection::list_claims(&self.conn)
+    }
+
+    /// List only currently active claims ordered by `task_id`, then `claim_id`.
+    pub fn list_active_claims(&self) -> Result<Vec<ClaimView>, StoreError> {
+        let mut active: Vec<ClaimView> = projection::list_claims(&self.conn)?
+            .into_iter()
+            .filter(|c| c.status == ClaimStatus::Active)
+            .collect();
+        active.sort_by(|a, b| a.task_id.cmp(&b.task_id).then(a.claim_id.cmp(&b.claim_id)));
+        Ok(active)
+    }
+
+    /// List all active cross-PRD file conflict locks ordered by `file_path`.
+    pub fn list_conflict_locks(&self) -> Result<Vec<ConflictLockView>, StoreError> {
+        projection::list_conflict_locks(&self.conn)
+    }
+
+    /// Load the latest submitted [`EvidenceBundle`] for `(task_id, claim_id)` if present.
+    pub fn get_evidence_bundle(
+        &self,
+        task_id: &TaskId,
+        claim_id: &ClaimId,
+    ) -> Result<Option<EvidenceBundle>, StoreError> {
+        match projection::load_evidence_bundle(&self.conn, task_id, claim_id) {
+            Ok(bundle) => Ok(Some(bundle)),
+            Err(StoreError::NotFound { .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Load the latest independent [`VerifiedProof`] for `(task_id, claim_id)` if present.
+    pub fn get_latest_verified_proof(
+        &self,
+        task_id: &TaskId,
+        claim_id: &ClaimId,
+    ) -> Result<Option<VerifiedProof>, StoreError> {
+        projection::load_latest_verified_proof(&self.conn, task_id, claim_id)
+    }
+
+    /// List lossless evidence capture attempts for `task_id` (optionally filtered to `claim_id`).
+    pub fn list_evidence_attempts(
+        &self,
+        task_id: &TaskId,
+        claim_id: Option<&ClaimId>,
+    ) -> Result<Vec<EvidenceAttemptView>, StoreError> {
+        projection::list_evidence_attempts(&self.conn, Some(task_id), claim_id)
+    }
+
+    /// Build a point-in-time read-only canonical snapshot of the live SQLite projection.
+    pub fn canonical_snapshot(&mut self) -> Result<CanonicalStateSnapshot, StoreError> {
+        projection::build_canonical_snapshot(&mut self.conn)
+    }
+
+    /// Verify head parity between `events.jsonl` and `state.db` without acquiring `state.lock`.
+    pub fn verify_head_parity_readonly(&self) -> Result<(u64, Option<EventId>), StoreError> {
+        verify_db_and_log_head(&self.events_log_path(), &self.conn)
+    }
+
+    /// Verify full `events.jsonl` hash-chain and projection replay equivalence strictly read-only
+    /// by replaying into an in-memory SQLite v2 projection (zero disk mutations or temp files).
+    pub fn verify_replay_equivalence_readonly(
+        &mut self,
+    ) -> Result<ReplayEquivalenceReport, StoreError> {
+        let live_snapshot = projection::build_canonical_snapshot(&mut self.conn)?;
+        let events = read_and_verify_event_log(&self.events_log_path())?;
+        let mut mem = Connection::open_in_memory()?;
+        mem.pragma_update(None, "foreign_keys", "ON")?;
+        mem.execute_batch(SCHEMA_V2_DDL)?;
+        mem.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        {
+            let tx = mem.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (_line, event) in &events {
+                projection::apply_event_to_tx(&tx, event)?;
+            }
+            tx.commit()?;
+        }
+        let replayed = projection::build_canonical_snapshot(&mut mem)?;
+        let matches = live_snapshot.state_sha256 == replayed.state_sha256;
+        Ok(ReplayEquivalenceReport {
+            events_replayed: u64::try_from(events.len()).unwrap_or(u64::MAX),
+            live_state_sha256: live_snapshot.state_sha256,
+            replayed_state_sha256: replayed.state_sha256,
+            matches,
+        })
+    }
 }
 
 pub(crate) fn cleanup_sqlite_files(db_path: &Path) -> Result<(), StoreError> {
