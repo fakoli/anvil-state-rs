@@ -1,12 +1,63 @@
-//! Clean v2 SQLite projection schema (zero legacy migrations).
+//! Clean v2 SQLite WAL projection schema and foreign-key integrity guards (`R008`, `T006.1`).
+//!
+//! Design invariants:
+//! - Single fresh `PRAGMA user_version = 2` schema with **zero** legacy migrations (`1..=27`).
+//! - Enforces WAL journal mode (`journal_mode = wal`), `PRAGMA foreign_keys = ON`,
+//!   `PRAGMA busy_timeout = 5000`, and `PRAGMA synchronous = NORMAL`.
+//! - Every foreign key across PRDs, tasks, claims, conflict locks, progress entries,
+//!   evidence records, execution bundles, and hash-chained events uses explicit
+//!   `ON DELETE RESTRICT ON UPDATE RESTRICT` to prevent destructive loss of audit history.
 
-/// Single clean v2 SQLite projection schema version.
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
+
+use crate::error::StoreError;
+
+/// Single clean v2 SQLite projection schema version (zero legacy migrations).
 pub const SCHEMA_VERSION: u32 = 2;
 
-/// Default SQLite busy timeout in milliseconds.
+/// Default SQLite busy timeout in milliseconds (`R008`).
 pub const BUSY_TIMEOUT_MS: u32 = 5_000;
 
+/// Authoritative sorted list of all tables required in a valid v2 projection database.
+pub const REQUIRED_TABLES: &[&str] = &[
+    "bundle_claims",
+    "bundle_members",
+    "bundle_review_verdicts",
+    "bundles",
+    "claims",
+    "conflict_locks",
+    "events_index",
+    "meta",
+    "prds",
+    "progress_entries",
+    "task_evidence",
+    "tasks",
+];
+
+/// Observed SQLite connection PRAGMA configuration verified at open/init time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaPragmas {
+    /// Observed `PRAGMA user_version`.
+    pub user_version: u32,
+    /// Observed lowercased `PRAGMA journal_mode` (must be `"wal"` for file-backed stores).
+    pub journal_mode: String,
+    /// Observed `PRAGMA foreign_keys` (must be `true`).
+    pub foreign_keys: bool,
+    /// Observed `PRAGMA busy_timeout` in milliseconds (must be `>= BUSY_TIMEOUT_MS`).
+    pub busy_timeout_ms: u32,
+    /// Observed `PRAGMA synchronous` numeric level (`1` = `NORMAL`).
+    pub synchronous: i64,
+}
+
 /// Full DDL for a fresh v2 Anvil State-RS projection database.
+///
+/// Every parent-child foreign key specifies `ON DELETE RESTRICT ON UPDATE RESTRICT`
+/// so no PRD, task, claim, bundle, or chained event retaining audit history can be
+/// silently deleted or rewritten.
 pub const SCHEMA_V2_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -14,91 +65,469 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 
 CREATE TABLE IF NOT EXISTS prds (
-    prd_id         TEXT PRIMARY KEY,
-    title          TEXT NOT NULL,
-    status         TEXT NOT NULL,
-    content_sha256 TEXT NOT NULL,
-    created_at     TEXT NOT NULL,
-    updated_at     TEXT NOT NULL
+    prd_id                   TEXT PRIMARY KEY,
+    title                    TEXT NOT NULL,
+    status                   TEXT NOT NULL
+                             CHECK (status IN (
+                                 'draft', 'reviewed', 'approved', 'superseded', 'archived'
+                             )),
+    content_sha256           TEXT NOT NULL,
+    revision                 INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    material_sha256          TEXT,
+    approved_revision        INTEGER CHECK (approved_revision IS NULL OR approved_revision >= 1),
+    approved_content_sha256  TEXT,
+    approved_material_sha256 TEXT,
+    content_event_id         TEXT,
+    created_at               TEXT NOT NULL,
+    updated_at               TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
     task_id                    TEXT PRIMARY KEY,
-    prd_id                     TEXT NOT NULL REFERENCES prds(prd_id),
+    prd_id                     TEXT NOT NULL
+                               REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     title                      TEXT NOT NULL,
-    status                     TEXT NOT NULL,
+    status                     TEXT NOT NULL
+                               CHECK (status IN (
+                                   'proposed', 'drafted', 'reviewed', 'ready',
+                                   'claimed', 'in_progress', 'blocked', 'needs_review',
+                                   'accepted', 'done', 'rejected', 'closed'
+                               )),
     acceptance_criteria_json   TEXT NOT NULL DEFAULT '[]',
     verification_contract_json TEXT NOT NULL,
     depends_on_json            TEXT NOT NULL,
     conflict_files_json        TEXT NOT NULL,
-    active_claim_id            TEXT,
+    active_claim_id            TEXT
+                               REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     block_reason               TEXT,
     created_at                 TEXT NOT NULL,
-    updated_at                 TEXT NOT NULL
+    updated_at                 TEXT NOT NULL,
+    UNIQUE (task_id, prd_id),
+    FOREIGN KEY (active_claim_id, task_id)
+        REFERENCES claims(claim_id, task_id) ON DELETE RESTRICT ON UPDATE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_prd_status ON tasks(prd_id, status);
 
+CREATE TABLE IF NOT EXISTS bundles (
+    bundle_id          TEXT PRIMARY KEY,
+    prd_id             TEXT NOT NULL
+                       REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    coordinator        TEXT NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'planned'
+                       CHECK (status IN (
+                           'planned', 'active', 'in_review', 'completed',
+                           'replan_required', 'superseded', 'withdrawn'
+                       )),
+    superseded_by      TEXT
+                       REFERENCES bundles(bundle_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+                       CHECK (superseded_by IS NULL OR superseded_by != bundle_id),
+    active_claim_id    TEXT
+                       REFERENCES bundle_claims(bundle_claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    review_policy_json TEXT NOT NULL DEFAULT '{}',
+    checkpoint_json    TEXT,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
+    FOREIGN KEY (active_claim_id, bundle_id)
+        REFERENCES bundle_claims(bundle_claim_id, bundle_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_bundles_prd_status ON bundles(prd_id, status);
+
+CREATE TABLE IF NOT EXISTS bundle_claims (
+    bundle_claim_id  TEXT PRIMARY KEY,
+    bundle_id        TEXT NOT NULL
+                     REFERENCES bundles(bundle_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    holder           TEXT NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'active'
+                     CHECK (status IN ('active', 'completed', 'released', 'expired', 'superseded')),
+    claimed_at       TEXT NOT NULL,
+    lease_expires_at TEXT NOT NULL,
+    max_expires_at   TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    UNIQUE (bundle_claim_id, bundle_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bundle_claims_bundle_status
+    ON bundle_claims(bundle_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bundle_claims_single_active
+    ON bundle_claims(bundle_id) WHERE status = 'active';
+
+CREATE TABLE IF NOT EXISTS bundle_members (
+    bundle_id TEXT NOT NULL
+              REFERENCES bundles(bundle_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    task_id   TEXT NOT NULL
+              REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    position  INTEGER NOT NULL CHECK (position >= 0),
+    PRIMARY KEY (bundle_id, task_id),
+    UNIQUE (bundle_id, position)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bundle_members_task ON bundle_members(task_id);
+
+CREATE TABLE IF NOT EXISTS bundle_review_verdicts (
+    verdict_id   TEXT PRIMARY KEY,
+    bundle_id    TEXT NOT NULL
+                 REFERENCES bundles(bundle_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    review_round INTEGER NOT NULL CHECK (review_round >= 1),
+    angle        TEXT NOT NULL,
+    reviewer_id  TEXT NOT NULL,
+    decision     TEXT NOT NULL CHECK (decision IN ('approved', 'rejected')),
+    notes        TEXT,
+    recorded_at  TEXT NOT NULL,
+    UNIQUE (bundle_id, review_round, angle, reviewer_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bundle_review_verdicts_bundle
+    ON bundle_review_verdicts(bundle_id, review_round);
+
 CREATE TABLE IF NOT EXISTS claims (
-    claim_id                 TEXT PRIMARY KEY,
-    task_id                  TEXT NOT NULL REFERENCES tasks(task_id),
-    prd_id                   TEXT NOT NULL REFERENCES prds(prd_id),
-    holder                   TEXT NOT NULL,
-    status                   TEXT NOT NULL,
-    claimed_at               TEXT NOT NULL,
-    lease_expires_at         TEXT NOT NULL,
-    max_expires_at           TEXT NOT NULL,
-    last_progress_seq        INTEGER NOT NULL,
-    last_renewed_progress_seq INTEGER NOT NULL,
-    renewed_count            INTEGER NOT NULL,
-    conflict_files_json      TEXT NOT NULL,
-    updated_at               TEXT NOT NULL
+    claim_id                  TEXT PRIMARY KEY,
+    task_id                   TEXT NOT NULL
+                              REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    prd_id                    TEXT NOT NULL
+                              REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    holder                    TEXT NOT NULL,
+    status                    TEXT NOT NULL
+                              CHECK (status IN ('active', 'completed', 'released', 'expired', 'superseded')),
+    generation                INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
+    bundle_claim_id           TEXT
+                              REFERENCES bundle_claims(bundle_claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    harness_name              TEXT,
+    session_id                TEXT,
+    session_tag               TEXT,
+    worktree_kind             TEXT
+                              CHECK (worktree_kind IS NULL OR worktree_kind IN (
+                                  'primary', 'linked_harness', 'anvil_managed'
+                              )),
+    claimed_at                TEXT NOT NULL,
+    lease_expires_at          TEXT NOT NULL,
+    max_expires_at            TEXT NOT NULL,
+    last_progress_seq         INTEGER NOT NULL CHECK (last_progress_seq >= 0),
+    last_renewed_progress_seq INTEGER NOT NULL CHECK (last_renewed_progress_seq >= 0),
+    renewed_count             INTEGER NOT NULL CHECK (renewed_count >= 0),
+    conflict_files_json       TEXT NOT NULL,
+    updated_at                TEXT NOT NULL,
+    UNIQUE (claim_id, task_id),
+    UNIQUE (claim_id, task_id, prd_id),
+    FOREIGN KEY (task_id, prd_id)
+        REFERENCES tasks(task_id, prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_claims_task_status ON claims(task_id, status);
 CREATE INDEX IF NOT EXISTS idx_claims_status_expiry ON claims(status, lease_expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_single_active_task
+    ON claims(task_id) WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS conflict_locks (
     file_path TEXT PRIMARY KEY,
-    claim_id  TEXT NOT NULL REFERENCES claims(claim_id),
-    task_id   TEXT NOT NULL REFERENCES tasks(task_id),
-    prd_id    TEXT NOT NULL REFERENCES prds(prd_id)
+    claim_id  TEXT NOT NULL
+              REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    task_id   TEXT NOT NULL
+              REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    prd_id    TEXT NOT NULL
+              REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    FOREIGN KEY (claim_id, task_id, prd_id)
+        REFERENCES claims(claim_id, task_id, prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_conflict_locks_claim ON conflict_locks(claim_id);
 
 CREATE TABLE IF NOT EXISTS progress_entries (
-    seq                INTEGER PRIMARY KEY,
-    claim_id           TEXT NOT NULL REFERENCES claims(claim_id),
-    task_id            TEXT NOT NULL REFERENCES tasks(task_id),
+    seq                INTEGER PRIMARY KEY CHECK (seq >= 1),
+    claim_id           TEXT NOT NULL
+                       REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    task_id            TEXT NOT NULL
+                       REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     phase              TEXT NOT NULL,
     summary            TEXT NOT NULL,
     files_touched_json TEXT NOT NULL,
-    recorded_at        TEXT NOT NULL
+    recorded_at        TEXT NOT NULL,
+    FOREIGN KEY (claim_id, task_id)
+        REFERENCES claims(claim_id, task_id) ON DELETE RESTRICT ON UPDATE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_progress_claim ON progress_entries(claim_id, seq);
 
 CREATE TABLE IF NOT EXISTS task_evidence (
-    seq          INTEGER NOT NULL,
-    task_id      TEXT NOT NULL REFERENCES tasks(task_id),
-    claim_id     TEXT NOT NULL REFERENCES claims(claim_id),
-    kind         TEXT NOT NULL,
+    seq          INTEGER NOT NULL CHECK (seq >= 1),
+    task_id      TEXT NOT NULL
+                 REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    claim_id     TEXT NOT NULL
+                 REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    kind         TEXT NOT NULL
+                 CHECK (kind IN ('command', 'diff', 'assertion', 'verified', 'acceptance')),
     proof_id     TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     recorded_at  TEXT NOT NULL,
-    PRIMARY KEY (seq, kind, proof_id)
+    PRIMARY KEY (seq, kind, proof_id),
+    FOREIGN KEY (claim_id, task_id)
+        REFERENCES claims(claim_id, task_id) ON DELETE RESTRICT ON UPDATE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_evidence_task_claim ON task_evidence(task_id, claim_id, kind);
 
 CREATE TABLE IF NOT EXISTS events_index (
-    seq          INTEGER PRIMARY KEY,
+    seq          INTEGER PRIMARY KEY CHECK (seq >= 1),
     event_id     TEXT NOT NULL UNIQUE,
-    parent_id    TEXT,
+    parent_id    TEXT
+                 REFERENCES events_index(event_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+                 CHECK (parent_id IS NULL OR parent_id != event_id),
     timestamp    TEXT NOT NULL,
     actor        TEXT NOT NULL,
     action       TEXT NOT NULL,
-    payload_json TEXT NOT NULL
+    payload_json TEXT NOT NULL,
+    CHECK ((seq = 1 AND parent_id IS NULL) OR (seq > 1 AND parent_id IS NOT NULL))
 );
 "#;
+
+/// Open and validate a clean v2 SQLite WAL projection connection.
+///
+/// Enforces:
+/// - refuses empty or `:memory:` paths (WAL requires a real file-backed database),
+/// - never creates a new file when `create_if_missing == false`,
+/// - sets connection-local `busy_timeout = 5000` and `foreign_keys = ON` before inspecting
+///   `PRAGMA user_version` so legacy or unsupported databases are rejected without mutating them,
+/// - initializes fresh empty databases atomically inside `BEGIN IMMEDIATE` with
+///   `SCHEMA_V2_DDL` + `PRAGMA user_version = 2` (zero legacy migrations `1..=27`),
+/// - verifies WAL mode (`journal_mode = wal`), `foreign_keys = 1`, and presence of all
+///   [`REQUIRED_TABLES`].
+pub fn open_connection(db_path: &Path, create_if_missing: bool) -> Result<Connection, StoreError> {
+    if db_path.as_os_str().is_empty() || db_path == Path::new(":memory:") {
+        return Err(StoreError::InvalidSchema(
+            "SQLite v2 projection requires a file-backed database path".to_owned(),
+        ));
+    }
+
+    let flags = if create_if_missing {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    };
+
+    let mut conn = Connection::open_with_flags(db_path, flags)?;
+    configure_connection_local_pragmas(&conn)?;
+
+    // SQLite can return immediate SQLITE_BUSY (bypassing busy_timeout) when concurrent
+    // connections simultaneously upgrade a fresh DB from rollback journal mode to WAL.
+    // Retry the version/WAL initialization check up to BUSY_TIMEOUT_MS.
+    retry_on_busy(|| init_or_verify_connection(&mut conn, create_if_missing))?;
+
+    Ok(conn)
+}
+
+fn init_or_verify_connection(
+    conn: &mut Connection,
+    create_if_missing: bool,
+) -> Result<(), StoreError> {
+    let version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    match version {
+        0 if create_if_missing => {
+            // Inspect before touching journal_mode so foreign user_version=0 DBs remain untouched.
+            // If a concurrent opener initialized v2 between our version read and this check,
+            // re-read user_version before failing.
+            if has_user_schema_objects(conn)? {
+                let recheck: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+                if recheck == SCHEMA_VERSION {
+                    verify_required_tables(conn)?;
+                    ensure_wal_mode(conn)?;
+                    conn.pragma_update(None, "synchronous", "NORMAL")?;
+                    return Ok(());
+                }
+                ensure_empty_user_schema(conn)?;
+            }
+
+            ensure_wal_mode(conn)?;
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx_version: u32 = tx.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+            match tx_version {
+                0 => {
+                    ensure_empty_user_schema(&tx)?;
+                    tx.execute_batch(SCHEMA_V2_DDL)?;
+                    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                    tx.commit()?;
+                }
+                v if v == SCHEMA_VERSION => {
+                    tx.commit()?;
+                }
+                other => {
+                    return Err(StoreError::UnsupportedSchemaVersion {
+                        found: other,
+                        expected: SCHEMA_VERSION,
+                    });
+                }
+            }
+
+            verify_required_tables(conn)?;
+            verify_foreign_keys(conn)?;
+        }
+        v if v == SCHEMA_VERSION => {
+            verify_required_tables(conn)?;
+            ensure_wal_mode(conn)?;
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+        }
+        other => {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found: other,
+                expected: SCHEMA_VERSION,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if matches!(
+                ffi_err.code,
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn retry_on_busy<T, F>(mut op: F) -> Result<T, StoreError>
+where
+    F: FnMut() -> Result<T, StoreError>,
+{
+    let deadline = Instant::now() + Duration::from_millis(u64::from(BUSY_TIMEOUT_MS));
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(StoreError::Sqlite(ref err))
+                if is_sqlite_busy(err) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Inspect active SQLite schema PRAGMAs on an open connection.
+pub fn inspect_pragmas(conn: &Connection) -> Result<SchemaPragmas, StoreError> {
+    let user_version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    let journal_mode: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
+    let foreign_keys_raw: i64 = conn.query_row("PRAGMA foreign_keys;", [], |row| row.get(0))?;
+    let busy_timeout_raw: i64 = conn.query_row("PRAGMA busy_timeout;", [], |row| row.get(0))?;
+    let synchronous: i64 = conn.query_row("PRAGMA synchronous;", [], |row| row.get(0))?;
+
+    let busy_timeout_ms = u32::try_from(busy_timeout_raw).map_err(|_| {
+        StoreError::InvalidSchema(format!(
+            "PRAGMA busy_timeout returned out-of-range value {busy_timeout_raw}"
+        ))
+    })?;
+
+    Ok(SchemaPragmas {
+        user_version,
+        journal_mode: journal_mode.to_ascii_lowercase(),
+        foreign_keys: foreign_keys_raw == 1,
+        busy_timeout_ms,
+        synchronous,
+    })
+}
+
+/// Run `PRAGMA foreign_key_check;` across all tables and fail closed on any violation.
+pub fn verify_foreign_keys(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check;")?;
+    let mut rows = stmt.query([])?;
+    if let Some(row) = rows.next()? {
+        let table: String = row.get(0)?;
+        let rowid: Option<i64> = row.get(1)?;
+        let parent: String = row.get(2)?;
+        let fkid: i64 = row.get(3)?;
+        return Err(StoreError::InvalidSchema(format!(
+            "foreign_key_check failed on table {table:?} (rowid={rowid:?}, parent={parent:?}, fkid={fkid})"
+        )));
+    }
+    Ok(())
+}
+
+fn configure_connection_local_pragmas(conn: &Connection) -> Result<(), StoreError> {
+    conn.busy_timeout(Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)))?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+
+    let fk_enabled: i64 = conn.query_row("PRAGMA foreign_keys;", [], |row| row.get(0))?;
+    if fk_enabled != 1 {
+        return Err(StoreError::InvalidSchema(format!(
+            "PRAGMA foreign_keys failed to enable (observed {fk_enabled})"
+        )));
+    }
+    let observed_timeout: i64 = conn.query_row("PRAGMA busy_timeout;", [], |row| row.get(0))?;
+    if observed_timeout < i64::from(BUSY_TIMEOUT_MS) {
+        return Err(StoreError::InvalidSchema(format!(
+            "PRAGMA busy_timeout observed {observed_timeout}ms, expected >= {BUSY_TIMEOUT_MS}ms"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_wal_mode(conn: &Connection) -> Result<(), StoreError> {
+    let current_mode: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
+    if current_mode.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    let new_mode: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
+    if !new_mode.eq_ignore_ascii_case("wal") {
+        return Err(StoreError::InvalidSchema(format!(
+            "failed to enable WAL journal mode (observed {new_mode:?})"
+        )));
+    }
+    Ok(())
+}
+
+fn has_user_schema_objects(conn: &Connection) -> Result<bool, StoreError> {
+    let existing_objects: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type IN ('table', 'index', 'trigger', 'view')
+           AND name NOT LIKE 'sqlite_%'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(existing_objects != 0)
+}
+
+fn ensure_empty_user_schema(conn: &Connection) -> Result<(), StoreError> {
+    let existing_objects: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type IN ('table', 'index', 'trigger', 'view')
+           AND name NOT LIKE 'sqlite_%'",
+        [],
+        |row| row.get(0),
+    )?;
+    if existing_objects != 0 {
+        return Err(StoreError::InvalidSchema(format!(
+            "refusing to initialize v2 schema onto non-empty user_version=0 database ({existing_objects} existing schema objects)"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_required_tables(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut found = BTreeSet::new();
+    for row in rows {
+        found.insert(row?);
+    }
+    let missing: Vec<&str> = REQUIRED_TABLES
+        .iter()
+        .copied()
+        .filter(|table| !found.contains(*table))
+        .collect();
+    if !missing.is_empty() {
+        return Err(StoreError::InvalidSchema(format!(
+            "v2 projection database is missing required table(s): {}",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}

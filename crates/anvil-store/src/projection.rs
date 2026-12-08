@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::Duration;
 
 use anvil_core::{
     AcceptanceProof, ActorId, ClaimId, ClaimStatus, DOMAIN_STATE_SNAPSHOT, Event, EventId,
@@ -13,7 +12,7 @@ use anvil_core::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::error::StoreError;
-use crate::schema::{BUSY_TIMEOUT_MS, SCHEMA_V2_DDL, SCHEMA_VERSION};
+use crate::schema::{self, SCHEMA_VERSION};
 use crate::snapshot::{
     CanonicalStateDocument, CanonicalStateSnapshot, ClaimView, ConflictLockView,
     EvidenceRecordView, PrdView, ProgressView, ProjectStatus, TaskView,
@@ -24,27 +23,7 @@ pub(crate) fn open_connection(
     db_path: &Path,
     create_if_missing: bool,
 ) -> Result<Connection, StoreError> {
-    let conn = Connection::open(db_path)?;
-    conn.busy_timeout(Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)))?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-
-    let version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
-    match version {
-        0 if create_if_missing => {
-            conn.execute_batch(SCHEMA_V2_DDL)?;
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        }
-        v if v == SCHEMA_VERSION => {}
-        other => {
-            return Err(StoreError::UnsupportedSchemaVersion {
-                found: other,
-                expected: SCHEMA_VERSION,
-            });
-        }
-    }
-    Ok(conn)
+    schema::open_connection(db_path, create_if_missing)
 }
 
 /// Apply a validated domain [`Event`] inside an open SQLite `BEGIN IMMEDIATE` transaction.

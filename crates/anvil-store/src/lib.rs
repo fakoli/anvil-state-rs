@@ -11,7 +11,10 @@ pub mod snapshot;
 pub mod store;
 
 pub use error::StoreError;
-pub use schema::{BUSY_TIMEOUT_MS, SCHEMA_V2_DDL, SCHEMA_VERSION};
+pub use schema::{
+    BUSY_TIMEOUT_MS, REQUIRED_TABLES, SCHEMA_V2_DDL, SCHEMA_VERSION, SchemaPragmas,
+    inspect_pragmas, open_connection, verify_foreign_keys,
+};
 pub use snapshot::{
     CanonicalStateDocument, CanonicalStateSnapshot, ClaimView, ConflictLockView,
     EvidenceRecordView, PrdView, ProgressView, ProjectStatus, ReplayReport, TaskView,
