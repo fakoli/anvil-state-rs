@@ -13,11 +13,11 @@ use std::time::Duration;
 
 use anvil_core::{
     ActorId, Event, EventPayload, EvidenceGatePolicy, PrdCreatedData, PrdId, PrdStatus, ProjectId,
-    Timestamp, canonical_json_bytes, sha256_hex,
+    TaskId, Timestamp, VerificationContract, canonical_json_bytes, sha256_hex,
 };
 use anvil_store::{
-    AUDIT_LOG_FILENAME, AuditKind, AuditRecord, EVENTS_LOG_FILENAME, STATE_DB_FILENAME,
-    STATE_LOCK_FILENAME, Store, StoreError,
+    AUDIT_LOG_FILENAME, AuditKind, AuditRecord, CreateTaskInput, EVENTS_LOG_FILENAME,
+    STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, StoreError,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -751,4 +751,204 @@ fn symlink_and_non_regular_file_guards_fail_closed() {
         );
         assert!(matches!(res, Err(StoreError::Io(_))));
     }
+
+    // 4. POSIX FIFO planted at `state.lock`, `events.jsonl`, or `audit.jsonl` fails
+    //    immediately without hanging (`O_NONBLOCK` + regular-file check).
+    for filename in [STATE_LOCK_FILENAME, EVENTS_LOG_FILENAME, AUDIT_LOG_FILENAME] {
+        let dir = TempDir::new().unwrap();
+        let fifo_path = dir.path().join(filename);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should be available on Unix");
+        assert!(status.success(), "mkfifo failed for {filename}");
+
+        let res = Store::init(
+            dir.path(),
+            ProjectId::new("prj-fifo").unwrap(),
+            "FIFO Test",
+            actor("human:lead"),
+            ts("2026-01-01T00:00:00Z"),
+            EvidenceGatePolicy::default(),
+        );
+        assert!(
+            matches!(res, Err(StoreError::Io(_))),
+            "Store::init must reject FIFO at {filename} without hanging, got {res:?}"
+        );
+    }
+
+    // 5. Symlinked state_dir leaf is rejected by `sync_dir` (`O_NOFOLLOW | O_DIRECTORY`).
+    {
+        let real_dir = TempDir::new().unwrap();
+        let parent = TempDir::new().unwrap();
+        let link_dir = parent.path().join("linked_state");
+        symlink(real_dir.path(), &link_dir).unwrap();
+
+        let res = Store::init(
+            &link_dir,
+            ProjectId::new("prj-linkdir").unwrap(),
+            "Symlink Dir Test",
+            actor("human:lead"),
+            ts("2026-01-01T00:00:00Z"),
+            EvidenceGatePolicy::default(),
+        );
+        assert!(
+            matches!(res, Err(StoreError::Io(_))),
+            "Store::init must reject symlinked state_dir via O_NOFOLLOW | O_DIRECTORY, got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn event_line_size_cap_matches_readers_exactly_and_never_bricks_log() {
+    const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+    let dir = TempDir::new().unwrap();
+    let store = init_store(&dir);
+    let (head_seq, head_id) = store.verify_head_parity().unwrap();
+    assert_eq!(head_seq, 1);
+
+    // Measure exact overhead of a `PrdCreated` event with an empty title so we can hit
+    // `MAX_LINE_BYTES` and `MAX_LINE_BYTES + 1` to the exact byte.
+    let probe_ev = Event::new(
+        2,
+        head_id,
+        ts("2026-01-01T00:00:01Z"),
+        actor("human:lead"),
+        EventPayload::PrdCreated(PrdCreatedData {
+            prd_id: PrdId::new("PRD-BOUNDARY").unwrap(),
+            title: String::new(),
+            content_sha256: sha256_hex(b"boundary"),
+        }),
+    )
+    .unwrap();
+    let overhead_with_newline = canonical_json_bytes(&probe_ev).unwrap().len() + 1;
+    let exact_title_len = MAX_LINE_BYTES - overhead_with_newline;
+
+    // 1. Over-limit by 1 byte (`MAX_LINE_BYTES + 1`) MUST fail BEFORE writing `events.jsonl`
+    //    or mutating `state.db`, leaving the store completely healthy and unbricked.
+    let over_err = store
+        .create_prd(
+            PrdId::new("PRD-BOUNDARY").unwrap(),
+            "A".repeat(exact_title_len + 1),
+            sha256_hex(b"boundary"),
+            actor("human:lead"),
+            ts("2026-01-01T00:00:01Z"),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        over_err,
+        StoreError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput
+    ));
+    assert_eq!(non_empty_lines(&store.events_log_path()).len(), 1);
+    assert!(store.list_prds().unwrap().is_empty());
+    assert_eq!(store.verify_head_parity().unwrap().0, 1);
+
+    // 2. Exact `MAX_LINE_BYTES` (including trailing `\n`) MUST succeed on write,
+    //    pass O(1) `verify_head_parity()`, and survive full `replay_from_empty()`!
+    let ev = store
+        .create_prd(
+            PrdId::new("PRD-BOUNDARY").unwrap(),
+            "B".repeat(exact_title_len),
+            sha256_hex(b"boundary"),
+            actor("human:lead"),
+            ts("2026-01-01T00:00:01Z"),
+        )
+        .unwrap();
+    assert_eq!(ev.seq, 2);
+    let log_lines = non_empty_lines(&store.events_log_path());
+    assert_eq!(log_lines.len(), 2);
+    assert_eq!(log_lines[1].len() + 1, MAX_LINE_BYTES);
+
+    let (seq, id) = store.verify_head_parity().unwrap();
+    assert_eq!(seq, 2);
+    assert_eq!(id, Some(ev.id));
+
+    let (replayed, report) = Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(report.events_replayed, 2);
+    assert_eq!(replayed.list_prds().unwrap().len(), 1);
+    assert_eq!(replayed.verify_head_parity().unwrap().0, 2);
+}
+
+#[test]
+fn audit_jsonl_redacts_secrets_from_rejected_errors_and_noops_before_truncation() {
+    let dir = TempDir::new().unwrap();
+    let store = init_store(&dir);
+    store
+        .create_prd(
+            PrdId::new("PRD-SEC").unwrap(),
+            "Security Redaction PRD",
+            sha256_hex(b"sec"),
+            actor("human:lead"),
+            ts("2026-01-01T00:00:01Z"),
+        )
+        .unwrap();
+
+    let url_secret = "s3cr3tUrlPassword99";
+    let ghp_secret = "ghp_1234567890abcdefghij1234567890abcd";
+    let bearer_secret = "sk-live-secret9876543210abcdef123456";
+    let pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCSECRETKEY";
+    let boundary_secret = "ghp_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ";
+
+    // 1. Trigger a rejected mutation whose `StoreError` string contains URL userinfo + token.
+    let err = store
+        .create_task(
+            CreateTaskInput {
+                task_id: TaskId::new("T001").unwrap(),
+                prd_id: PrdId::new("PRD-SEC").unwrap(),
+                title: "Task with hostile conflict path".to_owned(),
+                acceptance_criteria: vec!["criterion".to_owned()],
+                conflict_files: vec![format!(
+                    "../https://alice:{url_secret}@example.test/{ghp_secret}"
+                )],
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract::default(),
+            },
+            actor("agent:worker"),
+            ts("2026-01-01T00:00:02Z"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Core(_)));
+
+    // 2. Explicit `record_audit_noop` with multi-line PEM block + Bearer token + a secret
+    //    straddling the 2048-byte truncation boundary (redaction MUST occur BEFORE truncation!).
+    let raw_reason = format!(
+        "Authorization: Bearer {bearer_secret}\n-----BEGIN PRIVATE KEY-----\n{pem_body}\n-----END PRIVATE KEY-----\n{}token={boundary_secret}",
+        "x".repeat(1980)
+    );
+    let rec = store
+        .record_audit_noop(
+            actor("system:audit"),
+            "check_secret_redaction",
+            "PRD-SEC",
+            raw_reason,
+            ts("2026-01-01T00:00:03Z"),
+        )
+        .unwrap();
+    assert!(rec.reason.len() <= 2_048);
+
+    // Inspect raw `audit.jsonl` on disk AND parsed records: ZERO raw secrets may persist!
+    let raw_audit = fs::read_to_string(store.audit_log_path()).unwrap();
+    for secret in [
+        url_secret,
+        ghp_secret,
+        bearer_secret,
+        pem_body,
+        boundary_secret,
+        "ghp_ZZZZZZ",
+    ] {
+        assert!(
+            !raw_audit.contains(secret),
+            "audit.jsonl leaked unredacted secret fragment {secret:?}: {raw_audit}"
+        );
+    }
+    assert!(
+        raw_audit.contains("[REDACTED"),
+        "audit.jsonl should contain redaction markers: {raw_audit}"
+    );
+
+    let parsed = store.read_audit_log().unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].kind, AuditKind::Rejection);
+    assert_eq!(parsed[1].kind, AuditKind::IdempotentNoOp);
 }

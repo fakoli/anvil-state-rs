@@ -10,10 +10,11 @@
 //! - Rejections, idempotent no-ops, and post-log projection failures are routed to sibling
 //!   `audit.jsonl` (never entering `events.jsonl` and never replayed into `state.db`).
 
+use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
@@ -24,7 +25,7 @@ use anvil_core::{
     TaskClaimedData, TaskCompletedData, TaskCompletionInput, TaskCreatedData, TaskId,
     TaskReviewInput, TaskReviewedData, TaskStatus, TaskStatusChangedData, Timestamp,
     TransitionError, TrustList, VerificationContract, VerificationRecordedData, VerifiedProof,
-    canonical_json_bytes, validate_evidence_submission, validate_prd_transition,
+    canonical_json_bytes, redact_text, validate_evidence_submission, validate_prd_transition,
     validate_task_claim, validate_task_completion, validate_task_progress, validate_task_review,
     validate_task_status_transition, verify_verified_proof,
 };
@@ -1011,7 +1012,18 @@ impl Store {
                 projection::apply_event_to_tx(&tx, event)?;
             }
             tx.commit()?;
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            if busy != 0 || (log_frames >= 0 && checkpointed_frames != log_frames) {
+                return Err(StoreError::Io(std::io::Error::other(format!(
+                    "SQLite wal_checkpoint(TRUNCATE) incomplete during replay (busy={busy}, log={log_frames}, checkpointed={checkpointed_frames})"
+                ))));
+            }
+            drop(conn);
+            let (tmp_file, _) = open_regular_file(&tmp_db, RegularOpenMode::ReadWriteOrCreate)?;
+            tmp_file.sync_all()?;
             Ok(())
         })();
         if let Err(err) = build_res {
@@ -1140,7 +1152,7 @@ impl Store {
                             kind: AuditKind::Rejection,
                             actor: actor.clone(),
                             action: action.to_owned(),
-                            target_id: target_id.to_owned(),
+                            target_id: sanitize_audit_text(target_id, MAX_AUDIT_TARGET_ID_BYTES),
                             event_id: None,
                             reason: sanitize_audit_text(&err.to_string(), MAX_AUDIT_REASON_BYTES),
                         },
@@ -1175,6 +1187,15 @@ impl Store {
         let event = Event::new(next_seq, last_event_id, now, actor, payload)?;
         let mut line = canonical_json_bytes(&event)?;
         line.push(b'\n');
+        if line.len() > MAX_EVENT_LINE_BYTES {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "encoded event line ({} bytes) exceeds maximum allowed size ({MAX_EVENT_LINE_BYTES} bytes)",
+                    line.len()
+                ),
+            )));
+        }
 
         // Step 1 (Log-First): append to `events.jsonl` and fsync (`sync_all`) BEFORE SQLite.
         let events_path = self.events_log_path();
@@ -1210,7 +1231,7 @@ impl Store {
                     kind: AuditKind::WriteFailedAfterLog,
                     actor: event.actor.clone(),
                     action: event.payload.action_name().to_owned(),
-                    target_id,
+                    target_id: sanitize_audit_text(&target_id, MAX_AUDIT_TARGET_ID_BYTES),
                     event_id: Some(event.id.clone()),
                     reason: reason.clone(),
                 },
@@ -1236,6 +1257,15 @@ impl Store {
         let audit_path = self.audit_log_path();
         let mut line = canonical_json_bytes(record)?;
         line.push(b'\n');
+        if line.len() > MAX_AUDIT_LINE_BYTES {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "encoded audit line ({} bytes) exceeds maximum allowed size ({MAX_AUDIT_LINE_BYTES} bytes)",
+                    line.len()
+                ),
+            )));
+        }
         let (mut file, created) = open_regular_file(&audit_path, RegularOpenMode::AppendOrCreate)?;
         let prev_len = file.metadata()?.len();
         if let Err(write_err) = file.write_all(&line) {
@@ -1291,11 +1321,16 @@ fn inspect_regular_file(path: &Path) -> Result<bool, StoreError> {
     }
 }
 
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(db_path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 fn inspect_sqlite_files(db_path: &Path) -> Result<bool, StoreError> {
     let main_exists = inspect_regular_file(db_path)?;
-    let base = db_path.as_os_str().to_string_lossy();
     for suffix in ["-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{base}{suffix}"));
+        let sidecar = sqlite_sidecar_path(db_path, suffix);
         let _ = inspect_regular_file(&sidecar)?;
     }
     Ok(main_exists)
@@ -1306,11 +1341,24 @@ fn open_store_db(db_path: &Path, create_if_missing: bool) -> Result<Connection, 
     projection::open_connection(db_path, create_if_missing)
 }
 
-/// Open a regular file while defending against symlink following and TOCTOU swaps.
+fn map_symlink_open_err(path: &Path, err: std::io::Error) -> StoreError {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to follow symlink at {}", path.display()),
+        ));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    StoreError::Io(err)
+}
+
+/// Open a regular file while defending against symlink following, FIFO hangs, and TOCTOU swaps.
 ///
-/// Uses `create_new(true)` (`O_CREAT | O_EXCL`, which atomically refuses dangling
-/// symlinks) when creating, and verifies `is_file()` plus Unix `(dev, ino)` identity
-/// parity when opening an existing file.
+/// Uses `O_NOFOLLOW | O_NONBLOCK` on Unix, `create_new(true)` (`O_CREAT | O_EXCL`,
+/// which atomically refuses dangling symlinks) when creating, and verifies `is_file()`
+/// plus Unix `(dev, ino)` identity parity when opening an existing file.
 fn open_regular_file(path: &Path, mode: RegularOpenMode) -> Result<(File, bool), StoreError> {
     const MAX_OPEN_RETRIES: usize = 4;
 
@@ -1330,6 +1378,8 @@ fn open_regular_file(path: &Path, mode: RegularOpenMode) -> Result<(File, bool),
                         opts.write(true).append(true);
                     }
                 }
+                #[cfg(unix)]
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
                 let file = match opts.open(path) {
                     Ok(f) => f,
                     Err(e)
@@ -1338,7 +1388,7 @@ fn open_regular_file(path: &Path, mode: RegularOpenMode) -> Result<(File, bool),
                     {
                         continue;
                     }
-                    Err(e) => return Err(StoreError::Io(e)),
+                    Err(e) => return Err(map_symlink_open_err(path, e)),
                 };
                 let post_meta = file.metadata()?;
                 if !post_meta.is_file() {
@@ -1370,6 +1420,8 @@ fn open_regular_file(path: &Path, mode: RegularOpenMode) -> Result<(File, bool),
                         opts.write(true).append(true).create_new(true);
                     }
                 }
+                #[cfg(unix)]
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
                 match opts.open(path) {
                     Ok(file) => {
                         let post_meta = file.metadata()?;
@@ -1382,7 +1434,7 @@ fn open_regular_file(path: &Path, mode: RegularOpenMode) -> Result<(File, bool),
                         return Ok((file, true));
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(err) => return Err(StoreError::Io(err)),
+                    Err(err) => return Err(map_symlink_open_err(path, err)),
                 }
             }
             Err(e) => return Err(StoreError::Io(e)),
@@ -1401,7 +1453,11 @@ fn open_regular_file(path: &Path, mode: RegularOpenMode) -> Result<(File, bool),
 fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
-        let dir_file = File::open(dir)?;
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(dir)
+            .map_err(|e| map_symlink_open_err(dir, e))?;
         dir_file.sync_all()?;
     }
     #[cfg(not(unix))]
@@ -1431,7 +1487,8 @@ fn payload_target_id(payload: &EventPayload) -> String {
 }
 
 fn sanitize_audit_text(raw: &str, max_bytes: usize) -> String {
-    let cleaned: String = raw
+    let redacted = redact_text(raw);
+    let cleaned: String = redacted
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
@@ -1798,9 +1855,8 @@ fn cleanup_sqlite_files(db_path: &Path) -> Result<(), StoreError> {
 }
 
 fn remove_wal_sidecars(db_path: &Path) -> Result<(), StoreError> {
-    let base = db_path.as_os_str().to_string_lossy();
     for suffix in ["-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{base}{suffix}"));
+        let sidecar = sqlite_sidecar_path(db_path, suffix);
         if inspect_regular_file(&sidecar)? {
             fs::remove_file(sidecar)?;
         }
