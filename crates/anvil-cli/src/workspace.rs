@@ -284,7 +284,7 @@ impl ResolvedWorkspace {
     }
 }
 
-fn is_initialized_state_dir(dir: &Path) -> bool {
+pub(crate) fn is_initialized_state_dir(dir: &Path) -> bool {
     dir.join(EVENTS_LOG_FILENAME).is_file() || dir.join(STATE_DB_FILENAME).is_file()
 }
 
@@ -309,12 +309,21 @@ fn env_layout_override() -> Option<StateLayout> {
     }
 }
 
-/// Walk upward from `start` to locate the nearest enclosing git root (`.git` dir or file)
-/// or initialized `.anvil/` directory; falls back to `start` itself.
-fn discover_project_anchor(start: &Path) -> PathBuf {
+/// Walk upward from `start` to locate the nearest enclosing git root (`.git` dir or file),
+/// initialized in-repo `.anvil/` directory, or ancestor directory owning an initialized HOME
+/// workspace (`~/.anvil/workspaces/<slug>-<hash8>/.anvil/`); falls back to `start` itself.
+pub(crate) fn discover_project_anchor(start: &Path) -> PathBuf {
+    let home = env_home_dir().ok();
     let mut cur = Some(start);
     while let Some(dir) = cur {
         if dir.join(".git").exists() || is_initialized_state_dir(&dir.join(ANVIL_STATE_DIRNAME)) {
+            return dir.to_path_buf();
+        }
+        if let Some(ref home_dir) = home
+            && let Ok(canon) = fs::canonicalize(dir)
+            && let Ok(paths) = resolve_workspace_paths(&canon, home_dir, StateLayout::Home)
+            && is_initialized_state_dir(&paths.state_dir)
+        {
             return dir.to_path_buf();
         }
         cur = dir.parent();
@@ -433,6 +442,165 @@ pub fn resolve_workspace(
     // Priority 4: Default CWD walk-up.
     let anchor = discover_project_anchor(&working_dir);
     resolve_from_repo_path(&working_dir, &anchor, layout_override)
+}
+
+/// Resolve workspace strictly from an active tool target directory (used by coalesced hooks so
+/// they scope to the edited/executed target path rather than a hardcoded root or stale `ANVIL_ROOT`).
+pub fn resolve_workspace_for_target(
+    opts: &GlobalOpts,
+    target_dir: &Path,
+) -> Result<ResolvedWorkspace, CliError> {
+    if opts.state_dir.is_some() || opts.cwd.is_some() {
+        return resolve_workspace(opts, None);
+    }
+    let existing = nearest_existing_dir(target_dir).ok_or_else(|| {
+        CliError::InvalidStateRoot(format!(
+            "target path has no existing directory ancestor: {}",
+            target_dir.display()
+        ))
+    })?;
+    let anchor = discover_project_anchor(&existing);
+    resolve_from_repo_path(&existing, &anchor, None)
+}
+
+/// Resolve workspace while tolerating malformed `config.yaml` (used by read-only `doctor` so
+/// a broken config is surfaced as a structured finding instead of aborting all other probes).
+pub fn resolve_workspace_lenient_config(
+    opts: &GlobalOpts,
+) -> Result<(ResolvedWorkspace, Option<anvil_core::ConfigError>), CliError> {
+    match resolve_workspace(opts, None) {
+        Ok(ws) => Ok((ws, None)),
+        Err(CliError::Config(cfg_err)) => {
+            let ws = resolve_workspace_with_default_config(opts)?;
+            Ok((ws, Some(cfg_err)))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+fn nearest_existing_dir(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    while let Some(p) = cur {
+        if p.is_dir() {
+            return Some(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+fn resolve_workspace_with_default_config(opts: &GlobalOpts) -> Result<ResolvedWorkspace, CliError> {
+    let process_cwd = std::env::current_dir()?;
+    let working_dir = match opts.cwd {
+        Some(ref p) if p.is_absolute() => p.clone(),
+        Some(ref p) => process_cwd.join(p),
+        None => process_cwd,
+    };
+    if let Some(ref explicit_state) = opts.state_dir {
+        let state_dir = if explicit_state.is_absolute() {
+            explicit_state.clone()
+        } else {
+            working_dir.join(explicit_state)
+        };
+        let checkout_root = fs::canonicalize(&working_dir).unwrap_or_else(|_| working_dir.clone());
+        let repo_root =
+            canonicalize_repo_root(&checkout_root).unwrap_or_else(|_| checkout_root.clone());
+        let workspace_key = workspace_key_for_root(&repo_root);
+        let workspace_dir = state_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| state_dir.clone());
+        let managed_prds_dir = state_dir.join(MANAGED_PRDS_DIRNAME);
+        return Ok(ResolvedWorkspace {
+            working_dir,
+            checkout_root,
+            repo_root,
+            workspace_key,
+            workspace_dir,
+            state_dir,
+            managed_prds_dir,
+            layout: StateLayout::Local,
+            config: AnvilConfig::default(),
+        });
+    }
+    let (effective_working_dir, anchor) = if let Some(ref explicit_cwd) = opts.cwd {
+        if !explicit_cwd.exists() || !explicit_cwd.is_dir() {
+            return Err(CliError::InvalidStateRoot(format!(
+                "--cwd/--root path does not exist or is not a directory: {}",
+                explicit_cwd.display()
+            )));
+        }
+        (working_dir.clone(), discover_project_anchor(&working_dir))
+    } else if let Some(raw_root) = std::env::var_os("ANVIL_ROOT").filter(|v| !v.is_empty()) {
+        let root_path = PathBuf::from(raw_root);
+        if !root_path.exists() || !root_path.is_dir() {
+            return Err(CliError::InvalidStateRoot(format!(
+                "ANVIL_ROOT does not exist or is not a directory: {}",
+                root_path.display()
+            )));
+        }
+        let canonical_target = fs::canonicalize(&root_path)?;
+        if is_initialized_state_dir(&canonical_target) {
+            let workspace_dir = canonical_target
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| canonical_target.clone());
+            let workspace_key = workspace_key_for_root(&workspace_dir);
+            let managed_prds_dir = canonical_target.join(MANAGED_PRDS_DIRNAME);
+            let checkout_anchor = discover_project_anchor(&working_dir);
+            let checkout_root = fs::canonicalize(&checkout_anchor).unwrap_or(checkout_anchor);
+            return Ok(ResolvedWorkspace {
+                working_dir,
+                checkout_root,
+                repo_root: workspace_dir.clone(),
+                workspace_key,
+                workspace_dir,
+                state_dir: canonical_target,
+                managed_prds_dir,
+                layout: StateLayout::Local,
+                config: AnvilConfig::default(),
+            });
+        }
+        let anc = discover_project_anchor(&canonical_target);
+        (canonical_target, anc)
+    } else {
+        (working_dir.clone(), discover_project_anchor(&working_dir))
+    };
+
+    let checkout_root = fs::canonicalize(&anchor)?;
+    let canonical_repo_root = canonicalize_repo_root(&anchor)?;
+    let local_state_dir = canonical_repo_root.join(ANVIL_STATE_DIRNAME);
+    let effective_layout = if let Some(env_layout) = env_layout_override() {
+        env_layout
+    } else if is_initialized_state_dir(&local_state_dir) {
+        StateLayout::Local
+    } else {
+        StateLayout::Home
+    };
+    let paths = match effective_layout {
+        StateLayout::Home => {
+            let home = env_home_dir()?;
+            resolve_workspace_paths(&canonical_repo_root, &home, StateLayout::Home)?
+        }
+        StateLayout::Local => anvil_store::WorkspacePaths {
+            workspace_key: workspace_key_for_root(&canonical_repo_root),
+            state_dir: local_state_dir.clone(),
+            managed_prds_dir: local_state_dir.join(MANAGED_PRDS_DIRNAME),
+            workspace_dir: canonical_repo_root.clone(),
+            canonical_repo_root: canonical_repo_root.clone(),
+        },
+    };
+    Ok(ResolvedWorkspace {
+        working_dir: effective_working_dir,
+        checkout_root,
+        repo_root: paths.canonical_repo_root,
+        workspace_key: paths.workspace_key,
+        workspace_dir: paths.workspace_dir,
+        state_dir: paths.state_dir,
+        managed_prds_dir: paths.managed_prds_dir,
+        layout: effective_layout,
+        config: AnvilConfig::default(),
+    })
 }
 
 fn resolve_from_repo_path(

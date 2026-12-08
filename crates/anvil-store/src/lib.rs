@@ -34,7 +34,8 @@ pub use prd_store::{
 };
 pub use schema::{
     BUSY_TIMEOUT_MS, REQUIRED_TABLES, SCHEMA_V2_DDL, SCHEMA_VERSION, SchemaPragmas,
-    inspect_pragmas, open_connection, verify_foreign_keys,
+    inspect_pragmas, inspect_readonly_schema_version, open_connection, open_readonly_connection,
+    verify_foreign_keys,
 };
 pub use snapshot::{
     BundleClaimView, BundleMemberView, BundleReviewVerdictView, BundleView, CanonicalStateDocument,
@@ -44,6 +45,6 @@ pub use snapshot::{
 };
 pub use store::{
     AUDIT_LOG_FILENAME, AuditKind, AuditRecord, ClaimTaskInput, CreateTaskInput,
-    EVENTS_LOG_FILENAME, RecordProgressInput, RenewClaimInput, STATE_DB_FILENAME,
-    STATE_LOCK_FILENAME, Store,
+    EVENTS_LOG_FILENAME, ReadOnlyStore, RecordProgressInput, RenewClaimInput,
+    ReplayEquivalenceReport, STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store,
 };

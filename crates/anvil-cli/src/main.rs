@@ -1,12 +1,15 @@
-//! Thin, sub-10ms single-binary CLI (`anvil-rs`) for Anvil State-RS (`R015`, `R016`, `T012`).
+//! Thin, sub-10ms single-binary CLI (`anvil-rs`) for Anvil State-RS (`R015`, `R016`, `R017`).
 
 mod commands;
+mod describe;
+mod doctor;
+mod hooks;
 mod workspace;
 
 use std::process::ExitCode;
 
 use anvil_core::redact_text;
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 
 use crate::commands::{Commands, command_label, dispatch};
 use crate::workspace::{GlobalOpts, JsonErrEnvelope, JsonOkEnvelope};
@@ -29,26 +32,34 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let cmd_label = command_label(&cli.command);
     let json_mode = cli.global.json;
+    let root_cmd = Cli::command();
 
-    match dispatch(cli.command, &cli.global) {
-        Ok((text, data)) => {
-            if json_mode {
-                let env = JsonOkEnvelope {
-                    ok: true,
-                    command: cmd_label,
-                    data,
-                };
-                match serde_json::to_string(&env) {
-                    Ok(s) => println!("{s}"),
-                    Err(e) => {
-                        eprintln!("JSON serialization error: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            } else {
-                println!("{text}");
+    match dispatch(cli.command, &cli.global, &root_cmd) {
+        Ok(out) => {
+            if let Some(ref err_msg) = out.raw_stderr {
+                eprintln!("{err_msg}");
             }
-            ExitCode::SUCCESS
+            if !out.silent {
+                if out.raw_stdout {
+                    println!("{}", out.text);
+                } else if json_mode {
+                    let env = JsonOkEnvelope {
+                        ok: true,
+                        command: cmd_label,
+                        data: out.data,
+                    };
+                    match serde_json::to_string(&env) {
+                        Ok(s) => println!("{s}"),
+                        Err(e) => {
+                            eprintln!("JSON serialization error: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                } else {
+                    println!("{}", out.text);
+                }
+            }
+            ExitCode::from(out.exit_code)
         }
         Err(err) => {
             if json_mode {

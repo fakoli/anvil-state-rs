@@ -7,7 +7,6 @@ pub mod tasks;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use anvil_core::{
     AcceptanceProof, DelegatedApprovalPolicy, DriftClaimRef, DriftInputs, DriftTaskRef,
@@ -15,8 +14,8 @@ use anvil_core::{
     TrustList, VerifiedProof, diagnose_local_drift, load_or_create_signer, verify_acceptance,
     verify_verified_proof,
 };
-use anvil_store::{STATE_DB_FILENAME, Store, restore_from_snapshot_backup, verify_snapshot_backup};
-use clap::{Args, Subcommand, ValueEnum};
+use anvil_store::{Store, restore_from_snapshot_backup, verify_snapshot_backup};
+use clap::{Args, Command as ClapCommand, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::commands::prd::{
@@ -29,10 +28,65 @@ use crate::commands::tasks::{
     handle_evidence_preflight, handle_list, handle_packet, handle_progress, handle_reap,
     handle_release, handle_renew, handle_show, handle_submit, handle_task, handle_verify,
 };
+use crate::describe::{DescribeArgs, handle_describe};
+use crate::doctor::{DoctorArgs, handle_doctor};
+use crate::hooks::{GateCheckArgs, HookArgs, handle_gate_check, handle_hook};
 use crate::workspace::{
     CliError, GlobalOpts, ResolvedWorkspace, count_tasks_by_status, normalize_prd_input,
     read_bounded_json_file, resolve_actor, resolve_task_id, resolve_workspace, safe_task_filename,
 };
+
+/// Uniform rendered output & exit code produced by every CLI command handler.
+#[derive(Debug, Clone)]
+pub struct CommandOutput {
+    pub text: String,
+    pub data: Value,
+    pub exit_code: u8,
+    /// Emit zero bytes to stdout (used by silent hooks and `gate-check --quiet`).
+    pub silent: bool,
+    /// Emit raw `text` directly to stdout even when `--json` is false (hook envelopes / `describe`).
+    pub raw_stdout: bool,
+    /// Optional raw stderr line (used by opt-in `hook stop-gate` exit-2 continuation prompt).
+    pub raw_stderr: Option<String>,
+}
+
+impl CommandOutput {
+    #[must_use]
+    pub fn ok(text: String, data: Value) -> Self {
+        Self {
+            text,
+            data,
+            exit_code: 0,
+            silent: false,
+            raw_stdout: false,
+            raw_stderr: None,
+        }
+    }
+
+    #[must_use]
+    pub fn silent(exit_code: u8) -> Self {
+        Self {
+            text: String::new(),
+            data: Value::Null,
+            exit_code,
+            silent: true,
+            raw_stdout: false,
+            raw_stderr: None,
+        }
+    }
+
+    #[must_use]
+    pub fn raw(text: String, exit_code: u8) -> Self {
+        Self {
+            text,
+            data: Value::Null,
+            exit_code,
+            silent: false,
+            raw_stdout: true,
+            raw_stderr: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum LayoutArg {
@@ -101,8 +155,14 @@ pub enum Commands {
     Keygen(KeygenArgs),
     /// Inspect, list, or offline-verify portable Ed25519 `AcceptanceProof` and `VerifiedProof` files.
     Proof(ProofArgs),
-    /// Fast low-latency hook dispatcher / smoke endpoint.
+    /// Coalesced silent `<10 ms` native hooks (`session-start`, `pre-edit`, `post-edit`, `post-bash`, `stop-gate`, `heartbeat`, `smoke`, `dispatch`).
     Hook(HookArgs),
+    /// Strictly read-only opt-in finish gate (`0` continue / `2` block / `1` invalid root).
+    GateCheck(GateCheckArgs),
+    /// Self-describing live `clap::CommandFactory` CLI surface manifest (offline, no project required).
+    Describe(DescribeArgs),
+    /// Strictly read-only one-shot health diagnosis (`state_db`, `config`, `claims`, `head_parity`, `replay`, `reconciliation`, `--preflight`).
+    Doctor(DoctorArgs),
 }
 
 #[derive(Debug, Args)]
@@ -194,35 +254,6 @@ pub enum ProofCommand {
     },
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum HookKind {
-    Smoke,
-    Heartbeat,
-    PreEdit,
-    PostEdit,
-    PostBash,
-}
-
-impl HookKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Smoke => "smoke",
-            Self::Heartbeat => "heartbeat",
-            Self::PreEdit => "pre-edit",
-            Self::PostEdit => "post-edit",
-            Self::PostBash => "post-bash",
-        }
-    }
-}
-
-#[derive(Debug, Args)]
-pub struct HookArgs {
-    /// Hook event kind.
-    #[arg(value_enum)]
-    pub kind: HookKind,
-}
-
 #[must_use]
 pub const fn command_label(cmd: &Commands) -> &'static str {
     match cmd {
@@ -252,6 +283,9 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
         Commands::Keygen(_) => "keygen",
         Commands::Proof(_) => "proof",
         Commands::Hook(_) => "hook",
+        Commands::GateCheck(_) => "gate-check",
+        Commands::Describe(_) => "describe",
+        Commands::Doctor(_) => "doctor",
     }
 }
 
@@ -265,16 +299,24 @@ fn resolve_offline_path(global: &GlobalOpts, path: &Path) -> PathBuf {
     }
 }
 
-pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<(String, Value), CliError> {
+pub fn dispatch(
+    command: Commands,
+    global: &GlobalOpts,
+    root_cmd: &ClapCommand,
+) -> Result<CommandOutput, CliError> {
     let now = Timestamp::now();
 
-    // Offline commands (`keygen --keys-dir`, `proof inspect/verify`, `snapshot verify/restore`)
-    // do not require an initialized workspace or `$HOME` and dispatch before `resolve_workspace`.
+    // Offline, target-path hook, and read-only diagnostic commands dispatch before `resolve_workspace`.
     match command {
+        Commands::Describe(args) => handle_describe(args, root_cmd),
+        Commands::Hook(args) => Ok(handle_hook(args, global, now)),
+        Commands::GateCheck(args) => handle_gate_check(args, global),
+        Commands::Doctor(args) => handle_doctor(args, global, now),
         Commands::Init(args) => {
             let layout_override = args.layout.map(StateLayout::from);
             let ws = resolve_workspace(global, layout_override)?;
-            handle_init(args, global, &ws, now)
+            let (text, data) = handle_init(args, global, &ws, now)?;
+            Ok(CommandOutput::ok(text, data))
         }
         Commands::Keygen(args) => {
             let keys_dir = match args.keys_dir {
@@ -286,66 +328,83 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<(String, Value
                         .unwrap_or_else(|| ws.state_dir.join("keys"))
                 }
             };
-            handle_keygen(&keys_dir)
+            let (text, data) = handle_keygen(&keys_dir)?;
+            Ok(CommandOutput::ok(text, data))
         }
         Commands::Proof(ProofArgs {
             action: ProofCommand::Inspect { file },
-        }) => handle_proof_inspect(&resolve_offline_path(global, &file)),
+        }) => {
+            let (text, data) = handle_proof_inspect(&resolve_offline_path(global, &file))?;
+            Ok(CommandOutput::ok(text, data))
+        }
         Commands::Proof(ProofArgs {
             action: ProofCommand::Verify { file, trust_list },
-        }) => handle_proof_verify(
-            &resolve_offline_path(global, &file),
-            &resolve_offline_path(global, &trust_list),
-        ),
+        }) => {
+            let (text, data) = handle_proof_verify(
+                &resolve_offline_path(global, &file),
+                &resolve_offline_path(global, &trust_list),
+            )?;
+            Ok(CommandOutput::ok(text, data))
+        }
         Commands::Snapshot(SnapshotArgs {
             action: SnapshotCommand::Verify { backup_dir },
-        }) => handle_snapshot_verify(&resolve_offline_path(global, &backup_dir)),
+        }) => {
+            let (text, data) = handle_snapshot_verify(&resolve_offline_path(global, &backup_dir))?;
+            Ok(CommandOutput::ok(text, data))
+        }
         Commands::Snapshot(SnapshotArgs {
             action:
                 SnapshotCommand::Restore {
                     backup_dir,
                     target_state_dir,
                 },
-        }) => handle_snapshot_restore(
-            &resolve_offline_path(global, &backup_dir),
-            &resolve_offline_path(global, &target_state_dir),
-        ),
-        Commands::Hook(args) => {
-            let ws = resolve_workspace(global, None)?;
-            handle_hook(args, &ws)
+        }) => {
+            let (text, data) = handle_snapshot_restore(
+                &resolve_offline_path(global, &backup_dir),
+                &resolve_offline_path(global, &target_state_dir),
+            )?;
+            Ok(CommandOutput::ok(text, data))
         }
         other => {
             let ws = resolve_workspace(global, None)?;
-            match other {
-                Commands::Status => handle_status(global, &ws),
-                Commands::Prd(args) => handle_prd(args, global, &ws, now),
-                Commands::Plan(args) => handle_plan(args, global, &ws, now),
-                Commands::Score(args) => handle_score(args, global, &ws),
-                Commands::Review(args) => handle_review(args, global, &ws, now),
-                Commands::Next(args) => handle_next(args, global, &ws, now),
-                Commands::Show(args) => handle_show(args, global, &ws),
-                Commands::List(args) => handle_list(args, global, &ws),
-                Commands::Task(args) => handle_task(args, global, &ws, now),
-                Commands::Claim(args) => handle_claim(args, global, &ws, now),
-                Commands::Progress(args) => handle_progress(args, global, &ws, now),
-                Commands::Renew(args) => handle_renew(args, global, &ws, now),
-                Commands::Reap(args) => handle_reap(args, global, &ws, now),
-                Commands::Release(args) => handle_release(args, global, &ws, now),
-                Commands::Packet(args) => handle_packet(args, global, &ws, now),
+            let (text, data) = match other {
+                Commands::Status => handle_status(global, &ws)?,
+                Commands::Prd(args) => handle_prd(args, global, &ws, now)?,
+                Commands::Plan(args) => handle_plan(args, global, &ws, now)?,
+                Commands::Score(args) => handle_score(args, global, &ws)?,
+                Commands::Review(args) => handle_review(args, global, &ws, now)?,
+                Commands::Next(args) => handle_next(args, global, &ws, now)?,
+                Commands::Show(args) => handle_show(args, global, &ws)?,
+                Commands::List(args) => handle_list(args, global, &ws)?,
+                Commands::Task(args) => handle_task(args, global, &ws, now)?,
+                Commands::Claim(args) => handle_claim(args, global, &ws, now)?,
+                Commands::Progress(args) => handle_progress(args, global, &ws, now)?,
+                Commands::Renew(args) => handle_renew(args, global, &ws, now)?,
+                Commands::Reap(args) => handle_reap(args, global, &ws, now)?,
+                Commands::Release(args) => handle_release(args, global, &ws, now)?,
+                Commands::Packet(args) => handle_packet(args, global, &ws, now)?,
                 Commands::EvidencePreflight(args) => {
-                    handle_evidence_preflight(args, global, &ws, now)
+                    handle_evidence_preflight(args, global, &ws, now)?
                 }
-                Commands::Submit(args) => handle_submit(args, global, &ws, now),
-                Commands::Verify(args) => handle_verify(args, global, &ws, now),
-                Commands::Apply(args) => handle_apply(*args, global, &ws, now),
-                Commands::Replay => handle_replay(&ws),
-                Commands::Snapshot(args) => handle_snapshot(args, global, &ws, now),
-                Commands::Drift => handle_drift(&ws, now),
-                Commands::Proof(args) => handle_proof(args, global, &ws),
-                Commands::Init(_) | Commands::Keygen(_) | Commands::Hook(_) => Err(
-                    CliError::InvalidInput("unexpected command dispatch".to_owned()),
-                ),
-            }
+                Commands::Submit(args) => handle_submit(args, global, &ws, now)?,
+                Commands::Verify(args) => handle_verify(args, global, &ws, now)?,
+                Commands::Apply(args) => handle_apply(*args, global, &ws, now)?,
+                Commands::Replay => handle_replay(&ws)?,
+                Commands::Snapshot(args) => handle_snapshot(args, global, &ws, now)?,
+                Commands::Drift => handle_drift(&ws, now)?,
+                Commands::Proof(args) => handle_proof(args, global, &ws)?,
+                Commands::Init(_)
+                | Commands::Keygen(_)
+                | Commands::Hook(_)
+                | Commands::GateCheck(_)
+                | Commands::Describe(_)
+                | Commands::Doctor(_) => {
+                    return Err(CliError::InvalidInput(
+                        "unexpected command dispatch".to_owned(),
+                    ));
+                }
+            };
+            Ok(CommandOutput::ok(text, data))
         }
     }
 }
@@ -812,22 +871,6 @@ fn handle_proof_verify(file: &Path, trust_list: &Path) -> Result<(String, Value)
         "file {} is neither a valid AcceptanceProof nor VerifiedProof JSON document",
         file.display()
     )))
-}
-
-fn handle_hook(args: HookArgs, ws: &ResolvedWorkspace) -> Result<(String, Value), CliError> {
-    let start = Instant::now();
-    let initialized = ws.state_dir.join(STATE_DB_FILENAME).is_file();
-    let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let label = args.kind.as_str();
-    let text = format!("hook:{label} ok ({elapsed_us}us)");
-    Ok((
-        text,
-        json!({
-            "hook": label,
-            "state_initialized": initialized,
-            "elapsed_us": elapsed_us,
-        }),
-    ))
 }
 
 fn slugify_project_id(name: &str) -> String {
