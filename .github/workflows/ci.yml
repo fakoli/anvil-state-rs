@@ -8,12 +8,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   check:
-    name: Format, Clippy & Test
+    name: Format, Clippy, Policy Guards & Test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -33,5 +37,81 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Enforce dependency and feature policies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 1. serde_json/preserve_order must never be activated in the core workspace.
+          tree_serde="$(cargo tree --locked --workspace -e features -i serde_json --prefix none)"
+          if printf '%s\n' "$tree_serde" | grep -Fxq 'serde_json feature "preserve_order"'; then
+            echo "ERROR: serde_json/preserve_order is active in the workspace dependency graph:" >&2
+            printf '%s\n' "$tree_serde" >&2
+            exit 1
+          fi
+
+          # 2. Banned/unsound legacy YAML crates must never enter the workspace tree.
+          tree_all="$(cargo tree --locked --workspace --prefix none --format '{p}')"
+          crates_all="$(printf '%s\n' "$tree_all" | awk '{print $1}' | sort -u)"
+          banned_yaml_re='^(serde[-_]yaml|serde[-_]yml|serde[-_]yaml[-_]ng|serde[-_]norway|yaml[-_]serde)$'
+          if printf '%s\n' "$crates_all" | grep -Eq "$banned_yaml_re"; then
+            echo "ERROR: banned YAML crate detected in workspace dependency tree:" >&2
+            printf '%s\n' "$crates_all" | grep -E "$banned_yaml_re" >&2
+            exit 1
+          fi
+
+          # 3. Core offline anvil-cli binary must remain free of HTTP/OAuth stacks (A006).
+          tree_cli="$(cargo tree --locked -p anvil-cli --prefix none --format '{p}')"
+          crates_cli="$(printf '%s\n' "$tree_cli" | awk '{print $1}' | sort -u)"
+          if printf '%s\n' "$crates_cli" | grep -Eq '^(reqwest|oauth2)$'; then
+            echo "ERROR: forbidden network/OAuth crate detected in anvil-cli dependency tree:" >&2
+            printf '%s\n' "$crates_cli" | grep -E '^(reqwest|oauth2)$' >&2
+            exit 1
+          fi
+
+      - name: Validate pyproject.toml maturin metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import tomllib
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+
+          build_sys = pyproject["build-system"]
+          assert build_sys["build-backend"] == "maturin", build_sys
+          assert any(r.startswith("maturin>=") for r in build_sys["requires"]), build_sys
+
+          project = pyproject["project"]
+          ws_version = cargo["workspace"]["package"]["version"]
+          assert project["name"] == "anvil-state-rs", project
+          assert project["version"] == ws_version, (project["version"], ws_version)
+          assert project["dependencies"] == [], project["dependencies"]
+          assert pathlib.Path(project["readme"]).is_file(), project["readme"]
+
+          maturin = pyproject["tool"]["maturin"]
+          assert maturin["bindings"] == "bin", maturin
+          assert maturin["manifest-path"] == "crates/anvil-cli/Cargo.toml", maturin
+          assert maturin["locked"] is True, maturin
+          assert maturin["strip"] is True, maturin
+          assert pathlib.Path(maturin["manifest-path"]).is_file(), maturin["manifest-path"]
+          print(f"Verified pyproject.toml maturin bin metadata (version={ws_version})")
+          PY
+
       - name: Run workspace tests
         run: cargo test --workspace
+
+  audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Run cargo audit
+        run: cargo audit
