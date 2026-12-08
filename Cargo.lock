@@ -80,6 +80,7 @@ dependencies = [
  "anvil-store",
  "chrono",
  "clap",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
