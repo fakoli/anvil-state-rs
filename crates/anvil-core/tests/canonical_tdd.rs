@@ -245,6 +245,72 @@ fn canonical_enforces_depth_node_string_and_byte_limits_including_empty_containe
         canonical_json_bytes(&DupKeyMap),
         Err(CanonicalJsonError::SerializeFailed(_))
     ));
+
+    // Phase-1 fail-fast ByteLimitExceeded: custom Serialize stops on element 1 before allocating
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct GiantStream<'a> {
+        visited: &'a AtomicUsize,
+    }
+    impl Serialize for GiantStream<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq;
+            let mut seq = serializer.serialize_seq(Some(1_000))?;
+            let chunk = "x".repeat(10_000);
+            for _ in 0..1_000 {
+                self.visited.fetch_add(1, Ordering::Relaxed);
+                seq.serialize_element(&chunk)?;
+            }
+            seq.end()
+        }
+    }
+    let visited = AtomicUsize::new(0);
+    let tight_bytes = CanonicalLimits {
+        max_depth: 16,
+        max_nodes: 100_000,
+        max_bytes: 4096,
+        max_string_bytes: 1_000_000,
+    };
+    let err = canonical_json_bytes_with_limits(&GiantStream { visited: &visited }, tight_bytes)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        CanonicalJsonError::ByteLimitExceeded { limit: 4096 }
+    ));
+    assert_eq!(
+        visited.load(Ordering::Relaxed),
+        1,
+        "Phase 1 must fail fast on the first oversized string instead of buffering all 1,000 elements"
+    );
+
+    // Unpaired key in custom SerializeMap MUST fail closed
+    struct UnpairedKeyMap;
+    impl Serialize for UnpairedKeyMap {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut m = serializer.serialize_map(Some(1))?;
+            m.serialize_key("dangling")?;
+            m.end()
+        }
+    }
+    assert!(matches!(
+        canonical_json_bytes(&UnpairedKeyMap),
+        Err(CanonicalJsonError::SerializeFailed(_))
+    ));
+
+    struct DoubleKeyMap;
+    impl Serialize for DoubleKeyMap {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut m = serializer.serialize_map(Some(1))?;
+            m.serialize_key("first")?;
+            m.serialize_key("second")?;
+            m.end()
+        }
+    }
+    assert!(matches!(
+        canonical_json_bytes(&DoubleKeyMap),
+        Err(CanonicalJsonError::SerializeFailed(_))
+    ));
 }
 
 #[test]
