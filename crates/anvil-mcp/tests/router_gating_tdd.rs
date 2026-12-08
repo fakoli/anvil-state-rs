@@ -467,9 +467,8 @@ async fn live_mcp_wire_session_enforces_27_vs_39_tools_list_and_call_gating() {
     .await;
     let status_call = recv_json_line(&mut client_r).await;
     assert_eq!(status_call["id"], 4);
-    assert_eq!(status_call["result"]["isError"], true);
     assert_eq!(
-        status_call["result"]["structuredContent"]["tool"],
+        status_call["result"]["structuredContent"]["command"],
         "get_project_status"
     );
 

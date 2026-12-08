@@ -1,0 +1,2002 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+//! End-to-end TDD test suite for `T014.2`:
+//! - 1:1 CLI-parity MCP tool parameter schemas and `deny_unknown_fields` enforcement,
+//! - Direct delegation to `anvil-core` and `anvil-store` across the full lifecycle,
+//! - `ClaimIdentity` metadata capture (`harness_name`, `session_id`, `session_tag`,
+//!   `worktree_kind`) and conflict diagnostics (`OQ001`),
+//! - Structured advisory evidence-gate pass/fail diagnostics on
+//!   `submit_completion_evidence` and anti-gaming / custody guards (`R006`, `R007`),
+//! - Multi-PRD qualification, human confirmation gates, cycle detection, redaction,
+//!   and symlink fail-closed defenses.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anvil_core::{
+    ActorId, ClaimId, ProofId, ReviewerReceipt, ReviewerReceiptRef, SignerKey, TaskId, Timestamp,
+    TrustList, VerificationOutcome, VerificationRequest, WorktreeKind, load_or_create_signer,
+    verify_task_commands_outcome,
+};
+use anvil_mcp::{AnvilMcpServer, McpServerConfig, TOTAL_TOOL_COUNT, tools::detect_worktree_kind};
+use anvil_store::Store;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+const SAMPLE_PRD_V1: &str = r#"# PRD: MCP Parity Demo
+
+## Summary
+
+Verify 1:1 CLI-parity MCP tool handlers over live JSON-RPC sessions.
+
+## Goals
+
+- Deliver verified state transitions over MCP.
+
+## Non-Goals
+
+- No external network calls.
+
+## Assumptions
+
+### A001: Tests run offline in isolated temp directories.
+
+**Rationale:** Deterministic execution keeps tests fast and hermetic.
+
+**Requirements:** R001
+
+## Open Questions
+
+- OQ001: Should extra diagnostics be included by default?
+
+## Requirements
+
+- R001: All core MCP tools delegate directly to anvil-store and anvil-core.
+
+## Acceptance Criteria
+
+- [NEEDS DECISION] Confirm default pagination limit for compact views.
+- All verification commands pass cleanly.
+
+## Features
+
+### F001: Core Execution
+
+Core execution path for MCP tool handlers.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Implement primary handler
+
+**Feature:** F001
+**Priority:** high
+**Likely files:** src/lib.rs, src/handler.rs
+
+Implement primary MCP handler.
+
+**Acceptance criteria:**
+
+- Handler delegates directly to anvil-store.
+
+**Verification:**
+
+- `echo ok-t001`
+
+**Claims:** t001_ready
+
+**Artifact assertions:**
+
+```yaml
+- artifact: artifacts/t001.json
+  claim: t001_ready
+  assertions:
+    - path: status
+      op: equals
+      value: ready
+```
+
+### T002: Implement follow-up handler
+
+**Feature:** F001
+**Priority:** medium
+**Likely files:** src/followup.rs
+**Dependencies:** T001
+
+Follow-up runs after T001 completes.
+
+**Acceptance criteria:**
+
+- Follow-up runs after T001 completes.
+
+**Verification:**
+
+- `echo ok-t002`
+"#;
+
+const SAMPLE_PRD_FEATURE_X: &str = r#"# PRD: Feature X Partition
+
+## Summary
+
+Secondary PRD to verify multi-PRD task qualification and ambiguity guards.
+
+## Goals
+
+- Support isolated PRD partitions with cross-PRD file locks.
+
+## Non-Goals
+
+- None.
+
+## Assumptions
+
+### A001: Partitions share file locks.
+
+**Rationale:** Cross-PRD file lock safety prevents concurrent edits.
+
+**Requirements:** R001
+
+## Requirements
+
+- R001: Support isolated PRD partitions.
+
+## Acceptance Criteria
+
+- Cross-PRD file locks reject concurrent claims cleanly.
+
+## Features
+
+### F001: Partitioned Work
+
+Feature X work.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Shared file work
+
+**Feature:** F001
+**Priority:** high
+**Likely files:** src/lib.rs
+
+Shared file task for conflict testing.
+
+**Acceptance criteria:**
+
+- Respects cross-PRD file locks.
+
+**Verification:**
+
+- `echo ok-fx-t001`
+"#;
+
+const SAMPLE_PRD_SIMPLE: &str = r#"# PRD: Simple Evidence Gate
+
+## Summary
+
+Exercise evidence gate pass/fail diagnostics.
+
+## Goals
+
+- Verify structured advisory gate verdicts on completion submission.
+
+## Non-Goals
+
+- None.
+
+## Assumptions
+
+### A001: Verification runs offline.
+
+**Rationale:** Offline tests keep evidence gate behavior deterministic.
+
+**Requirements:** R001
+
+## Requirements
+
+- R001: Return structured evidence gate verdicts on submit.
+
+## Acceptance Criteria
+
+- Structured advisory gate diagnostics report exact pass/fail reasons.
+
+## Features
+
+### F001: Evidence Gate
+
+Evidence verification.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Failing and passing evidence
+
+**Feature:** F001
+**Priority:** high
+**Likely files:** src/main.rs
+
+Exercise failing and missing-artifact evidence submissions.
+
+**Acceptance criteria:**
+
+- Verification command passes and artifact assertion passes.
+
+**Verification:**
+
+- `echo verified-t001`
+
+**Claims:** result_ok
+
+**Artifact assertions:**
+
+```yaml
+- artifact: artifacts/result.json
+  claim: result_ok
+  assertions:
+    - path: status
+      op: equals
+      value: ok
+```
+
+### T002: Clean passing evidence
+
+**Feature:** F001
+**Priority:** medium
+**Likely files:** src/other.rs
+
+Exercise passing evidence with valid artifact assertion.
+
+**Acceptance criteria:**
+
+- Verification command passes and artifact assertion passes.
+
+**Verification:**
+
+- `echo verified-t002`
+
+**Claims:** result_ok
+
+**Artifact assertions:**
+
+```yaml
+- artifact: artifacts/result.json
+  claim: result_ok
+  assertions:
+    - path: status
+      op: equals
+      value: ok
+```
+"#;
+
+struct LiveMcpClient {
+    reader: BufReader<DuplexStream>,
+    writer: DuplexStream,
+    next_id: u64,
+    server_task: tokio::task::JoinHandle<Result<(), anvil_mcp::McpServerError>>,
+}
+
+impl LiveMcpClient {
+    async fn spawn(config: McpServerConfig, env: BTreeMap<String, String>) -> Self {
+        let server = AnvilMcpServer::new_with_env(config, move |k| env.get(k).cloned());
+        let (client_to_server_w, client_to_server_r) = tokio::io::duplex(256 * 1024);
+        let (server_to_client_w, server_to_client_r) = tokio::io::duplex(256 * 1024);
+        let server_task = tokio::spawn(async move {
+            server
+                .serve_transport((client_to_server_r, server_to_client_w))
+                .await
+        });
+        let mut client = Self {
+            reader: BufReader::new(server_to_client_r),
+            writer: client_to_server_w,
+            next_id: 1,
+            server_task,
+        };
+        client.initialize().await;
+        client
+    }
+
+    async fn send_line(&mut self, msg: &Value) {
+        let mut line = serde_json::to_string(msg).expect("serialize JSON-RPC message");
+        line.push('\n');
+        self.writer
+            .write_all(line.as_bytes())
+            .await
+            .expect("write JSON-RPC frame");
+        self.writer.flush().await.expect("flush JSON-RPC frame");
+    }
+
+    async fn recv_line(&mut self) -> Value {
+        let mut buf = String::new();
+        let n = self
+            .reader
+            .read_line(&mut buf)
+            .await
+            .expect("read JSON-RPC response");
+        assert!(n > 0, "unexpected EOF reading JSON-RPC response");
+        serde_json::from_str(&buf).expect("parse JSON-RPC response")
+    }
+
+    async fn initialize(&mut self) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send_line(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "mcp-tdd", "version": "0.1.0" }
+            }
+        }))
+        .await;
+        let resp = self.recv_line().await;
+        assert_eq!(resp["id"], id);
+        assert!(resp["result"]["capabilities"]["tools"].is_object());
+        self.send_line(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .await;
+    }
+
+    async fn list_tools(&mut self) -> Vec<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send_line(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .await;
+        let resp = self.recv_line().await;
+        assert_eq!(resp["id"], id);
+        resp["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .clone()
+    }
+
+    async fn call_raw(&mut self, name: &str, arguments: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send_line(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": arguments
+            }
+        }))
+        .await;
+        let resp = self.recv_line().await;
+        assert_eq!(resp["id"], id);
+        resp
+    }
+
+    async fn call_ok(&mut self, name: &str, arguments: Value) -> Value {
+        let resp = self.call_raw(name, arguments).await;
+        assert!(
+            resp.get("error").is_none(),
+            "unexpected JSON-RPC protocol error calling {name}: {resp}"
+        );
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "expected tool {name} to succeed, got: {resp}"
+        );
+        let structured = &resp["result"]["structuredContent"];
+        assert_eq!(structured["ok"], true, "envelope not ok for {name}: {resp}");
+        assert_eq!(structured["command"], name);
+        structured["data"].clone()
+    }
+
+    async fn call_tool_err(&mut self, name: &str, arguments: Value) -> Value {
+        let resp = self.call_raw(name, arguments).await;
+        assert!(
+            resp.get("error").is_none(),
+            "expected structured tool error rather than JSON-RPC error for {name}: {resp}"
+        );
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "expected tool {name} to return isError=true, got: {resp}"
+        );
+        let structured = &resp["result"]["structuredContent"];
+        assert_eq!(
+            structured["ok"], false,
+            "envelope should be ok=false for {name}: {resp}"
+        );
+        assert_eq!(structured["command"], name);
+        structured["error"].clone()
+    }
+
+    async fn shutdown(self) {
+        drop(self.writer);
+        drop(self.reader);
+        self.server_task
+            .await
+            .expect("join MCP server task")
+            .expect("clean MCP server shutdown");
+    }
+}
+
+fn make_repo_and_home() -> (TempDir, PathBuf, PathBuf, BTreeMap<String, String>) {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).expect("create fake home");
+    fs::create_dir_all(repo.join(".git")).expect("create fake primary .git dir");
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_owned(), home.display().to_string());
+    env.insert("ANVIL_MCP_PLANNING".to_owned(), "1".to_owned());
+    (tmp, home, repo, env)
+}
+
+fn write_trust_list_for_signer(path: &Path, signer: &SignerKey) {
+    let content = format!("{}\n", signer.public_key_hex());
+    fs::write(path, content).expect("write trust list");
+}
+
+fn record_independent_verification(
+    state_dir: &Path,
+    working_dir: &Path,
+    task_id: &str,
+    claim_id: &str,
+    verifier_actor: &str,
+    verifier_keys_dir: &Path,
+    verifier_trust_path: &Path,
+) {
+    let store = Store::open(state_dir).expect("open store for verification");
+    let tid = TaskId::new(task_id).expect("valid task id");
+    let cid = ClaimId::new(claim_id).expect("valid claim id");
+    let task = store.get_task(&tid).expect("load task");
+    let recorded_proofs = store
+        .get_submitted_command_proofs(&tid, &cid)
+        .expect("load submitted command proofs");
+    let signer = load_or_create_signer(verifier_keys_dir).expect("load verifier signer");
+    write_trust_list_for_signer(verifier_trust_path, &signer);
+    let trust = TrustList::load_from_path(verifier_trust_path).expect("load verifier trust");
+    let verifier_id = ActorId::new(verifier_actor).expect("valid verifier actor");
+    let now = Timestamp::now();
+
+    let outcome = verify_task_commands_outcome(
+        &VerificationRequest {
+            proof_id: ProofId::new("PRF-ver-tdd00001").expect("valid proof id"),
+            task_id: tid,
+            claim_id: cid,
+            verifier_id: verifier_id.clone(),
+            verified_at: now,
+            cwd: working_dir.to_path_buf(),
+            contract: &task.verification_contract,
+            recorded_proofs: &recorded_proofs,
+            signer: &signer,
+        },
+        &anvil_core::LocalCommandRunner,
+    )
+    .expect("run independent verifier");
+
+    match outcome {
+        VerificationOutcome::Passed { proof } => {
+            store
+                .record_verification(proof, &trust, verifier_id, now)
+                .expect("persist VerifiedProof");
+        }
+        VerificationOutcome::Failed { report } => {
+            panic!("independent verification failed unexpectedly: {report:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
+    let (_tmp, _home, repo, env) = make_repo_and_home();
+    let cfg = McpServerConfig {
+        project_root: Some(repo.clone()),
+        planning_override: Some(true),
+        ..McpServerConfig::default()
+    };
+    let mut client = LiveMcpClient::spawn(cfg, env).await;
+
+    let tools = client.list_tools().await;
+    assert_eq!(tools.len(), TOTAL_TOOL_COUNT);
+
+    let schemas_by_name: BTreeMap<String, Value> = tools
+        .into_iter()
+        .map(|t| {
+            let name = t["name"].as_str().expect("tool name").to_owned();
+            (name, t["inputSchema"].clone())
+        })
+        .collect();
+
+    let expected_params: &[(&str, &[&str])] = &[
+        ("get_project_status", &["cwd", "state_dir", "prd", "full"]),
+        ("get_project_summary", &["cwd", "state_dir", "prd", "full"]),
+        (
+            "list_tasks",
+            &["status", "open", "limit", "cwd", "state_dir", "prd", "full"],
+        ),
+        ("get_task", &["task_id", "cwd", "state_dir", "prd", "full"]),
+        (
+            "get_next_task",
+            &[
+                "max_blast",
+                "max_review_risk",
+                "enable_governor",
+                "cwd",
+                "state_dir",
+                "prd",
+                "actor",
+            ],
+        ),
+        (
+            "claim_task",
+            &[
+                "task_id",
+                "claim_id",
+                "ttl_secs",
+                "max_age_secs",
+                "harness",
+                "session_id",
+                "session_tag",
+                "worktree_kind",
+                "cwd",
+                "state_dir",
+                "prd",
+                "actor",
+            ],
+        ),
+        (
+            "release_task",
+            &["claim_id", "reason", "cwd", "state_dir", "actor"],
+        ),
+        (
+            "renew_claim",
+            &[
+                "claim_id",
+                "ttl_secs",
+                "expected_generation",
+                "session_id",
+                "cwd",
+                "state_dir",
+                "actor",
+            ],
+        ),
+        (
+            "generate_work_packet",
+            &["task_id", "write_to_packets_dir", "cwd", "state_dir", "prd"],
+        ),
+        ("get_attempt_view", &["task_id", "cwd", "state_dir", "prd"]),
+        (
+            "read_evidence_preflight",
+            &["task_id", "cwd", "state_dir", "prd"],
+        ),
+        (
+            "submit_progress",
+            &[
+                "task_id",
+                "claim",
+                "phase",
+                "summary",
+                "files",
+                "expected_generation",
+                "session_id",
+                "attest",
+                "context_sha256",
+                "cwd",
+                "state_dir",
+                "prd",
+                "actor",
+            ],
+        ),
+        (
+            "submit_completion_evidence",
+            &[
+                "task_id",
+                "claim",
+                "commands",
+                "files_changed",
+                "category",
+                "timeout_secs",
+                "cwd",
+                "state_dir",
+                "prd",
+                "actor",
+            ],
+        ),
+        (
+            "update_task_status",
+            &[
+                "task_id",
+                "status",
+                "reason",
+                "resolution",
+                "duplicate_of",
+                "cwd",
+                "state_dir",
+                "prd",
+                "actor",
+            ],
+        ),
+        ("check_conflicts", &["task_id", "cwd", "state_dir", "prd"]),
+        ("get_dependency_graph", &["cwd", "state_dir", "prd", "full"]),
+        (
+            "init_project",
+            &[
+                "name",
+                "project_id",
+                "layout",
+                "enable_delegated_approval",
+                "min_independent_reviews",
+                "cwd",
+                "state_dir",
+                "actor",
+            ],
+        ),
+        (
+            "parse_prd",
+            &["id", "file", "cwd", "state_dir", "prd", "actor"],
+        ),
+        ("assess_prd", &["id", "file", "cwd", "state_dir", "prd"]),
+        (
+            "review_prd",
+            &[
+                "id",
+                "approve",
+                "note",
+                "prds",
+                "all_reviewed",
+                "confirm",
+                "cwd",
+                "state_dir",
+                "prd",
+                "actor",
+            ],
+        ),
+        (
+            "plan_tasks",
+            &["file", "qualify", "cwd", "state_dir", "prd", "actor"],
+        ),
+        (
+            "score_tasks",
+            &[
+                "task_id",
+                "max_blast",
+                "max_review_risk",
+                "cwd",
+                "state_dir",
+                "prd",
+            ],
+        ),
+        (
+            "review_tasks",
+            &["task_ids", "ready", "cwd", "state_dir", "prd", "actor"],
+        ),
+        (
+            "apply_review_decision",
+            &[
+                "task_ids",
+                "task_id",
+                "claim",
+                "reviewer",
+                "decision",
+                "keys_dir",
+                "trust_list",
+                "verifier_trust_list",
+                "rationale",
+                "no_complete",
+                "delegated_policy_id",
+                "receipts_file",
+                "supersede",
+                "cwd",
+                "state_dir",
+                "prd",
+                "actor",
+            ],
+        ),
+        (
+            "edit_dependencies",
+            &["task_id", "add", "remove", "cwd", "state_dir", "prd"],
+        ),
+        ("find_decisions", &["id", "file", "cwd", "state_dir", "prd"]),
+        (
+            "create_bundle",
+            &[
+                "bundle_id",
+                "task_ids",
+                "coordinator",
+                "max_tasks",
+                "max_serial_stages",
+                "max_reviews",
+                "max_rereviews",
+                "required_angles",
+            ],
+        ),
+        (
+            "claim_bundle",
+            &[
+                "bundle_id",
+                "ttl_secs",
+                "harness",
+                "session_id",
+                "session_tag",
+                "worktree_kind",
+            ],
+        ),
+    ];
+
+    for (tool_name, required_keys) in expected_params {
+        let schema = schemas_by_name
+            .get(*tool_name)
+            .unwrap_or_else(|| panic!("missing schema for {tool_name}"));
+        let props = schema["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("tool {tool_name} schema missing properties object"));
+        let actual_keys: BTreeSet<&str> = props.keys().map(String::as_str).collect();
+        for key in *required_keys {
+            assert!(
+                actual_keys.contains(key),
+                "tool `{tool_name}` missing CLI-parity schema parameter `{key}`; actual={actual_keys:?}"
+            );
+        }
+        assert_eq!(
+            schema["additionalProperties"], false,
+            "tool `{tool_name}` must forbid unknown fields in JSON Schema"
+        );
+    }
+
+    // Unknown parameter must be rejected fail-closed at JSON-RPC parameter deserialization.
+    let bad_resp = client
+        .call_raw(
+            "get_project_status",
+            json!({ "cwd": repo.display().to_string(), "bogus_unknown_flag": true }),
+        )
+        .await;
+    assert!(
+        bad_resp.get("error").is_some() || bad_resp["result"]["isError"] == true,
+        "unknown parameter must fail closed, got: {bad_resp}"
+    );
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_end_to_end_mcp_workflow_delegates_directly_to_store_and_core() {
+    let (tmp, _home, repo, mut env) = make_repo_and_home();
+    env.insert("ANVIL_ACTOR".to_owned(), "builder-mcp".to_owned());
+    let cfg = McpServerConfig {
+        project_root: Some(repo.clone()),
+        planning_override: Some(true),
+        ..McpServerConfig::default()
+    };
+    let mut client = LiveMcpClient::spawn(cfg, env).await;
+
+    // 1. init_project (HOME layout default)
+    let init_data = client
+        .call_ok(
+            "init_project",
+            json!({ "name": "MCP Parity Demo", "project_id": "mcp-parity-demo" }),
+        )
+        .await;
+    assert_eq!(init_data["project_id"], "mcp-parity-demo");
+    assert_eq!(init_data["layout"], "home");
+    let state_dir = PathBuf::from(init_data["state_dir"].as_str().expect("state_dir"));
+    let workspace_dir = PathBuf::from(init_data["workspace_dir"].as_str().expect("workspace_dir"));
+    assert!(state_dir.is_dir());
+    assert!(workspace_dir.is_dir());
+
+    // Write PRD into repo root and parse via MCP.
+    let prd_file = repo.join("prd.md");
+    fs::write(&prd_file, SAMPLE_PRD_V1).expect("write prd.md");
+
+    let parse_data = client
+        .call_ok(
+            "parse_prd",
+            json!({ "file": prd_file.display().to_string() }),
+        )
+        .await;
+    assert_eq!(parse_data["action"], "parsed");
+    assert_eq!(parse_data["prd_id"], "PRD-default");
+    assert_eq!(parse_data["revision"], 1);
+    assert_eq!(parse_data["tasks_count"], 2);
+    let managed_prd = PathBuf::from(
+        parse_data["managed_prd_path"]
+            .as_str()
+            .expect("managed_prd_path"),
+    );
+    assert!(managed_prd.is_file());
+
+    // 2. assess_prd & find_decisions
+    let assess = client.call_ok("assess_prd", json!({})).await;
+    assert_eq!(assess["advisory_only"], true);
+    assert!(assess["report"].is_object());
+
+    let decisions = client.call_ok("find_decisions", json!({})).await;
+    assert_eq!(decisions["decision_count"], 2);
+    assert_eq!(decisions["assumptions_count"], 1);
+
+    // 3. review_prd: draft -> reviewed -> approved
+    let rev1 = client
+        .call_ok("review_prd", json!({ "note": "Reviewed offline" }))
+        .await;
+    assert_eq!(rev1["status"], "reviewed");
+
+    let rev2 = client
+        .call_ok(
+            "review_prd",
+            json!({ "approve": true, "note": "Human approved", "actor": "human:lead" }),
+        )
+        .await;
+    assert_eq!(rev2["status"], "approved");
+
+    // 4. plan_tasks, score_tasks, review_tasks (--ready)
+    let planned = client.call_ok("plan_tasks", json!({})).await;
+    assert_eq!(planned["created_count"], 2);
+
+    let scored = client.call_ok("score_tasks", json!({})).await;
+    assert_eq!(scored["count"], 2);
+
+    let reviewed_tasks = client
+        .call_ok("review_tasks", json!({ "ready": true }))
+        .await;
+    assert_eq!(reviewed_tasks["reviewed_count"], 2);
+    assert_eq!(reviewed_tasks["ready_count"], 2);
+
+    // 5. status, summary, list_tasks, dependency graph, get_next_task
+    let status = client.call_ok("get_project_status", json!({})).await;
+    assert_eq!(status["task_total"], 2);
+    assert_eq!(status["task_counts"]["ready"], 2);
+
+    let summary = client.call_ok("get_project_summary", json!({})).await;
+    assert_eq!(summary["prd_count"], 1);
+    assert_eq!(summary["total_tasks"], 2);
+
+    let list = client
+        .call_ok("list_tasks", json!({ "open": true, "status": "ready" }))
+        .await;
+    assert_eq!(list["total"], 2);
+    assert_eq!(list["truncated"], false);
+
+    let graph = client.call_ok("get_dependency_graph", json!({})).await;
+    assert_eq!(graph["node_count"], 2);
+
+    let next = client.call_ok("get_next_task", json!({})).await;
+    assert_eq!(next["offered_task_id"], "T001");
+
+    // 6. claim_task & generate_work_packet(write_to_packets_dir: true)
+    let claimed = client
+        .call_ok(
+            "claim_task",
+            json!({
+                "task_id": "T001",
+                "ttl_secs": 1800,
+                "max_age_secs": 7200
+            }),
+        )
+        .await;
+    let claim_id = claimed["claim"]["claim_id"]
+        .as_str()
+        .expect("claim_id")
+        .to_owned();
+    assert_eq!(claimed["claim"]["generation"], 1);
+
+    let packet = client
+        .call_ok(
+            "generate_work_packet",
+            json!({ "task_id": "T001", "write_to_packets_dir": true }),
+        )
+        .await;
+    assert_eq!(packet["task_id"], "T001");
+    let packet_path = PathBuf::from(packet["written_path"].as_str().expect("written_path"));
+    assert!(packet_path.is_file());
+    assert!(
+        packet["markdown"]
+            .as_str()
+            .expect("markdown")
+            .contains("T001")
+    );
+
+    // 7. submit_progress (files touched) + renew_claim (succeeds, then idempotent no-op)
+    let prog = client
+        .call_ok(
+            "submit_progress",
+            json!({
+                "task_id": "T001",
+                "phase": "implement",
+                "summary": "Implemented handler",
+                "files": ["src/lib.rs"]
+            }),
+        )
+        .await;
+    assert_eq!(prog["attested"], false);
+
+    let renew1 = client
+        .call_ok(
+            "renew_claim",
+            json!({ "claim_id": claim_id, "ttl_secs": 1800, "expected_generation": 1 }),
+        )
+        .await;
+    assert_eq!(renew1["renewed"], true);
+    assert_eq!(renew1["noop"], false);
+
+    let renew_noop = client
+        .call_ok(
+            "renew_claim",
+            json!({ "claim_id": claim_id, "ttl_secs": 1800, "expected_generation": 1 }),
+        )
+        .await;
+    assert_eq!(renew_noop["renewed"], false);
+    assert_eq!(renew_noop["noop"], true);
+
+    // Attestation enables another progress-gated renewal.
+    let attest = client
+        .call_ok(
+            "submit_progress",
+            json!({
+                "task_id": "T001",
+                "phase": "verify",
+                "summary": "Attested checkpoint",
+                "attest": true,
+                "context_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }),
+        )
+        .await;
+    assert_eq!(attest["attested"], true);
+
+    let renew2 = client
+        .call_ok(
+            "renew_claim",
+            json!({ "claim_id": claim_id, "ttl_secs": 1800 }),
+        )
+        .await;
+    assert_eq!(renew2["renewed"], true);
+
+    // 8. Create passing artifact, run preflight, submit completion evidence, check attempt view.
+    fs::create_dir_all(repo.join("artifacts")).expect("create artifacts dir");
+    fs::write(repo.join("artifacts/t001.json"), r#"{"status":"ready"}"#).expect("write artifact");
+
+    let preflight_before = client
+        .call_ok("read_evidence_preflight", json!({ "task_id": "T001" }))
+        .await;
+    assert_eq!(preflight_before["advisory_only"], true);
+    assert!(preflight_before["gate_preview"].is_object());
+
+    let submitted = client
+        .call_ok(
+            "submit_completion_evidence",
+            json!({
+                "task_id": "T001",
+                "commands": ["echo ok-t001"],
+                "files_changed": ["src/lib.rs"]
+            }),
+        )
+        .await;
+    assert_eq!(submitted["status"], "needs_review");
+    assert_eq!(submitted["advisory_only"], true);
+    assert_eq!(submitted["command_results"][0]["exit_code"], 0);
+    assert_eq!(submitted["evidence_gate"]["mode"], "advisory_preview");
+    // Required command and artifact assertion both passed; only independent verification remains.
+    assert_eq!(
+        submitted["evidence_gate"]["completeness"]["proof_missing"],
+        json!(["passing independent VerifiedProof required"])
+    );
+    assert_eq!(
+        submitted["evidence_gate"]["claim_verdict"]["assertion_results"][0]["passed"],
+        true
+    );
+
+    let attempt_view = client
+        .call_ok("get_attempt_view", json!({ "task_id": "T001" }))
+        .await;
+    assert!(attempt_view["attempt_digest"].as_str().is_some());
+    assert_eq!(
+        attempt_view["evidence_attempts"]
+            .as_array()
+            .expect("attempts")
+            .len(),
+        1
+    );
+
+    // 9. Reviewer keys & trust lists: approval MUST fail closed before independent VerifiedProof.
+    let reviewer_keys_dir = tmp.path().join("reviewer-keys");
+    let reviewer_signer = load_or_create_signer(&reviewer_keys_dir).expect("create reviewer key");
+    let reviewer_trust = tmp.path().join("trusted_reviewers.txt");
+    write_trust_list_for_signer(&reviewer_trust, &reviewer_signer);
+
+    let verifier_keys_dir = tmp.path().join("verifier-keys");
+    let verifier_trust = tmp.path().join("trusted_verifiers.txt");
+
+    let apply_before_verify = client
+        .call_tool_err(
+            "apply_review_decision",
+            json!({
+                "task_id": "T001",
+                "reviewer": "human:reviewer",
+                "decision": "approved",
+                "keys_dir": reviewer_keys_dir.display().to_string(),
+                "trust_list": reviewer_trust.display().to_string()
+            }),
+        )
+        .await;
+    assert_eq!(apply_before_verify["code"], "evidence_gate_failed");
+
+    // Record independent VerifiedProof, verify preflight now passes 100%, then apply_review_decision succeeds -> done!
+    record_independent_verification(
+        &state_dir,
+        &repo,
+        "T001",
+        &claim_id,
+        "verifier-bot",
+        &verifier_keys_dir,
+        &verifier_trust,
+    );
+
+    let preflight_verified = client
+        .call_ok("read_evidence_preflight", json!({ "task_id": "T001" }))
+        .await;
+    assert_eq!(preflight_verified["gate_preview"]["passed"], true);
+    assert_eq!(
+        preflight_verified["gate_preview"]["completeness"]["passed"],
+        true
+    );
+    assert_eq!(
+        preflight_verified["gate_preview"]["blocking_reasons"],
+        json!([])
+    );
+
+    let applied = client
+        .call_ok(
+            "apply_review_decision",
+            json!({
+                "task_id": "T001",
+                "reviewer": "human:reviewer",
+                "decision": "approved",
+                "rationale": "All checks verified independently",
+                "keys_dir": reviewer_keys_dir.display().to_string(),
+                "trust_list": reviewer_trust.display().to_string(),
+                "verifier_trust_list": verifier_trust.display().to_string()
+            }),
+        )
+        .await;
+    assert_eq!(applied["decision"], "approved");
+    assert_eq!(applied["task_status"], "done");
+    assert!(applied["completed_event_id"].is_string());
+
+    // Direct Store verification confirms persistence parity and T002 unblocking.
+    let store = Store::open(&state_dir).expect("open store");
+    let t1 = store
+        .get_task(&TaskId::new("T001").expect("T001"))
+        .expect("get T001");
+    assert_eq!(t1.status.to_string(), "done");
+
+    let next_after = client.call_ok("get_next_task", json!({})).await;
+    assert_eq!(next_after["offered_task_id"], "T002");
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfaces_in_conflicts() {
+    let (tmp, home, repo, _) = make_repo_and_home();
+    // Create three worktree layouts sharing the same primary repo:
+    // 1. Primary repo (`repo/.git/` directory)
+    // 2. Linked harness worktree (`linked/.git` file pointing to gitdir without marker)
+    // 3. Anvil-managed worktree (`wt-t001/.git` file AND custom dir with `anvil-managed` marker)
+    let linked_wt = tmp.path().join("harness-checkout");
+    let linked_gitdir = repo.join(".git/worktrees/harness-checkout");
+    fs::create_dir_all(&linked_wt).expect("create linked wt");
+    fs::create_dir_all(&linked_gitdir).expect("create linked gitdir");
+    fs::write(
+        linked_wt.join(".git"),
+        format!("gitdir: {}\n", linked_gitdir.display()),
+    )
+    .expect("write linked .git pointer");
+
+    let anvil_named_wt = tmp.path().join("wt-t001");
+    let anvil_named_gitdir = repo.join(".git/worktrees/wt-t001");
+    fs::create_dir_all(&anvil_named_wt).expect("create wt-t001");
+    fs::create_dir_all(&anvil_named_gitdir).expect("create wt-t001 gitdir");
+    fs::write(
+        anvil_named_wt.join(".git"),
+        format!("gitdir: {}\n", anvil_named_gitdir.display()),
+    )
+    .expect("write wt-t001 .git pointer");
+
+    let marker_wt = tmp.path().join("custom-isolated");
+    let marker_gitdir = repo.join(".git/worktrees/custom-isolated");
+    fs::create_dir_all(&marker_wt).expect("create marker wt");
+    fs::create_dir_all(&marker_gitdir).expect("create marker gitdir");
+    fs::write(marker_gitdir.join("anvil-managed"), "1\n").expect("write anvil-managed marker");
+    fs::write(
+        marker_wt.join(".git"),
+        format!("gitdir: {}\n", marker_gitdir.display()),
+    )
+    .expect("write marker .git pointer");
+
+    assert_eq!(detect_worktree_kind(&repo), WorktreeKind::Primary);
+    assert_eq!(
+        detect_worktree_kind(&linked_wt),
+        WorktreeKind::LinkedHarness
+    );
+    assert_eq!(
+        detect_worktree_kind(&anvil_named_wt),
+        WorktreeKind::AnvilManaged
+    );
+    assert_eq!(detect_worktree_kind(&marker_wt), WorktreeKind::AnvilManaged);
+
+    // Initialize workspace with two PRDs sharing `src/lib.rs` to test cross-PRD file conflict holder metadata.
+    let mut env_claude = BTreeMap::new();
+    env_claude.insert("HOME".to_owned(), home.display().to_string());
+    env_claude.insert(
+        "CLAUDE_CODE_SESSION_ID".to_owned(),
+        "claude-sess-42".to_owned(),
+    );
+    env_claude.insert("ANVIL_SESSION_TAG".to_owned(), "loop-primary".to_owned());
+    env_claude.insert("ANVIL_ACTOR".to_owned(), "agent-claude".to_owned());
+
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(linked_wt.clone()),
+            planning_override: Some(true),
+            ..McpServerConfig::default()
+        },
+        env_claude,
+    )
+    .await;
+
+    let init = client
+        .call_ok("init_project", json!({ "name": "Metadata Demo" }))
+        .await;
+    let state_dir = PathBuf::from(init["state_dir"].as_str().expect("state_dir"));
+
+    let prd1 = repo.join("prd-default.md");
+    let prd2 = repo.join("prd-feature-x.md");
+    fs::write(&prd1, SAMPLE_PRD_V1).expect("write prd1");
+    fs::write(&prd2, SAMPLE_PRD_FEATURE_X).expect("write prd2");
+
+    client
+        .call_ok("parse_prd", json!({ "file": prd1.display().to_string() }))
+        .await;
+    client
+        .call_ok(
+            "parse_prd",
+            json!({ "id": "feature-x", "file": prd2.display().to_string() }),
+        )
+        .await;
+    client
+        .call_ok("review_prd", json!({ "id": "default" }))
+        .await;
+    client
+        .call_ok("review_prd", json!({ "id": "feature-x" }))
+        .await;
+    client
+        .call_ok(
+            "review_prd",
+            json!({ "all_reviewed": true, "confirm": true, "actor": "human:lead" }),
+        )
+        .await;
+    client
+        .call_ok("plan_tasks", json!({ "prd": "default" }))
+        .await;
+    client
+        .call_ok("plan_tasks", json!({ "prd": "feature-x" }))
+        .await;
+    client
+        .call_ok("review_tasks", json!({ "ready": true }))
+        .await;
+
+    // Claim `default:T001` from `linked_wt` with auto-detected Claude Code + session metadata.
+    let claim_auto = client
+        .call_ok(
+            "claim_task",
+            json!({
+                "task_id": "T001",
+                "prd": "default"
+            }),
+        )
+        .await;
+    let claim_obj = &claim_auto["claim"];
+    assert_eq!(claim_obj["harness_name"], "claude-code");
+    assert_eq!(claim_obj["session_id"], "claude-sess-42");
+    assert_eq!(claim_obj["session_tag"], "loop-primary");
+    assert_eq!(claim_obj["worktree_kind"], "linked_harness");
+    let auto_claim_id = claim_obj["claim_id"].as_str().expect("claim_id").to_owned();
+
+    // Verify metadata persisted in Store and exposed via `get_task` and `check_conflicts`.
+    let task_view = client
+        .call_ok("get_task", json!({ "task_id": "T001", "prd": "default" }))
+        .await;
+    assert_eq!(task_view["active_claim"]["harness_name"], "claude-code");
+    assert_eq!(task_view["active_claim"]["session_id"], "claude-sess-42");
+    assert_eq!(task_view["active_claim"]["session_tag"], "loop-primary");
+    assert_eq!(task_view["active_claim"]["worktree_kind"], "linked_harness");
+
+    let conflict_check = client
+        .call_ok("check_conflicts", json!({ "task_id": "feature-x:T001" }))
+        .await;
+    assert_eq!(conflict_check["task_conflicts"]["has_conflicts"], true);
+    assert_eq!(
+        conflict_check["task_conflicts"]["conflicts"][0]["harness_name"],
+        "claude-code"
+    );
+    assert_eq!(
+        conflict_check["task_conflicts"]["conflicts"][0]["session_tag"],
+        "loop-primary"
+    );
+
+    // Competing claim on `feature-x:T001` (same `src/lib.rs`) fails closed with holder metadata.
+    let conflict_err = client
+        .call_tool_err(
+            "claim_task",
+            json!({
+                "task_id": "feature-x:T001",
+                "actor": "agent-codex",
+                "harness": "codex",
+                "session_id": "codex-sess-99",
+                "session_tag": "loop-secondary",
+                "worktree_kind": "anvil_managed"
+            }),
+        )
+        .await;
+    assert_eq!(conflict_err["code"], "file_conflict");
+    assert_eq!(conflict_err["file_path"], "src/lib.rs");
+    assert_eq!(conflict_err["conflicts"][0]["harness_name"], "claude-code");
+    assert_eq!(conflict_err["conflicts"][0]["session_id"], "claude-sess-42");
+    assert_eq!(conflict_err["conflicts"][0]["session_tag"], "loop-primary");
+    assert_eq!(
+        conflict_err["conflicts"][0]["worktree_kind"],
+        "linked_harness"
+    );
+
+    // Release T001, then claim `feature-x:T001` with explicit metadata overrides and verify persistence.
+    client
+        .call_ok(
+            "release_task",
+            json!({ "claim_id": auto_claim_id, "reason": "handoff to codex" }),
+        )
+        .await;
+
+    // Invalid/secret-like explicit harness override fails closed without leaking the secret.
+    let bad_harness_err = client
+        .call_tool_err(
+            "claim_task",
+            json!({
+                "task_id": "feature-x:T001",
+                "actor": "agent-codex",
+                "harness": "ghp_0123456789abcdefghijklmnopqrstuvwxyz"
+            }),
+        )
+        .await;
+    assert_eq!(bad_harness_err["code"], "invalid_input");
+    assert!(
+        !serde_json::to_string(&bad_harness_err)
+            .expect("serialize")
+            .contains("ghp_0123456789abcdefghijklmnopqrstuvwxyz")
+    );
+
+    let claim_override = client
+        .call_ok(
+            "claim_task",
+            json!({
+                "task_id": "feature-x:T001",
+                "actor": "agent-codex",
+                "harness": "agy",
+                "session_id": "agy-sess-99",
+                "session_tag": "loop-secondary",
+                "worktree_kind": "anvil-managed"
+            }),
+        )
+        .await;
+    assert_eq!(claim_override["claim"]["harness_name"], "antigravity");
+    assert_eq!(claim_override["claim"]["session_id"], "agy-sess-99");
+    assert_eq!(claim_override["claim"]["session_tag"], "loop-secondary");
+    assert_eq!(claim_override["claim"]["worktree_kind"], "anvil_managed");
+
+    let cid2 = ClaimId::new(
+        claim_override["claim"]["claim_id"]
+            .as_str()
+            .expect("override claim_id"),
+    )
+    .expect("valid claim_id");
+    let store = Store::open(&state_dir).expect("open store");
+    let persisted = store.get_claim(&cid2).expect("load claim");
+    assert_eq!(persisted.harness_name.as_deref(), Some("antigravity"));
+    assert_eq!(persisted.session_id.as_deref(), Some("agy-sess-99"));
+    assert_eq!(persisted.session_tag.as_deref(), Some("loop-secondary"));
+    assert_eq!(persisted.worktree_kind, Some(WorktreeKind::AnvilManaged));
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn submit_completion_evidence_returns_structured_advisory_gate_verdicts_and_enforces_guards()
+{
+    let (_tmp, _home, repo, mut env) = make_repo_and_home();
+    env.insert("ANVIL_ACTOR".to_owned(), "builder-gate".to_owned());
+
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            planning_override: Some(true),
+            ..McpServerConfig::default()
+        },
+        env,
+    )
+    .await;
+
+    let init = client
+        .call_ok("init_project", json!({ "name": "Gate Demo" }))
+        .await;
+    let state_dir = PathBuf::from(init["state_dir"].as_str().expect("state_dir"));
+    let prd_file = repo.join("prd.md");
+    fs::write(&prd_file, SAMPLE_PRD_SIMPLE).expect("write simple prd");
+
+    client.call_ok("parse_prd", json!({})).await;
+    client.call_ok("review_prd", json!({})).await;
+    client
+        .call_ok(
+            "review_prd",
+            json!({ "approve": true, "actor": "human:lead" }),
+        )
+        .await;
+    client.call_ok("plan_tasks", json!({})).await;
+    client
+        .call_ok("review_tasks", json!({ "ready": true }))
+        .await;
+
+    let claimed = client
+        .call_ok("claim_task", json!({ "task_id": "T001" }))
+        .await;
+    let claim_id = claimed["claim"]["claim_id"]
+        .as_str()
+        .expect("claim_id")
+        .to_owned();
+
+    // Guard 1: Pre-execution custody & status guard (task is `claimed`, NOT `in_progress`,
+    // and non-holder actor MUST NOT execute shell commands).
+    let probe_path = repo.join("should-not-exist.txt");
+    let side_effect_cmd = format!("echo hacked > {}", probe_path.display());
+
+    let wrong_actor_err = client
+        .call_tool_err(
+            "submit_completion_evidence",
+            json!({
+                "task_id": "T001",
+                "actor": "impostor-agent",
+                "commands": [side_effect_cmd]
+            }),
+        )
+        .await;
+    assert_eq!(wrong_actor_err["code"], "invalid_transition");
+    assert!(
+        !probe_path.exists(),
+        "impostor actor must never trigger command execution"
+    );
+
+    let wrong_status_err = client
+        .call_tool_err(
+            "submit_completion_evidence",
+            json!({
+                "task_id": "T001",
+                "commands": [format!("echo hacked > {}", probe_path.display())]
+            }),
+        )
+        .await;
+    assert_eq!(wrong_status_err["code"], "invalid_transition");
+    assert!(
+        !probe_path.exists(),
+        "completion submit before in_progress must never execute commands"
+    );
+
+    // Move T001 to `in_progress`.
+    client
+        .call_ok(
+            "submit_progress",
+            json!({
+                "task_id": "T001",
+                "phase": "code",
+                "summary": "Started work",
+                "files": ["src/main.rs"]
+            }),
+        )
+        .await;
+
+    // Guard 2: Collect-only anti-gaming rejects before running anything.
+    let gaming_err = client
+        .call_tool_err(
+            "submit_completion_evidence",
+            json!({
+                "task_id": "T001",
+                "commands": ["pytest --collect-only"]
+            }),
+        )
+        .await;
+    assert_eq!(gaming_err["code"], "evidence_gate_failed");
+    assert_eq!(gaming_err["details"]["advisory_only"], true);
+    assert_eq!(
+        gaming_err["details"]["rejected_command"],
+        "pytest --collect-only"
+    );
+
+    // Case A: Non-completion `category: "diagnostic"` records lossless attempt, refuses transition,
+    // and returns structured advisory evidence_gate diagnostics.
+    let diag_err = client
+        .call_tool_err(
+            "submit_completion_evidence",
+            json!({
+                "task_id": "T001",
+                "commands": ["echo verified-t001"],
+                "category": "diagnostic"
+            }),
+        )
+        .await;
+    assert_eq!(diag_err["code"], "evidence_gate_failed");
+    assert_eq!(diag_err["details"]["advisory_only"], true);
+    assert_eq!(diag_err["details"]["evidence_gate"]["passed"], false);
+    assert!(
+        !diag_err["details"]["evidence_gate"]["blocking_reasons"]
+            .as_array()
+            .expect("blocking_reasons")
+            .is_empty()
+    );
+    let t1_after_diag = client
+        .call_ok("get_task", json!({ "task_id": "T001" }))
+        .await;
+    assert_eq!(t1_after_diag["task"]["status"], "in_progress");
+    assert_eq!(t1_after_diag["evidence_attempt_count"], 1);
+
+    // Case B: Missing/failing required command fails completion gate with structured advisory diagnostics
+    // and still persists the failing command attempt losslessly.
+    let fail_cmd_err = client
+        .call_tool_err(
+            "submit_completion_evidence",
+            json!({
+                "task_id": "T001",
+                "commands": ["false"]
+            }),
+        )
+        .await;
+    assert_eq!(fail_cmd_err["code"], "evidence_gate_failed");
+    assert_eq!(fail_cmd_err["details"]["advisory_only"], true);
+    assert_eq!(
+        fail_cmd_err["details"]["command_results"][0]["passed"],
+        false
+    );
+    assert_eq!(fail_cmd_err["details"]["evidence_gate"]["passed"], false);
+    assert!(
+        !fail_cmd_err["details"]["evidence_gate"]["blocking_reasons"]
+            .as_array()
+            .expect("blocking_reasons")
+            .is_empty()
+    );
+    let store = Store::open(&state_dir).expect("open store");
+    let attempts = store
+        .list_evidence_attempts(
+            &TaskId::new("T001").expect("T001"),
+            Some(&ClaimId::new(&claim_id).expect("claim_id")),
+        )
+        .expect("list attempts");
+    assert_eq!(
+        attempts.len(),
+        2,
+        "both diagnostic and failed attempts must persist"
+    );
+    assert!(!attempts[1].passed);
+
+    // Case C: Required command passes, but PRD artifact assertion `artifacts/result.json` is missing ->
+    // submits to `needs_review` and returns structured failing assertion diagnostics in response envelope!
+    let submit_missing_artifact = client
+        .call_ok(
+            "submit_completion_evidence",
+            json!({
+                "task_id": "T001",
+                "commands": ["echo verified-t001"],
+                "files_changed": ["src/main.rs"]
+            }),
+        )
+        .await;
+    assert_eq!(submit_missing_artifact["status"], "needs_review");
+    assert_eq!(submit_missing_artifact["advisory_only"], true);
+    assert_eq!(
+        submit_missing_artifact["evidence_gate"]["mode"],
+        "advisory_preview"
+    );
+    assert_eq!(submit_missing_artifact["evidence_gate"]["passed"], false);
+    assert_eq!(
+        submit_missing_artifact["evidence_gate"]["claim_verdict"]["assertion_results"][0]["passed"],
+        false
+    );
+    assert!(
+        !submit_missing_artifact["evidence_gate"]["blocking_reasons"]
+            .as_array()
+            .expect("blocking_reasons")
+            .is_empty()
+    );
+
+    // Case D: Create passing artifact and submit T002 -> structured evidence_gate shows passing
+    // assertion & completeness diagnostics matching `read_evidence_preflight`!
+    fs::create_dir_all(repo.join("artifacts")).expect("create artifacts dir");
+    fs::write(repo.join("artifacts/result.json"), r#"{"status":"ok"}"#).expect("write result.json");
+
+    client
+        .call_ok("claim_task", json!({ "task_id": "T002" }))
+        .await;
+    client
+        .call_ok(
+            "submit_progress",
+            json!({
+                "task_id": "T002",
+                "phase": "code",
+                "summary": "Implemented T002",
+                "files": ["src/other.rs"]
+            }),
+        )
+        .await;
+    let submit_ok = client
+        .call_ok(
+            "submit_completion_evidence",
+            json!({
+                "task_id": "T002",
+                "commands": ["echo verified-t002"],
+                "files_changed": ["src/other.rs"]
+            }),
+        )
+        .await;
+    assert_eq!(submit_ok["status"], "needs_review");
+    assert_eq!(submit_ok["advisory_only"], true);
+    assert_eq!(submit_ok["evidence_gate"]["mode"], "advisory_preview");
+    assert_eq!(
+        submit_ok["evidence_gate"]["completeness"]["proof_missing"],
+        json!(["passing independent VerifiedProof required"])
+    );
+    assert_eq!(
+        submit_ok["evidence_gate"]["claim_verdict"]["assertion_results"][0]["passed"],
+        true
+    );
+
+    let preflight = client
+        .call_ok("read_evidence_preflight", json!({ "task_id": "T002" }))
+        .await;
+    assert_eq!(
+        preflight["gate_preview"]["passed"],
+        submit_ok["evidence_gate"]["passed"]
+    );
+    assert_eq!(
+        preflight["gate_preview"]["claim_verdict"]["assertion_results"],
+        submit_ok["evidence_gate"]["claim_verdict"]["assertion_results"]
+    );
+
+    // Case E: Task without independent-verification requirement -> `submit_completion_evidence`
+    // directly returns `evidence_gate.passed == true` with zero blocking reasons!
+    {
+        let store = Store::open(&state_dir).expect("open store");
+        let t3 = TaskId::new("T003").expect("T003");
+        let prd_id = anvil_core::PrdId::new("PRD-default").expect("PRD-default");
+        let actor = ActorId::new("builder-gate").expect("actor");
+        let now = Timestamp::now();
+        store
+            .create_task(
+                anvil_store::CreateTaskInput {
+                    task_id: t3.clone(),
+                    prd_id,
+                    title: "Self-contained check".to_owned(),
+                    acceptance_criteria: vec!["passes command".to_owned()],
+                    conflict_files: vec!["src/t003.rs".to_owned()],
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: anvil_core::VerificationContract {
+                        required_commands: vec!["echo verified-t003".to_owned()],
+                        require_independent_verification: false,
+                        require_diff_proof: false,
+                        ..anvil_core::VerificationContract::default()
+                    },
+                },
+                actor.clone(),
+                now,
+            )
+            .expect("create T003");
+        store
+            .transition_task(
+                &t3,
+                anvil_core::TaskStatus::Reviewed,
+                None,
+                actor.clone(),
+                now,
+            )
+            .expect("review T003");
+        store
+            .transition_task(&t3, anvil_core::TaskStatus::Ready, None, actor, now)
+            .expect("ready T003");
+    }
+    client
+        .call_ok("claim_task", json!({ "task_id": "T003" }))
+        .await;
+    client
+        .call_ok(
+            "submit_progress",
+            json!({
+                "task_id": "T003",
+                "phase": "code",
+                "summary": "Implemented T003",
+                "files": ["src/t003.rs"]
+            }),
+        )
+        .await;
+    let submit_passed = client
+        .call_ok(
+            "submit_completion_evidence",
+            json!({
+                "task_id": "T003",
+                "commands": ["echo verified-t003"],
+                "files_changed": ["src/t003.rs"]
+            }),
+        )
+        .await;
+    assert_eq!(submit_passed["status"], "needs_review");
+    assert_eq!(submit_passed["advisory_only"], true);
+    assert_eq!(submit_passed["evidence_gate"]["mode"], "advisory_preview");
+    assert_eq!(submit_passed["evidence_gate"]["passed"], true);
+    assert_eq!(
+        submit_passed["evidence_gate"]["completeness"]["passed"],
+        true
+    );
+    assert_eq!(
+        submit_passed["evidence_gate"]["blocking_reasons"],
+        json!([])
+    );
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn security_fail_closed_invariants_multi_prd_delegation_cycles_redaction_and_symlinks() {
+    let (tmp, _home, repo, mut env) = make_repo_and_home();
+    env.insert("ANVIL_ACTOR".to_owned(), "builder-sec".to_owned());
+
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            planning_override: Some(true),
+            ..McpServerConfig::default()
+        },
+        env,
+    )
+    .await;
+
+    // Initialize with delegated multi-review enabled (`min_independent_reviews: 3`).
+    let init = client
+        .call_ok(
+            "init_project",
+            json!({
+                "name": "Security Demo",
+                "enable_delegated_approval": true,
+                "min_independent_reviews": 3
+            }),
+        )
+        .await;
+    let state_dir = PathBuf::from(init["state_dir"].as_str().expect("state_dir"));
+
+    let prd_default = repo.join("prd-default.md");
+    let prd_fx = repo.join("prd-fx.md");
+    fs::write(&prd_default, SAMPLE_PRD_V1).expect("write default prd");
+    fs::write(&prd_fx, SAMPLE_PRD_FEATURE_X).expect("write fx prd");
+
+    client
+        .call_ok(
+            "parse_prd",
+            json!({ "file": prd_default.display().to_string() }),
+        )
+        .await;
+    client
+        .call_ok(
+            "parse_prd",
+            json!({ "id": "feature-x", "file": prd_fx.display().to_string() }),
+        )
+        .await;
+    client
+        .call_ok("review_prd", json!({ "id": "default" }))
+        .await;
+    client
+        .call_ok("review_prd", json!({ "id": "feature-x" }))
+        .await;
+
+    // 1. Bulk PRD approval fails closed without explicit `confirm: true`.
+    let confirm_err = client
+        .call_tool_err("review_prd", json!({ "all_reviewed": true }))
+        .await;
+    assert_eq!(confirm_err["code"], "confirmation_required");
+
+    let bulk_ok = client
+        .call_ok(
+            "review_prd",
+            json!({ "all_reviewed": true, "confirm": true, "actor": "human:lead" }),
+        )
+        .await;
+    assert_eq!(bulk_ok["approved_count"], 2);
+
+    client
+        .call_ok("plan_tasks", json!({ "prd": "default" }))
+        .await;
+    client
+        .call_ok("plan_tasks", json!({ "prd": "feature-x" }))
+        .await;
+    client
+        .call_ok("review_tasks", json!({ "ready": true }))
+        .await;
+
+    // 2. Multi-PRD ambiguity & prefix-vs-prd conflict fail closed.
+    let ambig = client
+        .call_tool_err("get_task", json!({ "task_id": "T001" }))
+        .await;
+    assert_eq!(ambig["code"], "ambiguous_task_id");
+    assert_eq!(ambig["candidates"], json!(["T001", "feature-x:T001"]));
+
+    let conflict_prd = client
+        .call_tool_err(
+            "get_task",
+            json!({ "task_id": "feature-x:T001", "prd": "default" }),
+        )
+        .await;
+    assert_eq!(conflict_prd["code"], "invalid_input");
+
+    // 3. `edit_dependencies` detects and rejects cycles (`T002` depends on `T001`, adding `T001 -> T002`).
+    let cycle_err = client
+        .call_tool_err(
+            "edit_dependencies",
+            json!({ "task_id": "T001", "prd": "default", "add": ["T002"] }),
+        )
+        .await;
+    assert_eq!(cycle_err["code"], "dependency_error");
+
+    // 4. `update_task_status` blocks direct `accepted`/`done`, empty close reason, and self-duplicate.
+    let direct_done = client
+        .call_tool_err(
+            "update_task_status",
+            json!({ "task_id": "feature-x:T001", "status": "done" }),
+        )
+        .await;
+    assert_eq!(direct_done["code"], "invalid_input");
+
+    let self_dup = client
+        .call_tool_err(
+            "update_task_status",
+            json!({
+                "task_id": "feature-x:T001",
+                "status": "closed",
+                "resolution": "duplicate",
+                "duplicate_of": "feature-x:T001",
+                "reason": "self duplicate test"
+            }),
+        )
+        .await;
+    assert_eq!(self_dup["code"], "invalid_input");
+
+    let closed = client
+        .call_ok(
+            "update_task_status",
+            json!({
+                "task_id": "feature-x:T001",
+                "status": "closed",
+                "resolution": "cancelled",
+                "reason": "no longer needed"
+            }),
+        )
+        .await;
+    assert_eq!(closed["status"], "closed");
+
+    // 5. `apply_review_decision` rejects missing `decision` when `supersede: false`,
+    //    and supports delegated 3-angle independent reviewer receipts (`N >= 3`).
+    let missing_decision = client
+        .call_tool_err("apply_review_decision", json!({ "task_id": "T002" }))
+        .await;
+    assert_eq!(missing_decision["code"], "invalid_input");
+
+    // Run T001 to `needs_review` + independent verification, then approve via 3-angle delegated receipts!
+    fs::create_dir_all(repo.join("artifacts")).expect("artifacts dir");
+    fs::write(repo.join("artifacts/t001.json"), r#"{"status":"ready"}"#).expect("t001 artifact");
+
+    let claimed = client
+        .call_ok("claim_task", json!({ "task_id": "T001", "prd": "default" }))
+        .await;
+    let claim_id = claimed["claim"]["claim_id"]
+        .as_str()
+        .expect("claim_id")
+        .to_owned();
+    client
+        .call_ok(
+            "submit_progress",
+            json!({
+                "task_id": "T001",
+                "prd": "default",
+                "phase": "impl",
+                "summary": "done",
+                "files": ["src/lib.rs"]
+            }),
+        )
+        .await;
+    let submitted = client
+        .call_ok(
+            "submit_completion_evidence",
+            json!({
+                "task_id": "T001",
+                "prd": "default",
+                "commands": ["echo ok-t001"],
+                "files_changed": ["src/lib.rs"]
+            }),
+        )
+        .await;
+    let evidence_digest = submitted["evidence_digest"]
+        .as_str()
+        .expect("evidence_digest")
+        .to_owned();
+
+    let verifier_keys = tmp.path().join("ver-keys");
+    let verifier_trust = tmp.path().join("ver-trust.txt");
+    record_independent_verification(
+        &state_dir,
+        &repo,
+        "T001",
+        &claim_id,
+        "verifier-indep",
+        &verifier_keys,
+        &verifier_trust,
+    );
+
+    let rev_keys = tmp.path().join("rev-keys");
+    let rev_signer = load_or_create_signer(&rev_keys).expect("rev signer");
+    let rev_trust = tmp.path().join("rev-trust.txt");
+    write_trust_list_for_signer(&rev_trust, &rev_signer);
+
+    let now = Timestamp::now();
+    let mut receipts = Vec::new();
+    for (idx, (actor_name, angle)) in [
+        ("rev-verifier", "verification"),
+        ("rev-security", "security"),
+        ("rev-design", "design"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let payload = ReviewerReceiptRef {
+            receipt_id: ProofId::new(format!("PRF-rcpt-00{}", idx + 1)).expect("receipt id"),
+            task_id: TaskId::new("T001").expect("T001"),
+            claim_id: ClaimId::new(&claim_id).expect("claim_id"),
+            evidence_digest: evidence_digest.clone(),
+            reviewer_id: ActorId::new(*actor_name).expect("actor"),
+            angle: (*angle).to_owned(),
+            decision: anvil_core::AcceptanceDecision::Approved,
+            reviewed_at: now,
+        };
+        receipts.push(ReviewerReceipt {
+            receipt: payload,
+            notes: Some(format!("Passed {angle} review")),
+        });
+    }
+    let receipts_file = tmp.path().join("receipts.json");
+    fs::write(
+        &receipts_file,
+        serde_json::to_string_pretty(&receipts).expect("serialize receipts"),
+    )
+    .expect("write receipts.json");
+
+    let delegated_ok = client
+        .call_ok(
+            "apply_review_decision",
+            json!({
+                "task_id": "T001",
+                "prd": "default",
+                "reviewer": "campaign-lead",
+                "decision": "approved",
+                "delegated_policy_id": "campaign-001",
+                "receipts_file": receipts_file.display().to_string(),
+                "keys_dir": rev_keys.display().to_string(),
+                "trust_list": rev_trust.display().to_string(),
+                "verifier_trust_list": verifier_trust.display().to_string()
+            }),
+        )
+        .await;
+    assert_eq!(delegated_ok["task_status"], "done");
+
+    // Batch supersede closes T002 cleanly.
+    let superseded = client
+        .call_ok(
+            "apply_review_decision",
+            json!({
+                "task_ids": ["T002"],
+                "supersede": true,
+                "rationale": "Superseded in test"
+            }),
+        )
+        .await;
+    assert_eq!(superseded["closed"].as_array().expect("closed").len(), 1);
+
+    // 6. Secret redaction in error envelopes (synthetic token scrubbed to `[REDACTED]`).
+    let secret_token = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    let secret_err = client
+        .call_tool_err(
+            "get_project_status",
+            json!({ "cwd": format!("/nonexistent/{secret_token}/repo") }),
+        )
+        .await;
+    assert_eq!(secret_err["code"], "invalid_state_root");
+    let serialized_err = serde_json::to_string(&secret_err).expect("serialize err");
+    assert!(
+        !serialized_err.contains(secret_token),
+        "secret token leaked in MCP error envelope: {serialized_err}"
+    );
+    assert!(
+        serialized_err.contains("[REDACTED]"),
+        "expected [REDACTED] placeholder in MCP error envelope: {serialized_err}"
+    );
+
+    // 7. Bundle read tools work cleanly; unwired bundle mutations return structured `not_implemented`.
+    let bundles = client.call_ok("list_bundles", json!({})).await;
+    assert_eq!(bundles["count"], 0);
+    let missing_bundle = client
+        .call_tool_err("get_bundle", json!({ "bundle_id": "B001" }))
+        .await;
+    assert_eq!(missing_bundle["code"], "not_found");
+    let unwired_bundle = client
+        .call_tool_err(
+            "create_bundle",
+            json!({ "bundle_id": "B001", "task_ids": ["T001"] }),
+        )
+        .await;
+    assert_eq!(unwired_bundle["code"], "not_implemented");
+
+    // 8. Symlink fail-closed defenses on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // Symlinked packet target refused by `generate_work_packet(write_to_packets_dir: true)`.
+        let packets_dir = state_dir.join("packets");
+        fs::create_dir_all(&packets_dir).expect("create packets dir");
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, "untouched").expect("write victim");
+        symlink(&victim, packets_dir.join("T001.md")).expect("symlink packet target");
+
+        let pkt_err = client
+            .call_tool_err(
+                "generate_work_packet",
+                json!({
+                    "task_id": "T001",
+                    "prd": "default",
+                    "write_to_packets_dir": true
+                }),
+            )
+            .await;
+        assert_eq!(pkt_err["code"], "invalid_input");
+        assert_eq!(
+            fs::read_to_string(&victim).expect("read victim"),
+            "untouched"
+        );
+
+        // Symlinked PRD source file rejected fail-closed by `parse_prd`.
+        let symlink_prd = tmp.path().join("symlink-prd.md");
+        symlink(&prd_default, &symlink_prd).expect("symlink prd");
+        let prd_err = client
+            .call_tool_err(
+                "parse_prd",
+                json!({ "file": symlink_prd.display().to_string() }),
+            )
+            .await;
+        assert_eq!(prd_err["code"], "io_error");
+
+        // Symlinked `config.yaml` rejected fail-closed during workspace resolution.
+        let fake_cfg_target = tmp.path().join("external-cfg.yaml");
+        fs::write(&fake_cfg_target, "default_lease_secs: 600\n").expect("write external cfg");
+        symlink(&fake_cfg_target, state_dir.join("config.yaml")).expect("symlink config.yaml");
+
+        let cfg_err = client.call_tool_err("get_project_status", json!({})).await;
+        assert_eq!(cfg_err["code"], "invalid_input");
+    }
+
+    client.shutdown().await;
+}
