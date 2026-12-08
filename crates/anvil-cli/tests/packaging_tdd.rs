@@ -22,6 +22,8 @@ const BANNED_YAML_CRATES: &[&str] = &[
     "serde-norway",
     "yaml_serde",
     "yaml-serde",
+    "unsafe_libyaml",
+    "unsafe-libyaml",
 ];
 
 fn repo_root() -> PathBuf {
@@ -415,6 +417,7 @@ fn ci_workflow_enforces_workspace_tests_clippy_and_dependency_policy_guards() {
         "serde_yaml_ng",
         "serde_norway",
         "yaml_serde",
+        "unsafe_libyaml",
     ] {
         let pattern_hyphen = banned.replace('_', "[-_]");
         assert!(
@@ -510,6 +513,7 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         "cargo audit",
         "preserve_order",
         "serde_json",
+        "unsafe[-_]libyaml",
         "pyproject.toml",
         "GITHUB_REF_NAME",
     ] {
@@ -561,6 +565,33 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         wheels_runs.contains("anvil-rs"),
         "wheels job must smoke-test the packaged anvil-rs binary"
     );
+    assert!(
+        wheels_runs.contains("\"$PYTHON_BIN\"") && !wheels_runs.contains("command -v python3"),
+        "wheels smoke test must invoke PYTHON_BIN from actions/setup-python instead of OS python3 stubs"
+    );
+    let wheel_steps = wheels
+        .get("steps")
+        .and_then(Value::as_array)
+        .expect("wheels job must define steps");
+    assert!(
+        wheel_steps.iter().any(|step| {
+            step.get("id").and_then(Value::as_str) == Some("setup-python")
+                && step
+                    .get("uses")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| u.starts_with("actions/setup-python@"))
+        }),
+        "wheels job must set id: setup-python on actions/setup-python"
+    );
+    assert!(
+        wheel_steps.iter().any(|step| {
+            step.get("env")
+                .and_then(|e| e.get("PYTHON_BIN"))
+                .and_then(Value::as_str)
+                == Some("${{ steps.setup-python.outputs.python-path }}")
+        }),
+        "wheels smoke step must bind PYTHON_BIN from steps.setup-python.outputs.python-path"
+    );
 
     // 3. Cross-OS standalone native binaries + signing readiness hooks.
     let binaries = jobs
@@ -601,6 +632,10 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
     assert!(
         binaries_runs.contains("WINDOWS_SIGNING") || binaries_runs.contains("signtool"),
         "binaries job must include Windows Authenticode / Artifact Signing readiness hook"
+    );
+    assert!(
+        binaries_runs.contains("MSYS_NO_PATHCONV=1") && binaries_runs.contains("cygpath -w"),
+        "Windows signtool bash hook must disable MSYS2 path conversion and pass native cygpath -w paths"
     );
     assert!(
         binaries_runs.contains("ANVIL_REQUIRE_SIGNING"),
@@ -674,6 +709,23 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
     assert_eq!(
         gh_perms.get("contents").and_then(Value::as_str),
         Some("write")
+    );
+    let gh_steps = gh_rel
+        .get("steps")
+        .and_then(Value::as_array)
+        .expect("publish-github-release must define steps");
+    assert!(
+        gh_steps.iter().any(|step| {
+            step.get("env")
+                .and_then(|e| e.get("GH_REPO"))
+                .and_then(Value::as_str)
+                == Some("${{ github.repository }}")
+                && step
+                    .get("run")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.contains("gh release create --repo \"$GH_REPO\""))
+        }),
+        "publish-github-release must bind GH_REPO from github.repository and pass --repo \"$GH_REPO\" to gh release create"
     );
 
     // 6. PyPI Trusted Publishing job: strictly tag-gated, environment: pypi, id-token: write only.

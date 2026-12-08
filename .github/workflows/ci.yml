@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -53,7 +55,7 @@ jobs:
           # 2. Banned/unsound legacy YAML crates must never enter the workspace tree.
           tree_all="$(cargo tree --locked --workspace --prefix none --format '{p}')"
           crates_all="$(printf '%s\n' "$tree_all" | awk '{print $1}' | sort -u)"
-          banned_yaml_re='^(serde[-_]yaml|serde[-_]yml|serde[-_]yaml[-_]ng|serde[-_]norway|yaml[-_]serde)$'
+          banned_yaml_re='^(serde[-_]yaml|serde[-_]yml|serde[-_]yaml[-_]ng|serde[-_]norway|yaml[-_]serde|unsafe[-_]libyaml)$'
           if printf '%s\n' "$crates_all" | grep -Eq "$banned_yaml_re"; then
             echo "ERROR: banned YAML crate detected in workspace dependency tree:" >&2
             printf '%s\n' "$crates_all" | grep -E "$banned_yaml_re" >&2
@@ -109,6 +111,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@cargo-audit

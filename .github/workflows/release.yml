@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -57,7 +59,7 @@ jobs:
 
           tree_all="$(cargo tree --locked --workspace --prefix none --format '{p}')"
           crates_all="$(printf '%s\n' "$tree_all" | awk '{print $1}' | sort -u)"
-          banned_yaml_re='^(serde[-_]yaml|serde[-_]yml|serde[-_]yaml[-_]ng|serde[-_]norway|yaml[-_]serde)$'
+          banned_yaml_re='^(serde[-_]yaml|serde[-_]yml|serde[-_]yaml[-_]ng|serde[-_]norway|yaml[-_]serde|unsafe[-_]libyaml)$'
           if printf '%s\n' "$crates_all" | grep -Eq "$banned_yaml_re"; then
             echo "ERROR: banned YAML crate detected in workspace dependency tree:" >&2
             printf '%s\n' "$crates_all" | grep -E "$banned_yaml_re" >&2
@@ -143,6 +145,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -160,6 +164,7 @@ jobs:
           manylinux: ${{ matrix.manylinux }}
 
       - name: Set up Python for wheel smoke test
+        id: setup-python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -168,13 +173,10 @@ jobs:
         shell: bash
         env:
           NATIVE_SMOKE: ${{ matrix.native_smoke }}
+          PYTHON_BIN: ${{ steps.setup-python.outputs.python-path }}
         run: |
           set -euo pipefail
-          PY_BIN="python3"
-          if ! command -v "$PY_BIN" >/dev/null 2>&1; then
-            PY_BIN="python"
-          fi
-          "$PY_BIN" - <<'PY'
+          "$PYTHON_BIN" - <<'PY'
           import os
           import pathlib
           import subprocess
@@ -262,6 +264,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -322,6 +326,7 @@ jobs:
             exit 1
           fi
 
+          umask 077
           WORK_DIR="$(mktemp -d)"
           KEYCHAIN_PATH="$WORK_DIR/signing.keychain-db"
           KEYCHAIN_PASS="$(openssl rand -hex 24)"
@@ -397,6 +402,7 @@ jobs:
               echo "ERROR: partial Windows PFX signing configuration detected; aborting fail-closed." >&2
               exit 1
             fi
+            umask 077
             WORK_DIR="$(mktemp -d)"
             trap 'rm -rf "$WORK_DIR"' EXIT
             printf '%s' "$WINDOWS_CERT_PFX_B64" | base64 --decode > "$WORK_DIR/codesign.pfx"
@@ -405,8 +411,10 @@ jobs:
               echo "ERROR: signtool.exe not found on runner; aborting fail-closed." >&2
               exit 1
             fi
-            "$SIGNTOOL" sign /fd SHA256 /f "$WORK_DIR/codesign.pfx" /p "$WINDOWS_CERT_PASSWORD" /tr https://timestamp.digicert.com /td SHA256 "$BIN_PATH"
-            "$SIGNTOOL" verify /pa "$BIN_PATH"
+            PFX_WIN="$(cygpath -w "$WORK_DIR/codesign.pfx")"
+            BIN_WIN="$(cygpath -w "$BIN_PATH")"
+            MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*" "$SIGNTOOL" sign /fd SHA256 /f "$PFX_WIN" /p "$WINDOWS_CERT_PASSWORD" /tr https://timestamp.digicert.com /td SHA256 "$BIN_WIN"
+            MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*" "$SIGNTOOL" verify /pa "$BIN_WIN"
           elif [ "$has_azure" -eq 1 ]; then
             if [ -z "$WINDOWS_SIGNING_ENDPOINT" ] || [ -z "$WINDOWS_SIGNING_ACCOUNT" ] || [ -z "$WINDOWS_SIGNING_CERT_PROFILE" ]; then
               echo "ERROR: partial Windows Artifact Signing configuration detected; aborting fail-closed." >&2
@@ -525,10 +533,11 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          gh release create --verify-tag --generate-notes -- "$GITHUB_REF_NAME" release-assets/*
+          gh release create --repo "$GH_REPO" --verify-tag --generate-notes -- "$GITHUB_REF_NAME" release-assets/*
 
   publish-pypi:
     name: Publish Binary Wheels to PyPI (OIDC Trusted Publishing)
