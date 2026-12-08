@@ -2692,3 +2692,433 @@ proptest! {
         prop_assert!(closure_immutable);
     }
 }
+
+// ============================================================================
+// 8. T003 — Ed25519 PKCS#8 PEM Key Custody, Strict Signing & Fail-Closed Trust
+// ============================================================================
+
+/// Add Ed25519 subgroup order `L` to the little-endian 32-byte scalar `S` (producing
+/// a non-canonical malleable signature `(R, S + L)` that lax verifiers accept if they
+/// reduce `S mod L`, but `verify_strict` MUST reject).
+fn make_malleable_signature_hex(valid_sig_hex: &str) -> String {
+    // Ed25519 basepoint order L = 2^252 + 27742317777372353535851937790883648493 (little-endian)
+    const ORDER_L: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
+        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x10,
+    ];
+    let mut sig = hex::decode(valid_sig_hex).unwrap();
+    assert_eq!(sig.len(), 64);
+    let mut carry: u16 = 0;
+    for (s_byte, &l_byte) in sig[32..64].iter_mut().zip(&ORDER_L) {
+        let sum = u16::from(*s_byte) + u16::from(l_byte) + carry;
+        *s_byte = (sum & 0xff) as u8;
+        carry = sum >> 8;
+    }
+    assert_eq!(carry, 0, "S < L < 2^253 so S + L never overflows 256 bits");
+    hex::encode(sig)
+}
+
+#[test]
+fn signing_zeroize_on_drop_debug_redaction_and_pkcs8_pem_roundtrip() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<SignerKey>();
+
+    let signer = SignerKey::generate().unwrap();
+    let pem = signer.to_pkcs8_pem().unwrap();
+    assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
+    assert!(pem.contains("-----END PRIVATE KEY-----"));
+
+    let reloaded = SignerKey::from_pkcs8_pem(&pem).unwrap();
+    assert_eq!(reloaded.public_key_hex(), signer.public_key_hex());
+    assert_eq!(reloaded.verifying_key_bytes(), signer.verifying_key_bytes());
+    assert_eq!(reloaded.signer_id(), signer.signer_id());
+    assert_eq!(reloaded.public_key_hex().len(), 64);
+    assert_eq!(reloaded.signer_id().len(), 16);
+
+    // Deterministic Ed25519 signature matches across PEM reload
+    let msg = b"canonical-payload-roundtrip";
+    assert_eq!(reloaded.sign_bytes(msg), signer.sign_bytes(msg));
+
+    // Debug output must never leak PEM or private key bytes
+    let debug = format!("{signer:?}");
+    assert!(!debug.contains("PRIVATE KEY"));
+    assert!(debug.contains(&signer.signer_id()));
+    assert!(debug.contains(&signer.public_key_hex()));
+
+    // Corrupt PEM fails cleanly
+    assert!(SignerKey::from_pkcs8_pem("not a pem key").is_err());
+    assert!(SignerKey::from_pkcs8_pem("").is_err());
+}
+
+#[test]
+fn signing_key_custody_0600_symlink_guard_concurrent_race_and_bounds() {
+    let base = tempfile::tempdir().unwrap();
+    let keys_dir = base.path().join("nested").join("keys");
+
+    // 1. Fresh creation creates private 0700 directory and 0600 PKCS#8 PEM with no leftover temp files
+    let signer = load_or_create_signer(&keys_dir).unwrap();
+    let key_path = keys_dir.join(PRIVATE_KEY_FILENAME);
+    assert!(key_path.is_file());
+
+    let entries: Vec<String> = std::fs::read_dir(&keys_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec![PRIVATE_KEY_FILENAME.to_owned()]);
+
+    // Read-only `SignerKey::load_from_path` loads the exact same keypair
+    let loaded = SignerKey::load_from_path(&key_path).unwrap();
+    assert_eq!(loaded.public_key_hex(), signer.public_key_hex());
+    assert_eq!(loaded.signer_id(), signer.signer_id());
+
+    // Missing file returns NotFound on read-only load
+    assert!(SignerKey::load_from_path(&keys_dir.join("missing.pem")).is_err());
+
+    // 2. Concurrent 8-thread `load_or_create_signer` race on a brand-new directory
+    let race_dir = base.path().join("race-keys");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let dir_clone = race_dir.clone();
+        let b = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            let k = load_or_create_signer(&dir_clone).unwrap();
+            (k.public_key_hex(), k.signer_id())
+        }));
+    }
+    let results: Vec<(String, String)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for pair in &results[1..] {
+        assert_eq!(
+            pair, &results[0],
+            "all concurrent threads must converge on one key"
+        );
+    }
+    let race_entries: Vec<String> = std::fs::read_dir(&race_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        race_entries,
+        vec![PRIVATE_KEY_FILENAME.to_owned()],
+        "no temporary staging files may remain after concurrent key creation"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Fresh directory is 0700 and key file is 0600
+        let dir_mode = std::fs::metadata(&keys_dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(dir_mode, 0o700);
+        let key_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(key_mode, 0o600);
+
+        // Read-only 0400 key is accepted
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            load_or_create_signer(&keys_dir).unwrap().public_key_hex(),
+            signer.public_key_hex()
+        );
+
+        // Unsafe modes (group/other accessible, exec bit) MUST fail closed
+        for bad_mode in [0o644, 0o640, 0o604, 0o660, 0o700] {
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(
+                matches!(
+                    load_or_create_signer(&keys_dir),
+                    Err(anvil_core::SigningError::UnsafeKeyFile { .. })
+                ),
+                "mode {bad_mode:04o} must fail closed"
+            );
+        }
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Dangling symlink at ed25519.pem MUST be refused without creating the target
+        let dangling_dir = base.path().join("dangling-keys");
+        std::fs::create_dir_all(&dangling_dir).unwrap();
+        let victim_target = base.path().join("should-never-exist.pem");
+        std::os::unix::fs::symlink(&victim_target, dangling_dir.join(PRIVATE_KEY_FILENAME))
+            .unwrap();
+        assert!(matches!(
+            load_or_create_signer(&dangling_dir),
+            Err(anvil_core::SigningError::UnsafeKeyFile { .. })
+        ));
+        assert!(
+            !victim_target.exists(),
+            "dangling symlink target must never be created"
+        );
+
+        // Symlink at keys_dir itself MUST be refused
+        let real_dir = base.path().join("real-target-dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let sym_keys_dir = base.path().join("sym-keys-dir");
+        std::os::unix::fs::symlink(&real_dir, &sym_keys_dir).unwrap();
+        assert!(matches!(
+            load_or_create_signer(&sym_keys_dir),
+            Err(anvil_core::SigningError::UnsafeKeyFile { .. })
+        ));
+
+        // World-writable keys_dir (0777) MUST be refused
+        let writable_dir = base.path().join("writable-dir");
+        std::fs::create_dir_all(&writable_dir).unwrap();
+        std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            load_or_create_signer(&writable_dir),
+            Err(anvil_core::SigningError::UnsafeKeyFile { .. })
+        ));
+
+        // Oversized key file (> MAX_KEY_FILE_BYTES) MUST fail closed
+        let huge_dir = base.path().join("huge-key-dir");
+        std::fs::create_dir_all(&huge_dir).unwrap();
+        std::fs::set_permissions(&huge_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let huge_path = huge_dir.join(PRIVATE_KEY_FILENAME);
+        std::fs::write(
+            &huge_path,
+            vec![b'A'; anvil_core::signing::MAX_KEY_FILE_BYTES + 128],
+        )
+        .unwrap();
+        std::fs::set_permissions(&huge_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            load_or_create_signer(&huge_dir),
+            Err(anvil_core::SigningError::UnsafeKeyFile { .. })
+        ));
+
+        // FIFO at ed25519.pem MUST fail immediately via O_NONBLOCK without hanging
+        let fifo_dir = base.path().join("fifo-key-dir");
+        std::fs::create_dir_all(&fifo_dir).unwrap();
+        std::fs::set_permissions(&fifo_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fifo_key = fifo_dir.join(PRIVATE_KEY_FILENAME);
+        let mk = std::process::Command::new("mkfifo").arg(&fifo_key).status();
+        if mk.is_ok_and(|s| s.success()) {
+            std::fs::set_permissions(&fifo_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let start = std::time::Instant::now();
+            assert!(matches!(
+                load_or_create_signer(&fifo_dir),
+                Err(anvil_core::SigningError::UnsafeKeyFile { .. })
+            ));
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
+    }
+}
+
+#[test]
+fn signing_rejects_malleable_small_order_tampered_and_non_canonical_signatures() {
+    let signer = SignerKey::generate().unwrap();
+    let other_signer = SignerKey::generate().unwrap();
+    let trust = TrustList::from_entries([signer.public_key_hex()]);
+    let msg = b"anvil.v2.detached\0{\"task\":\"T003\"}";
+
+    // Valid detached signature verifies offline with ONLY public key hex + bytes
+    let pub_hex = signer.public_key_hex();
+    let valid_sig = signer.sign_bytes(msg);
+    assert!(verify_bytes(&pub_hex, msg, &valid_sig));
+
+    // 1. Non-canonical malleable signature (S' = S + L) MUST be rejected by verify_strict!
+    let malleable_sig = make_malleable_signature_hex(&valid_sig);
+    assert_ne!(malleable_sig, valid_sig);
+    assert!(
+        !verify_bytes(&pub_hex, msg, &malleable_sig),
+        "malleable signature (S + L) must fail verify_strict"
+    );
+
+    // 2. Single-bit flip in signature MUST fail
+    let mut flipped_bytes = hex::decode(&valid_sig).unwrap();
+    flipped_bytes[0] ^= 0x01;
+    assert!(!verify_bytes(&pub_hex, msg, &hex::encode(flipped_bytes)));
+
+    // 3. Small-order / weak Ed25519 identity point (A = identity, R = identity, S = 0) MUST fail!
+    let mut identity_point = [0u8; 32];
+    identity_point[0] = 1; // compressed Edwards identity point (0, 1)
+    let identity_pub_hex = hex::encode(identity_point);
+    let mut small_order_sig = [0u8; 64];
+    small_order_sig[0] = 1; // R = identity, S = 0
+    let small_order_sig_hex = hex::encode(small_order_sig);
+    assert!(
+        !verify_bytes(&identity_pub_hex, msg, &small_order_sig_hex),
+        "small-order identity point forgery must be rejected by verify_strict"
+    );
+    // TrustList MUST ALSO refuse to admit small-order weak public keys
+    let weak_trust = TrustList::from_entries([identity_pub_hex.as_str()]);
+    assert!(weak_trust.is_empty());
+    assert!(!weak_trust.is_trusted(&identity_pub_hex));
+
+    // 4. Whitespace-padded hex fails closed
+    assert!(!verify_bytes(&format!(" {pub_hex} "), msg, &valid_sig));
+    assert!(!verify_bytes(&pub_hex, msg, &format!(" {valid_sig} ")));
+
+    // 5. Sign AcceptanceProof & VerifiedProof, serialize off-host, drop signer, verify all 4 checks
+    let mut acc = AcceptanceProof {
+        id: ProofId::new("PRF-acc-t003").unwrap(),
+        project_id: ProjectId::new("anvil-state-rs").unwrap(),
+        prd_id: PrdId::new("PRD-001").unwrap(),
+        task_id: TaskId::new("T003").unwrap(),
+        claim_id: ClaimId::new("CLM-0003").unwrap(),
+        decision: AcceptanceDecision::Approved,
+        reviewer_id: ActorId::new("human:reviewer").unwrap(),
+        accepted_at: sample_ts(),
+        evidence_digest: make_passing_evidence().digest().unwrap(),
+        verified_proof_id: Some(ProofId::new("PRF-ver-t003").unwrap()),
+        rationale: Some("Offline Ed25519 check".to_owned()),
+        algorithm: String::new(),
+        public_key: String::new(),
+        signer_id: String::new(),
+        signature: String::new(),
+    };
+    sign_acceptance_proof(&signer, &mut acc).unwrap();
+
+    let mut vp = anvil_core::VerifiedProof {
+        id: ProofId::new("PRF-ver-t003").unwrap(),
+        task_id: TaskId::new("T003").unwrap(),
+        claim_id: ClaimId::new("CLM-0003").unwrap(),
+        verifier_id: ActorId::new("agent:verifier").unwrap(),
+        verified_at: sample_ts(),
+        results: vec![anvil_core::VerifiedCommandResult {
+            command: "cargo test -p anvil-core signing".to_owned(),
+            expected_exit_code: 0,
+            actual_exit_code: 0,
+            stdout_sha256: sha256_hex(b"ok"),
+            stderr_sha256: sha256_hex(b""),
+            output_sha256: sha256_hex(b"ok"),
+            duration_ms: 10,
+            timed_out: false,
+            truncated: false,
+            passed: true,
+        }],
+        all_passed: true,
+        algorithm: String::new(),
+        public_key: String::new(),
+        signer_id: String::new(),
+        signature: String::new(),
+    };
+    anvil_core::sign_verified_proof(&signer, &mut vp).unwrap();
+
+    let acc_json = serde_json::to_string(&acc).unwrap();
+    let vp_json = serde_json::to_string(&vp).unwrap();
+    let signer_fp = signer.signer_id();
+    drop(signer); // Off-host verification: private key no longer exists in memory!
+
+    let offhost_acc: AcceptanceProof = serde_json::from_str(&acc_json).unwrap();
+    let offhost_vp: anvil_core::VerifiedProof = serde_json::from_str(&vp_json).unwrap();
+    let fp_trust = TrustList::from_entries([signer_fp.as_str()]);
+    assert!(verify_acceptance(&offhost_acc, &trust).is_ok());
+    assert!(verify_acceptance(&offhost_acc, &fp_trust).is_ok());
+    assert!(verify_verified_proof(&offhost_vp, &trust).is_ok());
+    assert!(verify_verified_proof(&offhost_vp, &fp_trust).is_ok());
+
+    // Malleable signature (S + L) on BOTH AcceptanceProof and VerifiedProof fails closed
+    let mut mal_acc = offhost_acc.clone();
+    mal_acc.signature = make_malleable_signature_hex(&mal_acc.signature);
+    assert!(verify_acceptance(&mal_acc, &trust).is_err());
+
+    let mut mal_vp = offhost_vp.clone();
+    mal_vp.signature = make_malleable_signature_hex(&mal_vp.signature);
+    assert!(verify_verified_proof(&mal_vp, &trust).is_err());
+
+    // Mismatched signer_id fails closed
+    let mut bad_id = offhost_acc.clone();
+    bad_id.signer_id = other_signer.signer_id();
+    assert!(verify_acceptance(&bad_id, &trust).is_err());
+
+    // Uppercase non-canonical signature/public_key/signer_id fails closed
+    let mut upper_sig = offhost_acc.clone();
+    upper_sig.signature = upper_sig.signature.to_ascii_uppercase();
+    assert!(verify_acceptance(&upper_sig, &trust).is_err());
+
+    let mut upper_id = offhost_acc.clone();
+    upper_id.signer_id = upper_id.signer_id.to_ascii_uppercase();
+    assert!(verify_acceptance(&upper_id, &trust).is_err());
+
+    // Wrong algorithm fails closed
+    let mut bad_alg = offhost_acc.clone();
+    bad_alg.algorithm = "ed448".to_owned();
+    assert!(verify_acceptance(&bad_alg, &trust).is_err());
+
+    // Unsigned proof fails closed
+    let mut unsigned = offhost_acc.clone();
+    unsigned.signature.clear();
+    assert!(verify_acceptance(&unsigned, &trust).is_err());
+
+    // Untrusted key (valid signature by unknown signer) fails closed
+    let mut untrusted_acc = offhost_acc.clone();
+    sign_acceptance_proof(&other_signer, &mut untrusted_acc).unwrap();
+    assert!(verify_acceptance(&untrusted_acc, &trust).is_err());
+    assert!(verify_acceptance(&untrusted_acc, &TrustList::empty()).is_err());
+}
+
+#[test]
+fn signing_trust_list_fail_closed_parsing_bounded_reads_and_fingerprint_separation() {
+    let dir = tempfile::tempdir().unwrap();
+    let signer_a = SignerKey::generate().unwrap();
+    let signer_b = SignerKey::generate().unwrap();
+    let signer_c = SignerKey::generate().unwrap();
+
+    // Missing trust list file yields empty (fail-closed) TrustList
+    let missing_trust = TrustList::load_from_path(&dir.path().join("no-such-trust.txt")).unwrap();
+    assert!(missing_trust.is_empty());
+    assert!(!missing_trust.is_trusted(&signer_a.public_key_hex()));
+
+    // TrustList::parse handles comments, inline comments, uppercase hex, labels, and ignores garbage
+    let content = format!(
+        "# trusted reviewers\n\
+         \n\
+         {} primary-reviewer\n\
+         {}#inline-comment\n\
+         not-a-valid-key-or-fingerprint\n\
+         deadbeef\n",
+        signer_a.public_key_hex().to_ascii_uppercase(),
+        signer_b.signer_id().to_ascii_uppercase(),
+    );
+    let trust_path = dir.path().join("trusted_keys.txt");
+    std::fs::write(&trust_path, content).unwrap();
+    let trust = TrustList::load_from_path(&trust_path).unwrap();
+    assert_eq!(trust.len(), 2);
+    assert!(trust.is_trusted(&signer_a.public_key_hex()));
+    assert!(trust.is_trusted(&signer_b.public_key_hex()));
+    assert!(!trust.is_trusted(&signer_c.public_key_hex()));
+
+    // CRITICAL: Passing a 16-hex fingerprint AS `public_key_hex` MUST return false!
+    assert!(
+        !trust.is_trusted(&signer_b.signer_id()),
+        "a 16-hex fingerprint must never pass as a full public key"
+    );
+
+    // Directory, oversized trust file, and invalid UTF-8 fail closed
+    assert!(matches!(
+        TrustList::load_from_path(dir.path()),
+        Err(anvil_core::SigningError::UnsafeKeyFile { .. })
+    ));
+    let huge_trust = dir.path().join("huge_trust.txt");
+    std::fs::write(
+        &huge_trust,
+        vec![b'#'; anvil_core::signing::MAX_TRUST_LIST_BYTES + 64],
+    )
+    .unwrap();
+    assert!(matches!(
+        TrustList::load_from_path(&huge_trust),
+        Err(anvil_core::SigningError::UnsafeKeyFile { .. })
+    ));
+    let bad_utf8_trust = dir.path().join("bad_utf8.txt");
+    std::fs::write(&bad_utf8_trust, [0xff, 0xfe, 0x00]).unwrap();
+    assert!(matches!(
+        TrustList::load_from_path(&bad_utf8_trust),
+        Err(anvil_core::SigningError::UnsafeKeyFile { .. })
+    ));
+
+    #[cfg(unix)]
+    {
+        let fifo_trust = dir.path().join("fifo_trust.txt");
+        let mk = std::process::Command::new("mkfifo")
+            .arg(&fifo_trust)
+            .status();
+        if mk.is_ok_and(|s| s.success()) {
+            let start = std::time::Instant::now();
+            assert!(matches!(
+                TrustList::load_from_path(&fifo_trust),
+                Err(anvil_core::SigningError::UnsafeKeyFile { .. })
+            ));
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
+    }
+}
