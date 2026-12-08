@@ -10,6 +10,8 @@ pub mod config;
 pub mod error;
 pub mod ids;
 pub mod models;
+pub mod prd_parser;
+pub mod readiness;
 pub mod redact;
 pub mod signing;
 pub mod time;
@@ -50,6 +52,18 @@ pub use models::{
     PrdStatusChangedData, ProjectInitializedData, ProofKind, TaskClaimedData, TaskCompletedData,
     TaskCreatedData, TaskReviewedData, TaskStatus, TaskStatusChangedData, VerificationContract,
     VerificationRecordedData, VerifiedCommandResult, VerifiedProof,
+};
+pub use prd_parser::{
+    ArtifactAssertion, ArtifactFormat, AssertionValue, DOMAIN_PRD_MATERIAL,
+    MAX_ASSERTIONS_YAML_BYTES, MAX_ASSUMPTION_RATIONALE_CHARS, MAX_ASSUMPTION_REQUIREMENTS,
+    MAX_ASSUMPTION_STATEMENT_CHARS, MAX_ASSUMPTIONS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_DIAGNOSTICS,
+    MAX_PRD_BYTES, MAX_TITLE_BYTES, PRD_MATERIAL_TITLE_SENTINEL, ParsedAssumption, ParsedFeature,
+    ParsedPrd, ParsedRelease, ParsedRequirement, ParsedTask, PrdErrorCode, PrdParseDiagnostic,
+    PrdParseError, Predicate, PredicateOp, TaskClaimKind, TaskClaimSpec, TaskPriority, TaskType,
+    compute_material_sha256, parse_prd,
+};
+pub use readiness::{
+    ReadinessFinding, ReadinessReport, ReadinessSeverity, assess_behavioral_readiness,
 };
 pub use redact::{
     DEFAULT_REDACT_MAX_DEPTH, MAX_SECRET_VALUE_BYTES, MAX_USERINFO_BYTES, REDACTED,

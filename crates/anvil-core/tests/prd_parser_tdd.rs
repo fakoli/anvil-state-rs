@@ -1,0 +1,1111 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use anvil_core::{
+    ArtifactFormat, AssertionValue, MAX_ASSUMPTIONS, MAX_TITLE_BYTES, PrdErrorCode, PredicateOp,
+    ReadinessSeverity, TaskClaimKind, TaskId, TaskPriority, TaskType, assess_behavioral_readiness,
+    canonical_json_bytes, compute_material_sha256, parse_prd,
+};
+use proptest::prelude::*;
+
+fn valid_prd_template(title: &str) -> String {
+    format!(
+        r#"<!-- Top-level comment ignored by parser -->
+> # Fake Quoted Heading Should Be Ignored
+
+```markdown
+# Fake Fenced H1 Should Be Ignored
+## Fake Section
+```
+
+# Project: {title}
+
+## Summary
+
+An operator CLI that validates project specifications and reports deterministic diagnostics to engineering teams.
+**Release:** v2.0.0 (tag: v2.0)
+
+## Goals
+
+- Allow operators to validate PRD documents offline and return exit code 0 on valid specs.
+- Reject malformed requirement IDs and report bounded diagnostics with exact line numbers.
+
+## Non-Goals
+
+- Network-dependent LLM generation during offline parsing.
+
+## Requirements
+
+- R001: The operator can parse a CommonMark PRD offline and receive deterministic requirement records.
+- R002: Invalid or suffixed requirement IDs are rejected with an error before mutating state.
+- R003: Title-only H1 edits preserve the canonical material digest for approved PRDs.
+- R004: Task evidence contracts validate claims and bounded YAML artifact assertions.
+
+## Acceptance Criteria
+
+- Running offline parsing on a valid PRD returns parsed sections and exits 0.
+- Running offline parsing on a missing required section fails with an error naming the section.
+
+## Risks
+
+- Malformed YAML assertion blocks could cause excessive nesting without strict parser budgets.
+
+## Open Questions
+
+- Should future versions support custom section extensions?
+
+## Decisions
+
+- D001: Use pure-Rust CommonMark and bounded YAML 1.2 parsing offline.
+
+## Assumptions
+
+### A001: All PRD inputs are UTF-8 CommonMark files within the 4 MiB ceiling.
+
+**Rationale:** Bounding input size keeps parsing linear-time and safe for untrusted local files.
+
+**Requirements:** R001, R002
+
+### A002: Offline mode remains the default execution path.
+
+**Rationale:** Zero network calls guarantee reproducible verification across machines.
+
+## Features
+
+### F001: Deterministic CommonMark Parsing
+
+Parses headings, requirements, and typed assumptions deterministically.
+
+**Requirements:** R001, R002, R003
+
+### F002: Declarative Task Evidence Contracts
+
+Validates structured task claims and YAML artifact assertions.
+
+**Requirements:** R004
+
+## Tasks
+
+### T001: Implement core CommonMark section parser
+
+**Feature:** F001
+**Priority:** critical
+**Type:** feature
+**Likely files:** ./crates/anvil-core//src/prd_parser.rs, crates/anvil-core/tests/prd_parser_tdd.rs, crates/anvil-cli/src/commands/, benchmarks/
+
+Parse required and optional sections with strict ID validation.
+
+**Acceptance criteria:**
+
+- Valid template PRDs parse with all sections populated.
+- Missing required sections fail with typed diagnostics and error codes.
+
+**Verification:**
+
+- `cargo test -p anvil-core prd_parser`
+- `cargo clippy -p anvil-core --all-targets -- -D warnings`
+
+### T001.1: Validate evidence claims and YAML assertions
+
+**Feature:** F002
+**Priority:** high
+**Type:** feature
+**Likely files:** crates/anvil-core/src/prd_parser.rs
+**Dependencies:** T001
+**Claims:** candidate_benchmark_completed (measurement: gemma4-12b-it), integrity_ok (data_integrity), behavior_ok (behavioral_validation), review_ok (review_verdict), bare_default
+
+Validate bounded YAML artifact assertions without aliases or deep nesting.
+
+**Artifact assertions:**
+
+```yaml
+- artifact: ./.anvil/evidence/voice-gemma4-12b.json
+  claim: candidate_benchmark_completed
+  assertions:
+    - path: candidate_identity.candidate_id
+      op: equals
+      value: gemma4-12b-it
+    - path: status
+      op: not_equals
+      value: failed
+    - path: stage_timings_ms.llm_ms
+      op: not_null
+    - path: stage_timings_ms.stt_ms
+      op: exists
+    - path: errors[*].stage
+      op: not_contains
+      value: stt
+    - path: tags
+      op: contains
+      value: verified
+    - path: latency_ms
+      op: lte
+      value: 12.5
+    - path: score
+      op: gt
+      value: 0.95
+    - path: retries
+      op: gte
+      value: 0
+    - path: errors_count
+      op: lt
+      value: 1
+    - path: stages
+      op: len_eq
+      value: 3
+    - path: samples
+      op: len_gte
+      value: 1
+  stage_order: [stt, llm, tts]
+  stage_path: errors[*].stage
+  must_reach: tts
+  must_not_fail_before: llm
+```
+
+**Acceptance criteria:**
+
+- Malformed YAML fences or aliases fail with a typed error.
+- Valid artifact assertions normalize relative paths deterministically.
+
+**Verification:**
+
+- `cargo test -p anvil-core prd_parser`
+"#
+    )
+}
+
+#[test]
+fn prd_parser_parses_full_valid_template_with_assumptions_claims_and_yaml_assertions() {
+    let md = valid_prd_template("Anvil State RS 🚀");
+    let parsed = parse_prd(&md).unwrap();
+
+    assert_eq!(parsed.title, "Anvil State RS 🚀");
+    assert!(parsed.summary.contains("operator CLI"));
+    assert!(!parsed.summary.contains("**Release:**"));
+    let release = parsed.release.as_ref().unwrap();
+    assert_eq!(release.version, "v2.0.0");
+    assert_eq!(release.tag.as_deref(), Some("v2.0"));
+
+    assert_eq!(parsed.goals.len(), 2);
+    assert_eq!(parsed.non_goals.len(), 1);
+    assert_eq!(parsed.requirements.len(), 4);
+    assert_eq!(parsed.requirements[0].id, "R001");
+    assert_eq!(parsed.requirements[3].id, "R004");
+    assert_eq!(parsed.acceptance_criteria.len(), 2);
+    assert_eq!(parsed.risks.len(), 1);
+    assert_eq!(parsed.open_questions.len(), 1);
+    assert_eq!(parsed.decisions.len(), 1);
+
+    assert_eq!(parsed.assumptions.len(), 2);
+    assert_eq!(parsed.assumptions[0].id, "A001");
+    assert_eq!(parsed.assumptions[0].requirements, vec!["R001", "R002"]);
+    assert_eq!(parsed.assumptions[1].id, "A002");
+    assert!(parsed.assumptions[1].requirements.is_empty());
+
+    assert_eq!(parsed.features.len(), 2);
+    assert_eq!(parsed.features[0].id, "F001");
+    assert_eq!(
+        parsed.features[0].requirements,
+        vec!["R001", "R002", "R003"]
+    );
+
+    assert_eq!(parsed.tasks.len(), 2);
+    let t1 = &parsed.tasks[0];
+    assert_eq!(t1.id, TaskId::new("T001").unwrap());
+    assert_eq!(t1.feature_id, "F001");
+    assert_eq!(t1.priority, TaskPriority::Critical);
+    assert_eq!(t1.task_type, TaskType::Feature);
+    assert_eq!(
+        t1.likely_files,
+        vec![
+            "crates/anvil-core/src/prd_parser.rs",
+            "crates/anvil-core/tests/prd_parser_tdd.rs",
+            "crates/anvil-cli/src/commands",
+            "benchmarks",
+        ]
+    );
+    assert_eq!(t1.verification_commands.len(), 2);
+    assert_eq!(
+        t1.verification_commands[0],
+        "cargo test -p anvil-core prd_parser"
+    );
+
+    let t1_1 = &parsed.tasks[1];
+    assert_eq!(t1_1.id, TaskId::new("T001.1").unwrap());
+    assert_eq!(t1_1.dependencies, vec![TaskId::new("T001").unwrap()]);
+    assert_eq!(t1_1.claims.len(), 5);
+    assert_eq!(t1_1.claims[0].id, "candidate_benchmark_completed");
+    assert_eq!(t1_1.claims[0].kind, TaskClaimKind::Measurement);
+    assert_eq!(t1_1.claims[0].subject.as_deref(), Some("gemma4-12b-it"));
+    assert_eq!(t1_1.claims[1].kind, TaskClaimKind::DataIntegrity);
+    assert_eq!(t1_1.claims[2].kind, TaskClaimKind::BehavioralValidation);
+    assert_eq!(t1_1.claims[3].kind, TaskClaimKind::ReviewVerdict);
+    assert_eq!(t1_1.claims[4].id, "bare_default");
+    assert_eq!(t1_1.claims[4].kind, TaskClaimKind::Generic);
+    assert_eq!(t1_1.claims[4].subject, None);
+
+    assert_eq!(t1_1.artifact_assertions.len(), 1);
+    let aa = &t1_1.artifact_assertions[0];
+    assert_eq!(aa.artifact, ".anvil/evidence/voice-gemma4-12b.json");
+    assert_eq!(aa.format, ArtifactFormat::Json);
+    assert_eq!(aa.claim.as_deref(), Some("candidate_benchmark_completed"));
+    assert_eq!(aa.assertions.len(), 12);
+    assert_eq!(aa.assertions[0].op, PredicateOp::Equals);
+    assert_eq!(
+        aa.assertions[0].value,
+        Some(AssertionValue::String("gemma4-12b-it".to_owned()))
+    );
+    assert_eq!(aa.assertions[3].op, PredicateOp::Exists);
+    assert_eq!(aa.assertions[3].value, None);
+    assert_eq!(aa.assertions[6].op, PredicateOp::Lte);
+    assert_eq!(
+        aa.assertions[6].value,
+        Some(AssertionValue::Decimal("12.5".to_owned()))
+    );
+    assert_eq!(aa.assertions[7].op, PredicateOp::Gt);
+    assert_eq!(
+        aa.assertions[7].value,
+        Some(AssertionValue::Decimal("0.95".to_owned()))
+    );
+    assert_eq!(aa.assertions[10].op, PredicateOp::LenEq);
+    assert_eq!(aa.assertions[10].value, Some(AssertionValue::Int(3)));
+    assert_eq!(aa.assertions[11].op, PredicateOp::LenGte);
+    assert_eq!(aa.stage_order, vec!["stt", "llm", "tts"]);
+    assert_eq!(aa.stage_path.as_deref(), Some("errors[*].stage"));
+    assert_eq!(aa.must_reach.as_deref(), Some("tts"));
+    assert_eq!(aa.must_not_fail_before.as_deref(), Some("llm"));
+
+    // ParsedPrd MUST remain strictly float-free and canonical-JSON serializable (R003)
+    let canonical_bytes = canonical_json_bytes(&parsed)
+        .expect("ParsedPrd with decimal predicates must be float-free");
+    assert!(!canonical_bytes.is_empty());
+}
+
+#[test]
+fn prd_parser_rejects_missing_required_sections_and_unsafe_titles() {
+    // Missing H1
+    let no_h1 = "## Summary\nHello.\n\n## Goals\n- Do X.\n\n## Requirements\n- R001: X.\n";
+    let err = parse_prd(no_h1).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MissingRequiredSection)
+    );
+
+    // Missing Summary / Goals / Requirements
+    for missing in ["## Summary", "## Goals", "## Requirements"] {
+        let mut md = valid_prd_template("Test");
+        md = md.replace(missing, "## UnrelatedHeading");
+        let err = parse_prd(&md).unwrap_err();
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.code == PrdErrorCode::MissingRequiredSection),
+            "removing {missing} must yield MissingRequiredSection, got {err:?}"
+        );
+    }
+
+    // Oversized title (> 512 bytes) fails without echoing raw title bytes
+    let big_title = "SECRET_TITLE_MARKER_".to_owned() + &"a".repeat(MAX_TITLE_BYTES);
+    let err = parse_prd(&valid_prd_template(&big_title)).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::InvalidHeading)
+    );
+    assert!(
+        !err.to_string().contains("SECRET_TITLE_MARKER_"),
+        "error must never echo rejected title bytes"
+    );
+
+    // Bidi override and invisible format controls in title fail closed without echoing title bytes
+    for unsafe_title in [
+        "SENSITIVE_BIDI_\u{202E}txt",
+        "SENSITIVE_ZWSP_\u{200B}txt",
+        "SENSITIVE_BOM_\u{FEFF}txt",
+    ] {
+        let err = parse_prd(&valid_prd_template(unsafe_title)).unwrap_err();
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.code == PrdErrorCode::UnsafeControlChar)
+        );
+        assert!(!err.to_string().contains("SENSITIVE_"));
+    }
+
+    // Setext H1 heading MUST NOT satisfy root-level ATX H1 requirement
+    let setext_h1 = "Project: Setext\n===============\n\n## Summary\nOperator tool.\n\n## Goals\n- Allow checks.\n\n## Requirements\n- R001: Works.\n";
+    let err = parse_prd(setext_h1).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MissingRequiredSection)
+    );
+
+    // Multi-byte UTF-8 / emoji across byte 8 of bare H1 (and ZWJ emoji) MUST parse safely
+    for safe_h1 in [
+        "# 🚀🔥💥 Anvil Engine",
+        "# a🚀bcdefg Engine",
+        "# Project: Builder 👨‍💻 Café",
+    ] {
+        let md = format!(
+            "{safe_h1}\n\n## Summary\nOperator tool.\n\n## Goals\n- Allow checks.\n\n## Requirements\n- Retry: backoff on transient error.\n"
+        );
+        let parsed =
+            parse_prd(&md).expect("valid Unicode/ZWJ title and prose requirement must parse");
+        assert_eq!(parsed.requirements.len(), 1);
+        assert_eq!(parsed.requirements[0].id, "R001");
+        assert_eq!(
+            parsed.requirements[0].text,
+            "Retry: backoff on transient error."
+        );
+    }
+}
+
+#[test]
+fn prd_parser_rejects_suffixed_malformed_duplicate_ids_and_unknown_refs() {
+    // Suffixed requirement ID R003a MUST be rejected
+    let suffixed = valid_prd_template("Test").replace("- R003:", "- R003a:");
+    let err = parse_prd(&suffixed).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::InvalidId)
+    );
+
+    // Duplicate requirement ID R001
+    let dup_req = valid_prd_template("Test").replace("- R002:", "- R001:");
+    let err = parse_prd(&dup_req).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::DuplicateId)
+    );
+
+    // Unknown requirement reference in Feature
+    let unknown_feat_req = valid_prd_template("Test").replace(
+        "**Requirements:** R001, R002, R003",
+        "**Requirements:** R001, R999",
+    );
+    let err = parse_prd(&unknown_feat_req).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::UnknownReference)
+    );
+
+    // Unknown requirement reference in Assumption
+    let unknown_assump_req = valid_prd_template("Test").replace(
+        "**Requirements:** R001, R002\n",
+        "**Requirements:** R001, R888\n",
+    );
+    let err = parse_prd(&unknown_assump_req).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::UnknownReference)
+    );
+
+    // Suffixed TaskId T001a
+    let bad_task_id = valid_prd_template("Test").replace("### T001.1:", "### T001a:");
+    let err = parse_prd(&bad_task_id).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::InvalidId)
+    );
+
+    // Unknown feature on task
+    let bad_feat = valid_prd_template("Test").replace("**Feature:** F002", "**Feature:** F999");
+    let err = parse_prd(&bad_feat).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::UnknownReference)
+    );
+
+    // Short assumption ID A01 MUST be rejected (strict A<3..=31 digits>)
+    let short_assump = valid_prd_template("Test").replace("### A001:", "### A01:");
+    let err = parse_prd(&short_assump).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::InvalidId)
+    );
+
+    // Self-dependency on task
+    let self_dep =
+        valid_prd_template("Test").replace("**Dependencies:** T001", "**Dependencies:** T001.1");
+    let err = parse_prd(&self_dep).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::SelfDependency)
+    );
+}
+
+#[test]
+fn prd_parser_enforces_single_line_assumptions_and_bounds() {
+    // Wrapped continuation line inside A001 MUST fail
+    let wrapped = valid_prd_template("Test").replace(
+        "**Rationale:** Bounding input size keeps parsing linear-time and safe for untrusted local files.",
+        "**Rationale:** Bounding input size keeps parsing linear-time\nand wrapped onto a second line.",
+    );
+    let err = parse_prd(&wrapped).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MalformedAssumption)
+    );
+
+    // Missing rationale MUST fail
+    let no_rationale = valid_prd_template("Test").replace(
+        "**Rationale:** Zero network calls guarantee reproducible verification across machines.",
+        "",
+    );
+    let err = parse_prd(&no_rationale).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MalformedAssumption)
+    );
+
+    // Exceeding MAX_ASSUMPTIONS (100) MUST fail with bounded diagnostics
+    let mut many = String::from(
+        "# Project: Many\n\n## Summary\nOperator tool.\n\n## Goals\n- Allow checks.\n\n## Requirements\n- R001: Works.\n\n## Assumptions\n\n",
+    );
+    for i in 1..=(MAX_ASSUMPTIONS + 2) {
+        many.push_str(&format!(
+            "### A{i:03}: Premise {i}.\n\n**Rationale:** Bounded premise.\n\n"
+        ));
+    }
+    let err = parse_prd(&many).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MalformedAssumption)
+    );
+}
+
+fn prd_with_assertion_yaml(yaml: &str) -> String {
+    format!(
+        r#"# Project: Contract Test
+
+## Summary
+
+Operators verify artifact contracts deterministically.
+
+## Goals
+
+- Validate evidence contracts offline.
+
+## Requirements
+
+- R001: Validate claims and YAML assertions.
+
+## Features
+
+### F001: Evidence Contracts
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Check artifact assertions
+
+**Feature:** F001
+**Priority:** high
+**Claims:** bench_done (measurement: model-x)
+
+**Artifact assertions:**
+
+```yaml
+{yaml}
+```
+"#
+    )
+}
+
+#[test]
+fn prd_parser_validates_claims_and_rejects_malformed_or_hostile_yaml_assertions() {
+    // Unknown claim kind MUST fail
+    let bad_claim = prd_with_assertion_yaml("- artifact: out.json\n  claim: bench_done").replace(
+        "**Claims:** bench_done (measurement: model-x)",
+        "**Claims:** bench_done (bogus_kind: nope)",
+    );
+    let err = parse_prd(&bad_claim).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MalformedField)
+    );
+
+    // Claims declared AFTER Artifact assertions MUST still cross-reference cleanly
+    let reordered = r#"# Project: Reordered
+
+## Summary
+
+Operators verify contracts.
+
+## Goals
+
+- Allow flexible task field order.
+
+## Requirements
+
+- R001: Parse flexible task fields.
+
+## Features
+
+### F001: Contracts
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Check order
+
+**Feature:** F001
+**Artifact assertions:**
+
+```yaml
+- artifact: report.json
+  claim: late_claim
+  assertions:
+    - path: status
+      op: equals
+      value: null
+```
+
+**Claims:** late_claim (generic)
+"#;
+    let parsed_reordered = parse_prd(reordered).expect("claims after assertions must resolve");
+    assert_eq!(
+        parsed_reordered.tasks[0].artifact_assertions[0].assertions[0].value,
+        Some(AssertionValue::Null)
+    );
+
+    // Undeclared claim reference in ArtifactAssertion MUST fail with UnknownReference
+    let unknown_claim = prd_with_assertion_yaml("- artifact: out.json\n  claim: undeclared_claim");
+    let err = parse_prd(&unknown_claim).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::UnknownReference)
+    );
+
+    // Missing fence after **Artifact assertions:**
+    let no_fence = prd_with_assertion_yaml("- artifact: out.json")
+        .replace("```yaml\n- artifact: out.json\n```", "- not a yaml fence");
+    let err = parse_prd(&no_fence).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MalformedYamlBlock)
+    );
+
+    // Unclosed YAML fence
+    let unclosed = prd_with_assertion_yaml("- artifact: out.json").replace("\n```\n", "\n");
+    let err = parse_prd(&unclosed).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MalformedYamlBlock)
+    );
+
+    // Hostile & malformed YAML payloads MUST fail closed with MalformedYamlBlock
+    let hostile_yaml_cases: &[(&str, &str)] = &[
+        ("alias_and_anchor", "- &a\n  artifact: out.json\n- *a"),
+        ("merge_key", "- artifact: out.json\n  <<: { format: json }"),
+        ("custom_tag", "- artifact: !custom out.json"),
+        ("include_tag", "- artifact: !include /etc/passwd"),
+        ("omap_tag", "- !!omap\n  - artifact: out.json"),
+        ("binary_tag", "- artifact: !!binary SGVsbG8="),
+        (
+            "timestamp_tag",
+            "- artifact: out.json\n  assertions:\n    - path: ts\n      op: equals\n      value: !!timestamp 2026-01-01",
+        ),
+        ("bare_tag", "- artifact: ! out.json"),
+        ("tagged_field_name", "- !!int artifact: out.json"),
+        (
+            "directive_tag",
+            "%TAG !x! tag:example.test,2026:\n---\n- artifact: out.json",
+        ),
+        (
+            "non_finite_float_nan",
+            "- artifact: out.json\n  assertions:\n    - path: score\n      op: gt\n      value: .nan",
+        ),
+        (
+            "non_finite_float_inf",
+            "- artifact: out.json\n  assertions:\n    - path: score\n      op: lt\n      value: .inf",
+        ),
+        ("unknown_field", "- artifact: out.json\n  sneaky: true"),
+        ("unsupported_format", "- artifact: out.json\n  format: xml"),
+        (
+            "unknown_operator",
+            "- artifact: out.json\n  assertions:\n    - path: status\n      op: regex_match\n      value: ok",
+        ),
+        (
+            "double_wildcard_path",
+            "- artifact: out.json\n  assertions:\n    - path: a[*].b[*].c\n      op: exists",
+        ),
+        (
+            "missing_value_for_equals",
+            "- artifact: out.json\n  assertions:\n    - path: status\n      op: equals",
+        ),
+        (
+            "unexpected_value_for_exists",
+            "- artifact: out.json\n  assertions:\n    - path: status\n      op: exists\n      value: true",
+        ),
+        (
+            "negative_len_gte",
+            "- artifact: out.json\n  assertions:\n    - path: items\n      op: len_gte\n      value: -1",
+        ),
+        (
+            "unknown_phase_stage",
+            "- artifact: out.json\n  stage_order: [stt, llm]\n  stage_path: errors[*].stage\n  must_reach: tts",
+        ),
+        (
+            "phase_without_stage_path",
+            "- artifact: out.json\n  stage_order: [stt, llm]\n  must_not_fail_before: llm",
+        ),
+        ("path_traversal", "- artifact: ../outside.json"),
+        (
+            "duplicate_yaml_keys",
+            "- artifact: out.json\n  artifact: other.json",
+        ),
+        ("empty_yaml_block", "   "),
+    ];
+
+    for (name, yaml) in hostile_yaml_cases {
+        let err = parse_prd(&prd_with_assertion_yaml(yaml))
+            .expect_err(&format!("case '{name}' must fail closed"));
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.code == PrdErrorCode::MalformedYamlBlock),
+            "case '{name}' must fail with MalformedYamlBlock, got {err:?}"
+        );
+    }
+
+    // Deep YAML nesting bomb (>16 levels) MUST be rejected
+    let nested_bomb = format!("{}{}", "[".repeat(24), "]".repeat(24));
+    let err = parse_prd(&prd_with_assertion_yaml(&nested_bomb)).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MalformedYamlBlock)
+    );
+
+    // YAML errors MUST NOT echo multi-line raw snippets (with_snippet = false)
+    let bad_yaml = "- artifact: out.json\n  SECRET_YAML_SNIPPET_MARKER: [unclosed";
+    let err = parse_prd(&prd_with_assertion_yaml(bad_yaml)).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MalformedYamlBlock)
+    );
+    assert!(
+        !err.to_string().contains("SECRET_YAML_SNIPPET_MARKER"),
+        "with_snippet = false must not echo raw untrusted YAML snippet lines: {err}"
+    );
+
+    // Duplicate **Priority:** and duplicate **Claims:** IDs MUST fail closed
+    let dup_priority = valid_prd_template("Test").replace(
+        "**Priority:** high",
+        "**Priority:** high\n**Priority:** low",
+    );
+    let err = parse_prd(&dup_priority).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MalformedField)
+    );
+
+    let dup_claim = prd_with_assertion_yaml("- artifact: out.json\n  claim: bench_done").replace(
+        "**Claims:** bench_done (measurement: model-x)",
+        "**Claims:** bench_done (measurement), bench_done (generic)",
+    );
+    let err = parse_prd(&dup_claim).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::DuplicateId)
+    );
+}
+
+#[test]
+fn prd_parser_closes_silent_overwrites_unlabelled_sections_and_likely_file_edges() {
+    // Duplicate **Requirements:** in ## Features MUST fail closed
+    let dup_feat_req = valid_prd_template("Test").replace(
+        "**Requirements:** R001, R002, R003",
+        "**Requirements:** R001, R002\n**Requirements:** R003",
+    );
+    let err = parse_prd(&dup_feat_req).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MalformedField)
+    );
+
+    // ## Release with **Tag:** but no **Version:** MUST fail closed
+    let tag_only_release = r#"# Project: Tag Only
+
+## Summary
+
+Operator CLI.
+
+## Release
+
+**Tag:** v0.2
+
+## Goals
+
+- Parse safely.
+
+## Requirements
+
+- R001: Reject incomplete release metadata.
+"#;
+    let err = parse_prd(tag_only_release).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MalformedField)
+    );
+
+    // Unlabelled non-empty content in ## Features or ## Tasks MUST fail closed
+    let bullet_only_features = r#"# Project: Bullet Features
+
+## Summary
+
+Operator CLI.
+
+## Goals
+
+- Parse safely.
+
+## Requirements
+
+- R001: Reject unlabelled feature bullets.
+
+## Features
+
+- Not a heading feature
+"#;
+    let err = parse_prd(bullet_only_features).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MalformedField)
+    );
+
+    let bullet_only_tasks = r#"# Project: Bullet Tasks
+
+## Summary
+
+Operator CLI.
+
+## Goals
+
+- Parse safely.
+
+## Requirements
+
+- R001: Reject unlabelled task bullets.
+
+## Tasks
+
+- Not a heading task
+"#;
+    let err = parse_prd(bullet_only_tasks).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::MalformedField)
+    );
+
+    // HTML-comment-only ## Features and ## Tasks sections remain valid empty lists
+    let comment_only = r#"# Project: Comment Sections
+
+## Summary
+
+Operator CLI.
+
+## Goals
+
+- Parse safely.
+
+## Requirements
+
+- R001: Empty comment-only sections are valid.
+
+## Features
+
+<!-- Planned later -->
+
+## Tasks
+
+<!-- No hand-authored tasks yet -->
+"#;
+    let parsed = parse_prd(comment_only).expect("comment-only Features/Tasks must parse empty");
+    assert!(parsed.features.is_empty());
+    assert!(parsed.tasks.is_empty());
+
+    // Invalid directory / slash shapes in **Likely files:** MUST still be rejected
+    for bad_likely in [
+        "/",
+        "//",
+        "./",
+        "../",
+        "crates/foo//",
+        "C:/tmp/",
+        "../escape/",
+    ] {
+        let md = valid_prd_template("Test").replace(
+            "**Likely files:** crates/anvil-core/src/prd_parser.rs",
+            &format!("**Likely files:** {bad_likely}"),
+        );
+        let err = parse_prd(&md).unwrap_err();
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.code == PrdErrorCode::MalformedField),
+            "expected MalformedField for likely file '{bad_likely}', got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn prd_parser_ignores_fields_inside_task_code_fences_and_handles_crlf_and_4tick_yaml() {
+    let md = r#####"# Project: Alpha
+
+## Summary
+
+Operators parse PRDs safely.
+
+## Goals
+
+- Allow operators to validate PRDs.
+
+## Requirements
+
+- R001: Operator parses fenced code inside descriptions without error.
+
+## Features
+
+### F001: Fenced Code Safety
+
+**Requirements:** R001
+
+```markdown
+**Requirements:** R999
+```
+
+## Tasks
+
+### T001: Parse safely
+
+**Feature:** F001
+**Priority:** high
+**Artifact assertions:**
+
+````yaml
+- artifact: report.json
+  assertions:
+    - path: ok
+      op: exists
+````
+
+Example code block in task description:
+
+```markdown
+**Priority:** bogus_priority
+**Feature:** F999
+- fake bullet
+```
+"#####;
+
+    let parsed = parse_prd(md).expect("fenced examples inside descriptions must be ignored");
+    assert_eq!(parsed.features[0].requirements, vec!["R001"]);
+    assert_eq!(parsed.tasks.len(), 1);
+    assert_eq!(parsed.tasks[0].priority, TaskPriority::High);
+    assert_eq!(parsed.tasks[0].artifact_assertions.len(), 1);
+    assert!(parsed.tasks[0].description.contains("bogus_priority"));
+
+    // CRLF title invariance
+    let crlf_a = md.replace('\n', "\r\n");
+    let crlf_b = md
+        .replace("# Project: Alpha", "# Project: Beta 🚀")
+        .replace('\n', "\r\n");
+    let pa = parse_prd(&crlf_a).unwrap();
+    let pb = parse_prd(&crlf_b).unwrap();
+    assert_ne!(pa.source_sha256, pb.source_sha256);
+    assert_eq!(pa.material_sha256, pb.material_sha256);
+}
+
+#[test]
+fn prd_parser_material_sha256_is_title_invariant_and_detects_material_edits() {
+    let md_a = valid_prd_template("Alpha Release");
+    let md_b = valid_prd_template("Completely Different Title v2 🚀");
+
+    let parsed_a = parse_prd(&md_a).unwrap();
+    let parsed_b = parse_prd(&md_b).unwrap();
+
+    assert_ne!(parsed_a.source_sha256, parsed_b.source_sha256);
+    assert_eq!(parsed_a.material_sha256, parsed_b.material_sha256);
+    assert_eq!(
+        parsed_a.material_sha256,
+        compute_material_sha256(&md_a).unwrap()
+    );
+
+    // Editing a requirement MUST change material_sha256
+    let edited_req = md_a.replace("R001: The operator", "R001: Any authenticated operator");
+    let parsed_req = parse_prd(&edited_req).unwrap();
+    assert_ne!(parsed_a.material_sha256, parsed_req.material_sha256);
+
+    // Editing an assumption MUST change material_sha256
+    let edited_assump = md_a.replace("4 MiB ceiling", "2 MiB ceiling");
+    let parsed_assump = parse_prd(&edited_assump).unwrap();
+    assert_ne!(parsed_a.material_sha256, parsed_assump.material_sha256);
+
+    // Editing a task MUST change material_sha256
+    let edited_task = md_a.replace("gemma4-12b-it", "gemma4-27b-it");
+    let parsed_task = parse_prd(&edited_task).unwrap();
+    assert_ne!(parsed_a.material_sha256, parsed_task.material_sha256);
+}
+
+#[test]
+fn readiness_assess_produces_deterministic_source_anchored_advisory_findings() {
+    let underspecified = r#"# Project: Internal Rewrite
+
+## Summary
+
+A cleaner backend engine.
+
+## Goals
+
+- Make the system fast and seamless.
+
+## Requirements
+
+- R001: Refactor the sqlite database schema table for migrations.
+- R002: Add another internal endpoint helper.
+
+## Features
+
+### F001: Core Storage
+
+Implements internal tables.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Build storage tables
+
+**Feature:** F001
+**Priority:** high
+
+Create sqlite tables.
+"#;
+
+    let parsed = parse_prd(underspecified).unwrap();
+    let snapshot_before = parsed.clone();
+
+    let report1 = assess_behavioral_readiness(&parsed);
+    let report2 = assess_behavioral_readiness(&parsed);
+
+    // Pure, read-only, deterministic, advisory-only
+    assert_eq!(parsed, snapshot_before);
+    assert_eq!(report1, report2);
+    assert!(report1.advisory_only);
+    assert_eq!(
+        report1.warning_count,
+        report1
+            .findings
+            .iter()
+            .filter(|f| f.severity == ReadinessSeverity::Warning)
+            .count()
+    );
+    assert_eq!(
+        report1.info_count,
+        report1
+            .findings
+            .iter()
+            .filter(|f| f.severity == ReadinessSeverity::Info)
+            .count()
+    );
+
+    let ids: Vec<&str> = report1.findings.iter().map(|f| f.id.as_str()).collect();
+    assert!(
+        ids.contains(&"BR-001"),
+        "expected missing actor warning: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"BR-002"),
+        "expected vague goals warning: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"BR-003"),
+        "expected missing non-goals warning: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"BR-004"),
+        "expected missing risks info: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"BR-REQ-R001-IMPLEMENTATION"),
+        "expected implementation-led req info: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"BR-REQ-R002-UNCOVERED"),
+        "expected uncovered req warning: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"BR-TASK-T001-CRITERIA"),
+        "expected missing task criteria warning: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"BR-TASK-T001-VERIFICATION"),
+        "expected missing task verification warning: {ids:?}"
+    );
+
+    // Every finding carries non-empty source anchor and challenge question
+    for finding in &report1.findings {
+        assert!(!finding.location.is_empty());
+        assert!(!finding.message.is_empty());
+        assert!(!finding.challenge_question.is_empty());
+    }
+}
+
+#[test]
+fn readiness_assess_has_zero_warnings_for_well_specified_behavioral_prd() {
+    let parsed = parse_prd(&valid_prd_template("Well Specified")).unwrap();
+    let report = assess_behavioral_readiness(&parsed);
+    assert!(report.advisory_only);
+    assert_eq!(
+        report.warning_count, 0,
+        "well-specified PRD should have 0 warnings, got: {:?}",
+        report.findings
+    );
+}
+
+proptest! {
+    #[test]
+    fn prd_parser_material_sha256_invariant_across_arbitrary_safe_titles(
+        title_a in "[A-Za-z0-9][A-Za-z0-9 _:-]{0,60}",
+        title_b in "[A-Za-z0-9][A-Za-z0-9 _:-]{0,60}",
+    ) {
+        let ta = title_a.trim();
+        let tb = title_b.trim();
+        prop_assume!(!ta.is_empty() && !tb.is_empty());
+        // Avoid trailing ` #` ATX closing heading ambiguity
+        prop_assume!(!ta.ends_with('#') && !tb.ends_with('#'));
+
+        let md_a = valid_prd_template(ta);
+        let md_b = valid_prd_template(tb);
+        let ha = compute_material_sha256(&md_a).unwrap();
+        let hb = compute_material_sha256(&md_b).unwrap();
+        prop_assert_eq!(ha, hb);
+    }
+}
