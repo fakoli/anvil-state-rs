@@ -1,0 +1,359 @@
+//! Loopback Axum API v2 HTTP/SSE server, single-writer `tokio::sync::mpsc` actor,
+//! bulk SQL read pool, single-use preview/confirm tokens, and strict security guards
+//! for Anvil State-RS (`R022`, `A003`, `T017.2`).
+
+pub mod error;
+pub mod read_pool;
+pub mod routes;
+pub mod security;
+pub mod settings;
+pub mod snapshot;
+pub mod writer;
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anvil_core::{ActorId, sha256_hex};
+use anvil_protocol::v2::{MachineIdentityV2, RemoteHostSummaryV2};
+use axum::Router;
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, broadcast};
+
+pub use error::{API_CSP_HEADER, ApiError, ServerError};
+use read_pool::ReadOnlyPool;
+use routes::{AppState, build_api_v2_router};
+use security::{HostLogRing, PreviewStore, ScoreJobRegistry, SecurityPolicy};
+use snapshot::validate_repo_id;
+use writer::WriteActorHandle;
+
+/// Default maximum HTTP request body size (`1 MiB`).
+pub const DEFAULT_MAX_BODY_BYTES: usize = 1_048_576;
+/// Default maximum concurrent SSE connections.
+pub const DEFAULT_MAX_SSE_CONNECTIONS: usize = 32;
+/// Default maximum pending single-use preview tokens.
+pub const DEFAULT_MAX_PENDING_PREVIEWS: usize = 128;
+/// Default TTL for single-use preview tokens (5 minutes).
+pub const DEFAULT_PREVIEW_TTL_SECS: u64 = 300;
+/// Default per-repository read-only SQLite connection pool size.
+pub const DEFAULT_READ_POOL_SIZE: usize = 4;
+/// Default SSE keepalive interval in seconds.
+pub const DEFAULT_SSE_KEEPALIVE_SECS: u64 = 15;
+
+/// Notification broadcast when a repository's event frontier or score job changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontierNotification {
+    /// Repository ID whose state changed, or `None` for global changes.
+    pub repository_id: Option<String>,
+    /// Human-safe reason tag (for example `"task_action"` or `"score_job"`).
+    pub reason: String,
+}
+
+/// Enrolled local Anvil repository exposed through API v2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrolledRepository {
+    /// Stable 24-character lowercase hex repository identifier (`^[0-9a-f]{24}$`).
+    pub id: String,
+    /// Human-readable display label.
+    pub label: String,
+    /// Anvil project identifier.
+    pub project_id: String,
+    /// Canonical repository root directory.
+    pub repo_root: PathBuf,
+    /// Resolved `.anvil` state directory containing `state.db`, `events.jsonl`, and `state.lock`.
+    pub state_dir: PathBuf,
+    /// Expected SQLite schema version (`2`).
+    pub expected_schema_version: u64,
+    /// Whether this repository accepts native in-process mutations when writes are enabled.
+    pub native_writer: bool,
+}
+
+impl EnrolledRepository {
+    /// Derive a deterministic 24-character lowercase hex repository ID from a root path.
+    #[must_use]
+    pub fn repository_id_for_root(repo_root: &Path) -> String {
+        let canonical =
+            std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let digest = sha256_hex(canonical.to_string_lossy().as_bytes());
+        digest.chars().take(24).collect()
+    }
+
+    /// Construct an enrolled repository with a deterministic 24-hex repository ID.
+    #[must_use]
+    pub fn new(
+        label: impl Into<String>,
+        repo_root: PathBuf,
+        state_dir: PathBuf,
+        project_id: impl Into<String>,
+    ) -> Self {
+        let id = Self::repository_id_for_root(&repo_root);
+        Self {
+            id,
+            label: label.into(),
+            project_id: project_id.into(),
+            repo_root,
+            state_dir,
+            expected_schema_version: u64::from(anvil_store::SCHEMA_VERSION),
+            native_writer: true,
+        }
+    }
+}
+
+/// Configuration for [`AnvilServer`].
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// Socket address to bind — strictly `127.0.0.1:<port>`.
+    pub bind_addr: SocketAddr,
+    /// Local machine identity advertised in `/api/v2/catalog`, `/api/v2/hosts`, and `/api/v2/host`.
+    pub machine: MachineIdentityV2,
+    /// Enrolled local repositories.
+    pub repositories: Vec<EnrolledRepository>,
+    /// Configured read-only remote host summaries.
+    pub remote_hosts: Vec<RemoteHostSummaryV2>,
+    /// Enable mutating API v2 endpoints (fail-closed `false` by default).
+    pub allow_writes: bool,
+    /// Actor recorded on server-initiated mutations (required when `allow_writes == true`).
+    pub actor: Option<ActorId>,
+    /// Additional explicitly authorized `https://<host>[:port]` origins.
+    pub allowed_https_origins: Vec<String>,
+    /// Global settings YAML file path read/written by `/api/v2/settings*`.
+    pub settings_path: PathBuf,
+    /// Maximum allowed HTTP request body size in bytes (`413` when exceeded).
+    pub max_body_bytes: usize,
+    /// Maximum concurrent `/api/v2/events` SSE streams (`503` when exceeded).
+    pub max_sse_connections: usize,
+    /// Maximum pending single-use preview tokens (`503` when exceeded).
+    pub max_pending_previews: usize,
+    /// Lifetime of each single-use preview token.
+    pub preview_ttl: Duration,
+    /// Maximum pooled read-only SQLite connections per repository.
+    pub read_pool_size: usize,
+    /// Interval between SSE keepalive comments.
+    pub sse_keepalive_interval: Duration,
+}
+
+impl ServerConfig {
+    /// Create a read-only loopback configuration bound to `127.0.0.1:0`.
+    #[must_use]
+    pub fn loopback(settings_path: PathBuf) -> Self {
+        Self {
+            bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            machine: MachineIdentityV2 {
+                id: "local-node".to_owned(),
+                label: "Local Anvil Node".to_owned(),
+                kind: anvil_protocol::v2::API_V2_MACHINE_KIND_LOCAL.to_owned(),
+            },
+            repositories: Vec::new(),
+            remote_hosts: Vec::new(),
+            allow_writes: false,
+            actor: None,
+            allowed_https_origins: Vec::new(),
+            settings_path,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_sse_connections: DEFAULT_MAX_SSE_CONNECTIONS,
+            max_pending_previews: DEFAULT_MAX_PENDING_PREVIEWS,
+            preview_ttl: Duration::from_secs(DEFAULT_PREVIEW_TTL_SECS),
+            read_pool_size: DEFAULT_READ_POOL_SIZE,
+            sse_keepalive_interval: Duration::from_secs(DEFAULT_SSE_KEEPALIVE_SECS),
+        }
+    }
+
+    fn validate(&self) -> Result<(), ServerError> {
+        if self.bind_addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+            return Err(ServerError::NonLoopbackBind(self.bind_addr));
+        }
+        if self.allow_writes && self.actor.is_none() {
+            return Err(ServerError::InvalidConfig(
+                "actor is required when allow_writes is enabled".to_owned(),
+            ));
+        }
+        if self.max_body_bytes == 0 {
+            return Err(ServerError::InvalidConfig(
+                "max_body_bytes must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_sse_connections == 0 {
+            return Err(ServerError::InvalidConfig(
+                "max_sse_connections must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_pending_previews == 0 {
+            return Err(ServerError::InvalidConfig(
+                "max_pending_previews must be >= 1".to_owned(),
+            ));
+        }
+        if self.read_pool_size == 0 {
+            return Err(ServerError::InvalidConfig(
+                "read_pool_size must be >= 1".to_owned(),
+            ));
+        }
+        let mut seen_ids = HashSet::with_capacity(self.repositories.len());
+        for repo in &self.repositories {
+            validate_repo_id(&repo.id).map_err(|_| {
+                ServerError::InvalidConfig(format!(
+                    "repository id {:?} must be 24 lowercase hex characters",
+                    repo.id
+                ))
+            })?;
+            if !seen_ids.insert(repo.id.as_str()) {
+                return Err(ServerError::InvalidConfig(format!(
+                    "duplicate enrolled repository id {:?}",
+                    repo.id
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Configured Anvil API v2 HTTP/SSE server owning its single-writer actor and read pool.
+#[derive(Debug)]
+pub struct AnvilServer {
+    bind_addr: SocketAddr,
+    state: Arc<AppState>,
+}
+
+impl AnvilServer {
+    /// Validate configuration, spawn the single-writer actor, and construct an [`AnvilServer`].
+    pub fn new(config: ServerConfig) -> Result<Self, ServerError> {
+        config.validate()?;
+        let security = Arc::new(SecurityPolicy::new(
+            config.bind_addr.port(),
+            &config.allowed_https_origins,
+            config.allow_writes,
+        )?);
+        let (frontier_tx, _) = broadcast::channel(128);
+        let host_logs = Arc::new(HostLogRing::new());
+        let score_jobs = Arc::new(ScoreJobRegistry::default());
+        let writer = WriteActorHandle::spawn(
+            frontier_tx.clone(),
+            Arc::clone(&host_logs),
+            Arc::clone(&score_jobs),
+        )?;
+        let previews = Arc::new(PreviewStore::new(
+            config.max_pending_previews,
+            config.preview_ttl,
+        ));
+        let read_pool = Arc::new(ReadOnlyPool::new(config.read_pool_size));
+        let sse_permits = Arc::new(Semaphore::new(config.max_sse_connections));
+
+        let state = Arc::new(AppState {
+            machine: config.machine,
+            repositories: config.repositories,
+            remote_hosts: config.remote_hosts,
+            actor: config.actor,
+            settings_path: config.settings_path,
+            max_body_bytes: config.max_body_bytes,
+            sse_keepalive_interval: config.sse_keepalive_interval,
+            security,
+            previews,
+            read_pool,
+            writer,
+            frontier_tx,
+            sse_permits,
+            host_logs,
+            score_jobs,
+        });
+
+        Ok(Self {
+            bind_addr: config.bind_addr,
+            state,
+        })
+    }
+
+    /// Build the Axum [`Router`] serving all 43 API v2 endpoints.
+    pub fn router(&self) -> Router {
+        build_api_v2_router(Arc::clone(&self.state))
+    }
+
+    /// Return the active CSRF token when `allow_writes` is enabled.
+    #[must_use]
+    pub fn csrf_token(&self) -> Option<&str> {
+        self.state.security.csrf_token()
+    }
+
+    /// Return the configured bind address.
+    #[must_use]
+    pub const fn bind_addr(&self) -> SocketAddr {
+        self.bind_addr
+    }
+
+    /// Return a clone of the frontier broadcast sender (hook for external filesystem watchers).
+    #[must_use]
+    pub fn frontier_sender(&self) -> broadcast::Sender<FrontierNotification> {
+        self.state.frontier_tx.clone()
+    }
+
+    /// Bind a loopback TCP listener strictly on `127.0.0.1` and lock the live port into the origin policy.
+    pub async fn bind_loopback(self) -> Result<BoundServer, ServerError> {
+        if self.bind_addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+            return Err(ServerError::NonLoopbackBind(self.bind_addr));
+        }
+        let listener = TcpListener::bind(self.bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        if local_addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+            return Err(ServerError::NonLoopbackBind(local_addr));
+        }
+        self.state.security.set_bound_port(local_addr.port());
+        Ok(BoundServer {
+            listener,
+            local_addr,
+            state: self.state,
+        })
+    }
+}
+
+/// Live bound TCP loopback server listening strictly on `127.0.0.1`.
+#[derive(Debug)]
+pub struct BoundServer {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    state: Arc<AppState>,
+}
+
+impl BoundServer {
+    /// Return the bound local loopback socket address.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Return the Axum [`Router`] backed by this live server's state.
+    pub fn router(&self) -> Router {
+        build_api_v2_router(Arc::clone(&self.state))
+    }
+
+    /// Return the active CSRF token when `allow_writes` is enabled.
+    #[must_use]
+    pub fn csrf_token(&self) -> Option<&str> {
+        self.state.security.csrf_token()
+    }
+
+    /// Return a clone of the frontier broadcast sender.
+    #[must_use]
+    pub fn frontier_sender(&self) -> broadcast::Sender<FrontierNotification> {
+        self.state.frontier_tx.clone()
+    }
+
+    /// Serve HTTP/SSE requests until stopped.
+    pub async fn serve(self) -> Result<(), ServerError> {
+        let router = build_api_v2_router(Arc::clone(&self.state));
+        axum::serve(self.listener, router).await?;
+        Ok(())
+    }
+
+    /// Serve HTTP/SSE requests until the provided graceful shutdown future resolves.
+    pub async fn serve_with_graceful_shutdown<F>(self, signal: F) -> Result<(), ServerError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let router = build_api_v2_router(Arc::clone(&self.state));
+        axum::serve(self.listener, router)
+            .with_graceful_shutdown(signal)
+            .await?;
+        Ok(())
+    }
+}

@@ -1,0 +1,37 @@
+[package]
+name = "anvil-server"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+license.workspace = true
+description = "Loopback Axum API v2 HTTP/SSE server, single-writer actor, and bulk SQL snapshot reader for Anvil State-RS"
+
+[dependencies]
+anvil-core.workspace = true
+anvil-git.workspace = true
+anvil-protocol.workspace = true
+anvil-store.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "original-uri", "query", "tokio"] }
+chrono.workspace = true
+futures-core = "0.3"
+getrandom.workspace = true
+hex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "time"] }
+tokio-stream = { version = "0.1", default-features = false, features = ["sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile.workspace = true
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+[lints]
+workspace = true

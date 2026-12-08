@@ -1,0 +1,2387 @@
+//! Zero-N+1 bulk SQL read projections, CAS digest helpers, and lock-free frontier scanning
+//! for Anvil API v2 (`R022`, `A003`, `T017.2`).
+//!
+//! Every read projection runs inside a single consistent `BEGIN` transaction on the bounded
+//! read-only `rusqlite` pool without acquiring `state.lock`, creating temporary databases,
+//! or spawning CLI subprocesses.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+use anvil_core::{
+    MAX_PRD_BYTES, PrdId, TaskStatus, Timestamp, VerificationContract, parse_prd, sha256_hex,
+};
+use anvil_git::{GitRepo, merge_check};
+use anvil_protocol::v2::{
+    API_V2_VERSION, ActiveClaimSummaryV2, BundlesResponseV2, ClaimTelemetryV2, ConflictGroupItemV2,
+    ConflictsResponseV2, FrontierEventV2, FrontierRepoStateV2, GitDiffSummaryV2,
+    InboxDecisionItemV2, InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2, InboxTaskItemV2,
+    MachineIdentityV2, MergeCheckResponseV2, MergeCheckSiblingsV2, PrdDecisionItemV2,
+    PrdDocumentResponseV2, RepositorySnapshotResponseV2, RepositorySummaryV2, TaskEditabilityV2,
+    TaskInspectionResponseV2,
+};
+use anvil_store::{EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use serde_json::value::RawValue;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::EnrolledRepository;
+use crate::error::{ApiError, sanitize_message};
+use crate::read_pool::ReadOnlyPool;
+use crate::settings::ensure_no_symlink_under;
+
+const BUNDLES_PAGE_LIMIT: usize = 50;
+const FRONTIER_FULL_HASH_MAX_BYTES: u64 = 33_554_432;
+const FRONTIER_TAIL_HASH_BYTES: usize = 65_536;
+
+/// Validate a 24-character lowercase hex `repository_id` (`^[0-9a-f]{24}$`).
+pub fn validate_repo_id(raw: &str) -> Result<&str, ApiError> {
+    if raw.len() == 24 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(raw)
+    } else {
+        Err(ApiError::bad_request(
+            "invalid_identifier",
+            "Invalid repository_id parameter.",
+        ))
+    }
+}
+
+/// Validate a 32-character lowercase hex `job_id` (`^[0-9a-f]{32}$`).
+pub fn validate_job_id(raw: &str) -> Result<&str, ApiError> {
+    if raw.len() == 32 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(raw)
+    } else {
+        Err(ApiError::bad_request(
+            "invalid_identifier",
+            "Invalid job_id identifier.",
+        ))
+    }
+}
+
+/// Validate `prd_id` or `task_id` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, no `..`, no `:`).
+pub fn validate_entity_id<'a>(raw: &'a str, field: &str) -> Result<&'a str, ApiError> {
+    let bytes = raw.as_bytes();
+    let ok = !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !raw.contains("..");
+    if ok {
+        Ok(raw)
+    } else {
+        Err(ApiError::bad_request(
+            "invalid_identifier",
+            format!("Invalid {field} identifier."),
+        ))
+    }
+}
+
+/// Validate `bundle_id` (`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`, no `..`).
+pub fn validate_bundle_id(raw: &str) -> Result<&str, ApiError> {
+    let bytes = raw.as_bytes();
+    let ok = !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+        && !raw.contains("..");
+    if ok {
+        Ok(raw)
+    } else {
+        Err(ApiError::bad_request(
+            "invalid_identifier",
+            "Invalid bundle_id identifier.",
+        ))
+    }
+}
+
+/// Normalize an API v2 `prd_id` slug (`"default"`, `"auth-v2"`, or `"PRD-auth-v2"`) into
+/// a canonical [`PrdId`] (`"PRD-default"`, `"PRD-auth-v2"`).
+pub fn normalize_prd_id(raw: &str) -> Result<PrdId, ApiError> {
+    validate_entity_id(raw, "prd_id")?;
+    if raw.eq_ignore_ascii_case("default") || raw.eq_ignore_ascii_case("prd") {
+        return PrdId::new("PRD-default")
+            .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()));
+    }
+    if raw.starts_with("PRD-") {
+        PrdId::new(raw.to_owned())
+            .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))
+    } else {
+        PrdId::new(format!("PRD-{raw}"))
+            .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))
+    }
+}
+
+/// Strip leading `<prd_id>:` prefix from a stored task ID with zero allocations.
+#[must_use]
+pub fn local_task_id<'a>(stored_task_id: &'a str, _prd_id: &str) -> &'a str {
+    stored_task_id
+        .split_once(':')
+        .map_or(stored_task_id, |(_, bare)| bare)
+}
+
+/// Format the canonical board map key (`"<prd_slug>:<local_task_id>"`).
+#[must_use]
+pub fn task_board_key(prd_id: &str, stored_task_id: &str) -> String {
+    let slug = prd_id.strip_prefix("PRD-").unwrap_or(prd_id);
+    format!("{slug}:{}", local_task_id(stored_task_id, prd_id))
+}
+
+/// Resolve the stored `tasks.task_id` for `(prd_id, task_id)` by checking both bare and
+/// PRD-qualified representations against SQLite.
+pub fn resolve_stored_task_id_in_conn(
+    conn: &Connection,
+    prd_id: &str,
+    task_id: &str,
+) -> Result<Option<String>, ApiError> {
+    let canonical_prd = normalize_prd_id(prd_id)?;
+    let slug = canonical_prd
+        .as_str()
+        .strip_prefix("PRD-")
+        .unwrap_or(canonical_prd.as_str());
+    let qualified_canonical = format!("{}:{task_id}", canonical_prd.as_str());
+    let qualified_slug = format!("{slug}:{task_id}");
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT task_id FROM tasks
+             WHERE (prd_id = ?1 OR prd_id = ?2)
+               AND (task_id = ?3 OR task_id = ?4 OR task_id = ?5)
+             LIMIT 1",
+            params![
+                canonical_prd.as_str(),
+                prd_id,
+                task_id,
+                qualified_canonical,
+                qualified_slug
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &[]))?;
+    Ok(found)
+}
+
+/// Build [`RepositorySummaryV2`] from an [`EnrolledRepository`].
+#[must_use]
+pub fn repository_summary(repo: &EnrolledRepository, allow_writes: bool) -> RepositorySummaryV2 {
+    RepositorySummaryV2 {
+        id: repo.id.clone(),
+        label: repo.label.clone(),
+        project_id: repo.project_id.clone(),
+        expected_schema_version: repo.expected_schema_version,
+        writable: allow_writes && repo.native_writer,
+        native_writer: repo.native_writer,
+    }
+}
+
+/// Compute a deterministic 64-hex SHA-256 CAS version digest for a task row.
+#[must_use]
+pub fn compute_task_version(
+    task_id: &str,
+    prd_id: &str,
+    title: &str,
+    status: &str,
+    updated_at: &str,
+    active_claim_id: Option<&str>,
+    latest_evidence_seq: Option<u64>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"anvil.v2.task_version\0");
+    for field in [
+        task_id,
+        prd_id,
+        title,
+        status,
+        updated_at,
+        active_claim_id.unwrap_or(""),
+    ] {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hasher.update(latest_evidence_seq.unwrap_or(0).to_be_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Compute a deterministic 64-hex CAS digest over a sorted slice of `(task_id, status, updated_at)`.
+#[must_use]
+pub fn compute_selection_digest(domain: &[u8], items: &[(String, String, String)]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update((items.len() as u64).to_be_bytes());
+    for (id, status, updated) in items {
+        for field in [id.as_str(), status.as_str(), updated.as_str()] {
+            hasher.update((field.len() as u64).to_be_bytes());
+            hasher.update(field.as_bytes());
+        }
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Generate a valid canonical starter PRD markdown document when creating a PRD without custom markdown.
+#[must_use]
+pub fn starter_prd_markdown(prd_id: &str, title: Option<&str>, summary: Option<&str>) -> String {
+    let heading = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(prd_id);
+    let body_summary = summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Define scope, goals, and verifiable requirements for this campaign.");
+    format!(
+        "# Project: {heading}\n\n## Summary\n\n{body_summary}\n\n## Goals\n\n- Deliver verifiable milestones tracked in Anvil State.\n\n## Requirements\n\n- R001: Capture explicit acceptance criteria and verification commands for every task.\n"
+    )
+}
+
+/// Compute whether a task is editable inline based on status, active claim, and bundle ownership.
+#[must_use]
+pub fn evaluate_task_editability(
+    status: &str,
+    has_active_claim: bool,
+    bundle_owned: bool,
+    writable: bool,
+) -> TaskEditabilityV2 {
+    if matches!(
+        status,
+        "claimed" | "in_progress" | "blocked" | "needs_review" | "accepted" | "done" | "closed"
+    ) {
+        return TaskEditabilityV2 {
+            editable: false,
+            reason: Some(
+                "Task cannot be edited while claimed, under review, or terminal.".to_owned(),
+            ),
+        };
+    }
+    if bundle_owned {
+        return TaskEditabilityV2 {
+            editable: false,
+            reason: Some("Task belongs to a non-terminal execution bundle.".to_owned()),
+        };
+    }
+    if has_active_claim {
+        return TaskEditabilityV2 {
+            editable: false,
+            reason: Some("Release the active claim before revising task specification.".to_owned()),
+        };
+    }
+    if !writable {
+        return TaskEditabilityV2 {
+            editable: false,
+            reason: Some("Read-only session or external reader.".to_owned()),
+        };
+    }
+    TaskEditabilityV2 {
+        editable: true,
+        reason: None,
+    }
+}
+
+/// Compute allowed workflow action descriptors purely in-memory from task + PRD + claim + bundle state.
+#[must_use]
+pub fn compute_task_actions(
+    status: &str,
+    prd_approved: bool,
+    has_active_claim: bool,
+    claim_holder: Option<&str>,
+    bundle_owned: bool,
+    actor: Option<&str>,
+    writable: bool,
+) -> Vec<Map<String, Value>> {
+    if !writable {
+        return Vec::new();
+    }
+    let mut ids: Vec<&'static str> = Vec::with_capacity(6);
+    match status {
+        "proposed" => {
+            ids.push("backlog");
+            ids.push("close");
+        }
+        "drafted" => {
+            if prd_approved && !has_active_claim {
+                ids.push("ready");
+            }
+            ids.push("close");
+        }
+        "reviewed" => {
+            if prd_approved && !has_active_claim {
+                ids.push("ready");
+            }
+            ids.push("close");
+        }
+        "ready" => {
+            if !has_active_claim && !bundle_owned {
+                ids.push("claim");
+            }
+            ids.push("block");
+            ids.push("close");
+        }
+        "claimed" => {
+            if has_active_claim && (actor.is_none() || claim_holder == actor) {
+                ids.push("start");
+                ids.push("release");
+            }
+            ids.push("block");
+            ids.push("close");
+        }
+        "in_progress" => {
+            if has_active_claim && (actor.is_none() || claim_holder == actor) {
+                ids.push("release");
+            }
+            ids.push("block");
+            ids.push("close");
+        }
+        "blocked" => {
+            ids.push("resume");
+            ids.push("close");
+        }
+        "needs_review" => {
+            if !bundle_owned {
+                ids.push("approve");
+            }
+            ids.push("reject");
+            ids.push("block");
+            ids.push("close");
+        }
+        "rejected" => {
+            ids.push("backlog");
+            ids.push("close");
+        }
+        _ => {}
+    }
+
+    ids.into_iter()
+        .map(|id| {
+            let (label, column) = match id {
+                "ready" => ("Mark Ready", "ready"),
+                "backlog" => ("Return to Drafted", "drafted"),
+                "claim" => ("Claim Task", "claimed"),
+                "release" => ("Release Claim", "ready"),
+                "start" => ("Start Progress", "in_progress"),
+                "block" => ("Block Task", "blocked"),
+                "resume" => ("Resume Task", "ready"),
+                "approve" => ("Approve", "accepted"),
+                "reject" => ("Reject", "rejected"),
+                "close" => ("Close Task", "closed"),
+                _ => ("Action", "unknown"),
+            };
+            let mut m = Map::new();
+            m.insert("id".to_owned(), Value::String(id.to_owned()));
+            m.insert("label".to_owned(), Value::String(label.to_owned()));
+            m.insert("column".to_owned(), Value::String(column.to_owned()));
+            m.insert(
+                "requires_reason".to_owned(),
+                Value::Bool(matches!(id, "block" | "reject" | "close")),
+            );
+            m
+        })
+        .collect()
+}
+
+struct PrdBulkRow {
+    prd_id: String,
+    title: String,
+    status: String,
+    content_sha256: String,
+    revision: u64,
+    approved_revision: Option<u64>,
+    created_at: String,
+    updated_at: String,
+}
+
+struct TaskBulkRow {
+    task_id: String,
+    prd_id: String,
+    title: String,
+    status: String,
+    acceptance_criteria_json: String,
+    verification_contract_json: String,
+    depends_on_json: String,
+    conflict_files_json: String,
+    conflict_groups_json: String,
+    active_claim_id: Option<String>,
+    block_reason: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+struct ActiveClaimBulkRow {
+    claim_id: String,
+    task_id: String,
+    prd_id: String,
+    holder: String,
+    session_id: Option<String>,
+    claimed_at: String,
+    lease_expires_at: String,
+    updated_at: String,
+    renewed_count: u64,
+    latest_progress_phase: Option<String>,
+}
+
+/// Serialize the complete board snapshot directly to JSON bytes matching
+/// [`RepositorySnapshotResponseV2`] using 7 bulk SQL queries and zero intermediate
+/// `serde_json::Value` DOM trees (`<50 ms` for 1,000 tasks even in debug builds).
+pub async fn build_repository_snapshot_json_bytes(
+    pool: &ReadOnlyPool,
+    repo: &EnrolledRepository,
+    machine: &MachineIdentityV2,
+    allow_writes: bool,
+    actor: Option<String>,
+) -> Result<Vec<u8>, ApiError> {
+    #[derive(Serialize)]
+    struct StaticAction {
+        id: &'static str,
+        label: &'static str,
+        column: &'static str,
+        requires_reason: bool,
+    }
+
+    const ACT_READY: StaticAction = StaticAction {
+        id: "ready",
+        label: "Mark Ready",
+        column: "ready",
+        requires_reason: false,
+    };
+    const ACT_BACKLOG: StaticAction = StaticAction {
+        id: "backlog",
+        label: "Return to Drafted",
+        column: "drafted",
+        requires_reason: false,
+    };
+    const ACT_CLAIM: StaticAction = StaticAction {
+        id: "claim",
+        label: "Claim Task",
+        column: "claimed",
+        requires_reason: false,
+    };
+    const ACT_RELEASE: StaticAction = StaticAction {
+        id: "release",
+        label: "Release Claim",
+        column: "ready",
+        requires_reason: false,
+    };
+    const ACT_START: StaticAction = StaticAction {
+        id: "start",
+        label: "Start Progress",
+        column: "in_progress",
+        requires_reason: false,
+    };
+    const ACT_BLOCK: StaticAction = StaticAction {
+        id: "block",
+        label: "Block Task",
+        column: "blocked",
+        requires_reason: true,
+    };
+    const ACT_RESUME: StaticAction = StaticAction {
+        id: "resume",
+        label: "Resume Task",
+        column: "ready",
+        requires_reason: false,
+    };
+    const ACT_APPROVE: StaticAction = StaticAction {
+        id: "approve",
+        label: "Approve",
+        column: "accepted",
+        requires_reason: false,
+    };
+    const ACT_REJECT: StaticAction = StaticAction {
+        id: "reject",
+        label: "Reject",
+        column: "rejected",
+        requires_reason: true,
+    };
+    const ACT_CLOSE: StaticAction = StaticAction {
+        id: "close",
+        label: "Close Task",
+        column: "closed",
+        requires_reason: true,
+    };
+
+    #[derive(Serialize)]
+    struct FastPrd<'a> {
+        id: &'a str,
+        title: &'a str,
+        status: &'a str,
+        content_sha256: &'a str,
+        revision: u64,
+        approved_revision: Option<u64>,
+        created_at: &'a str,
+        updated_at: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct FastTask<'a> {
+        id: &'a str,
+        local_id: &'a str,
+        prd_id: &'a str,
+        title: &'a str,
+        status: &'a str,
+        acceptance_criteria: &'a RawValue,
+        verification_contract: &'a RawValue,
+        depends_on: &'a RawValue,
+        conflict_files: &'a RawValue,
+        conflict_groups: &'a RawValue,
+        active_claim_id: Option<&'a str>,
+        block_reason: Option<&'a str>,
+        has_evidence: bool,
+        created_at: &'a str,
+        updated_at: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct FastActiveClaim<'a> {
+        claim_id: &'a str,
+        task_id: &'a str,
+        prd_id: &'a str,
+        holder: &'a str,
+        session_id: Option<&'a str>,
+        claimed_at: &'a str,
+        lease_expires_at: &'a str,
+        renewed_count: u64,
+        latest_progress_phase: Option<&'a str>,
+    }
+
+    #[derive(Serialize)]
+    struct FastProject<'a> {
+        project_id: &'a str,
+        name: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct FastPayload<'a> {
+        project: FastProject<'a>,
+        prds: Vec<FastPrd<'a>>,
+        tasks: Vec<FastTask<'a>>,
+        active_claims: Vec<FastActiveClaim<'a>>,
+    }
+
+    #[derive(Serialize)]
+    struct FastSnapshotInner<'a> {
+        operation_id: &'static str,
+        operation_version: u32,
+        output_schema_id: &'static str,
+        api_version: &'static str,
+        schema_version: u32,
+        digest_algorithm: &'static str,
+        digest: String,
+        truncated: bool,
+        last_event_seq: u64,
+        last_event_id: Option<String>,
+        payload: FastPayload<'a>,
+    }
+
+    struct OrderedMapSlice<'a, V>(&'a [(&'a str, V)]);
+
+    impl<V: Serialize> Serialize for OrderedMapSlice<'_, V> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_map(self.0.iter().map(|(k, v)| (*k, v)))
+        }
+    }
+
+    #[derive(Serialize)]
+    struct FastWorkflow<'a> {
+        enabled: bool,
+        actions: OrderedMapSlice<'a, Vec<&'static StaticAction>>,
+        versions: OrderedMapSlice<'a, String>,
+        closures: BTreeMap<&'static str, &'static str>,
+        reason: Option<&'static str>,
+    }
+
+    #[derive(Serialize)]
+    struct FastEditability {
+        editable: bool,
+        reason: Option<&'static str>,
+    }
+
+    #[derive(Serialize)]
+    struct FastSnapshotResponse<'a> {
+        api_version: &'static str,
+        observed_at: String,
+        machine: &'a MachineIdentityV2,
+        repository: RepositorySummaryV2,
+        snapshot: FastSnapshotInner<'a>,
+        task_revisions: OrderedMapSlice<'a, u64>,
+        task_editability: OrderedMapSlice<'a, FastEditability>,
+        claim_telemetry: BTreeMap<&'a str, ClaimTelemetryV2>,
+        workflow: FastWorkflow<'a>,
+    }
+
+    let writable = allow_writes && repo.native_writer;
+    let repo_clone = repo.clone();
+    let machine_clone = machine.clone();
+
+    pool.with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+        let forbidden = [repo_clone.repo_root.as_path(), repo_clone.state_dir.as_path()];
+
+        let mut project_id = repo_clone.project_id.clone();
+        let mut project_name = repo_clone.label.clone();
+        {
+            let mut stmt = conn
+                .prepare_cached("SELECT key, value FROM meta")
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                let (k, v) = r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?;
+                if k == "project_id" {
+                    project_id = v;
+                } else if k == "name" {
+                    project_name = v;
+                }
+            }
+        }
+
+        let mut prds = Vec::new();
+        let mut prd_approved_map: HashMap<String, bool> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT prd_id, title, status, content_sha256, revision, approved_revision,
+                            created_at, updated_at
+                     FROM prds ORDER BY prd_id",
+                )
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let rev: i64 = row.get(4)?;
+                    let app_rev: Option<i64> = row.get(5)?;
+                    Ok(PrdBulkRow {
+                        prd_id: row.get(0)?,
+                        title: row.get(1)?,
+                        status: row.get(2)?,
+                        content_sha256: row.get(3)?,
+                        revision: u64::try_from(rev).unwrap_or(1),
+                        approved_revision: app_rev.and_then(|v| u64::try_from(v).ok()),
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                    })
+                })
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                let prd = r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?;
+                prd_approved_map.insert(prd.prd_id.clone(), prd.status == "approved");
+                prds.push(prd);
+            }
+        }
+
+        let mut tasks = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
+                            verification_contract_json, depends_on_json, conflict_files_json,
+                            conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
+                     FROM tasks ORDER BY prd_id, task_id",
+                )
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(TaskBulkRow {
+                        task_id: row.get(0)?,
+                        prd_id: row.get(1)?,
+                        title: row.get(2)?,
+                        status: row.get(3)?,
+                        acceptance_criteria_json: row.get(4)?,
+                        verification_contract_json: row.get(5)?,
+                        depends_on_json: row.get(6)?,
+                        conflict_files_json: row.get(7)?,
+                        conflict_groups_json: row.get(8)?,
+                        active_claim_id: row.get(9)?,
+                        block_reason: row.get(10)?,
+                        created_at: row.get(11)?,
+                        updated_at: row.get(12)?,
+                    })
+                })
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                tasks.push(r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?);
+            }
+        }
+
+        let mut active_claims_by_task: HashMap<String, ActiveClaimBulkRow> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
+                            c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
+                            p.phase
+                     FROM claims c
+                     LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
+                     WHERE c.status = 'active'",
+                )
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let renewed: i64 = row.get(8)?;
+                    Ok(ActiveClaimBulkRow {
+                        claim_id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        prd_id: row.get(2)?,
+                        holder: row.get(3)?,
+                        session_id: row.get(4)?,
+                        claimed_at: row.get(5)?,
+                        lease_expires_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                        renewed_count: u64::try_from(renewed).unwrap_or(0),
+                        latest_progress_phase: row.get(9)?,
+                    })
+                })
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                let claim = r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?;
+                active_claims_by_task.insert(claim.task_id.clone(), claim);
+            }
+        }
+
+        let mut bundle_owned_tasks: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT bm.task_id
+                     FROM bundle_members bm
+                     INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
+                     WHERE b.status NOT IN ('completed', 'superseded', 'withdrawn')",
+                )
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                bundle_owned_tasks.insert(r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?);
+            }
+        }
+
+        let mut latest_evidence_seq: HashMap<String, u64> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare_cached("SELECT task_id, MAX(seq) FROM task_evidence GROUP BY task_id")
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let seq: i64 = row.get(1)?;
+                    Ok((row.get::<_, String>(0)?, u64::try_from(seq).unwrap_or(0)))
+                })
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                let (tid, seq) = r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?;
+                latest_evidence_seq.insert(tid, seq);
+            }
+        }
+
+        let frontier: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT seq, event_id FROM events_index ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+        let (last_event_seq, last_event_id) = match frontier {
+            Some((seq, id)) => (u64::try_from(seq).unwrap_or(0), Some(id)),
+            None => (0, None),
+        };
+
+        let empty_arr = RawValue::from_string("[]".to_owned())
+            .map_err(|e| ApiError::bad_gateway("json_error", e.to_string(), &forbidden))?;
+        let empty_obj = RawValue::from_string("{}".to_owned())
+            .map_err(|e| ApiError::bad_gateway("json_error", e.to_string(), &forbidden))?;
+
+        let keys: Vec<String> = tasks
+            .iter()
+            .map(|t| task_board_key(&t.prd_id, &t.task_id))
+            .collect();
+
+        let mut task_revisions: Vec<(&str, u64)> = Vec::with_capacity(tasks.len());
+        let mut task_editability: Vec<(&str, FastEditability)> = Vec::with_capacity(tasks.len());
+        let mut claim_telemetry: BTreeMap<&str, ClaimTelemetryV2> = BTreeMap::new();
+        let mut workflow_actions: Vec<(&str, Vec<&'static StaticAction>)> =
+            Vec::with_capacity(tasks.len());
+        let mut workflow_versions: Vec<(&str, String)> = Vec::with_capacity(tasks.len());
+        let mut fast_tasks: Vec<FastTask<'_>> = Vec::with_capacity(tasks.len());
+        let mut raw_cache: HashMap<&str, &RawValue> = HashMap::with_capacity(64);
+
+        let mut snap_hasher = Sha256::new();
+        snap_hasher.update(b"anvil.v2.snapshot\0");
+        snap_hasher.update(last_event_seq.to_be_bytes());
+        if let Some(ref eid) = last_event_id {
+            snap_hasher.update(eid.as_bytes());
+        }
+
+        for (t, key) in tasks.iter().zip(keys.iter()) {
+            let key_ref = key.as_str();
+            let local_id = local_task_id(&t.task_id, &t.prd_id);
+            let prd_approved = prd_approved_map.get(&t.prd_id).copied().unwrap_or(false);
+            let active_claim = active_claims_by_task.get(&t.task_id);
+            let has_active_claim = active_claim.is_some() || t.active_claim_id.is_some();
+            let bundle_owned = bundle_owned_tasks.contains(&t.task_id);
+            let ev_seq = latest_evidence_seq.get(&t.task_id).copied();
+
+            let version = compute_task_version(
+                &t.task_id,
+                &t.prd_id,
+                &t.title,
+                &t.status,
+                &t.updated_at,
+                t.active_claim_id.as_deref(),
+                ev_seq,
+            );
+            snap_hasher.update(version.as_bytes());
+
+            task_revisions.push((key_ref, 1));
+            let edit = if matches!(
+                t.status.as_str(),
+                "claimed" | "in_progress" | "blocked" | "needs_review" | "accepted" | "done" | "closed"
+            ) {
+                FastEditability {
+                    editable: false,
+                    reason: Some("Task cannot be edited while claimed, under review, or terminal."),
+                }
+            } else if bundle_owned {
+                FastEditability {
+                    editable: false,
+                    reason: Some("Task belongs to a non-terminal execution bundle."),
+                }
+            } else if has_active_claim {
+                FastEditability {
+                    editable: false,
+                    reason: Some("Release the active claim before revising task specification."),
+                }
+            } else if !writable {
+                FastEditability {
+                    editable: false,
+                    reason: Some("Read-only session or external reader."),
+                }
+            } else {
+                FastEditability {
+                    editable: true,
+                    reason: None,
+                }
+            };
+            task_editability.push((key_ref, edit));
+
+            if let Some(claim) = active_claim {
+                claim_telemetry.insert(
+                    key_ref,
+                    ClaimTelemetryV2 {
+                        claim_id: claim.claim_id.clone(),
+                        claimed_by: sanitize_message(&claim.holder, &forbidden),
+                        session_id: claim
+                            .session_id
+                            .as_deref()
+                            .map(|s| sanitize_message(s, &forbidden)),
+                        created_at: claim.claimed_at.clone(),
+                        lease_expires_at: claim.lease_expires_at.clone(),
+                        last_heartbeat_at: claim.updated_at.clone(),
+                        renewal_count: claim.renewed_count,
+                        last_renewed_at: if claim.renewed_count > 0 {
+                            Some(claim.updated_at.clone())
+                        } else {
+                            None
+                        },
+                        latest_progress_phase: claim
+                            .latest_progress_phase
+                            .as_deref()
+                            .map(|s| sanitize_message(s, &forbidden)),
+                    },
+                );
+            }
+
+            let mut acts: Vec<&'static StaticAction> = Vec::with_capacity(4);
+            if writable {
+                match t.status.as_str() {
+                    "proposed" | "rejected" => {
+                        acts.push(&ACT_BACKLOG);
+                        acts.push(&ACT_CLOSE);
+                    }
+                    "drafted" | "reviewed" => {
+                        if prd_approved && !has_active_claim {
+                            acts.push(&ACT_READY);
+                        }
+                        acts.push(&ACT_CLOSE);
+                    }
+                    "ready" => {
+                        if !has_active_claim && !bundle_owned {
+                            acts.push(&ACT_CLAIM);
+                        }
+                        acts.push(&ACT_BLOCK);
+                        acts.push(&ACT_CLOSE);
+                    }
+                    "claimed" => {
+                        if has_active_claim
+                            && (actor.is_none()
+                                || active_claim.map(|c| c.holder.as_str()) == actor.as_deref())
+                        {
+                            acts.push(&ACT_START);
+                            acts.push(&ACT_RELEASE);
+                        }
+                        acts.push(&ACT_BLOCK);
+                        acts.push(&ACT_CLOSE);
+                    }
+                    "in_progress" => {
+                        if has_active_claim
+                            && (actor.is_none()
+                                || active_claim.map(|c| c.holder.as_str()) == actor.as_deref())
+                        {
+                            acts.push(&ACT_RELEASE);
+                        }
+                        acts.push(&ACT_BLOCK);
+                        acts.push(&ACT_CLOSE);
+                    }
+                    "blocked" => {
+                        acts.push(&ACT_RESUME);
+                        acts.push(&ACT_CLOSE);
+                    }
+                    "needs_review" => {
+                        if !bundle_owned {
+                            acts.push(&ACT_APPROVE);
+                        }
+                        acts.push(&ACT_REJECT);
+                        acts.push(&ACT_BLOCK);
+                        acts.push(&ACT_CLOSE);
+                    }
+                    _ => {}
+                }
+            }
+            workflow_actions.push((key_ref, acts));
+            workflow_versions.push((key_ref, version));
+
+            fn raw_or_cached<'a>(
+                s: &'a str,
+                empty_literal: &str,
+                fallback: &'a RawValue,
+                cache: &mut HashMap<&'a str, &'a RawValue>,
+            ) -> &'a RawValue {
+                if s == empty_literal || s.is_empty() {
+                    return fallback;
+                }
+                if let Some(&cached) = cache.get(s) {
+                    return cached;
+                }
+                let parsed = serde_json::from_str::<&'a RawValue>(s).unwrap_or(fallback);
+                if cache.len() < 256 {
+                    cache.insert(s, parsed);
+                }
+                parsed
+            }
+
+            fast_tasks.push(FastTask {
+                id: &t.task_id,
+                local_id,
+                prd_id: &t.prd_id,
+                title: &t.title,
+                status: &t.status,
+                acceptance_criteria: raw_or_cached(
+                    &t.acceptance_criteria_json,
+                    "[]",
+                    empty_arr.as_ref(),
+                    &mut raw_cache,
+                ),
+                verification_contract: raw_or_cached(
+                    &t.verification_contract_json,
+                    "{}",
+                    empty_obj.as_ref(),
+                    &mut raw_cache,
+                ),
+                depends_on: raw_or_cached(
+                    &t.depends_on_json,
+                    "[]",
+                    empty_arr.as_ref(),
+                    &mut raw_cache,
+                ),
+                conflict_files: raw_or_cached(
+                    &t.conflict_files_json,
+                    "[]",
+                    empty_arr.as_ref(),
+                    &mut raw_cache,
+                ),
+                conflict_groups: raw_or_cached(
+                    &t.conflict_groups_json,
+                    "[]",
+                    empty_arr.as_ref(),
+                    &mut raw_cache,
+                ),
+                active_claim_id: t.active_claim_id.as_deref(),
+                block_reason: t.block_reason.as_deref(),
+                has_evidence: ev_seq.is_some(),
+                created_at: &t.created_at,
+                updated_at: &t.updated_at,
+            });
+        }
+
+        let fast_prds: Vec<FastPrd<'_>> = prds
+            .iter()
+            .map(|p| FastPrd {
+                id: &p.prd_id,
+                title: &p.title,
+                status: &p.status,
+                content_sha256: &p.content_sha256,
+                revision: p.revision,
+                approved_revision: p.approved_revision,
+                created_at: &p.created_at,
+                updated_at: &p.updated_at,
+            })
+            .collect();
+
+        let fast_claims: Vec<FastActiveClaim<'_>> = active_claims_by_task
+            .values()
+            .map(|c| FastActiveClaim {
+                claim_id: &c.claim_id,
+                task_id: &c.task_id,
+                prd_id: &c.prd_id,
+                holder: &c.holder,
+                session_id: c.session_id.as_deref(),
+                claimed_at: &c.claimed_at,
+                lease_expires_at: &c.lease_expires_at,
+                renewed_count: c.renewed_count,
+                latest_progress_phase: c.latest_progress_phase.as_deref(),
+            })
+            .collect();
+
+        let response = FastSnapshotResponse {
+            api_version: API_V2_VERSION,
+            observed_at: Timestamp::now().to_rfc3339_z(),
+            machine: &machine_clone,
+            repository: repository_summary(&repo_clone, allow_writes),
+            snapshot: FastSnapshotInner {
+                operation_id: "state.project.snapshot",
+                operation_version: 1,
+                output_schema_id: "anvil.state.project-snapshot.v1",
+                api_version: API_V2_VERSION,
+                schema_version: anvil_store::SCHEMA_VERSION,
+                digest_algorithm: "sha256",
+                digest: hex::encode(snap_hasher.finalize()),
+                truncated: false,
+                last_event_seq,
+                last_event_id,
+                payload: FastPayload {
+                    project: FastProject {
+                        project_id: &project_id,
+                        name: &project_name,
+                    },
+                    prds: fast_prds,
+                    tasks: fast_tasks,
+                    active_claims: fast_claims,
+                },
+            },
+            task_revisions: OrderedMapSlice(&task_revisions),
+            task_editability: OrderedMapSlice(&task_editability),
+            claim_telemetry,
+            workflow: FastWorkflow {
+                enabled: writable,
+                actions: OrderedMapSlice(&workflow_actions),
+                versions: OrderedMapSlice(&workflow_versions),
+                closures: BTreeMap::new(),
+                reason: if writable {
+                    None
+                } else if allow_writes {
+                    Some("This repository uses a read-only reader.")
+                } else {
+                    Some("Read-only session.")
+                },
+            },
+        };
+
+        let mut out = Vec::with_capacity(tasks.len().saturating_mul(600).max(4096));
+        serde_json::to_writer(&mut out, &response)
+            .map_err(|e| ApiError::bad_gateway("serialize_failed", e.to_string(), &forbidden))?;
+        Ok(out)
+    })
+    .await
+}
+
+/// Build the typed [`RepositorySnapshotResponseV2`] using [`build_repository_snapshot_json_bytes`].
+pub async fn build_repository_snapshot(
+    pool: &ReadOnlyPool,
+    repo: &EnrolledRepository,
+    machine: &MachineIdentityV2,
+    allow_writes: bool,
+    actor: Option<String>,
+) -> Result<RepositorySnapshotResponseV2, ApiError> {
+    let bytes =
+        build_repository_snapshot_json_bytes(pool, repo, machine, allow_writes, actor).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::bad_gateway("snapshot_decode_failed", e.to_string(), &[]))
+}
+
+/// Read managed PRD markdown symlink-safely (`O_NOFOLLOW`, bounded to `MAX_PRD_BYTES`).
+pub fn read_managed_prd_markdown(
+    state_dir: &Path,
+    prd_id: &str,
+) -> Result<Option<String>, ApiError> {
+    let valid_prd = normalize_prd_id(prd_id)?;
+    let rel = Path::new(MANAGED_PRDS_DIRNAME).join(format!("{}.md", valid_prd.as_str()));
+    ensure_no_symlink_under(state_dir, &rel)?;
+    let path = state_dir.join(rel);
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+
+    let mut file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            #[cfg(unix)]
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(ApiError::bad_request(
+                    "symlink_refused",
+                    "Refusing to read symlinked managed PRD file.",
+                ));
+            }
+            return Err(ApiError::bad_gateway(
+                "prd_read_failed",
+                err.to_string(),
+                &[state_dir],
+            ));
+        }
+    };
+
+    let meta = file
+        .metadata()
+        .map_err(|e| ApiError::bad_gateway("prd_read_failed", e.to_string(), &[state_dir]))?;
+    if !meta.is_file() || meta.len() > MAX_PRD_BYTES as u64 {
+        return Err(ApiError::bad_gateway(
+            "prd_too_large",
+            "Managed PRD file is not a regular file or exceeds size ceiling.",
+            &[state_dir],
+        ));
+    }
+
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(MAX_PRD_BYTES));
+    file.by_ref()
+        .take((MAX_PRD_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| ApiError::bad_gateway("prd_read_failed", e.to_string(), &[state_dir]))?;
+    if buf.len() > MAX_PRD_BYTES {
+        return Err(ApiError::bad_gateway(
+            "prd_too_large",
+            "Managed PRD file exceeds size ceiling.",
+            &[state_dir],
+        ));
+    }
+    let text = String::from_utf8(buf).map_err(|_| {
+        ApiError::bad_gateway(
+            "prd_invalid_utf8",
+            "Managed PRD is not valid UTF-8.",
+            &[state_dir],
+        )
+    })?;
+    Ok(Some(text))
+}
+
+/// Extract open questions / decisions from PRD markdown cleanly.
+#[must_use]
+pub fn extract_prd_decisions(
+    prd_id: &str,
+    markdown: &str,
+) -> (Vec<PrdDecisionItemV2>, BTreeMap<String, u64>, Vec<String>) {
+    let mut decisions = Vec::new();
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut warnings = Vec::new();
+
+    match parse_prd(markdown) {
+        Ok(parsed) => {
+            for (idx, question) in parsed.open_questions.iter().enumerate() {
+                let id = format!("OQ{:03}", idx + 1);
+                decisions.push(PrdDecisionItemV2 {
+                    id: id.clone(),
+                    kind: "open_question".to_owned(),
+                    location: "Open Questions".to_owned(),
+                    text: question.clone(),
+                    context_paragraph: question.clone(),
+                    suggested_resolution_field: "Decisions".to_owned(),
+                    prd_ref: format!("{prd_id}#{id}"),
+                });
+                *counts.entry("open_question".to_owned()).or_insert(0) += 1;
+            }
+        }
+        Err(err) => {
+            for diag in err.diagnostics.into_iter().take(10) {
+                warnings.push(format!("line {}: {}", diag.line, diag.message));
+            }
+        }
+    }
+
+    (decisions, counts, warnings)
+}
+
+/// Build [`PrdDocumentResponseV2`] for `GET /api/v2/repositories/{id}/prds/{prd_id}`.
+pub async fn build_prd_document(
+    pool: &ReadOnlyPool,
+    repo: &EnrolledRepository,
+    prd_id: &str,
+) -> Result<PrdDocumentResponseV2, ApiError> {
+    let canonical_prd = normalize_prd_id(prd_id)?;
+    let requested_prd = prd_id.to_owned();
+    let prd_owned = canonical_prd.to_string();
+    let repo_clone = repo.clone();
+
+    pool.with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+        let forbidden = [
+            repo_clone.repo_root.as_path(),
+            repo_clone.state_dir.as_path(),
+        ];
+        let row: Option<(String, String, String, String, i64)> = conn
+            .query_row(
+                "SELECT prd_id, title, status, content_sha256, revision
+                 FROM prds WHERE prd_id = ?1 OR prd_id = ?2 LIMIT 1",
+                params![prd_owned, requested_prd],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+
+        let Some((stored_prd_id, title, status, content_sha256, rev)) = row else {
+            return Err(ApiError::not_found(
+                "prd_not_found",
+                "PRD does not exist in this repository.",
+            ));
+        };
+
+        let markdown = read_managed_prd_markdown(&repo_clone.state_dir, &stored_prd_id)?;
+        let (
+            content_available,
+            source_digest,
+            source_size_bytes,
+            decisions,
+            counts_by_kind,
+            parse_warnings,
+        ) = if let Some(ref md) = markdown {
+            let digest = sha256_hex(md.as_bytes());
+            let size = u64::try_from(md.len()).unwrap_or(u64::MAX);
+            let (decs, counts, warns) = extract_prd_decisions(&stored_prd_id, md);
+            (true, Some(digest), Some(size), decs, counts, warns)
+        } else {
+            (false, None, None, Vec::new(), BTreeMap::new(), Vec::new())
+        };
+
+        Ok(PrdDocumentResponseV2 {
+            api_version: API_V2_VERSION.to_owned(),
+            repository_id: repo_clone.id,
+            prd_id: stored_prd_id.clone(),
+            title,
+            status,
+            revision: u64::try_from(rev).unwrap_or(1),
+            is_default: stored_prd_id == "PRD-default" || stored_prd_id == "default",
+            content_available,
+            source_digest,
+            content_digest: Some(content_sha256),
+            source_size_bytes,
+            markdown,
+            decisions,
+            counts_by_kind,
+            parse_warnings,
+        })
+    })
+    .await
+}
+
+/// Build [`InboxResponseV2`] across all enrolled repositories, isolating any per-repository errors.
+pub async fn build_inbox(
+    pool: &ReadOnlyPool,
+    repositories: &[EnrolledRepository],
+    allow_writes: bool,
+    actor: Option<String>,
+) -> InboxResponseV2 {
+    let mut tasks = Vec::new();
+    let mut decisions = Vec::new();
+    let mut repo_errors = Vec::new();
+    let mut repos_ok: u64 = 0;
+
+    for repo in repositories {
+        let writable = allow_writes && repo.native_writer;
+        let repo_clone = repo.clone();
+        let actor_clone = actor.clone();
+        let res = pool
+            .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+                let forbidden = [repo_clone.repo_root.as_path(), repo_clone.state_dir.as_path()];
+                let mut prd_approved: HashMap<String, bool> = HashMap::new();
+                let mut prd_ids: Vec<String> = Vec::new();
+                {
+                    let mut stmt = conn
+                        .prepare_cached("SELECT prd_id, status FROM prds ORDER BY prd_id")
+                        .map_err(|e| {
+                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                        })?;
+                    let rows = stmt
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        .map_err(|e| {
+                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                        })?;
+                    for r in rows {
+                        let (pid, st) = r.map_err(|e| {
+                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                        })?;
+                        prd_approved.insert(pid.clone(), st == "approved");
+                        prd_ids.push(pid);
+                    }
+                }
+
+                let mut bundle_owned: HashSet<String> = HashSet::new();
+                {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT bm.task_id FROM bundle_members bm
+                             INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
+                             WHERE b.status NOT IN ('completed', 'superseded', 'withdrawn')",
+                        )
+                        .map_err(|e| {
+                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                        })?;
+                    let rows = stmt
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(|e| {
+                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                        })?;
+                    for r in rows {
+                        bundle_owned.insert(r.map_err(|e| {
+                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                        })?);
+                    }
+                }
+
+                let mut repo_tasks = Vec::new();
+                {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
+                                    EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id)
+                             FROM tasks t
+                             WHERE t.status = 'needs_review'
+                             ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC",
+                        )
+                        .map_err(|e| {
+                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                        })?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, bool>(4)?,
+                            ))
+                        })
+                        .map_err(|e| {
+                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                        })?;
+                    for r in rows {
+                        let (stored_id, prd_id, title, updated_at, has_ev) = r.map_err(|e| {
+                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                        })?;
+                        let approved = prd_approved.get(&prd_id).copied().unwrap_or(false);
+                        let owned = bundle_owned.contains(&stored_id);
+                        let actions = compute_task_actions(
+                            "needs_review",
+                            approved,
+                            false,
+                            None,
+                            owned,
+                            actor_clone.as_deref(),
+                            writable,
+                        );
+                        repo_tasks.push(InboxTaskItemV2 {
+                            repository_id: repo_clone.id.clone(),
+                            repository_label: repo_clone.label.clone(),
+                            project_id: repo_clone.project_id.clone(),
+                            prd_id: prd_id.clone(),
+                            task_id: local_task_id(&stored_id, &prd_id).to_owned(),
+                            stored_task_id: stored_id,
+                            title,
+                            priority: "medium".to_owned(),
+                            updated_at,
+                            revision: 1,
+                            has_evidence: has_ev,
+                            actions,
+                        });
+                    }
+                }
+
+                let mut repo_decisions = Vec::new();
+                for pid in prd_ids {
+                    if let Ok(Some(md)) = read_managed_prd_markdown(&repo_clone.state_dir, &pid) {
+                        let (decs, _, _) = extract_prd_decisions(&pid, &md);
+                        for d in decs {
+                            repo_decisions.push(InboxDecisionItemV2 {
+                                repository_id: repo_clone.id.clone(),
+                                repository_label: repo_clone.label.clone(),
+                                project_id: repo_clone.project_id.clone(),
+                                prd_id: pid.clone(),
+                                decision_id: d.id,
+                                kind: d.kind,
+                                location: d.location,
+                                text: d.text,
+                                suggested_resolution_field: d.suggested_resolution_field,
+                                prd_ref: d.prd_ref,
+                            });
+                        }
+                    }
+                }
+
+                Ok((repo_tasks, repo_decisions))
+            })
+            .await;
+
+        match res {
+            Ok((rt, rd)) => {
+                repos_ok += 1;
+                tasks.extend(rt);
+                decisions.extend(rd);
+            }
+            Err(err) => {
+                repo_errors.push(InboxRepoErrorV2 {
+                    repository_id: repo.id.clone(),
+                    repository_label: repo.label.clone(),
+                    code: err.code,
+                    message: err.message,
+                });
+            }
+        }
+    }
+
+    tasks.sort_by(|a, b| {
+        a.updated_at
+            .cmp(&b.updated_at)
+            .then_with(|| a.repository_id.cmp(&b.repository_id))
+            .then_with(|| a.prd_id.cmp(&b.prd_id))
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    decisions.sort_by(|a, b| {
+        a.repository_id
+            .cmp(&b.repository_id)
+            .then_with(|| a.prd_id.cmp(&b.prd_id))
+            .then_with(|| a.decision_id.cmp(&b.decision_id))
+    });
+
+    let summary = InboxSummaryV2 {
+        repositories_total: u64::try_from(repositories.len()).unwrap_or(u64::MAX),
+        repositories_ok: repos_ok,
+        repositories_failed: u64::try_from(repo_errors.len()).unwrap_or(u64::MAX),
+        needs_review_count: u64::try_from(tasks.len()).unwrap_or(u64::MAX),
+        decision_count: u64::try_from(decisions.len()).unwrap_or(u64::MAX),
+    };
+
+    InboxResponseV2 {
+        api_version: API_V2_VERSION.to_owned(),
+        observed_at: Timestamp::now().to_rfc3339_z(),
+        tasks,
+        decisions,
+        repository_errors: repo_errors,
+        summary,
+    }
+}
+
+/// Build [`TaskInspectionResponseV2`] for `GET /api/v2/repositories/{id}/tasks/{prd}/{task}/inspection`.
+pub async fn build_task_inspection(
+    pool: &ReadOnlyPool,
+    repo: &EnrolledRepository,
+    prd_id: &str,
+    task_id: &str,
+    allow_writes: bool,
+    actor: Option<String>,
+) -> Result<TaskInspectionResponseV2, ApiError> {
+    validate_entity_id(prd_id, "prd_id")?;
+    validate_entity_id(task_id, "task_id")?;
+    let writable = allow_writes && repo.native_writer;
+    let prd_owned = prd_id.to_owned();
+    let task_owned = task_id.to_owned();
+    let repo_clone = repo.clone();
+
+    pool.with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+        let forbidden = [repo_clone.repo_root.as_path(), repo_clone.state_dir.as_path()];
+        let Some(stored_task_id) = resolve_stored_task_id_in_conn(conn, &prd_owned, &task_owned)?
+        else {
+            return Err(ApiError::not_found(
+                "task_not_found",
+                "Task does not exist in this campaign.",
+            ));
+        };
+
+        let task_row: TaskBulkRow = conn
+            .query_row(
+                "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
+                        verification_contract_json, depends_on_json, conflict_files_json,
+                        conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
+                 FROM tasks WHERE task_id = ?1",
+                params![stored_task_id],
+                |row| {
+                    Ok(TaskBulkRow {
+                        task_id: row.get(0)?,
+                        prd_id: row.get(1)?,
+                        title: row.get(2)?,
+                        status: row.get(3)?,
+                        acceptance_criteria_json: row.get(4)?,
+                        verification_contract_json: row.get(5)?,
+                        depends_on_json: row.get(6)?,
+                        conflict_files_json: row.get(7)?,
+                        conflict_groups_json: row.get(8)?,
+                        active_claim_id: row.get(9)?,
+                        block_reason: row.get(10)?,
+                        created_at: row.get(11)?,
+                        updated_at: row.get(12)?,
+                    })
+                },
+            )
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+
+        let prd_approved: bool = conn
+            .query_row(
+                "SELECT status = 'approved' FROM prds WHERE prd_id = ?1",
+                params![task_row.prd_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+
+        let bundle_owned: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM bundle_members bm
+                    INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
+                    WHERE bm.task_id = ?1 AND b.status NOT IN ('completed', 'superseded', 'withdrawn')
+                )",
+                params![stored_task_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+
+        let active_claim: Option<ActiveClaimBulkRow> = conn
+            .query_row(
+                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
+                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
+                        p.phase
+                 FROM claims c
+                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
+                 WHERE c.task_id = ?1 AND c.status = 'active'
+                 LIMIT 1",
+                params![stored_task_id],
+                |row| {
+                    let renewed: i64 = row.get(8)?;
+                    Ok(ActiveClaimBulkRow {
+                        claim_id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        prd_id: row.get(2)?,
+                        holder: row.get(3)?,
+                        session_id: row.get(4)?,
+                        claimed_at: row.get(5)?,
+                        lease_expires_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                        renewed_count: u64::try_from(renewed).unwrap_or(0),
+                        latest_progress_phase: row.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+
+        let mut evidence_records: Vec<Value> = Vec::new();
+        let mut reviews: Vec<Map<String, Value>> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT seq, claim_id, kind, proof_id, payload_json, recorded_at
+                     FROM task_evidence WHERE task_id = ?1 ORDER BY seq ASC",
+                )
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map(params![stored_task_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                let (seq, cid, kind, pid, payload_json, rec_at) = r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?;
+                let payload: Value =
+                    serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
+                let item = json!({
+                    "seq": seq,
+                    "claim_id": cid,
+                    "kind": kind,
+                    "proof_id": pid,
+                    "payload": payload,
+                    "recorded_at": rec_at,
+                });
+                if kind == "acceptance"
+                    && let Value::Object(obj) = item.clone()
+                {
+                    reviews.push(obj);
+                }
+                evidence_records.push(item);
+            }
+        }
+
+        let mut attempts: Vec<Value> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT attempt_id, claim_id, command, exit_code, passed, duration_ms, recorded_at
+                     FROM evidence_attempts WHERE task_id = ?1 ORDER BY seq ASC",
+                )
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map(params![stored_task_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i32>(3)?,
+                        r.get::<_, i64>(4)? != 0,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                let (aid, cid, cmd, exit_code, passed, dur, rec_at) = r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?;
+                attempts.push(json!({
+                    "attempt_id": aid,
+                    "claim_id": cid,
+                    "command": sanitize_message(&cmd, &forbidden),
+                    "exit_code": exit_code,
+                    "passed": passed,
+                    "duration_ms": dur,
+                    "recorded_at": rec_at,
+                }));
+            }
+        }
+
+        let vc: VerificationContract =
+            serde_json::from_str(&task_row.verification_contract_json).unwrap_or_default();
+        let has_active_claim = active_claim.is_some() || task_row.active_claim_id.is_some();
+        let editability =
+            evaluate_task_editability(&task_row.status, has_active_claim, bundle_owned, writable);
+        let actions = compute_task_actions(
+            &task_row.status,
+            prd_approved,
+            has_active_claim,
+            active_claim.as_ref().map(|c| c.holder.as_str()),
+            bundle_owned,
+            actor.as_deref(),
+            writable,
+        );
+
+        let claim_telemetry = active_claim.as_ref().map(|c| ClaimTelemetryV2 {
+            claim_id: c.claim_id.clone(),
+            claimed_by: sanitize_message(&c.holder, &forbidden),
+            session_id: c.session_id.as_deref().map(|s| sanitize_message(s, &forbidden)),
+            created_at: c.claimed_at.clone(),
+            lease_expires_at: c.lease_expires_at.clone(),
+            last_heartbeat_at: c.updated_at.clone(),
+            renewal_count: c.renewed_count,
+            last_renewed_at: if c.renewed_count > 0 {
+                Some(c.updated_at.clone())
+            } else {
+                None
+            },
+            latest_progress_phase: c
+                .latest_progress_phase
+                .as_deref()
+                .map(|s| sanitize_message(s, &forbidden)),
+        });
+
+        let mut task_map = Map::new();
+        task_map.insert("id".to_owned(), Value::String(task_row.task_id.clone()));
+        task_map.insert("prd_id".to_owned(), Value::String(task_row.prd_id.clone()));
+        task_map.insert("title".to_owned(), Value::String(task_row.title.clone()));
+        task_map.insert("status".to_owned(), Value::String(task_row.status.clone()));
+        task_map.insert(
+            "acceptance_criteria".to_owned(),
+            serde_json::from_str(&task_row.acceptance_criteria_json).unwrap_or_else(|_| json!([])),
+        );
+        task_map.insert(
+            "verification_contract".to_owned(),
+            serde_json::to_value(&vc).unwrap_or_else(|_| json!({})),
+        );
+        task_map.insert(
+            "depends_on".to_owned(),
+            serde_json::from_str(&task_row.depends_on_json).unwrap_or_else(|_| json!([])),
+        );
+        task_map.insert(
+            "conflict_files".to_owned(),
+            serde_json::from_str(&task_row.conflict_files_json).unwrap_or_else(|_| json!([])),
+        );
+        task_map.insert(
+            "conflict_groups".to_owned(),
+            serde_json::from_str(&task_row.conflict_groups_json).unwrap_or_else(|_| json!([])),
+        );
+        task_map.insert(
+            "active_claim_id".to_owned(),
+            json!(task_row.active_claim_id),
+        );
+        task_map.insert("block_reason".to_owned(), json!(task_row.block_reason));
+        task_map.insert("created_at".to_owned(), Value::String(task_row.created_at));
+        task_map.insert("updated_at".to_owned(), Value::String(task_row.updated_at));
+
+        let mut execution = Map::new();
+        execution.insert(
+            "run".to_owned(),
+            Value::Bool(writable && task_row.status == "ready"),
+        );
+
+        let evidence = if evidence_records.is_empty() {
+            None
+        } else {
+            let mut ev_map = Map::new();
+            ev_map.insert("records".to_owned(), Value::Array(evidence_records));
+            Some(ev_map)
+        };
+
+        let mut attempt_view = Map::new();
+        attempt_view.insert(
+            "schema_id".to_owned(),
+            Value::String(anvil_core::ATTEMPT_VIEW_SCHEMA_ID.to_owned()),
+        );
+        attempt_view.insert("task_id".to_owned(), Value::String(stored_task_id.clone()));
+        attempt_view.insert("attempts".to_owned(), Value::Array(attempts.clone()));
+
+        let mut evidence_preflight = Map::new();
+        evidence_preflight.insert(
+            "schema_id".to_owned(),
+            Value::String(anvil_core::EVIDENCE_PREFLIGHT_SCHEMA_ID.to_owned()),
+        );
+        evidence_preflight.insert(
+            "required_commands".to_owned(),
+            json!(vc.required_commands),
+        );
+        evidence_preflight.insert("captured_attempts".to_owned(), json!(attempts.len()));
+        evidence_preflight.insert("advisory_only".to_owned(), Value::Bool(true));
+
+        let git_diff = match GitRepo::discover(&repo_clone.repo_root) {
+            Ok(git_repo) => {
+                let head_ref = git_repo.head_info().ok().and_then(|h| h.commit_sha);
+                GitDiffSummaryV2 {
+                    available: false,
+                    base_ref: None,
+                    head_ref,
+                    files_changed_count: 0,
+                    files: Vec::new(),
+                    patch: String::new(),
+                    truncated: false,
+                    reason: Some("No diff proof range recorded for this task.".to_owned()),
+                }
+            }
+            Err(_) => GitDiffSummaryV2 {
+                available: false,
+                base_ref: None,
+                head_ref: None,
+                files_changed_count: 0,
+                files: Vec::new(),
+                patch: String::new(),
+                truncated: false,
+                reason: Some("Repository root is not a Git repository.".to_owned()),
+            },
+        };
+
+        Ok(TaskInspectionResponseV2 {
+            api_version: API_V2_VERSION.to_owned(),
+            repository_id: repo_clone.id,
+            prd_id: prd_owned.clone(),
+            task_id: local_task_id(&stored_task_id, &prd_owned).to_owned(),
+            stored_task_id,
+            revision: 1,
+            editable: editability.editable,
+            editability_reason: editability.reason,
+            task: task_map,
+            actions,
+            execution,
+            evidence,
+            attempt_view,
+            evidence_preflight,
+            reviews,
+            git_diff,
+            claim_telemetry,
+        })
+    })
+    .await
+}
+
+/// Build [`MergeCheckResponseV2`] natively via `anvil_git::merge_check` (pure read-only `gix`).
+pub async fn build_merge_check(
+    pool: &ReadOnlyPool,
+    repo: &EnrolledRepository,
+    prd_id: &str,
+    task_id: &str,
+) -> Result<MergeCheckResponseV2, ApiError> {
+    validate_entity_id(prd_id, "prd_id")?;
+    validate_entity_id(task_id, "task_id")?;
+    let prd_owned = prd_id.to_owned();
+    let task_owned = task_id.to_owned();
+    let repo_clone = repo.clone();
+
+    pool.with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+        let Some(stored_task_id) = resolve_stored_task_id_in_conn(conn, &prd_owned, &task_owned)?
+        else {
+            return Err(ApiError::not_found(
+                "task_not_found",
+                "Task does not exist in this campaign.",
+            ));
+        };
+        let local_id = local_task_id(&stored_task_id, &prd_owned).to_owned();
+
+        let Ok(git_repo) = GitRepo::discover(&repo_clone.repo_root) else {
+            return Ok(MergeCheckResponseV2 {
+                api_version: API_V2_VERSION.to_owned(),
+                repository_id: repo_clone.id,
+                prd_id: prd_owned,
+                task_id: local_id,
+                stored_task_id,
+                available: false,
+                ok: true,
+                branch: None,
+                base_ref: None,
+                remote_checked: false,
+                base_reason: Some("Not a Git repository.".to_owned()),
+                behind_count: None,
+                has_conflicts: None,
+                conflict_probe: None,
+                reason: Some("Repository root is not a Git repository.".to_owned()),
+                siblings: MergeCheckSiblingsV2::default(),
+            });
+        };
+
+        let head_info = git_repo.head_info().ok();
+        let branch = head_info.as_ref().and_then(|h| h.branch.clone());
+        let base_ref = if git_repo.rev_parse_commit("main").is_ok() {
+            "main"
+        } else if git_repo.rev_parse_commit("master").is_ok() {
+            "master"
+        } else {
+            "HEAD"
+        };
+
+        match merge_check(&git_repo, base_ref, Some("HEAD")) {
+            Ok(report) => Ok(MergeCheckResponseV2 {
+                api_version: API_V2_VERSION.to_owned(),
+                repository_id: repo_clone.id,
+                prd_id: prd_owned,
+                task_id: local_id,
+                stored_task_id,
+                available: true,
+                ok: report.fresh,
+                branch,
+                base_ref: Some(report.base_ref),
+                remote_checked: false,
+                base_reason: None,
+                behind_count: Some(u64::try_from(report.behind_base).unwrap_or(u64::MAX)),
+                has_conflicts: Some(false),
+                conflict_probe: Some("gix-readonly".to_owned()),
+                reason: if report.fresh {
+                    None
+                } else {
+                    Some("Branch is behind base or working tree is dirty.".to_owned())
+                },
+                siblings: MergeCheckSiblingsV2::default(),
+            }),
+            Err(err) => Ok(MergeCheckResponseV2 {
+                api_version: API_V2_VERSION.to_owned(),
+                repository_id: repo_clone.id,
+                prd_id: prd_owned,
+                task_id: local_id,
+                stored_task_id,
+                available: false,
+                ok: true,
+                branch,
+                base_ref: Some(base_ref.to_owned()),
+                remote_checked: false,
+                base_reason: Some(sanitize_message(&err.to_string(), &[&repo_clone.repo_root])),
+                behind_count: None,
+                has_conflicts: None,
+                conflict_probe: None,
+                reason: Some(sanitize_message(&err.to_string(), &[&repo_clone.repo_root])),
+                siblings: MergeCheckSiblingsV2::default(),
+            }),
+        }
+    })
+    .await
+}
+
+/// Build [`ConflictsResponseV2`] via bulk SQL reads of tasks, active claims, and conflict locks.
+pub async fn build_conflicts(
+    pool: &ReadOnlyPool,
+    repo: &EnrolledRepository,
+    prd_filter: Option<&str>,
+) -> Result<ConflictsResponseV2, ApiError> {
+    let prd_canonical = match prd_filter {
+        Some(pid) => Some(normalize_prd_id(pid)?.to_string()),
+        None => None,
+    };
+    let prd_opt = prd_filter.map(ToOwned::to_owned);
+    let repo_clone = repo.clone();
+
+    pool.with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+        let forbidden = [
+            repo_clone.repo_root.as_path(),
+            repo_clone.state_dir.as_path(),
+        ];
+        if let (Some(raw_pid), Some(canon_pid)) = (prd_opt.as_ref(), prd_canonical.as_ref()) {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM prds WHERE prd_id = ?1 OR prd_id = ?2)",
+                    params![canon_pid, raw_pid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            if !exists {
+                return Err(ApiError::not_found(
+                    "prd_not_found",
+                    "Campaign does not exist.",
+                ));
+            }
+        }
+
+        let mut active_task_ids: HashSet<String> = HashSet::new();
+        let mut active_claims: Vec<ActiveClaimSummaryV2> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
+                            c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
+                            p.phase
+                     FROM claims c
+                     LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
+                     WHERE c.status = 'active'
+                     ORDER BY c.claimed_at ASC, c.claim_id ASC",
+                )
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let renewed: i64 = row.get(8)?;
+                    Ok(ActiveClaimBulkRow {
+                        claim_id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        prd_id: row.get(2)?,
+                        holder: row.get(3)?,
+                        session_id: row.get(4)?,
+                        claimed_at: row.get(5)?,
+                        lease_expires_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                        renewed_count: u64::try_from(renewed).unwrap_or(0),
+                        latest_progress_phase: row.get(9)?,
+                    })
+                })
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                let c = r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?;
+                active_task_ids.insert(c.task_id.clone());
+                if prd_canonical
+                    .as_deref()
+                    .is_none_or(|p| p == c.prd_id || prd_opt.as_deref() == Some(c.prd_id.as_str()))
+                {
+                    active_claims.push(ActiveClaimSummaryV2 {
+                        claim_id: c.claim_id,
+                        local_task_id: local_task_id(&c.task_id, &c.prd_id).to_owned(),
+                        task_id: c.task_id,
+                        prd_id: c.prd_id,
+                        claimed_by: sanitize_message(&c.holder, &forbidden),
+                        session_id: c
+                            .session_id
+                            .as_deref()
+                            .map(|s| sanitize_message(s, &forbidden)),
+                        branch: None,
+                        created_at: c.claimed_at,
+                        lease_expires_at: c.lease_expires_at,
+                        last_heartbeat_at: c.updated_at.clone(),
+                        renewal_count: c.renewed_count,
+                        last_renewed_at: if c.renewed_count > 0 {
+                            Some(c.updated_at)
+                        } else {
+                            None
+                        },
+                        latest_progress_phase: c
+                            .latest_progress_phase
+                            .as_deref()
+                            .map(|s| sanitize_message(s, &forbidden)),
+                    });
+                }
+            }
+        }
+
+        // Aggregate declared conflict groups and shared conflict files across tasks.
+        let mut group_tasks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT task_id, prd_id, conflict_groups_json, conflict_files_json FROM tasks",
+                )
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                let (tid, pid, groups_json, files_json) = r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?;
+                if let Some(ref canon_p) = prd_canonical
+                    && canon_p != &pid
+                    && prd_opt.as_deref() != Some(pid.as_str())
+                {
+                    continue;
+                }
+                if let Ok(groups) = serde_json::from_str::<Vec<String>>(&groups_json) {
+                    for g in groups {
+                        group_tasks.entry(g).or_default().insert(tid.clone());
+                    }
+                }
+                if let Ok(files) = serde_json::from_str::<Vec<String>>(&files_json) {
+                    for f in files {
+                        group_tasks
+                            .entry(format!("file:{f}"))
+                            .or_default()
+                            .insert(tid.clone());
+                    }
+                }
+            }
+        }
+
+        let conflict_groups: Vec<ConflictGroupItemV2> = group_tasks
+            .into_iter()
+            .filter(|(name, tids)| !name.starts_with("file:") || tids.len() > 1)
+            .map(|(name, tids)| {
+                let active: Vec<String> = tids
+                    .iter()
+                    .filter(|t| active_task_ids.contains(t.as_str()))
+                    .cloned()
+                    .collect();
+                let is_file = name.starts_with("file:");
+                ConflictGroupItemV2 {
+                    id: name.clone(),
+                    name: name.strip_prefix("file:").unwrap_or(&name).to_owned(),
+                    task_ids: tids.into_iter().collect(),
+                    reason: if is_file {
+                        "Shared conflict file path".to_owned()
+                    } else {
+                        "Declared conflict group".to_owned()
+                    },
+                    active_task_ids: active,
+                }
+            })
+            .collect();
+
+        Ok(ConflictsResponseV2 {
+            api_version: API_V2_VERSION.to_owned(),
+            repository_id: repo_clone.id,
+            project_id: repo_clone.project_id,
+            prd_id: prd_opt,
+            count: u64::try_from(conflict_groups.len()).unwrap_or(u64::MAX),
+            conflict_groups,
+            active_claims,
+        })
+    })
+    .await
+}
+
+/// Build [`BundlesResponseV2`] via bulk SQL reads with cursor pagination (`after_bundle_id`).
+pub async fn build_bundles(
+    pool: &ReadOnlyPool,
+    repo: &EnrolledRepository,
+    prd_filter: Option<&str>,
+    after_bundle_id: Option<&str>,
+) -> Result<BundlesResponseV2, ApiError> {
+    let prd_canonical = match prd_filter {
+        Some(pid) => Some(normalize_prd_id(pid)?.to_string()),
+        None => None,
+    };
+    if let Some(after) = after_bundle_id {
+        validate_bundle_id(after)?;
+    }
+    let prd_opt = prd_filter.map(ToOwned::to_owned);
+    let after_opt = after_bundle_id.map(ToOwned::to_owned);
+    let repo_clone = repo.clone();
+
+    pool.with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+        let forbidden = [repo_clone.repo_root.as_path(), repo_clone.state_dir.as_path()];
+        let mut all_bundles = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT bundle_id, prd_id, coordinator, status, superseded_by,
+                            active_claim_id, review_policy_json, checkpoint_json,
+                            created_at, updated_at
+                     FROM bundles
+                     ORDER BY bundle_id ASC",
+                )
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                    ))
+                })
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                let row = r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?;
+                if let Some(ref canon_p) = prd_canonical
+                    && canon_p != &row.1
+                    && prd_opt.as_deref() != Some(row.1.as_str())
+                {
+                    continue;
+                }
+                if after_opt.as_deref().is_some_and(|a| row.0.as_str() <= a) {
+                    continue;
+                }
+                all_bundles.push(row);
+            }
+        }
+
+        let truncated = all_bundles.len() > BUNDLES_PAGE_LIMIT;
+        all_bundles.truncate(BUNDLES_PAGE_LIMIT);
+
+        let mut members_by_bundle: HashMap<String, Vec<String>> = HashMap::new();
+        if !all_bundles.is_empty() {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT bundle_id, task_id FROM bundle_members ORDER BY bundle_id ASC, position ASC",
+                )
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                let (bid, tid) = r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?;
+                members_by_bundle.entry(bid).or_default().push(tid);
+            }
+        }
+
+        let next_after = if truncated {
+            all_bundles.last().map(|b| b.0.clone())
+        } else {
+            None
+        };
+
+        let plans: Vec<Map<String, Value>> = all_bundles
+            .into_iter()
+            .map(
+                |(bid, pid, coord, status, sup, active_cid, policy_json, ckpt_json, created, updated)| {
+                    let members = members_by_bundle.remove(&bid).unwrap_or_default();
+                    let policy: Value = serde_json::from_str(&policy_json).unwrap_or_else(|_| json!({}));
+                    let checkpoint: Value = ckpt_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or(Value::Null);
+                    let mut m = Map::new();
+                    m.insert("bundle_id".to_owned(), Value::String(bid));
+                    m.insert("prd_id".to_owned(), Value::String(pid));
+                    m.insert("coordinator".to_owned(), Value::String(coord));
+                    m.insert("status".to_owned(), Value::String(status));
+                    m.insert("superseded_by".to_owned(), json!(sup));
+                    m.insert("active_claim_id".to_owned(), json!(active_cid));
+                    m.insert("task_ids".to_owned(), json!(members));
+                    m.insert("review_policy".to_owned(), policy);
+                    m.insert("checkpoint".to_owned(), checkpoint);
+                    m.insert("created_at".to_owned(), Value::String(created));
+                    m.insert("updated_at".to_owned(), Value::String(updated));
+                    m
+                },
+            )
+            .collect();
+
+        let mut pagination = Map::new();
+        pagination.insert("after_bundle_id".to_owned(), json!(after_opt));
+        pagination.insert("next_after_bundle_id".to_owned(), json!(next_after));
+        pagination.insert("limit".to_owned(), json!(BUNDLES_PAGE_LIMIT));
+
+        Ok(BundlesResponseV2 {
+            api_version: API_V2_VERSION.to_owned(),
+            repository_id: repo_clone.id,
+            project_id: repo_clone.project_id,
+            prd_id: prd_opt,
+            plans,
+            truncated,
+            pagination,
+        })
+    })
+    .await
+}
+
+/// Lock-free scan of `events.jsonl` across target enrolled repositories for `/api/v2/events`.
+pub async fn scan_frontier(
+    repositories: Vec<EnrolledRepository>,
+    filter_repo_id: Option<String>,
+) -> FrontierEventV2 {
+    tokio::task::spawn_blocking(move || {
+        let mut states = Vec::new();
+        for repo in repositories {
+            if filter_repo_id.as_deref().is_some_and(|id| id != repo.id) {
+                continue;
+            }
+            let events_path = repo.state_dir.join(EVENTS_LOG_FILENAME);
+            states.push(scan_single_repo_frontier(&repo.id, &events_path));
+        }
+        FrontierEventV2 {
+            api_version: API_V2_VERSION.to_owned(),
+            observed_at: Timestamp::now().to_rfc3339_z(),
+            repositories: states,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| FrontierEventV2 {
+        api_version: API_V2_VERSION.to_owned(),
+        observed_at: Timestamp::now().to_rfc3339_z(),
+        repositories: Vec::new(),
+    })
+}
+
+fn scan_single_repo_frontier(repo_id: &str, events_path: &Path) -> FrontierRepoStateV2 {
+    let Ok(meta) = std::fs::symlink_metadata(events_path) else {
+        return FrontierRepoStateV2 {
+            repository_id: repo_id.to_owned(),
+            available: false,
+            event_count: None,
+            frontier_sha256: None,
+            size_bytes: None,
+        };
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return FrontierRepoStateV2 {
+            repository_id: repo_id.to_owned(),
+            available: false,
+            event_count: None,
+            frontier_sha256: None,
+            size_bytes: None,
+        };
+    }
+
+    let size = meta.len();
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let Ok(mut file) = opts.open(events_path) else {
+        return FrontierRepoStateV2 {
+            repository_id: repo_id.to_owned(),
+            available: false,
+            event_count: None,
+            frontier_sha256: None,
+            size_bytes: None,
+        };
+    };
+
+    let mut hasher = Sha256::new();
+    if size > FRONTIER_FULL_HASH_MAX_BYTES {
+        use std::io::{Seek, SeekFrom};
+        let seek_pos = size.saturating_sub(FRONTIER_TAIL_HASH_BYTES as u64);
+        if file.seek(SeekFrom::Start(seek_pos)).is_err() {
+            return FrontierRepoStateV2 {
+                repository_id: repo_id.to_owned(),
+                available: false,
+                event_count: None,
+                frontier_sha256: None,
+                size_bytes: Some(size),
+            };
+        }
+        let mut tail = Vec::with_capacity(FRONTIER_TAIL_HASH_BYTES);
+        if file.read_to_end(&mut tail).is_err() {
+            return FrontierRepoStateV2 {
+                repository_id: repo_id.to_owned(),
+                available: false,
+                event_count: None,
+                frontier_sha256: None,
+                size_bytes: Some(size),
+            };
+        }
+        hasher.update(format!("tail:{size}:").as_bytes());
+        hasher.update(&tail);
+        return FrontierRepoStateV2 {
+            repository_id: repo_id.to_owned(),
+            available: true,
+            event_count: None,
+            frontier_sha256: Some(hex::encode(hasher.finalize())),
+            size_bytes: Some(size),
+        };
+    }
+
+    let mut buf = [0u8; 16_384];
+    let mut lines: u64 = 0;
+    let mut last_byte: Option<u8> = None;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &buf[..n];
+                hasher.update(slice);
+                lines += u64::try_from(slice.iter().filter(|&&b| b == b'\n').count()).unwrap_or(0);
+                last_byte = slice.last().copied();
+            }
+            Err(_) => {
+                return FrontierRepoStateV2 {
+                    repository_id: repo_id.to_owned(),
+                    available: false,
+                    event_count: None,
+                    frontier_sha256: None,
+                    size_bytes: None,
+                };
+            }
+        }
+    }
+    if last_byte.is_some_and(|b| b != b'\n') {
+        lines += 1;
+    }
+
+    FrontierRepoStateV2 {
+        repository_id: repo_id.to_owned(),
+        available: true,
+        event_count: Some(lines),
+        frontier_sha256: Some(hex::encode(hasher.finalize())),
+        size_bytes: Some(size),
+    }
+}
+
+/// Convenience helper for mapping `TaskStatus` enum to snake_case display string.
+#[must_use]
+pub fn task_status_str(status: TaskStatus) -> String {
+    status.to_string()
+}
