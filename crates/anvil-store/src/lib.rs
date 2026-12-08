@@ -5,6 +5,7 @@
 //! and projects into a clean v2 bundled SQLite WAL database via `BEGIN IMMEDIATE`.
 
 pub mod backup;
+pub mod bundles;
 pub mod claims;
 pub mod error;
 pub mod prd_store;
@@ -17,6 +18,16 @@ pub use backup::{
     BackupReport, RestoreReport, SNAPSHOT_DB_FILENAME, SNAPSHOT_EVENTS_FILENAME,
     SNAPSHOT_MANIFEST_FILENAME, SNAPSHOT_MANIFEST_SCHEMA_VERSION, SnapshotBackupManifest,
     restore_from_snapshot_backup, verify_snapshot_backup,
+};
+pub use bundles::{
+    BundleCheckpointInput, BundleDetailView, BundleGraphAnalysis, BundleMemberDetail,
+    BundleProgressInput, BundleReconcileInput, BundleReconcileOutcome, BundleReviewGateEvaluation,
+    ClaimBundleInput, CompleteBundleInput, CreateBundleInput, FinalizeBundleReviewInput,
+    MAX_BUNDLE_ID_BYTES, MAX_BUNDLE_INDEPENDENT_REVIEWERS, MAX_BUNDLE_LABEL_BYTES,
+    MAX_BUNDLE_NOTE_BYTES, MAX_BUNDLE_PR_URL_BYTES, MAX_BUNDLE_REVIEW_ROUNDS,
+    MAX_BUNDLE_SERIAL_STAGES, MAX_BUNDLE_TASKS, RecordBundleReviewInput, ReleaseBundleClaimInput,
+    RenewBundleClaimInput, SupersedeBundleInput, WithdrawBundleInput, analyze_bundle_graph,
+    evaluate_bundle_review_gate, validate_bundle_id, validate_review_policy,
 };
 pub use claims::{
     AttestProgressInput, CONFLICT_GROUP_LOCK_PREFIX, ClaimIdentity, ConflictHolderDiagnostics,

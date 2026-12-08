@@ -422,6 +422,9 @@ fn probe_reconciliation(
     let packets_dir = ws.state_dir.join("packets");
     if let Ok(entries) = fs::read_dir(&packets_dir) {
         for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
             if let Some(stem) = entry
                 .path()
                 .file_stem()

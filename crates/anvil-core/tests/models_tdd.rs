@@ -1,15 +1,20 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use anvil_core::{
-    AcceptanceDecision, AcceptanceProof, ActorId, AssertionProof, ClaimId,
-    ClaimProgressRecordedData, ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus,
-    CommandProof, CoreError, DelegatedApprovalPolicy, DiffProof, Event, EventId, EventPayload,
-    EvidenceAttemptRecordedData, EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData,
-    MIN_DELEGATED_REVIEW_RECEIPTS, PrdCreatedData, PrdId, PrdParsedData, PrdRequirementRecord,
-    PrdRevisedData, PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectId,
-    ProjectInitializedData, ProofId, ProofKind, TaskClaimedData, TaskCompletedData,
+    AcceptanceDecision, AcceptanceProof, ActorId, AssertionProof, BundleCheckpointRecordedData,
+    BundleCheckpointState, BundleClaimReapedData, BundleClaimReleasedData, BundleClaimRenewedData,
+    BundleClaimedData, BundleCompletedData, BundleCreatedData, BundleDeliveryStage,
+    BundleMemberClaimSpec, BundleProgressRecordedData, BundleReviewFinalizedData,
+    BundleReviewPolicy, BundleReviewRecordedData, BundleStatus, BundleSupersededData,
+    BundleWithdrawnData, ClaimId, ClaimProgressRecordedData, ClaimReapedData, ClaimReleasedData,
+    ClaimRenewedData, ClaimStatus, CommandProof, CoreError, DelegatedApprovalPolicy, DiffProof,
+    Event, EventId, EventPayload, EvidenceAttemptRecordedData, EvidenceBundle, EvidenceGatePolicy,
+    EvidenceSubmittedData, MIN_DELEGATED_REVIEW_RECEIPTS, PrdCreatedData, PrdId, PrdParsedData,
+    PrdRequirementRecord, PrdRevisedData, PrdStatus, PrdStatusChangedData, ProgressAttestedData,
+    ProjectId, ProjectInitializedData, ProofId, ProofKind, TaskClaimedData, TaskCompletedData,
     TaskCreatedData, TaskId, TaskReviewedData, TaskStatus, TaskStatusChangedData, Timestamp,
     VerificationContract, VerificationRecordedData, VerifiedCommandResult, VerifiedProof,
     WorktreeKind, sha256_hex,
@@ -164,6 +169,27 @@ fn models_all_core_structs_roundtrip_and_deny_unknown_fields() {
     assert_roundtrip_and_deny_unknown(&sample_verified_proof(), "VerifiedProof");
     assert_roundtrip_and_deny_unknown(&sample_acceptance_proof(), "AcceptanceProof");
     assert_roundtrip_and_deny_unknown(&sample_evidence_bundle(), "EvidenceBundle");
+    assert_roundtrip_and_deny_unknown(&BundleReviewPolicy::default(), "BundleReviewPolicy");
+    assert_roundtrip_and_deny_unknown(
+        &BundleCheckpointState {
+            review_disposition_event_id: Some(EventId::new("E-0123456789abcdef").unwrap()),
+            current_review_round: Some(1),
+            member_evidence_digests: BTreeMap::from([(
+                TaskId::new("T001").unwrap(),
+                sha256_hex(b"ev"),
+            )]),
+            delivery_stage: Some(BundleDeliveryStage::ReviewedUnintegrated),
+            commit_sha: Some("0123456789abcdef".to_owned()),
+            pr_url: Some("https://example.test/pull/1".to_owned()),
+            checkpointed_at: Some(ts("2026-12-08T12:00:00Z")),
+            checkpointed_by: Some(ActorId::new("lead").unwrap()),
+            last_progress_phase: Some("implementing".to_owned()),
+            last_progress_detail: Some("ok".to_owned()),
+            replaces_bundle_id: Some("B000".to_owned()),
+            last_reason: Some("passed".to_owned()),
+        },
+        "BundleCheckpointState",
+    );
 
     let ev = Event::new(
         1,
@@ -370,6 +396,143 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 task_id: TaskId::new("T001.2").unwrap(),
                 claim_id: ClaimId::new("CLM-0001").unwrap(),
                 acceptance_proof_id: ProofId::new("PRF-acc-1").unwrap(),
+            }),
+        ),
+        (
+            "bundle_created",
+            EventPayload::BundleCreated(BundleCreatedData {
+                bundle_id: "B001".to_owned(),
+                prd_id: PrdId::new("PRD-001").unwrap(),
+                coordinator: ActorId::new("lead").unwrap(),
+                member_task_ids: vec![TaskId::new("T001.2").unwrap()],
+                review_policy: BundleReviewPolicy::default(),
+                replaces_bundle_id: None,
+            }),
+        ),
+        (
+            "bundle_claimed",
+            EventPayload::BundleClaimed(BundleClaimedData {
+                bundle_claim_id: "BCLM-001".to_owned(),
+                bundle_id: "B001".to_owned(),
+                holder: ActorId::new("lead").unwrap(),
+                lease_expires_at: t1,
+                max_expires_at: t2,
+                member_claims: vec![BundleMemberClaimSpec {
+                    claim_id: ClaimId::new("CLM-B001").unwrap(),
+                    task_id: TaskId::new("T001.2").unwrap(),
+                    prd_id: PrdId::new("PRD-001").unwrap(),
+                    generation: 1,
+                    conflict_files: vec!["src/lib.rs".to_owned()],
+                    conflict_groups: vec!["CG-1".to_owned()],
+                    harness_name: Some("codex".to_owned()),
+                    session_id: Some("sess-1".to_owned()),
+                    session_tag: None,
+                    worktree_kind: Some(WorktreeKind::AnvilManaged),
+                }],
+            }),
+        ),
+        (
+            "bundle_progress_recorded",
+            EventPayload::BundleProgressRecorded(BundleProgressRecordedData {
+                bundle_id: "B001".to_owned(),
+                bundle_claim_id: "BCLM-001".to_owned(),
+                phase: "implementing".to_owned(),
+                member_task_id: Some(TaskId::new("T001.2").unwrap()),
+                detail: "progress note".to_owned(),
+            }),
+        ),
+        (
+            "bundle_claim_renewed",
+            EventPayload::BundleClaimRenewed(BundleClaimRenewedData {
+                bundle_claim_id: "BCLM-001".to_owned(),
+                bundle_id: "B001".to_owned(),
+                new_lease_expires_at: t2,
+                renewed_member_claim_ids: vec![ClaimId::new("CLM-B001").unwrap()],
+            }),
+        ),
+        (
+            "bundle_claim_released",
+            EventPayload::BundleClaimReleased(BundleClaimReleasedData {
+                bundle_claim_id: "BCLM-001".to_owned(),
+                bundle_id: "B001".to_owned(),
+                reason: "handoff".to_owned(),
+                target_status: BundleStatus::ReplanRequired,
+                released_member_claim_ids: vec![ClaimId::new("CLM-B001").unwrap()],
+            }),
+        ),
+        (
+            "bundle_claim_reaped",
+            EventPayload::BundleClaimReaped(BundleClaimReapedData {
+                bundle_claim_id: "BCLM-001".to_owned(),
+                bundle_id: "B001".to_owned(),
+                reason: "expired".to_owned(),
+                target_status: BundleStatus::ReplanRequired,
+                reaped_member_claim_ids: vec![ClaimId::new("CLM-B001").unwrap()],
+            }),
+        ),
+        (
+            "bundle_completed",
+            EventPayload::BundleCompleted(BundleCompletedData {
+                bundle_id: "B001".to_owned(),
+                bundle_claim_id: "BCLM-001".to_owned(),
+                member_evidence_digests: BTreeMap::from([(
+                    TaskId::new("T001.2").unwrap(),
+                    sha256_hex(b"ev"),
+                )]),
+            }),
+        ),
+        (
+            "bundle_review_recorded",
+            EventPayload::BundleReviewRecorded(BundleReviewRecordedData {
+                verdict_id: "BRV-0123456789ABCDEF".to_owned(),
+                bundle_id: "B001".to_owned(),
+                disposition_event_id: EventId::new("E-0123456789abcdef").unwrap(),
+                review_round: 1,
+                angle: "security".to_owned(),
+                reviewer_id: ActorId::new("rev-sec").unwrap(),
+                decision: AcceptanceDecision::Approved,
+                notes: Some("verified".to_owned()),
+            }),
+        ),
+        (
+            "bundle_review_finalized",
+            EventPayload::BundleReviewFinalized(BundleReviewFinalizedData {
+                bundle_id: "B001".to_owned(),
+                bundle_claim_id: "BCLM-001".to_owned(),
+                disposition_event_id: EventId::new("E-0123456789abcdef").unwrap(),
+                review_round: 1,
+                passed: true,
+                target_status: BundleStatus::Completed,
+                reason: "passed".to_owned(),
+                released_member_claim_ids: Vec::new(),
+            }),
+        ),
+        (
+            "bundle_checkpoint_recorded",
+            EventPayload::BundleCheckpointRecorded(BundleCheckpointRecordedData {
+                bundle_id: "B001".to_owned(),
+                commit_sha: Some("0123456789abcdef".to_owned()),
+                pr_url: Some("https://example.test/pull/1".to_owned()),
+                reconcile_stage: Some(BundleDeliveryStage::Merged),
+                completed_bundle_claim_id: Some("BCLM-001".to_owned()),
+                released_member_claim_ids: Vec::new(),
+            }),
+        ),
+        (
+            "bundle_superseded",
+            EventPayload::BundleSuperseded(BundleSupersededData {
+                bundle_id: "B001".to_owned(),
+                replacement_bundle_id: "B002".to_owned(),
+                released_bundle_claim_id: Some("BCLM-001".to_owned()),
+                released_member_claim_ids: vec![ClaimId::new("CLM-B001").unwrap()],
+                reopened_task_ids: vec![TaskId::new("T001.2").unwrap()],
+            }),
+        ),
+        (
+            "bundle_withdrawn",
+            EventPayload::BundleWithdrawn(BundleWithdrawnData {
+                bundle_id: "B001".to_owned(),
+                reason: "re-scoped".to_owned(),
             }),
         ),
     ];
