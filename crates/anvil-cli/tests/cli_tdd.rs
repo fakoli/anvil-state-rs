@@ -1941,6 +1941,32 @@ fn cli_anti_gaming_offline_proof_verify_and_disabled_delegated_policy_fail_close
     );
     assert!(ok_ver, "verify failed: {ver_json} / {err}");
 
+    // Omitting `--decision` without `--supersede` MUST fail closed (`invalid_input`)!
+    let (ok_missing_dec, missing_dec_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "apply",
+            "T001",
+            "--keys-dir",
+            r_keys.to_str().unwrap(),
+            "--trust-list",
+            r_trust.to_str().unwrap(),
+            "--verifier-trust-list",
+            v_trust.to_str().unwrap(),
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "coord",
+        ],
+    );
+    assert!(
+        !ok_missing_dec,
+        "apply without --decision or --supersede MUST fail closed: {missing_dec_json}"
+    );
+    assert_eq!(missing_dec_json["error"]["code"], "invalid_input");
+
     // Delegated receipts MUST fail closed when project delegated policy is disabled!
     let receipts_file = temp.path().join("receipts_disabled.json");
     let receipts = serde_json::json!([
@@ -1955,6 +1981,8 @@ fn cli_anti_gaming_offline_proof_verify_and_disabled_delegated_policy_fail_close
         &[
             "apply",
             "T001",
+            "--decision",
+            "approved",
             "--keys-dir",
             r_keys.to_str().unwrap(),
             "--trust-list",
@@ -2027,4 +2055,944 @@ fn cli_anti_gaming_offline_proof_verify_and_disabled_delegated_policy_fail_close
         ],
     );
     assert!(!ok_bad_pv, "tampered proof MUST fail offline verification");
+}
+
+#[test]
+fn cli_non_completion_submit_categories_refuse_transition_and_preserve_attempts() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake_home = temp.path().join("home");
+    let repo = temp.path().join("repo-cat");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let home = fake_home.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+
+    let (ok, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "--actor", "lead", "init"],
+    );
+    assert!(ok);
+    fs::write(repo.join("prd.md"), sample_prd_markdown("Category Gate")).unwrap();
+    for args in [
+        &["prd", "parse"][..],
+        &["prd", "review"][..],
+        &["prd", "review", "--approve"][..],
+        &["plan"][..],
+        &["review", "tasks", "--ready"][..],
+    ] {
+        let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
+        full.extend_from_slice(args);
+        let (ok, j, _, err) = run_cli_with_env(None, &[("HOME", home)], &full);
+        assert!(ok, "setup {args:?} failed: {j} / {err}");
+    }
+    let (ok, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "builder-1",
+            "claim",
+            "T001",
+            "--claim-id",
+            "CLM-CAT1",
+        ],
+    );
+    assert!(ok);
+    let (ok, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "builder-1",
+            "progress",
+            "T001",
+            "--phase",
+            "impl",
+            "--summary",
+            "working",
+            "--file",
+            "src/core.rs",
+        ],
+    );
+    assert!(ok);
+
+    // Every non-completion category MUST fail closed, leave task in `in_progress`,
+    // and retain the lossless command attempt in `evidence_attempts`.
+    for (idx, cat) in ["diagnostic", "blocked", "advisory"].iter().enumerate() {
+        let (ok_sub, sub_json, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd",
+                repo_s,
+                "--json",
+                "--actor",
+                "builder-1",
+                "submit",
+                "T001",
+                "--category",
+                cat,
+                "--cmd",
+                "printf 'core-ok'",
+            ],
+        );
+        assert!(
+            !ok_sub,
+            "non-completion category '{cat}' MUST NOT submit to needs_review: {sub_json}"
+        );
+        assert_eq!(sub_json["error"]["code"], "evidence_gate_failed");
+
+        let (ok_show, show_json, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &["--cwd", repo_s, "--json", "--full", "show", "T001"],
+        );
+        assert!(ok_show);
+        assert_eq!(
+            show_json["data"]["status"], "in_progress",
+            "task must remain in_progress after '{cat}' submit: {show_json}"
+        );
+        assert_eq!(
+            show_json["data"]["evidence_attempts"]
+                .as_array()
+                .map_or(0, Vec::len),
+            idx + 1,
+            "lossless evidence attempt must be preserved for '{cat}': {show_json}"
+        );
+    }
+
+    // Completion submit succeeds cleanly and moves task to `needs_review`.
+    let (ok_comp, comp_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "builder-1",
+            "submit",
+            "T001",
+            "--category",
+            "completion",
+            "--cmd",
+            "printf 'core-ok'",
+        ],
+    );
+    assert!(ok_comp, "completion submit failed: {comp_json} / {err}");
+    assert_eq!(comp_json["data"]["status"], "needs_review");
+}
+
+#[test]
+fn cli_qualified_default_task_id_and_anvil_root_subdir_resolution() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake_home = temp.path().join("home");
+    let repo = temp.path().join("repo-sub");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    assert!(
+        Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let _ = Command::new("git")
+        .args(["config", "user.email", "ci@example.test"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let _ = Command::new("git")
+        .args(["config", "user.name", "CI"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    fs::write(repo.join("README.md"), "# repo\n").unwrap();
+    let _ = Command::new("git")
+        .args(["add", "README.md"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let _ = Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+
+    let repo_sub = repo.join("crates").join("nested");
+    fs::create_dir_all(&repo_sub).unwrap();
+
+    let wt = temp.path().join("wt-sub");
+    assert!(
+        Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "agent/sub-test",
+                wt.to_str().unwrap()
+            ])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let wt_sub = wt.join("crates").join("nested");
+    fs::create_dir_all(&wt_sub).unwrap();
+
+    let home = fake_home.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+
+    let (ok, init_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "--actor", "lead", "init"],
+    );
+    assert!(ok, "init failed: {init_json} / {err}");
+    let expected_state_dir = init_json["data"]["state_dir"].as_str().unwrap().to_owned();
+
+    // ANVIL_ROOT pointing to repo subdir and linked worktree subdir MUST resolve to the SAME HOME workspace!
+    for root_dir in [&repo_sub, &wt_sub] {
+        let (ok_st, st_json, _, err) = run_cli_with_env(
+            Some(temp.path()),
+            &[("HOME", home), ("ANVIL_ROOT", root_dir.to_str().unwrap())],
+            &["status", "--json"],
+        );
+        assert!(
+            ok_st,
+            "ANVIL_ROOT={} status failed: {st_json} / {err}",
+            root_dir.display()
+        );
+        assert_eq!(st_json["data"]["state_dir"], expected_state_dir);
+    }
+
+    // Plan bare `T001` under `PRD-default`, then address it as `default:T001` and `PRD-default:T001`!
+    fs::write(repo.join("prd.md"), sample_prd_markdown("Bare Default")).unwrap();
+    for args in [
+        &["prd", "parse"][..],
+        &["prd", "review"][..],
+        &["prd", "review", "--approve"][..],
+        &["plan"][..],
+    ] {
+        let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
+        full.extend_from_slice(args);
+        let (ok, j, _, err) = run_cli_with_env(None, &[("HOME", home)], &full);
+        assert!(ok, "setup {args:?} failed: {j} / {err}");
+    }
+
+    for qualified in ["default:T001", "PRD-default:T001"] {
+        let (ok_show, show_json, _, err) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &["--cwd", repo_s, "--json", "show", qualified],
+        );
+        assert!(ok_show, "show {qualified} failed: {show_json} / {err}");
+        assert_eq!(show_json["data"]["task_id"], "T001");
+    }
+
+    // A different PRD prefix MUST NOT resolve `PRD-default`'s bare `T001`!
+    let (ok_other, other_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "show", "feature-x:T001"],
+    );
+    assert!(!ok_other, "feature-x:T001 must not resolve default T001");
+    assert_eq!(other_json["error"]["code"], "not_found");
+}
+
+#[test]
+fn cli_linked_worktree_artifact_assertions_and_drift_use_checkout_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake_home = temp.path().join("home");
+    let repo = temp.path().join("repo-wt");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    assert!(
+        Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let _ = Command::new("git")
+        .args(["config", "user.email", "ci@example.test"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let _ = Command::new("git")
+        .args(["config", "user.name", "CI"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    fs::write(repo.join("README.md"), "# wt repo\n").unwrap();
+    let _ = Command::new("git")
+        .args(["add", "README.md"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let _ = Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+
+    let wt = temp.path().join("wt-t001");
+    assert!(
+        Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "agent/wt-assert",
+                wt.to_str().unwrap()
+            ])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let home = fake_home.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+    let wt_s = wt.to_str().unwrap();
+
+    let prd_with_assertion = r#"# Project: Worktree Checkout Root
+
+## Summary
+
+Verify linked worktree artifact assertions and drift evaluate against active checkout_root.
+
+## Goals
+
+- Evaluate assertions against the active linked worktree.
+
+## Non-Goals
+
+- None.
+
+## Assumptions
+
+### A001: Linked worktrees hold in-flight artifacts.
+
+**Rationale:** Agents build inside linked worktrees before merging.
+
+**Requirements:** R001
+
+## Requirements
+
+- R001: Evaluate artifact assertions and drift checks against the active checkout root.
+
+## Acceptance Criteria
+
+- Assertions pass when artifacts exist in the linked worktree.
+
+## Features
+
+### F001: Worktree Isolation
+
+Worktree-local verification.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Produce worktree-local artifact
+
+**Feature:** F001
+**Priority:** high
+**Likely files:** src/worktree_only.rs
+
+Produce worktree-local source and JSON artifact.
+
+**Acceptance criteria:**
+
+- Worktree JSON artifact reports status ok.
+
+**Verification:**
+
+- `printf 'wt-ok'`
+
+**Claims:** worktree_artifact_ready
+
+**Artifact assertions:**
+
+```yaml
+- artifact: artifacts/result.json
+  claim: worktree_artifact_ready
+  assertions:
+    - path: status
+      op: equals
+      value: ok
+```
+"#;
+
+    let (ok, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "--actor", "lead", "init"],
+    );
+    assert!(ok);
+    fs::write(repo.join("prd.md"), prd_with_assertion).unwrap();
+    for args in [
+        &["prd", "parse"][..],
+        &["prd", "review"][..],
+        &["prd", "review", "--approve"][..],
+        &["plan"][..],
+        &["review", "tasks", "--ready"][..],
+    ] {
+        let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
+        full.extend_from_slice(args);
+        let (ok, j, _, err) = run_cli_with_env(None, &[("HOME", home)], &full);
+        assert!(ok, "setup {args:?} failed: {j} / {err}");
+    }
+
+    // Create source + artifact JSON ONLY in the linked worktree `wt`, NOT in main `repo`!
+    fs::create_dir_all(wt.join("src")).unwrap();
+    fs::write(wt.join("src").join("worktree_only.rs"), "pub fn ok() {}\n").unwrap();
+    fs::create_dir_all(wt.join("artifacts")).unwrap();
+    fs::write(
+        wt.join("artifacts").join("result.json"),
+        r#"{"status":"ok"}"#,
+    )
+    .unwrap();
+    assert!(!repo.join("src").join("worktree_only.rs").exists());
+    assert!(!repo.join("artifacts").join("result.json").exists());
+
+    // Claim, progress, submit, preflight, verify, apply, and drift ALL from linked worktree `wt`!
+    let (ok, _, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            wt_s,
+            "--json",
+            "--actor",
+            "builder-wt",
+            "claim",
+            "T001",
+            "--claim-id",
+            "CLM-WT1",
+        ],
+    );
+    assert!(ok, "claim in wt failed: {err}");
+    let (ok, _, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            wt_s,
+            "--json",
+            "--actor",
+            "builder-wt",
+            "progress",
+            "T001",
+            "--phase",
+            "impl",
+            "--summary",
+            "wrote worktree files",
+            "--file",
+            "src/worktree_only.rs",
+        ],
+    );
+    assert!(ok, "progress in wt failed: {err}");
+
+    // Drift from `wt` MUST find `src/worktree_only.rs` (zero missing_expected_file discrepancies).
+    let (ok_drift, drift_json, _, err) =
+        run_cli_with_env(None, &[("HOME", home)], &["--cwd", wt_s, "--json", "drift"]);
+    assert!(ok_drift, "drift failed: {drift_json} / {err}");
+    let drift_items = drift_json["data"]["discrepancies"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !drift_items
+            .iter()
+            .any(|d| d["kind"] == "missing_expected_file"),
+        "drift from linked worktree must not report worktree-local file as missing: {drift_json}"
+    );
+
+    let (ok_sub, sub_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            wt_s,
+            "--json",
+            "--actor",
+            "builder-wt",
+            "submit",
+            "T001",
+            "--cmd",
+            "printf 'wt-ok'",
+        ],
+    );
+    assert!(ok_sub, "submit in wt failed: {sub_json} / {err}");
+
+    // Evidence preflight from `wt` MUST evaluate artifact assertion against `wt` (no missing artifact!).
+    let (ok_pf, pf_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", wt_s, "--json", "evidence-preflight", "T001"],
+    );
+    assert!(ok_pf, "preflight in wt failed: {pf_json} / {err}");
+    let assertion_results = pf_json["data"]["gate_preview"]["claim_verdict"]["assertion_results"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !assertion_results.is_empty()
+            && assertion_results
+                .iter()
+                .all(|r| r["passed"] == true && r["missing_artifact"] == false),
+        "artifact assertions must pass in linked worktree preflight: {pf_json}"
+    );
+    assert_eq!(
+        pf_json["data"]["gate_preview"]["claim_verdict"]["overall"],
+        "passed"
+    );
+
+    let v_keys = temp.path().join("wt-v-keys");
+    let r_keys = temp.path().join("wt-r-keys");
+    let (ok, vk, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["keygen", "--keys-dir", v_keys.to_str().unwrap(), "--json"],
+    );
+    assert!(ok);
+    let (ok, rk, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["keygen", "--keys-dir", r_keys.to_str().unwrap(), "--json"],
+    );
+    assert!(ok);
+    let v_trust = temp.path().join("wt_v_trust.txt");
+    let r_trust = temp.path().join("wt_r_trust.txt");
+    fs::write(
+        &v_trust,
+        format!("{}\n", vk["data"]["public_key"].as_str().unwrap()),
+    )
+    .unwrap();
+    fs::write(
+        &r_trust,
+        format!("{}\n", rk["data"]["signer_id"].as_str().unwrap()),
+    )
+    .unwrap();
+
+    let (ok_ver, ver_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            wt_s,
+            "--json",
+            "--actor",
+            "verifier-wt",
+            "verify",
+            "T001",
+            "--keys-dir",
+            v_keys.to_str().unwrap(),
+            "--trust-list",
+            v_trust.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_ver, "verify in wt failed: {ver_json} / {err}");
+
+    let (ok_app, app_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            wt_s,
+            "--json",
+            "--actor",
+            "human-lead",
+            "apply",
+            "T001",
+            "--decision",
+            "approved",
+            "--keys-dir",
+            r_keys.to_str().unwrap(),
+            "--trust-list",
+            r_trust.to_str().unwrap(),
+            "--verifier-trust-list",
+            v_trust.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        ok_app,
+        "apply in linked worktree with worktree-local artifact must succeed: {app_json} / {err}"
+    );
+    assert_eq!(app_json["data"]["task_status"], "done");
+}
+
+#[test]
+fn cli_offline_proof_and_snapshot_commands_succeed_without_home_env() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake_home = temp.path().join("home");
+    let repo = temp.path().join("repo-offline");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let home = fake_home.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+
+    // Setup a workspace + verified proof + snapshot with HOME set.
+    let (ok, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "--actor", "lead", "init"],
+    );
+    assert!(ok);
+    fs::write(repo.join("prd.md"), sample_prd_markdown("Offline Verify")).unwrap();
+    for args in [
+        &["prd", "parse"][..],
+        &["prd", "review"][..],
+        &["prd", "review", "--approve"][..],
+        &["plan"][..],
+        &["review", "tasks", "--ready"][..],
+    ] {
+        let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
+        full.extend_from_slice(args);
+        let (ok, j, _, err) = run_cli_with_env(None, &[("HOME", home)], &full);
+        assert!(ok, "setup {args:?} failed: {j} / {err}");
+    }
+    let (ok, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "worker",
+            "claim",
+            "T001",
+            "--claim-id",
+            "CLM-OFF1",
+        ],
+    );
+    assert!(ok);
+    let (ok, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "worker",
+            "progress",
+            "T001",
+            "--phase",
+            "impl",
+            "--summary",
+            "done",
+            "--file",
+            "src/core.rs",
+        ],
+    );
+    assert!(ok);
+    let (ok, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "worker",
+            "submit",
+            "T001",
+            "--cmd",
+            "printf 'core-ok'",
+        ],
+    );
+    assert!(ok);
+
+    let v_keys = temp.path().join("off-v-keys");
+    let (ok, vk, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["keygen", "--keys-dir", v_keys.to_str().unwrap(), "--json"],
+    );
+    assert!(ok);
+    let v_trust = temp.path().join("off_v_trust.txt");
+    fs::write(
+        &v_trust,
+        format!("{}\n", vk["data"]["public_key"].as_str().unwrap()),
+    )
+    .unwrap();
+    let (ok, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "verifier",
+            "verify",
+            "T001",
+            "--keys-dir",
+            v_keys.to_str().unwrap(),
+            "--trust-list",
+            v_trust.to_str().unwrap(),
+        ],
+    );
+    assert!(ok);
+
+    let (ok, plist, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "proof", "list", "T001"],
+    );
+    assert!(ok);
+    let vp_file = temp.path().join("offline_vp.json");
+    fs::write(
+        &vp_file,
+        serde_json::to_string_pretty(&plist["data"]["latest_verified_proof"]).unwrap(),
+    )
+    .unwrap();
+
+    let backup_dir = temp.path().join("offline-backup");
+    let (ok, _, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "snapshot",
+            "create",
+            "--out",
+            backup_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "snapshot create failed: {err}");
+
+    // Helper running with BOTH HOME and USERPROFILE completely removed.
+    let run_no_home = |args: &[&str]| -> (bool, Value, String) {
+        let mut cmd = anvil_bin();
+        cmd.env_remove("HOME")
+            .env_remove("USERPROFILE")
+            .env_remove("ANVIL_ROOT")
+            .env_remove("ANVIL_RS_STATE_DIR")
+            .args(args);
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let parsed: Value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
+        (out.status.success(), parsed, stdout)
+    };
+
+    // 1. `proof inspect` without HOME
+    let (ok, j, raw) = run_no_home(&["proof", "inspect", vp_file.to_str().unwrap(), "--json"]);
+    assert!(ok, "proof inspect without HOME failed: {raw}");
+    assert_eq!(j["data"]["proof_type"], "verified_proof");
+
+    // 2. `proof verify` without HOME
+    let (ok, j, raw) = run_no_home(&[
+        "proof",
+        "verify",
+        vp_file.to_str().unwrap(),
+        "--trust-list",
+        v_trust.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(ok, "proof verify without HOME failed: {raw}");
+    assert_eq!(j["data"]["verified"], true);
+
+    // 3. `snapshot verify` without HOME
+    let (ok, j, raw) = run_no_home(&["snapshot", "verify", backup_dir.to_str().unwrap(), "--json"]);
+    assert!(ok, "snapshot verify without HOME failed: {raw}");
+    assert_eq!(j["data"]["verified"], true);
+
+    // 4. `snapshot restore` without HOME
+    let restored_dir = temp.path().join("restored-offline-state");
+    let (ok, j, raw) = run_no_home(&[
+        "snapshot",
+        "restore",
+        backup_dir.to_str().unwrap(),
+        "--target-state-dir",
+        restored_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(ok, "snapshot restore without HOME failed: {raw}");
+    assert_eq!(j["data"]["matched_backup_db_snapshot"], true);
+}
+
+#[test]
+fn cli_security_hardening_deep_error_redaction_and_symlink_config_guards() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake_home = temp.path().join("home");
+    let repo = temp.path().join("repo-sec");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let home = fake_home.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+
+    let (ok, init_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "--actor", "lead", "init"],
+    );
+    assert!(ok);
+    let state_dir = std::path::PathBuf::from(init_json["data"]["state_dir"].as_str().unwrap());
+
+    fs::write(repo.join("prd.md"), sample_prd_markdown("Security Gate")).unwrap();
+    for args in [
+        &["prd", "parse"][..],
+        &["prd", "review"][..],
+        &["prd", "review", "--approve"][..],
+        &["plan"][..],
+        &["review", "tasks", "--ready"][..],
+    ] {
+        let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
+        full.extend_from_slice(args);
+        let (ok, j, _, err) = run_cli_with_env(None, &[("HOME", home)], &full);
+        assert!(ok, "setup {args:?} failed: {j} / {err}");
+    }
+    let (ok, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "worker",
+            "claim",
+            "T001",
+            "--claim-id",
+            "CLM-SEC1",
+        ],
+    );
+    assert!(ok);
+    let (ok, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "worker",
+            "progress",
+            "T001",
+            "--phase",
+            "impl",
+            "--summary",
+            "coding",
+            "--file",
+            "src/core.rs",
+        ],
+    );
+    assert!(ok);
+
+    // 1. Deep JSON error redaction: secret in `error.details.rejected_command` MUST be scrubbed!
+    let fake_secret = "ghp_0123456789abcdef0123456789abcdef0123";
+    let cmd_with_secret = format!("pytest --collect-only --token {fake_secret}");
+    let (ok_sub, sub_json, stdout, stderr) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "worker",
+            "submit",
+            "T001",
+            "--cmd",
+            &cmd_with_secret,
+        ],
+    );
+    assert!(!ok_sub);
+    assert_eq!(sub_json["error"]["code"], "evidence_gate_failed");
+    assert!(
+        !stdout.contains(fake_secret) && !stderr.contains(fake_secret),
+        "raw secret leaked into error JSON/stderr!\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        sub_json["error"]["details"]["rejected_command"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[REDACTED]"),
+        "expected [REDACTED] inside error.details.rejected_command: {sub_json}"
+    );
+
+    // 2. Unix-specific symlink parent & non-regular config.yaml fail-closed guards.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside_dir = temp.path().join("outside-packets");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let packets_link = state_dir.join("packets");
+        symlink(&outside_dir, &packets_link).unwrap();
+
+        let (ok_pkt, pkt_json, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd",
+                repo_s,
+                "--json",
+                "packet",
+                "T001",
+                "--write-to-packets-dir",
+            ],
+        );
+        assert!(
+            !ok_pkt,
+            "packet write through symlinked packets dir MUST fail closed: {pkt_json}"
+        );
+        assert_eq!(pkt_json["error"]["code"], "invalid_input");
+        assert!(
+            !outside_dir.join("T001.md").exists(),
+            "packet file must never be written outside state_dir through symlink"
+        );
+
+        // Non-regular entry (FIFO / directory) at `<state_dir>/config.yaml` MUST fail closed in
+        // `load_config` (`NotRegularFile`) instead of being skipped by `.is_file()`!
+        let cfg_path = state_dir.join("config.yaml");
+        let fifo_status = Command::new("mkfifo").arg(&cfg_path).output();
+        if fifo_status.is_ok_and(|o| o.status.success()) {
+            let (ok_fifo, fifo_json, _, _) = run_cli_with_env(
+                None,
+                &[("HOME", home)],
+                &["--cwd", repo_s, "--json", "status"],
+            );
+            assert!(
+                !ok_fifo,
+                "FIFO config.yaml MUST fail closed instead of falling back to defaults: {fifo_json}"
+            );
+            assert_eq!(fifo_json["error"]["code"], "config_error");
+            fs::remove_file(&cfg_path).unwrap();
+        }
+        fs::create_dir(&cfg_path).unwrap();
+        let (ok_dir, dir_json, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &["--cwd", repo_s, "--json", "status"],
+        );
+        assert!(
+            !ok_dir,
+            "directory config.yaml MUST fail closed instead of falling back to defaults: {dir_json}"
+        );
+        assert_eq!(dir_json["error"]["code"], "config_error");
+    }
 }

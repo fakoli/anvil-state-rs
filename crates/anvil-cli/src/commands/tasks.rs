@@ -17,7 +17,7 @@ use anvil_core::{
     TaskPriority, TaskStatus, TaskType, Timestamp, TrustList, VerificationContract,
     VerificationOutcome, VerificationRequest, WorkPacketInput, WorktreeKind, enforce_evidence_gate,
     evaluate_delegated_review_receipts, is_collect_only_test_command, load_or_create_signer,
-    normalize_conflict_path, preview_evidence_gate, project_evidence_preflight,
+    normalize_conflict_path, preview_evidence_gate, project_evidence_preflight, redact_text,
     render_attempt_view, render_work_packet, sha256_hex, sign_acceptance_proof,
     verify_task_commands_outcome,
 };
@@ -385,9 +385,9 @@ pub struct ApplyArgs {
     #[arg(long)]
     pub reviewer: Option<String>,
 
-    /// Review decision (`approved` or `rejected`).
-    #[arg(long, value_enum, default_value_t = DecisionArg::Approved)]
-    pub decision: DecisionArg,
+    /// Review decision (`approved` or `rejected`); required unless `--supersede` is set (fail-closed).
+    #[arg(long, value_enum)]
+    pub decision: Option<DecisionArg>,
 
     /// Directory containing reviewer `ed25519.pem` (defaults to `<state_dir>/keys`).
     #[arg(long)]
@@ -620,7 +620,7 @@ fn handle_batch_close(
         let tid = match resolve_task_id(&store, raw, global.prd.as_deref()) {
             Ok(t) => t,
             Err(err) => {
-                failed.push(json!({ "task_id": raw, "error": err.to_string() }));
+                failed.push(json!({ "task_id": raw, "error": redact_text(&err.to_string()) }));
                 continue;
             }
         };
@@ -639,7 +639,7 @@ fn handle_batch_close(
             })),
             Err(err) => failed.push(json!({
                 "task_id": tid,
-                "error": err.to_string(),
+                "error": redact_text(&err.to_string()),
             })),
         }
     }
@@ -816,6 +816,7 @@ pub fn handle_claim(
         .unwrap_or_else(|| i64::try_from(ws.config.default_lease_secs).unwrap_or(1800));
     let default_max_age = i64::try_from(ws.config.max_claim_age_secs)
         .unwrap_or(7200)
+        .max(lease_ttl_secs)
         .min(lease_ttl_secs.saturating_mul(4));
     let max_claim_age_secs = args.max_age_secs.unwrap_or(default_max_age);
 
@@ -1326,7 +1327,7 @@ pub fn handle_evidence_preflight(
         status.policy.strict_evidence_gate,
     );
     let gate_preview =
-        preview_evidence_gate(&contract, gate_submission.as_ref(), None, &ws.repo_root)?;
+        preview_evidence_gate(&contract, gate_submission.as_ref(), None, &ws.checkout_root)?;
 
     let text = format!(
         "Evidence preflight for {}: ready_to_submit={}, gate_preview.passed={}",
@@ -1427,8 +1428,11 @@ pub fn handle_submit(
             normalized_files.push(normalize_conflict_path(f)?);
         }
         let digest = sha256_hex(normalized_files.join("\n").as_bytes());
+        let diff_seed = format!("{task_id}:{claim_id}:diff:{}:{digest}", now.to_rfc3339_z());
+        let diff_hash = sha256_hex(diff_seed.as_bytes());
+        let diff_suffix = diff_hash.get(..12).unwrap_or("000000000000");
         diff_proofs.push(DiffProof {
-            id: ProofId::new(format!("PRF-diff-{}", now.as_datetime().timestamp()))?,
+            id: ProofId::new(format!("PRF-diff-{diff_suffix}"))?,
             base_commit: None,
             head_commit: None,
             files_changed: normalized_files.clone(),
@@ -1443,7 +1447,7 @@ pub fn handle_submit(
         assertion_proofs: Vec::new(),
     };
     let digest = bundle.digest()?;
-    let ev = store.submit_evidence(&task_id, &claim_id, bundle.clone(), actor.clone(), now)?;
+    let category: EvidenceCategory = args.category.into();
 
     let parsed_prd = try_load_parsed_prd(ws, &task.prd_id);
     let contract = build_task_evidence_contract(
@@ -1451,13 +1455,49 @@ pub fn handle_submit(
         parsed_prd.as_ref(),
         status.policy.strict_evidence_gate,
     );
+
+    // Non-completion evidence categories (`diagnostic`, `blocked`, `advisory`) NEVER satisfy
+    // completion claims or transition the task to `needs_review` (`R006`, voice-incident rule).
+    // Command attempts above are already persisted losslessly in `evidence_attempts`.
+    if !matches!(
+        category,
+        EvidenceCategory::Completion | EvidenceCategory::PromotionQuality
+    ) {
+        let gate_preview = preview_evidence_gate(
+            &contract,
+            Some(&EvidenceGateSubmission {
+                evidence_id: format!("NONCOMPLETION-{claim_id}"),
+                claim_id: claim_id.clone(),
+                submitted_by: actor,
+                category,
+                bundle,
+                verified_proof: None,
+                commands_run: args.cmds,
+                files_changed: normalized_files,
+                pr_url: None,
+                output_excerpt: None,
+                known_limitations: None,
+            }),
+            None,
+            &ws.checkout_root,
+        )?;
+        return Err(CliError::GateRejected {
+            message: format!(
+                "evidence category '{category:?}' cannot satisfy completion claims or submit {task_id} to needs_review; command attempts were recorded losslessly"
+            ),
+            details: serde_json::to_value(gate_preview)?,
+        });
+    }
+
+    let ev = store.submit_evidence(&task_id, &claim_id, bundle.clone(), actor.clone(), now)?;
+
     let gate_preview = preview_evidence_gate(
         &contract,
         Some(&EvidenceGateSubmission {
             evidence_id: ev.id.to_string(),
             claim_id: claim_id.clone(),
             submitted_by: actor,
-            category: args.category.into(),
+            category,
             bundle,
             verified_proof: None,
             commands_run: args.cmds,
@@ -1467,7 +1507,7 @@ pub fn handle_submit(
             known_limitations: None,
         }),
         None,
-        &ws.repo_root,
+        &ws.checkout_root,
     )?;
 
     let text = format!("Submitted evidence for {task_id}/{claim_id} (digest={digest})");
@@ -1603,8 +1643,13 @@ pub fn handle_apply(
     };
 
     let decision = match args.decision {
-        DecisionArg::Approved => AcceptanceDecision::Approved,
-        DecisionArg::Rejected => AcceptanceDecision::Rejected,
+        Some(DecisionArg::Approved) => AcceptanceDecision::Approved,
+        Some(DecisionArg::Rejected) => AcceptanceDecision::Rejected,
+        None => {
+            return Err(CliError::InvalidInput(
+                "missing required --decision <approved|rejected> (pass --decision explicitly, or --supersede for non-success closeout)".to_owned(),
+            ));
+        }
     };
 
     let all_receipts: Option<Vec<ReviewerReceipt>> = match args.receipts_file {
@@ -1767,7 +1812,7 @@ fn apply_single_task(
                 known_limitations: None,
             }),
             None,
-            &ws.repo_root,
+            &ws.checkout_root,
         )?;
         if !gate_report.passed {
             return Err(CliError::GateRejected {

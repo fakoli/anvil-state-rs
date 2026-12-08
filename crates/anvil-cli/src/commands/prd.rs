@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use anvil_core::{
     ActiveClaimRef, ApprovalAuthority, ClaimStatus, DependencyEdit, DependencyGraph,
-    GovernorConfig, OfferCandidate, OfferRequest, ParsedPrd, PrdId, PrdStatus,
+    GovernorConfig, MAX_PRD_BYTES, OfferCandidate, OfferRequest, ParsedPrd, PrdId, PrdStatus,
     ReviewTierThresholds, RiskCeiling, ScoringInput, TaskId, TaskPriority, TaskStatus, TaskType,
     Timestamp, VerificationContract, assess_behavioral_readiness, derive_review_tier,
-    diagnose_next_offer, parse_prd, score_task, sha256_hex, within_risk_ceiling,
+    diagnose_next_offer, parse_prd, redact_text, score_task, sha256_hex, within_risk_ceiling,
 };
 use anvil_store::{CreateTaskInput, ParsedPrdSyncMetadata, PrdSyncOutcome, Store, TaskView};
 use clap::{Args, Subcommand};
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::workspace::{
     CliError, GlobalOpts, ResolvedWorkspace, is_default_prd, normalize_prd_input, prd_slug,
-    read_bounded_json_file, resolve_actor, resolve_target_prd, resolve_task_id,
+    read_bounded_utf8_with_limit, resolve_actor, resolve_target_prd, resolve_task_id,
 };
 
 #[derive(Debug, Args)]
@@ -173,7 +173,7 @@ pub struct NextArgs {
 /// Best-effort loader for a PRD's managed Markdown file (used by `score`, `packet`, `evidence-preflight`).
 pub fn try_load_parsed_prd(ws: &ResolvedWorkspace, prd_id: &PrdId) -> Option<ParsedPrd> {
     let path = ws.managed_prd_path(prd_id);
-    let raw = read_bounded_json_file(&path).ok()?;
+    let raw = read_bounded_utf8_with_limit(&path, MAX_PRD_BYTES).ok()?;
     parse_prd(&raw).ok()
 }
 
@@ -193,6 +193,10 @@ fn resolve_prd_source_file(
     if managed.is_file() {
         return Ok(managed);
     }
+    let checkout_prd = ws.checkout_root.join("prd.md");
+    if checkout_prd.is_file() {
+        return Ok(checkout_prd);
+    }
     let repo_prd = ws.repo_root.join("prd.md");
     if repo_prd.is_file() {
         return Ok(repo_prd);
@@ -204,9 +208,11 @@ fn resolve_prd_source_file(
     )))
 }
 
-fn parse_prd_file(path: &Path) -> Result<ParsedPrd, CliError> {
-    let raw = read_bounded_json_file(path)?;
-    parse_prd(&raw).map_err(|err| {
+/// Read and parse a PRD Markdown file once (`MAX_PRD_BYTES`, `O_NOFOLLOW | O_NONBLOCK`) so
+/// callers can both inspect the parsed AST and persist the exact same bytes without TOCTOU drift.
+fn read_and_parse_prd_file(path: &Path) -> Result<(String, ParsedPrd), CliError> {
+    let raw = read_bounded_utf8_with_limit(path, MAX_PRD_BYTES)?;
+    let parsed = parse_prd(&raw).map_err(|err| {
         let count = err.diagnostics.len();
         let summary = err
             .diagnostics
@@ -218,7 +224,8 @@ fn parse_prd_file(path: &Path) -> Result<ParsedPrd, CliError> {
             summary,
             diagnostics,
         }
-    })
+    })?;
+    Ok((raw, parsed))
 }
 
 pub fn handle_prd(
@@ -260,10 +267,10 @@ pub fn handle_prd(
             };
             let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
             let source_path = resolve_prd_source_file(ws, &prd_id, file.as_deref())?;
-            let parsed = parse_prd_file(&source_path)?;
+            let (raw_text, parsed) = read_and_parse_prd_file(&source_path)?;
             let metadata = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
             let outcome =
-                store.sync_prd_from_file(prd_id.clone(), &source_path, metadata, actor, now)?;
+                store.sync_prd_bytes(prd_id.clone(), raw_text.as_bytes(), metadata, actor, now)?;
 
             let (outcome_label, event_id, managed_path, prd_view) = match &outcome {
                 PrdSyncOutcome::Created {
@@ -315,7 +322,7 @@ pub fn handle_prd(
                 },
             };
             let source_path = resolve_prd_source_file(ws, &prd_id, file.as_deref())?;
-            let parsed = parse_prd_file(&source_path)?;
+            let (_, parsed) = read_and_parse_prd_file(&source_path)?;
             let report = assess_behavioral_readiness(&parsed);
             let text = format!(
                 "PRD readiness assessment for {}: {} finding(s) (advisory)",
@@ -487,7 +494,7 @@ pub fn handle_prd(
                     })),
                     Err(err) => failed.push(json!({
                         "prd_id": pid,
-                        "error": err.to_string(),
+                        "error": redact_text(&err.to_string()),
                     })),
                 }
             }
@@ -542,7 +549,7 @@ pub fn handle_prd(
                     })),
                     Err(err) => failed.push(json!({
                         "prd_id": pid,
-                        "error": err.to_string(),
+                        "error": redact_text(&err.to_string()),
                     })),
                 }
             }
@@ -578,7 +585,7 @@ pub fn handle_plan(
     let prd_id = resolve_target_prd(&store, global.prd.as_deref())?;
     let actor = resolve_actor(global.actor.as_deref(), "cli:plan")?;
     let source_path = resolve_prd_source_file(ws, &prd_id, args.file.as_deref())?;
-    let parsed = parse_prd_file(&source_path)?;
+    let (_, parsed) = read_and_parse_prd_file(&source_path)?;
 
     let qualify_ids = args.qualify || !is_default_prd(&prd_id);
     let slug = prd_slug(&prd_id);
@@ -804,7 +811,7 @@ pub fn handle_review(
         let task = match store.get_task(&tid) {
             Ok(t) => t,
             Err(err) => {
-                failed.push(json!({ "task_id": tid, "error": err.to_string() }));
+                failed.push(json!({ "task_id": tid, "error": redact_text(&err.to_string()) }));
                 continue;
             }
         };
@@ -817,7 +824,7 @@ pub fn handle_review(
                     reviewed.push(tid.to_string());
                 }
                 Err(err) => {
-                    failed.push(json!({ "task_id": tid, "error": err.to_string() }));
+                    failed.push(json!({ "task_id": tid, "error": redact_text(&err.to_string()) }));
                     continue;
                 }
             }
@@ -826,7 +833,9 @@ pub fn handle_review(
         if promote_ready && current_status == TaskStatus::Reviewed {
             match store.transition_task(&tid, TaskStatus::Ready, None, actor.clone(), now) {
                 Ok(_) => ready_list.push(tid.to_string()),
-                Err(err) => failed.push(json!({ "task_id": tid, "error": err.to_string() })),
+                Err(err) => {
+                    failed.push(json!({ "task_id": tid, "error": redact_text(&err.to_string()) }))
+                }
             }
         }
     }

@@ -255,10 +255,21 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
     }
 }
 
+fn resolve_offline_path(global: &GlobalOpts, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(ref cwd) = global.cwd {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<(String, Value), CliError> {
     let now = Timestamp::now();
 
-    // `keygen` and `proof verify/inspect` do not require an initialized workspace when explicit paths are given.
+    // Offline commands (`keygen --keys-dir`, `proof inspect/verify`, `snapshot verify/restore`)
+    // do not require an initialized workspace or `$HOME` and dispatch before `resolve_workspace`.
     match command {
         Commands::Init(args) => {
             let layout_override = args.layout.map(StateLayout::from);
@@ -267,7 +278,7 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<(String, Value
         }
         Commands::Keygen(args) => {
             let keys_dir = match args.keys_dir {
-                Some(dir) => dir,
+                Some(dir) => resolve_offline_path(global, &dir),
                 None => {
                     let ws = resolve_workspace(global, None)?;
                     ws.config
@@ -277,6 +288,28 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<(String, Value
             };
             handle_keygen(&keys_dir)
         }
+        Commands::Proof(ProofArgs {
+            action: ProofCommand::Inspect { file },
+        }) => handle_proof_inspect(&resolve_offline_path(global, &file)),
+        Commands::Proof(ProofArgs {
+            action: ProofCommand::Verify { file, trust_list },
+        }) => handle_proof_verify(
+            &resolve_offline_path(global, &file),
+            &resolve_offline_path(global, &trust_list),
+        ),
+        Commands::Snapshot(SnapshotArgs {
+            action: SnapshotCommand::Verify { backup_dir },
+        }) => handle_snapshot_verify(&resolve_offline_path(global, &backup_dir)),
+        Commands::Snapshot(SnapshotArgs {
+            action:
+                SnapshotCommand::Restore {
+                    backup_dir,
+                    target_state_dir,
+                },
+        }) => handle_snapshot_restore(
+            &resolve_offline_path(global, &backup_dir),
+            &resolve_offline_path(global, &target_state_dir),
+        ),
         Commands::Hook(args) => {
             let ws = resolve_workspace(global, None)?;
             handle_hook(args, &ws)
@@ -486,46 +519,11 @@ fn handle_snapshot(
                 }),
             ))
         }
-        SnapshotCommand::Verify { backup_dir } => {
-            let manifest = verify_snapshot_backup(&backup_dir)?;
-            let text = format!(
-                "Verified snapshot {} (seq={}, state_sha256={})",
-                backup_dir.display(),
-                manifest.last_event_seq,
-                manifest.state_sha256
-            );
-            Ok((
-                text,
-                json!({
-                    "backup_dir": backup_dir.display().to_string(),
-                    "verified": true,
-                    "manifest": manifest,
-                }),
-            ))
-        }
+        SnapshotCommand::Verify { backup_dir } => handle_snapshot_verify(&backup_dir),
         SnapshotCommand::Restore {
             backup_dir,
             target_state_dir,
-        } => {
-            let (_restored, report) = restore_from_snapshot_backup(&backup_dir, &target_state_dir)?;
-            let text = format!(
-                "Restored snapshot into {} ({} events, matched_backup_db_snapshot={})",
-                report.state_dir.display(),
-                report.events_replayed,
-                report.matched_backup_db_snapshot
-            );
-            Ok((
-                text,
-                json!({
-                    "state_dir": report.state_dir.display().to_string(),
-                    "events_replayed": report.events_replayed,
-                    "last_event_seq": report.last_event_seq,
-                    "last_event_id": report.last_event_id,
-                    "state_sha256": report.state_sha256,
-                    "matched_backup_db_snapshot": report.matched_backup_db_snapshot,
-                }),
-            ))
-        }
+        } => handle_snapshot_restore(&backup_dir, &target_state_dir),
         SnapshotCommand::State => {
             let store = Store::open(&ws.state_dir)?;
             let snap = store.canonical_snapshot()?;
@@ -551,6 +549,48 @@ fn handle_snapshot(
             }
         }
     }
+}
+
+fn handle_snapshot_verify(backup_dir: &Path) -> Result<(String, Value), CliError> {
+    let manifest = verify_snapshot_backup(backup_dir)?;
+    let text = format!(
+        "Verified snapshot {} (seq={}, state_sha256={})",
+        backup_dir.display(),
+        manifest.last_event_seq,
+        manifest.state_sha256
+    );
+    Ok((
+        text,
+        json!({
+            "backup_dir": backup_dir.display().to_string(),
+            "verified": true,
+            "manifest": manifest,
+        }),
+    ))
+}
+
+fn handle_snapshot_restore(
+    backup_dir: &Path,
+    target_state_dir: &Path,
+) -> Result<(String, Value), CliError> {
+    let (_restored, report) = restore_from_snapshot_backup(backup_dir, target_state_dir)?;
+    let text = format!(
+        "Restored snapshot into {} ({} events, matched_backup_db_snapshot={})",
+        report.state_dir.display(),
+        report.events_replayed,
+        report.matched_backup_db_snapshot
+    );
+    Ok((
+        text,
+        json!({
+            "state_dir": report.state_dir.display().to_string(),
+            "events_replayed": report.events_replayed,
+            "last_event_seq": report.last_event_seq,
+            "last_event_id": report.last_event_id,
+            "state_sha256": report.state_sha256,
+            "matched_backup_db_snapshot": report.matched_backup_db_snapshot,
+        }),
+    ))
 }
 
 fn handle_drift(ws: &ResolvedWorkspace, now: Timestamp) -> Result<(String, Value), CliError> {
@@ -609,11 +649,11 @@ fn handle_drift(ws: &ResolvedWorkspace, now: Timestamp) -> Result<(String, Value
         }
     }
 
-    // Check existence of plan-declared likely files under `repo_root` (read-only).
+    // Check existence of plan-declared likely files under active `checkout_root` (read-only).
     let mut existing_files = BTreeSet::new();
     for task in &tasks {
         for rel in &task.likely_files {
-            if ws.repo_root.join(rel).exists() {
+            if ws.checkout_root.join(rel).exists() {
                 existing_files.insert(rel.clone());
             }
         }
@@ -681,93 +721,97 @@ fn handle_proof(
                 }),
             ))
         }
-        ProofCommand::Inspect { file } => {
-            let raw = read_bounded_json_file(&file)?;
-            if let Ok(acc) = serde_json::from_str::<AcceptanceProof>(&raw) {
-                let text = format!(
-                    "AcceptanceProof {} task={} decision={:?} signer={}",
-                    acc.id, acc.task_id, acc.decision, acc.signer_id
-                );
-                return Ok((
-                    text,
-                    json!({
-                        "proof_type": "acceptance_proof",
-                        "proof": acc,
-                    }),
-                ));
-            }
-            if let Ok(vp) = serde_json::from_str::<VerifiedProof>(&raw) {
-                let text = format!(
-                    "VerifiedProof {} task={} all_passed={} signer={}",
-                    vp.id, vp.task_id, vp.all_passed, vp.signer_id
-                );
-                return Ok((
-                    text,
-                    json!({
-                        "proof_type": "verified_proof",
-                        "proof": vp,
-                    }),
-                ));
-            }
-            Err(CliError::InvalidInput(format!(
-                "file {} is neither a valid AcceptanceProof nor VerifiedProof JSON document",
-                file.display()
-            )))
-        }
-        ProofCommand::Verify { file, trust_list } => {
-            let raw = read_bounded_json_file(&file)?;
-            let trust = TrustList::load_from_path(&trust_list)?;
-            if let Ok(acc) = serde_json::from_str::<AcceptanceProof>(&raw) {
-                return match verify_acceptance(&acc, &trust) {
-                    Ok(()) => Ok((
-                        format!(
-                            "Verified AcceptanceProof {} (signer={})",
-                            acc.id, acc.signer_id
-                        ),
-                        json!({
-                            "proof_type": "acceptance_proof",
-                            "proof_id": acc.id,
-                            "signer_id": acc.signer_id,
-                            "verified": true,
-                        }),
-                    )),
-                    Err(problems) => Err(CliError::GateRejected {
-                        message: format!(
-                            "AcceptanceProof {} failed offline verification ({} problem(s))",
-                            acc.id,
-                            problems.len()
-                        ),
-                        details: json!({ "problems": problems }),
-                    }),
-                };
-            }
-            if let Ok(vp) = serde_json::from_str::<VerifiedProof>(&raw) {
-                return match verify_verified_proof(&vp, &trust) {
-                    Ok(()) => Ok((
-                        format!("Verified VerifiedProof {} (signer={})", vp.id, vp.signer_id),
-                        json!({
-                            "proof_type": "verified_proof",
-                            "proof_id": vp.id,
-                            "signer_id": vp.signer_id,
-                            "verified": true,
-                        }),
-                    )),
-                    Err(problems) => Err(CliError::GateRejected {
-                        message: format!(
-                            "VerifiedProof {} failed offline verification ({} problem(s))",
-                            vp.id,
-                            problems.len()
-                        ),
-                        details: json!({ "problems": problems }),
-                    }),
-                };
-            }
-            Err(CliError::InvalidInput(format!(
-                "file {} is neither a valid AcceptanceProof nor VerifiedProof JSON document",
-                file.display()
-            )))
-        }
+        ProofCommand::Inspect { file } => handle_proof_inspect(&file),
+        ProofCommand::Verify { file, trust_list } => handle_proof_verify(&file, &trust_list),
     }
+}
+
+fn handle_proof_inspect(file: &Path) -> Result<(String, Value), CliError> {
+    let raw = read_bounded_json_file(file)?;
+    if let Ok(acc) = serde_json::from_str::<AcceptanceProof>(&raw) {
+        let text = format!(
+            "AcceptanceProof {} task={} decision={:?} signer={}",
+            acc.id, acc.task_id, acc.decision, acc.signer_id
+        );
+        return Ok((
+            text,
+            json!({
+                "proof_type": "acceptance_proof",
+                "proof": acc,
+            }),
+        ));
+    }
+    if let Ok(vp) = serde_json::from_str::<VerifiedProof>(&raw) {
+        let text = format!(
+            "VerifiedProof {} task={} all_passed={} signer={}",
+            vp.id, vp.task_id, vp.all_passed, vp.signer_id
+        );
+        return Ok((
+            text,
+            json!({
+                "proof_type": "verified_proof",
+                "proof": vp,
+            }),
+        ));
+    }
+    Err(CliError::InvalidInput(format!(
+        "file {} is neither a valid AcceptanceProof nor VerifiedProof JSON document",
+        file.display()
+    )))
+}
+
+fn handle_proof_verify(file: &Path, trust_list: &Path) -> Result<(String, Value), CliError> {
+    let raw = read_bounded_json_file(file)?;
+    let trust = TrustList::load_from_path(trust_list)?;
+    if let Ok(acc) = serde_json::from_str::<AcceptanceProof>(&raw) {
+        return match verify_acceptance(&acc, &trust) {
+            Ok(()) => Ok((
+                format!(
+                    "Verified AcceptanceProof {} (signer={})",
+                    acc.id, acc.signer_id
+                ),
+                json!({
+                    "proof_type": "acceptance_proof",
+                    "proof_id": acc.id,
+                    "signer_id": acc.signer_id,
+                    "verified": true,
+                }),
+            )),
+            Err(problems) => Err(CliError::GateRejected {
+                message: format!(
+                    "AcceptanceProof {} failed offline verification ({} problem(s))",
+                    acc.id,
+                    problems.len()
+                ),
+                details: json!({ "problems": problems }),
+            }),
+        };
+    }
+    if let Ok(vp) = serde_json::from_str::<VerifiedProof>(&raw) {
+        return match verify_verified_proof(&vp, &trust) {
+            Ok(()) => Ok((
+                format!("Verified VerifiedProof {} (signer={})", vp.id, vp.signer_id),
+                json!({
+                    "proof_type": "verified_proof",
+                    "proof_id": vp.id,
+                    "signer_id": vp.signer_id,
+                    "verified": true,
+                }),
+            )),
+            Err(problems) => Err(CliError::GateRejected {
+                message: format!(
+                    "VerifiedProof {} failed offline verification ({} problem(s))",
+                    vp.id,
+                    problems.len()
+                ),
+                details: json!({ "problems": problems }),
+            }),
+        };
+    }
+    Err(CliError::InvalidInput(format!(
+        "file {} is neither a valid AcceptanceProof nor VerifiedProof JSON document",
+        file.display()
+    )))
 }
 
 fn handle_hook(args: HookArgs, ws: &ResolvedWorkspace) -> Result<(String, Value), CliError> {

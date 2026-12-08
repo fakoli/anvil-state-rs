@@ -8,10 +8,11 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anvil_core::{
     ActorId, AnvilConfig, ConfigLayer, ConfigLoadOptions, PrdId, StateLayout, TaskId, WorktreeKind,
-    YamlLimits, load_config, redact_text,
+    YamlLimits, load_config, redact_json_value, redact_text,
 };
 use anvil_store::{
     ANVIL_STATE_DIRNAME, ClaimIdentity, ConflictHolderDiagnostics, EVENTS_LOG_FILENAME,
@@ -25,6 +26,7 @@ use thiserror::Error;
 
 const MAX_GITDIR_POINTER_BYTES: usize = 4 * 1024;
 const MAX_LOCAL_JSON_FILE_BYTES: usize = 4 * 1024 * 1024;
+static TEMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Uniform global options accepted by EVERY read and mutation subcommand (`R015`).
 #[derive(Debug, Clone, Default, Args)]
@@ -173,13 +175,13 @@ impl CliError {
         }
     }
 
-    /// Build a redacted structured JSON error payload.
+    /// Build a deeply redacted structured JSON error payload.
     #[must_use]
     pub fn to_error_json(&self) -> Value {
         let message = redact_text(&self.to_string());
         let code = self.code();
 
-        match self {
+        let raw = match self {
             Self::AmbiguousTaskId {
                 bare_id,
                 candidates,
@@ -234,7 +236,8 @@ impl CliError {
                 "code": code,
                 "message": message,
             }),
-        }
+        };
+        redact_json_value(&raw)
     }
 }
 
@@ -242,12 +245,15 @@ fn serialize_conflicts(conflicts: &[ConflictHolderDiagnostics]) -> Value {
     serde_json::to_value(conflicts).unwrap_or_else(|_| Value::Array(Vec::new()))
 }
 
-/// Resolved repository, working directory, state directory, and loaded config for one CLI invocation.
+/// Resolved repository, checkout, working directory, state directory, and loaded config for one CLI invocation.
 #[derive(Debug, Clone)]
 pub struct ResolvedWorkspace {
     /// Working directory where verification commands run (`--cwd` or current directory).
     pub working_dir: PathBuf,
-    /// Canonical repository root (or working dir when outside a git repo).
+    /// Active checkout root (preserves linked git worktrees instead of collapsing to the main checkout).
+    /// Used for artifact assertions, `drift` file checks, and checkout-local reads.
+    pub checkout_root: PathBuf,
+    /// Canonical main repository root (resolving linked worktree `.git` pointers for shared HOME workspace keys).
     pub repo_root: PathBuf,
     /// Deterministic workspace key (`<slug>-<hash8>`).
     pub workspace_key: String,
@@ -348,7 +354,9 @@ pub fn resolve_workspace(
         } else {
             working_dir.join(explicit_state)
         };
-        let repo_root = fs::canonicalize(&working_dir).unwrap_or_else(|_| working_dir.clone());
+        let checkout_root = fs::canonicalize(&working_dir).unwrap_or_else(|_| working_dir.clone());
+        let repo_root =
+            canonicalize_repo_root(&checkout_root).unwrap_or_else(|_| checkout_root.clone());
         let workspace_key = workspace_key_for_root(&repo_root);
         let workspace_dir = state_dir
             .parent()
@@ -358,6 +366,7 @@ pub fn resolve_workspace(
         let config = load_config_best_effort(&repo_root, &state_dir)?;
         return Ok(ResolvedWorkspace {
             working_dir,
+            checkout_root,
             repo_root,
             workspace_key,
             workspace_dir,
@@ -398,9 +407,12 @@ pub fn resolve_workspace(
                 .unwrap_or_else(|| canonical_target.clone());
             let workspace_key = workspace_key_for_root(&workspace_dir);
             let managed_prds_dir = canonical_target.join(MANAGED_PRDS_DIRNAME);
-            let config = load_config_best_effort(&workspace_dir, &canonical_target)?;
+            let checkout_anchor = discover_project_anchor(&working_dir);
+            let checkout_root = fs::canonicalize(&checkout_anchor).unwrap_or(checkout_anchor);
+            let config = load_config_best_effort(&checkout_root, &canonical_target)?;
             return Ok(ResolvedWorkspace {
                 working_dir,
+                checkout_root,
                 repo_root: workspace_dir.clone(),
                 workspace_key,
                 workspace_dir,
@@ -410,10 +422,12 @@ pub fn resolve_workspace(
                 config,
             });
         }
-        // Case 3b: ANVIL_ROOT points to a repo directory containing an in-repo `.anvil/` OR
-        // transparently resolves to its canonical HOME workspace!
-        // Since `--cwd` was not explicitly passed, commands run relative to `ANVIL_ROOT`.
-        return resolve_from_repo_path(&canonical_target, &canonical_target, layout_override);
+        // Case 3b: ANVIL_ROOT points to a repo directory (or a subdirectory inside a repo /
+        // linked worktree) containing an in-repo `.anvil/` OR transparently resolves to its
+        // canonical HOME workspace! Since `--cwd` was not explicitly passed, commands run
+        // relative to `ANVIL_ROOT`.
+        let anchor = discover_project_anchor(&canonical_target);
+        return resolve_from_repo_path(&canonical_target, &anchor, layout_override);
     }
 
     // Priority 4: Default CWD walk-up.
@@ -426,6 +440,7 @@ fn resolve_from_repo_path(
     repo_candidate: &Path,
     layout_override: Option<StateLayout>,
 ) -> Result<ResolvedWorkspace, CliError> {
+    let checkout_root = fs::canonicalize(repo_candidate)?;
     let canonical_repo_root = canonicalize_repo_root(repo_candidate)?;
     let local_state_dir = canonical_repo_root.join(ANVIL_STATE_DIRNAME);
     let preliminary_config = load_config_best_effort(&canonical_repo_root, &local_state_dir)?;
@@ -462,6 +477,7 @@ fn resolve_from_repo_path(
     let config = load_config_best_effort(&paths.canonical_repo_root, &paths.state_dir)?;
     Ok(ResolvedWorkspace {
         working_dir: working_dir.to_path_buf(),
+        checkout_root,
         repo_root: paths.canonical_repo_root,
         workspace_key: paths.workspace_key,
         workspace_dir: paths.workspace_dir,
@@ -475,9 +491,11 @@ fn resolve_from_repo_path(
 fn load_config_best_effort(repo_root: &Path, state_dir: &Path) -> Result<AnvilConfig, CliError> {
     let state_cfg = state_dir.join("config.yaml");
     let repo_cfg = repo_root.join(ANVIL_STATE_DIRNAME).join("config.yaml");
-    let project_path = if state_cfg.is_file() {
+    // Use `symlink_metadata` (not `.is_file()`) so symlinks, FIFOs, and non-regular files
+    // at `config.yaml` are handed to `load_config` and rejected fail-closed.
+    let project_path = if fs::symlink_metadata(&state_cfg).is_ok() {
         Some(state_cfg)
-    } else if repo_cfg.is_file() {
+    } else if fs::symlink_metadata(&repo_cfg).is_ok() {
         Some(repo_cfg)
     } else {
         None
@@ -486,7 +504,7 @@ fn load_config_best_effort(repo_root: &Path, state_dir: &Path) -> Result<AnvilCo
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .map(|h| h.join(ANVIL_STATE_DIRNAME).join("config.yaml"))
-        .filter(|p| p.is_file());
+        .filter(|p| fs::symlink_metadata(p).is_ok());
 
     let cfg = load_config(&ConfigLoadOptions {
         global_path: global_path.as_deref(),
@@ -702,8 +720,8 @@ fn read_small_text(path: &Path, max_bytes: usize) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-/// Read a bounded regular UTF-8 file (used for `--receipts-file` and `proof` files).
-pub fn read_bounded_json_file(path: &Path) -> Result<String, CliError> {
+/// Read a bounded regular UTF-8 file (`O_NOFOLLOW | O_NONBLOCK`) with an explicit byte limit.
+pub fn read_bounded_utf8_with_limit(path: &Path, max_bytes: usize) -> Result<String, CliError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -716,23 +734,28 @@ pub fn read_bounded_json_file(path: &Path) -> Result<String, CliError> {
             path.display()
         )));
     }
-    let limit = u64::try_from(MAX_LOCAL_JSON_FILE_BYTES).unwrap_or(u64::MAX);
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     if meta.len() > limit {
         return Err(CliError::InvalidInput(format!(
-            "file exceeds maximum allowed size ({MAX_LOCAL_JSON_FILE_BYTES} bytes): {}",
+            "file exceeds maximum allowed size ({max_bytes} bytes): {}",
             path.display()
         )));
     }
     let mut buf = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
-    if buf.len() > MAX_LOCAL_JSON_FILE_BYTES {
+    if buf.len() > max_bytes {
         return Err(CliError::InvalidInput(format!(
-            "file exceeds maximum allowed size ({MAX_LOCAL_JSON_FILE_BYTES} bytes): {}",
+            "file exceeds maximum allowed size ({max_bytes} bytes): {}",
             path.display()
         )));
     }
     String::from_utf8(buf)
         .map_err(|e| CliError::InvalidInput(format!("file is not valid UTF-8: {e}")))
+}
+
+/// Read a bounded regular UTF-8 JSON file (used for `--receipts-file` and `proof` files).
+pub fn read_bounded_json_file(path: &Path) -> Result<String, CliError> {
+    read_bounded_utf8_with_limit(path, MAX_LOCAL_JSON_FILE_BYTES)
 }
 
 /// Normalize a user-supplied `--prd` argument into a validated [`PrdId`].
@@ -851,6 +874,14 @@ pub fn resolve_task_id(
         {
             return Ok(task.task_id);
         }
+        // Check bare `T###` ONLY when owned by `target_prd_from_prefix` (for example,
+        // `default:T001` or `PRD-default:T001` addressing a task planned bare under `PRD-default`).
+        let bare_tid = TaskId::new(bare)?;
+        if let Ok(task) = store.get_task(&bare_tid)
+            && task.prd_id == target_prd_from_prefix
+        {
+            return Ok(task.task_id);
+        }
 
         return Err(CliError::NotFound(format!(
             "task '{parsed}' not found in PRD '{target_prd_from_prefix}'"
@@ -915,9 +946,42 @@ pub fn safe_task_filename(task_id: &TaskId) -> String {
     task_id.as_str().replace(':', "-")
 }
 
-/// Write UTF-8 text atomically and symlink-safely (`O_NOFOLLOW` / temp-file + rename).
+struct TempFileCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Write UTF-8 text atomically and symlink-safely (`0600` + `O_NOFOLLOW` + unique temp + rename).
 pub fn write_symlink_safe_file(path: &Path, content: &str) -> Result<(), CliError> {
     use std::io::Write;
+    let parent = path.parent().ok_or_else(|| {
+        CliError::InvalidInput(format!("invalid output path: {}", path.display()))
+    })?;
+    if let Ok(pmeta) = fs::symlink_metadata(parent)
+        && (pmeta.file_type().is_symlink() || !pmeta.is_dir())
+    {
+        return Err(CliError::InvalidInput(format!(
+            "refusing to write through symlink or non-directory parent at {}",
+            parent.display()
+        )));
+    }
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.is_file())
     {
@@ -926,25 +990,31 @@ pub fn write_symlink_safe_file(path: &Path, content: &str) -> Result<(), CliErro
             path.display()
         )));
     }
-    let parent = path.parent().ok_or_else(|| {
-        CliError::InvalidInput(format!("invalid output path: {}", path.display()))
-    })?;
     fs::create_dir_all(parent)?;
+    let pmeta = fs::symlink_metadata(parent)?;
+    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        return Err(CliError::InvalidInput(format!(
+            "refusing to write through symlink or non-directory parent at {}",
+            parent.display()
+        )));
+    }
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("output");
-    let tmp_path = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
-    let _ = fs::remove_file(&tmp_path);
+    let seq = TEMP_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     let mut tmp = opts.open(&tmp_path)?;
+    let mut cleanup_guard = TempFileCleanupGuard::new(tmp_path.clone());
     tmp.write_all(content.as_bytes())?;
     tmp.sync_all()?;
     drop(tmp);
     fs::rename(&tmp_path, path)?;
+    cleanup_guard.disarm();
     Ok(())
 }
 
