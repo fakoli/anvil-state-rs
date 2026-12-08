@@ -11,7 +11,7 @@ use std::path::Path;
 
 use anvil_core::{
     ConfigError, DriftClaimRef, DriftInputs, DriftKind, DriftTaskRef, PrdId, TaskId, Timestamp,
-    assess_behavioral_readiness, diagnose_local_drift, redact_text,
+    assess_behavioral_readiness, diagnose_local_drift, redact_json_value, redact_text,
 };
 use anvil_store::{
     EVENTS_LOG_FILENAME, ReadOnlyStore, SCHEMA_VERSION, STATE_DB_FILENAME, StoreError,
@@ -73,7 +73,7 @@ impl DoctorFinding {
             check,
             severity,
             message: redact_text(&message.into()),
-            detail,
+            detail: redact_json_value(&detail),
         }
     }
 }
@@ -124,6 +124,9 @@ pub fn handle_doctor(
                     | ConfigError::YamlAliasOrAnchorForbidden { .. }
                     | ConfigError::NestingDepthExceeded { .. }
                     | ConfigError::UnsupportedYamlTag { .. }
+                    | ConfigError::MergeKeyForbidden { .. }
+                    | ConfigError::DuplicateKey { .. }
+                    | ConfigError::MultipleDocumentsForbidden
                     | ConfigError::BudgetExceeded { .. }
                     | ConfigError::InputTooLarge { .. }
             );

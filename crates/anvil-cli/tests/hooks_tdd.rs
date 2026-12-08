@@ -1422,3 +1422,233 @@ fn hooks_gate_check_honors_prd_filter_and_doctor_reports_unsafe_config_without_a
         "doctor must continue running replay probe despite broken config: {doc_j}"
     );
 }
+
+#[test]
+fn hooks_gate_check_fails_closed_on_invalid_prd_symlink_db_and_redacts_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake_home = temp.path().join("home");
+    let repo = temp.path().join("repo-sec-gate");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let home = fake_home.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+
+    let state_dir = init_project_with_ready_task(home, &repo, "Sec Gate");
+
+    // Add a task whose declared verification command embeds a token so missing-command diagnostics
+    // prove `GateDecision` / `stop-gate` redact secrets on both stdout JSON and stderr.
+    let secret = "ghp_0123456789abcdef0123456789abcdef0123";
+    let secret_cmd = format!("pytest -q --token {secret}");
+    let (code, _, out, err) = run_cli_with_env_and_stdin(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "task",
+            "create",
+            "--id",
+            "T002",
+            "--title",
+            "Secret Command Task",
+            "--acceptance-criterion",
+            "Redacted gate",
+            "--verify-cmd",
+            &secret_cmd,
+        ],
+        None,
+    );
+    assert_eq!(code, Some(0), "task create failed: {out} / {err}");
+    let (code, _, _, _) = run_cli_with_env_and_stdin(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd", repo_s, "--json", "--actor", "lead", "review", "task", "T002", "--ready",
+        ],
+        None,
+    );
+    assert_eq!(code, Some(0));
+    let (code, _, _, _) = run_cli_with_env_and_stdin(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "worker-sec",
+            "claim",
+            "T002",
+            "--claim-id",
+            "CLM-SEC2",
+        ],
+        None,
+    );
+    assert_eq!(code, Some(0));
+
+    // 1. Invalid `--prd` MUST fail with exit 1 (NEVER fail open as exit 0 / passed: true)!
+    let (code, bad_prd_j, _, _) = run_cli_with_env_and_stdin(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--prd",
+            "../evil",
+            "--actor",
+            "worker-sec",
+            "gate-check",
+        ],
+        None,
+    );
+    assert_eq!(
+        code,
+        Some(1),
+        "invalid --prd on gate-check must fail with exit 1: {bad_prd_j}"
+    );
+    assert_eq!(bad_prd_j["ok"], false);
+
+    // 2. Blocking `gate-check` and `hook stop-gate` MUST redact secrets in stdout JSON and stderr!
+    let (code, gc_j, gc_out, gc_err) = run_cli_with_env_and_stdin(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "worker-sec",
+            "gate-check",
+        ],
+        None,
+    );
+    assert_eq!(code, Some(2));
+    assert_eq!(gc_j["data"]["block"], true);
+    assert!(
+        !gc_out.contains(secret) && !gc_err.contains(secret),
+        "gate-check leaked raw secret!\nstdout: {gc_out}\nstderr: {gc_err}"
+    );
+    assert!(gc_out.contains("[REDACTED]"));
+
+    let (code, _, sg_out, sg_err) = run_cli_with_env_and_stdin(
+        None,
+        &[("HOME", home)],
+        &["hook", "stop-gate", "--actor", "worker-sec"],
+        Some(&json!({ "cwd": repo_s }).to_string()),
+    );
+    assert_eq!(code, Some(2));
+    assert!(
+        !sg_out.contains(secret) && !sg_err.contains(secret),
+        "stop-gate leaked raw secret!\nstdout: {sg_out}\nstderr: {sg_err}"
+    );
+    assert!(sg_out.contains("[REDACTED]") && sg_err.contains("[REDACTED]"));
+
+    // 3. `doctor` classifies multi-document (`---`) YAML config attacks as security ERROR (exit 1)!
+    let cfg_path = Path::new(&state_dir).join("config.yaml");
+    fs::write(&cfg_path, "state_layout: home\n---\nstate_layout: local\n").unwrap();
+    let (code, doc_multi, _, _) = run_cli_with_env_and_stdin(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "doctor"],
+        None,
+    );
+    assert_eq!(
+        code,
+        Some(1),
+        "multi-doc config.yaml must be ERROR in doctor: {doc_multi}"
+    );
+    assert!(
+        doc_multi["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| {
+                f["check"] == "config"
+                    && f["severity"] == "error"
+                    && f["detail"]["security_violation"] == true
+            }),
+        "expected config security_violation ERROR for multi-doc YAML: {doc_multi}"
+    );
+    fs::remove_file(&cfg_path).unwrap();
+
+    // 4. Symlinked `state.db` -> `gate-check` fails closed (exit 1), while `hook stop-gate` stays default-open (exit 0)!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let db_path = Path::new(&state_dir).join("state.db");
+        let moved_db = temp.path().join("moved_state.db");
+        fs::rename(&db_path, &moved_db).unwrap();
+        symlink(&moved_db, &db_path).unwrap();
+
+        let (code, sym_gc, _, _) = run_cli_with_env_and_stdin(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd",
+                repo_s,
+                "--json",
+                "--actor",
+                "worker-sec",
+                "gate-check",
+            ],
+            None,
+        );
+        assert_eq!(
+            code,
+            Some(1),
+            "gate-check must fail closed on symlinked state.db: {sym_gc}"
+        );
+        assert_eq!(sym_gc["ok"], false);
+
+        let (code, _, sg_out, sg_err) = run_cli_with_env_and_stdin(
+            None,
+            &[("HOME", home)],
+            &["hook", "stop-gate", "--actor", "worker-sec"],
+            Some(&json!({ "cwd": repo_s }).to_string()),
+        );
+        assert_eq!(code, Some(0), "stop-gate must remain default-open");
+        assert!(sg_out.is_empty());
+        assert!(sg_err.is_empty());
+
+        // Restore real file and corrupt `state.db` -> `gate-check` fails closed (exit 1), `stop-gate` stays default-open (exit 0)!
+        fs::remove_file(&db_path).unwrap();
+        fs::write(&db_path, b"corrupt-sqlite-bytes").unwrap();
+        let (code, corrupt_gc, _, _) = run_cli_with_env_and_stdin(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd",
+                repo_s,
+                "--json",
+                "--actor",
+                "worker-sec",
+                "gate-check",
+            ],
+            None,
+        );
+        assert_eq!(
+            code,
+            Some(1),
+            "gate-check must fail closed on corrupt state.db: {corrupt_gc}"
+        );
+        assert_eq!(corrupt_gc["ok"], false);
+
+        let (code, _, sg_c_out, sg_c_err) = run_cli_with_env_and_stdin(
+            None,
+            &[("HOME", home)],
+            &["hook", "stop-gate", "--actor", "worker-sec"],
+            Some(&json!({ "cwd": repo_s }).to_string()),
+        );
+        assert_eq!(
+            code,
+            Some(0),
+            "stop-gate must remain default-open on corrupt db"
+        );
+        assert!(sg_c_out.is_empty());
+        assert!(sg_c_err.is_empty());
+    }
+}

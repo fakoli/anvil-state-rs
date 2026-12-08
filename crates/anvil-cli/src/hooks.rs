@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anvil_core::{
-    ActorId, ClaimId, EvidenceCategory, EvidenceGateSubmission, ProofId, Timestamp, WorktreeKind,
-    is_verification_command, normalize_conflict_path, preview_evidence_gate, redact_text,
-    sha256_hex,
+    ActorId, ClaimId, EvidenceCategory, EvidenceGateSubmission, PrdId, ProofId, Timestamp,
+    WorktreeKind, is_verification_command, normalize_conflict_path, preview_evidence_gate,
+    redact_json_value, redact_text, sha256_hex,
 };
 use anvil_store::{
     ClaimView, ReadOnlyStore, RecordEvidenceAttemptInput, RecordProgressInput, RenewClaimInput,
@@ -105,12 +105,12 @@ impl GateDecision {
             missing: Vec::new(),
             rejected_gaming_commands: Vec::new(),
             passing_verification_attempts: 0,
-            instruction: instruction.into(),
+            instruction: redact_text(&instruction.into()),
         }
     }
 
     fn to_json(&self) -> Value {
-        json!({
+        let raw = json!({
             "block": self.block,
             "action": self.action,
             "actor": self.actor,
@@ -123,7 +123,8 @@ impl GateDecision {
                 "passing_verification_attempts": self.passing_verification_attempts,
             },
             "instruction": self.instruction,
-        })
+        });
+        redact_json_value(&raw)
     }
 }
 
@@ -151,27 +152,33 @@ pub fn handle_hook(args: HookArgs, global: &GlobalOpts, now: Timestamp) -> Comma
     }
 }
 
-/// Top-level strictly read-only `anvil-rs gate-check` (`0` continue, `2` block, `1` invalid root).
+/// Top-level strictly read-only `anvil-rs gate-check` (`0` continue, `2` block, `1` invalid input / unsafe or corrupt state).
 pub fn handle_gate_check(
     args: GateCheckArgs,
     global: &GlobalOpts,
 ) -> Result<CommandOutput, CliError> {
     let actor = resolve_actor(global.actor.as_deref(), "agent")?;
+    let prd_filter = match global
+        .prd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(normalize_prd_input(raw)?),
+        None => None,
+    };
     let ws = resolve_workspace(global, None)?;
 
-    let decision = if !is_initialized_state_dir(&ws.state_dir) {
+    let decision = if !is_initialized_state_dir(&ws.state_dir)
+        && fs::symlink_metadata(ws.state_dir.join(STATE_DB_FILENAME)).is_err()
+        && fs::symlink_metadata(ws.state_dir.join(anvil_store::EVENTS_LOG_FILENAME)).is_err()
+    {
         GateDecision::allow(
             actor.as_str(),
             "Directory is not a tracked anvil project; finalization may proceed.",
         )
     } else {
-        match evaluate_actor_gate_readonly(&ws, &actor, global.prd.as_deref()) {
-            Ok(dec) => dec,
-            Err(_) => GateDecision::allow(
-                actor.as_str(),
-                "Anvil state unavailable read-only; finalization may proceed.",
-            ),
-        }
+        evaluate_actor_gate_readonly(&ws, &actor, prd_filter.as_ref())?
     };
 
     let exit_code = if decision.block { 2 } else { 0 };
@@ -179,7 +186,7 @@ pub fn handle_gate_check(
         return Ok(CommandOutput::silent(exit_code));
     }
     Ok(CommandOutput {
-        text: decision.instruction.clone(),
+        text: redact_text(&decision.instruction),
         data: decision.to_json(),
         exit_code,
         silent: false,
@@ -413,15 +420,27 @@ fn run_coalesced_post_bash(
         command.as_deref(),
     )?;
 
-    let store = Store::open(&ws.state_dir).map_err(|_| ())?;
-
-    if ws.config.capture_evidence
+    let capture_cmd = if ws.config.capture_evidence
         && let Some(raw_cmd) = command.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && let Some(exit_code) = extract_bash_exit_code(payload, antigravity)
         && let Ok(task) = ro.get_task(&claim.task_id)
         && is_verification_command(raw_cmd, &task.verification_contract.required_commands)
     {
-        let redacted_cmd = redact_text(raw_cmd);
+        Some((raw_cmd.to_owned(), exit_code))
+    } else {
+        None
+    };
+
+    let should_renew = claim.last_progress_seq > claim.last_renewed_progress_seq;
+    if capture_cmd.is_none() && !should_renew {
+        return Ok(());
+    }
+
+    // Open read-write store lazily only when capture or progress-gated renewal is actually needed.
+    let store = Store::open(&ws.state_dir).map_err(|_| ())?;
+
+    if let Some((raw_cmd, exit_code)) = capture_cmd {
+        let redacted_cmd = redact_text(&raw_cmd);
         let (stdout, stderr, duration_ms) = extract_bash_io(payload, antigravity);
         let stdout_sha256 = sha256_hex(stdout.as_bytes());
         let stderr_sha256 = sha256_hex(stderr.as_bytes());
@@ -457,7 +476,7 @@ fn run_coalesced_post_bash(
     }
 
     // Coalesced heartbeat: renew only when unconsumed observed progress already exists.
-    if claim.last_progress_seq > claim.last_renewed_progress_seq {
+    if should_renew {
         let claim_session_id = claim.session_id.as_ref().and(session_id);
         let lease_ttl_secs = i64::try_from(ws.config.default_lease_secs)
             .unwrap_or(14_400)
@@ -546,7 +565,20 @@ fn handle_stop_gate(global: &GlobalOpts) -> CommandOutput {
         return CommandOutput::silent(0);
     };
 
-    let Ok(decision) = evaluate_actor_gate_readonly(&ws, &actor, global.prd.as_deref()) else {
+    let prd_filter = match global
+        .prd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match normalize_prd_input(raw) {
+            Ok(pid) => Some(pid),
+            Err(_) => return CommandOutput::silent(0),
+        },
+        None => None,
+    };
+
+    let Ok(decision) = evaluate_actor_gate_readonly(&ws, &actor, prd_filter.as_ref()) else {
         // Default-OPEN on any read failure so stop-gate never bricks a session.
         return CommandOutput::silent(0);
     };
@@ -555,11 +587,11 @@ fn handle_stop_gate(global: &GlobalOpts) -> CommandOutput {
         return CommandOutput::silent(0);
     }
 
-    let reason = decision.instruction.clone();
-    let stdout_json = json!({
+    let reason = redact_text(&decision.instruction);
+    let stdout_json = redact_json_value(&json!({
         "decision": "block",
         "reason": reason,
-    });
+    }));
     let text = serde_json::to_string(&stdout_json).unwrap_or_else(|_| {
         r#"{"decision":"block","reason":"Submit verification evidence before finishing."}"#
             .to_owned()
@@ -582,19 +614,15 @@ fn handle_stop_gate(global: &GlobalOpts) -> CommandOutput {
 fn evaluate_actor_gate_readonly(
     ws: &ResolvedWorkspace,
     actor: &ActorId,
-    explicit_prd: Option<&str>,
+    prd_filter: Option<&PrdId>,
 ) -> Result<GateDecision, CliError> {
     let ro = ReadOnlyStore::open(&ws.state_dir)?;
     let status = ro.status()?;
-    let prd_filter = match explicit_prd.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => Some(normalize_prd_input(raw)?),
-        None => None,
-    };
     let active_claims: Vec<ClaimView> = ro
         .list_active_claims()?
         .into_iter()
         .filter(|c| c.holder == *actor)
-        .filter(|c| prd_filter.as_ref().is_none_or(|pid| c.prd_id == *pid))
+        .filter(|c| prd_filter.is_none_or(|pid| &c.prd_id == pid))
         .collect();
 
     if active_claims.is_empty() {
@@ -703,10 +731,10 @@ fn evaluate_actor_gate_readonly(
     } else {
         String::new()
     };
-    let instruction = format!(
+    let instruction = redact_text(&format!(
         "Task {} (claim {}) is claimed by {} with incomplete verification evidence (missing: {}){extra}. Run required verification commands, submit evidence, and verify before finishing.",
         first.task_id, first.claim_id, actor, missing_summary
-    );
+    ));
 
     Ok(GateDecision {
         block: true,
