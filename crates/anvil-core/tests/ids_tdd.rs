@@ -158,6 +158,10 @@ fn ids_conflict_path_normalization_handles_edge_cases_and_bypasses() {
     let rejected = [
         "",
         "   ",
+        "./   ",
+        "././ ",
+        "./\u{00A0}",
+        "src/   /lib.rs",
         ".",
         "./",
         "./.",
@@ -226,6 +230,20 @@ proptest! {
         prop_assert!(!first.starts_with('/'));
         prop_assert!(!first.ends_with('/'));
         prop_assert!(!first.contains("//"));
+    }
+
+    #[test]
+    fn ids_conflict_path_normalization_is_globally_idempotent_over_arbitrary_inputs(
+        raw in "[a-zA-Z0-9 ./:\\\\_\u{00A0}-]{0,40}"
+    ) {
+        if let Ok(normalized) = normalize_conflict_path(&raw) {
+            let renormalized = normalize_conflict_path(&normalized);
+            prop_assert_eq!(renormalized.as_deref().ok(), Some(normalized.as_str()));
+            prop_assert!(!normalized.trim().is_empty());
+            prop_assert!(!normalized.starts_with('/'));
+            prop_assert!(!normalized.ends_with('/'));
+            prop_assert!(!normalized.contains("//"));
+        }
     }
 
     #[test]

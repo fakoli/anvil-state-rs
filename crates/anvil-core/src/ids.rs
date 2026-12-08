@@ -311,6 +311,9 @@ pub fn normalize_conflict_path(raw: &str) -> Result<String, CoreError> {
         if seg.is_empty() || seg == "." {
             continue;
         }
+        if seg.trim().is_empty() {
+            return Err(fail("path segment cannot be whitespace-only"));
+        }
         if seg == ".." {
             return Err(fail("parent directory traversal ('..') is forbidden"));
         }
