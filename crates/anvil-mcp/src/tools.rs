@@ -2091,6 +2091,7 @@ fn resolve_claim_for_task(
 }
 
 fn load_managed_prd_if_present(
+    server: &AnvilMcpServer,
     ws: &ResolvedWorkspace,
     prd_id: &PrdId,
 ) -> Result<Option<ParsedPrd>, ToolError> {
@@ -2103,8 +2104,15 @@ fn load_managed_prd_if_present(
                     path.display()
                 )));
             }
-            let (_, parsed) = read_and_parse_prd_file(&path)?;
-            Ok(Some(parsed))
+            let raw = read_bounded_utf8_with_limit(&path, MAX_PRD_BYTES)?;
+            match server.cached_parse_prd(&raw) {
+                Ok(parsed) => Ok(Some(parsed)),
+                Err(err) => Err(ToolError::PrdParseFailed {
+                    count: err.diagnostics.len(),
+                    summary: err.to_string(),
+                    diagnostics: serde_json::to_value(&err.diagnostics)?,
+                }),
+            }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(ToolError::Io(err)),
@@ -2517,7 +2525,7 @@ pub(crate) fn handle_get_task(
         .active_claim_id
         .as_ref()
         .and_then(|cid| store.get_claim(cid).ok());
-    let parsed_prd = load_managed_prd_if_present(&ws, &task.prd_id)?;
+    let parsed_prd = load_managed_prd_if_present(server, &ws, &task.prd_id)?;
     let scores = score_store_task(&task, parsed_prd.as_ref());
     let review_tier = derive_review_tier(
         &scores,
@@ -2568,7 +2576,7 @@ pub(crate) fn handle_get_next_task(
         if !prd_cache.contains_key(&task.prd_id) {
             prd_cache.insert(
                 task.prd_id.clone(),
-                load_managed_prd_if_present(&ws, &task.prd_id)?,
+                load_managed_prd_if_present(server, &ws, &task.prd_id)?,
             );
         }
         let parsed_prd = prd_cache.get(&task.prd_id).and_then(Option::as_ref);
@@ -2803,7 +2811,7 @@ pub(crate) fn handle_generate_work_packet(
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
     let task = store.get_task(&task_id)?;
     let snap = store.canonical_snapshot()?;
-    let parsed_prd = load_managed_prd_if_present(&ws, &task.prd_id)?;
+    let parsed_prd = load_managed_prd_if_present(server, &ws, &task.prd_id)?;
     let parsed_task = parsed_prd.as_ref().and_then(|p| {
         p.tasks
             .iter()
@@ -3032,7 +3040,7 @@ pub(crate) fn handle_read_evidence_preflight(
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
     let task = store.get_task(&task_id)?;
     let prd = store.get_prd(&task.prd_id)?;
-    let parsed_prd = load_managed_prd_if_present(&ws, &task.prd_id)?;
+    let parsed_prd = load_managed_prd_if_present(server, &ws, &task.prd_id)?;
 
     let active_claim = task
         .active_claim_id
@@ -3360,7 +3368,7 @@ pub(crate) fn handle_submit_completion_evidence(
     }
 
     // Fail closed on symlinked/corrupted managed PRD before executing any verification commands.
-    let parsed_prd = load_managed_prd_if_present(&ws, &task.prd_id)?;
+    let parsed_prd = load_managed_prd_if_present(server, &ws, &task.prd_id)?;
 
     let existing_attempt_count = ro.list_evidence_attempts(&task_id, Some(&claim_id))?.len();
     drop(ro);
@@ -4285,7 +4293,7 @@ pub(crate) fn handle_score_tasks(
         if !prd_cache.contains_key(&task.prd_id) {
             prd_cache.insert(
                 task.prd_id.clone(),
-                load_managed_prd_if_present(&ws, &task.prd_id)?,
+                load_managed_prd_if_present(server, &ws, &task.prd_id)?,
             );
         }
         let parsed = prd_cache.get(&task.prd_id).and_then(Option::as_ref);
@@ -4550,6 +4558,7 @@ pub(crate) fn handle_apply_review_decision(
 
     for raw_tid in &target_ids {
         let single_outcome = apply_single_task(
+            server,
             &store,
             &status,
             &ws,
@@ -4596,6 +4605,7 @@ pub(crate) fn handle_apply_review_decision(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_single_task(
+    server: &AnvilMcpServer,
     store: &Store,
     status: &anvil_store::ProjectStatus,
     ws: &ResolvedWorkspace,
@@ -4624,7 +4634,7 @@ fn apply_single_task(
     let latest_vp = store.get_latest_verified_proof(&task_id, &claim_id)?;
 
     if decision == AcceptanceDecision::Approved {
-        let parsed_prd = load_managed_prd_if_present(ws, &task.prd_id)?;
+        let parsed_prd = load_managed_prd_if_present(server, ws, &task.prd_id)?;
         let contract = build_task_evidence_contract(
             &task,
             parsed_prd.as_ref(),
