@@ -1,0 +1,190 @@
+//! Bounded read-only `rusqlite` connection pool for zero-contention bulk SQL reads.
+//!
+//! Every pooled connection is opened strictly via [`anvil_store::open_readonly_connection`]
+//! (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, symlink-refused, schema `v2` verified),
+//! checks inode parity before reuse so database replays never serve stale file descriptors,
+//! and executes each read closure inside a consistent `BEGIN` WAL read snapshot off the
+//! Tokio async worker threads via `tokio::task::spawn_blocking`.
+
+use std::collections::HashMap;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anvil_store::{STATE_DB_FILENAME, open_readonly_connection};
+use rusqlite::Connection;
+use tokio::sync::Semaphore;
+
+use crate::error::ApiError;
+use crate::settings::ensure_no_symlink_under;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    len: u64,
+}
+
+fn current_file_identity(path: &Path) -> Option<FileIdentity> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        Some(FileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileIdentity { len: meta.len() })
+    }
+}
+
+struct PooledConn {
+    conn: Connection,
+    identity: FileIdentity,
+}
+
+struct RepoPoolSlot {
+    db_path: PathBuf,
+    state_dir: PathBuf,
+    repo_root: PathBuf,
+    permits: Arc<Semaphore>,
+    conns: Mutex<Vec<PooledConn>>,
+}
+
+impl std::fmt::Debug for RepoPoolSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RepoPoolSlot")
+            .field("db_path", &self.db_path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Per-repository bounded read-only `rusqlite` connection pool.
+#[derive(Debug)]
+pub struct ReadOnlyPool {
+    max_per_repo: usize,
+    repos: Mutex<HashMap<String, Arc<RepoPoolSlot>>>,
+}
+
+impl ReadOnlyPool {
+    /// Construct a new read-only pool with `max_per_repo` connections per enrolled repository.
+    #[must_use]
+    pub fn new(max_per_repo: usize) -> Self {
+        Self {
+            max_per_repo: max_per_repo.max(1),
+            repos: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn slot_for(&self, repo_id: &str, repo_root: &Path, state_dir: &Path) -> Arc<RepoPoolSlot> {
+        let mut map = self
+            .repos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = map.get(repo_id)
+            && existing.state_dir == state_dir
+        {
+            return Arc::clone(existing);
+        }
+        let slot = Arc::new(RepoPoolSlot {
+            db_path: state_dir.join(STATE_DB_FILENAME),
+            state_dir: state_dir.to_path_buf(),
+            repo_root: repo_root.to_path_buf(),
+            permits: Arc::new(Semaphore::new(self.max_per_repo)),
+            conns: Mutex::new(Vec::with_capacity(self.max_per_repo)),
+        });
+        map.insert(repo_id.to_owned(), Arc::clone(&slot));
+        slot
+    }
+
+    /// Execute a read-only bulk SQL query closure inside one consistent `BEGIN` WAL snapshot
+    /// on a dedicated blocking thread, without ever acquiring `state.lock`.
+    pub async fn with_read_tx<F, T>(
+        &self,
+        repo_id: &str,
+        repo_root: &Path,
+        state_dir: &Path,
+        f: F,
+    ) -> Result<T, ApiError>
+    where
+        F: FnOnce(&Connection) -> Result<T, ApiError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let slot = self.slot_for(repo_id, repo_root, state_dir);
+        let permit = slot.permits.clone().try_acquire_owned().map_err(|_| {
+            ApiError::busy(
+                "busy",
+                "Too many concurrent repository reads. Retry shortly.",
+            )
+        })?;
+
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let forbidden = [slot.repo_root.as_path(), slot.state_dir.as_path()];
+            if let Err(err) = ensure_no_symlink_under(&slot.state_dir, Path::new(STATE_DB_FILENAME))
+            {
+                let mut guard = slot
+                    .conns
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.clear();
+                return Err(err);
+            }
+            let Some(live_id) = current_file_identity(&slot.db_path) else {
+                return Err(ApiError::bad_gateway(
+                    "repository_unavailable",
+                    "Repository state database is missing or not a regular file.",
+                    &forbidden,
+                ));
+            };
+
+            let maybe_cached = {
+                let mut guard = slot
+                    .conns
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.pop()
+            };
+
+            let pooled = match maybe_cached {
+                Some(p) if p.identity == live_id => p,
+                _ => {
+                    let conn = open_readonly_connection(&slot.db_path).map_err(|e| {
+                        ApiError::bad_gateway("repository_unavailable", e.to_string(), &forbidden)
+                    })?;
+                    PooledConn {
+                        conn,
+                        identity: live_id,
+                    }
+                }
+            };
+
+            pooled.conn.execute_batch("BEGIN;").map_err(|e| {
+                ApiError::bad_gateway("repository_unavailable", e.to_string(), &forbidden)
+            })?;
+            let result = f(&pooled.conn);
+            let rollback_ok = pooled.conn.execute_batch("ROLLBACK;").is_ok();
+
+            if rollback_ok && current_file_identity(&slot.db_path) == Some(pooled.identity) {
+                let mut guard = slot
+                    .conns
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.push(pooled);
+            }
+            result
+        })
+        .await
+        .map_err(|e| ApiError::bad_gateway("read_worker_failed", e.to_string(), &[]))?
+    }
+}

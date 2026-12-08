@@ -1,0 +1,690 @@
+//! Security guards: strict `127.0.0.1`/`https://` origin policy, constant-time CSRF check,
+//! single-use preview/confirm token store, bounded host log ring, and bounded score job tracker.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anvil_core::Timestamp;
+use anvil_protocol::v2::{
+    BundleCreatePreviewRequestV2, ExecutionOperation, ExecutionOptions, HostLogEntryV2,
+    HostLogLevelV2, HostLogSourceV2, LlmProviderNameV2, LlmReasoningEffortV2, PrdActionKind,
+    ScoreJobStatusV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
+};
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, Request, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+
+use crate::error::{ApiError, ServerError, apply_security_headers, sanitize_message};
+
+const MAX_HOST_LOGS: usize = 256;
+const MAX_SCORE_JOBS_PER_REPO: usize = 128;
+
+/// Generate a cryptographically random lowercase hex token of `byte_len * 2` characters.
+pub fn generate_hex_token(byte_len: usize) -> Result<String, ServerError> {
+    let mut buf = vec![0u8; byte_len];
+    getrandom::fill(&mut buf).map_err(|e| ServerError::Runtime(format!("CSPRNG failed: {e}")))?;
+    Ok(hex::encode(buf))
+}
+
+/// Constant-time byte-slice equality (no early exit on content mismatch).
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Validate a configured `https://<host>[:port]` origin string and return `(origin, authority)`.
+pub fn validate_https_origin(raw: &str) -> Result<(String, String), ServerError> {
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ServerError::InvalidConfig(format!(
+            "allowed_https_origins entry contains whitespace or control characters: {raw:?}"
+        )));
+    }
+    let Some(authority) = raw.strip_prefix("https://") else {
+        return Err(ServerError::InvalidConfig(format!(
+            "allowed_https_origins entry must start with https://: {raw:?}"
+        )));
+    };
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return Err(ServerError::InvalidConfig(format!(
+            "allowed_https_origins entry must be bare https://<host>[:port]: {raw:?}"
+        )));
+    }
+    validate_authority_host_port(authority).map_err(|reason| {
+        ServerError::InvalidConfig(format!(
+            "invalid allowed_https_origins authority {authority:?}: {reason}"
+        ))
+    })?;
+    Ok((raw.to_owned(), authority.to_owned()))
+}
+
+fn validate_authority_host_port(authority: &str) -> Result<(&str, Option<u16>), &'static str> {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('/')
+        || authority.contains('\\')
+        || authority
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("authority contains illegal characters");
+    }
+    if authority.starts_with('[') {
+        return Err("IPv6 literals are not permitted in loopback/origin authority");
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port_str)) => {
+            if host.is_empty() || host.contains(':') {
+                return Err("malformed host");
+            }
+            let port = port_str.parse::<u16>().map_err(|_| "invalid port")?;
+            if port == 0 {
+                return Err("port 0 is invalid");
+            }
+            (host, Some(port))
+        }
+        None => (authority, None),
+    };
+    let valid_host = !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.starts_with('-')
+        && !host.ends_with('-')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if !valid_host {
+        return Err("malformed hostname");
+    }
+    Ok((host, port))
+}
+
+/// Runtime origin, Host, and CSRF enforcement state shared across middleware and handlers.
+#[derive(Debug)]
+pub struct SecurityPolicy {
+    bound_port: Arc<AtomicU16>,
+    allowed_https_origins: Vec<(String, String)>,
+    allow_writes: bool,
+    csrf_token: Option<String>,
+}
+
+impl SecurityPolicy {
+    /// Construct and validate a [`SecurityPolicy`].
+    pub fn new(
+        initial_port: u16,
+        raw_https_origins: &[String],
+        allow_writes: bool,
+    ) -> Result<Self, ServerError> {
+        let mut parsed_origins = Vec::with_capacity(raw_https_origins.len());
+        for raw in raw_https_origins {
+            parsed_origins.push(validate_https_origin(raw)?);
+        }
+        let csrf_token = if allow_writes {
+            Some(generate_hex_token(32)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            bound_port: Arc::new(AtomicU16::new(initial_port)),
+            allowed_https_origins: parsed_origins,
+            allow_writes,
+            csrf_token,
+        })
+    }
+
+    /// Update the live bound loopback port after `TcpListener::bind("127.0.0.1:0")`.
+    pub fn set_bound_port(&self, port: u16) {
+        self.bound_port.store(port, Ordering::Release);
+    }
+
+    /// Return whether writes are enabled.
+    #[must_use]
+    pub const fn allow_writes(&self) -> bool {
+        self.allow_writes
+    }
+
+    /// Return the active CSRF token (only when writes are enabled).
+    #[must_use]
+    pub fn csrf_token(&self) -> Option<&str> {
+        self.csrf_token.as_deref()
+    }
+
+    /// Return the count of configured additional HTTPS origins.
+    #[must_use]
+    pub fn allowed_origins_count(&self) -> u64 {
+        u64::try_from(self.allowed_https_origins.len()).unwrap_or(u64::MAX)
+    }
+
+    fn is_allowed_host(&self, host: &str) -> bool {
+        let Ok((hostname, port)) = validate_authority_host_port(host) else {
+            return false;
+        };
+        if hostname == "127.0.0.1" {
+            let expected_port = self.bound_port.load(Ordering::Acquire);
+            if expected_port == 0 {
+                return true;
+            }
+            return port == Some(expected_port);
+        }
+        self.allowed_https_origins
+            .iter()
+            .any(|(_, allowed_auth)| allowed_auth == host)
+    }
+
+    /// Validate an `Origin` header value strictly against `127.0.0.1[:port]` and
+    /// configured `https://` origins. Returns the parsed authority on success.
+    fn validate_origin<'a>(&self, origin: &'a str) -> Option<&'a str> {
+        if origin.is_empty()
+            || origin.eq_ignore_ascii_case("null")
+            || origin.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return None;
+        }
+        let (is_https, authority) = if let Some(rest) = origin.strip_prefix("https://") {
+            (true, rest)
+        } else {
+            let rest = origin.strip_prefix("http://")?;
+            (false, rest)
+        };
+        let (hostname, port) = validate_authority_host_port(authority).ok()?;
+        if hostname == "127.0.0.1" {
+            let expected_port = self.bound_port.load(Ordering::Acquire);
+            if expected_port == 0 || port == Some(expected_port) {
+                return Some(authority);
+            }
+            return None;
+        }
+        if is_https
+            && self
+                .allowed_https_origins
+                .iter()
+                .any(|(allowed_origin, _)| allowed_origin == origin)
+        {
+            return Some(authority);
+        }
+        None
+    }
+
+    /// Enforce Host, Origin, Sec-Fetch-Site, write-enablement, and CSRF checks.
+    pub fn check_request(&self, method: &Method, headers: &HeaderMap) -> Result<(), ApiError> {
+        // 1. Single valid Host header.
+        let hosts: Vec<_> = headers.get_all(header::HOST).iter().collect();
+        if hosts.len() != 1 {
+            return Err(ApiError::forbidden(
+                "invalid_host",
+                "Request must carry exactly one valid Host header.",
+            ));
+        }
+        let host = hosts[0]
+            .to_str()
+            .map_err(|_| ApiError::forbidden("invalid_host", "Malformed Host header."))?;
+        if !self.is_allowed_host(host) {
+            return Err(ApiError::forbidden(
+                "invalid_host",
+                "Host header is not an authorized loopback or HTTPS host.",
+            ));
+        }
+
+        // 2. Reject browser cross-site fetch requests.
+        for sfs in headers.get_all("sec-fetch-site") {
+            if let Ok(val) = sfs.to_str()
+                && val.trim().eq_ignore_ascii_case("cross-site")
+            {
+                return Err(ApiError::forbidden(
+                    "cross_site_forbidden",
+                    "Cross-site requests to Anvil API v2 are forbidden.",
+                ));
+            }
+        }
+
+        // 3. Validate Origin header (optional on GET/HEAD, mandatory and Host-matched on mutations).
+        let origins: Vec<_> = headers.get_all(header::ORIGIN).iter().collect();
+        if origins.len() > 1 {
+            return Err(ApiError::forbidden(
+                "invalid_origin",
+                "Duplicate Origin headers are forbidden.",
+            ));
+        }
+        let parsed_origin_authority = if let Some(raw_origin) = origins.first() {
+            let origin_str = raw_origin
+                .to_str()
+                .map_err(|_| ApiError::forbidden("invalid_origin", "Malformed Origin header."))?;
+            let auth = self.validate_origin(origin_str).ok_or_else(|| {
+                ApiError::forbidden(
+                    "invalid_origin",
+                    "Origin is not an authorized 127.0.0.1 or https:// origin.",
+                )
+            })?;
+            if auth != host {
+                return Err(ApiError::forbidden(
+                    "origin_mismatch",
+                    "Request Origin authority must match Host header.",
+                ));
+            }
+            Some(auth)
+        } else {
+            None
+        };
+
+        // 4. Mutating HTTP methods require write mode, matching Origin, and exact CSRF header.
+        let is_safe_method = *method == Method::GET || *method == Method::HEAD;
+        if !is_safe_method {
+            let Some(origin_auth) = parsed_origin_authority else {
+                return Err(ApiError::forbidden(
+                    "missing_origin",
+                    "Mutating API v2 requests require an authorized Origin header.",
+                ));
+            };
+            if origin_auth != host {
+                return Err(ApiError::forbidden(
+                    "origin_mismatch",
+                    "Request Origin authority must match Host header.",
+                ));
+            }
+            if !self.allow_writes {
+                return Err(ApiError::forbidden(
+                    "read_only_session",
+                    "Server is running in read-only mode; mutations are disabled.",
+                ));
+            }
+            let Some(expected_csrf) = self.csrf_token.as_deref() else {
+                return Err(ApiError::forbidden(
+                    "read_only_session",
+                    "CSRF protection token is unavailable in read-only mode.",
+                ));
+            };
+            let csrf_headers: Vec<_> = headers.get_all("x-anvil-csrf").iter().collect();
+            if csrf_headers.len() != 1 {
+                return Err(ApiError::forbidden(
+                    "invalid_csrf_token",
+                    "Missing or duplicate X-Anvil-CSRF header.",
+                ));
+            }
+            let provided = csrf_headers[0].as_bytes();
+            if !constant_time_eq(provided, expected_csrf.as_bytes()) {
+                return Err(ApiError::forbidden(
+                    "invalid_csrf_token",
+                    "Invalid X-Anvil-CSRF header.",
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Axum middleware enforcing [`SecurityPolicy`] pre-dispatch and stamping security headers.
+pub async fn security_middleware(
+    State(policy): State<Arc<SecurityPolicy>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if let Err(api_err) = policy.check_request(req.method(), req.headers()) {
+        return api_err.into_response();
+    }
+    let mut resp = next.run(req).await;
+    // Preserve SSE Content-Type / cache headers while ensuring security headers are always set.
+    let status = resp.status();
+    apply_security_headers(resp.headers_mut(), status);
+    resp
+}
+
+/// Discriminator tagging every single-use preview token to its exact endpoint class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PreviewKind {
+    TaskAction,
+    ClaimRenew,
+    PrdCreate,
+    PrdAction,
+    PlanPrd,
+    ReviewTasks,
+    ScoreTasks,
+    BundleCreate,
+    BundleClaim,
+    BundleCheckpoint,
+    ExecutionRun,
+    ExecutionMetadata,
+    SettingsUpdate,
+}
+
+/// Typed CAS-bound payload stored behind a single-use `preview_id`.
+#[derive(Debug, Clone)]
+pub enum PreviewBinding {
+    TaskAction {
+        prd_id: String,
+        task_id: String,
+        stored_task_id: String,
+        action: TaskActionKind,
+        task_version: String,
+        snapshot_digest: Option<String>,
+    },
+    ClaimRenew {
+        prd_id: String,
+        task_id: String,
+        stored_task_id: String,
+        claim_id: String,
+        expected_generation: u64,
+        lease_ttl_secs: i64,
+    },
+    PrdCreate {
+        prd_id: String,
+        markdown: String,
+        source_sha256: String,
+    },
+    PrdAction {
+        prd_id: String,
+        action: PrdActionKind,
+        expected_revision: u64,
+        expected_source_sha256: String,
+        decision_id: Option<String>,
+        resolution: Option<String>,
+        notes: Option<String>,
+    },
+    PlanPrd {
+        prd_id: String,
+        expected_revision: u64,
+        expected_source_sha256: String,
+    },
+    ReviewTasks {
+        prd_id: Option<String>,
+        all_prds: bool,
+        task_ids: Vec<String>,
+        selection_digest: String,
+    },
+    ScoreTasks {
+        prd_id: Option<String>,
+        all_prds: bool,
+        task_id: Option<String>,
+        rescore: bool,
+        use_llm: bool,
+        provider: Option<LlmProviderNameV2>,
+        model: Option<String>,
+        reasoning_effort: Option<LlmReasoningEffortV2>,
+        scope_digest: String,
+    },
+    BundleCreate {
+        request: BundleCreatePreviewRequestV2,
+        scope_digest: String,
+    },
+    BundleClaim {
+        bundle_id: String,
+        expected_status: String,
+        expected_updated_at: String,
+    },
+    BundleCheckpoint {
+        bundle_id: String,
+        expected_status: String,
+        expected_updated_at: String,
+        commit_sha: Option<String>,
+        pr_url: Option<String>,
+    },
+    ExecutionRun {
+        inspection_id: String,
+        operation: ExecutionOperation,
+        prd_id: String,
+        task_id: String,
+        stored_task_id: String,
+        task_version: String,
+        options: Option<ExecutionOptions>,
+    },
+    ExecutionMetadata {
+        inspection_id: String,
+        provider: Option<String>,
+        model: Option<String>,
+    },
+    SettingsUpdate {
+        request: SettingsUpdatePreviewRequestV2,
+        expected_config_digest: String,
+        diff_keys: Vec<String>,
+    },
+}
+
+#[derive(Debug)]
+struct PendingPreview {
+    expires_at: Instant,
+    kind: PreviewKind,
+    repository_id: Option<String>,
+    binding: PreviewBinding,
+}
+
+/// Bounded in-memory store for cryptographically random single-use preview tokens.
+#[derive(Debug)]
+pub struct PreviewStore {
+    max_entries: usize,
+    ttl: Duration,
+    entries: Mutex<HashMap<String, PendingPreview>>,
+}
+
+impl PreviewStore {
+    /// Create a bounded single-use preview token store.
+    #[must_use]
+    pub fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            ttl,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Mint a fresh 64-hex CSPRNG single-use `preview_id` bound to `(kind, repository_id, binding)`.
+    pub fn insert(
+        &self,
+        kind: PreviewKind,
+        repository_id: Option<String>,
+        binding: PreviewBinding,
+    ) -> Result<(String, Timestamp), ApiError> {
+        let preview_id = generate_hex_token(32)
+            .map_err(|e| ApiError::bad_gateway("csprng_failed", e.to_string(), &[]))?;
+        let now_inst = Instant::now();
+        let expires_at = now_inst.checked_add(self.ttl).ok_or_else(|| {
+            ApiError::bad_gateway(
+                "clock_overflow",
+                "Preview TTL overflowed monotonic clock.",
+                &[],
+            )
+        })?;
+        let expires_ts = Timestamp::now()
+            .checked_add_secs(i64::try_from(self.ttl.as_secs()).unwrap_or(300))
+            .unwrap_or_else(Timestamp::now);
+
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, pending| pending.expires_at > now_inst);
+        if map.len() >= self.max_entries {
+            return Err(ApiError::busy(
+                "busy",
+                "Too many pending previews. Retry shortly.",
+            ));
+        }
+        map.insert(
+            preview_id.clone(),
+            PendingPreview {
+                expires_at,
+                kind,
+                repository_id,
+                binding,
+            },
+        );
+        Ok((preview_id, expires_ts))
+    }
+
+    /// Atomically consume a single-use `preview_id`, verifying expiry, repository binding, and kind.
+    ///
+    /// Always removes the token first so concurrent or replayed confirmations can never reuse it.
+    pub fn take_single_use(
+        &self,
+        preview_id: &str,
+        expected_kind: PreviewKind,
+        expected_repo_id: Option<&str>,
+    ) -> Result<PreviewBinding, ApiError> {
+        let now_inst = Instant::now();
+        let popped = {
+            let mut map = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(preview_id)
+        };
+        let Some(pending) = popped else {
+            return Err(ApiError::conflict(
+                "preview_expired",
+                "This preview expired or was already used. Preview the action again.",
+            ));
+        };
+        if pending.expires_at <= now_inst {
+            return Err(ApiError::conflict(
+                "preview_expired",
+                "This preview expired or was already used. Preview the action again.",
+            ));
+        }
+        if pending.repository_id.as_deref() != expected_repo_id {
+            return Err(ApiError::conflict(
+                "repository_changed",
+                "Preview belongs to a different repository. Preview the action again.",
+            ));
+        }
+        if pending.kind != expected_kind {
+            return Err(ApiError::conflict(
+                "preview_kind_mismatch",
+                "Preview does not match this confirmation endpoint.",
+            ));
+        }
+        Ok(pending.binding)
+    }
+}
+
+/// Bounded ring buffer of redacted host diagnostic log entries.
+#[derive(Debug)]
+pub struct HostLogRing {
+    state: Mutex<(VecDeque<HostLogEntryV2>, bool)>,
+}
+
+impl Default for HostLogRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostLogRing {
+    /// Construct an empty host log ring buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new((VecDeque::with_capacity(MAX_HOST_LOGS), false)),
+        }
+    }
+
+    /// Record a redacted diagnostic log entry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        source: HostLogSourceV2,
+        level: HostLogLevelV2,
+        action: impl Into<String>,
+        repository_id: Option<String>,
+        repository_label: Option<String>,
+        actor: Option<String>,
+        target: Option<String>,
+        message: &str,
+    ) {
+        let entry = HostLogEntryV2 {
+            timestamp: Timestamp::now().to_rfc3339_z(),
+            source,
+            level,
+            action: action.into(),
+            repository_id,
+            repository_label,
+            actor,
+            target,
+            message: sanitize_message(message, &[]),
+        };
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.0.len() >= MAX_HOST_LOGS {
+            guard.0.pop_front();
+            guard.1 = true;
+        }
+        guard.0.push_back(entry);
+    }
+
+    /// Snapshot recent logs and truncation flag.
+    #[must_use]
+    pub fn snapshot(&self) -> (Vec<HostLogEntryV2>, bool) {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard.0.iter().cloned().collect(), guard.1)
+    }
+}
+
+/// Bounded in-memory score job registry scoped by `repository_id`.
+#[derive(Debug, Default)]
+pub struct ScoreJobRegistry {
+    jobs_by_repo: Mutex<HashMap<String, VecDeque<ScoreJobStatusV2>>>,
+}
+
+impl ScoreJobRegistry {
+    /// Record or update a score job for `repository_id`.
+    pub fn upsert(&self, job: ScoreJobStatusV2) {
+        let mut guard = self
+            .jobs_by_repo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let queue = guard.entry(job.repository_id.clone()).or_default();
+        if let Some(existing) = queue.iter_mut().find(|j| j.job_id == job.job_id) {
+            *existing = job;
+            return;
+        }
+        if queue.len() >= MAX_SCORE_JOBS_PER_REPO {
+            queue.pop_back();
+        }
+        queue.push_front(job);
+    }
+
+    /// List all tracked score jobs for a repository (newest first).
+    #[must_use]
+    pub fn list(&self, repository_id: &str) -> Vec<ScoreJobStatusV2> {
+        let guard = self
+            .jobs_by_repo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(repository_id)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Look up one tracked score job strictly scoped to `repository_id`.
+    #[must_use]
+    pub fn get(&self, repository_id: &str, job_id: &str) -> Option<ScoreJobStatusV2> {
+        let guard = self
+            .jobs_by_repo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(repository_id)
+            .and_then(|q| q.iter().find(|j| j.job_id == job_id).cloned())
+    }
+}

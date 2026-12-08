@@ -1,0 +1,2215 @@
+//! In-process single-writer `tokio::sync::mpsc` actor for Anvil API v2 (`R022`, `T017.2`).
+//!
+//! All state mutations execute sequentially on one dedicated OS thread directly against
+//! [`anvil_store::Store`] and symlink-safe settings files — zero Tokio worker blocking,
+//! zero CLI subprocess spawning, live optimistic CAS verification inside the serialized
+//! writer, and immediate SSE frontier broadcast upon every committed mutation.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+
+use anvil_core::{
+    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, BundleReviewPolicy, ClaimId,
+    ConfigError, ConfigLayer, DependencyEdit, DependencyGraph, MIN_DELEGATED_REVIEW_RECEIPTS,
+    ParsedPrd, PrdId, PrdStatus, ProofId, ScoringInput, TaskId, TaskStatus, Timestamp, TrustList,
+    VerificationContract, YamlLimits, apply_dependency_edits, load_config_layer_from_path,
+    load_or_create_signer, parse_prd, score_task, sha256_hex, sign_acceptance_proof,
+};
+use anvil_protocol::v2::{
+    API_V2_ACCEPTANCE_NOT_GRANTED, API_V2_VERSION, ActionOutcomeV2, BundleCheckpointOutcomeV2,
+    BundleClaimOutcomeV2, BundleCreateOutcomeV2, BundleCreatePreviewRequestV2, ClaimRenewOutcomeV2,
+    CloseResolution, ConfirmTaskActionOutcomeV2, ContinuationState, DispatchState,
+    ExecutionContinuation, ExecutionOperation, ExecutionRunState, ExecutionStatusResponseV2,
+    HostLogLevelV2, HostLogSourceV2, LlmProviderNameV2, LlmReasoningEffortV2, PlanOutcomeV2,
+    PrdActionKind, PrdDocumentResponseV2, ReviewTaskBlockedItemV2, ReviewTasksOutcomeV2,
+    ScoreExpansionCandidateV2, ScoreJobStateV2, ScoreJobStatusV2, SettingsUpdateOutcomeV2,
+    SettingsUpdatePreviewRequestV2, TaskActionKind, TaskInspectionResponseV2, TaskLockActionKind,
+    TaskLockOutcomeV2, TaskReviseRequestV2,
+};
+use anvil_store::{
+    BundleCheckpointInput, ClaimBundleInput, ClaimIdentity, ClaimTaskInput, CreateBundleInput,
+    CreateTaskInput, MAX_BUNDLE_REVIEW_ROUNDS, MAX_BUNDLE_SERIAL_STAGES, MAX_BUNDLE_TASKS,
+    ParsedPrdSyncMetadata, RecordProgressInput, RenewClaimInput, Store, StoreError,
+    analyze_bundle_graph, open_readonly_connection,
+};
+use axum::http::StatusCode;
+use serde_json::{Map, Value, json};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::error::{ApiError, ServerError, map_store_error, sanitize_message};
+use crate::security::{HostLogRing, ScoreJobRegistry, generate_hex_token};
+use crate::settings::{
+    ensure_no_symlink_target, ensure_no_symlink_under, load_global_settings,
+    reject_secret_or_control, save_global_settings, validate_and_apply_settings_patch,
+};
+use crate::snapshot::{
+    TASK_REVISION_UNSUPPORTED_REASON, apply_prd_decision_resolution, compute_selection_digest,
+    compute_snapshot_digest_in_conn, compute_task_version, extract_prd_decisions, normalize_prd_id,
+    read_managed_prd_markdown, task_id_matches, validate_task_id_param,
+};
+use crate::{EnrolledRepository, FrontierNotification};
+
+const WRITER_CHANNEL_CAPACITY: usize = 256;
+const DEFAULT_LEASE_TTL_SECS: i64 = 3600;
+const DEFAULT_MAX_CLAIM_AGE_SECS: i64 = 14_400;
+
+/// Serialized write commands executed strictly in order by the single-writer actor thread.
+#[derive(Debug)]
+pub enum WriteCommand {
+    ConfirmTaskAction {
+        repo: EnrolledRepository,
+        actor: ActorId,
+        prd_id: String,
+        stored_task_id: String,
+        action: TaskActionKind,
+        expected_task_version: String,
+        expected_snapshot_digest: Option<String>,
+        reason: Option<String>,
+        resolution: Option<CloseResolution>,
+        duplicate_of: Option<String>,
+        reply: oneshot::Sender<Result<ConfirmTaskActionOutcomeV2, ApiError>>,
+    },
+    ConfirmClaimRenew {
+        repo: EnrolledRepository,
+        actor: ActorId,
+        stored_task_id: String,
+        claim_id: String,
+        expected_generation: u64,
+        lease_ttl_secs: i64,
+        reply: oneshot::Sender<Result<ClaimRenewOutcomeV2, ApiError>>,
+    },
+    ReviseTask {
+        repo: EnrolledRepository,
+        prd_id: String,
+        stored_task_id: String,
+        request: TaskReviseRequestV2,
+        reply: oneshot::Sender<Result<TaskInspectionResponseV2, ApiError>>,
+    },
+    ConfirmPrdCreate {
+        repo: EnrolledRepository,
+        actor: ActorId,
+        prd_id: String,
+        markdown: String,
+        reply: oneshot::Sender<Result<PrdDocumentResponseV2, ApiError>>,
+    },
+    RevisePrd {
+        repo: EnrolledRepository,
+        actor: ActorId,
+        prd_id: String,
+        expected_revision: u64,
+        expected_source_digest: Option<String>,
+        markdown: String,
+        reply: oneshot::Sender<Result<PrdDocumentResponseV2, ApiError>>,
+    },
+    ConfirmPrdAction {
+        repo: EnrolledRepository,
+        actor: ActorId,
+        prd_id: String,
+        action: PrdActionKind,
+        expected_revision: u64,
+        expected_source_sha256: String,
+        decision_id: Option<String>,
+        resolution: Option<String>,
+        notes: Option<String>,
+        reply: oneshot::Sender<Result<PrdDocumentResponseV2, ApiError>>,
+    },
+    ConfirmPlanPrd {
+        repo: EnrolledRepository,
+        actor: ActorId,
+        prd_id: String,
+        expected_revision: u64,
+        expected_source_sha256: String,
+        reply: oneshot::Sender<Result<PlanOutcomeV2, ApiError>>,
+    },
+    ConfirmReviewTasks {
+        repo: EnrolledRepository,
+        actor: ActorId,
+        prd_id: Option<String>,
+        all_prds: bool,
+        task_ids: Vec<String>,
+        expected_selection_digest: String,
+        reply: oneshot::Sender<Result<ReviewTasksOutcomeV2, ApiError>>,
+    },
+    ConfirmScoreTasks {
+        repo: EnrolledRepository,
+        prd_id: Option<String>,
+        all_prds: bool,
+        task_id: Option<String>,
+        rescore: bool,
+        use_llm: bool,
+        provider: Option<LlmProviderNameV2>,
+        model: Option<String>,
+        reasoning_effort: Option<LlmReasoningEffortV2>,
+        expected_scope_digest: String,
+        reply: oneshot::Sender<Result<ScoreJobStatusV2, ApiError>>,
+    },
+    ConfirmBundleCreate {
+        repo: EnrolledRepository,
+        actor: ActorId,
+        request: BundleCreatePreviewRequestV2,
+        expected_scope_digest: String,
+        reply: oneshot::Sender<Result<BundleCreateOutcomeV2, ApiError>>,
+    },
+    ConfirmBundleClaim {
+        repo: EnrolledRepository,
+        actor: ActorId,
+        bundle_id: String,
+        expected_status: String,
+        expected_updated_at: String,
+        reply: oneshot::Sender<Result<BundleClaimOutcomeV2, ApiError>>,
+    },
+    ConfirmBundleCheckpoint {
+        repo: EnrolledRepository,
+        actor: ActorId,
+        bundle_id: String,
+        expected_status: String,
+        expected_updated_at: String,
+        commit_sha: Option<String>,
+        pr_url: Option<String>,
+        reply: oneshot::Sender<Result<BundleCheckpointOutcomeV2, ApiError>>,
+    },
+    ConfirmExecutionRun {
+        repo: EnrolledRepository,
+        inspection_id: String,
+        operation: ExecutionOperation,
+        stored_task_id: String,
+        expected_task_version: String,
+        reply: oneshot::Sender<Result<ExecutionStatusResponseV2, ApiError>>,
+    },
+    ConfirmExecutionMetadata {
+        repo: EnrolledRepository,
+        inspection_id: String,
+        reply: oneshot::Sender<Result<ExecutionStatusResponseV2, ApiError>>,
+    },
+    ConfirmSettingsUpdate {
+        settings_path: PathBuf,
+        actor: ActorId,
+        request: SettingsUpdatePreviewRequestV2,
+        expected_config_digest: String,
+        reply: oneshot::Sender<Result<SettingsUpdateOutcomeV2, ApiError>>,
+    },
+}
+
+/// Cloneable handle communicating with the single-writer actor over bounded `tokio::sync::mpsc`.
+#[derive(Clone)]
+pub struct WriteActorHandle {
+    tx: mpsc::Sender<WriteCommand>,
+}
+
+impl std::fmt::Debug for WriteActorHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteActorHandle").finish_non_exhaustive()
+    }
+}
+
+impl WriteActorHandle {
+    /// Spawn the dedicated single-writer OS thread backed by a bounded `tokio::sync::mpsc` channel.
+    pub fn spawn(
+        frontier_tx: broadcast::Sender<FrontierNotification>,
+        host_logs: Arc<HostLogRing>,
+        score_jobs: Arc<ScoreJobRegistry>,
+    ) -> Result<Self, ServerError> {
+        let (tx, mut rx) = mpsc::channel::<WriteCommand>(WRITER_CHANNEL_CAPACITY);
+        thread::Builder::new()
+            .name("anvil-server-writer".to_owned())
+            .spawn(move || {
+                while let Some(cmd) = rx.blocking_recv() {
+                    handle_command(cmd, &frontier_tx, &host_logs, &score_jobs);
+                }
+            })
+            .map_err(|e| {
+                ServerError::Runtime(format!("failed to spawn single-writer thread: {e}"))
+            })?;
+        Ok(Self { tx })
+    }
+
+    /// Enqueue a write command onto the single-writer actor and await its serialized result.
+    pub async fn execute<T>(
+        &self,
+        make_cmd: impl FnOnce(oneshot::Sender<Result<T, ApiError>>) -> WriteCommand,
+    ) -> Result<T, ApiError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = make_cmd(reply_tx);
+        self.tx.try_send(cmd).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                ApiError::busy("busy", "Write queue is saturated. Retry shortly.")
+            }
+            mpsc::error::TrySendError::Closed(_) => {
+                ApiError::bad_gateway("writer_unavailable", "Single-writer actor is stopped.", &[])
+            }
+        })?;
+        reply_rx.await.map_err(|_| {
+            ApiError::bad_gateway("writer_unavailable", "Write actor dropped reply.", &[])
+        })?
+    }
+}
+
+fn emit_frontier(
+    frontier_tx: &broadcast::Sender<FrontierNotification>,
+    repo_id: Option<&str>,
+    reason: &str,
+) {
+    let _ = frontier_tx.send(FrontierNotification {
+        repository_id: repo_id.map(ToOwned::to_owned),
+        reason: reason.to_owned(),
+    });
+}
+
+fn live_task_version_from_store(store: &Store, task_id: &TaskId) -> Result<String, ApiError> {
+    let task = store
+        .get_task(task_id)
+        .map_err(|e| map_store_error(&e, &[store.state_dir()]))?;
+    let latest_ev_seq = anvil_store::open_readonly_connection(&store.db_path())
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT MAX(seq) FROM task_evidence WHERE task_id = ?1",
+                rusqlite::params![task.task_id.as_str()],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
+            .and_then(|v| u64::try_from(v).ok())
+        });
+    Ok(compute_task_version(
+        task.task_id.as_str(),
+        task.prd_id.as_str(),
+        &task.title,
+        &task.status.to_string(),
+        &task.updated_at.to_rfc3339_z(),
+        task.active_claim_id.as_ref().map(ClaimId::as_str),
+        latest_ev_seq,
+    ))
+}
+
+fn handle_command(
+    cmd: WriteCommand,
+    frontier_tx: &broadcast::Sender<FrontierNotification>,
+    host_logs: &HostLogRing,
+    score_jobs: &ScoreJobRegistry,
+) {
+    match cmd {
+        WriteCommand::ConfirmTaskAction {
+            repo,
+            actor,
+            prd_id,
+            stored_task_id,
+            action,
+            expected_task_version,
+            expected_snapshot_digest,
+            reason,
+            resolution,
+            duplicate_of,
+            reply,
+        } => {
+            let res = exec_confirm_task_action(
+                &repo,
+                actor.clone(),
+                &prd_id,
+                &stored_task_id,
+                action,
+                &expected_task_version,
+                expected_snapshot_digest.as_deref(),
+                reason,
+                resolution,
+                duplicate_of,
+            );
+            if res.is_ok() {
+                host_logs.record(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    format!("task.{action:?}").to_ascii_lowercase(),
+                    Some(repo.id.clone()),
+                    Some(repo.label.clone()),
+                    Some(actor.to_string()),
+                    Some(stored_task_id),
+                    "Task action confirmed and committed.",
+                );
+                emit_frontier(frontier_tx, Some(&repo.id), "task_action");
+            }
+            let _ = reply.send(res);
+        }
+        WriteCommand::ConfirmClaimRenew {
+            repo,
+            actor,
+            stored_task_id,
+            claim_id,
+            expected_generation,
+            lease_ttl_secs,
+            reply,
+        } => {
+            let res = exec_confirm_claim_renew(
+                &repo,
+                actor.clone(),
+                &stored_task_id,
+                &claim_id,
+                expected_generation,
+                lease_ttl_secs,
+            );
+            if res.is_ok() {
+                host_logs.record(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    "claim.renew",
+                    Some(repo.id.clone()),
+                    Some(repo.label.clone()),
+                    Some(actor.to_string()),
+                    Some(claim_id),
+                    "Active claim lease renewed.",
+                );
+                emit_frontier(frontier_tx, Some(&repo.id), "claim_renew");
+            }
+            let _ = reply.send(res);
+        }
+        WriteCommand::ReviseTask {
+            repo,
+            prd_id,
+            stored_task_id,
+            request,
+            reply,
+        } => {
+            let res = exec_revise_task(&repo, &prd_id, &stored_task_id, &request);
+            let _ = reply.send(res);
+        }
+        WriteCommand::ConfirmPrdCreate {
+            repo,
+            actor,
+            prd_id,
+            markdown,
+            reply,
+        } => {
+            let res = exec_confirm_prd_create(&repo, actor.clone(), &prd_id, &markdown);
+            if res.is_ok() {
+                host_logs.record(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    "prd.create",
+                    Some(repo.id.clone()),
+                    Some(repo.label.clone()),
+                    Some(actor.to_string()),
+                    Some(prd_id),
+                    "PRD created and synced.",
+                );
+                emit_frontier(frontier_tx, Some(&repo.id), "prd_create");
+            }
+            let _ = reply.send(res);
+        }
+        WriteCommand::RevisePrd {
+            repo,
+            actor,
+            prd_id,
+            expected_revision,
+            expected_source_digest,
+            markdown,
+            reply,
+        } => {
+            let res = exec_revise_prd(
+                &repo,
+                actor.clone(),
+                &prd_id,
+                expected_revision,
+                expected_source_digest.as_deref(),
+                &markdown,
+            );
+            if res.is_ok() {
+                host_logs.record(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    "prd.revise",
+                    Some(repo.id.clone()),
+                    Some(repo.label.clone()),
+                    Some(actor.to_string()),
+                    Some(prd_id),
+                    "PRD revised non-destructively.",
+                );
+                emit_frontier(frontier_tx, Some(&repo.id), "prd_revise");
+            }
+            let _ = reply.send(res);
+        }
+        WriteCommand::ConfirmPrdAction {
+            repo,
+            actor,
+            prd_id,
+            action,
+            expected_revision,
+            expected_source_sha256,
+            decision_id,
+            resolution,
+            notes,
+            reply,
+        } => {
+            let res = exec_confirm_prd_action(
+                &repo,
+                actor.clone(),
+                &prd_id,
+                action,
+                expected_revision,
+                &expected_source_sha256,
+                decision_id.as_deref(),
+                resolution.as_deref(),
+                notes,
+            );
+            if res.is_ok() {
+                host_logs.record(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    format!("prd.{action:?}").to_ascii_lowercase(),
+                    Some(repo.id.clone()),
+                    Some(repo.label.clone()),
+                    Some(actor.to_string()),
+                    Some(prd_id),
+                    "PRD action confirmed.",
+                );
+                emit_frontier(frontier_tx, Some(&repo.id), "prd_action");
+            }
+            let _ = reply.send(res);
+        }
+        WriteCommand::ConfirmPlanPrd {
+            repo,
+            actor,
+            prd_id,
+            expected_revision,
+            expected_source_sha256,
+            reply,
+        } => {
+            let res = exec_confirm_plan_prd(
+                &repo,
+                actor.clone(),
+                &prd_id,
+                expected_revision,
+                &expected_source_sha256,
+            );
+            if res.is_ok() {
+                host_logs.record(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    "plan.confirm",
+                    Some(repo.id.clone()),
+                    Some(repo.label.clone()),
+                    Some(actor.to_string()),
+                    Some(prd_id),
+                    "PRD tasks planned into store.",
+                );
+                emit_frontier(frontier_tx, Some(&repo.id), "plan_prd");
+            }
+            let _ = reply.send(res);
+        }
+        WriteCommand::ConfirmReviewTasks {
+            repo,
+            actor,
+            prd_id,
+            all_prds,
+            task_ids,
+            expected_selection_digest,
+            reply,
+        } => {
+            let res = exec_confirm_review_tasks(
+                &repo,
+                actor.clone(),
+                prd_id,
+                all_prds,
+                &task_ids,
+                &expected_selection_digest,
+            );
+            if res.is_ok() {
+                host_logs.record(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    "review_tasks.confirm",
+                    Some(repo.id.clone()),
+                    Some(repo.label.clone()),
+                    Some(actor.to_string()),
+                    None,
+                    "Bulk task review completed.",
+                );
+                emit_frontier(frontier_tx, Some(&repo.id), "review_tasks");
+            }
+            let _ = reply.send(res);
+        }
+        WriteCommand::ConfirmScoreTasks {
+            repo,
+            prd_id,
+            all_prds,
+            task_id,
+            rescore,
+            use_llm,
+            provider,
+            model,
+            reasoning_effort,
+            expected_scope_digest,
+            reply,
+        } => {
+            let res = exec_confirm_score_tasks(
+                &repo,
+                prd_id,
+                all_prds,
+                task_id,
+                rescore,
+                use_llm,
+                provider,
+                model,
+                reasoning_effort,
+                &expected_scope_digest,
+                score_jobs,
+            );
+            if let Ok(ref job) = res {
+                host_logs.record(
+                    HostLogSourceV2::ScoreJob,
+                    HostLogLevelV2::Info,
+                    "score.confirm",
+                    Some(repo.id.clone()),
+                    Some(repo.label.clone()),
+                    None,
+                    Some(job.job_id.clone()),
+                    "Deterministic scoring job completed.",
+                );
+                emit_frontier(frontier_tx, Some(&repo.id), "score_job");
+            }
+            let _ = reply.send(res);
+        }
+        WriteCommand::ConfirmBundleCreate {
+            repo,
+            actor,
+            request,
+            expected_scope_digest,
+            reply,
+        } => {
+            let res =
+                exec_confirm_bundle_create(&repo, actor.clone(), &request, &expected_scope_digest);
+            if res.is_ok() {
+                host_logs.record(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    "bundle.create",
+                    Some(repo.id.clone()),
+                    Some(repo.label.clone()),
+                    Some(actor.to_string()),
+                    Some(request.bundle_id),
+                    "Execution bundle created.",
+                );
+                emit_frontier(frontier_tx, Some(&repo.id), "bundle_create");
+            }
+            let _ = reply.send(res);
+        }
+        WriteCommand::ConfirmBundleClaim {
+            repo,
+            actor,
+            bundle_id,
+            expected_status,
+            expected_updated_at,
+            reply,
+        } => {
+            let res = exec_confirm_bundle_claim(
+                &repo,
+                actor.clone(),
+                &bundle_id,
+                &expected_status,
+                &expected_updated_at,
+            );
+            if res.is_ok() {
+                host_logs.record(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    "bundle.claim",
+                    Some(repo.id.clone()),
+                    Some(repo.label.clone()),
+                    Some(actor.to_string()),
+                    Some(bundle_id),
+                    "Execution bundle claimed.",
+                );
+                emit_frontier(frontier_tx, Some(&repo.id), "bundle_claim");
+            }
+            let _ = reply.send(res);
+        }
+        WriteCommand::ConfirmBundleCheckpoint {
+            repo,
+            actor,
+            bundle_id,
+            expected_status,
+            expected_updated_at,
+            commit_sha,
+            pr_url,
+            reply,
+        } => {
+            let res = exec_confirm_bundle_checkpoint(
+                &repo,
+                actor.clone(),
+                &bundle_id,
+                &expected_status,
+                &expected_updated_at,
+                commit_sha,
+                pr_url,
+            );
+            if res.is_ok() {
+                host_logs.record(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    "bundle.checkpoint",
+                    Some(repo.id.clone()),
+                    Some(repo.label.clone()),
+                    Some(actor.to_string()),
+                    Some(bundle_id),
+                    "Execution bundle checkpoint recorded.",
+                );
+                emit_frontier(frontier_tx, Some(&repo.id), "bundle_checkpoint");
+            }
+            let _ = reply.send(res);
+        }
+        WriteCommand::ConfirmExecutionRun {
+            repo,
+            inspection_id,
+            operation,
+            stored_task_id,
+            expected_task_version,
+            reply,
+        } => {
+            let res = exec_confirm_execution_run(
+                &repo,
+                inspection_id,
+                operation,
+                &stored_task_id,
+                &expected_task_version,
+            );
+            let _ = reply.send(res);
+        }
+        WriteCommand::ConfirmExecutionMetadata {
+            repo,
+            inspection_id,
+            reply,
+        } => {
+            let res = Ok(ExecutionStatusResponseV2 {
+                inspection_id,
+                operation: ExecutionOperation::Metadata,
+                state: ExecutionRunState::CapabilitiesReady,
+                dispatch_state: DispatchState::Consumed,
+                run_id: None,
+                task_id: None,
+                local_children_stopped: Some(true),
+                acceptance: API_V2_ACCEPTANCE_NOT_GRANTED.to_owned(),
+                continuation: ExecutionContinuation {
+                    state: ContinuationState::Unavailable,
+                    reason: "Metadata capability probe completed in-process.".to_owned(),
+                    prior_run_id: None,
+                },
+            });
+            host_logs.record(
+                HostLogSourceV2::Controller,
+                HostLogLevelV2::Info,
+                "execution.metadata",
+                Some(repo.id.clone()),
+                Some(repo.label.clone()),
+                None,
+                None,
+                "Execution metadata probe confirmed.",
+            );
+            let _ = reply.send(res);
+        }
+        WriteCommand::ConfirmSettingsUpdate {
+            settings_path,
+            actor,
+            request,
+            expected_config_digest,
+            reply,
+        } => {
+            let res =
+                exec_confirm_settings_update(&settings_path, &request, &expected_config_digest);
+            if res.is_ok() {
+                host_logs.record(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    "settings.confirm",
+                    None,
+                    None,
+                    Some(actor.to_string()),
+                    Some("global-settings".to_owned()),
+                    "Global settings updated atomically.",
+                );
+            }
+            let _ = reply.send(res);
+        }
+    }
+}
+
+/// Validate `BundleCreatePreviewRequestV2` policy limits and fields strictly without silent clamping.
+pub(crate) fn validate_bundle_create_policy(
+    req: &BundleCreatePreviewRequestV2,
+) -> Result<(u32, u32, u32), ApiError> {
+    if req.task_ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "Bundle must include at least one member task.",
+        ));
+    }
+    if req.task_ids.len() > MAX_BUNDLE_TASKS as usize {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            format!("Bundle cannot exceed {MAX_BUNDLE_TASKS} member tasks."),
+        ));
+    }
+    for raw_tid in &req.task_ids {
+        validate_task_id_param(raw_tid, "task_id")?;
+    }
+    if !(1..=u64::from(MAX_BUNDLE_REVIEW_ROUNDS)).contains(&req.max_reviews) {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            format!("max_reviews must be between 1 and {MAX_BUNDLE_REVIEW_ROUNDS}."),
+        ));
+    }
+    if !(1..=u64::from(MAX_BUNDLE_TASKS)).contains(&req.max_tasks) {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            format!("max_tasks must be between 1 and {MAX_BUNDLE_TASKS}."),
+        ));
+    }
+    if !(1..=u64::from(MAX_BUNDLE_SERIAL_STAGES)).contains(&req.max_serial_stages) {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            format!("max_serial_stages must be between 1 and {MAX_BUNDLE_SERIAL_STAGES}."),
+        ));
+    }
+    if req.task_ids.len() as u64 > req.max_tasks {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "Bundle task_ids count cannot exceed max_tasks.",
+        ));
+    }
+    if req.required_angles.len() > 20 {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "required_angles cannot exceed 20 items.",
+        ));
+    }
+    let mut seen_angles = HashSet::with_capacity(req.required_angles.len());
+    for angle in &req.required_angles {
+        reject_secret_or_control(angle, "required_angles")?;
+        let trimmed = angle.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err(ApiError::bad_request(
+                "invalid_request",
+                "Each required_angles entry must be between 1 and 64 characters.",
+            ));
+        }
+        if !seen_angles.insert(trimmed.to_ascii_lowercase()) {
+            return Err(ApiError::bad_request(
+                "invalid_request",
+                "required_angles cannot contain duplicate entries.",
+            ));
+        }
+    }
+    if let Some(ref coord) = req.coordinator {
+        reject_secret_or_control(coord, "coordinator")?;
+        ActorId::new(coord.clone())
+            .map_err(|e| ApiError::bad_request("invalid_request", e.to_string()))?;
+    }
+    let max_reviews = u32::try_from(req.max_reviews)
+        .map_err(|_| ApiError::bad_request("invalid_request", "max_reviews out of range."))?;
+    let max_tasks = u32::try_from(req.max_tasks)
+        .map_err(|_| ApiError::bad_request("invalid_request", "max_tasks out of range."))?;
+    let max_stages = u32::try_from(req.max_serial_stages)
+        .map_err(|_| ApiError::bad_request("invalid_request", "max_serial_stages out of range."))?;
+    Ok((max_reviews, max_tasks, max_stages))
+}
+
+/// Validated task creation tuple prepared from a parsed PRD before any store write.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedPlanTask {
+    pub(crate) task_id: TaskId,
+    pub(crate) depends_on: Vec<TaskId>,
+    pub(crate) conflict_files: Vec<String>,
+}
+
+/// Prepare and DAG-validate all tasks parsed from a PRD before any store mutation, matching `anvil-cli`.
+pub(crate) fn prepare_validated_plan_tasks(
+    pid: &PrdId,
+    parsed: &ParsedPrd,
+) -> Result<Vec<PreparedPlanTask>, ApiError> {
+    let qualify_ids = pid.as_str() != "PRD-default";
+    let slug = pid.as_str().strip_prefix("PRD-").unwrap_or(pid.as_str());
+    let map_id = |bare: &TaskId| -> Result<TaskId, ApiError> {
+        if qualify_ids && bare.prd_prefix().is_none() {
+            TaskId::qualify(slug, bare.as_str())
+                .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))
+        } else {
+            Ok(bare.clone())
+        }
+    };
+
+    let mut graph = DependencyGraph::default();
+    let mut edits = Vec::new();
+    let mut prepared = Vec::with_capacity(parsed.tasks.len());
+    for pt in &parsed.tasks {
+        let qid = map_id(&pt.id)?;
+        graph.edges.entry(qid.clone()).or_default();
+        let mut deps = Vec::with_capacity(pt.dependencies.len());
+        for dep in &pt.dependencies {
+            let qdep = map_id(dep)?;
+            edits.push(DependencyEdit::Add {
+                task_id: qid.clone(),
+                depends_on: qdep.clone(),
+            });
+            deps.push(qdep);
+        }
+        let conflict_files: Vec<String> = pt
+            .likely_files
+            .iter()
+            .filter_map(|p| {
+                let trimmed = p.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            })
+            .collect();
+        prepared.push(PreparedPlanTask {
+            task_id: qid,
+            depends_on: deps,
+            conflict_files,
+        });
+    }
+    let _validated = apply_dependency_edits(&graph, &edits)
+        .map_err(|e| ApiError::bad_request("dependency_cycle", e.to_string()))?;
+    Ok(prepared)
+}
+
+/// Resolve symlink-safe `keys_dir` and `trust_list_path` for a repository, honoring `<state_dir>/config.yaml`
+/// overrides if present and matching `anvil-cli` (`<state_dir>/keys` and `<state_dir>/trusted_reviewers.txt`).
+fn resolve_signing_and_trust_paths(
+    repo: &EnrolledRepository,
+    forbidden: &[&Path],
+) -> Result<(PathBuf, PathBuf), ApiError> {
+    ensure_no_symlink_under(&repo.state_dir, Path::new("config.yaml"))?;
+    let cfg_path = repo.state_dir.join("config.yaml");
+    let layer = match load_config_layer_from_path(&cfg_path, YamlLimits::default()) {
+        Ok(layer) => layer,
+        Err(ConfigError::FileNotFound { .. }) => ConfigLayer::default(),
+        Err(err) => {
+            return Err(ApiError::bad_gateway(
+                "config_error",
+                err.to_string(),
+                forbidden,
+            ));
+        }
+    };
+
+    let keys_dir = match layer.keys_dir {
+        Some(custom) => {
+            if custom.is_absolute() {
+                ensure_no_symlink_target(&custom)?;
+                custom
+            } else {
+                ensure_no_symlink_under(&repo.state_dir, &custom)?;
+                repo.state_dir.join(custom)
+            }
+        }
+        None => {
+            ensure_no_symlink_under(&repo.state_dir, Path::new("keys"))?;
+            repo.state_dir.join("keys")
+        }
+    };
+
+    let trust_list_path = match layer.trust_list_path {
+        Some(custom) => {
+            if custom.is_absolute() {
+                ensure_no_symlink_target(&custom)?;
+                custom
+            } else {
+                ensure_no_symlink_under(&repo.state_dir, &custom)?;
+                repo.state_dir.join(custom)
+            }
+        }
+        None => {
+            ensure_no_symlink_under(&repo.state_dir, Path::new("trusted_reviewers.txt"))?;
+            repo.state_dir.join("trusted_reviewers.txt")
+        }
+    };
+
+    Ok((keys_dir, trust_list_path))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_confirm_task_action(
+    repo: &EnrolledRepository,
+    actor: ActorId,
+    prd_id: &str,
+    stored_task_id: &str,
+    action: TaskActionKind,
+    expected_task_version: &str,
+    expected_snapshot_digest: Option<&str>,
+    reason: Option<String>,
+    resolution: Option<CloseResolution>,
+    duplicate_of: Option<String>,
+) -> Result<ConfirmTaskActionOutcomeV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    if let Some(ref r) = reason {
+        reject_secret_or_control(r, "reason")?;
+    }
+    if let Some(ref dup) = duplicate_of {
+        reject_secret_or_control(dup, "duplicate_of")?;
+        validate_task_id_param(dup, "duplicate_of")?;
+    }
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let tid = TaskId::new(stored_task_id.to_owned())
+        .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
+
+    if let Some(exp_sd) = expected_snapshot_digest {
+        let ro_conn = open_readonly_connection(&store.db_path()).map_err(|e| {
+            ApiError::bad_gateway("repository_unavailable", e.to_string(), &forbidden)
+        })?;
+        let live_sd = compute_snapshot_digest_in_conn(&ro_conn, &forbidden)?;
+        if live_sd != exp_sd {
+            return Err(ApiError::conflict(
+                "stale_state",
+                "Repository snapshot changed since preview. Refresh and preview the action again.",
+            ));
+        }
+    }
+
+    let live_ver = live_task_version_from_store(&store, &tid)?;
+    if live_ver != expected_task_version {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "Task state changed since preview. Refresh and preview the action again.",
+        ));
+    }
+
+    let task = store
+        .get_task(&tid)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let canon_prd = normalize_prd_id(prd_id)?;
+    if task.prd_id != canon_prd && task.prd_id.as_str() != prd_id {
+        return Err(ApiError::not_found(
+            "task_not_found",
+            "Task does not belong to the requested campaign.",
+        ));
+    }
+
+    let now = Timestamp::now();
+    let trimmed_reason = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    match action {
+        TaskActionKind::Ready => {
+            if !matches!(task.status, TaskStatus::Drafted | TaskStatus::Reviewed) {
+                return Err(ApiError::conflict(
+                    "state_conflict",
+                    format!(
+                        "Task in status '{}' cannot transition to 'ready'.",
+                        task.status
+                    ),
+                ));
+            }
+            if task.active_claim_id.is_some() {
+                return Err(ApiError::conflict(
+                    "state_conflict",
+                    "Cannot mark a task ready while it has an active claim.",
+                ));
+            }
+            // Pre-validate owning PRD approval BEFORE committing Drafted -> Reviewed so a
+            // rejected Ready transition never leaves a partial state mutation behind.
+            let owning_prd = store
+                .get_prd(&task.prd_id)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            if owning_prd.status != PrdStatus::Approved {
+                return Err(ApiError::conflict(
+                    "state_conflict",
+                    "Owning PRD must be approved before promoting tasks to ready.",
+                ));
+            }
+            if task.status == TaskStatus::Drafted {
+                store
+                    .transition_task(&tid, TaskStatus::Reviewed, None, actor.clone(), now)
+                    .map_err(|e| map_store_error(&e, &forbidden))?;
+            }
+            store
+                .transition_task(&tid, TaskStatus::Ready, None, actor, now)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
+                ok: true,
+            }))
+        }
+        TaskActionKind::Backlog => {
+            store
+                .transition_task(&tid, TaskStatus::Drafted, None, actor, now)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
+                ok: true,
+            }))
+        }
+        TaskActionKind::Claim => {
+            let suffix = generate_hex_token(8)
+                .map_err(|e| ApiError::bad_gateway("csprng_failed", e.to_string(), &forbidden))?
+                .to_ascii_uppercase();
+            let claim_id_str = format!("CLM-{suffix}");
+            let claim_id = ClaimId::new(claim_id_str.clone()).map_err(|e| {
+                ApiError::bad_gateway("invalid_claim_id", e.to_string(), &forbidden)
+            })?;
+            store
+                .claim_task(ClaimTaskInput {
+                    task_id: tid,
+                    claim_id,
+                    holder: actor,
+                    lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
+                    max_claim_age_secs: DEFAULT_MAX_CLAIM_AGE_SECS,
+                    identity: ClaimIdentity {
+                        harness_name: Some("anvil-server".to_owned()),
+                        session_id: None,
+                        session_tag: None,
+                        worktree_kind: None,
+                    },
+                    now,
+                })
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            Ok(ConfirmTaskActionOutcomeV2::Lock(TaskLockOutcomeV2 {
+                ok: true,
+                action: TaskLockActionKind::Claim,
+                claim_id: claim_id_str,
+            }))
+        }
+        TaskActionKind::Release => {
+            let Some(active_cid) = task.active_claim_id.clone() else {
+                return Err(ApiError::conflict(
+                    "claim_not_active",
+                    "Task has no active claim to release.",
+                ));
+            };
+            let rel_reason = trimmed_reason.unwrap_or_else(|| "Released via API v2".to_owned());
+            store
+                .release_claim(&active_cid, rel_reason, actor, now)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            Ok(ConfirmTaskActionOutcomeV2::Lock(TaskLockOutcomeV2 {
+                ok: true,
+                action: TaskLockActionKind::Release,
+                claim_id: active_cid.to_string(),
+            }))
+        }
+        TaskActionKind::Start => {
+            let Some(active_cid) = task.active_claim_id.clone() else {
+                return Err(ApiError::conflict(
+                    "claim_not_active",
+                    "Task must be claimed before starting progress.",
+                ));
+            };
+            store
+                .record_progress(RecordProgressInput {
+                    claim_id: active_cid,
+                    task_id: tid,
+                    actor,
+                    expected_generation: None,
+                    session_id: None,
+                    phase: "started".to_owned(),
+                    summary: "Started work via API v2".to_owned(),
+                    files_touched: Vec::new(),
+                    now,
+                })
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
+                ok: true,
+            }))
+        }
+        TaskActionKind::Block => {
+            let Some(block_reason) = trimmed_reason else {
+                return Err(ApiError::bad_request(
+                    "reason_required",
+                    "Blocking a task requires a non-empty reason.",
+                ));
+            };
+            store
+                .transition_task(&tid, TaskStatus::Blocked, Some(block_reason), actor, now)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
+                ok: true,
+            }))
+        }
+        TaskActionKind::Resume => {
+            let target = if task.active_claim_id.is_some() {
+                TaskStatus::InProgress
+            } else {
+                TaskStatus::Ready
+            };
+            store
+                .transition_task(&tid, target, None, actor, now)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
+                ok: true,
+            }))
+        }
+        TaskActionKind::Close => {
+            let Some(close_reason) = trimmed_reason else {
+                return Err(ApiError::bad_request(
+                    "reason_required",
+                    "Closing a task requires a non-empty reason.",
+                ));
+            };
+            let annotated = match (resolution, duplicate_of.as_deref()) {
+                (Some(CloseResolution::Duplicate), Some(dup)) => {
+                    format!("[duplicate:{dup}] {close_reason}")
+                }
+                (Some(res), _) => format!("[{res:?}] {close_reason}"),
+                (None, _) => close_reason,
+            };
+            store
+                .transition_task(&tid, TaskStatus::Closed, Some(annotated), actor, now)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
+                ok: true,
+            }))
+        }
+        TaskActionKind::Approve | TaskActionKind::Reject => {
+            let is_approve = action == TaskActionKind::Approve;
+            if !is_approve && trimmed_reason.is_none() {
+                return Err(ApiError::bad_request(
+                    "reason_required",
+                    "Rejecting a task requires a non-empty reason.",
+                ));
+            }
+            let Some(active_cid) = task.active_claim_id.clone() else {
+                return Err(ApiError::conflict(
+                    "claim_not_active",
+                    "Task has no active review claim.",
+                ));
+            };
+            let status_hdr = store
+                .status()
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            let evidence = store
+                .get_evidence_bundle(&tid, &active_cid)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            let evidence_digest = evidence
+                .digest()
+                .map_err(|e| ApiError::bad_gateway("digest_failed", e.to_string(), &forbidden))?;
+            let verified_opt = store
+                .get_latest_verified_proof(&tid, &active_cid)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            let (keys_dir, trust_list_path) = resolve_signing_and_trust_paths(repo, &forbidden)?;
+            // Fail closed BEFORE touching keys_dir when trusted_reviewers.txt is missing/empty/invalid.
+            let reviewer_trust = TrustList::load_from_path(&trust_list_path).map_err(|e| {
+                ApiError::with_forbidden_paths(
+                    StatusCode::FORBIDDEN,
+                    "trust_verification_failed",
+                    e.to_string(),
+                    &forbidden,
+                )
+            })?;
+            if reviewer_trust.is_empty() {
+                return Err(ApiError::with_forbidden_paths(
+                    StatusCode::FORBIDDEN,
+                    "trust_verification_failed",
+                    "Fail-closed trust list is missing or empty; configure trusted_reviewers.txt before approving or rejecting tasks.",
+                    &forbidden,
+                ));
+            }
+            let verifier_trust = reviewer_trust.clone();
+            let signer = load_or_create_signer(&keys_dir).map_err(|e| {
+                ApiError::with_forbidden_paths(
+                    StatusCode::FORBIDDEN,
+                    "signer_error",
+                    e.to_string(),
+                    &forbidden,
+                )
+            })?;
+            let prf_hex = generate_hex_token(8)
+                .map_err(|e| ApiError::bad_gateway("csprng_failed", e.to_string(), &forbidden))?
+                .to_ascii_uppercase();
+            let proof_id = ProofId::new(format!("PRF-{prf_hex}")).map_err(|e| {
+                ApiError::bad_gateway("invalid_proof_id", e.to_string(), &forbidden)
+            })?;
+            let mut acceptance = AcceptanceProof {
+                id: proof_id,
+                project_id: status_hdr.project_id,
+                prd_id: task.prd_id,
+                task_id: tid,
+                claim_id: active_cid,
+                decision: if is_approve {
+                    AcceptanceDecision::Approved
+                } else {
+                    AcceptanceDecision::Rejected
+                },
+                reviewer_id: actor.clone(),
+                accepted_at: now,
+                evidence_digest,
+                verified_proof_id: verified_opt.as_ref().map(|v| v.id.clone()),
+                rationale: Some(trimmed_reason.unwrap_or_else(|| "Approved via API v2".to_owned())),
+                algorithm: String::new(),
+                public_key: String::new(),
+                signer_id: String::new(),
+                signature: String::new(),
+            };
+            sign_acceptance_proof(&signer, &mut acceptance)
+                .map_err(|e| ApiError::bad_gateway("signing_failed", e.to_string(), &forbidden))?;
+
+            let authority = if is_approve {
+                Some(ApprovalAuthority::human_confirmed(actor.clone()))
+            } else {
+                None
+            };
+            store
+                .apply_review(
+                    acceptance,
+                    &reviewer_trust,
+                    &verifier_trust,
+                    authority.as_ref(),
+                    actor,
+                    now,
+                )
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
+                ok: true,
+            }))
+        }
+    }
+}
+
+fn exec_confirm_claim_renew(
+    repo: &EnrolledRepository,
+    actor: ActorId,
+    stored_task_id: &str,
+    claim_id: &str,
+    expected_generation: u64,
+    lease_ttl_secs: i64,
+) -> Result<ClaimRenewOutcomeV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let cid = ClaimId::new(claim_id.to_owned())
+        .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
+    let live_claim = store
+        .get_claim(&cid)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    if live_claim.task_id.as_str() != stored_task_id {
+        return Err(ApiError::conflict(
+            "claim_mismatch",
+            "Claim does not belong to the requested task.",
+        ));
+    }
+    if live_claim.generation != expected_generation {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "Claim generation changed since preview. Preview again.",
+        ));
+    }
+    let now = Timestamp::now();
+    let outcome = store
+        .renew_claim(RenewClaimInput {
+            claim_id: cid.clone(),
+            actor,
+            expected_generation: Some(expected_generation),
+            session_id: live_claim.session_id,
+            lease_ttl_secs,
+            now,
+        })
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+
+    let updated = store
+        .get_claim(&cid)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let (renewed, progress_source, lease_expires_at, renewal_count, last_renewed_at) = match outcome
+    {
+        anvil_store::RenewalOutcome::Renewed {
+            new_lease_expires_at,
+            progress_seq,
+            renewed_count,
+            ..
+        } => (
+            true,
+            format!("progress_seq:{progress_seq}"),
+            new_lease_expires_at.to_rfc3339_z(),
+            renewed_count,
+            Some(updated.updated_at.to_rfc3339_z()),
+        ),
+        anvil_store::RenewalOutcome::NoOp {
+            lease_expires_at, ..
+        } => (
+            false,
+            "none".to_owned(),
+            lease_expires_at.to_rfc3339_z(),
+            updated.renewed_count,
+            if updated.renewed_count > 0 {
+                Some(updated.updated_at.to_rfc3339_z())
+            } else {
+                None
+            },
+        ),
+    };
+    Ok(ClaimRenewOutcomeV2 {
+        ok: true,
+        claim_id: cid.to_string(),
+        renewed,
+        progress_source,
+        lease_expires_at,
+        last_heartbeat_at: updated.updated_at.to_rfc3339_z(),
+        renewal_count,
+        last_renewed_at,
+    })
+}
+
+fn exec_revise_task(
+    repo: &EnrolledRepository,
+    prd_id: &str,
+    stored_task_id: &str,
+    req: &TaskReviseRequestV2,
+) -> Result<TaskInspectionResponseV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let tid = TaskId::new(stored_task_id.to_owned())
+        .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
+    let task = store
+        .get_task(&tid)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let canon_prd = normalize_prd_id(prd_id)?;
+    if task.prd_id != canon_prd && task.prd_id.as_str() != prd_id {
+        return Err(ApiError::not_found(
+            "task_not_found",
+            "Task does not exist in this campaign.",
+        ));
+    }
+    if matches!(
+        task.status,
+        TaskStatus::Claimed
+            | TaskStatus::InProgress
+            | TaskStatus::Blocked
+            | TaskStatus::NeedsReview
+            | TaskStatus::Accepted
+            | TaskStatus::Done
+            | TaskStatus::Closed
+    ) {
+        return Err(ApiError::conflict(
+            "task_not_editable",
+            "Task cannot be edited while claimed, under review, or terminal.",
+        ));
+    }
+    let bundle_owned = open_readonly_connection(&store.db_path())
+        .map_err(|e| ApiError::bad_gateway("repository_unavailable", e.to_string(), &forbidden))?
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM bundle_members bm
+                 INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
+                 WHERE bm.task_id = ?1
+                   AND b.status NOT IN ('completed', 'superseded', 'withdrawn')
+             )",
+            rusqlite::params![task.task_id.as_str()],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+    if bundle_owned {
+        return Err(ApiError::conflict(
+            "task_not_editable",
+            "Task belongs to a non-terminal execution bundle.",
+        ));
+    }
+    if task.active_claim_id.is_some() {
+        return Err(ApiError::conflict(
+            "task_not_editable",
+            "Release the active claim before revising task specification.",
+        ));
+    }
+    if req.expected_revision != 1
+        || req.expected_status != task.status.to_string()
+        || req.expected_updated_at != task.updated_at.to_rfc3339_z()
+    {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "Task state drifted from expected revision/status/timestamp.",
+        ));
+    }
+    // Fail closed without ever mutating state.db out of band of events.jsonl.
+    Err(ApiError::conflict(
+        "task_revision_unsupported",
+        TASK_REVISION_UNSUPPORTED_REASON,
+    ))
+}
+
+fn build_prd_response_from_store(
+    repo: &EnrolledRepository,
+    store: &Store,
+    prd_id: &PrdId,
+) -> Result<PrdDocumentResponseV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let prd = store
+        .get_prd(prd_id)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let markdown = read_managed_prd_markdown(&repo.state_dir, prd.prd_id.as_str())?;
+    let (
+        content_available,
+        source_digest,
+        source_size_bytes,
+        decisions,
+        counts_by_kind,
+        parse_warnings,
+    ) = if let Some(ref md) = markdown {
+        let digest = sha256_hex(md.as_bytes());
+        let size = u64::try_from(md.len()).unwrap_or(u64::MAX);
+        let (decs, counts, warns) = extract_prd_decisions(prd.prd_id.as_str(), md);
+        (true, Some(digest), Some(size), decs, counts, warns)
+    } else {
+        (
+            false,
+            None,
+            None,
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+        )
+    };
+    Ok(PrdDocumentResponseV2 {
+        api_version: API_V2_VERSION.to_owned(),
+        repository_id: repo.id.clone(),
+        prd_id: prd.prd_id.to_string(),
+        title: prd.title,
+        status: prd.status.to_string(),
+        revision: prd.revision,
+        is_default: prd.prd_id.as_str() == "PRD-default" || prd.prd_id.as_str() == "default",
+        content_available,
+        source_digest,
+        content_digest: Some(prd.content_sha256),
+        source_size_bytes,
+        markdown,
+        decisions,
+        counts_by_kind,
+        parse_warnings,
+    })
+}
+
+fn exec_confirm_prd_create(
+    repo: &EnrolledRepository,
+    actor: ActorId,
+    prd_id: &str,
+    markdown: &str,
+) -> Result<PrdDocumentResponseV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let pid = normalize_prd_id(prd_id)?;
+    if store.get_prd(&pid).is_ok() {
+        return Err(ApiError::conflict(
+            "prd_already_exists",
+            "A PRD with this identifier already exists.",
+        ));
+    }
+    let parsed =
+        parse_prd(markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
+    store
+        .sync_prd_bytes(
+            pid.clone(),
+            markdown.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            actor,
+            Timestamp::now(),
+        )
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    build_prd_response_from_store(repo, &store, &pid)
+}
+
+fn exec_revise_prd(
+    repo: &EnrolledRepository,
+    actor: ActorId,
+    prd_id: &str,
+    expected_revision: u64,
+    expected_source_digest: Option<&str>,
+    markdown: &str,
+) -> Result<PrdDocumentResponseV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let pid = normalize_prd_id(prd_id)?;
+    let current = store
+        .get_prd(&pid)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    if current.revision != expected_revision {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "PRD revision changed since read. Refresh and retry.",
+        ));
+    }
+    if let Some(exp_digest) = expected_source_digest
+        && current.content_sha256 != exp_digest
+    {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "PRD content digest changed since read. Refresh and retry.",
+        ));
+    }
+    let parsed =
+        parse_prd(markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
+    store
+        .sync_prd_bytes(
+            pid.clone(),
+            markdown.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            actor,
+            Timestamp::now(),
+        )
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    build_prd_response_from_store(repo, &store, &pid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_confirm_prd_action(
+    repo: &EnrolledRepository,
+    actor: ActorId,
+    prd_id: &str,
+    action: PrdActionKind,
+    expected_revision: u64,
+    expected_source_sha256: &str,
+    decision_id: Option<&str>,
+    resolution: Option<&str>,
+    notes: Option<String>,
+) -> Result<PrdDocumentResponseV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    if let Some(ref n) = notes {
+        reject_secret_or_control(n, "notes")?;
+    }
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let pid = normalize_prd_id(prd_id)?;
+    let current = store
+        .get_prd(&pid)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    if current.revision != expected_revision || current.content_sha256 != expected_source_sha256 {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "PRD revision or content changed since preview.",
+        ));
+    }
+
+    let now = Timestamp::now();
+    match action {
+        PrdActionKind::Review => {
+            store
+                .transition_prd(&pid, PrdStatus::Reviewed, notes, None, actor, now)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+        }
+        PrdActionKind::Approve => {
+            let auth = ApprovalAuthority::human_confirmed(actor.clone());
+            store
+                .transition_prd(&pid, PrdStatus::Approved, notes, Some(&auth), actor, now)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+        }
+        PrdActionKind::ResolveDecision => {
+            let Some(dec_id) = decision_id else {
+                return Err(ApiError::bad_request(
+                    "invalid_request",
+                    "decision_id is required to resolve a PRD decision.",
+                ));
+            };
+            let Some(res_text) = resolution.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(ApiError::bad_request(
+                    "invalid_request",
+                    "resolution text is required to resolve a PRD decision.",
+                ));
+            };
+            let Some(existing_md) = read_managed_prd_markdown(&repo.state_dir, pid.as_str())?
+            else {
+                return Err(ApiError::conflict(
+                    "content_unavailable",
+                    "Managed PRD markdown is unavailable.",
+                ));
+            };
+            let updated_md =
+                apply_prd_decision_resolution(pid.as_str(), &existing_md, dec_id, res_text)?;
+            let parsed = parse_prd(&updated_md)
+                .map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
+            store
+                .sync_prd_bytes(
+                    pid.clone(),
+                    updated_md.as_bytes(),
+                    ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                    actor,
+                    now,
+                )
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+        }
+    }
+
+    build_prd_response_from_store(repo, &store, &pid)
+}
+
+fn exec_confirm_plan_prd(
+    repo: &EnrolledRepository,
+    actor: ActorId,
+    prd_id: &str,
+    expected_revision: u64,
+    expected_source_sha256: &str,
+) -> Result<PlanOutcomeV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let pid = normalize_prd_id(prd_id)?;
+    let prd = store
+        .get_prd(&pid)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    if prd.revision != expected_revision || prd.content_sha256 != expected_source_sha256 {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "PRD changed since plan preview. Preview again.",
+        ));
+    }
+    let Some(markdown) = read_managed_prd_markdown(&repo.state_dir, pid.as_str())? else {
+        return Err(ApiError::conflict(
+            "content_unavailable",
+            "Managed PRD markdown is unavailable for planning.",
+        ));
+    };
+    let parsed =
+        parse_prd(&markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
+    let prepared = prepare_validated_plan_tasks(&pid, &parsed)?;
+
+    let existing_tasks = store
+        .list_tasks()
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let existing_ids: HashSet<String> = existing_tasks
+        .into_iter()
+        .map(|t| t.task_id.to_string())
+        .collect();
+
+    let now = Timestamp::now();
+    let mut created_ids = Vec::new();
+    for (pt, prep) in parsed.tasks.iter().zip(prepared) {
+        if existing_ids.contains(prep.task_id.as_str()) {
+            continue;
+        }
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: prep.task_id.clone(),
+                    prd_id: pid.clone(),
+                    title: pt.title.clone(),
+                    acceptance_criteria: pt.acceptance_criteria.clone(),
+                    conflict_files: prep.conflict_files,
+                    conflict_groups: Vec::new(),
+                    depends_on: prep.depends_on,
+                    verification_contract: VerificationContract {
+                        required_commands: pt.verification_commands.clone(),
+                        ..VerificationContract::default()
+                    },
+                },
+                actor.clone(),
+                now,
+            )
+            .map_err(|e| map_store_error(&e, &forbidden))?;
+        created_ids.push(prep.task_id.to_string());
+    }
+
+    Ok(PlanOutcomeV2 {
+        ok: true,
+        prd_id: pid.to_string(),
+        features: u64::try_from(parsed.features.len()).unwrap_or(u64::MAX),
+        tasks: u64::try_from(parsed.tasks.len()).unwrap_or(u64::MAX),
+        promoted_to_drafted: created_ids,
+        conflict_groups: 0,
+        pruned_task_ids: Vec::new(),
+        pruned_feature_ids: Vec::new(),
+        warnings: Vec::new(),
+        warning_count: 0,
+        llm_generated: 0,
+        llm_provider_used: None,
+        bundle_plan: None,
+    })
+}
+
+fn exec_confirm_review_tasks(
+    repo: &EnrolledRepository,
+    actor: ActorId,
+    prd_id: Option<String>,
+    all_prds: bool,
+    selected_task_ids: &[String],
+    expected_selection_digest: &str,
+) -> Result<ReviewTasksOutcomeV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+
+    let mut items = Vec::new();
+    let mut targets = Vec::new();
+    for t_str in selected_task_ids {
+        let tid = TaskId::new(t_str.clone())
+            .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
+        let task = store
+            .get_task(&tid)
+            .map_err(|e| map_store_error(&e, &forbidden))?;
+        items.push((
+            task.task_id.to_string(),
+            task.status.to_string(),
+            task.updated_at.to_rfc3339_z(),
+        ));
+        targets.push(task);
+    }
+    items.sort();
+    let live_digest = compute_selection_digest(b"anvil.v2.review_tasks\0", &items);
+    if live_digest != expected_selection_digest {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "Selected task states changed since preview. Preview again.",
+        ));
+    }
+
+    let now = Timestamp::now();
+    let mut promoted_to_reviewed = Vec::new();
+    let mut promoted_to_ready = Vec::new();
+    let mut blocked = Vec::new();
+    let mut prd_status_hint = None;
+
+    for task in targets {
+        let mut status = task.status;
+        if status == TaskStatus::Drafted {
+            match store.transition_task(
+                &task.task_id,
+                TaskStatus::Reviewed,
+                None,
+                actor.clone(),
+                now,
+            ) {
+                Ok(_) => {
+                    promoted_to_reviewed.push(task.task_id.to_string());
+                    status = TaskStatus::Reviewed;
+                }
+                Err(err) => {
+                    blocked.push(ReviewTaskBlockedItemV2 {
+                        task_id: task.task_id.to_string(),
+                        reason: sanitize_message(&err.to_string(), &forbidden),
+                    });
+                    continue;
+                }
+            }
+        }
+        if status == TaskStatus::Reviewed {
+            match store.transition_task(&task.task_id, TaskStatus::Ready, None, actor.clone(), now)
+            {
+                Ok(_) => {
+                    promoted_to_ready.push(task.task_id.to_string());
+                }
+                Err(err) => {
+                    if matches!(err, StoreError::Transition(_)) && prd_status_hint.is_none() {
+                        prd_status_hint = Some(
+                            "Ensure owning PRD is approved before promoting tasks to ready."
+                                .to_owned(),
+                        );
+                    }
+                    blocked.push(ReviewTaskBlockedItemV2 {
+                        task_id: task.task_id.to_string(),
+                        reason: sanitize_message(&err.to_string(), &forbidden),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(ReviewTasksOutcomeV2 {
+        ok: true,
+        prd_id,
+        all_prds,
+        promoted_to_reviewed,
+        promoted_to_ready,
+        blocked,
+        prd_status_hint,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_confirm_score_tasks(
+    repo: &EnrolledRepository,
+    prd_id: Option<String>,
+    all_prds: bool,
+    task_id: Option<String>,
+    rescore: bool,
+    use_llm: bool,
+    provider: Option<LlmProviderNameV2>,
+    model: Option<String>,
+    reasoning_effort: Option<LlmReasoningEffortV2>,
+    expected_scope_digest: &str,
+    score_jobs: &ScoreJobRegistry,
+) -> Result<ScoreJobStatusV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let all_tasks = store
+        .list_tasks()
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+
+    let canon_prd_filter = match prd_id.as_deref() {
+        Some(p) => Some(normalize_prd_id(p)?.to_string()),
+        None => None,
+    };
+    let filtered: Vec<_> = all_tasks
+        .into_iter()
+        .filter(|t| {
+            if !all_prds
+                && let Some(ref pid) = canon_prd_filter
+                && t.prd_id.as_str() != pid.as_str()
+                && prd_id.as_deref() != Some(t.prd_id.as_str())
+            {
+                return false;
+            }
+            if let Some(ref tid) = task_id {
+                return task_id_matches(t.task_id.as_str(), t.prd_id.as_str(), tid.as_str());
+            }
+            true
+        })
+        .collect();
+
+    let mut digest_items: Vec<_> = filtered
+        .iter()
+        .map(|t| {
+            (
+                t.task_id.to_string(),
+                t.status.to_string(),
+                t.updated_at.to_rfc3339_z(),
+            )
+        })
+        .collect();
+    digest_items.sort();
+    let live_digest = compute_selection_digest(b"anvil.v2.score_scope\0", &digest_items);
+    if live_digest != expected_scope_digest {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "Target task scope changed since score preview. Preview again.",
+        ));
+    }
+
+    let job_id = generate_hex_token(16)
+        .map_err(|e| ApiError::bad_gateway("csprng_failed", e.to_string(), &forbidden))?;
+    let now_str = Timestamp::now().to_rfc3339_z();
+
+    let mut scored_task_ids = Vec::with_capacity(filtered.len());
+    let mut expansion_queue = Vec::new();
+    for task in &filtered {
+        let s = score_task(&ScoringInput {
+            title: task.title.clone(),
+            description: String::new(),
+            likely_files: task.conflict_files.clone(),
+            dependencies: task.depends_on.clone(),
+            conflict_groups: task.conflict_groups.clone(),
+            acceptance_criteria: task.acceptance_criteria.clone(),
+        });
+        scored_task_ids.push(task.task_id.to_string());
+        if let Some(c) = s.complexity
+            && c >= 4
+        {
+            expansion_queue.push(ScoreExpansionCandidateV2 {
+                task_id: task.task_id.to_string(),
+                title: task.title.clone(),
+                complexity: u64::from(c),
+                suggested_subtasks: 2,
+                depth: 1,
+            });
+        }
+    }
+
+    let job = ScoreJobStatusV2 {
+        api_version: API_V2_VERSION.to_owned(),
+        job_id,
+        repository_id: repo.id.clone(),
+        state: ScoreJobStateV2::Succeeded,
+        prd_id,
+        all_prds,
+        task_id,
+        rescore,
+        use_llm,
+        provider,
+        model,
+        reasoning_effort,
+        queued_at: now_str.clone(),
+        started_at: Some(now_str.clone()),
+        finished_at: Some(Timestamp::now().to_rfc3339_z()),
+        scored_count: u64::try_from(scored_task_ids.len()).unwrap_or(u64::MAX),
+        scored_task_ids,
+        provider_used: Some("heuristic-deterministic".to_owned()),
+        expansion_queue,
+        error_code: None,
+        error_message: None,
+    };
+    score_jobs.upsert(job.clone());
+    Ok(job)
+}
+
+fn exec_confirm_bundle_create(
+    repo: &EnrolledRepository,
+    actor: ActorId,
+    req: &BundleCreatePreviewRequestV2,
+    expected_scope_digest: &str,
+) -> Result<BundleCreateOutcomeV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let (max_reviews, max_tasks, max_stages) = validate_bundle_create_policy(req)?;
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let pid = normalize_prd_id(&req.prd_id)?;
+    let slug = pid.as_str().strip_prefix("PRD-").unwrap_or(pid.as_str());
+
+    let mut member_ids = Vec::with_capacity(req.task_ids.len());
+    let mut seen_member_ids = HashSet::with_capacity(req.task_ids.len());
+    let mut member_views = Vec::with_capacity(req.task_ids.len());
+    let mut digest_items = Vec::with_capacity(req.task_ids.len());
+    for raw_tid in &req.task_ids {
+        let parsed_tid = TaskId::new(raw_tid.clone())
+            .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
+        let candidate_tid = if pid.as_str() != "PRD-default" && parsed_tid.prd_prefix().is_none() {
+            TaskId::qualify(slug, parsed_tid.as_str())
+                .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?
+        } else {
+            parsed_tid.clone()
+        };
+        let task = match store.get_task(&candidate_tid) {
+            Ok(t) => t,
+            Err(_) if candidate_tid != parsed_tid => store
+                .get_task(&parsed_tid)
+                .map_err(|e| map_store_error(&e, &forbidden))?,
+            Err(e) => return Err(map_store_error(&e, &forbidden)),
+        };
+        if task.prd_id != pid {
+            return Err(ApiError::conflict(
+                "task_prd_mismatch",
+                format!(
+                    "Task {} belongs to {} rather than {}.",
+                    task.task_id, task.prd_id, pid
+                ),
+            ));
+        }
+        if !seen_member_ids.insert(task.task_id.clone()) {
+            return Err(ApiError::bad_request(
+                "duplicate_task_id",
+                format!("Duplicate bundle member task {}.", task.task_id),
+            ));
+        }
+        digest_items.push((
+            task.task_id.to_string(),
+            task.status.to_string(),
+            task.updated_at.to_rfc3339_z(),
+        ));
+        member_ids.push(task.task_id.clone());
+        member_views.push(task);
+    }
+    digest_items.sort();
+    let live_digest = compute_selection_digest(b"anvil.v2.bundle_create\0", &digest_items);
+    if live_digest != expected_scope_digest {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "Bundle member task state changed since preview. Preview again.",
+        ));
+    }
+
+    let coordinator = match req.coordinator.as_deref() {
+        Some(c) => ActorId::new(c.to_owned())
+            .map_err(|e| ApiError::bad_request("invalid_request", e.to_string()))?,
+        None => actor.clone(),
+    };
+    let required_angles = if req.required_angles.is_empty() {
+        BundleReviewPolicy::default().required_angles
+    } else {
+        req.required_angles
+            .iter()
+            .map(|a| a.trim().to_owned())
+            .collect()
+    };
+    let policy = BundleReviewPolicy {
+        required_angles,
+        min_independent_reviewers: MIN_DELEGATED_REVIEW_RECEIPTS,
+        max_review_rounds: max_reviews,
+        max_tasks,
+        max_serial_stages: max_stages,
+    };
+
+    let graph = analyze_bundle_graph(&member_views, policy.max_serial_stages)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+
+    store
+        .create_bundle(CreateBundleInput {
+            bundle_id: req.bundle_id.clone(),
+            prd_id: pid,
+            coordinator,
+            member_task_ids: member_ids,
+            review_policy: policy,
+            replaces_bundle_id: None,
+            actor,
+            now: Timestamp::now(),
+        })
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+
+    let detail = store
+        .get_bundle(&req.bundle_id)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+
+    let mut bundle_map = Map::new();
+    bundle_map.insert(
+        "bundle_id".to_owned(),
+        Value::String(detail.bundle.bundle_id),
+    );
+    bundle_map.insert(
+        "prd_id".to_owned(),
+        Value::String(detail.bundle.prd_id.to_string()),
+    );
+    bundle_map.insert(
+        "coordinator".to_owned(),
+        Value::String(detail.bundle.coordinator.to_string()),
+    );
+    bundle_map.insert("status".to_owned(), Value::String(detail.bundle.status));
+
+    let mut plan_map = Map::new();
+    plan_map.insert(
+        "execution_order".to_owned(),
+        json!(
+            graph
+                .execution_order
+                .iter()
+                .map(TaskId::as_str)
+                .collect::<Vec<_>>()
+        ),
+    );
+    plan_map.insert(
+        "max_serial_stages".to_owned(),
+        json!(graph.max_serial_stages),
+    );
+
+    Ok(BundleCreateOutcomeV2 {
+        ok: true,
+        bundle: bundle_map,
+        execution_plan: plan_map,
+    })
+}
+
+fn exec_confirm_bundle_claim(
+    repo: &EnrolledRepository,
+    actor: ActorId,
+    bundle_id: &str,
+    expected_status: &str,
+    expected_updated_at: &str,
+) -> Result<BundleClaimOutcomeV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let detail = store
+        .get_bundle(bundle_id)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    if detail.bundle.status != expected_status
+        || detail.bundle.updated_at.to_rfc3339_z() != expected_updated_at
+    {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "Bundle state changed since preview. Preview again.",
+        ));
+    }
+    let suffix = generate_hex_token(8)
+        .map_err(|e| ApiError::bad_gateway("csprng_failed", e.to_string(), &forbidden))?
+        .to_ascii_uppercase();
+    store
+        .claim_bundle(ClaimBundleInput {
+            bundle_id: bundle_id.to_owned(),
+            bundle_claim_id: format!("BCLM-{suffix}"),
+            actor,
+            lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
+            max_claim_age_secs: DEFAULT_MAX_CLAIM_AGE_SECS,
+            identity: ClaimIdentity {
+                harness_name: Some("anvil-server".to_owned()),
+                session_id: None,
+                session_tag: None,
+                worktree_kind: None,
+            },
+            now: Timestamp::now(),
+        })
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    Ok(BundleClaimOutcomeV2 {
+        ok: true,
+        bundle_id: bundle_id.to_owned(),
+    })
+}
+
+fn exec_confirm_bundle_checkpoint(
+    repo: &EnrolledRepository,
+    actor: ActorId,
+    bundle_id: &str,
+    expected_status: &str,
+    expected_updated_at: &str,
+    commit_sha: Option<String>,
+    pr_url: Option<String>,
+) -> Result<BundleCheckpointOutcomeV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let detail = store
+        .get_bundle(bundle_id)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    if detail.bundle.status != expected_status
+        || detail.bundle.updated_at.to_rfc3339_z() != expected_updated_at
+    {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "Bundle state changed since preview. Preview again.",
+        ));
+    }
+    let now = Timestamp::now();
+    store
+        .checkpoint_bundle(BundleCheckpointInput {
+            bundle_id: bundle_id.to_owned(),
+            actor: actor.clone(),
+            commit_sha: commit_sha.clone(),
+            pr_url: pr_url.clone(),
+            now,
+        })
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let refreshed = store
+        .get_bundle(bundle_id)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    Ok(BundleCheckpointOutcomeV2 {
+        ok: true,
+        bundle_id: bundle_id.to_owned(),
+        commit_sha,
+        pr_url,
+        recorded_at: now.to_rfc3339_z(),
+        recorded_by: actor.to_string(),
+        status: refreshed.bundle.status,
+    })
+}
+
+fn exec_confirm_execution_run(
+    repo: &EnrolledRepository,
+    inspection_id: String,
+    operation: ExecutionOperation,
+    stored_task_id: &str,
+    expected_task_version: &str,
+) -> Result<ExecutionStatusResponseV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let tid = TaskId::new(stored_task_id.to_owned())
+        .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
+    let live_ver = live_task_version_from_store(&store, &tid)?;
+    if live_ver != expected_task_version {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "Task state changed since execution preview. Preview again.",
+        ));
+    }
+    let run_id = generate_hex_token(16)
+        .map_err(|e| ApiError::bad_gateway("csprng_failed", e.to_string(), &forbidden))?;
+    Ok(ExecutionStatusResponseV2 {
+        inspection_id,
+        operation,
+        state: ExecutionRunState::Dispatched,
+        dispatch_state: DispatchState::Consumed,
+        run_id: Some(run_id),
+        task_id: Some(stored_task_id.to_owned()),
+        local_children_stopped: Some(true),
+        acceptance: API_V2_ACCEPTANCE_NOT_GRANTED.to_owned(),
+        continuation: ExecutionContinuation {
+            state: ContinuationState::RequiresPreview,
+            reason: "Execution dispatch acknowledged in-process without spawning external CLI subprocesses.".to_owned(),
+            prior_run_id: None,
+        },
+    })
+}
+
+fn exec_confirm_settings_update(
+    settings_path: &std::path::Path,
+    request: &SettingsUpdatePreviewRequestV2,
+    expected_config_digest: &str,
+) -> Result<SettingsUpdateOutcomeV2, ApiError> {
+    let (current, exists) = load_global_settings(settings_path)?;
+    let live_digest = current.config_digest(exists)?;
+    if live_digest != expected_config_digest {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "Global settings changed since preview. Preview again.",
+        ));
+    }
+    let (next, updated_keys) = validate_and_apply_settings_patch(&current, request)?;
+    save_global_settings(settings_path, &next)?;
+    let settings = next.to_response(true, true)?;
+    Ok(SettingsUpdateOutcomeV2 {
+        api_version: API_V2_VERSION.to_owned(),
+        updated_keys,
+        settings,
+    })
+}
