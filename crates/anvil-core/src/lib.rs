@@ -8,11 +8,14 @@
 pub mod canonical;
 pub mod config;
 pub mod error;
+pub mod governor;
 pub mod ids;
 pub mod models;
+pub mod packets;
 pub mod prd_parser;
 pub mod readiness;
 pub mod redact;
+pub mod scoring;
 pub mod signing;
 pub mod time;
 pub mod transitions;
@@ -41,6 +44,17 @@ pub use error::{
     CanonicalJsonError, ConfigError, CoreError, SigningError, TransitionError, VerifyError,
     YamlReferenceKind,
 };
+pub use governor::{
+    ActiveClaimRef, BASIS_POINTS_SCALE, DEFAULT_ACCEPT_RATE_FLOOR_BPS,
+    DEFAULT_ACCEPT_RATE_WINDOW_SECS, DEFAULT_NEEDS_REVIEW_CAP, DriftClaimRef, DriftDiscrepancy,
+    DriftInputs, DriftKind, DriftReport, DriftSeverity, DriftSummary, DriftTargetKind,
+    DriftTaskRef, ESCALATION_FLOOR_BPS, ESCALATION_REJECT_THRESHOLD, EvidenceSubmissionRecord,
+    GovernorConfig, GovernorError, GovernorProjection, MAX_REJECTION_QUALITY_FINDINGS,
+    OfferCandidate, OfferDiagnosis, OfferRequest, RejectionCategory, RejectionDerivationInput,
+    RejectionProcessPredicate, RejectionQualityFindingCode, RejectionReasonCode,
+    ReviewDecisionRecord, ReviewOutcome, TaskRejectionProvenance, WithholdReason,
+    derive_task_rejection_provenance, diagnose_local_drift, diagnose_next_offer,
+};
 pub use ids::{
     ActorId, ClaimId, EventId, PrdId, ProjectId, ProofId, TaskId, normalize_conflict_path,
 };
@@ -52,6 +66,14 @@ pub use models::{
     PrdStatusChangedData, ProjectInitializedData, ProofKind, TaskClaimedData, TaskCompletedData,
     TaskCreatedData, TaskReviewedData, TaskStatus, TaskStatusChangedData, VerificationContract,
     VerificationRecordedData, VerifiedCommandResult, VerifiedProof,
+};
+pub use packets::{
+    ATTEMPT_VIEW_SCHEMA_ID, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptView,
+    AttemptViewInput, CapturedCommandProof, DOMAIN_ATTEMPT_VIEW, DOMAIN_EVIDENCE_PREFLIGHT,
+    EVIDENCE_PREFLIGHT_SCHEMA_ID, EvidencePreflightInput, EvidencePreflightReport, PacketClaimRef,
+    PacketDecisionRef, PacketDependencyRef, PacketError, PacketVariant, PreflightCommandCoverage,
+    PreflightProblem, RequiredProofSpec, WorkPacket, WorkPacketInput, WorkPacketJson,
+    project_evidence_preflight, relevant_assumptions, render_attempt_view, render_work_packet,
 };
 pub use prd_parser::{
     ArtifactAssertion, ArtifactFormat, AssertionValue, DOMAIN_PRD_MATERIAL,
@@ -69,6 +91,12 @@ pub use redact::{
     DEFAULT_REDACT_MAX_DEPTH, MAX_SECRET_VALUE_BYTES, MAX_USERINFO_BYTES, REDACTED,
     REDACTED_DEPTH_LIMIT, contains_secret_literal, is_sensitive_key, redact_json_value,
     redact_json_value_with_max_depth, redact_text, redact_text_cow,
+};
+pub use scoring::{
+    CompleteScore, DependencyEdit, DependencyError, DependencyGraph, MAX_SCORE_DIM, MIN_SCORE_DIM,
+    ReviewTier, ReviewTierThresholds, RiskCeiling, ScoringError, ScoringInput, TaskScore,
+    apply_dependency_edits, derive_review_tier, detect_cycle, is_lightweight,
+    require_complete_score, score_task, within_risk_ceiling,
 };
 pub use signing::{
     ALGORITHM_ED25519, PRIVATE_KEY_FILENAME, SignerKey, TrustList, fingerprint,
