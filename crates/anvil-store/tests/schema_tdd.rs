@@ -317,6 +317,9 @@ fn schema_every_foreign_key_declares_on_delete_and_on_update_restrict() {
         "conflict_locks",
         "progress_entries",
         "task_evidence",
+        "evidence_attempts",
+        "prd_revisions",
+        "prd_requirements",
         "events_index",
     ]
     .into_iter()

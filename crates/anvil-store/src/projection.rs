@@ -16,13 +16,14 @@ use crate::error::{EventLogCorruptionKind, StoreError};
 use crate::schema::{self, SCHEMA_VERSION};
 use crate::snapshot::{
     BundleClaimView, BundleMemberView, BundleReviewVerdictView, BundleView, CanonicalStateDocument,
-    CanonicalStateSnapshot, ClaimView, ConflictLockView, EventIndexView, EvidenceRecordView,
-    PrdView, ProgressView, ProjectStatus, TaskView,
+    CanonicalStateSnapshot, ClaimView, ConflictLockView, EventIndexView, EvidenceAttemptView,
+    EvidenceRecordView, PrdRequirementStatus, PrdRequirementView, PrdRevisionView, PrdView,
+    ProgressView, ProjectStatus, TaskView,
 };
 
 const PRD_SELECT_COLUMNS: &str = "prd_id, title, status, content_sha256, revision, material_sha256, \
      approved_revision, approved_content_sha256, approved_material_sha256, \
-     content_event_id, created_at, updated_at";
+     content_event_id, approved_content_event_id, created_at, updated_at";
 
 const CLAIM_SELECT_COLUMNS: &str = "claim_id, task_id, prd_id, holder, status, generation, \
      bundle_claim_id, harness_name, session_id, session_tag, worktree_kind, \
@@ -109,6 +110,224 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &ts_str,
                 ],
             )?;
+            tx.execute(
+                "INSERT INTO prd_revisions (
+                    prd_id, revision, title, source_sha256, material_sha256,
+                    content_event_id, recorded_at
+                 ) VALUES (?1, 1, ?2, ?3, NULL, ?4, ?5)",
+                params![
+                    data.prd_id.as_str(),
+                    &data.title,
+                    &data.content_sha256,
+                    event.id.as_str(),
+                    &ts_str,
+                ],
+            )?;
+        }
+        EventPayload::PrdParsed(data) => {
+            tx.execute(
+                "INSERT INTO prds (
+                    prd_id, title, status, content_sha256, revision, material_sha256,
+                    content_event_id, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8)",
+                params![
+                    data.prd_id.as_str(),
+                    &data.title,
+                    PrdStatus::Draft.to_string(),
+                    &data.source_sha256,
+                    &data.material_sha256,
+                    event.id.as_str(),
+                    &ts_str,
+                    &ts_str,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO prd_revisions (
+                    prd_id, revision, title, source_sha256, material_sha256,
+                    content_event_id, recorded_at
+                 ) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    data.prd_id.as_str(),
+                    &data.title,
+                    &data.source_sha256,
+                    &data.material_sha256,
+                    event.id.as_str(),
+                    &ts_str,
+                ],
+            )?;
+            let mut seen_req_ids = BTreeSet::new();
+            for req in &data.requirements {
+                if req.requirement_id.trim().is_empty()
+                    || !seen_req_ids.insert(req.requirement_id.as_str())
+                {
+                    return Err(StoreError::CorruptEventLog {
+                        line: 0,
+                        kind: EventLogCorruptionKind::ProjectionInvariant,
+                        reason: format!(
+                            "event seq {} (prd_parsed) has empty or duplicate requirement_id {:?}",
+                            event.seq, req.requirement_id
+                        ),
+                    });
+                }
+                tx.execute(
+                    "INSERT INTO prd_requirements (
+                        prd_id, requirement_id, revision, text, status,
+                        superseded_at_revision, content_event_id, recorded_at
+                     ) VALUES (?1, ?2, 1, ?3, 'active', NULL, ?4, ?5)",
+                    params![
+                        data.prd_id.as_str(),
+                        &req.requirement_id,
+                        &req.text,
+                        event.id.as_str(),
+                        &ts_str,
+                    ],
+                )?;
+            }
+        }
+        EventPayload::PrdRevised(data) => {
+            let rev_i64 =
+                i64::try_from(data.revision).map_err(|_| StoreError::CorruptEventLog {
+                    line: 0,
+                    kind: EventLogCorruptionKind::ProjectionInvariant,
+                    reason: format!(
+                        "event seq {} (prd_revised) revision {} exceeds i64::MAX",
+                        event.seq, data.revision
+                    ),
+                })?;
+            let expected_prev_rev = data
+                .revision
+                .checked_sub(1)
+                .filter(|&prev| prev >= 1)
+                .ok_or_else(|| StoreError::CorruptEventLog {
+                    line: 0,
+                    kind: EventLogCorruptionKind::ProjectionInvariant,
+                    reason: format!(
+                        "event seq {} (prd_revised) requires revision >= 2, got {}",
+                        event.seq, data.revision
+                    ),
+                })?;
+            let prev_rev_i64 =
+                i64::try_from(expected_prev_rev).map_err(|_| StoreError::CorruptEventLog {
+                    line: 0,
+                    kind: EventLogCorruptionKind::ProjectionInvariant,
+                    reason: "prd_revised previous revision exceeds i64::MAX".to_owned(),
+                })?;
+
+            // Demote status to `draft` and advance `(revision, content_sha256, material_sha256, content_event_id)`
+            // while preserving historical `approved_*` lineage and never revoking active claims.
+            let rows = tx.execute(
+                "UPDATE prds
+                 SET title = ?1,
+                     status = 'draft',
+                     content_sha256 = ?2,
+                     revision = ?3,
+                     material_sha256 = ?4,
+                     content_event_id = ?5,
+                     updated_at = ?6
+                 WHERE prd_id = ?7
+                   AND revision = ?8
+                   AND status NOT IN ('superseded', 'archived')",
+                params![
+                    &data.title,
+                    &data.source_sha256,
+                    rev_i64,
+                    &data.material_sha256,
+                    event.id.as_str(),
+                    &ts_str,
+                    data.prd_id.as_str(),
+                    prev_rev_i64,
+                ],
+            )?;
+            expect_one_row(rows, event.seq, "prd_revised")?;
+
+            tx.execute(
+                "INSERT INTO prd_revisions (
+                    prd_id, revision, title, source_sha256, material_sha256,
+                    content_event_id, recorded_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    data.prd_id.as_str(),
+                    rev_i64,
+                    &data.title,
+                    &data.source_sha256,
+                    &data.material_sha256,
+                    event.id.as_str(),
+                    &ts_str,
+                ],
+            )?;
+
+            // Non-destructive requirement supersession: never DELETE historical rows.
+            let mut incoming: BTreeMap<&str, &str> = BTreeMap::new();
+            for req in &data.requirements {
+                if req.requirement_id.trim().is_empty()
+                    || incoming
+                        .insert(req.requirement_id.as_str(), req.text.as_str())
+                        .is_some()
+                {
+                    return Err(StoreError::CorruptEventLog {
+                        line: 0,
+                        kind: EventLogCorruptionKind::ProjectionInvariant,
+                        reason: format!(
+                            "event seq {} (prd_revised) has empty or duplicate requirement_id {:?}",
+                            event.seq, req.requirement_id
+                        ),
+                    });
+                }
+            }
+
+            let existing_active: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT requirement_id, text FROM prd_requirements
+                     WHERE prd_id = ?1 AND status = 'active'
+                     ORDER BY requirement_id ASC",
+                )?;
+                let mapped = stmt.query_map(params![data.prd_id.as_str()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                let mut rows_vec = Vec::new();
+                for item in mapped {
+                    rows_vec.push(item?);
+                }
+                rows_vec
+            };
+
+            let mut unchanged_ids: BTreeSet<String> = BTreeSet::new();
+            for (req_id, prev_text) in existing_active {
+                match incoming.get(req_id.as_str()) {
+                    Some(&new_text) if new_text == prev_text => {
+                        unchanged_ids.insert(req_id);
+                    }
+                    _ => {
+                        let sup_rows = tx.execute(
+                            "UPDATE prd_requirements
+                             SET status = 'superseded', superseded_at_revision = ?1
+                             WHERE prd_id = ?2 AND requirement_id = ?3 AND status = 'active'",
+                            params![rev_i64, data.prd_id.as_str(), &req_id],
+                        )?;
+                        expect_one_row(sup_rows, event.seq, "prd_revised_supersede_requirement")?;
+                    }
+                }
+            }
+
+            for (req_id, text) in incoming {
+                if unchanged_ids.contains(req_id) {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO prd_requirements (
+                        prd_id, requirement_id, revision, text, status,
+                        superseded_at_revision, content_event_id, recorded_at
+                     ) VALUES (?1, ?2, ?3, ?4, 'active', NULL, ?5, ?6)",
+                    params![
+                        data.prd_id.as_str(),
+                        req_id,
+                        rev_i64,
+                        text,
+                        event.id.as_str(),
+                        &ts_str,
+                    ],
+                )?;
+            }
         }
         EventPayload::PrdStatusChanged(data) => {
             let rows = tx.execute(
@@ -117,6 +336,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                      approved_revision = CASE WHEN ?1 = 'approved' THEN revision ELSE approved_revision END,
                      approved_content_sha256 = CASE WHEN ?1 = 'approved' THEN content_sha256 ELSE approved_content_sha256 END,
                      approved_material_sha256 = CASE WHEN ?1 = 'approved' THEN material_sha256 ELSE approved_material_sha256 END,
+                     approved_content_event_id = CASE WHEN ?1 = 'approved' THEN content_event_id ELSE approved_content_event_id END,
                      updated_at = ?2
                  WHERE prd_id = ?3 AND status = ?4",
                 params![
@@ -373,6 +593,38 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 params![&ts_str, data.task_id.as_str(), data.claim_id.as_str()],
             )?;
             expect_one_row(task_rows, event.seq, "claim_reaped_task")?;
+        }
+        EventPayload::EvidenceAttemptRecorded(data) => {
+            let duration_i64 =
+                i64::try_from(data.duration_ms).map_err(|_| StoreError::CorruptEventLog {
+                    line: 0,
+                    kind: EventLogCorruptionKind::ProjectionInvariant,
+                    reason: format!(
+                        "event seq {} (evidence_attempt_recorded) duration_ms exceeds i64::MAX",
+                        event.seq
+                    ),
+                })?;
+            let passed_i64: i64 = if data.passed { 1 } else { 0 };
+            tx.execute(
+                "INSERT INTO evidence_attempts (
+                    seq, attempt_id, task_id, claim_id, command, exit_code, passed,
+                    duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    seq_i64,
+                    data.attempt_id.as_str(),
+                    data.task_id.as_str(),
+                    data.claim_id.as_str(),
+                    &data.command,
+                    data.exit_code,
+                    passed_i64,
+                    duration_i64,
+                    &data.stdout_sha256,
+                    &data.stderr_sha256,
+                    data.working_dir_rel.as_deref(),
+                    &ts_str,
+                ],
+            )?;
         }
         EventPayload::EvidenceSubmitted(data) => {
             for proof in &data.evidence.command_proofs {
@@ -761,6 +1013,7 @@ struct RawPrdRow {
     approved_content_sha256: Option<String>,
     approved_material_sha256: Option<String>,
     content_event_id: Option<String>,
+    approved_content_event_id: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -777,8 +1030,9 @@ fn read_raw_prd_row(r: &Row<'_>) -> rusqlite::Result<RawPrdRow> {
         approved_content_sha256: r.get(7)?,
         approved_material_sha256: r.get(8)?,
         content_event_id: r.get(9)?,
-        created_at: r.get(10)?,
-        updated_at: r.get(11)?,
+        approved_content_event_id: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
     })
 }
 
@@ -789,6 +1043,10 @@ fn decode_prd_row(row: RawPrdRow) -> Result<PrdView, StoreError> {
         None => None,
     };
     let content_event_id = match row.content_event_id {
+        Some(id) => Some(EventId::new(id)?),
+        None => None,
+    };
+    let approved_content_event_id = match row.approved_content_event_id {
         Some(id) => Some(EventId::new(id)?),
         None => None,
     };
@@ -803,6 +1061,7 @@ fn decode_prd_row(row: RawPrdRow) -> Result<PrdView, StoreError> {
         approved_content_sha256: row.approved_content_sha256,
         approved_material_sha256: row.approved_material_sha256,
         content_event_id,
+        approved_content_event_id,
         created_at: Timestamp::parse_rfc3339_z(&row.created_at)?,
         updated_at: Timestamp::parse_rfc3339_z(&row.updated_at)?,
     })
@@ -827,6 +1086,232 @@ pub(crate) fn list_prds(conn: &Connection) -> Result<Vec<PrdView>, StoreError> {
     let mut out = Vec::new();
     for row in rows {
         out.push(decode_prd_row(row?)?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_prd_revisions(
+    conn: &Connection,
+    prd_id: Option<&PrdId>,
+) -> Result<Vec<PrdRevisionView>, StoreError> {
+    let mut out = Vec::new();
+    match prd_id {
+        Some(pid) => {
+            let mut stmt = conn.prepare(
+                "SELECT prd_id, revision, title, source_sha256, material_sha256,
+                        content_event_id, recorded_at
+                 FROM prd_revisions
+                 WHERE prd_id = ?1
+                 ORDER BY revision ASC",
+            )?;
+            let rows = stmt.query_map(params![pid.as_str()], read_raw_prd_revision_row)?;
+            for row in rows {
+                out.push(decode_prd_revision_row(row?)?);
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT prd_id, revision, title, source_sha256, material_sha256,
+                        content_event_id, recorded_at
+                 FROM prd_revisions
+                 ORDER BY prd_id ASC, revision ASC",
+            )?;
+            let rows = stmt.query_map([], read_raw_prd_revision_row)?;
+            for row in rows {
+                out.push(decode_prd_revision_row(row?)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::type_complexity)]
+fn read_raw_prd_revision_row(
+    r: &Row<'_>,
+) -> rusqlite::Result<(String, i64, String, String, Option<String>, String, String)> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+    ))
+}
+
+#[allow(clippy::type_complexity)]
+fn decode_prd_revision_row(
+    row: (String, i64, String, String, Option<String>, String, String),
+) -> Result<PrdRevisionView, StoreError> {
+    Ok(PrdRevisionView {
+        prd_id: PrdId::new(row.0)?,
+        revision: decode_non_negative_u64(row.1, "prd_revisions.revision")?,
+        title: row.2,
+        source_sha256: row.3,
+        material_sha256: row.4,
+        content_event_id: EventId::new(row.5)?,
+        recorded_at: Timestamp::parse_rfc3339_z(&row.6)?,
+    })
+}
+
+pub(crate) fn list_prd_requirements(
+    conn: &Connection,
+    prd_id: Option<&PrdId>,
+    active_only: bool,
+) -> Result<Vec<PrdRequirementView>, StoreError> {
+    let mut out = Vec::new();
+    match (prd_id, active_only) {
+        (Some(pid), true) => {
+            let mut stmt = conn.prepare(
+                "SELECT prd_id, requirement_id, revision, text, status,
+                        superseded_at_revision, content_event_id, recorded_at
+                 FROM prd_requirements
+                 WHERE prd_id = ?1 AND status = 'active'
+                 ORDER BY requirement_id ASC, revision ASC",
+            )?;
+            let rows = stmt.query_map(params![pid.as_str()], read_raw_prd_requirement_row)?;
+            for row in rows {
+                out.push(decode_prd_requirement_row(row?)?);
+            }
+        }
+        (Some(pid), false) => {
+            let mut stmt = conn.prepare(
+                "SELECT prd_id, requirement_id, revision, text, status,
+                        superseded_at_revision, content_event_id, recorded_at
+                 FROM prd_requirements
+                 WHERE prd_id = ?1
+                 ORDER BY requirement_id ASC, revision ASC",
+            )?;
+            let rows = stmt.query_map(params![pid.as_str()], read_raw_prd_requirement_row)?;
+            for row in rows {
+                out.push(decode_prd_requirement_row(row?)?);
+            }
+        }
+        (None, true) => {
+            let mut stmt = conn.prepare(
+                "SELECT prd_id, requirement_id, revision, text, status,
+                        superseded_at_revision, content_event_id, recorded_at
+                 FROM prd_requirements
+                 WHERE status = 'active'
+                 ORDER BY prd_id ASC, requirement_id ASC, revision ASC",
+            )?;
+            let rows = stmt.query_map([], read_raw_prd_requirement_row)?;
+            for row in rows {
+                out.push(decode_prd_requirement_row(row?)?);
+            }
+        }
+        (None, false) => {
+            let mut stmt = conn.prepare(
+                "SELECT prd_id, requirement_id, revision, text, status,
+                        superseded_at_revision, content_event_id, recorded_at
+                 FROM prd_requirements
+                 ORDER BY prd_id ASC, requirement_id ASC, revision ASC",
+            )?;
+            let rows = stmt.query_map([], read_raw_prd_requirement_row)?;
+            for row in rows {
+                out.push(decode_prd_requirement_row(row?)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::type_complexity)]
+fn read_raw_prd_requirement_row(
+    r: &Row<'_>,
+) -> rusqlite::Result<(
+    String,
+    String,
+    i64,
+    String,
+    String,
+    Option<i64>,
+    String,
+    String,
+)> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
+    ))
+}
+
+#[allow(clippy::type_complexity)]
+fn decode_prd_requirement_row(
+    row: (
+        String,
+        String,
+        i64,
+        String,
+        String,
+        Option<i64>,
+        String,
+        String,
+    ),
+) -> Result<PrdRequirementView, StoreError> {
+    let status = match row.4.as_str() {
+        "active" => PrdRequirementStatus::Active,
+        "superseded" => PrdRequirementStatus::Superseded,
+        other => {
+            return Err(StoreError::InvalidSchema(format!(
+                "unknown PRD requirement status in SQLite projection: {other:?}"
+            )));
+        }
+    };
+    let superseded_at_revision = match row.5 {
+        Some(v) => Some(decode_non_negative_u64(
+            v,
+            "prd_requirements.superseded_at_revision",
+        )?),
+        None => None,
+    };
+    Ok(PrdRequirementView {
+        prd_id: PrdId::new(row.0)?,
+        requirement_id: row.1,
+        revision: decode_non_negative_u64(row.2, "prd_requirements.revision")?,
+        text: row.3,
+        status,
+        superseded_at_revision,
+        content_event_id: EventId::new(row.6)?,
+        recorded_at: Timestamp::parse_rfc3339_z(&row.7)?,
+    })
+}
+
+pub(crate) fn list_tasks_for_prd(
+    conn: &Connection,
+    prd_id: &PrdId,
+) -> Result<Vec<TaskView>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
+                verification_contract_json, depends_on_json, conflict_files_json,
+                active_claim_id, block_reason, created_at, updated_at
+         FROM tasks WHERE prd_id = ?1 ORDER BY task_id ASC",
+    )?;
+    let rows = stmt.query_map(params![prd_id.as_str()], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, Option<String>>(8)?,
+            r.get::<_, Option<String>>(9)?,
+            r.get::<_, String>(10)?,
+            r.get::<_, String>(11)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(decode_task_row(row?)?);
     }
     Ok(out)
 }
@@ -1126,6 +1611,131 @@ pub(crate) fn list_evidence_records(
     Ok(out)
 }
 
+pub(crate) fn list_evidence_attempts(
+    conn: &Connection,
+    task_id: Option<&TaskId>,
+    claim_id: Option<&ClaimId>,
+) -> Result<Vec<EvidenceAttemptView>, StoreError> {
+    let mut out = Vec::new();
+    match (task_id, claim_id) {
+        (Some(tid), Some(cid)) => {
+            let mut stmt = conn.prepare(
+                "SELECT seq, attempt_id, task_id, claim_id, command, exit_code, passed,
+                        duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at
+                 FROM evidence_attempts
+                 WHERE task_id = ?1 AND claim_id = ?2
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map(
+                params![tid.as_str(), cid.as_str()],
+                read_raw_evidence_attempt_row,
+            )?;
+            for row in rows {
+                out.push(decode_evidence_attempt_row(row?)?);
+            }
+        }
+        (Some(tid), None) => {
+            let mut stmt = conn.prepare(
+                "SELECT seq, attempt_id, task_id, claim_id, command, exit_code, passed,
+                        duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at
+                 FROM evidence_attempts
+                 WHERE task_id = ?1
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map(params![tid.as_str()], read_raw_evidence_attempt_row)?;
+            for row in rows {
+                out.push(decode_evidence_attempt_row(row?)?);
+            }
+        }
+        (None, Some(cid)) => {
+            let mut stmt = conn.prepare(
+                "SELECT seq, attempt_id, task_id, claim_id, command, exit_code, passed,
+                        duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at
+                 FROM evidence_attempts
+                 WHERE claim_id = ?1
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map(params![cid.as_str()], read_raw_evidence_attempt_row)?;
+            for row in rows {
+                out.push(decode_evidence_attempt_row(row?)?);
+            }
+        }
+        (None, None) => {
+            let mut stmt = conn.prepare(
+                "SELECT seq, attempt_id, task_id, claim_id, command, exit_code, passed,
+                        duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at
+                 FROM evidence_attempts
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map([], read_raw_evidence_attempt_row)?;
+            for row in rows {
+                out.push(decode_evidence_attempt_row(row?)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct RawEvidenceAttemptRow {
+    seq: i64,
+    attempt_id: String,
+    task_id: String,
+    claim_id: String,
+    command: String,
+    exit_code: i32,
+    passed: i64,
+    duration_ms: i64,
+    stdout_sha256: String,
+    stderr_sha256: String,
+    working_dir_rel: Option<String>,
+    recorded_at: String,
+}
+
+fn read_raw_evidence_attempt_row(r: &Row<'_>) -> rusqlite::Result<RawEvidenceAttemptRow> {
+    Ok(RawEvidenceAttemptRow {
+        seq: r.get(0)?,
+        attempt_id: r.get(1)?,
+        task_id: r.get(2)?,
+        claim_id: r.get(3)?,
+        command: r.get(4)?,
+        exit_code: r.get(5)?,
+        passed: r.get(6)?,
+        duration_ms: r.get(7)?,
+        stdout_sha256: r.get(8)?,
+        stderr_sha256: r.get(9)?,
+        working_dir_rel: r.get(10)?,
+        recorded_at: r.get(11)?,
+    })
+}
+
+fn decode_evidence_attempt_row(
+    row: RawEvidenceAttemptRow,
+) -> Result<EvidenceAttemptView, StoreError> {
+    let passed = match row.passed {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(StoreError::InvalidSchema(format!(
+                "invalid boolean {other} in evidence_attempts.passed"
+            )));
+        }
+    };
+    Ok(EvidenceAttemptView {
+        seq: decode_non_negative_u64(row.seq, "evidence_attempts.seq")?,
+        attempt_id: ProofId::new(row.attempt_id)?,
+        task_id: TaskId::new(row.task_id)?,
+        claim_id: ClaimId::new(row.claim_id)?,
+        command: row.command,
+        exit_code: row.exit_code,
+        passed,
+        duration_ms: decode_non_negative_u64(row.duration_ms, "evidence_attempts.duration_ms")?,
+        stdout_sha256: row.stdout_sha256,
+        stderr_sha256: row.stderr_sha256,
+        working_dir_rel: row.working_dir_rel,
+        recorded_at: Timestamp::parse_rfc3339_z(&row.recorded_at)?,
+    })
+}
+
 pub(crate) fn list_events_index(conn: &Connection) -> Result<Vec<EventIndexView>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT seq, event_id, parent_id, timestamp, actor, action, payload_json
@@ -1355,12 +1965,20 @@ pub(crate) fn load_task_transition_context(
         }
     }
 
+    // Enforce exact 4-tuple `(revision, source_sha256, material_sha256, content_event_id)`
+    // approval lineage: if `content_event_id` disagrees with `approved_content_event_id`,
+    // fail closed on claimability / readiness checks.
+    let content_event_matches = prd.content_event_id == prd.approved_content_event_id;
     let prd_lineage = PrdApprovalLineage {
         status: prd.status,
         current_revision: prd.revision,
         current_content_sha256: prd.content_sha256,
         current_material_sha256: prd.material_sha256,
-        approved_revision: prd.approved_revision,
+        approved_revision: if content_event_matches {
+            prd.approved_revision
+        } else {
+            None
+        },
         approved_content_sha256: prd.approved_content_sha256,
         approved_material_sha256: prd.approved_material_sha256,
     };
@@ -1537,7 +2155,7 @@ pub(crate) fn normalize_unique_paths(raw_paths: &[String]) -> Result<Vec<String>
     Ok(set.into_iter().collect())
 }
 
-/// Build an atomic MVCC point-in-time canonical snapshot covering all 12 v2 SQLite tables
+/// Build an atomic MVCC point-in-time canonical snapshot covering all 15 v2 SQLite tables
 /// (zero skip-lists) inside a single read-only `BEGIN DEFERRED` WAL transaction.
 pub(crate) fn build_canonical_snapshot(
     conn: &mut Connection,
@@ -1547,11 +2165,14 @@ pub(crate) fn build_canonical_snapshot(
         status: load_status(&tx)?,
         meta: load_meta_map(&tx)?,
         prds: list_prds(&tx)?,
+        prd_revisions: list_prd_revisions(&tx, None)?,
+        prd_requirements: list_prd_requirements(&tx, None, false)?,
         tasks: list_tasks(&tx)?,
         claims: list_claims(&tx)?,
         conflict_locks: list_conflict_locks(&tx)?,
         progress_entries: list_progress_entries(&tx)?,
         evidence_records: list_evidence_records(&tx)?,
+        evidence_attempts: list_evidence_attempts(&tx, None, None)?,
         events_index: list_events_index(&tx)?,
         bundles: list_bundles(&tx)?,
         bundle_claims: list_bundle_claims(&tx)?,

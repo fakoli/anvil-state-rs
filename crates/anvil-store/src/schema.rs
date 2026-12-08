@@ -31,7 +31,10 @@ pub const REQUIRED_TABLES: &[&str] = &[
     "claims",
     "conflict_locks",
     "events_index",
+    "evidence_attempts",
     "meta",
+    "prd_requirements",
+    "prd_revisions",
     "prds",
     "progress_entries",
     "task_evidence",
@@ -65,22 +68,62 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 
 CREATE TABLE IF NOT EXISTS prds (
-    prd_id                   TEXT PRIMARY KEY,
-    title                    TEXT NOT NULL,
-    status                   TEXT NOT NULL
-                             CHECK (status IN (
-                                 'draft', 'reviewed', 'approved', 'superseded', 'archived'
-                             )),
-    content_sha256           TEXT NOT NULL,
-    revision                 INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
-    material_sha256          TEXT,
-    approved_revision        INTEGER CHECK (approved_revision IS NULL OR approved_revision >= 1),
-    approved_content_sha256  TEXT,
-    approved_material_sha256 TEXT,
-    content_event_id         TEXT,
-    created_at               TEXT NOT NULL,
-    updated_at               TEXT NOT NULL
+    prd_id                    TEXT PRIMARY KEY,
+    title                     TEXT NOT NULL,
+    status                    TEXT NOT NULL
+                              CHECK (status IN (
+                                  'draft', 'reviewed', 'approved', 'superseded', 'archived'
+                              )),
+    content_sha256            TEXT NOT NULL,
+    revision                  INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    material_sha256           TEXT,
+    approved_revision         INTEGER CHECK (approved_revision IS NULL OR approved_revision >= 1),
+    approved_content_sha256   TEXT,
+    approved_material_sha256  TEXT,
+    content_event_id          TEXT,
+    approved_content_event_id TEXT,
+    created_at                TEXT NOT NULL,
+    updated_at                TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS prd_revisions (
+    prd_id           TEXT NOT NULL
+                     REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    revision         INTEGER NOT NULL CHECK (revision >= 1),
+    title            TEXT NOT NULL,
+    source_sha256    TEXT NOT NULL,
+    material_sha256  TEXT,
+    content_event_id TEXT NOT NULL
+                     REFERENCES events_index(event_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    recorded_at      TEXT NOT NULL,
+    PRIMARY KEY (prd_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS prd_requirements (
+    prd_id                 TEXT NOT NULL
+                           REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    requirement_id         TEXT NOT NULL,
+    revision               INTEGER NOT NULL CHECK (revision >= 1),
+    text                   TEXT NOT NULL,
+    status                 TEXT NOT NULL CHECK (status IN ('active', 'superseded')),
+    superseded_at_revision INTEGER
+                           CHECK (superseded_at_revision IS NULL OR superseded_at_revision > revision),
+    content_event_id       TEXT NOT NULL
+                           REFERENCES events_index(event_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    recorded_at            TEXT NOT NULL,
+    PRIMARY KEY (prd_id, requirement_id, revision),
+    FOREIGN KEY (prd_id, revision)
+        REFERENCES prd_revisions(prd_id, revision) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CHECK (
+        (status = 'active' AND superseded_at_revision IS NULL)
+        OR (status = 'superseded' AND superseded_at_revision IS NOT NULL)
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_prd_requirements_prd_status
+    ON prd_requirements(prd_id, status, requirement_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_prd_requirements_single_active
+    ON prd_requirements(prd_id, requirement_id) WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS tasks (
     task_id                    TEXT PRIMARY KEY,
@@ -266,6 +309,28 @@ CREATE TABLE IF NOT EXISTS task_evidence (
 );
 
 CREATE INDEX IF NOT EXISTS idx_evidence_task_claim ON task_evidence(task_id, claim_id, kind);
+
+CREATE TABLE IF NOT EXISTS evidence_attempts (
+    seq             INTEGER PRIMARY KEY CHECK (seq >= 1),
+    attempt_id      TEXT NOT NULL UNIQUE,
+    task_id         TEXT NOT NULL
+                    REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    claim_id        TEXT NOT NULL
+                    REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    command         TEXT NOT NULL,
+    exit_code       INTEGER NOT NULL,
+    passed          INTEGER NOT NULL CHECK (passed IN (0, 1)),
+    duration_ms     INTEGER NOT NULL CHECK (duration_ms >= 0),
+    stdout_sha256   TEXT NOT NULL,
+    stderr_sha256   TEXT NOT NULL,
+    working_dir_rel TEXT,
+    recorded_at     TEXT NOT NULL,
+    FOREIGN KEY (claim_id, task_id)
+        REFERENCES claims(claim_id, task_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_evidence_attempts_task_claim
+    ON evidence_attempts(task_id, claim_id, seq);
 
 CREATE TABLE IF NOT EXISTS events_index (
     seq          INTEGER PRIMARY KEY CHECK (seq >= 1),

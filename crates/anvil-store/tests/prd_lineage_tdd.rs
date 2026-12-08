@@ -1,0 +1,1455 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use anvil_core::{
+    ActorId, ApprovalAuthority, ClaimId, ClaimStatus, CommandProof, DiffProof, EvidenceBundle,
+    EvidenceGatePolicy, MAX_PRD_BYTES, PrdId, PrdRequirementRecord, PrdStatus, ProjectId, ProofId,
+    StateLayout, TaskId, TaskStatus, Timestamp, TransitionError, VerificationContract, parse_prd,
+    sha256_hex,
+};
+use anvil_store::{
+    AuditKind, ClaimTaskInput, CreateTaskInput, ParsedPrdSyncMetadata, PrdRequirementStatus,
+    PrdSyncOutcome, RecordEvidenceAttemptInput, RecordProgressInput, SNAPSHOT_DB_FILENAME,
+    SNAPSHOT_EVENTS_FILENAME, SNAPSHOT_MANIFEST_FILENAME, SnapshotBackupManifest, Store,
+    StoreError, resolve_workspace_paths, restore_from_snapshot_backup, verify_snapshot_backup,
+};
+
+fn ts(s: &str) -> Timestamp {
+    Timestamp::parse_rfc3339_z(s).unwrap()
+}
+
+fn actor(s: &str) -> ActorId {
+    ActorId::new(s).unwrap()
+}
+
+fn sample_prd_markdown(title: &str, requirements: &[(&str, &str)]) -> String {
+    let mut req_lines = String::new();
+    for (id, text) in requirements {
+        req_lines.push_str(&format!("- {id}: {text}\n"));
+    }
+    format!(
+        "# Project: {title}\n\n\
+         ## Summary\n\n\
+         Multi-PRD event-sourced state engine.\n\n\
+         ## Goals\n\n\
+         - Maintain exact revision lineage.\n\n\
+         ## Non-Goals\n\n\
+         - Legacy schema migrations.\n\n\
+         ## Requirements\n\n\
+         {req_lines}\n\
+         ## Features\n\n\
+         ### F001: Core Storage\n\n\
+         Event-sourced projection storage.\n\n\
+         **Requirements:** {}\n\n\
+         ## Tasks\n\n\
+         ### T001: Build storage engine\n\n\
+         **Feature:** F001\n\
+         **Priority:** high\n\
+         **Likely files:** crates/anvil-store/src/prd_store.rs\n\n\
+         Implement storage engine.\n\n\
+         **Acceptance criteria:**\n\n\
+         - Lineage persists cleanly.\n\n\
+         **Verification:**\n\n\
+         - `cargo test -p anvil-store prd_lineage`\n",
+        requirements
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn create_approved_prd_via_file(
+    store: &Store,
+    source_path: &Path,
+    prd_id: &str,
+    markdown: &str,
+    t0: Timestamp,
+) -> (PrdId, ParsedPrdSyncMetadata) {
+    fs::write(source_path, markdown).unwrap();
+    let parsed = parse_prd(markdown).unwrap();
+    let meta = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
+    let pid = PrdId::new(prd_id).unwrap();
+    let outcome = store
+        .sync_prd_from_file(
+            pid.clone(),
+            source_path,
+            meta.clone(),
+            actor("human:lead"),
+            t0,
+        )
+        .unwrap();
+    assert!(matches!(outcome, PrdSyncOutcome::Created { .. }));
+
+    store
+        .transition_prd(
+            &pid,
+            PrdStatus::Reviewed,
+            Some("reviewed".to_owned()),
+            None,
+            actor("human:lead"),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    let auth = ApprovalAuthority::human_confirmed(actor("human:lead"));
+    store
+        .transition_prd(
+            &pid,
+            PrdStatus::Approved,
+            Some("approved".to_owned()),
+            Some(&auth),
+            actor("human:lead"),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    (pid, meta)
+}
+
+fn create_ready_task(
+    store: &Store,
+    prd_id: &PrdId,
+    task_id: &str,
+    file: &str,
+    t0: Timestamp,
+) -> TaskId {
+    let tid = TaskId::new(task_id).unwrap();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: tid.clone(),
+                prd_id: prd_id.clone(),
+                title: format!("Task {task_id}"),
+                acceptance_criteria: vec!["Criterion passes".to_owned()],
+                conflict_files: vec![file.to_owned()],
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec!["printf 'ok'".to_owned()],
+                    require_independent_verification: false,
+                    require_diff_proof: false,
+                    ..VerificationContract::default()
+                },
+            },
+            actor("human:lead"),
+            t0,
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &tid,
+            TaskStatus::Reviewed,
+            None,
+            actor("human:lead"),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &tid,
+            TaskStatus::Ready,
+            None,
+            actor("human:lead"),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    tid
+}
+
+mod prd_lineage {
+    use super::*;
+
+    #[test]
+    fn identical_basename_clones_map_to_distinct_home_workspaces_with_zero_collision() {
+        let root = tempfile::tempdir().unwrap();
+        let home_dir = root.path().join("home");
+        let clone_a = root.path().join("team-a").join("anvil-app");
+        let clone_b = root.path().join("team-b").join("anvil-app");
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(clone_a.join(".git")).unwrap();
+        fs::create_dir_all(clone_b.join(".git")).unwrap();
+
+        let ws_a = resolve_workspace_paths(&clone_a, &home_dir, StateLayout::Home).unwrap();
+        let ws_b = resolve_workspace_paths(&clone_b, &home_dir, StateLayout::Home).unwrap();
+
+        // Both carry the same sanitized basename prefix but distinct 8-hex canonical hashes.
+        assert!(ws_a.workspace_key.starts_with("anvil-app-"));
+        assert!(ws_b.workspace_key.starts_with("anvil-app-"));
+        assert_ne!(ws_a.workspace_key, ws_b.workspace_key);
+        assert_ne!(ws_a.workspace_dir, ws_b.workspace_dir);
+        assert_ne!(ws_a.state_dir, ws_b.state_dir);
+        assert!(ws_a.state_dir.ends_with(".anvil"));
+        assert!(ws_b.state_dir.ends_with(".anvil"));
+
+        // Initializing and writing PRDs into both workspaces has zero state collision.
+        let t0 = ts("2026-12-08T10:00:00Z");
+        let store_a = Store::init(
+            &ws_a.state_dir,
+            ProjectId::new("proj-a").unwrap(),
+            "Clone A",
+            actor("human:lead"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let store_b = Store::init(
+            &ws_b.state_dir,
+            ProjectId::new("proj-b").unwrap(),
+            "Clone B",
+            actor("human:lead"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        store_a
+            .create_prd(
+                PrdId::new("PRD-A").unwrap(),
+                "PRD A",
+                sha256_hex(b"a"),
+                actor("human:lead"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        store_b
+            .create_prd(
+                PrdId::new("PRD-B").unwrap(),
+                "PRD B",
+                sha256_hex(b"b"),
+                actor("human:lead"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+
+        assert_eq!(store_a.status().unwrap().project_id.as_str(), "proj-a");
+        assert_eq!(store_b.status().unwrap().project_id.as_str(), "proj-b");
+        assert_eq!(store_a.list_prds().unwrap().len(), 1);
+        assert_eq!(store_a.list_prds().unwrap()[0].prd_id.as_str(), "PRD-A");
+        assert_eq!(store_b.list_prds().unwrap().len(), 1);
+        assert_eq!(store_b.list_prds().unwrap()[0].prd_id.as_str(), "PRD-B");
+
+        // Linked git worktree of clone_a maps to the SAME canonical workspace as clone_a!
+        let wt_gitdir = clone_a.join(".git").join("worktrees").join("wt-feature");
+        fs::create_dir_all(&wt_gitdir).unwrap();
+        fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        let wt_dir = root.path().join("wt-feature");
+        fs::create_dir_all(&wt_dir).unwrap();
+        fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        let ws_wt = resolve_workspace_paths(&wt_dir, &home_dir, StateLayout::Home).unwrap();
+        assert_eq!(ws_wt.workspace_key, ws_a.workspace_key);
+        assert_eq!(ws_wt.state_dir, ws_a.state_dir);
+
+        // Symlinked path to clone_a also maps to the SAME canonical workspace.
+        #[cfg(unix)]
+        {
+            let link_a = root.path().join("symlink-to-a");
+            std::os::unix::fs::symlink(&clone_a, &link_a).unwrap();
+            let ws_link = resolve_workspace_paths(&link_a, &home_dir, StateLayout::Home).unwrap();
+            assert_eq!(ws_link.workspace_key, ws_a.workspace_key);
+            assert_eq!(ws_link.state_dir, ws_a.state_dir);
+        }
+
+        // Local layout resolves directly to `<canonical_repo_root>/.anvil`.
+        let ws_local = resolve_workspace_paths(&clone_a, &home_dir, StateLayout::Local).unwrap();
+        assert_eq!(ws_local.state_dir, ws_a.canonical_repo_root.join(".anvil"));
+        assert_eq!(
+            ws_local.managed_prd_path(&PrdId::new("PRD-A").unwrap()),
+            ws_local.state_dir.join("prds").join("PRD-A.md")
+        );
+    }
+
+    #[test]
+    fn multi_prd_partitioning_and_exact_four_tuple_approval_lineage() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join(".anvil");
+        let t0 = ts("2026-12-08T10:00:00Z");
+
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("multi-prd-proj").unwrap(),
+            "Multi-PRD Store",
+            actor("human:lead"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        let md_alpha = sample_prd_markdown("Alpha PRD", &[("R001", "Alpha req one")]);
+        let md_beta = sample_prd_markdown("Beta PRD", &[("R001", "Beta req one")]);
+
+        let (prd_a, meta_a) = create_approved_prd_via_file(
+            &store,
+            &dir.path().join("alpha.md"),
+            "PRD-ALPHA",
+            &md_alpha,
+            t0.checked_add_secs(10).unwrap(),
+        );
+        let (prd_b, _meta_b) = create_approved_prd_via_file(
+            &store,
+            &dir.path().join("beta.md"),
+            "PRD-BETA",
+            &md_beta,
+            t0.checked_add_secs(20).unwrap(),
+        );
+
+        let ta = create_ready_task(
+            &store,
+            &prd_a,
+            "T001",
+            "src/alpha.rs",
+            t0.checked_add_secs(30).unwrap(),
+        );
+        let tb = create_ready_task(
+            &store,
+            &prd_b,
+            "T002",
+            "src/beta.rs",
+            t0.checked_add_secs(40).unwrap(),
+        );
+
+        // Tasks are partitioned cleanly by `prd_id` inside one `state.db` / `events.jsonl`.
+        let tasks_a = store.list_tasks_for_prd(&prd_a).unwrap();
+        let tasks_b = store.list_tasks_for_prd(&prd_b).unwrap();
+        assert_eq!(tasks_a.len(), 1);
+        assert_eq!(tasks_a[0].task_id, ta);
+        assert_eq!(tasks_b.len(), 1);
+        assert_eq!(tasks_b[0].task_id, tb);
+
+        // Exact 4-tuple `(revision, source_sha256, material_sha256, content_event_id)` lineage matches.
+        let lineage_a = store.get_prd_lineage(&prd_a).unwrap();
+        assert!(lineage_a.is_approval_current());
+        assert_eq!(lineage_a.current.revision, 1);
+        assert_eq!(
+            lineage_a.current.source_sha256,
+            sha256_hex(md_alpha.as_bytes())
+        );
+        assert_eq!(
+            lineage_a.current.material_sha256.as_deref(),
+            Some(meta_a.material_sha256.as_str())
+        );
+        assert!(lineage_a.current.content_event_id.is_some());
+        assert_eq!(lineage_a.approved.as_ref(), Some(&lineage_a.current));
+
+        // Tampering `approved_content_event_id` in SQLite fails closed on claimability even if
+        // revision, source_sha256, and material_sha256 still match!
+        {
+            let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+            conn.execute(
+                "UPDATE prds SET approved_content_event_id = 'E-0000000000000000' WHERE prd_id = 'PRD-ALPHA'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(!store.get_prd_lineage(&prd_a).unwrap().is_approval_current());
+        let claim_err = store
+            .claim_task(ClaimTaskInput {
+                task_id: ta,
+                claim_id: ClaimId::new("CLM-ALPHA-1").unwrap(),
+                holder: actor("agent:w1"),
+                lease_ttl_secs: 600,
+                max_claim_age_secs: 2400,
+                now: t0.checked_add_secs(50).unwrap(),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            claim_err,
+            StoreError::Transition(TransitionError::OwningPrdLineageMismatch { .. })
+        ));
+
+        // Meanwhile PRD-BETA's claimability is completely unaffected!
+        store
+            .claim_task(ClaimTaskInput {
+                task_id: tb,
+                claim_id: ClaimId::new("CLM-BETA-1").unwrap(),
+                holder: actor("agent:w2"),
+                lease_ttl_secs: 600,
+                max_claim_age_secs: 2400,
+                now: t0.checked_add_secs(51).unwrap(),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn atomic_file_sync_demotes_approval_preserves_active_claims_and_supersedes_requirements_nondestructively()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join(".anvil");
+        let prd_file = dir.path().join("external-prd.md");
+        let t0 = ts("2026-12-08T10:00:00Z");
+
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("prd-sync-proj").unwrap(),
+            "Atomic PRD Sync",
+            actor("human:lead"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        let md_v1 = sample_prd_markdown(
+            "Storage Engine v1",
+            &[
+                ("R001", "Original requirement one"),
+                ("R002", "Deprecated requirement two"),
+                ("R003", "Stable requirement three"),
+            ],
+        );
+        let (prd_id, meta_v1) = create_approved_prd_via_file(
+            &store,
+            &prd_file,
+            "PRD-001",
+            &md_v1,
+            t0.checked_add_secs(10).unwrap(),
+        );
+
+        let managed_path = store.managed_prd_path(&prd_id);
+        assert_eq!(fs::read_to_string(&managed_path).unwrap(), md_v1);
+        let v1_lineage = store.get_prd_lineage(&prd_id).unwrap();
+        assert!(v1_lineage.is_approval_current());
+        let v1_event_id = v1_lineage.current.content_event_id.clone().unwrap();
+
+        // Create two ready tasks and claim T001 while leaving T002 unclaimed.
+        let t1 = create_ready_task(
+            &store,
+            &prd_id,
+            "T001",
+            "src/claimed.rs",
+            t0.checked_add_secs(20).unwrap(),
+        );
+        let t2 = create_ready_task(
+            &store,
+            &prd_id,
+            "T002",
+            "src/unclaimed.rs",
+            t0.checked_add_secs(30).unwrap(),
+        );
+        let claim_id = ClaimId::new("CLM-ACTIVE-1").unwrap();
+        store
+            .claim_task(ClaimTaskInput {
+                task_id: t1.clone(),
+                claim_id: claim_id.clone(),
+                holder: actor("agent:builder"),
+                lease_ttl_secs: 600,
+                max_claim_age_secs: 2400,
+                now: t0.checked_add_secs(40).unwrap(),
+            })
+            .unwrap();
+
+        // Re-parsing unchanged `--file` is an idempotent no-op: does NOT demote approval!
+        let seq_before_noop = store.status().unwrap().last_event_seq;
+        let noop_outcome = store
+            .sync_prd_from_file(
+                prd_id.clone(),
+                &prd_file,
+                meta_v1.clone(),
+                actor("human:lead"),
+                t0.checked_add_secs(50).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(noop_outcome, PrdSyncOutcome::Unchanged { .. }));
+        assert_eq!(store.status().unwrap().last_event_seq, seq_before_noop);
+        assert_eq!(store.get_prd(&prd_id).unwrap().status, PrdStatus::Approved);
+        assert!(
+            store
+                .read_audit_log()
+                .unwrap()
+                .iter()
+                .any(|r| r.kind == AuditKind::IdempotentNoOp && r.action == "prd_synced")
+        );
+
+        // Modify `--file` to v2: edit R001, remove R002, keep R003 unchanged, add R004.
+        let md_v2 = sample_prd_markdown(
+            "Storage Engine v2",
+            &[
+                ("R001", "Revised requirement one with stronger guarantees"),
+                ("R003", "Stable requirement three"),
+                ("R004", "Brand-new requirement four"),
+            ],
+        );
+        fs::write(&prd_file, &md_v2).unwrap();
+        let parsed_v2 = parse_prd(&md_v2).unwrap();
+        let meta_v2 = ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2);
+
+        let rev_outcome = store
+            .sync_prd_from_file(
+                prd_id.clone(),
+                &prd_file,
+                meta_v2.clone(),
+                actor("human:lead"),
+                t0.checked_add_secs(60).unwrap(),
+            )
+            .unwrap();
+        let (rev_event, prev_status) = match rev_outcome {
+            PrdSyncOutcome::Revised {
+                event,
+                managed_path: synced_path,
+                prd,
+                previous_status,
+            } => {
+                assert_eq!(synced_path, managed_path);
+                assert_eq!(prd.status, PrdStatus::Draft);
+                assert_eq!(prd.revision, 2);
+                (event, previous_status)
+            }
+            other => panic!("expected Revised outcome, got {other:?}"),
+        };
+        assert_eq!(prev_status, PrdStatus::Approved);
+
+        // 1. Managed PRD file atomically updated to exact v2 bytes with zero leftover temp files!
+        assert_eq!(fs::read_to_string(&managed_path).unwrap(), md_v2);
+        let managed_entries: Vec<String> = fs::read_dir(store.managed_prds_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(managed_entries, vec!["PRD-001.md".to_owned()]);
+
+        // 2. Approval demoted to `draft` while preserving exact historical v1 4-tuple approval lineage!
+        let lineage_v2 = store.get_prd_lineage(&prd_id).unwrap();
+        assert_eq!(lineage_v2.status, PrdStatus::Draft);
+        assert!(!lineage_v2.is_approval_current());
+        assert_eq!(lineage_v2.current.revision, 2);
+        assert_eq!(
+            lineage_v2.current.source_sha256,
+            sha256_hex(md_v2.as_bytes())
+        );
+        assert_eq!(
+            lineage_v2.current.material_sha256.as_deref(),
+            Some(meta_v2.material_sha256.as_str())
+        );
+        assert_eq!(
+            lineage_v2.current.content_event_id.as_ref(),
+            Some(&rev_event.id)
+        );
+        let approved = lineage_v2
+            .approved
+            .as_ref()
+            .expect("historical approval lineage must be retained");
+        assert_eq!(approved.revision, 1);
+        assert_eq!(approved.source_sha256, sha256_hex(md_v1.as_bytes()));
+        assert_eq!(
+            approved.material_sha256.as_deref(),
+            Some(meta_v1.material_sha256.as_str())
+        );
+        assert_eq!(approved.content_event_id.as_ref(), Some(&v1_event_id));
+
+        // 3. Active claim on T001 and its conflict lock are PRESERVED intact!
+        let active_claim = store.get_claim(&claim_id).unwrap();
+        assert_eq!(active_claim.status, ClaimStatus::Active);
+        assert_eq!(
+            store.get_task(&t1).unwrap().active_claim_id,
+            Some(claim_id.clone())
+        );
+        assert_eq!(store.list_conflict_locks().unwrap().len(), 1);
+        assert_eq!(
+            store.list_conflict_locks().unwrap()[0].file_path,
+            "src/claimed.rs"
+        );
+        // Holder can still record progress on preserved active claim!
+        store
+            .record_progress(RecordProgressInput {
+                claim_id: claim_id.clone(),
+                task_id: t1.clone(),
+                actor: actor("agent:builder"),
+                phase: "green".to_owned(),
+                summary: "Still working under preserved claim".to_owned(),
+                files_touched: vec!["src/claimed.rs".to_owned()],
+                now: t0.checked_add_secs(70).unwrap(),
+            })
+            .unwrap();
+
+        // 4. Unclaimed T002 CANNOT be claimed while PRD is demoted to draft!
+        let err = store
+            .claim_task(ClaimTaskInput {
+                task_id: t2,
+                claim_id: ClaimId::new("CLM-BLOCKED").unwrap(),
+                holder: actor("agent:other"),
+                lease_ttl_secs: 600,
+                max_claim_age_secs: 2400,
+                now: t0.checked_add_secs(75).unwrap(),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::Transition(TransitionError::OwningPrdNotApproved { .. })
+        ));
+
+        // 5. Historical PRD revisions and requirement rows are NEVER deleted!
+        assert_eq!(lineage_v2.revisions.len(), 2);
+        assert_eq!(lineage_v2.revisions[0].revision, 1);
+        assert_eq!(lineage_v2.revisions[1].revision, 2);
+
+        assert_eq!(lineage_v2.active_requirements.len(), 3);
+        assert_eq!(lineage_v2.active_requirements[0].requirement_id, "R001");
+        assert_eq!(lineage_v2.active_requirements[0].revision, 2);
+        assert_eq!(
+            lineage_v2.active_requirements[0].text,
+            "Revised requirement one with stronger guarantees"
+        );
+        assert_eq!(lineage_v2.active_requirements[1].requirement_id, "R003");
+        assert_eq!(lineage_v2.active_requirements[1].revision, 1);
+        assert_eq!(lineage_v2.active_requirements[2].requirement_id, "R004");
+        assert_eq!(lineage_v2.active_requirements[2].revision, 2);
+
+        assert_eq!(lineage_v2.superseded_requirements.len(), 2);
+        assert_eq!(lineage_v2.superseded_requirements[0].requirement_id, "R001");
+        assert_eq!(lineage_v2.superseded_requirements[0].revision, 1);
+        assert_eq!(
+            lineage_v2.superseded_requirements[0].status,
+            PrdRequirementStatus::Superseded
+        );
+        assert_eq!(
+            lineage_v2.superseded_requirements[0].superseded_at_revision,
+            Some(2)
+        );
+        assert_eq!(lineage_v2.superseded_requirements[1].requirement_id, "R002");
+        assert_eq!(lineage_v2.superseded_requirements[1].revision, 1);
+        assert_eq!(
+            lineage_v2.superseded_requirements[1].superseded_at_revision,
+            Some(2)
+        );
+
+        // 6. Re-introducing R002 in revision 3 coexists cleanly with historical rev 1 superseded row!
+        let md_v3 = sample_prd_markdown(
+            "Storage Engine v3",
+            &[
+                ("R001", "Revised requirement one with stronger guarantees"),
+                ("R002", "Reborn requirement two"),
+                ("R003", "Stable requirement three"),
+                ("R004", "Brand-new requirement four"),
+            ],
+        );
+        fs::write(&prd_file, &md_v3).unwrap();
+        let parsed_v3 = parse_prd(&md_v3).unwrap();
+        let meta_v3 = ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v3);
+        store
+            .sync_prd_from_file(
+                prd_id.clone(),
+                &prd_file,
+                meta_v3,
+                actor("human:lead"),
+                t0.checked_add_secs(80).unwrap(),
+            )
+            .unwrap();
+        let all_reqs_v3 = store.list_prd_requirements(&prd_id).unwrap();
+        let r002_rows: Vec<_> = all_reqs_v3
+            .iter()
+            .filter(|r| r.requirement_id == "R002")
+            .collect();
+        assert_eq!(r002_rows.len(), 2);
+        assert_eq!(r002_rows[0].revision, 1);
+        assert_eq!(r002_rows[0].status, PrdRequirementStatus::Superseded);
+        assert_eq!(r002_rows[1].revision, 3);
+        assert_eq!(r002_rows[1].status, PrdRequirementStatus::Active);
+
+        // 7. Full `replay_from_empty()` produces bit-identical canonical state SHA-256 and lineage!
+        let live_snap = store.canonical_snapshot().unwrap();
+        let (replayed, report) = Store::replay_from_empty(&state_dir).unwrap();
+        assert_eq!(report.state_sha256, live_snap.state_sha256);
+        assert_eq!(
+            replayed.get_prd_lineage(&prd_id).unwrap(),
+            store.get_prd_lineage(&prd_id).unwrap()
+        );
+    }
+
+    #[test]
+    fn atomic_file_sync_refuses_symlinks_archived_prds_oversized_and_fifo_sources_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join(".anvil");
+        let t0 = ts("2026-12-08T10:00:00Z");
+
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("prd-safety").unwrap(),
+            "PRD Safety",
+            actor("human:lead"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        let md_v1 = sample_prd_markdown("Safe PRD", &[("R001", "Safe requirement")]);
+        let prd_file = dir.path().join("safe.md");
+        let (prd_id, meta_v1) = create_approved_prd_via_file(
+            &store,
+            &prd_file,
+            "PRD-SAFE",
+            &md_v1,
+            t0.checked_add_secs(5).unwrap(),
+        );
+
+        // 1. Self-syncing directly from the managed PRD file works cleanly without corrupting it!
+        let managed = store.managed_prd_path(&prd_id);
+        let self_outcome = store
+            .sync_prd_from_file(
+                prd_id.clone(),
+                &managed,
+                meta_v1.clone(),
+                actor("human:lead"),
+                t0.checked_add_secs(10).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(self_outcome, PrdSyncOutcome::Unchanged { .. }));
+        assert_eq!(fs::read_to_string(&managed).unwrap(), md_v1);
+
+        // 2. Oversized, empty, invalid UTF-8, and duplicate-req metadata fail closed
+        let huge_file = dir.path().join("huge.md");
+        fs::write(&huge_file, vec![b'a'; MAX_PRD_BYTES + 1]).unwrap();
+        assert!(
+            store
+                .sync_prd_from_file(
+                    prd_id.clone(),
+                    &huge_file,
+                    meta_v1.clone(),
+                    actor("human:lead"),
+                    t0.checked_add_secs(11).unwrap(),
+                )
+                .is_err()
+        );
+
+        let bad_utf8 = dir.path().join("bad_utf8.md");
+        fs::write(&bad_utf8, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(
+            store
+                .sync_prd_from_file(
+                    prd_id.clone(),
+                    &bad_utf8,
+                    meta_v1.clone(),
+                    actor("human:lead"),
+                    t0.checked_add_secs(12).unwrap(),
+                )
+                .is_err()
+        );
+
+        let dup_meta = ParsedPrdSyncMetadata {
+            title: "Dup".to_owned(),
+            material_sha256: sha256_hex(b"dup"),
+            requirements: vec![
+                PrdRequirementRecord {
+                    requirement_id: "R001".to_owned(),
+                    text: "a".to_owned(),
+                },
+                PrdRequirementRecord {
+                    requirement_id: "R001".to_owned(),
+                    text: "b".to_owned(),
+                },
+            ],
+        };
+        assert!(
+            store
+                .sync_prd_from_file(
+                    prd_id.clone(),
+                    &prd_file,
+                    dup_meta,
+                    actor("human:lead"),
+                    t0.checked_add_secs(13).unwrap(),
+                )
+                .is_err()
+        );
+
+        // 3. Unix symlinked destination file & FIFO source fail closed promptly
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("prd.fifo");
+            let mk = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if mk.is_ok_and(|s| s.success()) {
+                let start = std::time::Instant::now();
+                assert!(
+                    store
+                        .sync_prd_from_file(
+                            prd_id.clone(),
+                            &fifo,
+                            meta_v1.clone(),
+                            actor("human:lead"),
+                            t0.checked_add_secs(14).unwrap(),
+                        )
+                        .is_err()
+                );
+                assert!(start.elapsed() < std::time::Duration::from_secs(1));
+            }
+
+            let victim = dir.path().join("victim.txt");
+            fs::write(&victim, "original-victim").unwrap();
+            let sym_prd_id = PrdId::new("PRD-SYM").unwrap();
+            let sym_managed = store.managed_prd_path(&sym_prd_id);
+            std::os::unix::fs::symlink(&victim, &sym_managed).unwrap();
+            assert!(
+                store
+                    .sync_prd_from_file(
+                        sym_prd_id,
+                        &prd_file,
+                        meta_v1.clone(),
+                        actor("human:lead"),
+                        t0.checked_add_secs(15).unwrap(),
+                    )
+                    .is_err()
+            );
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "original-victim");
+            fs::remove_file(&sym_managed).unwrap();
+        }
+
+        // 4. Archived PRD rejects both unmodified and modified re-syncs fail-closed
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Archived,
+                Some("retire".to_owned()),
+                None,
+                actor("human:lead"),
+                t0.checked_add_secs(20).unwrap(),
+            )
+            .unwrap();
+        let err = store
+            .sync_prd_from_file(
+                prd_id.clone(),
+                &prd_file,
+                meta_v1,
+                actor("human:lead"),
+                t0.checked_add_secs(21).unwrap(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::Transition(TransitionError::InvalidPrdTransition { .. })
+        ));
+    }
+
+    #[test]
+    fn lossless_evidence_attempts_retain_over_50_passing_and_failing_runs_with_exact_durations() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join(".anvil");
+        let t0 = ts("2026-12-08T10:00:00Z");
+
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("lossless-attempts").unwrap(),
+            "Lossless Evidence Attempts",
+            actor("human:lead"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        let md = sample_prd_markdown("Lossless PRD", &[("R001", "Retain all attempts")]);
+        let (prd_id, _) = create_approved_prd_via_file(
+            &store,
+            &dir.path().join("prd.md"),
+            "PRD-001",
+            &md,
+            t0.checked_add_secs(5).unwrap(),
+        );
+        let task_id = create_ready_task(
+            &store,
+            &prd_id,
+            "T001",
+            "src/work.rs",
+            t0.checked_add_secs(10).unwrap(),
+        );
+        let claim_id = ClaimId::new("CLM-LOSS-1").unwrap();
+        let worker = actor("agent:builder");
+        store
+            .claim_task(ClaimTaskInput {
+                task_id: task_id.clone(),
+                claim_id: claim_id.clone(),
+                holder: worker.clone(),
+                lease_ttl_secs: 3600,
+                max_claim_age_secs: 7200,
+                now: t0.checked_add_secs(20).unwrap(),
+            })
+            .unwrap();
+
+        // Record 75 mixed passing & failing evidence capture attempts (>50!) with exact durations.
+        const TOTAL_ATTEMPTS: usize = 75;
+        let mut expected_durations = Vec::with_capacity(TOTAL_ATTEMPTS);
+        let mut expected_passed = Vec::with_capacity(TOTAL_ATTEMPTS);
+        let mut expected_exit_codes = Vec::with_capacity(TOTAL_ATTEMPTS);
+
+        for i in 0..TOTAL_ATTEMPTS {
+            let passed = i % 3 == 0;
+            let exit_code = if passed {
+                0
+            } else if i % 5 == 0 {
+                -1
+            } else {
+                i32::try_from((i % 7) + 1).unwrap()
+            };
+            let duration_ms: u64 = match i {
+                0 => 0,
+                1 => 1,
+                2 => 1_337,
+                3 => 999_999,
+                _ => u64::try_from(i).unwrap() * 137 + 19,
+            };
+            expected_durations.push(duration_ms);
+            expected_passed.push(passed);
+            expected_exit_codes.push(exit_code);
+
+            store
+                .record_evidence_attempt(RecordEvidenceAttemptInput {
+                    attempt_id: ProofId::new(format!("PRF-att-{i:03}")).unwrap(),
+                    task_id: task_id.clone(),
+                    claim_id: claim_id.clone(),
+                    actor: worker.clone(),
+                    command: "cargo test -p anvil-store".to_owned(),
+                    exit_code,
+                    passed,
+                    duration_ms,
+                    stdout_sha256: sha256_hex(format!("stdout-{i}").as_bytes()),
+                    stderr_sha256: sha256_hex(format!("stderr-{i}").as_bytes()),
+                    working_dir_rel: if i % 4 == 0 {
+                        Some("crates/anvil-store/".to_owned())
+                    } else {
+                        None
+                    },
+                    now: t0.checked_add_secs(30 + i64::try_from(i).unwrap()).unwrap(),
+                })
+                .unwrap();
+        }
+
+        // All 75 attempts are retained in exact order with exact durations and zero truncation!
+        let retained = store
+            .list_evidence_attempts(&task_id, Some(&claim_id))
+            .unwrap();
+        assert_eq!(retained.len(), TOTAL_ATTEMPTS);
+        for (i, att) in retained.iter().enumerate() {
+            assert_eq!(att.attempt_id.as_str(), format!("PRF-att-{i:03}"));
+            assert_eq!(att.duration_ms, expected_durations[i]);
+            assert_eq!(att.passed, expected_passed[i]);
+            assert_eq!(att.exit_code, expected_exit_codes[i]);
+            assert_eq!(
+                att.stdout_sha256,
+                sha256_hex(format!("stdout-{i}").as_bytes())
+            );
+            assert_eq!(
+                att.stderr_sha256,
+                sha256_hex(format!("stderr-{i}").as_bytes())
+            );
+            if i % 4 == 0 {
+                assert_eq!(att.working_dir_rel.as_deref(), Some("crates/anvil-store"));
+            } else {
+                assert_eq!(att.working_dir_rel, None);
+            }
+            if i > 0 {
+                assert!(att.seq > retained[i - 1].seq);
+            }
+        }
+
+        // Fail-closed validation: duplicate attempt_id, wrong actor, expired claim, inconsistent passed=true
+        assert!(matches!(
+            store.record_evidence_attempt(RecordEvidenceAttemptInput {
+                attempt_id: ProofId::new("PRF-att-000").unwrap(),
+                task_id: task_id.clone(),
+                claim_id: claim_id.clone(),
+                actor: worker.clone(),
+                command: "cargo test".to_owned(),
+                exit_code: 0,
+                passed: true,
+                duration_ms: 10,
+                stdout_sha256: sha256_hex(b"o"),
+                stderr_sha256: sha256_hex(b""),
+                working_dir_rel: None,
+                now: t0.checked_add_secs(200).unwrap(),
+            }),
+            Err(StoreError::AlreadyExists {
+                kind: "EvidenceAttempt",
+                ..
+            })
+        ));
+        assert!(
+            store
+                .record_evidence_attempt(RecordEvidenceAttemptInput {
+                    attempt_id: ProofId::new("PRF-att-bad-pass").unwrap(),
+                    task_id: task_id.clone(),
+                    claim_id: claim_id.clone(),
+                    actor: worker.clone(),
+                    command: "cargo test".to_owned(),
+                    exit_code: 1,
+                    passed: true,
+                    duration_ms: 10,
+                    stdout_sha256: sha256_hex(b"o"),
+                    stderr_sha256: sha256_hex(b""),
+                    working_dir_rel: None,
+                    now: t0.checked_add_secs(201).unwrap(),
+                })
+                .is_err()
+        );
+        assert!(matches!(
+            store.record_evidence_attempt(RecordEvidenceAttemptInput {
+                attempt_id: ProofId::new("PRF-att-expired").unwrap(),
+                task_id: task_id.clone(),
+                claim_id: claim_id.clone(),
+                actor: worker.clone(),
+                command: "cargo test".to_owned(),
+                exit_code: 0,
+                passed: true,
+                duration_ms: 10,
+                stdout_sha256: sha256_hex(b"o"),
+                stderr_sha256: sha256_hex(b""),
+                working_dir_rel: None,
+                now: t0.checked_add_secs(9000).unwrap(),
+            }),
+            Err(StoreError::ClaimExpired { .. })
+        ));
+
+        // Recording attempts NEVER breaks normal progress + submit_evidence + load_evidence_bundle!
+        store
+            .record_progress(RecordProgressInput {
+                claim_id: claim_id.clone(),
+                task_id: task_id.clone(),
+                actor: worker.clone(),
+                phase: "green".to_owned(),
+                summary: "Ready to submit".to_owned(),
+                files_touched: vec!["src/work.rs".to_owned()],
+                now: t0.checked_add_secs(210).unwrap(),
+            })
+            .unwrap();
+        let bundle = EvidenceBundle {
+            command_proofs: vec![CommandProof {
+                id: ProofId::new("PRF-cmd-final").unwrap(),
+                command: "printf 'ok'".to_owned(),
+                exit_code: 0,
+                stdout_sha256: sha256_hex(b"ok"),
+                stderr_sha256: sha256_hex(b""),
+                duration_ms: 12,
+                recorded_at: t0.checked_add_secs(220).unwrap(),
+                working_dir_rel: None,
+            }],
+            diff_proofs: vec![DiffProof {
+                id: ProofId::new("PRF-diff-final").unwrap(),
+                base_commit: None,
+                head_commit: None,
+                files_changed: vec!["src/work.rs".to_owned()],
+                diff_sha256: sha256_hex(b"diff"),
+                recorded_at: t0.checked_add_secs(220).unwrap(),
+            }],
+            assertion_proofs: Vec::new(),
+        };
+        store
+            .submit_evidence(
+                &task_id,
+                &claim_id,
+                bundle.clone(),
+                worker,
+                t0.checked_add_secs(220).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_evidence_bundle(&task_id, &claim_id).unwrap(),
+            bundle
+        );
+        assert_eq!(
+            store.list_all_evidence_attempts().unwrap().len(),
+            TOTAL_ATTEMPTS
+        );
+
+        // `replay_from_empty()` retains all 75 attempts and exact durations identically!
+        let live_snap = store.canonical_snapshot().unwrap();
+        let (replayed, report) = Store::replay_from_empty(&state_dir).unwrap();
+        assert_eq!(report.state_sha256, live_snap.state_sha256);
+        assert_eq!(
+            replayed
+                .list_evidence_attempts(&task_id, Some(&claim_id))
+                .unwrap(),
+            retained
+        );
+    }
+}
+
+mod backup {
+    use super::*;
+
+    #[test]
+    fn online_snapshot_and_replay_restore_recovers_identical_canonical_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("live-state");
+        let backup_dir = dir.path().join("snapshot-backup");
+        let restored_dir = dir.path().join("restored-state");
+        let t0 = ts("2026-12-08T11:00:00Z");
+
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("backup-proj").unwrap(),
+            "Warm Online Backup Project",
+            actor("human:lead"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        let md_v1 =
+            sample_prd_markdown("Backup PRD v1", &[("R001", "Req one"), ("R002", "Req two")]);
+        let prd_file = dir.path().join("prd.md");
+        let (prd_id, _) = create_approved_prd_via_file(
+            &store,
+            &prd_file,
+            "PRD-001",
+            &md_v1,
+            t0.checked_add_secs(5).unwrap(),
+        );
+        let task_id = create_ready_task(
+            &store,
+            &prd_id,
+            "T001",
+            "src/backup.rs",
+            t0.checked_add_secs(10).unwrap(),
+        );
+        let claim_id = ClaimId::new("CLM-BKP-1").unwrap();
+        let worker = actor("agent:builder");
+        store
+            .claim_task(ClaimTaskInput {
+                task_id: task_id.clone(),
+                claim_id: claim_id.clone(),
+                holder: worker.clone(),
+                lease_ttl_secs: 3600,
+                max_claim_age_secs: 7200,
+                now: t0.checked_add_secs(20).unwrap(),
+            })
+            .unwrap();
+
+        // Populate 55 passing & failing attempts + PRD revision supersession so all new tables have rows.
+        for i in 0..55u64 {
+            store
+                .record_evidence_attempt(RecordEvidenceAttemptInput {
+                    attempt_id: ProofId::new(format!("PRF-bkp-{i:03}")).unwrap(),
+                    task_id: task_id.clone(),
+                    claim_id: claim_id.clone(),
+                    actor: worker.clone(),
+                    command: "cargo test -p anvil-store".to_owned(),
+                    exit_code: if i % 2 == 0 { 0 } else { 1 },
+                    passed: i % 2 == 0,
+                    duration_ms: i * 41 + 7,
+                    stdout_sha256: sha256_hex(format!("o-{i}").as_bytes()),
+                    stderr_sha256: sha256_hex(format!("e-{i}").as_bytes()),
+                    working_dir_rel: None,
+                    now: t0.checked_add_secs(30 + i64::try_from(i).unwrap()).unwrap(),
+                })
+                .unwrap();
+        }
+        let md_v2 = sample_prd_markdown(
+            "Backup PRD v2",
+            &[("R001", "Req one updated"), ("R003", "Req three")],
+        );
+        fs::write(&prd_file, &md_v2).unwrap();
+        let parsed_v2 = parse_prd(&md_v2).unwrap();
+        store
+            .sync_prd_from_file(
+                prd_id.clone(),
+                &prd_file,
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
+                actor("human:lead"),
+                t0.checked_add_secs(120).unwrap(),
+            )
+            .unwrap();
+
+        let live_snapshot = store.canonical_snapshot().unwrap();
+        let backup_report = store
+            .create_online_snapshot_backup(&backup_dir, t0.checked_add_secs(130).unwrap())
+            .unwrap();
+
+        assert_eq!(
+            backup_report.manifest.state_sha256,
+            live_snapshot.state_sha256
+        );
+        assert_eq!(
+            backup_report.manifest.last_event_seq,
+            live_snapshot.document.status.last_event_seq
+        );
+        assert_eq!(
+            backup_report.manifest.last_event_id,
+            live_snapshot.document.status.last_event_id
+        );
+        assert!(!backup_dir.join("snapshot.db-wal").exists());
+        assert!(!backup_dir.join("snapshot.db-shm").exists());
+
+        // Repeated read-only verification succeeds and never mutates `snapshot.db` bytes/hash.
+        let v1 = verify_snapshot_backup(&backup_dir).unwrap();
+        let v2 = verify_snapshot_backup(&backup_dir).unwrap();
+        assert_eq!(v1, backup_report.manifest);
+        assert_eq!(v2, backup_report.manifest);
+
+        // Manifest enforces `#[serde(deny_unknown_fields)]`.
+        let mut bad_manifest = serde_json::to_value(&v1).unwrap();
+        bad_manifest
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_field".to_owned(), serde_json::json!(true));
+        assert!(serde_json::from_value::<SnapshotBackupManifest>(bad_manifest).is_err());
+
+        // Replay restore recovers an identical canonical database state across all 15 tables!
+        let (restored_store, restore_report) =
+            restore_from_snapshot_backup(&backup_dir, &restored_dir).unwrap();
+        assert!(restore_report.matched_backup_db_snapshot);
+        assert_eq!(restore_report.state_sha256, live_snapshot.state_sha256);
+        assert_eq!(
+            restore_report.events_replayed,
+            live_snapshot.document.status.last_event_seq
+        );
+
+        let restored_snapshot = restored_store.canonical_snapshot().unwrap();
+        assert_eq!(restored_snapshot.state_sha256, live_snapshot.state_sha256);
+        assert_eq!(restored_snapshot.document, live_snapshot.document);
+        assert_eq!(
+            restored_store.list_all_evidence_attempts().unwrap().len(),
+            55
+        );
+        assert_eq!(
+            restored_store.get_prd_lineage(&prd_id).unwrap(),
+            store.get_prd_lineage(&prd_id).unwrap()
+        );
+        restored_store.verify_head_parity().unwrap();
+
+        // Restored store is immediately usable for live WAL writes!
+        restored_store
+            .record_progress(RecordProgressInput {
+                claim_id,
+                task_id,
+                actor: worker,
+                phase: "post-restore".to_owned(),
+                summary: "Continuing work cleanly after restore".to_owned(),
+                files_touched: vec!["src/backup.rs".to_owned()],
+                now: t0.checked_add_secs(140).unwrap(),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn online_snapshot_and_replay_restore_is_consistent_under_active_wal_traffic() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("wal-live");
+        let t0 = ts("2026-12-08T12:00:00Z");
+
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("wal-backup-proj").unwrap(),
+            "Active WAL Traffic Backup",
+            actor("human:lead"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        let md = sample_prd_markdown("WAL Traffic PRD", &[("R001", "Survive live WAL backups")]);
+        let (prd_id, _) = create_approved_prd_via_file(
+            &store,
+            &dir.path().join("wal-prd.md"),
+            "PRD-WAL",
+            &md,
+            t0.checked_add_secs(5).unwrap(),
+        );
+        let task_id = create_ready_task(
+            &store,
+            &prd_id,
+            "T001",
+            "src/wal.rs",
+            t0.checked_add_secs(10).unwrap(),
+        );
+        let claim_id = ClaimId::new("CLM-WAL-1").unwrap();
+        let worker = actor("agent:wal-worker");
+        store
+            .claim_task(ClaimTaskInput {
+                task_id: task_id.clone(),
+                claim_id: claim_id.clone(),
+                holder: worker.clone(),
+                lease_ttl_secs: 3600,
+                max_claim_age_secs: 7200,
+                now: t0.checked_add_secs(20).unwrap(),
+            })
+            .unwrap();
+
+        // Spawn 3 concurrent writer threads generating sustained WAL commits while taking
+        // 4 overlapping warm online backups in parallel!
+        let barrier = Arc::new(Barrier::new(4));
+        let mut writer_handles = Vec::new();
+        for writer_idx in 0..3usize {
+            let sd = state_dir.clone();
+            let tid = task_id.clone();
+            let cid = claim_id.clone();
+            let w = worker.clone();
+            let gate = Arc::clone(&barrier);
+            writer_handles.push(thread::spawn(move || {
+                let s = Store::open(&sd).unwrap();
+                gate.wait();
+                for step in 0..15u64 {
+                    let offset = 30
+                        + i64::try_from(writer_idx).unwrap() * 100
+                        + i64::try_from(step).unwrap();
+                    s.record_evidence_attempt(RecordEvidenceAttemptInput {
+                        attempt_id: ProofId::new(format!("PRF-wal-w{writer_idx}-s{step:02}"))
+                            .unwrap(),
+                        task_id: tid.clone(),
+                        claim_id: cid.clone(),
+                        actor: w.clone(),
+                        command: "cargo test -p anvil-store".to_owned(),
+                        exit_code: if step % 2 == 0 { 0 } else { 1 },
+                        passed: step % 2 == 0,
+                        duration_ms: step * 17 + u64::try_from(writer_idx).unwrap(),
+                        stdout_sha256: sha256_hex(format!("w{writer_idx}-s{step}").as_bytes()),
+                        stderr_sha256: sha256_hex(b""),
+                        working_dir_rel: None,
+                        now: t0.checked_add_secs(offset).unwrap(),
+                    })
+                    .unwrap();
+                }
+            }));
+        }
+
+        barrier.wait();
+        let mut backup_dirs = Vec::new();
+        for snap_idx in 0..4usize {
+            let bdir = dir.path().join(format!("wal-backup-{snap_idx}"));
+            let report = store
+                .create_online_snapshot_backup(
+                    &bdir,
+                    t0.checked_add_secs(500 + i64::try_from(snap_idx).unwrap())
+                        .unwrap(),
+                )
+                .unwrap();
+            assert!(report.manifest.last_event_seq >= 8);
+            backup_dirs.push((bdir, report.manifest));
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        for h in writer_handles {
+            h.join().unwrap();
+        }
+
+        // Every single warm backup captured mid-traffic verifies and replay-restores identically!
+        for (idx, (bdir, manifest)) in backup_dirs.iter().enumerate() {
+            let verified = verify_snapshot_backup(bdir).unwrap();
+            assert_eq!(verified, *manifest);
+
+            let restore_dir = dir.path().join(format!("wal-restored-{idx}"));
+            let (restored, restore_report) =
+                restore_from_snapshot_backup(bdir, &restore_dir).unwrap();
+            assert!(restore_report.matched_backup_db_snapshot);
+            assert_eq!(restore_report.state_sha256, manifest.state_sha256);
+            assert_eq!(restore_report.events_replayed, manifest.last_event_seq);
+            assert_eq!(
+                restored.canonical_snapshot().unwrap().state_sha256,
+                manifest.state_sha256
+            );
+            restored.verify_head_parity().unwrap();
+        }
+
+        // Live store retained all 45 concurrent attempts and replays identically.
+        assert_eq!(store.list_all_evidence_attempts().unwrap().len(), 45);
+        let final_live_sha = store.canonical_snapshot().unwrap().state_sha256;
+        let (_replayed, replay_report) = Store::replay_from_empty(&state_dir).unwrap();
+        assert_eq!(replay_report.state_sha256, final_live_sha);
+    }
+
+    #[test]
+    fn backup_verify_and_restore_fail_closed_on_tampering_sidecars_symlinks_and_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("live");
+        let backup_dir = dir.path().join("backup");
+        let t0 = ts("2026-12-08T13:00:00Z");
+
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("tamper-proj").unwrap(),
+            "Tamper Guard",
+            actor("human:lead"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        store
+            .create_prd(
+                PrdId::new("PRD-1").unwrap(),
+                "PRD 1",
+                sha256_hex(b"prd1"),
+                actor("human:lead"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+
+        let report = store
+            .create_online_snapshot_backup(&backup_dir, t0.checked_add_secs(2).unwrap())
+            .unwrap();
+
+        // 1. Re-backing up into an already-occupied directory fails closed with AlreadyExists
+        assert!(matches!(
+            store.create_online_snapshot_backup(&backup_dir, t0.checked_add_secs(3).unwrap()),
+            Err(StoreError::AlreadyExists {
+                kind: "SnapshotBackup",
+                ..
+            })
+        ));
+
+        // 2. Restoring into an already-initialized target directory fails closed with AlreadyInitialized
+        assert!(matches!(
+            restore_from_snapshot_backup(&backup_dir, &state_dir),
+            Err(StoreError::AlreadyInitialized(_))
+        ));
+
+        // 3. Stray `-wal` sidecar inside backup directory fails verification
+        let stray_wal = backup_dir.join("snapshot.db-wal");
+        fs::write(&stray_wal, b"stray-wal").unwrap();
+        assert!(verify_snapshot_backup(&backup_dir).is_err());
+        fs::remove_file(&stray_wal).unwrap();
+        assert_eq!(
+            verify_snapshot_backup(&backup_dir).unwrap(),
+            report.manifest
+        );
+
+        // 4. Tampered `events.jsonl` fails verification & restore without initializing target dir
+        let tampered_events_dir = dir.path().join("backup-bad-events");
+        copy_backup_dir(&backup_dir, &tampered_events_dir);
+        let mut ev_bytes = fs::read(tampered_events_dir.join(SNAPSHOT_EVENTS_FILENAME)).unwrap();
+        ev_bytes.push(b' ');
+        fs::write(tampered_events_dir.join(SNAPSHOT_EVENTS_FILENAME), ev_bytes).unwrap();
+        assert!(verify_snapshot_backup(&tampered_events_dir).is_err());
+        let clean_target = dir.path().join("untouched-target");
+        assert!(restore_from_snapshot_backup(&tampered_events_dir, &clean_target).is_err());
+        assert!(!clean_target.join("state.db").exists());
+
+        // 5. Tampered `snapshot.db` fails verification
+        let tampered_db_dir = dir.path().join("backup-bad-db");
+        copy_backup_dir(&backup_dir, &tampered_db_dir);
+        let mut db_bytes = fs::read(tampered_db_dir.join(SNAPSHOT_DB_FILENAME)).unwrap();
+        db_bytes[0] ^= 0xff;
+        fs::write(tampered_db_dir.join(SNAPSHOT_DB_FILENAME), db_bytes).unwrap();
+        assert!(verify_snapshot_backup(&tampered_db_dir).is_err());
+
+        // 6. Tampered `snapshot_manifest.json` (wrong state_sha256) fails verification
+        let tampered_manifest_dir = dir.path().join("backup-bad-manifest");
+        copy_backup_dir(&backup_dir, &tampered_manifest_dir);
+        let mut bad_m = report.manifest.clone();
+        bad_m.state_sha256 = sha256_hex(b"forged-state");
+        fs::write(
+            tampered_manifest_dir.join(SNAPSHOT_MANIFEST_FILENAME),
+            serde_json::to_vec(&bad_m).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_snapshot_backup(&tampered_manifest_dir).is_err());
+
+        // 7. Symlinked backup directory fails closed on Unix
+        #[cfg(unix)]
+        {
+            let sym_backup = dir.path().join("symlink-backup");
+            std::os::unix::fs::symlink(&backup_dir, &sym_backup).unwrap();
+            assert!(verify_snapshot_backup(&sym_backup).is_err());
+            assert!(
+                restore_from_snapshot_backup(&sym_backup, dir.path().join("sym-restore")).is_err()
+            );
+        }
+    }
+
+    fn copy_backup_dir(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for name in [
+            SNAPSHOT_DB_FILENAME,
+            SNAPSHOT_EVENTS_FILENAME,
+            SNAPSHOT_MANIFEST_FILENAME,
+        ] {
+            fs::copy(src.join(name), dst.join(name)).unwrap();
+        }
+    }
+}

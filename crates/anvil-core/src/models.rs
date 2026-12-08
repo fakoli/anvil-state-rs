@@ -708,6 +708,11 @@ pub enum EventPayload {
     ProjectInitialized(ProjectInitializedData),
     /// PRD registered in `draft` state.
     PrdCreated(PrdCreatedData),
+    /// PRD parsed at revision `1` with pre-computed material digest and requirements (`R011`, `R012`).
+    PrdParsed(PrdParsedData),
+    /// PRD revised non-destructively (bumps revision, demotes approval to `draft`, supersedes
+    /// changed/removed requirements without deleting historical rows or revoking active claims).
+    PrdRevised(PrdRevisedData),
     /// PRD status updated.
     PrdStatusChanged(PrdStatusChangedData),
     /// Task drafted under an owning PRD.
@@ -724,6 +729,8 @@ pub enum EventPayload {
     ClaimReleased(ClaimReleasedData),
     /// Expired or over-age claim reaped and returned to `ready`.
     ClaimReaped(ClaimReapedData),
+    /// Lossless evidence capture attempt recorded (passing or failing, exact duration, zero cap).
+    EvidenceAttemptRecorded(EvidenceAttemptRecordedData),
     /// Task completion evidence submitted (`in_progress -> needs_review`).
     EvidenceSubmitted(EvidenceSubmittedData),
     /// Independent `anvil-rs verify` countersigned proof recorded.
@@ -741,6 +748,8 @@ impl EventPayload {
         match self {
             Self::ProjectInitialized(_) => "project_initialized",
             Self::PrdCreated(_) => "prd_created",
+            Self::PrdParsed(_) => "prd_parsed",
+            Self::PrdRevised(_) => "prd_revised",
             Self::PrdStatusChanged(_) => "prd_status_changed",
             Self::TaskCreated(_) => "task_created",
             Self::TaskStatusChanged(_) => "task_status_changed",
@@ -749,6 +758,7 @@ impl EventPayload {
             Self::ClaimRenewed(_) => "claim_renewed",
             Self::ClaimReleased(_) => "claim_released",
             Self::ClaimReaped(_) => "claim_reaped",
+            Self::EvidenceAttemptRecorded(_) => "evidence_attempt_recorded",
             Self::EvidenceSubmitted(_) => "evidence_submitted",
             Self::VerificationRecorded(_) => "verification_recorded",
             Self::TaskReviewed(_) => "task_reviewed",
@@ -779,6 +789,80 @@ pub struct PrdCreatedData {
     pub title: String,
     /// SHA-256 hex digest of PRD source content.
     pub content_sha256: String,
+}
+
+/// Requirement snapshot persisted inside `prd_parsed` and `prd_revised` event payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdRequirementRecord {
+    /// Canonical requirement identifier (for example, `"R001"`).
+    pub requirement_id: String,
+    /// Requirement statement captured at this PRD revision.
+    pub text: String,
+}
+
+/// Payload for `prd_parsed` (revision `1` registration with pre-computed material digest and requirements).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdParsedData {
+    /// Unique PRD identifier.
+    pub prd_id: PrdId,
+    /// PRD title.
+    pub title: String,
+    /// Lowercase hex SHA-256 digest of exact PRD source bytes.
+    pub source_sha256: String,
+    /// Title-invariant lowercase hex SHA-256 digest of material PRD content (`R012`).
+    pub material_sha256: String,
+    /// Initial requirement records declared at revision `1`.
+    #[serde(default)]
+    pub requirements: Vec<PrdRequirementRecord>,
+}
+
+/// Payload for `prd_revised` (non-destructive revision bump, draft demotion, and requirement supersession).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdRevisedData {
+    /// Target PRD identifier.
+    pub prd_id: PrdId,
+    /// Updated PRD title.
+    pub title: String,
+    /// Monotonic revision number (`previous_revision + 1`, `>= 2`).
+    pub revision: u64,
+    /// Lowercase hex SHA-256 digest of revised PRD source bytes.
+    pub source_sha256: String,
+    /// Title-invariant lowercase hex SHA-256 digest of revised material PRD content (`R012`).
+    pub material_sha256: String,
+    /// Complete active requirement set declared at this revision.
+    #[serde(default)]
+    pub requirements: Vec<PrdRequirementRecord>,
+}
+
+/// Payload for `evidence_attempt_recorded` (lossless retention of unbounded passing and failing
+/// evidence capture attempts with exact durations).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceAttemptRecordedData {
+    /// Unique capture attempt proof identifier (`PRF-...`).
+    pub attempt_id: ProofId,
+    /// Target task identifier.
+    pub task_id: TaskId,
+    /// Active claim identifier bound to the attempt.
+    pub claim_id: ClaimId,
+    /// Literal command executed.
+    pub command: String,
+    /// Observed process exit code (`0` on pass, non-zero or `-1` on failure/timeout).
+    pub exit_code: i32,
+    /// Whether this capture attempt passed.
+    pub passed: bool,
+    /// Exact wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+    /// Lowercase hex SHA-256 digest of stdout.
+    pub stdout_sha256: String,
+    /// Lowercase hex SHA-256 digest of stderr.
+    pub stderr_sha256: String,
+    /// Optional repository-relative working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir_rel: Option<String>,
 }
 
 /// Payload for `prd_status_changed`.
