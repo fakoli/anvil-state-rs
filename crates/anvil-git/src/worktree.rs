@@ -14,12 +14,13 @@
 //!   `linked_harness`, active-claim, locked, and unreadable worktrees are never removed.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -50,6 +51,39 @@ pub const MAX_SLUG_BYTES: usize = 40;
 const MAX_CONFIRMATION_REASON_BYTES: usize = 512;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+#[cfg(unix)]
+const PGID_REAP_GRACE: Duration = Duration::from_millis(250);
+
+/// Complete set of redirecting/config-injection `GIT_*` environment variables scrubbed
+/// before invoking any mutating `git` subprocess (mirrors `anvil-core` `GIT_REDIRECTING_ENV`).
+const GIT_SCRUBBED_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_QUARANTINE_PATH",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_EXEC_PATH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_TEMPLATE_DIR",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "GIT_PAGER",
+    "GIT_DIFF_OPTS",
+];
 
 /// Subprocess execution configuration for timeout-wrapped `git` worktree mutations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,7 +530,11 @@ pub fn plan_claim_isolation(
         .canonical_repo_root()
         .join(ANVIL_WORKTREES_DIRNAME)
         .join(format_worktree_dir_name(&input.task_id));
-    let worktree_target = input.custom_worktree_path.clone().unwrap_or(default_target);
+    let worktree_target = anchor_worktree_target_path(
+        input.custom_worktree_path.as_deref(),
+        repo.canonical_repo_root(),
+        default_target,
+    )?;
     let agent_branch = format_agent_branch_name(&input.task_id, &input.task_title);
 
     match input.mode {
@@ -645,21 +683,25 @@ pub fn prepare_claim_worktree(
                 GitError::InvalidInput("missing branch name for worktree creation".to_owned())
             })?;
             validate_branch_for_creation(repo, &branch)?;
-            validate_target_path_for_creation(
+            let resolved_target = validate_target_path_for_creation(
                 &plan.target_path,
                 repo.canonical_repo_root(),
                 repo.git_dir(),
                 repo.git_common_dir(),
             )?;
-            ensure_worktree_parent_dir(&plan.target_path, repo.canonical_repo_root())?;
+            ensure_worktree_parent_dir(
+                &resolved_target,
+                repo.canonical_repo_root(),
+                repo.git_dir(),
+                repo.git_common_dir(),
+            )?;
 
-            let target_str = plan
-                .target_path
+            let target_str = resolved_target
                 .to_str()
                 .ok_or_else(|| {
                     GitError::InvalidInput(format!(
                         "worktree path is not valid UTF-8: {}",
-                        plan.target_path.display()
+                        resolved_target.display()
                     ))
                 })?
                 .to_owned();
@@ -675,10 +717,10 @@ pub fn prepare_claim_worktree(
             ];
             run_git_with_timeout(repo.canonical_repo_root(), &args, &request.git_config)?;
 
-            let created_repo = GitRepo::discover(&plan.target_path)?;
+            let created_repo = GitRepo::discover(&resolved_target)?;
             write_anvil_managed_marker(created_repo.git_dir())?;
             // Re-open to verify marker classification and shared canonical repository identity.
-            let verified_repo = GitRepo::discover(&plan.target_path)?;
+            let verified_repo = GitRepo::discover(&resolved_target)?;
             if verified_repo.worktree_kind() != WorktreeKind::AnvilManaged {
                 return Err(GitError::InvalidInput(format!(
                     "newly created worktree {} did not classify as anvil_managed",
@@ -841,7 +883,14 @@ pub fn remove_orphan_worktree(
     }
 
     let statuses = inspect_orphan_worktrees(repo, active_worktree_paths, base_ref)?;
-    let target_canonical = fs::canonicalize(trimmed).ok();
+    let target_path = Path::new(trimmed);
+    let target_canonical = fs::canonicalize(target_path).ok().or_else(|| {
+        if !target_path.is_absolute() && !target_path.has_root() {
+            fs::canonicalize(repo.canonical_repo_root().join(target_path)).ok()
+        } else {
+            None
+        }
+    });
     let status = statuses
         .into_iter()
         .find(|s| {
@@ -1026,12 +1075,69 @@ fn validate_branch_for_creation(repo: &GitRepo, branch: &str) -> Result<(), GitE
     Ok(())
 }
 
+fn anchor_worktree_target_path(
+    custom_worktree_path: Option<&Path>,
+    canonical_repo_root: &Path,
+    default_target: PathBuf,
+) -> Result<PathBuf, GitError> {
+    let Some(custom) = custom_worktree_path else {
+        return Ok(default_target);
+    };
+    if custom.as_os_str().is_empty() {
+        return Err(GitError::InvalidInput(
+            "worktree target path cannot be empty".to_owned(),
+        ));
+    }
+    if custom.to_string_lossy().chars().any(|c| c.is_control()) {
+        return Err(GitError::InvalidInput(
+            "worktree target path cannot contain control characters".to_owned(),
+        ));
+    }
+    if custom
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(GitError::InvalidInput(
+            "worktree target path cannot contain '..' traversal segments".to_owned(),
+        ));
+    }
+
+    let anchored = if custom.is_absolute() {
+        normalize_cur_dir_components(custom)
+    } else if custom.has_root() {
+        return Err(GitError::InvalidInput(format!(
+            "worktree target path must be relative to repository root or fully absolute: {}",
+            custom.display()
+        )));
+    } else {
+        let mut base = canonical_repo_root.to_path_buf();
+        for comp in custom.components() {
+            if !matches!(comp, Component::CurDir) {
+                base.push(comp.as_os_str());
+            }
+        }
+        base
+    };
+
+    Ok(anchored)
+}
+
+fn normalize_cur_dir_components(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if !matches!(comp, Component::CurDir) {
+            out.push(comp.as_os_str());
+        }
+    }
+    out
+}
+
 fn validate_target_path_for_creation(
     target_path: &Path,
     canonical_repo_root: &Path,
     git_dir: &Path,
     git_common_dir: &Path,
-) -> Result<(), GitError> {
+) -> Result<PathBuf, GitError> {
     if target_path.as_os_str().is_empty() {
         return Err(GitError::InvalidInput(
             "worktree target path cannot be empty".to_owned(),
@@ -1046,36 +1152,148 @@ fn validate_target_path_for_creation(
             "worktree target path cannot contain control characters".to_owned(),
         ));
     }
+    if !target_path.is_absolute() {
+        return Err(GitError::InvalidInput(format!(
+            "worktree target path must be absolute: {}",
+            target_path.display()
+        )));
+    }
     if target_path
         .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
+        .any(|c| matches!(c, Component::ParentDir))
     {
         return Err(GitError::InvalidInput(
             "worktree target path cannot contain '..' traversal segments".to_owned(),
         ));
     }
-    if target_path == canonical_repo_root {
-        return Err(GitError::WorktreeAlreadyExists {
-            path: target_path.to_path_buf(),
-        });
+
+    let normalized = normalize_cur_dir_components(target_path);
+    if normalized == canonical_repo_root {
+        return Err(GitError::WorktreeAlreadyExists { path: normalized });
     }
-    if target_path.starts_with(git_dir) || target_path.starts_with(git_common_dir) {
+    if normalized.starts_with(git_dir) || normalized.starts_with(git_common_dir) {
         return Err(GitError::InvalidInput(format!(
             "refusing worktree target inside git metadata directory: {}",
-            target_path.display()
+            normalized.display()
         )));
     }
-    if fs::symlink_metadata(target_path).is_ok() {
+    if fs::symlink_metadata(&normalized).is_ok() {
+        return Err(GitError::WorktreeAlreadyExists { path: normalized });
+    }
+    if normalized.parent().is_none() {
+        return Err(GitError::InvalidInput(format!(
+            "worktree target has no parent directory: {}",
+            normalized.display()
+        )));
+    }
+
+    // Walk up to the nearest existing ancestor while collecting missing tail segments.
+    // Using `symlink_metadata` catches dangling symlinks and non-directory files before
+    // any parent directories are created.
+    let mut cursor = normalized.as_path();
+    let mut missing_tail: Vec<OsString> = Vec::new();
+    let (nearest_existing, nearest_meta) = loop {
+        match fs::symlink_metadata(cursor) {
+            Ok(meta) => break (cursor.to_path_buf(), meta),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name() else {
+                    return Err(GitError::InvalidInput(format!(
+                        "worktree target has no existing ancestor directory: {}",
+                        normalized.display()
+                    )));
+                };
+                missing_tail.push(name.to_os_string());
+                let Some(parent) = cursor.parent() else {
+                    return Err(GitError::InvalidInput(format!(
+                        "worktree target has no existing ancestor directory: {}",
+                        normalized.display()
+                    )));
+                };
+                cursor = parent;
+            }
+            Err(err) => {
+                return Err(GitError::InvalidInput(format!(
+                    "cannot inspect worktree ancestor {}: {err}",
+                    cursor.display()
+                )));
+            }
+        }
+    };
+
+    if nearest_meta.file_type().is_symlink() || !nearest_meta.is_dir() {
+        return Err(GitError::InvalidInput(format!(
+            "refusing symlink or non-directory worktree ancestor: {}",
+            nearest_existing.display()
+        )));
+    }
+
+    // Reject any symlinked or non-directory component inside `canonical_repo_root`
+    // (including when reached via an external symlink to the repository root).
+    let mut prefix = PathBuf::new();
+    for comp in nearest_existing.components() {
+        let prev = prefix.clone();
+        prefix.push(comp.as_os_str());
+        if prev.as_os_str().is_empty() {
+            continue;
+        }
+        let parent_inside_repo = fs::canonicalize(&prev)
+            .is_ok_and(|canon_parent| canon_parent.starts_with(canonical_repo_root));
+        if parent_inside_repo {
+            match fs::symlink_metadata(&prefix) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err(GitError::InvalidInput(format!(
+                        "refusing symlink or non-directory worktree ancestor inside repository: {}",
+                        prefix.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    return Err(GitError::InvalidInput(format!(
+                        "cannot inspect repository worktree ancestor {}: {err}",
+                        prefix.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    // Canonicalize the nearest existing ancestor and re-attach missing tail segments
+    // so external symlink prefixes pointing into the repo or `.git` cannot bypass guards.
+    let mut resolved_target = fs::canonicalize(&nearest_existing).map_err(|err| {
+        GitError::InvalidInput(format!(
+            "cannot canonicalize worktree ancestor {}: {err}",
+            nearest_existing.display()
+        ))
+    })?;
+    for segment in missing_tail.iter().rev() {
+        resolved_target.push(segment);
+    }
+
+    if resolved_target == canonical_repo_root {
         return Err(GitError::WorktreeAlreadyExists {
-            path: target_path.to_path_buf(),
+            path: resolved_target,
         });
     }
-    Ok(())
+    if resolved_target.starts_with(git_dir) || resolved_target.starts_with(git_common_dir) {
+        return Err(GitError::InvalidInput(format!(
+            "refusing worktree target resolving inside git metadata directory: {}",
+            resolved_target.display()
+        )));
+    }
+    if fs::symlink_metadata(&resolved_target).is_ok() {
+        return Err(GitError::WorktreeAlreadyExists {
+            path: resolved_target,
+        });
+    }
+
+    Ok(resolved_target)
 }
 
 fn ensure_worktree_parent_dir(
     target_path: &Path,
     canonical_repo_root: &Path,
+    git_dir: &Path,
+    git_common_dir: &Path,
 ) -> Result<(), GitError> {
     let Some(parent) = target_path.parent() else {
         return Err(GitError::InvalidInput(format!(
@@ -1106,14 +1324,21 @@ fn ensure_worktree_parent_dir(
                 parent.display()
             )));
         }
-        return Ok(());
+    } else {
+        fs::create_dir_all(parent)?;
+        let meta = fs::symlink_metadata(parent)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(GitError::InvalidInput(format!(
+                "refusing symlink or non-directory worktree parent: {}",
+                parent.display()
+            )));
+        }
     }
-    fs::create_dir_all(parent)?;
-    let meta = fs::symlink_metadata(parent)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    let canonical_parent = fs::canonicalize(parent)?;
+    if canonical_parent.starts_with(git_dir) || canonical_parent.starts_with(git_common_dir) {
         return Err(GitError::InvalidInput(format!(
-            "refusing symlink or non-directory worktree parent: {}",
-            parent.display()
+            "refusing worktree parent resolving inside git metadata directory: {}",
+            canonical_parent.display()
         )));
     }
     Ok(())
@@ -1131,13 +1356,12 @@ fn write_anvil_managed_marker(git_dir: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
-fn run_git_with_timeout(
+fn build_git_command(
     repo_root: &Path,
     args: &[String],
     config: &GitCommandConfig,
-) -> Result<(Vec<u8>, Vec<u8>), GitError> {
-    config.validate()?;
-
+    env_keys: impl IntoIterator<Item = OsString>,
+) -> Command {
     let mut cmd = Command::new(&config.git_bin);
     cmd.arg("-C")
         .arg(repo_root)
@@ -1145,13 +1369,37 @@ fn run_git_with_timeout(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+        .env("GIT_TERMINAL_PROMPT", "0");
+
+    for var in GIT_SCRUBBED_ENV {
+        cmd.env_remove(var);
+    }
+    for key in env_keys {
+        if let Some(name) = key.to_str()
+            && (name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_"))
+        {
+            cmd.env_remove(&key);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    cmd
+}
+
+fn run_git_with_timeout(
+    repo_root: &Path,
+    args: &[String],
+    config: &GitCommandConfig,
+) -> Result<(Vec<u8>, Vec<u8>), GitError> {
+    config.validate()?;
+
+    let env_keys: Vec<OsString> = std::env::vars_os().map(|(k, _)| k).collect();
+    let mut cmd = build_git_command(repo_root, args, config, env_keys);
 
     let mut child = cmd.spawn().map_err(|err| GitError::GitCommandFailed {
         args: args.to_vec(),
@@ -1161,18 +1409,20 @@ fn run_git_with_timeout(
             config.git_bin.display()
         )),
     })?;
+    let pgid = child.id();
 
     let stdout_rx = spawn_bounded_reader(child.stdout.take(), MAX_GIT_OUTPUT_BYTES);
     let stderr_rx = spawn_bounded_reader(child.stderr.take(), MAX_GIT_OUTPUT_BYTES);
 
     let deadline = Instant::now() + Duration::from_secs(config.timeout_secs);
     let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None => {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
+                    terminate_process_tree(&mut child, pgid);
                     let _ = child.wait();
+                    wait_for_process_group_exit(pgid);
                     let _ = stdout_rx.recv_timeout(PIPE_DRAIN_GRACE);
                     let _ = stderr_rx.recv_timeout(PIPE_DRAIN_GRACE);
                     return Err(GitError::GitCommandTimedOut {
@@ -1180,7 +1430,14 @@ fn run_git_with_timeout(
                         timeout_secs: config.timeout_secs,
                     });
                 }
-                thread::sleep(POLL_INTERVAL);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(POLL_INTERVAL));
+            }
+            Err(err) => {
+                terminate_process_tree(&mut child, pgid);
+                let _ = child.wait();
+                wait_for_process_group_exit(pgid);
+                return Err(err.into());
             }
         }
     };
@@ -1199,6 +1456,92 @@ fn run_git_with_timeout(
     }
 
     Ok((stdout, stderr))
+}
+
+fn terminate_process_tree(child: &mut Child, pgid: u32) {
+    // Signal the entire process group BEFORE `child.wait()` reaps the leader so `pgid`
+    // is guaranteed unrecycled by the OS.
+    terminate_process_group(pgid);
+    let _ = child.kill();
+}
+
+#[cfg(unix)]
+fn resolve_kill_binary() -> &'static str {
+    if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else if Path::new("/usr/bin/kill").is_file() {
+        "/usr/bin/kill"
+    } else {
+        "kill"
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, signal: &str) -> Option<bool> {
+    // Never signal PGID 0 (caller's own process group) or PGID 1 (`-1` signals all user processes).
+    if pgid <= 1 || i32::try_from(pgid).is_err() {
+        return None;
+    }
+    let target = format!("-{pgid}");
+    let status = Command::new(resolve_kill_binary())
+        .args(["-s", signal, "--", &target])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    Some(status.success())
+}
+
+fn terminate_process_group(pgid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = signal_process_group(pgid, "KILL");
+    }
+    #[cfg(windows)]
+    {
+        if pgid != 0 {
+            let pid_str = pgid.to_string();
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid_str, "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pgid;
+    }
+}
+
+/// Poll read-only `kill -0` briefly after timeout termination so PID 1 / subreaper has time
+/// to reap `SIGKILL`'d zombie grandchildren before returning. Never sends extra kill signals.
+fn wait_for_process_group_exit(pgid: u32) {
+    #[cfg(unix)]
+    {
+        let Some(reap_deadline) = Instant::now().checked_add(PGID_REAP_GRACE) else {
+            return;
+        };
+        loop {
+            match signal_process_group(pgid, "0") {
+                Some(false) | None => break,
+                Some(true) => {
+                    if Instant::now() >= reap_deadline {
+                        break;
+                    }
+                    let remaining = reap_deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(remaining.min(POLL_INTERVAL));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+    }
 }
 
 fn spawn_bounded_reader<R: Read + Send + 'static>(
@@ -1225,4 +1568,62 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
         let _ = tx.send(out);
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktree_validate_target_path_rejects_relative_paths_directly() {
+        let root = std::env::temp_dir().join("anvil-unit-repo");
+        let git_dir = root.join(".git");
+        let err =
+            validate_target_path_for_creation(Path::new(".git/evil"), &root, &git_dir, &git_dir);
+        assert!(matches!(err, Err(GitError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn worktree_build_git_command_scrubs_all_redirecting_and_indexed_config_env() {
+        let cfg = GitCommandConfig::default();
+        let extra = vec![
+            OsString::from("GIT_CONFIG_KEY_0"),
+            OsString::from("GIT_CONFIG_VALUE_0"),
+            OsString::from("GIT_CONFIG_KEY_1"),
+            OsString::from("GIT_CONFIG_VALUE_1"),
+            OsString::from("PATH"),
+        ];
+        let repo_root = std::env::temp_dir().join("anvil-unit-repo");
+        let cmd = build_git_command(&repo_root, &["status".to_owned()], &cfg, extra);
+        let envs: std::collections::BTreeMap<&std::ffi::OsStr, Option<&std::ffi::OsStr>> =
+            cmd.get_envs().collect();
+
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_TERMINAL_PROMPT")),
+            Some(&Some(std::ffi::OsStr::new("0")))
+        );
+        for var in GIT_SCRUBBED_ENV {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(var)),
+                Some(&None),
+                "expected {var} to be explicitly scrubbed"
+            );
+        }
+        for indexed in [
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_1",
+            "GIT_CONFIG_VALUE_1",
+        ] {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(indexed)),
+                Some(&None),
+                "expected {indexed} to be explicitly scrubbed"
+            );
+        }
+        assert!(
+            !envs.contains_key(std::ffi::OsStr::new("PATH")),
+            "PATH should remain inherited, not scrubbed"
+        );
+    }
 }

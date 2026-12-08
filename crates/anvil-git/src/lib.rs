@@ -424,7 +424,21 @@ impl GitRepo {
             canonical_input
         };
 
-        let repo = gix::discover(&search_start).map_err(|err| GitError::NotARepository {
+        let mut perms = gix::open::Permissions::isolated();
+        // Preserve user global ignore/attribute files while strictly denying all
+        // `GIT_*` redirecting and config-injection environment overrides.
+        perms.config.user = true;
+        perms.config.git = true;
+        perms.attributes.git = true;
+        perms.env.home = gix::sec::Permission::Allow;
+        perms.env.xdg_config_home = gix::sec::Permission::Allow;
+        let open_opts = gix::open::Options::isolated().permissions(perms);
+        let repo = gix::discover_opts(
+            &search_start,
+            gix::discover::upwards::Options::default(),
+            open_opts,
+        )
+        .map_err(|err| GitError::NotARepository {
             path: raw.to_path_buf(),
             reason: redact_text(&err.to_string()),
         })?;

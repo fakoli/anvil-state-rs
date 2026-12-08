@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anvil_core::{ActorId, TaskId, WorktreeKind};
 use anvil_git::{
@@ -807,4 +807,466 @@ fn worktree_timeout_wrapper_symlink_guards_and_serde_contracts_fail_closed() {
     let mc_val = serde_json::to_value(&mc).unwrap();
     let mc_rt: MergeCheckReport = serde_json::from_value(mc_val).unwrap();
     assert_eq!(mc_rt, mc);
+}
+
+#[test]
+fn worktree_relative_custom_path_anchors_to_repo_root_and_rejects_git_metadata_bypasses() {
+    let root = tempfile::tempdir().unwrap();
+    let repo_dir = root.path().join("rel-repo");
+    let _c1 = init_repo(&repo_dir);
+    let nested_dir = repo_dir.join("src/nested");
+    fs::create_dir_all(&nested_dir).unwrap();
+
+    let primary = GitRepo::discover(&repo_dir).unwrap();
+    let nested_repo = GitRepo::discover(&nested_dir).unwrap();
+
+    // 1. Relative `custom_worktree_path` from a nested subdir (and unrelated process CWD)
+    //    MUST anchor to `canonical_repo_root`, never process CWD or the nested subdir.
+    let rel_input = ClaimIsolationInput {
+        task_id: tid("T401"),
+        task_title: "Relative path from nested dir".to_owned(),
+        mode: ClaimIsolationMode::Worktree,
+        active_claims_in_repo: 0,
+        custom_worktree_path: Some(PathBuf::from(".worktrees/rel-nested")),
+    };
+    let plan = plan_claim_isolation(&nested_repo, &rel_input).unwrap();
+    assert!(
+        plan.target_path.is_absolute(),
+        "planned target path must always be absolute, got {}",
+        plan.target_path.display()
+    );
+    assert_eq!(
+        plan.target_path,
+        primary.canonical_repo_root().join(".worktrees/rel-nested")
+    );
+
+    let prepared =
+        prepare_claim_worktree(&nested_repo, &ClaimWorktreeRequest::new(rel_input)).unwrap();
+    assert!(prepared.created);
+    assert_eq!(prepared.worktree_kind, WorktreeKind::AnvilManaged);
+    assert_eq!(
+        prepared.worktree_root,
+        primary.canonical_repo_root().join(".worktrees/rel-nested")
+    );
+    assert!(
+        !nested_dir.join(".worktrees").exists(),
+        "relative custom path must not create .worktrees inside nested subdirectory"
+    );
+    let created_wt_repo = GitRepo::discover(&prepared.worktree_root).unwrap();
+    assert_eq!(created_wt_repo.worktree_kind(), WorktreeKind::AnvilManaged);
+    assert!(
+        created_wt_repo
+            .git_dir()
+            .join(ANVIL_MANAGED_WORKTREE_MARKER)
+            .is_file()
+    );
+
+    // 2. Relative `./.worktrees/...` from inside a linked Anvil worktree also anchors to
+    //    `canonical_repo_root` (creating a sibling, never nested inside the linked worktree).
+    let sibling = prepare_claim_worktree(
+        &created_wt_repo,
+        &ClaimWorktreeRequest::new(ClaimIsolationInput {
+            task_id: tid("T402"),
+            task_title: "Relative path from linked wt".to_owned(),
+            mode: ClaimIsolationMode::Auto,
+            active_claims_in_repo: 1,
+            custom_worktree_path: Some(PathBuf::from("./.worktrees/rel-from-linked")),
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        sibling.worktree_root,
+        primary
+            .canonical_repo_root()
+            .join(".worktrees/rel-from-linked")
+    );
+    assert!(!sibling.worktree_root.starts_with(&prepared.worktree_root));
+
+    // 3. Relative `.git/...` metadata paths, empty paths, and `.` MUST fail closed without
+    //    touching `.git/` or leaking any `agent/...` branch.
+    for (idx, bad_rel) in [".git/evil", ".git/sub/evil", "./.git/evil", ""]
+        .into_iter()
+        .enumerate()
+    {
+        let task_id = format!("T41{idx}");
+        let err = prepare_claim_worktree(
+            &nested_repo,
+            &ClaimWorktreeRequest::new(ClaimIsolationInput {
+                task_id: tid(&task_id),
+                task_title: "Relative git bypass".to_owned(),
+                mode: ClaimIsolationMode::Worktree,
+                active_claims_in_repo: 0,
+                custom_worktree_path: Some(PathBuf::from(bad_rel)),
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GitError::InvalidInput(_)),
+            "expected InvalidInput for relative {bad_rel:?}, got {err:?}"
+        );
+        let branch_ref = format!("refs/heads/agent/t41{idx}-relative-git-bypass");
+        assert!(
+            primary.rev_parse(&branch_ref).is_err(),
+            "rejected relative target must not leak branch {branch_ref}"
+        );
+    }
+    assert!(!primary.git_dir().join("evil").exists());
+    assert!(!primary.git_dir().join("sub").exists());
+
+    // Relative `.git/...` from a linked worktree is caught via `git_common_dir` too.
+    let err_from_linked = prepare_claim_worktree(
+        &created_wt_repo,
+        &ClaimWorktreeRequest::new(ClaimIsolationInput {
+            task_id: tid("T418"),
+            task_title: "Linked relative git bypass".to_owned(),
+            mode: ClaimIsolationMode::Worktree,
+            active_claims_in_repo: 1,
+            custom_worktree_path: Some(PathBuf::from(".git/from-linked")),
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(err_from_linked, GitError::InvalidInput(_)));
+    assert!(!primary.git_dir().join("from-linked").exists());
+
+    // Relative `.` anchors to `canonical_repo_root` and fails closed with `WorktreeAlreadyExists`.
+    let err_dot = prepare_claim_worktree(
+        &primary,
+        &ClaimWorktreeRequest::new(ClaimIsolationInput {
+            task_id: tid("T419"),
+            task_title: "Dot path".to_owned(),
+            mode: ClaimIsolationMode::Worktree,
+            active_claims_in_repo: 0,
+            custom_worktree_path: Some(PathBuf::from(".")),
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(err_dot, GitError::WorktreeAlreadyExists { .. }));
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_external_symlink_ancestors_cannot_bypass_git_metadata_or_repo_guards() {
+    let root = tempfile::tempdir().unwrap();
+    let repo_dir = root.path().join("sym-guard-repo");
+    let _c1 = init_repo(&repo_dir);
+    let primary = GitRepo::discover(&repo_dir).unwrap();
+
+    // Ensure `.git/hooks` exists as an existing directory inside `.git`
+    let git_hooks = primary.git_dir().join("hooks");
+    fs::create_dir_all(&git_hooks).unwrap();
+
+    let ext_git_link = root.path().join("ext-link-to-git");
+    std::os::unix::fs::symlink(primary.git_dir(), &ext_git_link).unwrap();
+
+    let ext_repo_link = root.path().join("ext-link-to-repo");
+    std::os::unix::fs::symlink(primary.canonical_repo_root(), &ext_repo_link).unwrap();
+
+    let ext_outside_real = root.path().join("ext-outside-real");
+    fs::create_dir_all(&ext_outside_real).unwrap();
+    let ext_outside_link = root.path().join("ext-outside-link");
+    std::os::unix::fs::symlink(&ext_outside_real, &ext_outside_link).unwrap();
+
+    let dangling_link = root.path().join("dangling-link");
+    std::os::unix::fs::symlink(root.path().join("never-existed"), &dangling_link).unwrap();
+
+    let cases: [(&str, PathBuf); 5] = [
+        ("T501", ext_git_link.join("sub/wt-evil")),
+        ("T502", ext_git_link.join("hooks/sub/wt-evil")),
+        ("T503", ext_repo_link.join(".git/sub/wt-evil")),
+        ("T504", ext_outside_link.join("sub/wt-evil")),
+        ("T505", dangling_link.join("sub/wt-evil")),
+    ];
+
+    for (task_id, bad_target) in cases {
+        let err = prepare_claim_worktree(
+            &primary,
+            &ClaimWorktreeRequest::new(ClaimIsolationInput {
+                task_id: tid(task_id),
+                task_title: "External symlink bypass".to_owned(),
+                mode: ClaimIsolationMode::Worktree,
+                active_claims_in_repo: 0,
+                custom_worktree_path: Some(bad_target.clone()),
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GitError::InvalidInput(_)),
+            "expected InvalidInput for {}, got {err:?}",
+            bad_target.display()
+        );
+    }
+
+    assert!(
+        !primary.git_dir().join("sub").exists(),
+        "external symlink to .git must never allow create_dir_all inside .git"
+    );
+    assert!(
+        !git_hooks.join("sub").exists(),
+        "external symlink to .git/hooks must never allow create_dir_all inside .git/hooks"
+    );
+    assert!(
+        !ext_outside_real.join("sub").exists(),
+        "external symlink ancestor must never allow create_dir_all through symlink"
+    );
+
+    // Repo-internal `.worktrees` symlink with an ALREADY-EXISTING child directory inside the
+    // symlink target must still be refused whether reached directly or via `ext_repo_link`.
+    let outside_with_sub = root.path().join("outside-with-sub");
+    fs::create_dir_all(outside_with_sub.join("existing-sub")).unwrap();
+    std::os::unix::fs::symlink(&outside_with_sub, repo_dir.join(".worktrees")).unwrap();
+
+    for (task_id, bad_target) in [
+        ("T506", repo_dir.join(".worktrees/existing-sub/wt-evil")),
+        (
+            "T507",
+            ext_repo_link.join(".worktrees/existing-sub/wt-evil"),
+        ),
+    ] {
+        let err = prepare_claim_worktree(
+            &primary,
+            &ClaimWorktreeRequest::new(ClaimIsolationInput {
+                task_id: tid(task_id),
+                task_title: "Repo symlink existing child".to_owned(),
+                mode: ClaimIsolationMode::Worktree,
+                active_claims_in_repo: 0,
+                custom_worktree_path: Some(bad_target.clone()),
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GitError::InvalidInput(_)),
+            "expected InvalidInput for {}, got {err:?}",
+            bad_target.display()
+        );
+    }
+    assert!(!outside_with_sub.join("existing-sub/wt-evil").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_timeout_kills_process_group_including_grandchild_holding_pipes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let repo_dir = root.path().join("pgid-repo");
+    let _c1 = init_repo(&repo_dir);
+    let primary = GitRepo::discover(&repo_dir).unwrap();
+
+    let pid_file = root.path().join("grandchild.pid");
+    let fake_git = root.path().join("spawning-slow-git.sh");
+    // Spawn a background grandchild (`sleep 30`) that inherits stdout/stderr pipes,
+    // record its PID to `pid_file`, and wait so both leader and grandchild stay alive
+    // until process-group SIGKILL tears down the entire tree.
+    let script = format!(
+        "#!/bin/sh\nsleep 30 &\nGRANDCHILD=$!\nprintf '%s\\n' \"$GRANDCHILD\" > '{}'\nwait\n",
+        pid_file.display()
+    );
+    fs::write(&fake_git, script).unwrap();
+    let mut perms = fs::metadata(&fake_git).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_git, perms).unwrap();
+
+    let mut req = ClaimWorktreeRequest::new(ClaimIsolationInput {
+        task_id: tid("T510"),
+        task_title: "Grandchild timeout test".to_owned(),
+        mode: ClaimIsolationMode::Worktree,
+        active_claims_in_repo: 0,
+        custom_worktree_path: None,
+    });
+    req.git_config = GitCommandConfig {
+        git_bin: fake_git,
+        timeout_secs: 1,
+    };
+
+    let started = Instant::now();
+    let err = prepare_claim_worktree(&primary, &req).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            GitError::GitCommandTimedOut {
+                timeout_secs: 1,
+                ..
+            }
+        ),
+        "expected GitCommandTimedOut, got {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "timeout wrapper must kill process group promptly without hanging on inherited pipes (elapsed={:?})",
+        started.elapsed()
+    );
+
+    let pid_str = fs::read_to_string(&pid_file)
+        .expect("fake git should have recorded grandchild PID before timeout")
+        .trim()
+        .to_owned();
+    let grandchild_pid: u32 = pid_str
+        .parse()
+        .expect("grandchild PID file must contain a numeric PID");
+
+    let kill_bin = if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else if Path::new("/usr/bin/kill").is_file() {
+        "/usr/bin/kill"
+    } else {
+        "kill"
+    };
+    let reap_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let alive = Command::new(kill_bin)
+            .args(["-0", &grandchild_pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !alive {
+            break;
+        }
+        assert!(
+            Instant::now() < reap_deadline,
+            "grandchild PID {grandchild_pid} survived timeout process-group kill"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn worktree_scrubs_hostile_git_env_end_to_end() {
+    const HOSTILE_ENV: &[(&str, &str)] = &[
+        ("GIT_DIR", "/nonexistent/poisoned.git"),
+        ("GIT_WORK_TREE", "/nonexistent/poisoned-wt"),
+        ("GIT_INDEX_FILE", "/nonexistent/poisoned-index"),
+        ("GIT_COMMON_DIR", "/nonexistent/poisoned-common"),
+        ("GIT_OBJECT_DIRECTORY", "/nonexistent/poisoned-objects"),
+        (
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "/nonexistent/poisoned-alt",
+        ),
+        ("GIT_QUARANTINE_PATH", "/nonexistent/poisoned-quarantine"),
+        ("GIT_NAMESPACE", "poisoned-ns"),
+        ("GIT_PREFIX", "poisoned-prefix/"),
+        ("GIT_LITERAL_PATHSPECS", "1"),
+        ("GIT_GLOB_PATHSPECS", "1"),
+        ("GIT_NOGLOB_PATHSPECS", "1"),
+        ("GIT_ICASE_PATHSPECS", "1"),
+        ("GIT_CONFIG", "/nonexistent/poisoned-config"),
+        (
+            "GIT_CONFIG_PARAMETERS",
+            "'core.hooksPath=/nonexistent/evil-hooks'",
+        ),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "core.hooksPath"),
+        ("GIT_CONFIG_VALUE_0", "/nonexistent/evil-hooks"),
+        ("GIT_CONFIG_GLOBAL", "/nonexistent/poisoned-global"),
+        ("GIT_CONFIG_SYSTEM", "/nonexistent/poisoned-system"),
+        ("GIT_EXEC_PATH", "/nonexistent/poisoned-exec-path"),
+        ("GIT_EXTERNAL_DIFF", "/nonexistent/poisoned-diff"),
+        ("GIT_TEMPLATE_DIR", "/nonexistent/poisoned-template"),
+        ("GIT_SSH", "/nonexistent/poisoned-ssh"),
+        ("GIT_SSH_COMMAND", "false"),
+        ("GIT_ASKPASS", "/nonexistent/poisoned-askpass"),
+        ("GIT_PAGER", "false"),
+        ("GIT_DIFF_OPTS", "--bad-flag"),
+    ];
+
+    if let Some(repo_dir_os) = std::env::var_os("ANVIL_GIT_ENV_SCRUB_REPO") {
+        // Confirm hostile env vars are genuinely present in our process environment.
+        for (key, _) in HOSTILE_ENV {
+            assert!(
+                std::env::var_os(key).is_some(),
+                "expected hostile env var {key} to be poisoned in child process"
+            );
+        }
+
+        let repo_dir = PathBuf::from(repo_dir_os);
+        let primary = GitRepo::discover(&repo_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // 1. Fake `git` asserts zero hostile `GIT_*` env vars leaked and
+            //    `GIT_TERMINAL_PROMPT=0` is forced.
+            let dump_file = repo_dir.parent().unwrap().join("env-dump.txt");
+            let fake_git = repo_dir.parent().unwrap().join("check-env-git.sh");
+            let script = format!(
+                "#!/bin/sh\nenv | grep '^GIT_' | sort > '{}'\nexit 42\n",
+                dump_file.display()
+            );
+            fs::write(&fake_git, script).unwrap();
+            let mut perms = fs::metadata(&fake_git).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_git, perms).unwrap();
+
+            let mut req = ClaimWorktreeRequest::new(ClaimIsolationInput {
+                task_id: tid("T520"),
+                task_title: "Env check probe".to_owned(),
+                mode: ClaimIsolationMode::Worktree,
+                active_claims_in_repo: 0,
+                custom_worktree_path: None,
+            });
+            req.git_config = GitCommandConfig {
+                git_bin: fake_git,
+                timeout_secs: 5,
+            };
+            let err = prepare_claim_worktree(&primary, &req).unwrap_err();
+            assert!(matches!(
+                err,
+                GitError::GitCommandFailed { exit_code: 42, .. }
+            ));
+
+            let dumped = fs::read_to_string(&dump_file).unwrap();
+            assert!(
+                dumped.lines().any(|l| l == "GIT_TERMINAL_PROMPT=0"),
+                "expected GIT_TERMINAL_PROMPT=0 in subprocess env, got:\n{dumped}"
+            );
+            for (key, _) in HOSTILE_ENV {
+                let prefix = format!("{key}=");
+                assert!(
+                    !dumped.lines().any(|l| l.starts_with(&prefix)),
+                    "hostile env var {key} leaked into git subprocess:\n{dumped}"
+                );
+            }
+        }
+
+        // 2. Real `git worktree add` succeeds cleanly despite all 28 poisoned `GIT_*` vars!
+        let created = prepare_claim_worktree(
+            &primary,
+            &ClaimWorktreeRequest::new(ClaimIsolationInput {
+                task_id: tid("T521"),
+                task_title: "Real git under poisoned env".to_owned(),
+                mode: ClaimIsolationMode::Worktree,
+                active_claims_in_repo: 0,
+                custom_worktree_path: None,
+            }),
+        )
+        .unwrap();
+        assert!(created.created);
+        assert_eq!(created.worktree_kind, WorktreeKind::AnvilManaged);
+        assert!(created.worktree_root.is_dir());
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let repo_dir = root.path().join("env-scrub-repo");
+    let _c1 = init_repo(&repo_dir);
+
+    let exe = std::env::current_exe().unwrap();
+    let mut cmd = Command::new(exe);
+    cmd.arg("--exact")
+        .arg("worktree_scrubs_hostile_git_env_end_to_end")
+        .arg("--nocapture")
+        .env("ANVIL_GIT_ENV_SCRUB_REPO", &repo_dir);
+    for (key, val) in HOSTILE_ENV {
+        cmd.env(key, val);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "env-scrub child test failed (code={:?}):\nstdout={}\nstderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
 }
