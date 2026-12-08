@@ -52,6 +52,10 @@ pub enum StoreError {
         expected: u32,
     },
 
+    /// SQLite projection database failed required v2 schema or pragma integrity checks.
+    #[error("invalid SQLite v2 projection schema: {0}")]
+    InvalidSchema(String),
+
     /// Requested entity does not exist.
     #[error("{kind} {id} not found")]
     NotFound {
