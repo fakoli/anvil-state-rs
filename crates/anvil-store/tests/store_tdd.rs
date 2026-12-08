@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::thread;
 
 use anvil_core::{
-    AcceptanceDecision, AcceptanceProof, ActorId, ClaimId, ClaimStatus, CommandProof, DiffProof,
-    EvidenceBundle, EvidenceGatePolicy, LocalCommandRunner, PrdId, PrdStatus, ProjectId, ProofId,
-    SignerKey, TaskId, TaskStatus, Timestamp, TransitionError, TrustList, VerificationContract,
-    VerificationRequest, sha256_hex, sign_acceptance_proof, verify_task_commands,
+    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, ClaimStatus,
+    CommandProof, DiffProof, EvidenceBundle, EvidenceGatePolicy, LocalCommandRunner, PrdId,
+    PrdStatus, ProjectId, ProofId, SignerKey, TaskId, TaskStatus, Timestamp, TransitionError,
+    TrustList, VerificationContract, VerificationRequest, sha256_hex, sign_acceptance_proof,
+    verify_task_commands,
 };
 use anvil_store::{
     BUSY_TIMEOUT_MS, ClaimTaskInput, CreateTaskInput, EVENTS_LOG_FILENAME, RecordProgressInput,
@@ -133,6 +134,9 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
                 task_id: t1.clone(),
                 prd_id: prd1.clone(),
                 title: "Implement core transitions".to_owned(),
+                acceptance_criteria: vec![
+                    "Pure transitions enforce strict evidence gate".to_owned(),
+                ],
                 conflict_files: vec!["crates/anvil-core/src/lib.rs".to_owned()],
                 depends_on: Vec::new(),
                 verification_contract: VerificationContract {
@@ -154,6 +158,9 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
                 task_id: t2.clone(),
                 prd_id: prd2.clone(),
                 title: "Touch shared core facade from PRD-002".to_owned(),
+                acceptance_criteria: vec![
+                    "Cross-PRD file lock prevents concurrent claim".to_owned(),
+                ],
                 // Different spelling that normalizes to the exact same path!
                 conflict_files: vec!["./crates/anvil-core//src/lib.rs".to_owned()],
                 depends_on: Vec::new(),
@@ -176,6 +183,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
                 task_id: t3.clone(),
                 prd_id: prd1.clone(),
                 title: "Dependent follow-up task".to_owned(),
+                acceptance_criteria: vec!["Blocked until upstream T001 reaches done".to_owned()],
                 conflict_files: vec!["crates/anvil-store/src/lib.rs".to_owned()],
                 depends_on: vec![t1.clone()],
                 verification_contract: VerificationContract {
@@ -217,23 +225,42 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         StoreError::Transition(TransitionError::OwningPrdNotApproved { .. })
     ));
 
-    // Review and approve both PRDs, then mark all tasks Ready
+    // Review and approve both PRDs (enforcing explicit human approval authority), then mark all tasks Ready
+    let lead = actor("human:lead");
+    let lead_approval = ApprovalAuthority::human_confirmed(lead.clone());
     for prd_id in [&prd1, &prd2] {
         store
             .transition_prd(
                 prd_id,
                 PrdStatus::Reviewed,
                 Some("Reviewed".to_owned()),
-                actor("human:lead"),
+                None,
+                lead.clone(),
                 t0.checked_add_secs(70).unwrap(),
             )
             .unwrap();
+        // Approving a PRD without explicit human authority MUST fail closed!
+        let missing_auth = store
+            .transition_prd(
+                prd_id,
+                PrdStatus::Approved,
+                Some("Unconfirmed".to_owned()),
+                None,
+                lead.clone(),
+                t0.checked_add_secs(75).unwrap(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            missing_auth,
+            StoreError::Transition(TransitionError::HumanApprovalRequired { .. })
+        ));
         store
             .transition_prd(
                 prd_id,
                 PrdStatus::Approved,
                 Some("Approved".to_owned()),
-                actor("human:lead"),
+                Some(&lead_approval),
+                lead.clone(),
                 t0.checked_add_secs(80).unwrap(),
             )
             .unwrap();
@@ -408,12 +435,15 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
     };
     sign_acceptance_proof(&reviewer_key, &mut acceptance).unwrap();
 
+    let reviewer_actor = actor("human:reviewer");
+    let reviewer_authority = ApprovalAuthority::human_confirmed(reviewer_actor.clone());
     assert!(matches!(
         store.apply_review(
             acceptance.clone(),
             &reviewer_trust,
             &verifier_trust,
-            actor("human:reviewer"),
+            Some(&reviewer_authority),
+            reviewer_actor.clone(),
             ev_time.checked_add_secs(30).unwrap(),
         ),
         Err(StoreError::Transition(
@@ -457,11 +487,27 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             bad_digest_acc,
             &reviewer_trust,
             &verifier_trust,
-            actor("human:reviewer"),
+            Some(&reviewer_authority),
+            reviewer_actor.clone(),
             ev_time.checked_add_secs(29).unwrap(),
         ),
         Err(StoreError::Transition(
             TransitionError::EvidenceGateFailed { .. }
+        ))
+    ));
+
+    // Applying approval without explicit human authority MUST fail closed!
+    assert!(matches!(
+        store.apply_review(
+            acceptance.clone(),
+            &reviewer_trust,
+            &verifier_trust,
+            None,
+            reviewer_actor.clone(),
+            ev_time.checked_add_secs(29).unwrap(),
+        ),
+        Err(StoreError::Transition(
+            TransitionError::HumanApprovalRequired { .. }
         ))
     ));
 
@@ -471,17 +517,49 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             acceptance,
             &reviewer_trust,
             &verifier_trust,
-            actor("human:reviewer"),
+            Some(&reviewer_authority),
+            reviewer_actor.clone(),
             ev_time.checked_add_secs(30).unwrap(),
         )
         .unwrap();
     assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::Accepted);
 
+    // Accepted task MUST remain immutable against direct closing!
+    assert!(matches!(
+        store.transition_task(
+            &t1,
+            TaskStatus::Closed,
+            Some("cannot close accepted task".to_owned()),
+            lead.clone(),
+            ev_time.checked_add_secs(32).unwrap(),
+        ),
+        Err(StoreError::Transition(
+            TransitionError::AcceptedTaskImmutable { .. }
+        ))
+    ));
+
+    // Completion with empty/untrusted trust list MUST fail closed (zero backend bypass path)!
+    assert!(matches!(
+        store.complete_task(
+            &t1,
+            &clm1,
+            &TrustList::empty(),
+            &verifier_trust,
+            reviewer_actor.clone(),
+            ev_time.checked_add_secs(33).unwrap(),
+        ),
+        Err(StoreError::Transition(
+            TransitionError::ProofVerificationFailed { .. }
+        ))
+    ));
+
     store
         .complete_task(
             &t1,
             &clm1,
-            actor("human:reviewer"),
+            &reviewer_trust,
+            &verifier_trust,
+            reviewer_actor,
             ev_time.checked_add_secs(35).unwrap(),
         )
         .unwrap();
@@ -650,6 +728,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             rejection,
             &reviewer_trust,
             &verifier_trust,
+            None,
             actor("human:reviewer"),
             t3_time.checked_add_secs(15).unwrap(),
         )
@@ -767,6 +846,7 @@ fn concurrent_writers_serialize_cleanly_via_sidecar_lock_and_replay_identically(
                             task_id,
                             prd_id: prd_clone.clone(),
                             title: format!("Task {num}"),
+                            acceptance_criteria: vec![format!("Task {num} passes verification")],
                             conflict_files: vec![format!("src/mod_{num}.rs")],
                             depends_on: Vec::new(),
                             verification_contract: VerificationContract {
@@ -824,12 +904,15 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             t0.checked_add_secs(1).unwrap(),
         )
         .unwrap();
+    let lead = actor("human:lead");
+    let lead_approval = ApprovalAuthority::human_confirmed(lead.clone());
     store
         .transition_prd(
             &prd_id,
             PrdStatus::Reviewed,
             None,
-            actor("human:lead"),
+            None,
+            lead.clone(),
             t0.checked_add_secs(2).unwrap(),
         )
         .unwrap();
@@ -838,7 +921,8 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
             &prd_id,
             PrdStatus::Approved,
             None,
-            actor("human:lead"),
+            Some(&lead_approval),
+            lead,
             t0.checked_add_secs(3).unwrap(),
         )
         .unwrap();
@@ -850,6 +934,9 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
                 task_id: task_id.clone(),
                 prd_id: prd_id.clone(),
                 title: "Multi-command evidence & claim safety".to_owned(),
+                acceptance_criteria: vec![
+                    "All verification commands pass independently".to_owned(),
+                ],
                 conflict_files: vec!["src/lib.rs".to_owned()],
                 depends_on: Vec::new(),
                 verification_contract: VerificationContract {
@@ -1098,12 +1185,15 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
         signature: String::new(),
     };
     sign_acceptance_proof(&reviewer_key, &mut acc).unwrap();
+    let reviewer_actor = actor("human:reviewer");
+    let reviewer_authority = ApprovalAuthority::human_confirmed(reviewer_actor.clone());
     store
         .apply_review(
             acc,
             &reviewer_trust,
             &verifier_trust,
-            actor("human:reviewer"),
+            Some(&reviewer_authority),
+            reviewer_actor.clone(),
             claim_t.checked_add_secs(30).unwrap(),
         )
         .unwrap();
@@ -1139,7 +1229,9 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
         .complete_task(
             &task_id,
             &claim_id,
-            actor("human:reviewer"),
+            &reviewer_trust,
+            &verifier_trust,
+            reviewer_actor,
             claim_t.checked_add_secs(502).unwrap(),
         )
         .unwrap();

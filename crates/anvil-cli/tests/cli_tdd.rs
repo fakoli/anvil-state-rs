@@ -130,6 +130,8 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
             "PRD-001",
             "--title",
             "Ship fast CLI",
+            "--acceptance-criterion",
+            "CLI executes full strict lifecycle cleanly",
             "--verify-cmd",
             verify_cmd_1,
             "--verify-cmd",

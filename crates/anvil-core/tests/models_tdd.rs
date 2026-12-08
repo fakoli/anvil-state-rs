@@ -5,12 +5,12 @@ use std::str::FromStr;
 use anvil_core::{
     AcceptanceDecision, AcceptanceProof, ActorId, AssertionProof, ClaimId,
     ClaimProgressRecordedData, ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus,
-    CommandProof, CoreError, DiffProof, Event, EventId, EventPayload, EvidenceBundle,
-    EvidenceGatePolicy, EvidenceSubmittedData, PrdCreatedData, PrdId, PrdStatus,
-    PrdStatusChangedData, ProjectId, ProjectInitializedData, ProofId, ProofKind, TaskClaimedData,
-    TaskCompletedData, TaskCreatedData, TaskId, TaskReviewedData, TaskStatus,
-    TaskStatusChangedData, Timestamp, VerificationContract, VerificationRecordedData,
-    VerifiedCommandResult, VerifiedProof, sha256_hex,
+    CommandProof, CoreError, DelegatedApprovalPolicy, DiffProof, Event, EventId, EventPayload,
+    EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, MIN_DELEGATED_REVIEW_RECEIPTS,
+    PrdCreatedData, PrdId, PrdStatus, PrdStatusChangedData, ProjectId, ProjectInitializedData,
+    ProofId, ProofKind, TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskId,
+    TaskReviewedData, TaskStatus, TaskStatusChangedData, Timestamp, VerificationContract,
+    VerificationRecordedData, VerifiedCommandResult, VerifiedProof, sha256_hex,
 };
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use proptest::prelude::*;
@@ -139,6 +139,16 @@ fn sample_evidence_bundle() -> EvidenceBundle {
 fn models_all_core_structs_roundtrip_and_deny_unknown_fields() {
     assert_roundtrip_and_deny_unknown(&EvidenceGatePolicy::default(), "EvidenceGatePolicy");
     assert_roundtrip_and_deny_unknown(
+        &DelegatedApprovalPolicy::default(),
+        "DelegatedApprovalPolicy",
+    );
+    assert_eq!(MIN_DELEGATED_REVIEW_RECEIPTS, 3);
+    assert!(!DelegatedApprovalPolicy::default().enabled);
+    assert_eq!(
+        DelegatedApprovalPolicy::default().min_independent_reviews,
+        3
+    );
+    assert_roundtrip_and_deny_unknown(
         &VerificationContract {
             required_commands: vec!["cargo test -p anvil-core models".to_owned()],
             ..VerificationContract::default()
@@ -206,6 +216,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 task_id: TaskId::new("T001.2").unwrap(),
                 prd_id: PrdId::new("PRD-001").unwrap(),
                 title: "Strict models".to_owned(),
+                acceptance_criteria: vec!["Every domain model denies unknown fields".to_owned()],
                 conflict_files: vec!["crates/anvil-core/src/models.rs".to_owned()],
                 depends_on: vec![TaskId::new("T001.1").unwrap()],
                 verification_contract: VerificationContract::default(),
@@ -361,19 +372,8 @@ fn models_enums_serialize_snake_case_match_display_and_reject_unknown_variants()
     }
     assert!(serde_json::from_str::<PrdStatus>(r#""unknown""#).is_err());
 
-    for status in [
-        TaskStatus::Drafted,
-        TaskStatus::Reviewed,
-        TaskStatus::Ready,
-        TaskStatus::Claimed,
-        TaskStatus::InProgress,
-        TaskStatus::NeedsReview,
-        TaskStatus::Accepted,
-        TaskStatus::Done,
-        TaskStatus::Blocked,
-        TaskStatus::Rejected,
-        TaskStatus::Closed,
-    ] {
+    assert_eq!(TaskStatus::ALL.len(), 12);
+    for status in TaskStatus::ALL {
         let s = serde_json::to_string(&status).unwrap();
         assert_eq!(s, format!("\"{status}\""));
         assert_eq!(serde_json::from_str::<TaskStatus>(&s).unwrap(), status);
@@ -381,7 +381,10 @@ fn models_enums_serialize_snake_case_match_display_and_reject_unknown_variants()
     assert!(TaskStatus::Done.is_terminal());
     assert!(TaskStatus::Closed.is_terminal());
     assert!(!TaskStatus::Accepted.is_terminal());
+    assert!(TaskStatus::Accepted.is_accepted());
+    assert!(!TaskStatus::Proposed.is_terminal());
     assert!(serde_json::from_str::<TaskStatus>(r#""pending""#).is_err());
+    assert!(serde_json::from_str::<TaskStatus>(r#""stale""#).is_err());
 
     for status in [
         ClaimStatus::Active,

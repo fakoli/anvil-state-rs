@@ -144,6 +144,58 @@ pub enum TransitionError {
         status: String,
     },
 
+    /// Owning PRD is approved on an older or mismatched revision/digest lineage.
+    #[error("owning PRD {prd_id} approval lineage mismatch: {reason}")]
+    OwningPrdLineageMismatch {
+        /// Owning PRD ID.
+        prd_id: String,
+        /// Specific revision or digest mismatch reason.
+        reason: String,
+    },
+
+    /// Permanent PRD approval, task acceptance, or accepted-task invalidation requires
+    /// explicit human confirmation authority.
+    #[error("explicit human approval authority required for {operation}: {reason}")]
+    HumanApprovalRequired {
+        /// Operation name (for example, `"prd_approval"`, `"task_acceptance"`, `"invalidate_accepted"`).
+        operation: String,
+        /// Specific authorization failure reason.
+        reason: String,
+    },
+
+    /// Delegated task acceptance policy was disabled, misconfigured, or lacked valid receipts.
+    #[error("delegated approval denied: {reason}")]
+    DelegatedApprovalDenied {
+        /// Specific delegated policy or reviewer receipt failure reason.
+        reason: String,
+    },
+
+    /// Accepted tasks remain immutable absent completion (`accepted -> done`) or explicit
+    /// `invalidate-accepted` reopen.
+    #[error(
+        "accepted task {task_id} is immutable against direct transition to {attempted_target}; use explicit invalidate-accepted reopen"
+    )]
+    AcceptedTaskImmutable {
+        /// Task identifier.
+        task_id: String,
+        /// Rejected target status.
+        attempted_target: String,
+    },
+
+    /// Explicit `invalidate-accepted` reopen failed safety checks.
+    #[error("invalidate-accepted reopen failed: {reason}")]
+    AcceptanceInvalidationFailed {
+        /// Specific invalidation failure reason.
+        reason: String,
+    },
+
+    /// Audited non-success closure validation failed.
+    #[error("task closure validation failed: {reason}")]
+    ClosureValidationFailed {
+        /// Specific closure validation failure reason.
+        reason: String,
+    },
+
     /// One or more task dependencies are not yet `done`.
     #[error("task dependencies not done: {unmet:?}")]
     UnmetDependencies {

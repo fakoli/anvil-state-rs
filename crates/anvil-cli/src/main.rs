@@ -5,11 +5,11 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anvil_core::{
-    AcceptanceDecision, AcceptanceProof, ActorId, ClaimId, CommandProof, CommandRunner,
-    CommandSpec, DiffProof, EvidenceBundle, EvidenceGatePolicy, LocalCommandRunner, PrdId,
-    PrdStatus, ProjectId, ProofId, TaskId, TaskStatus, Timestamp, TrustList, VerificationContract,
-    VerificationRequest, load_or_create_signer, sha256_hex, sign_acceptance_proof,
-    verify_task_commands,
+    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, CommandProof,
+    CommandRunner, CommandSpec, DiffProof, EvidenceBundle, EvidenceGatePolicy, LocalCommandRunner,
+    PrdId, PrdStatus, ProjectId, ProofId, TaskId, TaskStatus, Timestamp, TrustList,
+    VerificationContract, VerificationRequest, load_or_create_signer, sha256_hex,
+    sign_acceptance_proof, verify_task_commands,
 };
 use anvil_store::{
     ClaimTaskInput, CreateTaskInput, RecordProgressInput, RenewClaimInput, Store, StoreError,
@@ -156,6 +156,8 @@ enum TaskCommand {
         prd: String,
         #[arg(long)]
         title: String,
+        #[arg(long = "acceptance-criterion")]
+        acceptance_criteria: Vec<String>,
         #[arg(long = "verify-cmd")]
         verify_cmds: Vec<String>,
         #[arg(long = "conflict-file")]
@@ -677,12 +679,17 @@ fn handle_prd(
             actor,
         } => {
             let prd_id = PrdId::new(id)?;
-            let target = if approve {
-                PrdStatus::Approved
+            let actor_id = ActorId::new(actor)?;
+            let (target, authority) = if approve {
+                (
+                    PrdStatus::Approved,
+                    Some(ApprovalAuthority::human_confirmed(actor_id.clone())),
+                )
             } else {
-                PrdStatus::Reviewed
+                (PrdStatus::Reviewed, None)
             };
-            let ev = store.transition_prd(&prd_id, target, note, ActorId::new(actor)?, now)?;
+            let ev =
+                store.transition_prd(&prd_id, target, note, authority.as_ref(), actor_id, now)?;
             Ok((
                 format!("PRD {prd_id} -> {target}"),
                 json!({ "event_id": ev.id, "prd_id": prd_id, "status": target }),
@@ -707,6 +714,7 @@ fn handle_task(
             id,
             prd,
             title,
+            acceptance_criteria,
             verify_cmds,
             conflict_files,
             depends_on,
@@ -724,6 +732,7 @@ fn handle_task(
                     task_id: task_id.clone(),
                     prd_id: prd_id.clone(),
                     title: title.clone(),
+                    acceptance_criteria,
                     conflict_files,
                     depends_on: deps,
                     verification_contract: VerificationContract {
@@ -963,10 +972,16 @@ fn handle_apply(
     };
     sign_acceptance_proof(&signer, &mut acceptance)?;
 
+    let authority = match decision {
+        AcceptanceDecision::Approved => Some(ApprovalAuthority::human_confirmed(reviewer.clone())),
+        AcceptanceDecision::Rejected => None,
+    };
+
     let review_ev = store.apply_review(
         acceptance.clone(),
         &reviewer_trust,
         &verifier_trust,
+        authority.as_ref(),
         reviewer.clone(),
         now,
     )?;
@@ -978,7 +993,14 @@ fn handle_apply(
     let mut completion_event_id = None;
 
     if decision == AcceptanceDecision::Approved && !args.no_complete {
-        let complete_ev = store.complete_task(&task_id, &claim_id, reviewer, now)?;
+        let complete_ev = store.complete_task(
+            &task_id,
+            &claim_id,
+            &reviewer_trust,
+            &verifier_trust,
+            reviewer,
+            now,
+        )?;
         completion_event_id = Some(complete_ev.id);
         final_status = TaskStatus::Done;
     }

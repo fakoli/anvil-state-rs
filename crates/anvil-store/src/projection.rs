@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use anvil_core::{
     AcceptanceProof, ActorId, ClaimId, ClaimStatus, DOMAIN_STATE_SNAPSHOT, Event, EventId,
-    EventPayload, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, ProofId, TaskId, TaskStatus,
-    TaskTransitionContext, Timestamp, VerificationContract, VerifiedProof, canonical_json_bytes,
-    domain_separated_sha256,
+    EventPayload, EvidenceGatePolicy, PrdApprovalLineage, PrdId, PrdStatus, ProjectId, ProofId,
+    TaskId, TaskStatus, TaskTransitionContext, Timestamp, VerificationContract, VerifiedProof,
+    canonical_json_bytes, domain_separated_sha256,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -99,20 +99,23 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             )?;
         }
         EventPayload::TaskCreated(data) => {
+            let criteria_json = canonical_json_string(&data.acceptance_criteria)?;
             let contract_json = canonical_json_string(&data.verification_contract)?;
             let depends_json = canonical_json_string(&data.depends_on)?;
             let conflict_json = canonical_json_string(&data.conflict_files)?;
             tx.execute(
                 "INSERT INTO tasks (
                     task_id, prd_id, title, status,
-                    verification_contract_json, depends_on_json, conflict_files_json,
+                    acceptance_criteria_json, verification_contract_json,
+                    depends_on_json, conflict_files_json,
                     active_claim_id, block_reason, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, ?9, ?10)",
                 params![
                     data.task_id.as_str(),
                     data.prd_id.as_str(),
                     &data.title,
                     TaskStatus::Drafted.to_string(),
+                    &criteria_json,
                     &contract_json,
                     &depends_json,
                     &conflict_json,
@@ -641,9 +644,9 @@ fn decode_prd_row(
 pub(crate) fn load_task(conn: &Connection, task_id: &TaskId) -> Result<TaskView, StoreError> {
     let row = conn
         .query_row(
-            "SELECT task_id, prd_id, title, status, verification_contract_json,
-                    depends_on_json, conflict_files_json, active_claim_id,
-                    block_reason, created_at, updated_at
+            "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
+                    verification_contract_json, depends_on_json, conflict_files_json,
+                    active_claim_id, block_reason, created_at, updated_at
              FROM tasks WHERE task_id = ?1",
             params![task_id.as_str()],
             |r| {
@@ -655,10 +658,11 @@ pub(crate) fn load_task(conn: &Connection, task_id: &TaskId) -> Result<TaskView,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
-                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(7)?,
                     r.get::<_, Option<String>>(8)?,
-                    r.get::<_, String>(9)?,
+                    r.get::<_, Option<String>>(9)?,
                     r.get::<_, String>(10)?,
+                    r.get::<_, String>(11)?,
                 ))
             },
         )
@@ -672,9 +676,9 @@ pub(crate) fn load_task(conn: &Connection, task_id: &TaskId) -> Result<TaskView,
 
 pub(crate) fn list_tasks(conn: &Connection) -> Result<Vec<TaskView>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT task_id, prd_id, title, status, verification_contract_json,
-                depends_on_json, conflict_files_json, active_claim_id,
-                block_reason, created_at, updated_at
+        "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
+                verification_contract_json, depends_on_json, conflict_files_json,
+                active_claim_id, block_reason, created_at, updated_at
          FROM tasks ORDER BY task_id ASC",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -686,10 +690,11 @@ pub(crate) fn list_tasks(conn: &Connection) -> Result<Vec<TaskView>, StoreError>
             r.get::<_, String>(4)?,
             r.get::<_, String>(5)?,
             r.get::<_, String>(6)?,
-            r.get::<_, Option<String>>(7)?,
+            r.get::<_, String>(7)?,
             r.get::<_, Option<String>>(8)?,
-            r.get::<_, String>(9)?,
+            r.get::<_, Option<String>>(9)?,
             r.get::<_, String>(10)?,
+            r.get::<_, String>(11)?,
         ))
     })?;
     let mut out = Vec::new();
@@ -709,16 +714,18 @@ fn decode_task_row(
         String,
         String,
         String,
+        String,
         Option<String>,
         Option<String>,
         String,
         String,
     ),
 ) -> Result<TaskView, StoreError> {
-    let verification_contract: VerificationContract = serde_json::from_str(&row.4)?;
-    let depends_on: Vec<TaskId> = serde_json::from_str(&row.5)?;
-    let conflict_files: Vec<String> = serde_json::from_str(&row.6)?;
-    let active_claim_id = match row.7 {
+    let acceptance_criteria: Vec<String> = serde_json::from_str(&row.4)?;
+    let verification_contract: VerificationContract = serde_json::from_str(&row.5)?;
+    let depends_on: Vec<TaskId> = serde_json::from_str(&row.6)?;
+    let conflict_files: Vec<String> = serde_json::from_str(&row.7)?;
+    let active_claim_id = match row.8 {
         Some(c) => Some(ClaimId::new(c)?),
         None => None,
     };
@@ -727,13 +734,14 @@ fn decode_task_row(
         prd_id: PrdId::new(row.1)?,
         title: row.2,
         status: parse_task_status(&row.3)?,
+        acceptance_criteria,
         verification_contract,
         depends_on,
         conflict_files,
         active_claim_id,
-        block_reason: row.8,
-        created_at: Timestamp::parse_rfc3339_z(&row.9)?,
-        updated_at: Timestamp::parse_rfc3339_z(&row.10)?,
+        block_reason: row.9,
+        created_at: Timestamp::parse_rfc3339_z(&row.10)?,
+        updated_at: Timestamp::parse_rfc3339_z(&row.11)?,
     })
 }
 
@@ -964,13 +972,20 @@ pub(crate) fn load_task_transition_context(
         }
     }
 
+    let prd_lineage = if prd.status == PrdStatus::Approved {
+        PrdApprovalLineage::approved(1, prd.content_sha256, None)
+    } else {
+        PrdApprovalLineage::unapproved(prd.status, 1, prd.content_sha256, None)
+    };
+
     Ok(TaskTransitionContext {
         project_id,
         task_id: task.task_id,
         prd_id: task.prd_id,
-        prd_status: prd.status,
+        prd_lineage,
         title: task.title,
         status: task.status,
+        acceptance_criteria: task.acceptance_criteria,
         verification_contract: task.verification_contract,
         active_claim_id: task.active_claim_id,
         active_claim_holder,
@@ -1189,6 +1204,7 @@ fn parse_prd_status(raw: &str) -> Result<PrdStatus, StoreError> {
 
 fn parse_task_status(raw: &str) -> Result<TaskStatus, StoreError> {
     match raw {
+        "proposed" => Ok(TaskStatus::Proposed),
         "drafted" => Ok(TaskStatus::Drafted),
         "reviewed" => Ok(TaskStatus::Reviewed),
         "ready" => Ok(TaskStatus::Ready),

@@ -5,11 +5,12 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
-    AcceptanceProof, ActorId, ClaimId, ClaimProgressRecordedData, ClaimReapedData,
-    ClaimReleasedData, ClaimRenewedData, ClaimStatus, CommandProof, Event, EventId, EventPayload,
-    EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, PrdCreatedData, PrdId, PrdStatus,
-    PrdStatusChangedData, ProjectId, ProjectInitializedData, TaskClaimedData, TaskCompletedData,
-    TaskCreatedData, TaskId, TaskReviewedData, TaskStatus, TaskStatusChangedData, Timestamp,
+    AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, ClaimProgressRecordedData,
+    ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus, CommandProof, Event,
+    EventId, EventPayload, EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData,
+    PrdCreatedData, PrdId, PrdStatus, PrdStatusChangedData, ProjectId, ProjectInitializedData,
+    TaskClaimedData, TaskCompletedData, TaskCompletionInput, TaskCreatedData, TaskId,
+    TaskReviewInput, TaskReviewedData, TaskStatus, TaskStatusChangedData, Timestamp,
     TransitionError, TrustList, VerificationContract, VerificationRecordedData, VerifiedProof,
     canonical_json_bytes, validate_evidence_submission, validate_prd_transition,
     validate_task_claim, validate_task_completion, validate_task_progress, validate_task_review,
@@ -40,6 +41,8 @@ pub struct CreateTaskInput {
     pub prd_id: PrdId,
     /// Task title.
     pub title: String,
+    /// Explicit acceptance criteria required before `drafted -> reviewed`.
+    pub acceptance_criteria: Vec<String>,
     /// Repository-relative conflict-group file paths (normalized on write).
     pub conflict_files: Vec<String>,
     /// Upstream dependencies that must be `done` before claiming.
@@ -220,19 +223,21 @@ impl Store {
         self.append_and_project_locked(&mut conn, actor, now, payload)
     }
 
-    /// Transition an existing PRD status.
+    /// Transition an existing PRD status, enforcing explicit human approval authority
+    /// for [`PrdStatus::Approved`].
     pub fn transition_prd(
         &self,
         prd_id: &PrdId,
         to: PrdStatus,
         note: Option<String>,
+        authority: Option<&ApprovalAuthority>,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
         let _lock = acquire_sidecar_lock(&self.state_dir)?;
         let mut conn = projection::open_connection(&self.db_path(), false)?;
         let prd = projection::load_prd(&conn, prd_id)?;
-        validate_prd_transition(prd.status, to)?;
+        validate_prd_transition(prd.status, to, Some(&actor), authority)?;
 
         let payload = EventPayload::PrdStatusChanged(PrdStatusChangedData {
             prd_id: prd_id.clone(),
@@ -273,6 +278,7 @@ impl Store {
             task_id: input.task_id,
             prd_id: input.prd_id,
             title: input.title,
+            acceptance_criteria: input.acceptance_criteria,
             conflict_files,
             depends_on: input.depends_on,
             verification_contract: input.verification_contract,
@@ -620,11 +626,13 @@ impl Store {
     }
 
     /// Apply a signed `AcceptanceProof` (`needs_review -> accepted | rejected`).
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_review(
         &self,
         acceptance: AcceptanceProof,
         reviewer_trust: &TrustList,
         verifier_trust: &TrustList,
+        authority: Option<&ApprovalAuthority>,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
@@ -634,32 +642,22 @@ impl Store {
         let ctx = projection::load_task_transition_context(&conn, &acceptance.task_id)?;
         let submitted_evidence =
             projection::load_evidence_bundle(&conn, &acceptance.task_id, &acceptance.claim_id)?;
-        let expected_digest = submitted_evidence.digest()?;
-        if acceptance.evidence_digest != expected_digest {
-            return Err(StoreError::Transition(
-                TransitionError::EvidenceGateFailed {
-                    reason: format!(
-                        "AcceptanceProof evidence_digest {} does not match submitted evidence digest {expected_digest}",
-                        acceptance.evidence_digest
-                    ),
-                },
-            ));
-        }
         let verified_proof = projection::load_latest_verified_proof(
             &conn,
             &acceptance.task_id,
             &acceptance.claim_id,
         )?;
 
-        let target_status = validate_task_review(
-            &ctx,
-            &acceptance.claim_id,
-            &acceptance,
+        let review_input = TaskReviewInput {
+            claim_id: &acceptance.claim_id,
+            evidence: &submitted_evidence,
+            acceptance: &acceptance,
             reviewer_trust,
-            verified_proof.as_ref(),
+            verified_proof: verified_proof.as_ref(),
             verifier_trust,
-            policy,
-        )?;
+            authority,
+        };
+        let target_status = validate_task_review(&ctx, &review_input, policy)?;
 
         let payload = EventPayload::TaskReviewed(TaskReviewedData {
             task_id: acceptance.task_id.clone(),
@@ -670,25 +668,39 @@ impl Store {
         self.append_and_project_locked(&mut conn, actor, now, payload)
     }
 
-    /// Finalize an accepted task (`accepted -> done`) and release its conflict locks.
+    /// Finalize an accepted task (`accepted -> done`) and release its conflict locks,
+    /// re-verifying the full evidence, `AcceptanceProof`, and `VerifiedProof` chain.
     pub fn complete_task(
         &self,
         task_id: &TaskId,
         claim_id: &ClaimId,
+        reviewer_trust: &TrustList,
+        verifier_trust: &TrustList,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
         let _lock = acquire_sidecar_lock(&self.state_dir)?;
         let mut conn = projection::open_connection(&self.db_path(), false)?;
+        let policy = projection::load_policy(&conn)?;
         let ctx = projection::load_task_transition_context(&conn, task_id)?;
-        validate_task_completion(&ctx, claim_id)?;
-
+        let submitted_evidence = projection::load_evidence_bundle(&conn, task_id, claim_id)?;
         let acceptance = projection::load_latest_acceptance_proof(&conn, task_id, claim_id)?
             .ok_or_else(|| {
                 StoreError::Transition(TransitionError::EvidenceGateFailed {
                     reason: format!("no AcceptanceProof recorded for {task_id}/{claim_id}"),
                 })
             })?;
+        let verified_proof = projection::load_latest_verified_proof(&conn, task_id, claim_id)?;
+
+        let completion_input = TaskCompletionInput {
+            claim_id,
+            evidence: &submitted_evidence,
+            acceptance: &acceptance,
+            reviewer_trust,
+            verified_proof: verified_proof.as_ref(),
+            verifier_trust,
+        };
+        validate_task_completion(&ctx, &completion_input, policy)?;
 
         let payload = EventPayload::TaskCompleted(TaskCompletedData {
             task_id: task_id.clone(),
