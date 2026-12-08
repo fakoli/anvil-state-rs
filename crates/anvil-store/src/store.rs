@@ -1,7 +1,19 @@
-//! Event-sourced JSONL log + bundled SQLite WAL projection store.
+//! Event-sourced JSONL log + bundled SQLite WAL projection store (`R008`, `T006.2`).
+//!
+//! Write coordination invariants:
+//! - Every mutating operation acquires an exclusive OS lock on the dedicated sidecar
+//!   `state.lock` via `std::fs::File::lock()` (never locking `events.jsonl` directly).
+//! - Head parity between `events.jsonl` and `state.db` is verified inside `state.lock`
+//!   before evaluating mutations or assigning the next sequence number / `EventId`.
+//! - Canonical events are appended and `fsync`ed (`File::sync_all()`) to `events.jsonl`
+//!   **before** committing the SQLite `BEGIN IMMEDIATE` projection transaction.
+//! - Rejections, idempotent no-ops, and post-log projection failures are routed to sibling
+//!   `audit.jsonl` (never entering `events.jsonl` and never replayed into `state.db`).
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
@@ -17,6 +29,7 @@ use anvil_core::{
     validate_task_status_transition, verify_verified_proof,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
 use crate::projection;
@@ -27,10 +40,61 @@ use crate::snapshot::{
 
 /// Event log filename inside a state directory.
 pub const EVENTS_LOG_FILENAME: &str = "events.jsonl";
+/// Sibling audit log filename for rejections, idempotent no-ops, and post-log failures.
+pub const AUDIT_LOG_FILENAME: &str = "audit.jsonl";
 /// SQLite projection database filename inside a state directory.
 pub const STATE_DB_FILENAME: &str = "state.db";
 /// Dedicated sidecar file locked with `std::fs::File::lock()` (never `events.jsonl`).
 pub const STATE_LOCK_FILENAME: &str = "state.lock";
+
+/// Bounded chunk size when scanning the tail of `events.jsonl` in O(1).
+const TAIL_SCAN_CHUNK_BYTES: usize = 8 * 1024;
+/// Maximum allowed byte length for a single event line in `events.jsonl`.
+const MAX_EVENT_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum allowed byte length for a single diagnostic line in `audit.jsonl`.
+const MAX_AUDIT_LINE_BYTES: usize = 64 * 1024;
+/// Maximum UTF-8 byte length stored in `AuditRecord::action`.
+const MAX_AUDIT_ACTION_BYTES: usize = 128;
+/// Maximum UTF-8 byte length stored in `AuditRecord::target_id`.
+const MAX_AUDIT_TARGET_ID_BYTES: usize = 256;
+/// Maximum UTF-8 byte length stored in an `AuditRecord::reason` field.
+const MAX_AUDIT_REASON_BYTES: usize = 2_048;
+
+/// Category of sibling `audit.jsonl` diagnostic entry (never replayed into `state.db`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditKind {
+    /// Mutation rejected by domain, state-machine, conflict, lease, or divergence gate.
+    Rejection,
+    /// Legal idempotent no-op (for example, `reap_stale_claims` finding zero expired claims).
+    IdempotentNoOp,
+    /// Event was fsynced to `events.jsonl`, then SQLite projection commit failed.
+    WriteFailedAfterLog,
+}
+
+/// Single canonical JSONL record appended to sibling `audit.jsonl`.
+///
+/// Never carries a synthetic event sequence number and is never replayed by
+/// [`Store::replay_from_empty`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditRecord {
+    /// Canonical RFC 3339 `Z` UTC timestamp.
+    pub timestamp: Timestamp,
+    /// Entry classification (`rejection`, `idempotent_no_op`, or `write_failed_after_log`).
+    pub kind: AuditKind,
+    /// Actor that attempted the operation.
+    pub actor: ActorId,
+    /// Attempted mutation action name.
+    pub action: String,
+    /// Target entity identifier (or `"*"` for collection-wide operations).
+    pub target_id: String,
+    /// Durable canonical `EventId` when `kind == AuditKind::WriteFailedAfterLog`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<EventId>,
+    /// Concise, UTF-8-bounded diagnostic rationale.
+    pub reason: String,
+}
 
 /// Input parameters for creating a task.
 #[derive(Debug, Clone)]
@@ -106,17 +170,16 @@ struct SidecarLockGuard {
 
 fn acquire_sidecar_lock(state_dir: &Path) -> Result<SidecarLockGuard, StoreError> {
     let lock_path = state_dir.join(STATE_LOCK_FILENAME);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)?;
+    let (file, created) = open_regular_file(&lock_path, RegularOpenMode::ReadWriteOrCreate)?;
+    if created {
+        sync_dir(state_dir)?;
+    }
     file.lock()?;
     Ok(SidecarLockGuard { _file: file })
 }
 
-/// Event-sourced storage handle owning a state directory (`events.jsonl`, `state.db`, `state.lock`).
+/// Event-sourced storage handle owning a state directory
+/// (`events.jsonl`, `audit.jsonl`, `state.db`, `state.lock`).
 #[derive(Debug, Clone)]
 pub struct Store {
     state_dir: PathBuf,
@@ -134,22 +197,26 @@ impl Store {
     ) -> Result<Self, StoreError> {
         let dir = state_dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
-        let _lock = acquire_sidecar_lock(&dir)?;
+        let lock = acquire_sidecar_lock(&dir)?;
 
         let events_path = dir.join(EVENTS_LOG_FILENAME);
+        let audit_path = dir.join(AUDIT_LOG_FILENAME);
         let db_path = dir.join(STATE_DB_FILENAME);
-        if events_path.exists() || db_path.exists() {
+        let events_exists = inspect_regular_file(&events_path)?;
+        let db_exists = inspect_sqlite_files(&db_path)?;
+        let _ = inspect_regular_file(&audit_path)?;
+        if events_exists || db_exists {
             return Err(StoreError::AlreadyInitialized(dir.display().to_string()));
         }
 
-        let mut conn = projection::open_connection(&db_path, true)?;
+        let mut conn = open_store_db(&db_path, true)?;
         let store = Self { state_dir: dir };
         let payload = EventPayload::ProjectInitialized(ProjectInitializedData {
             project_id,
             name: name.into(),
             policy,
         });
-        let _ = store.append_and_project_locked(&mut conn, actor, now, payload)?;
+        let _ = store.append_and_project_locked(&lock, &mut conn, actor, now, payload)?;
         Ok(store)
     }
 
@@ -157,11 +224,17 @@ impl Store {
     pub fn open(state_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         let dir = state_dir.as_ref().to_path_buf();
         let events_path = dir.join(EVENTS_LOG_FILENAME);
+        let audit_path = dir.join(AUDIT_LOG_FILENAME);
+        let lock_path = dir.join(STATE_LOCK_FILENAME);
         let db_path = dir.join(STATE_DB_FILENAME);
-        if !events_path.exists() || !db_path.exists() {
+        let events_exists = inspect_regular_file(&events_path)?;
+        let db_exists = inspect_sqlite_files(&db_path)?;
+        let _ = inspect_regular_file(&audit_path)?;
+        let _ = inspect_regular_file(&lock_path)?;
+        if !events_exists || !db_exists {
             return Err(StoreError::NotInitialized(dir.display().to_string()));
         }
-        let _conn = projection::open_connection(&db_path, false)?;
+        let _conn = open_store_db(&db_path, false)?;
         Ok(Self { state_dir: dir })
     }
 
@@ -177,6 +250,12 @@ impl Store {
         self.state_dir.join(EVENTS_LOG_FILENAME)
     }
 
+    /// Return the path to sibling `audit.jsonl`.
+    #[must_use]
+    pub fn audit_log_path(&self) -> PathBuf {
+        self.state_dir.join(AUDIT_LOG_FILENAME)
+    }
+
     /// Return the path to `state.db`.
     #[must_use]
     pub fn db_path(&self) -> PathBuf {
@@ -189,6 +268,82 @@ impl Store {
         self.state_dir.join(STATE_LOCK_FILENAME)
     }
 
+    /// Verify head parity between `events.jsonl` and `state.db` under `state.lock`.
+    pub fn verify_head_parity(&self) -> Result<(u64, Option<EventId>), StoreError> {
+        let _lock = acquire_sidecar_lock(&self.state_dir)?;
+        let conn = open_store_db(&self.db_path(), false)?;
+        verify_db_and_log_head(&self.events_log_path(), &conn)
+    }
+
+    /// Read all diagnostic records from sibling `audit.jsonl` (returns empty if absent).
+    pub fn read_audit_log(&self) -> Result<Vec<AuditRecord>, StoreError> {
+        let audit_path = self.audit_log_path();
+        if !inspect_regular_file(&audit_path)? {
+            return Ok(Vec::new());
+        }
+        let (file, _) = open_regular_file(&audit_path, RegularOpenMode::ReadOnly)?;
+        let mut reader = BufReader::new(file);
+        let mut records = Vec::new();
+        let mut line_no = 0usize;
+        while let Some(line) = read_bounded_line(
+            &mut reader,
+            MAX_AUDIT_LINE_BYTES,
+            "audit.jsonl",
+            line_no + 1,
+        )
+        .map_err(|err| match err {
+            StoreError::CorruptEventLog { line, reason } => {
+                StoreError::CorruptAuditLog { line, reason }
+            }
+            other => other,
+        })? {
+            line_no += 1;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record: AuditRecord =
+                serde_json::from_str(&line).map_err(|e| StoreError::CorruptAuditLog {
+                    line: line_no,
+                    reason: format!("invalid audit.jsonl record: {e}"),
+                })?;
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    /// Explicitly record an idempotent no-op entry to sibling `audit.jsonl` under `state.lock`.
+    ///
+    /// Never writes to `events.jsonl` or mutates `state.db`.
+    pub fn record_audit_noop(
+        &self,
+        actor: ActorId,
+        action: impl Into<String>,
+        target_id: impl Into<String>,
+        reason: impl Into<String>,
+        now: Timestamp,
+    ) -> Result<AuditRecord, StoreError> {
+        let action = sanitize_audit_text(&action.into(), MAX_AUDIT_ACTION_BYTES);
+        let target_id = sanitize_audit_text(&target_id.into(), MAX_AUDIT_TARGET_ID_BYTES);
+        if action.trim().is_empty() || target_id.trim().is_empty() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "audit action and target_id must be non-empty",
+            )));
+        }
+        let lock = acquire_sidecar_lock(&self.state_dir)?;
+        let record = AuditRecord {
+            timestamp: now,
+            kind: AuditKind::IdempotentNoOp,
+            actor,
+            action,
+            target_id,
+            event_id: None,
+            reason: sanitize_audit_text(&reason.into(), MAX_AUDIT_REASON_BYTES),
+        };
+        self.append_audit_locked(&lock, &record)?;
+        Ok(record)
+    }
+
     /// Create a new PRD in `draft` state.
     pub fn create_prd(
         &self,
@@ -198,29 +353,30 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        let _lock = acquire_sidecar_lock(&self.state_dir)?;
-        let mut conn = projection::open_connection(&self.db_path(), false)?;
+        let target_id = prd_id.as_str().to_owned();
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(&actor_ref, "prd_created", &target_id, now, |lock, conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM prds WHERE prd_id = ?1",
+                    params![prd_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                return Err(StoreError::AlreadyExists {
+                    kind: "PRD",
+                    id: prd_id.to_string(),
+                });
+            }
 
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM prds WHERE prd_id = ?1",
-                params![prd_id.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if exists.is_some() {
-            return Err(StoreError::AlreadyExists {
-                kind: "PRD",
-                id: prd_id.to_string(),
+            let payload = EventPayload::PrdCreated(PrdCreatedData {
+                prd_id,
+                title: title.into(),
+                content_sha256: content_sha256.into(),
             });
-        }
-
-        let payload = EventPayload::PrdCreated(PrdCreatedData {
-            prd_id,
-            title: title.into(),
-            content_sha256: content_sha256.into(),
-        });
-        self.append_and_project_locked(&mut conn, actor, now, payload)
+            self.append_and_project_locked(lock, conn, actor, now, payload)
+        })
     }
 
     /// Transition an existing PRD status, enforcing explicit human approval authority
@@ -234,18 +390,25 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        let _lock = acquire_sidecar_lock(&self.state_dir)?;
-        let mut conn = projection::open_connection(&self.db_path(), false)?;
-        let prd = projection::load_prd(&conn, prd_id)?;
-        validate_prd_transition(prd.status, to, Some(&actor), authority)?;
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(
+            &actor_ref,
+            "prd_status_changed",
+            prd_id.as_str(),
+            now,
+            |lock, conn| {
+                let prd = projection::load_prd(conn, prd_id)?;
+                validate_prd_transition(prd.status, to, Some(&actor), authority)?;
 
-        let payload = EventPayload::PrdStatusChanged(PrdStatusChangedData {
-            prd_id: prd_id.clone(),
-            from: prd.status,
-            to,
-            note,
-        });
-        self.append_and_project_locked(&mut conn, actor, now, payload)
+                let payload = EventPayload::PrdStatusChanged(PrdStatusChangedData {
+                    prd_id: prd_id.clone(),
+                    from: prd.status,
+                    to,
+                    note,
+                });
+                self.append_and_project_locked(lock, conn, actor, now, payload)
+            },
+        )
     }
 
     /// Create a new task in `drafted` state under an owning PRD.
@@ -255,35 +418,36 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        let _lock = acquire_sidecar_lock(&self.state_dir)?;
-        let mut conn = projection::open_connection(&self.db_path(), false)?;
+        let target_id = input.task_id.as_str().to_owned();
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(&actor_ref, "task_created", &target_id, now, |lock, conn| {
+            let _ = projection::load_prd(conn, &input.prd_id)?;
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM tasks WHERE task_id = ?1",
+                    params![input.task_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                return Err(StoreError::AlreadyExists {
+                    kind: "Task",
+                    id: input.task_id.to_string(),
+                });
+            }
 
-        let _ = projection::load_prd(&conn, &input.prd_id)?;
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM tasks WHERE task_id = ?1",
-                params![input.task_id.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if exists.is_some() {
-            return Err(StoreError::AlreadyExists {
-                kind: "Task",
-                id: input.task_id.to_string(),
+            let conflict_files = projection::normalize_unique_paths(&input.conflict_files)?;
+            let payload = EventPayload::TaskCreated(TaskCreatedData {
+                task_id: input.task_id,
+                prd_id: input.prd_id,
+                title: input.title,
+                acceptance_criteria: input.acceptance_criteria,
+                conflict_files,
+                depends_on: input.depends_on,
+                verification_contract: input.verification_contract,
             });
-        }
-
-        let conflict_files = projection::normalize_unique_paths(&input.conflict_files)?;
-        let payload = EventPayload::TaskCreated(TaskCreatedData {
-            task_id: input.task_id,
-            prd_id: input.prd_id,
-            title: input.title,
-            acceptance_criteria: input.acceptance_criteria,
-            conflict_files,
-            depends_on: input.depends_on,
-            verification_contract: input.verification_contract,
-        });
-        self.append_and_project_locked(&mut conn, actor, now, payload)
+            self.append_and_project_locked(lock, conn, actor, now, payload)
+        })
     }
 
     /// Transition a task's status (enforcing readiness gate & owning-PRD approval binding).
@@ -295,175 +459,210 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        let _lock = acquire_sidecar_lock(&self.state_dir)?;
-        let mut conn = projection::open_connection(&self.db_path(), false)?;
-        let policy = projection::load_policy(&conn)?;
-        let ctx = projection::load_task_transition_context(&conn, task_id)?;
-        validate_task_status_transition(&ctx, to, reason.as_deref(), policy)?;
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(
+            &actor_ref,
+            "task_status_changed",
+            task_id.as_str(),
+            now,
+            |lock, conn| {
+                let policy = projection::load_policy(conn)?;
+                let ctx = projection::load_task_transition_context(conn, task_id)?;
+                validate_task_status_transition(&ctx, to, reason.as_deref(), policy)?;
 
-        let payload = EventPayload::TaskStatusChanged(TaskStatusChangedData {
-            task_id: task_id.clone(),
-            from: ctx.status,
-            to,
-            reason,
-        });
-        self.append_and_project_locked(&mut conn, actor, now, payload)
+                let payload = EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                    task_id: task_id.clone(),
+                    from: ctx.status,
+                    to,
+                    reason,
+                });
+                self.append_and_project_locked(lock, conn, actor, now, payload)
+            },
+        )
     }
 
     /// Atomically claim a ready task and acquire cross-PRD file conflict locks.
     pub fn claim_task(&self, input: ClaimTaskInput) -> Result<Event, StoreError> {
-        if input.lease_ttl_secs <= 0 {
-            return Err(StoreError::InvalidLease(
-                "lease_ttl_secs must be positive".to_owned(),
-            ));
-        }
-        if input.max_claim_age_secs < input.lease_ttl_secs {
-            return Err(StoreError::InvalidLease(
-                "max_claim_age_secs must be >= lease_ttl_secs".to_owned(),
-            ));
-        }
+        let actor_ref = input.holder.clone();
+        let target_id = input.task_id.as_str().to_owned();
+        let now = input.now;
+        self.run_locked_mutation(&actor_ref, "task_claimed", &target_id, now, |lock, conn| {
+            if input.lease_ttl_secs <= 0 {
+                return Err(StoreError::InvalidLease(
+                    "lease_ttl_secs must be positive".to_owned(),
+                ));
+            }
+            if input.max_claim_age_secs < input.lease_ttl_secs {
+                return Err(StoreError::InvalidLease(
+                    "max_claim_age_secs must be >= lease_ttl_secs".to_owned(),
+                ));
+            }
 
-        let _lock = acquire_sidecar_lock(&self.state_dir)?;
-        let mut conn = projection::open_connection(&self.db_path(), false)?;
+            let existing_claim: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM claims WHERE claim_id = ?1",
+                    params![input.claim_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if existing_claim.is_some() {
+                return Err(StoreError::AlreadyExists {
+                    kind: "Claim",
+                    id: input.claim_id.to_string(),
+                });
+            }
 
-        let existing_claim: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM claims WHERE claim_id = ?1",
-                params![input.claim_id.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if existing_claim.is_some() {
-            return Err(StoreError::AlreadyExists {
-                kind: "Claim",
-                id: input.claim_id.to_string(),
+            let task = projection::load_task(conn, &input.task_id)?;
+            let ctx = projection::load_task_transition_context(conn, &input.task_id)?;
+            validate_task_claim(&ctx)?;
+
+            let conflict_files = projection::normalize_unique_paths(&task.conflict_files)?;
+            projection::check_conflict_locks(conn, &conflict_files)?;
+
+            let lease_expires_at = input
+                .now
+                .checked_add_secs(input.lease_ttl_secs)
+                .ok_or_else(|| StoreError::InvalidLease("lease_expires_at overflow".to_owned()))?;
+            let max_expires_at = input
+                .now
+                .checked_add_secs(input.max_claim_age_secs)
+                .ok_or_else(|| StoreError::InvalidLease("max_expires_at overflow".to_owned()))?;
+
+            let holder = input.holder.clone();
+            let payload = EventPayload::TaskClaimed(TaskClaimedData {
+                claim_id: input.claim_id,
+                task_id: input.task_id,
+                prd_id: task.prd_id,
+                holder: input.holder,
+                lease_expires_at,
+                max_expires_at,
+                conflict_files,
             });
-        }
-
-        let task = projection::load_task(&conn, &input.task_id)?;
-        let ctx = projection::load_task_transition_context(&conn, &input.task_id)?;
-        validate_task_claim(&ctx)?;
-
-        let conflict_files = projection::normalize_unique_paths(&task.conflict_files)?;
-        projection::check_conflict_locks(&conn, &conflict_files)?;
-
-        let lease_expires_at = input
-            .now
-            .checked_add_secs(input.lease_ttl_secs)
-            .ok_or_else(|| StoreError::InvalidLease("lease_expires_at overflow".to_owned()))?;
-        let max_expires_at = input
-            .now
-            .checked_add_secs(input.max_claim_age_secs)
-            .ok_or_else(|| StoreError::InvalidLease("max_expires_at overflow".to_owned()))?;
-
-        let holder = input.holder.clone();
-        let payload = EventPayload::TaskClaimed(TaskClaimedData {
-            claim_id: input.claim_id,
-            task_id: input.task_id,
-            prd_id: task.prd_id,
-            holder: input.holder,
-            lease_expires_at,
-            max_expires_at,
-            conflict_files,
-        });
-        self.append_and_project_locked(&mut conn, holder, input.now, payload)
+            self.append_and_project_locked(lock, conn, holder, input.now, payload)
+        })
     }
 
     /// Record progress on an active claim (`claimed -> in_progress` or stays `in_progress`).
     pub fn record_progress(&self, input: RecordProgressInput) -> Result<Event, StoreError> {
-        let _lock = acquire_sidecar_lock(&self.state_dir)?;
-        let mut conn = projection::open_connection(&self.db_path(), false)?;
+        let actor_ref = input.actor.clone();
+        let target_id = input.claim_id.as_str().to_owned();
+        let now = input.now;
+        self.run_locked_mutation(
+            &actor_ref,
+            "claim_progress_recorded",
+            &target_id,
+            now,
+            |lock, conn| {
+                let claim = projection::load_claim(conn, &input.claim_id)?;
+                if claim.status != ClaimStatus::Active {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "claim {} is {}, not active",
+                                claim.claim_id, claim.status
+                            ),
+                        },
+                    ));
+                }
+                if input.now >= claim.lease_expires_at || input.now >= claim.max_expires_at {
+                    return Err(StoreError::ClaimExpired {
+                        claim_id: claim.claim_id.to_string(),
+                        expired_at: claim.lease_expires_at.to_rfc3339_z(),
+                    });
+                }
 
-        let claim = projection::load_claim(&conn, &input.claim_id)?;
-        if claim.status != ClaimStatus::Active {
-            return Err(StoreError::Transition(
-                TransitionError::ClaimInvariantFailed {
-                    reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
-                },
-            ));
-        }
-        if input.now >= claim.lease_expires_at || input.now >= claim.max_expires_at {
-            return Err(StoreError::ClaimExpired {
-                claim_id: claim.claim_id.to_string(),
-                expired_at: claim.lease_expires_at.to_rfc3339_z(),
-            });
-        }
+                let ctx = projection::load_task_transition_context(conn, &input.task_id)?;
+                let _ = validate_task_progress(&ctx, &input.claim_id, &input.actor)?;
+                let files_touched = projection::normalize_unique_paths(&input.files_touched)?;
 
-        let ctx = projection::load_task_transition_context(&conn, &input.task_id)?;
-        let _ = validate_task_progress(&ctx, &input.claim_id, &input.actor)?;
-        let files_touched = projection::normalize_unique_paths(&input.files_touched)?;
-
-        let payload = EventPayload::ClaimProgressRecorded(ClaimProgressRecordedData {
-            claim_id: input.claim_id,
-            task_id: input.task_id,
-            phase: input.phase,
-            summary: input.summary,
-            files_touched,
-        });
-        self.append_and_project_locked(&mut conn, input.actor, input.now, payload)
+                let payload = EventPayload::ClaimProgressRecorded(ClaimProgressRecordedData {
+                    claim_id: input.claim_id,
+                    task_id: input.task_id,
+                    phase: input.phase,
+                    summary: input.summary,
+                    files_touched,
+                });
+                self.append_and_project_locked(lock, conn, input.actor, input.now, payload)
+            },
+        )
     }
 
     /// Renew an active claim lease, gated by new progress and hard max-claim-age cutoff.
     pub fn renew_claim(&self, input: RenewClaimInput) -> Result<Event, StoreError> {
-        if input.lease_ttl_secs <= 0 {
-            return Err(StoreError::InvalidLease(
-                "lease_ttl_secs must be positive".to_owned(),
-            ));
-        }
+        let actor_ref = input.actor.clone();
+        let target_id = input.claim_id.as_str().to_owned();
+        let now = input.now;
+        self.run_locked_mutation(
+            &actor_ref,
+            "claim_renewed",
+            &target_id,
+            now,
+            |lock, conn| {
+                if input.lease_ttl_secs <= 0 {
+                    return Err(StoreError::InvalidLease(
+                        "lease_ttl_secs must be positive".to_owned(),
+                    ));
+                }
 
-        let _lock = acquire_sidecar_lock(&self.state_dir)?;
-        let mut conn = projection::open_connection(&self.db_path(), false)?;
+                let claim = projection::load_claim(conn, &input.claim_id)?;
+                if claim.status != ClaimStatus::Active {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "claim {} is {}, not active",
+                                claim.claim_id, claim.status
+                            ),
+                        },
+                    ));
+                }
+                if claim.holder != input.actor {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "actor {} cannot renew claim {} held by {}",
+                                input.actor, claim.claim_id, claim.holder
+                            ),
+                        },
+                    ));
+                }
+                if input.now >= claim.lease_expires_at {
+                    return Err(StoreError::ClaimExpired {
+                        claim_id: claim.claim_id.to_string(),
+                        expired_at: claim.lease_expires_at.to_rfc3339_z(),
+                    });
+                }
+                if input.now >= claim.max_expires_at
+                    || claim.lease_expires_at >= claim.max_expires_at
+                {
+                    return Err(StoreError::MaxClaimAgeExceeded {
+                        claim_id: claim.claim_id.to_string(),
+                        max_expires_at: claim.max_expires_at.to_rfc3339_z(),
+                    });
+                }
+                if claim.last_progress_seq <= claim.last_renewed_progress_seq {
+                    return Err(StoreError::RenewalRequiresProgress {
+                        claim_id: claim.claim_id.to_string(),
+                        last_renewed_progress_seq: claim.last_renewed_progress_seq,
+                    });
+                }
 
-        let claim = projection::load_claim(&conn, &input.claim_id)?;
-        if claim.status != ClaimStatus::Active {
-            return Err(StoreError::Transition(
-                TransitionError::ClaimInvariantFailed {
-                    reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
-                },
-            ));
-        }
-        if claim.holder != input.actor {
-            return Err(StoreError::Transition(
-                TransitionError::ClaimInvariantFailed {
-                    reason: format!(
-                        "actor {} cannot renew claim {} held by {}",
-                        input.actor, claim.claim_id, claim.holder
-                    ),
-                },
-            ));
-        }
-        if input.now >= claim.lease_expires_at {
-            return Err(StoreError::ClaimExpired {
-                claim_id: claim.claim_id.to_string(),
-                expired_at: claim.lease_expires_at.to_rfc3339_z(),
-            });
-        }
-        if input.now >= claim.max_expires_at || claim.lease_expires_at >= claim.max_expires_at {
-            return Err(StoreError::MaxClaimAgeExceeded {
-                claim_id: claim.claim_id.to_string(),
-                max_expires_at: claim.max_expires_at.to_rfc3339_z(),
-            });
-        }
-        if claim.last_progress_seq <= claim.last_renewed_progress_seq {
-            return Err(StoreError::RenewalRequiresProgress {
-                claim_id: claim.claim_id.to_string(),
-                last_renewed_progress_seq: claim.last_renewed_progress_seq,
-            });
-        }
+                let requested = input
+                    .now
+                    .checked_add_secs(input.lease_ttl_secs)
+                    .ok_or_else(|| {
+                        StoreError::InvalidLease("new_lease_expires_at overflow".to_owned())
+                    })?;
+                let new_lease_expires_at = requested.min(claim.max_expires_at);
 
-        let requested = input
-            .now
-            .checked_add_secs(input.lease_ttl_secs)
-            .ok_or_else(|| StoreError::InvalidLease("new_lease_expires_at overflow".to_owned()))?;
-        let new_lease_expires_at = requested.min(claim.max_expires_at);
-
-        let payload = EventPayload::ClaimRenewed(ClaimRenewedData {
-            claim_id: claim.claim_id,
-            task_id: claim.task_id,
-            new_lease_expires_at,
-            progress_seq: claim.last_progress_seq,
-        });
-        self.append_and_project_locked(&mut conn, input.actor, input.now, payload)
+                let payload = EventPayload::ClaimRenewed(ClaimRenewedData {
+                    claim_id: claim.claim_id,
+                    task_id: claim.task_id,
+                    new_lease_expires_at,
+                    progress_seq: claim.last_progress_seq,
+                });
+                self.append_and_project_locked(lock, conn, input.actor, input.now, payload)
+            },
+        )
     }
 
     /// Voluntarily release an active claim and free its conflict locks.
@@ -474,66 +673,95 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        let _lock = acquire_sidecar_lock(&self.state_dir)?;
-        let mut conn = projection::open_connection(&self.db_path(), false)?;
-        let claim = projection::load_claim(&conn, claim_id)?;
-        if claim.status != ClaimStatus::Active {
-            return Err(StoreError::Transition(
-                TransitionError::ClaimInvariantFailed {
-                    reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
-                },
-            ));
-        }
-        let task = projection::load_task(&conn, &claim.task_id)?;
-        if task.status == TaskStatus::Accepted {
-            return Err(StoreError::Transition(
-                TransitionError::ClaimInvariantFailed {
-                    reason: format!(
-                        "cannot release claim {} while task {} is accepted; complete the task instead",
-                        claim.claim_id, task.task_id
-                    ),
-                },
-            ));
-        }
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(
+            &actor_ref,
+            "claim_released",
+            claim_id.as_str(),
+            now,
+            |lock, conn| {
+                let claim = projection::load_claim(conn, claim_id)?;
+                if claim.status != ClaimStatus::Active {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "claim {} is {}, not active",
+                                claim.claim_id, claim.status
+                            ),
+                        },
+                    ));
+                }
+                let task = projection::load_task(conn, &claim.task_id)?;
+                if task.status == TaskStatus::Accepted {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "cannot release claim {} while task {} is accepted; complete the task instead",
+                                claim.claim_id, task.task_id
+                            ),
+                        },
+                    ));
+                }
 
-        let payload = EventPayload::ClaimReleased(ClaimReleasedData {
-            claim_id: claim.claim_id,
-            task_id: claim.task_id,
-            reason: reason.into(),
-        });
-        self.append_and_project_locked(&mut conn, actor, now, payload)
+                let payload = EventPayload::ClaimReleased(ClaimReleasedData {
+                    claim_id: claim.claim_id,
+                    task_id: claim.task_id,
+                    reason: reason.into(),
+                });
+                self.append_and_project_locked(lock, conn, actor, now, payload)
+            },
+        )
     }
 
     /// Reap all active claims whose lease or hard max-age cutoff has elapsed at `now`.
+    ///
+    /// When zero claims are stale, routes an `idempotent_no_op` record to sibling
+    /// `audit.jsonl` without writing to `events.jsonl`.
     pub fn reap_stale_claims(
         &self,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
-        let _lock = acquire_sidecar_lock(&self.state_dir)?;
-        let mut conn = projection::open_connection(&self.db_path(), false)?;
-        let stale = projection::find_stale_active_claims(&conn, now)?;
-        let mut events = Vec::with_capacity(stale.len());
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(&actor_ref, "claim_reaped", "*", now, |lock, conn| {
+            let stale = projection::find_stale_active_claims(conn, now)?;
+            if stale.is_empty() {
+                self.append_audit_locked(
+                    lock,
+                    &AuditRecord {
+                        timestamp: now,
+                        kind: AuditKind::IdempotentNoOp,
+                        actor,
+                        action: "claim_reaped".to_owned(),
+                        target_id: "*".to_owned(),
+                        event_id: None,
+                        reason: "no stale active claims to reap".to_owned(),
+                    },
+                )?;
+                return Ok(Vec::new());
+            }
 
-        for claim in stale {
-            let reason = if now >= claim.max_expires_at {
-                format!(
-                    "hard max-claim-age cutoff reached ({})",
-                    claim.max_expires_at.to_rfc3339_z()
-                )
-            } else {
-                format!("lease expired ({})", claim.lease_expires_at.to_rfc3339_z())
-            };
-            let payload = EventPayload::ClaimReaped(ClaimReapedData {
-                claim_id: claim.claim_id,
-                task_id: claim.task_id,
-                reason,
-            });
-            let ev = self.append_and_project_locked(&mut conn, actor.clone(), now, payload)?;
-            events.push(ev);
-        }
+            let mut events = Vec::with_capacity(stale.len());
+            for claim in stale {
+                let reason = if now >= claim.max_expires_at {
+                    format!(
+                        "hard max-claim-age cutoff reached ({})",
+                        claim.max_expires_at.to_rfc3339_z()
+                    )
+                } else {
+                    format!("lease expired ({})", claim.lease_expires_at.to_rfc3339_z())
+                };
+                let payload = EventPayload::ClaimReaped(ClaimReapedData {
+                    claim_id: claim.claim_id,
+                    task_id: claim.task_id,
+                    reason,
+                });
+                let ev = self.append_and_project_locked(lock, conn, actor.clone(), now, payload)?;
+                events.push(ev);
+            }
 
-        Ok(events)
+            Ok(events)
+        })
     }
 
     /// Submit completion evidence (`in_progress -> needs_review`) under the strict evidence gate.
@@ -545,32 +773,42 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        let _lock = acquire_sidecar_lock(&self.state_dir)?;
-        let mut conn = projection::open_connection(&self.db_path(), false)?;
-        let policy = projection::load_policy(&conn)?;
-        let claim = projection::load_claim(&conn, claim_id)?;
-        if claim.status != ClaimStatus::Active {
-            return Err(StoreError::Transition(
-                TransitionError::ClaimInvariantFailed {
-                    reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
-                },
-            ));
-        }
-        if now >= claim.lease_expires_at || now >= claim.max_expires_at {
-            return Err(StoreError::ClaimExpired {
-                claim_id: claim.claim_id.to_string(),
-                expired_at: claim.lease_expires_at.to_rfc3339_z(),
-            });
-        }
-        let ctx = projection::load_task_transition_context(&conn, task_id)?;
-        validate_evidence_submission(&ctx, claim_id, &actor, &evidence, policy)?;
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(
+            &actor_ref,
+            "evidence_submitted",
+            task_id.as_str(),
+            now,
+            |lock, conn| {
+                let policy = projection::load_policy(conn)?;
+                let claim = projection::load_claim(conn, claim_id)?;
+                if claim.status != ClaimStatus::Active {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "claim {} is {}, not active",
+                                claim.claim_id, claim.status
+                            ),
+                        },
+                    ));
+                }
+                if now >= claim.lease_expires_at || now >= claim.max_expires_at {
+                    return Err(StoreError::ClaimExpired {
+                        claim_id: claim.claim_id.to_string(),
+                        expired_at: claim.lease_expires_at.to_rfc3339_z(),
+                    });
+                }
+                let ctx = projection::load_task_transition_context(conn, task_id)?;
+                validate_evidence_submission(&ctx, claim_id, &actor, &evidence, policy)?;
 
-        let payload = EventPayload::EvidenceSubmitted(EvidenceSubmittedData {
-            task_id: task_id.clone(),
-            claim_id: claim_id.clone(),
-            evidence,
-        });
-        self.append_and_project_locked(&mut conn, actor, now, payload)
+                let payload = EventPayload::EvidenceSubmitted(EvidenceSubmittedData {
+                    task_id: task_id.clone(),
+                    claim_id: claim_id.clone(),
+                    evidence,
+                });
+                self.append_and_project_locked(lock, conn, actor, now, payload)
+            },
+        )
     }
 
     /// Persist a countersigned `VerifiedProof` from independent command re-execution.
@@ -581,48 +819,56 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        let _lock = acquire_sidecar_lock(&self.state_dir)?;
-        let mut conn = projection::open_connection(&self.db_path(), false)?;
-        let policy = projection::load_policy(&conn)?;
-        let ctx = projection::load_task_transition_context(&conn, &verified_proof.task_id)?;
-        if ctx.status != TaskStatus::NeedsReview {
-            return Err(StoreError::Transition(
-                TransitionError::InvalidTaskTransition {
-                    from: ctx.status.to_string(),
-                    to: "verification_recorded".to_owned(),
-                },
-            ));
-        }
-        if ctx.active_claim_id.as_ref() != Some(&verified_proof.claim_id) {
-            return Err(StoreError::Transition(
-                TransitionError::ClaimInvariantFailed {
-                    reason: format!(
-                        "VerifiedProof claim {} does not match active claim for {}",
-                        verified_proof.claim_id, verified_proof.task_id
-                    ),
-                },
-            ));
-        }
-        if policy.forbid_self_review
-            && ctx.active_claim_holder.as_ref() == Some(&verified_proof.verifier_id)
-        {
-            return Err(StoreError::Transition(
-                TransitionError::SelfReviewForbidden {
-                    reviewer: verified_proof.verifier_id.to_string(),
-                    holder: verified_proof.verifier_id.to_string(),
-                },
-            ));
-        }
-        verify_verified_proof(&verified_proof, verifier_trust).map_err(|problems| {
-            StoreError::Transition(TransitionError::ProofVerificationFailed { problems })
-        })?;
+        let target_id = verified_proof.task_id.as_str().to_owned();
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(
+            &actor_ref,
+            "verification_recorded",
+            &target_id,
+            now,
+            |lock, conn| {
+                let policy = projection::load_policy(conn)?;
+                let ctx = projection::load_task_transition_context(conn, &verified_proof.task_id)?;
+                if ctx.status != TaskStatus::NeedsReview {
+                    return Err(StoreError::Transition(
+                        TransitionError::InvalidTaskTransition {
+                            from: ctx.status.to_string(),
+                            to: "verification_recorded".to_owned(),
+                        },
+                    ));
+                }
+                if ctx.active_claim_id.as_ref() != Some(&verified_proof.claim_id) {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "VerifiedProof claim {} does not match active claim for {}",
+                                verified_proof.claim_id, verified_proof.task_id
+                            ),
+                        },
+                    ));
+                }
+                if policy.forbid_self_review
+                    && ctx.active_claim_holder.as_ref() == Some(&verified_proof.verifier_id)
+                {
+                    return Err(StoreError::Transition(
+                        TransitionError::SelfReviewForbidden {
+                            reviewer: verified_proof.verifier_id.to_string(),
+                            holder: verified_proof.verifier_id.to_string(),
+                        },
+                    ));
+                }
+                verify_verified_proof(&verified_proof, verifier_trust).map_err(|problems| {
+                    StoreError::Transition(TransitionError::ProofVerificationFailed { problems })
+                })?;
 
-        let payload = EventPayload::VerificationRecorded(VerificationRecordedData {
-            task_id: verified_proof.task_id.clone(),
-            claim_id: verified_proof.claim_id.clone(),
-            verified_proof,
-        });
-        self.append_and_project_locked(&mut conn, actor, now, payload)
+                let payload = EventPayload::VerificationRecorded(VerificationRecordedData {
+                    task_id: verified_proof.task_id.clone(),
+                    claim_id: verified_proof.claim_id.clone(),
+                    verified_proof,
+                });
+                self.append_and_project_locked(lock, conn, actor, now, payload)
+            },
+        )
     }
 
     /// Apply a signed `AcceptanceProof` (`needs_review -> accepted | rejected`).
@@ -636,36 +882,47 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        let _lock = acquire_sidecar_lock(&self.state_dir)?;
-        let mut conn = projection::open_connection(&self.db_path(), false)?;
-        let policy = projection::load_policy(&conn)?;
-        let ctx = projection::load_task_transition_context(&conn, &acceptance.task_id)?;
-        let submitted_evidence =
-            projection::load_evidence_bundle(&conn, &acceptance.task_id, &acceptance.claim_id)?;
-        let verified_proof = projection::load_latest_verified_proof(
-            &conn,
-            &acceptance.task_id,
-            &acceptance.claim_id,
-        )?;
+        let target_id = acceptance.task_id.as_str().to_owned();
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(
+            &actor_ref,
+            "task_reviewed",
+            &target_id,
+            now,
+            |lock, conn| {
+                let policy = projection::load_policy(conn)?;
+                let ctx = projection::load_task_transition_context(conn, &acceptance.task_id)?;
+                let submitted_evidence = projection::load_evidence_bundle(
+                    conn,
+                    &acceptance.task_id,
+                    &acceptance.claim_id,
+                )?;
+                let verified_proof = projection::load_latest_verified_proof(
+                    conn,
+                    &acceptance.task_id,
+                    &acceptance.claim_id,
+                )?;
 
-        let review_input = TaskReviewInput {
-            claim_id: &acceptance.claim_id,
-            evidence: &submitted_evidence,
-            acceptance: &acceptance,
-            reviewer_trust,
-            verified_proof: verified_proof.as_ref(),
-            verifier_trust,
-            authority,
-        };
-        let target_status = validate_task_review(&ctx, &review_input, policy)?;
+                let review_input = TaskReviewInput {
+                    claim_id: &acceptance.claim_id,
+                    evidence: &submitted_evidence,
+                    acceptance: &acceptance,
+                    reviewer_trust,
+                    verified_proof: verified_proof.as_ref(),
+                    verifier_trust,
+                    authority,
+                };
+                let target_status = validate_task_review(&ctx, &review_input, policy)?;
 
-        let payload = EventPayload::TaskReviewed(TaskReviewedData {
-            task_id: acceptance.task_id.clone(),
-            claim_id: acceptance.claim_id.clone(),
-            acceptance_proof: acceptance,
-            target_status,
-        });
-        self.append_and_project_locked(&mut conn, actor, now, payload)
+                let payload = EventPayload::TaskReviewed(TaskReviewedData {
+                    task_id: acceptance.task_id.clone(),
+                    claim_id: acceptance.claim_id.clone(),
+                    acceptance_proof: acceptance,
+                    target_status,
+                });
+                self.append_and_project_locked(lock, conn, actor, now, payload)
+            },
+        )
     }
 
     /// Finalize an accepted task (`accepted -> done`) and release its conflict locks,
@@ -679,35 +936,43 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        let _lock = acquire_sidecar_lock(&self.state_dir)?;
-        let mut conn = projection::open_connection(&self.db_path(), false)?;
-        let policy = projection::load_policy(&conn)?;
-        let ctx = projection::load_task_transition_context(&conn, task_id)?;
-        let submitted_evidence = projection::load_evidence_bundle(&conn, task_id, claim_id)?;
-        let acceptance = projection::load_latest_acceptance_proof(&conn, task_id, claim_id)?
-            .ok_or_else(|| {
-                StoreError::Transition(TransitionError::EvidenceGateFailed {
-                    reason: format!("no AcceptanceProof recorded for {task_id}/{claim_id}"),
-                })
-            })?;
-        let verified_proof = projection::load_latest_verified_proof(&conn, task_id, claim_id)?;
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(
+            &actor_ref,
+            "task_completed",
+            task_id.as_str(),
+            now,
+            |lock, conn| {
+                let policy = projection::load_policy(conn)?;
+                let ctx = projection::load_task_transition_context(conn, task_id)?;
+                let submitted_evidence = projection::load_evidence_bundle(conn, task_id, claim_id)?;
+                let acceptance = projection::load_latest_acceptance_proof(conn, task_id, claim_id)?
+                    .ok_or_else(|| {
+                        StoreError::Transition(TransitionError::EvidenceGateFailed {
+                            reason: format!("no AcceptanceProof recorded for {task_id}/{claim_id}"),
+                        })
+                    })?;
+                let verified_proof =
+                    projection::load_latest_verified_proof(conn, task_id, claim_id)?;
 
-        let completion_input = TaskCompletionInput {
-            claim_id,
-            evidence: &submitted_evidence,
-            acceptance: &acceptance,
-            reviewer_trust,
-            verified_proof: verified_proof.as_ref(),
-            verifier_trust,
-        };
-        validate_task_completion(&ctx, &completion_input, policy)?;
+                let completion_input = TaskCompletionInput {
+                    claim_id,
+                    evidence: &submitted_evidence,
+                    acceptance: &acceptance,
+                    reviewer_trust,
+                    verified_proof: verified_proof.as_ref(),
+                    verifier_trust,
+                };
+                validate_task_completion(&ctx, &completion_input, policy)?;
 
-        let payload = EventPayload::TaskCompleted(TaskCompletedData {
-            task_id: task_id.clone(),
-            claim_id: claim_id.clone(),
-            acceptance_proof_id: acceptance.id,
-        });
-        self.append_and_project_locked(&mut conn, actor, now, payload)
+                let payload = EventPayload::TaskCompleted(TaskCompletedData {
+                    task_id: task_id.clone(),
+                    claim_id: claim_id.clone(),
+                    acceptance_proof_id: acceptance.id,
+                });
+                self.append_and_project_locked(lock, conn, actor, now, payload)
+            },
+        )
     }
 
     /// Rebuild `state.db` completely from `events.jsonl` while verifying event hash-chain integrity.
@@ -716,33 +981,51 @@ impl Store {
     ) -> Result<(Self, ReplayReport), StoreError> {
         let dir = state_dir.as_ref().to_path_buf();
         let events_path = dir.join(EVENTS_LOG_FILENAME);
-        if !events_path.exists() {
+        if !inspect_regular_file(&events_path)? {
             return Err(StoreError::NotInitialized(dir.display().to_string()));
         }
 
         let _lock = acquire_sidecar_lock(&dir)?;
+        if !inspect_regular_file(&events_path)? {
+            return Err(StoreError::NotInitialized(dir.display().to_string()));
+        }
         let events = read_and_verify_event_log(&events_path)?;
+        if events.is_empty() {
+            return Err(StoreError::CorruptEventLog {
+                line: 0,
+                reason: "events.jsonl is empty; missing ProjectInitialized genesis event"
+                    .to_owned(),
+            });
+        }
 
         let tmp_db = dir.join("state.db.rebuilding");
+        let final_db = dir.join(STATE_DB_FILENAME);
+        let _ = inspect_sqlite_files(&tmp_db)?;
+        let _ = inspect_sqlite_files(&final_db)?;
         cleanup_sqlite_files(&tmp_db)?;
 
-        {
-            let mut conn = projection::open_connection(&tmp_db, true)?;
+        let build_res = (|| -> Result<(), StoreError> {
+            let mut conn = open_store_db(&tmp_db, true)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             for event in &events {
                 projection::apply_event_to_tx(&tx, event)?;
             }
             tx.commit()?;
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            Ok(())
+        })();
+        if let Err(err) = build_res {
+            let _ = cleanup_sqlite_files(&tmp_db);
+            return Err(err);
         }
 
         // Remove sidecar WAL/SHM files for temp and destination before atomic rename.
         remove_wal_sidecars(&tmp_db)?;
-        let final_db = dir.join(STATE_DB_FILENAME);
         remove_wal_sidecars(&final_db)?;
         fs::rename(&tmp_db, &final_db)?;
+        sync_dir(&dir)?;
 
-        let conn = projection::open_connection(&final_db, false)?;
+        let conn = open_store_db(&final_db, false)?;
         let snapshot = projection::build_canonical_snapshot(&conn)?;
         let report = ReplayReport {
             events_replayed: u64::try_from(events.len()).unwrap_or(0),
@@ -755,31 +1038,31 @@ impl Store {
 
     /// Read project status summary.
     pub fn status(&self) -> Result<ProjectStatus, StoreError> {
-        let conn = projection::open_connection(&self.db_path(), false)?;
+        let conn = open_store_db(&self.db_path(), false)?;
         projection::load_status(&conn)
     }
 
     /// List all PRDs ordered by `prd_id`.
     pub fn list_prds(&self) -> Result<Vec<PrdView>, StoreError> {
-        let conn = projection::open_connection(&self.db_path(), false)?;
+        let conn = open_store_db(&self.db_path(), false)?;
         projection::list_prds(&conn)
     }
 
     /// List all tasks ordered by `task_id`.
     pub fn list_tasks(&self) -> Result<Vec<TaskView>, StoreError> {
-        let conn = projection::open_connection(&self.db_path(), false)?;
+        let conn = open_store_db(&self.db_path(), false)?;
         projection::list_tasks(&conn)
     }
 
     /// Fetch a single task by ID.
     pub fn get_task(&self, task_id: &TaskId) -> Result<TaskView, StoreError> {
-        let conn = projection::open_connection(&self.db_path(), false)?;
+        let conn = open_store_db(&self.db_path(), false)?;
         projection::load_task(&conn, task_id)
     }
 
     /// Fetch a single claim by ID.
     pub fn get_claim(&self, claim_id: &ClaimId) -> Result<ClaimView, StoreError> {
-        let conn = projection::open_connection(&self.db_path(), false)?;
+        let conn = open_store_db(&self.db_path(), false)?;
         projection::load_claim(&conn, claim_id)
     }
 
@@ -789,7 +1072,7 @@ impl Store {
         task_id: &TaskId,
         claim_id: &ClaimId,
     ) -> Result<Vec<CommandProof>, StoreError> {
-        let conn = projection::open_connection(&self.db_path(), false)?;
+        let conn = open_store_db(&self.db_path(), false)?;
         projection::load_submitted_command_proofs(&conn, task_id, claim_id)
     }
 
@@ -799,7 +1082,7 @@ impl Store {
         task_id: &TaskId,
         claim_id: &ClaimId,
     ) -> Result<EvidenceBundle, StoreError> {
-        let conn = projection::open_connection(&self.db_path(), false)?;
+        let conn = open_store_db(&self.db_path(), false)?;
         projection::load_evidence_bundle(&conn, task_id, claim_id)
     }
 
@@ -809,32 +1092,78 @@ impl Store {
         task_id: &TaskId,
         claim_id: &ClaimId,
     ) -> Result<Option<VerifiedProof>, StoreError> {
-        let conn = projection::open_connection(&self.db_path(), false)?;
+        let conn = open_store_db(&self.db_path(), false)?;
         projection::load_latest_verified_proof(&conn, task_id, claim_id)
     }
 
     /// List all active cross-PRD file conflict locks ordered by `file_path`.
     pub fn list_conflict_locks(&self) -> Result<Vec<ConflictLockView>, StoreError> {
-        let conn = projection::open_connection(&self.db_path(), false)?;
+        let conn = open_store_db(&self.db_path(), false)?;
         projection::list_conflict_locks(&conn)
     }
 
     /// Produce a deterministic canonical snapshot + SHA-256 digest of the entire SQLite projection.
     pub fn canonical_snapshot(&self) -> Result<CanonicalStateSnapshot, StoreError> {
-        let conn = projection::open_connection(&self.db_path(), false)?;
+        let conn = open_store_db(&self.db_path(), false)?;
         projection::build_canonical_snapshot(&conn)
     }
 
-    /// Append a hash-chained event to `events.jsonl` first (`fsync`), then commit SQLite via `BEGIN IMMEDIATE`.
+    /// Execute a mutating closure strictly inside `state.lock`, verifying log/DB head parity
+    /// first and routing rejections to sibling `audit.jsonl`.
+    fn run_locked_mutation<T, F>(
+        &self,
+        actor: &ActorId,
+        action: &'static str,
+        target_id: &str,
+        now: Timestamp,
+        f: F,
+    ) -> Result<T, StoreError>
+    where
+        F: FnOnce(&SidecarLockGuard, &mut Connection) -> Result<T, StoreError>,
+    {
+        let lock = acquire_sidecar_lock(&self.state_dir)?;
+        let mut conn = open_store_db(&self.db_path(), false)?;
+
+        let result = (|| -> Result<T, StoreError> {
+            let _ = verify_db_and_log_head(&self.events_log_path(), &conn)?;
+            f(&lock, &mut conn)
+        })();
+
+        match result {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                if !matches!(err, StoreError::ProjectionFailedAfterLog { .. }) {
+                    let _ = self.append_audit_locked(
+                        &lock,
+                        &AuditRecord {
+                            timestamp: now,
+                            kind: AuditKind::Rejection,
+                            actor: actor.clone(),
+                            action: action.to_owned(),
+                            target_id: target_id.to_owned(),
+                            event_id: None,
+                            reason: sanitize_audit_text(&err.to_string(), MAX_AUDIT_REASON_BYTES),
+                        },
+                    );
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Append a hash-chained event to `events.jsonl` first (`fsync` via `sync_all`),
+    /// then commit SQLite via `BEGIN IMMEDIATE`.
+    ///
+    /// Taking `&SidecarLockGuard` proves at compile time that `state.lock` is held.
     fn append_and_project_locked(
         &self,
+        lock: &SidecarLockGuard,
         conn: &mut Connection,
         actor: ActorId,
         now: Timestamp,
         payload: EventPayload,
     ) -> Result<Event, StoreError> {
-        let (last_seq, last_event_id) = projection::load_head(conn)?;
-        verify_log_head_matches_db(&self.events_log_path(), last_seq, last_event_id.as_ref())?;
+        let (last_seq, last_event_id) = verify_db_and_log_head(&self.events_log_path(), conn)?;
         let next_seq = last_seq
             .checked_add(1)
             .ok_or_else(|| StoreError::CorruptEventLog {
@@ -842,97 +1171,569 @@ impl Store {
                 reason: "event sequence overflow".to_owned(),
             })?;
 
+        let target_id = payload_target_id(&payload);
         let event = Event::new(next_seq, last_event_id, now, actor, payload)?;
         let mut line = canonical_json_bytes(&event)?;
         line.push(b'\n');
 
-        // Step 1 (Log-First): append to `events.jsonl` and sync before touching SQLite.
-        let mut log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.events_log_path())?;
-        log_file.write_all(&line)?;
-        log_file.sync_data()?;
+        // Step 1 (Log-First): append to `events.jsonl` and fsync (`sync_all`) BEFORE SQLite.
+        let events_path = self.events_log_path();
+        let (mut log_file, created) =
+            open_regular_file(&events_path, RegularOpenMode::AppendOrCreate)?;
+        let prev_len = log_file.metadata()?.len();
+        if let Err(write_err) = log_file.write_all(&line) {
+            if log_file.metadata().is_ok_and(|m| m.len() > prev_len) {
+                let _ = log_file.set_len(prev_len);
+                let _ = log_file.sync_all();
+            }
+            return Err(StoreError::Io(write_err));
+        }
+        log_file.sync_all()?;
+        if created {
+            sync_dir(&self.state_dir)?;
+        }
 
         // Step 2: atomically project into SQLite inside `BEGIN IMMEDIATE`.
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        projection::apply_event_to_tx(&tx, &event)?;
-        tx.commit()?;
+        let proj_res = (|| -> Result<(), StoreError> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            projection::apply_event_to_tx(&tx, &event)?;
+            tx.commit()?;
+            Ok(())
+        })();
+
+        if let Err(proj_err) = proj_res {
+            let reason = sanitize_audit_text(&proj_err.to_string(), MAX_AUDIT_REASON_BYTES);
+            let _ = self.append_audit_locked(
+                lock,
+                &AuditRecord {
+                    timestamp: now,
+                    kind: AuditKind::WriteFailedAfterLog,
+                    actor: event.actor.clone(),
+                    action: event.payload.action_name().to_owned(),
+                    target_id,
+                    event_id: Some(event.id.clone()),
+                    reason: reason.clone(),
+                },
+            );
+            return Err(StoreError::ProjectionFailedAfterLog {
+                seq: event.seq,
+                event_id: event.id.to_string(),
+                reason,
+            });
+        }
 
         Ok(event)
     }
+
+    /// Append a canonical JSONL record to sibling `audit.jsonl`.
+    ///
+    /// Taking `&SidecarLockGuard` proves at compile time that `state.lock` is held.
+    fn append_audit_locked(
+        &self,
+        _lock: &SidecarLockGuard,
+        record: &AuditRecord,
+    ) -> Result<(), StoreError> {
+        let audit_path = self.audit_log_path();
+        let mut line = canonical_json_bytes(record)?;
+        line.push(b'\n');
+        let (mut file, created) = open_regular_file(&audit_path, RegularOpenMode::AppendOrCreate)?;
+        let prev_len = file.metadata()?.len();
+        if let Err(write_err) = file.write_all(&line) {
+            if file.metadata().is_ok_and(|m| m.len() > prev_len) {
+                let _ = file.set_len(prev_len);
+                let _ = file.sync_all();
+            }
+            return Err(StoreError::Io(write_err));
+        }
+        file.sync_all()?;
+        if created {
+            sync_dir(&self.state_dir)?;
+        }
+        Ok(())
+    }
 }
 
-fn verify_log_head_matches_db(
-    events_path: &Path,
-    db_last_seq: u64,
-    db_last_event_id: Option<&EventId>,
-) -> Result<(), StoreError> {
-    if !events_path.exists() {
-        if db_last_seq == 0 && db_last_event_id.is_none() {
-            return Ok(());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegularOpenMode {
+    ReadOnly,
+    ReadWriteOrCreate,
+    AppendOrCreate,
+}
+
+fn ensure_regular_metadata(path: &Path, meta: &Metadata) -> Result<(), StoreError> {
+    if meta.file_type().is_symlink() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to follow symlink at {}", path.display()),
+        )));
+    }
+    if !meta.is_file() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("expected regular file at {}", path.display()),
+        )));
+    }
+    Ok(())
+}
+
+/// Inspect `path` without following symlinks.
+///
+/// Returns `Ok(true)` if a regular file exists, `Ok(false)` if missing, and `Err`
+/// if `path` is a symlink (including dangling symlinks) or non-regular file.
+fn inspect_regular_file(path: &Path) -> Result<bool, StoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure_regular_metadata(path, &meta)?;
+            Ok(true)
         }
-        return Err(StoreError::CorruptEventLog {
-            line: 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(StoreError::Io(e)),
+    }
+}
+
+fn inspect_sqlite_files(db_path: &Path) -> Result<bool, StoreError> {
+    let main_exists = inspect_regular_file(db_path)?;
+    let base = db_path.as_os_str().to_string_lossy();
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{base}{suffix}"));
+        let _ = inspect_regular_file(&sidecar)?;
+    }
+    Ok(main_exists)
+}
+
+fn open_store_db(db_path: &Path, create_if_missing: bool) -> Result<Connection, StoreError> {
+    let _ = inspect_sqlite_files(db_path)?;
+    projection::open_connection(db_path, create_if_missing)
+}
+
+/// Open a regular file while defending against symlink following and TOCTOU swaps.
+///
+/// Uses `create_new(true)` (`O_CREAT | O_EXCL`, which atomically refuses dangling
+/// symlinks) when creating, and verifies `is_file()` plus Unix `(dev, ino)` identity
+/// parity when opening an existing file.
+fn open_regular_file(path: &Path, mode: RegularOpenMode) -> Result<(File, bool), StoreError> {
+    const MAX_OPEN_RETRIES: usize = 4;
+
+    for _ in 0..MAX_OPEN_RETRIES {
+        match fs::symlink_metadata(path) {
+            Ok(pre_meta) => {
+                ensure_regular_metadata(path, &pre_meta)?;
+                let mut opts = OpenOptions::new();
+                match mode {
+                    RegularOpenMode::ReadOnly => {
+                        opts.read(true);
+                    }
+                    RegularOpenMode::ReadWriteOrCreate => {
+                        opts.read(true).write(true);
+                    }
+                    RegularOpenMode::AppendOrCreate => {
+                        opts.write(true).append(true);
+                    }
+                }
+                let file = match opts.open(path) {
+                    Ok(f) => f,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && mode != RegularOpenMode::ReadOnly =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(StoreError::Io(e)),
+                };
+                let post_meta = file.metadata()?;
+                if !post_meta.is_file() {
+                    return Err(StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("expected regular file at {}", path.display()),
+                    )));
+                }
+                #[cfg(unix)]
+                if pre_meta.dev() != post_meta.dev() || pre_meta.ino() != post_meta.ino() {
+                    return Err(StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "file identity changed while opening {} (possible symlink swap)",
+                            path.display()
+                        ),
+                    )));
+                }
+                return Ok((file, false));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut opts = OpenOptions::new();
+                match mode {
+                    RegularOpenMode::ReadOnly => return Err(StoreError::Io(e)),
+                    RegularOpenMode::ReadWriteOrCreate => {
+                        opts.read(true).write(true).create_new(true);
+                    }
+                    RegularOpenMode::AppendOrCreate => {
+                        opts.write(true).append(true).create_new(true);
+                    }
+                }
+                match opts.open(path) {
+                    Ok(file) => {
+                        let post_meta = file.metadata()?;
+                        if !post_meta.is_file() {
+                            return Err(StoreError::Io(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("expected regular file at {}", path.display()),
+                            )));
+                        }
+                        return Ok((file, true));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(StoreError::Io(err)),
+                }
+            }
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+    }
+
+    Err(StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        format!(
+            "concurrent file contention while opening {}",
+            path.display()
+        ),
+    )))
+}
+
+fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        let dir_file = File::open(dir)?;
+        dir_file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+fn payload_target_id(payload: &EventPayload) -> String {
+    match payload {
+        EventPayload::ProjectInitialized(d) => d.project_id.to_string(),
+        EventPayload::PrdCreated(d) => d.prd_id.to_string(),
+        EventPayload::PrdStatusChanged(d) => d.prd_id.to_string(),
+        EventPayload::TaskCreated(d) => d.task_id.to_string(),
+        EventPayload::TaskStatusChanged(d) => d.task_id.to_string(),
+        EventPayload::TaskClaimed(d) => d.task_id.to_string(),
+        EventPayload::ClaimProgressRecorded(d) => d.claim_id.to_string(),
+        EventPayload::ClaimRenewed(d) => d.claim_id.to_string(),
+        EventPayload::ClaimReleased(d) => d.claim_id.to_string(),
+        EventPayload::ClaimReaped(d) => d.claim_id.to_string(),
+        EventPayload::EvidenceSubmitted(d) => d.task_id.to_string(),
+        EventPayload::VerificationRecorded(d) => d.task_id.to_string(),
+        EventPayload::TaskReviewed(d) => d.task_id.to_string(),
+        EventPayload::TaskCompleted(d) => d.task_id.to_string(),
+    }
+}
+
+fn sanitize_audit_text(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    if cleaned.len() <= max_bytes {
+        return cleaned;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    cleaned[..end].to_owned()
+}
+
+fn verify_db_and_log_head(
+    events_path: &Path,
+    conn: &Connection,
+) -> Result<(u64, Option<EventId>), StoreError> {
+    let (db_seq, db_event_id) = projection::load_head(conn)?;
+    let (idx_seq, idx_event_id) = projection::load_events_index_head(conn)?;
+    let log_exists = inspect_regular_file(events_path)?;
+    let log_head = if log_exists {
+        read_verified_log_tail(events_path)?
+    } else {
+        None
+    };
+
+    if (db_seq == 0) != db_event_id.is_none() {
+        return Err(StoreError::LogDbDivergence {
+            log_seq: log_head.as_ref().map_or(0, |(s, _)| *s),
+            log_event_id: log_head.as_ref().map(|(_, id)| id.to_string()),
+            db_seq,
+            db_event_id: db_event_id.map(|id| id.to_string()),
+            reason: "state.db meta head seq/event_id pair is inconsistent".to_owned(),
+        });
+    }
+    if idx_seq != db_seq || idx_event_id != db_event_id {
+        return Err(StoreError::LogDbDivergence {
+            log_seq: log_head.as_ref().map_or(0, |(s, _)| *s),
+            log_event_id: log_head.as_ref().map(|(_, id)| id.to_string()),
+            db_seq,
+            db_event_id: db_event_id.map(|id| id.to_string()),
             reason: format!(
-                "events.jsonl missing while state.db is at seq {db_last_seq}; run replay"
+                "state.db meta head (seq={db_seq}) disagrees with events_index head (seq={idx_seq})"
             ),
         });
     }
 
-    let file = File::open(events_path)?;
-    let reader = BufReader::new(file);
-    let mut last_line: Option<(usize, String)> = None;
-    for (idx, line_res) in reader.lines().enumerate() {
-        let line = line_res?;
-        if !line.trim().is_empty() {
-            last_line = Some((idx + 1, line));
-        }
-    }
-
-    match last_line {
+    match log_head {
         None => {
-            if db_last_seq == 0 && db_last_event_id.is_none() {
-                Ok(())
+            if db_seq == 0 && db_event_id.is_none() {
+                Ok((0, None))
             } else {
-                Err(StoreError::CorruptEventLog {
-                    line: 0,
-                    reason: format!(
-                        "events.jsonl is empty while state.db is at seq {db_last_seq}; run replay"
-                    ),
+                Err(StoreError::LogDbDivergence {
+                    log_seq: 0,
+                    log_event_id: None,
+                    db_seq,
+                    db_event_id: db_event_id.map(|id| id.to_string()),
+                    reason: if log_exists {
+                        "events.jsonl is empty while state.db has projected events".to_owned()
+                    } else {
+                        "events.jsonl is missing while state.db has projected events".to_owned()
+                    },
                 })
             }
         }
-        Some((line_no, line)) => {
-            let tail: Event =
-                serde_json::from_str(&line).map_err(|e| StoreError::CorruptEventLog {
-                    line: line_no,
-                    reason: format!("corrupt tail event in events.jsonl: {e}"),
-                })?;
-            if tail.seq != db_last_seq || Some(&tail.id) != db_last_event_id {
-                return Err(StoreError::CorruptEventLog {
-                    line: line_no,
-                    reason: format!(
-                        "events.jsonl head (seq={}, id={}) diverges from state.db (seq={db_last_seq}, id={db_last_event_id:?}); run replay_from_empty()",
-                        tail.seq, tail.id
-                    ),
+        Some((log_seq, log_event_id)) => {
+            if log_seq > db_seq {
+                return Err(StoreError::LogDbDivergence {
+                    log_seq,
+                    log_event_id: Some(log_event_id.to_string()),
+                    db_seq,
+                    db_event_id: db_event_id.map(|id| id.to_string()),
+                    reason: "events.jsonl is ahead of state.db".to_owned(),
                 });
             }
-            Ok(())
+            if log_seq < db_seq {
+                return Err(StoreError::LogDbDivergence {
+                    log_seq,
+                    log_event_id: Some(log_event_id.to_string()),
+                    db_seq,
+                    db_event_id: db_event_id.map(|id| id.to_string()),
+                    reason: "events.jsonl is behind state.db".to_owned(),
+                });
+            }
+            if db_event_id.as_ref() != Some(&log_event_id) {
+                return Err(StoreError::LogDbDivergence {
+                    log_seq,
+                    log_event_id: Some(log_event_id.to_string()),
+                    db_seq,
+                    db_event_id: db_event_id.map(|id| id.to_string()),
+                    reason: "events.jsonl tail EventId differs from state.db head".to_owned(),
+                });
+            }
+            Ok((db_seq, db_event_id))
         }
     }
 }
 
+fn read_verified_log_tail(events_path: &Path) -> Result<Option<(u64, EventId)>, StoreError> {
+    let Some(line) = read_last_event_line(events_path)? else {
+        return Ok(None);
+    };
+    let tail: Event = serde_json::from_str(&line).map_err(|e| StoreError::CorruptEventLog {
+        line: 0,
+        reason: format!("corrupt tail event in events.jsonl: {e}"),
+    })?;
+    if tail.seq == 0 {
+        return Err(StoreError::CorruptEventLog {
+            line: 0,
+            reason: "tail event has invalid seq 0".to_owned(),
+        });
+    }
+    if (tail.seq == 1) != tail.parent_id.is_none() {
+        return Err(StoreError::CorruptEventLog {
+            line: 0,
+            reason: format!(
+                "tail event seq {} has invalid parent_id linkage ({:?})",
+                tail.seq, tail.parent_id
+            ),
+        });
+    }
+
+    let recomputed_id = Event::compute_id(
+        tail.seq,
+        tail.parent_id.as_ref(),
+        tail.timestamp,
+        &tail.actor,
+        &tail.payload,
+    )
+    .map_err(|e| StoreError::CorruptEventLog {
+        line: 0,
+        reason: format!("failed to recompute tail EventId: {e}"),
+    })?;
+    if recomputed_id != tail.id {
+        return Err(StoreError::CorruptEventLog {
+            line: 0,
+            reason: format!(
+                "tail EventId digest mismatch: expected {}, got {}",
+                recomputed_id, tail.id
+            ),
+        });
+    }
+
+    Ok(Some((tail.seq, tail.id)))
+}
+
+/// Read the final non-empty line from `events.jsonl` in O(1) bounded tail chunks.
+///
+/// Fails closed if a non-empty log file lacks a trailing newline (`\n`) or if the
+/// tail line exceeds [`MAX_EVENT_LINE_BYTES`].
+fn read_last_event_line(events_path: &Path) -> Result<Option<String>, StoreError> {
+    let max_line_bytes = u64::try_from(MAX_EVENT_LINE_BYTES).unwrap_or(u64::MAX);
+    let (mut file, _) = open_regular_file(events_path, RegularOpenMode::ReadOnly)?;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(None);
+    }
+
+    let mut last_byte = [0u8; 1];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last_byte)?;
+    if last_byte[0] != b'\n' {
+        return Err(StoreError::CorruptEventLog {
+            line: 0,
+            reason: "events.jsonl ends with an unterminated line (missing trailing newline)"
+                .to_owned(),
+        });
+    }
+
+    let mut buf = vec![0u8; TAIL_SCAN_CHUNK_BYTES];
+    let mut cursor = len;
+    let mut end_of_line: Option<u64> = None;
+
+    while cursor > 0 {
+        let chunk_start = cursor.saturating_sub(TAIL_SCAN_CHUNK_BYTES as u64);
+        let chunk_len = usize::try_from(cursor - chunk_start).unwrap_or(TAIL_SCAN_CHUNK_BYTES);
+        file.seek(SeekFrom::Start(chunk_start))?;
+        file.read_exact(&mut buf[..chunk_len])?;
+
+        for (rel_idx, &byte) in buf[..chunk_len].iter().enumerate().rev() {
+            let abs_pos = chunk_start + u64::try_from(rel_idx).unwrap_or(0);
+            match end_of_line {
+                None => {
+                    if !matches!(byte, b'\n' | b'\r' | b' ' | b'\t') {
+                        end_of_line = Some(abs_pos + 1);
+                    }
+                }
+                Some(line_end) => {
+                    if byte == b'\n' {
+                        let line_start = abs_pos + 1;
+                        return read_bounded_utf8_slice(&mut file, line_start, line_end).map(Some);
+                    }
+                }
+            }
+        }
+
+        let scanned_end = end_of_line.unwrap_or(len);
+        if scanned_end.saturating_sub(chunk_start) > max_line_bytes {
+            return Err(StoreError::CorruptEventLog {
+                line: 0,
+                reason: format!(
+                    "tail event line exceeds maximum allowed size ({MAX_EVENT_LINE_BYTES} bytes)"
+                ),
+            });
+        }
+        cursor = chunk_start;
+    }
+
+    match end_of_line {
+        None => Ok(None),
+        Some(line_end) => read_bounded_utf8_slice(&mut file, 0, line_end).map(Some),
+    }
+}
+
+fn read_bounded_utf8_slice(file: &mut File, start: u64, end: u64) -> Result<String, StoreError> {
+    let max_line_bytes = u64::try_from(MAX_EVENT_LINE_BYTES).unwrap_or(u64::MAX);
+    let byte_len = end.saturating_sub(start);
+    if byte_len > max_line_bytes {
+        return Err(StoreError::CorruptEventLog {
+            line: 0,
+            reason: format!(
+                "tail event line exceeds maximum allowed size ({MAX_EVENT_LINE_BYTES} bytes)"
+            ),
+        });
+    }
+    let slice_len = usize::try_from(byte_len).map_err(|_| StoreError::CorruptEventLog {
+        line: 0,
+        reason: "tail event line length exceeds usize".to_owned(),
+    })?;
+    let mut raw = vec![0u8; slice_len];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut raw)?;
+    String::from_utf8(raw).map_err(|e| StoreError::CorruptEventLog {
+        line: 0,
+        reason: format!("tail event line is not valid UTF-8: {e}"),
+    })
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    label: &str,
+    line_no: usize,
+) -> Result<Option<String>, StoreError> {
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut buf = Vec::new();
+    let bytes_read = reader.take(limit).read_until(b'\n', &mut buf)?;
+    if bytes_read == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(StoreError::CorruptEventLog {
+            line: line_no,
+            reason: format!("{label} line exceeds maximum allowed size ({max_bytes} bytes)"),
+        });
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| StoreError::CorruptEventLog {
+            line: line_no,
+            reason: format!("{label} line is not valid UTF-8: {e}"),
+        })
+}
+
 fn read_and_verify_event_log(events_path: &Path) -> Result<Vec<Event>, StoreError> {
-    let file = File::open(events_path)?;
-    let reader = BufReader::new(file);
+    let (mut file, _) = open_regular_file(events_path, RegularOpenMode::ReadOnly)?;
+    let len = file.metadata()?.len();
+    if len > 0 {
+        let mut last_byte = [0u8; 1];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last_byte)?;
+        if last_byte[0] != b'\n' {
+            return Err(StoreError::CorruptEventLog {
+                line: 0,
+                reason: "events.jsonl ends with an unterminated line (missing trailing newline)"
+                    .to_owned(),
+            });
+        }
+        file.seek(SeekFrom::Start(0))?;
+    }
+
+    let mut reader = BufReader::new(file);
     let mut events = Vec::new();
     let mut expected_seq = 1u64;
     let mut prev_id: Option<EventId> = None;
+    let mut line_no = 0usize;
 
-    for (idx, line_res) in reader.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = line_res?;
+    while let Some(line) = read_bounded_line(
+        &mut reader,
+        MAX_EVENT_LINE_BYTES,
+        "events.jsonl",
+        line_no + 1,
+    )? {
+        line_no += 1;
         if line.trim().is_empty() {
             continue;
         }
@@ -990,7 +1791,7 @@ fn read_and_verify_event_log(events_path: &Path) -> Result<Vec<Event>, StoreErro
 }
 
 fn cleanup_sqlite_files(db_path: &Path) -> Result<(), StoreError> {
-    if db_path.exists() {
+    if inspect_regular_file(db_path)? {
         fs::remove_file(db_path)?;
     }
     remove_wal_sidecars(db_path)
@@ -1000,7 +1801,7 @@ fn remove_wal_sidecars(db_path: &Path) -> Result<(), StoreError> {
     let base = db_path.as_os_str().to_string_lossy();
     for suffix in ["-wal", "-shm"] {
         let sidecar = PathBuf::from(format!("{base}{suffix}"));
-        if sidecar.exists() {
+        if inspect_regular_file(&sidecar)? {
             fs::remove_file(sidecar)?;
         }
     }

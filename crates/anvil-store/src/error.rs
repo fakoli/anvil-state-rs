@@ -122,10 +122,50 @@ pub enum StoreError {
         max_expires_at: String,
     },
 
+    /// `events.jsonl` head diverged from `state.db` projection head; mutations fail closed
+    /// until `replay_from_empty()` reconciles the SQLite projection.
+    #[error(
+        "events.jsonl head (seq={log_seq}, id={log_event_id:?}) diverged from state.db (seq={db_seq}, id={db_event_id:?}): {reason}; run replay_from_empty()"
+    )]
+    LogDbDivergence {
+        /// Last sequence number observed in `events.jsonl` (`0` if empty or missing).
+        log_seq: u64,
+        /// Last event ID observed in `events.jsonl`, if any.
+        log_event_id: Option<String>,
+        /// Last sequence number projected in `state.db`.
+        db_seq: u64,
+        /// Last event ID projected in `state.db`, if any.
+        db_event_id: Option<String>,
+        /// Specific divergence diagnosis.
+        reason: String,
+    },
+
+    /// Event was durably fsynced to `events.jsonl`, then SQLite projection commit failed.
+    #[error(
+        "event {event_id} (seq={seq}) was fsynced to events.jsonl but SQLite projection failed: {reason}; run replay_from_empty()"
+    )]
+    ProjectionFailedAfterLog {
+        /// Sequence number of the durable log event.
+        seq: u64,
+        /// EventId of the durable log event.
+        event_id: String,
+        /// Underlying projection error message.
+        reason: String,
+    },
+
     /// Event log failed sequence, parent hash-chain, or EventId verification.
     #[error("corrupt event log at line {line}: {reason}")]
     CorruptEventLog {
         /// 1-based line number in `events.jsonl`.
+        line: usize,
+        /// Specific integrity violation.
+        reason: String,
+    },
+
+    /// Sibling `audit.jsonl` failed bounded read or JSON schema parsing.
+    #[error("corrupt audit log at line {line}: {reason}")]
+    CorruptAuditLog {
+        /// 1-based line number in `audit.jsonl`.
         line: usize,
         /// Specific integrity violation.
         reason: String,

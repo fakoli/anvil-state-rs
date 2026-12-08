@@ -1,0 +1,754 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use anvil_core::{
+    ActorId, Event, EventPayload, EvidenceGatePolicy, PrdCreatedData, PrdId, PrdStatus, ProjectId,
+    Timestamp, canonical_json_bytes, sha256_hex,
+};
+use anvil_store::{
+    AUDIT_LOG_FILENAME, AuditKind, AuditRecord, EVENTS_LOG_FILENAME, STATE_DB_FILENAME,
+    STATE_LOCK_FILENAME, Store, StoreError,
+};
+use rusqlite::Connection;
+use tempfile::TempDir;
+
+fn ts(s: &str) -> Timestamp {
+    Timestamp::parse_rfc3339_z(s).unwrap()
+}
+
+fn actor(s: &str) -> ActorId {
+    ActorId::new(s).unwrap()
+}
+
+fn init_store(dir: &TempDir) -> Store {
+    Store::init(
+        dir.path(),
+        ProjectId::new("prj-t0062").unwrap(),
+        "Write Coordinator Test",
+        actor("human:lead"),
+        ts("2026-01-01T00:00:00Z"),
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap()
+}
+
+fn non_empty_lines(path: &std::path::Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+#[test]
+fn sidecar_state_lock_serializes_mutations_without_locking_events_jsonl() {
+    let dir = TempDir::new().unwrap();
+    let store = init_store(&dir);
+
+    // Acquire exclusive OS lock on the dedicated sidecar `state.lock`.
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(store.lock_path())
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    // Prove `events.jsonl` is NOT locked while `state.lock` is held: an independent
+    // caller can acquire/release `try_lock` on `events.jsonl` freely.
+    let events_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(store.events_log_path())
+        .unwrap();
+    events_file
+        .try_lock()
+        .expect("events.jsonl must never be locked directly by the store");
+    events_file.unlock().unwrap();
+    drop(events_file);
+
+    // Launch a concurrent mutation while `state.lock` is held: it MUST block until released.
+    let store_clone = store.clone();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let ev = store_clone
+            .create_prd(
+                PrdId::new("PRD-BLOCKED").unwrap(),
+                "Blocked behind state.lock",
+                sha256_hex(b"blocked"),
+                actor("human:lead"),
+                ts("2026-01-01T00:00:10Z"),
+            )
+            .unwrap();
+        done_tx.send(ev).unwrap();
+    });
+
+    started_rx.recv().unwrap();
+    // Wait briefly to confirm the writer cannot proceed or assign seq while `state.lock` is held.
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "mutation must block while sidecar state.lock is exclusively held"
+    );
+    assert_eq!(
+        non_empty_lines(&store.events_log_path()).len(),
+        1,
+        "events.jsonl must not be appended while sidecar state.lock is held"
+    );
+
+    // Release `state.lock` -> blocked writer proceeds and assigns seq 2 cleanly.
+    lock_file.unlock().unwrap();
+    drop(lock_file);
+
+    let ev = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("mutation should complete immediately after state.lock release");
+    handle.join().unwrap();
+
+    assert_eq!(ev.seq, 2);
+    assert!(ev.parent_id.is_some());
+    assert_eq!(non_empty_lines(&store.events_log_path()).len(), 2);
+    let (head_seq, head_id) = store.verify_head_parity().unwrap();
+    assert_eq!(head_seq, 2);
+    assert_eq!(head_id, Some(ev.id));
+}
+
+#[test]
+fn log_first_append_and_fsync_precedes_sqlite_commit_and_logs_write_failed_after_log() {
+    let dir = TempDir::new().unwrap();
+    let store = init_store(&dir);
+    let prd1_ev = store
+        .create_prd(
+            PrdId::new("PRD-1").unwrap(),
+            "Healthy PRD",
+            sha256_hex(b"prd1"),
+            actor("human:lead"),
+            ts("2026-01-01T00:00:01Z"),
+        )
+        .unwrap();
+    assert_eq!(prd1_ev.seq, 2);
+
+    // Inject a deterministic SQLite failure triggered inside `BEGIN IMMEDIATE` projection.
+    let conn = Connection::open(store.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_prd_fault BEFORE INSERT ON prds
+         WHEN NEW.prd_id = 'PRD-FAULT'
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated sqlite projection crash');
+         END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Attempt mutation: `events.jsonl` MUST be appended + fsynced BEFORE SQLite fails.
+    let err = store
+        .create_prd(
+            PrdId::new("PRD-FAULT").unwrap(),
+            "Should survive in events.jsonl",
+            sha256_hex(b"fault"),
+            actor("human:lead"),
+            ts("2026-01-01T00:00:02Z"),
+        )
+        .unwrap_err();
+    let (durable_seq, durable_event_id) = match err {
+        StoreError::ProjectionFailedAfterLog {
+            seq,
+            event_id,
+            reason,
+        } => {
+            assert_eq!(seq, 3);
+            assert!(
+                reason.contains("simulated sqlite projection crash"),
+                "unexpected projection failure reason: {reason}"
+            );
+            (seq, event_id)
+        }
+        other => panic!("expected ProjectionFailedAfterLog, got {other:?}"),
+    };
+
+    // 1. Event seq=3 is already durably written to `events.jsonl` with trailing newline!
+    let raw_log = fs::read_to_string(store.events_log_path()).unwrap();
+    assert!(raw_log.ends_with('\n'));
+    let log_lines = non_empty_lines(&store.events_log_path());
+    assert_eq!(log_lines.len(), 3);
+    let tail_ev: Event = serde_json::from_str(&log_lines[2]).unwrap();
+    assert_eq!(tail_ev.seq, durable_seq);
+    assert_eq!(tail_ev.id.as_str(), durable_event_id);
+
+    // 2. SQLite rolled back atomically: `state.db` is still at seq=2 without `PRD-FAULT`.
+    assert_eq!(store.list_prds().unwrap().len(), 1);
+    assert_eq!(store.status().unwrap().last_event_seq, 2);
+
+    // 3. `audit.jsonl` recorded exactly ONE `write_failed_after_log` entry carrying `event_id`
+    //    (and NOT a duplicate `rejection` entry).
+    let audit = store.read_audit_log().unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].kind, AuditKind::WriteFailedAfterLog);
+    assert_eq!(audit[0].action, "prd_created");
+    assert_eq!(audit[0].target_id, "PRD-FAULT");
+    assert_eq!(
+        audit[0].event_id.as_ref().map(|id| id.as_str()),
+        Some(durable_event_id.as_str())
+    );
+
+    // 4. Subsequent mutations MUST fail closed with typed `LogDbDivergence` without
+    //    overwriting sequence numbers or appending to `events.jsonl`.
+    let div_err = store
+        .create_prd(
+            PrdId::new("PRD-BLOCKED-AFTER-CRASH").unwrap(),
+            "Must fail closed",
+            sha256_hex(b"blocked2"),
+            actor("human:lead"),
+            ts("2026-01-01T00:00:03Z"),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        div_err,
+        StoreError::LogDbDivergence {
+            log_seq: 3,
+            db_seq: 2,
+            ref log_event_id,
+            ..
+        } if log_event_id.as_deref() == Some(durable_event_id.as_str())
+    ));
+    assert_eq!(
+        non_empty_lines(&store.events_log_path()).len(),
+        3,
+        "diverged mutation must not append to events.jsonl"
+    );
+    let audit_after = store.read_audit_log().unwrap();
+    assert_eq!(audit_after.len(), 2);
+    assert_eq!(audit_after[1].kind, AuditKind::Rejection);
+    assert_eq!(audit_after[1].target_id, "PRD-BLOCKED-AFTER-CRASH");
+    assert_eq!(audit_after[1].event_id, None);
+
+    // 5. `replay_from_empty` recovers `PRD-FAULT` cleanly and restores head parity.
+    let (recovered, report) = Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(report.events_replayed, 3);
+    assert_eq!(recovered.list_prds().unwrap().len(), 2);
+    assert_eq!(recovered.verify_head_parity().unwrap().0, 3);
+
+    // Normal writes work again at seq=4.
+    let next_ev = recovered
+        .create_prd(
+            PrdId::new("PRD-RECOVERED").unwrap(),
+            "Post-recovery PRD",
+            sha256_hex(b"recovered"),
+            actor("human:lead"),
+            ts("2026-01-01T00:00:04Z"),
+        )
+        .unwrap();
+    assert_eq!(next_ev.seq, 4);
+    assert_eq!(next_ev.parent_id, Some(tail_ev.id));
+}
+
+#[test]
+fn divergence_guard_fails_closed_across_all_divergence_and_corruption_shapes() {
+    // Case A: events.jsonl behind state.db (truncated log)
+    {
+        let dir = TempDir::new().unwrap();
+        let store = init_store(&dir);
+        store
+            .create_prd(
+                PrdId::new("PRD-1").unwrap(),
+                "One",
+                sha256_hex(b"1"),
+                actor("human:lead"),
+                ts("2026-01-01T00:00:01Z"),
+            )
+            .unwrap();
+        let lines = non_empty_lines(&store.events_log_path());
+        fs::write(store.events_log_path(), format!("{}\n", lines[0])).unwrap();
+
+        let err = store.verify_head_parity().unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::LogDbDivergence {
+                log_seq: 1,
+                db_seq: 2,
+                ..
+            }
+        ));
+        let write_err = store
+            .create_prd(
+                PrdId::new("PRD-2").unwrap(),
+                "Two",
+                sha256_hex(b"2"),
+                actor("human:lead"),
+                ts("2026-01-01T00:00:02Z"),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            write_err,
+            StoreError::LogDbDivergence {
+                log_seq: 1,
+                db_seq: 2,
+                ..
+            }
+        ));
+    }
+
+    // Case B: Same seq, different valid EventId (rewritten tail event with valid digest)
+    {
+        let dir = TempDir::new().unwrap();
+        let store = init_store(&dir);
+        let ev2 = store
+            .create_prd(
+                PrdId::new("PRD-1").unwrap(),
+                "Original",
+                sha256_hex(b"orig"),
+                actor("human:lead"),
+                ts("2026-01-01T00:00:01Z"),
+            )
+            .unwrap();
+        let lines = non_empty_lines(&store.events_log_path());
+        let ev1: Event = serde_json::from_str(&lines[0]).unwrap();
+        let alt_ev2 = Event::new(
+            2,
+            Some(ev1.id),
+            ts("2026-01-01T00:00:01Z"),
+            actor("human:lead"),
+            EventPayload::PrdCreated(PrdCreatedData {
+                prd_id: PrdId::new("PRD-ALT").unwrap(),
+                title: "Alternate history".to_owned(),
+                content_sha256: sha256_hex(b"alt"),
+            }),
+        )
+        .unwrap();
+        let alt_line = String::from_utf8(canonical_json_bytes(&alt_ev2).unwrap()).unwrap();
+        fs::write(
+            store.events_log_path(),
+            format!("{}\n{}\n", lines[0], alt_line),
+        )
+        .unwrap();
+
+        let err = store.verify_head_parity().unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::LogDbDivergence {
+                log_seq: 2,
+                db_seq: 2,
+                ref log_event_id,
+                ref db_event_id,
+                ..
+            } if log_event_id.as_deref() == Some(alt_ev2.id.as_str())
+                && db_event_id.as_deref() == Some(ev2.id.as_str())
+        ));
+    }
+
+    // Case C: Empty events.jsonl while state.db has events
+    {
+        let dir = TempDir::new().unwrap();
+        let store = init_store(&dir);
+        fs::write(store.events_log_path(), b"").unwrap();
+        let err = store.verify_head_parity().unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::LogDbDivergence {
+                log_seq: 0,
+                db_seq: 1,
+                ..
+            }
+        ));
+    }
+
+    // Case D: Missing events.jsonl while state.db has events
+    {
+        let dir = TempDir::new().unwrap();
+        let store = init_store(&dir);
+        fs::remove_file(store.events_log_path()).unwrap();
+        let err = store.verify_head_parity().unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::LogDbDivergence {
+                log_seq: 0,
+                db_seq: 1,
+                ..
+            }
+        ));
+    }
+
+    // Case E: Internal state.db meta vs events_index mismatch reports truthful log_seq
+    {
+        let dir = TempDir::new().unwrap();
+        let store = init_store(&dir);
+        store
+            .create_prd(
+                PrdId::new("PRD-1").unwrap(),
+                "One",
+                sha256_hex(b"1"),
+                actor("human:lead"),
+                ts("2026-01-01T00:00:01Z"),
+            )
+            .unwrap();
+        let conn = Connection::open(store.db_path()).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '1' WHERE key = 'last_event_seq'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let err = store.verify_head_parity().unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::LogDbDivergence {
+                log_seq: 2,
+                db_seq: 1,
+                ..
+            }
+        ));
+    }
+
+    // Case F: Unterminated trailing line (missing `\n`) fails closed before any append
+    {
+        let dir = TempDir::new().unwrap();
+        let store = init_store(&dir);
+        let raw = fs::read_to_string(store.events_log_path()).unwrap();
+        fs::write(store.events_log_path(), raw.trim_end_matches('\n')).unwrap();
+
+        assert!(matches!(
+            store.verify_head_parity(),
+            Err(StoreError::CorruptEventLog { .. })
+        ));
+        assert!(matches!(
+            store.create_prd(
+                PrdId::new("PRD-UNTERM").unwrap(),
+                "Must not glue onto unterminated line",
+                sha256_hex(b"u"),
+                actor("human:lead"),
+                ts("2026-01-01T00:00:01Z"),
+            ),
+            Err(StoreError::CorruptEventLog { .. })
+        ));
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::CorruptEventLog { .. })
+        ));
+    }
+
+    // Case G: Tampered tail payload (EventId digest mismatch)
+    {
+        let dir = TempDir::new().unwrap();
+        let store = init_store(&dir);
+        let tampered = fs::read_to_string(store.events_log_path())
+            .unwrap()
+            .replace("Write Coordinator Test", "Tampered Project Title");
+        fs::write(store.events_log_path(), tampered).unwrap();
+
+        assert!(matches!(
+            store.verify_head_parity(),
+            Err(StoreError::CorruptEventLog { .. })
+        ));
+    }
+
+    // Case H: Large tail event (> 8 KiB chunk boundary) succeeds cleanly
+    {
+        let dir = TempDir::new().unwrap();
+        let store = init_store(&dir);
+        let large_title = "L".repeat(16 * 1024);
+        let ev = store
+            .create_prd(
+                PrdId::new("PRD-LARGE").unwrap(),
+                large_title,
+                sha256_hex(b"large"),
+                actor("human:lead"),
+                ts("2026-01-01T00:00:01Z"),
+            )
+            .unwrap();
+        assert_eq!(ev.seq, 2);
+        let (seq, id) = store.verify_head_parity().unwrap();
+        assert_eq!(seq, 2);
+        assert_eq!(id, Some(ev.id));
+
+        let ev3 = store
+            .create_prd(
+                PrdId::new("PRD-AFTER-LARGE").unwrap(),
+                "Follow-up",
+                sha256_hex(b"follow"),
+                actor("human:lead"),
+                ts("2026-01-01T00:00:02Z"),
+            )
+            .unwrap();
+        assert_eq!(ev3.seq, 3);
+    }
+}
+
+#[test]
+fn sibling_audit_jsonl_routes_rejections_and_noops_without_touching_events_or_replay() {
+    let dir = TempDir::new().unwrap();
+    let store = init_store(&dir);
+    assert!(store.read_audit_log().unwrap().is_empty());
+
+    store
+        .create_prd(
+            PrdId::new("PRD-1").unwrap(),
+            "Base PRD",
+            sha256_hex(b"base"),
+            actor("human:lead"),
+            ts("2026-01-01T00:00:01Z"),
+        )
+        .unwrap();
+
+    let before_snap = store.canonical_snapshot().unwrap();
+    let before_log_lines = non_empty_lines(&store.events_log_path()).len();
+
+    // 1. Rejected duplicate PRD -> routed to `audit.jsonl`, zero change to `events.jsonl`.
+    let dup_err = store
+        .create_prd(
+            PrdId::new("PRD-1").unwrap(),
+            "Duplicate",
+            sha256_hex(b"dup"),
+            actor("human:lead"),
+            ts("2026-01-01T00:00:02Z"),
+        )
+        .unwrap_err();
+    assert!(matches!(dup_err, StoreError::AlreadyExists { .. }));
+
+    // 2. Rejected invalid PRD transition (`draft -> approved` without reviewed/authority).
+    let trans_err = store
+        .transition_prd(
+            &PrdId::new("PRD-1").unwrap(),
+            PrdStatus::Approved,
+            None,
+            None,
+            actor("agent:bot"),
+            ts("2026-01-01T00:00:03Z"),
+        )
+        .unwrap_err();
+    assert!(matches!(trans_err, StoreError::Transition(_)));
+
+    // 3. Idempotent no-op `reap_stale_claims` when 0 claims are stale.
+    let reaped = store
+        .reap_stale_claims(actor("system:reaper"), ts("2026-01-01T00:00:04Z"))
+        .unwrap();
+    assert!(reaped.is_empty());
+
+    // 4. Explicit `record_audit_noop` sanitizes control chars and bounds multi-byte UTF-8 reason.
+    let oversized_utf8 = format!("line1\n\r\x1b[31m{}", "🦀".repeat(700));
+    let noop_rec = store
+        .record_audit_noop(
+            actor("system:sync"),
+            "sync_check",
+            "PRD-1",
+            oversized_utf8,
+            ts("2026-01-01T00:00:05Z"),
+        )
+        .unwrap();
+    assert_eq!(noop_rec.kind, AuditKind::IdempotentNoOp);
+    assert!(noop_rec.reason.len() <= 2_048);
+    assert!(!noop_rec.reason.chars().any(char::is_control));
+
+    // Empty action/target_id must fail closed.
+    assert!(
+        store
+            .record_audit_noop(
+                actor("system:sync"),
+                "   ",
+                "PRD-1",
+                "bad",
+                ts("2026-01-01T00:00:06Z"),
+            )
+            .is_err()
+    );
+
+    // `events.jsonl` and canonical state snapshot MUST remain untouched.
+    assert_eq!(
+        non_empty_lines(&store.events_log_path()).len(),
+        before_log_lines
+    );
+    let after_snap = store.canonical_snapshot().unwrap();
+    assert_eq!(before_snap.state_sha256, after_snap.state_sha256);
+
+    // Verify all 4 audit records parsed cleanly from sibling `audit.jsonl`.
+    assert!(dir.path().join(AUDIT_LOG_FILENAME).is_file());
+    let records = store.read_audit_log().unwrap();
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[0].kind, AuditKind::Rejection);
+    assert_eq!(records[0].action, "prd_created");
+    assert_eq!(records[1].kind, AuditKind::Rejection);
+    assert_eq!(records[1].action, "prd_status_changed");
+    assert_eq!(records[2].kind, AuditKind::IdempotentNoOp);
+    assert_eq!(records[2].action, "claim_reaped");
+    assert_eq!(records[2].target_id, "*");
+    assert_eq!(records[3].kind, AuditKind::IdempotentNoOp);
+    assert_eq!(records[3].action, "sync_check");
+
+    // `replay_from_empty` ignores `audit.jsonl` completely and yields bit-identical state!
+    let (_replayed, report) = Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(report.events_replayed, before_log_lines as u64);
+    assert_eq!(report.state_sha256, before_snap.state_sha256);
+
+    // `AuditRecord` enforces `#[serde(deny_unknown_fields)]` and bounded line reads.
+    let bad_extra = r#"{"action":"x","actor":"human:a","kind":"rejection","reason":"r","target_id":"T1","timestamp":"2026-01-01T00:00:00Z","unexpected":1}"#;
+    assert!(serde_json::from_str::<AuditRecord>(bad_extra).is_err());
+
+    let mut f = OpenOptions::new()
+        .append(true)
+        .open(store.audit_log_path())
+        .unwrap();
+    writeln!(f, "{bad_extra}").unwrap();
+    drop(f);
+    assert!(matches!(
+        store.read_audit_log(),
+        Err(StoreError::CorruptAuditLog { line: 5, .. })
+    ));
+
+    // Oversized audit line (> 64 KiB) fails closed without OOM.
+    fs::write(store.audit_log_path(), format!("{}\n", "x".repeat(70_000))).unwrap();
+    assert!(matches!(
+        store.read_audit_log(),
+        Err(StoreError::CorruptAuditLog { line: 1, .. })
+    ));
+}
+
+#[test]
+fn replay_from_empty_rejects_empty_log_and_cleans_up_rebuilding_db_on_failure() {
+    // 1. Empty events.jsonl -> CorruptEventLog, no stray rebuilding DB.
+    {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(EVENTS_LOG_FILENAME), b"").unwrap();
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::CorruptEventLog { .. })
+        ));
+        assert!(!dir.path().join("state.db.rebuilding").exists());
+    }
+
+    // 2. Hash-valid log that violates SQLite constraint -> fails AND cleans up rebuilding DB,
+    //    leaving original `state.db` intact.
+    {
+        let dir = TempDir::new().unwrap();
+        let store = init_store(&dir);
+        let ev2 = store
+            .create_prd(
+                PrdId::new("PRD-DUP").unwrap(),
+                "First",
+                sha256_hex(b"first"),
+                actor("human:lead"),
+                ts("2026-01-01T00:00:01Z"),
+            )
+            .unwrap();
+        let before_snap = store.canonical_snapshot().unwrap();
+
+        // Append a hash-valid seq=3 event with duplicate `PRD-DUP` primary key.
+        let dup_ev = Event::new(
+            3,
+            Some(ev2.id),
+            ts("2026-01-01T00:00:02Z"),
+            actor("human:lead"),
+            EventPayload::PrdCreated(PrdCreatedData {
+                prd_id: PrdId::new("PRD-DUP").unwrap(),
+                title: "Duplicate PK".to_owned(),
+                content_sha256: sha256_hex(b"dup"),
+            }),
+        )
+        .unwrap();
+        let mut line = canonical_json_bytes(&dup_ev).unwrap();
+        line.push(b'\n');
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(store.events_log_path())
+            .unwrap();
+        f.write_all(&line).unwrap();
+        drop(f);
+
+        assert!(Store::replay_from_empty(dir.path()).is_err());
+        assert!(
+            !dir.path().join("state.db.rebuilding").exists(),
+            "failed replay_from_empty must clean up temporary rebuilding DB"
+        );
+        // Original `state.db` remains readable and intact!
+        let after_snap = store.canonical_snapshot().unwrap();
+        assert_eq!(before_snap.state_sha256, after_snap.state_sha256);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_and_non_regular_file_guards_fail_closed() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Dangling symlinks during Store::init MUST be rejected without creating target files.
+    for filename in [
+        STATE_LOCK_FILENAME,
+        EVENTS_LOG_FILENAME,
+        STATE_DB_FILENAME,
+        AUDIT_LOG_FILENAME,
+    ] {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let victim = outside.path().join("victim.dat");
+        symlink(&victim, dir.path().join(filename)).unwrap();
+
+        let res = Store::init(
+            dir.path(),
+            ProjectId::new("prj-sym").unwrap(),
+            "Symlink Test",
+            actor("human:lead"),
+            ts("2026-01-01T00:00:00Z"),
+            EvidenceGatePolicy::default(),
+        );
+        assert!(
+            matches!(res, Err(StoreError::Io(_))),
+            "Store::init must reject dangling symlink at {filename}, got {res:?}"
+        );
+        assert!(
+            !victim.exists(),
+            "Store::init must never create symlink target for {filename}"
+        );
+    }
+
+    // 2. Symlink at `audit.jsonl` fails closed on `read_audit_log`, `record_audit_noop`,
+    //    and `reap_stale_claims` (no-op) without writing to the symlink target.
+    {
+        let dir = TempDir::new().unwrap();
+        let store = init_store(&dir);
+        let outside = TempDir::new().unwrap();
+        let victim = outside.path().join("audit_victim.jsonl");
+        symlink(&victim, store.audit_log_path()).unwrap();
+
+        assert!(matches!(store.read_audit_log(), Err(StoreError::Io(_))));
+        assert!(matches!(
+            store.record_audit_noop(
+                actor("system:test"),
+                "noop",
+                "T1",
+                "should refuse symlink",
+                ts("2026-01-01T00:00:01Z"),
+            ),
+            Err(StoreError::Io(_))
+        ));
+        assert!(matches!(
+            store.reap_stale_claims(actor("system:reaper"), ts("2026-01-01T00:00:02Z")),
+            Err(StoreError::Io(_))
+        ));
+        assert!(!victim.exists());
+    }
+
+    // 3. Directory planted at `state.lock` fails closed as non-regular file.
+    {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(dir.path().join(STATE_LOCK_FILENAME)).unwrap();
+        let res = Store::init(
+            dir.path(),
+            ProjectId::new("prj-dir").unwrap(),
+            "Dir Lock Test",
+            actor("human:lead"),
+            ts("2026-01-01T00:00:00Z"),
+            EvidenceGatePolicy::default(),
+        );
+        assert!(matches!(res, Err(StoreError::Io(_))));
+    }
+}
