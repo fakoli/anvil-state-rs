@@ -27,7 +27,6 @@ use anvil_protocol::v2::{
 use anvil_store::{EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -426,9 +425,68 @@ struct ActiveClaimBulkRow {
     latest_progress_phase: Option<String>,
 }
 
+#[inline]
+fn push_json_str(out: &mut Vec<u8>, s: &str) {
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push(b'"');
+        out.extend_from_slice(s.as_bytes());
+        out.push(b'"');
+    } else {
+        let _ = serde_json::to_writer(out, s);
+    }
+}
+
+#[inline]
+fn push_json_opt_str(out: &mut Vec<u8>, opt: Option<&str>) {
+    match opt {
+        Some(s) => push_json_str(out, s),
+        None => out.extend_from_slice(b"null"),
+    }
+}
+
+#[inline]
+fn is_simple_json_string_array(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 4 || b[0] != b'[' || b[b.len() - 1] != b']' {
+        return false;
+    }
+    let inner = &b[1..b.len() - 1];
+    inner.len() >= 2
+        && inner[0] == b'"'
+        && inner[inner.len() - 1] == b'"'
+        && !inner[1..inner.len() - 1]
+            .iter()
+            .any(|&c| c < 0x20 || c == b'"' || c == b'\\')
+}
+
+#[inline]
+fn push_validated_json_column<'a>(
+    out: &mut Vec<u8>,
+    raw: &'a str,
+    empty_literal: &'static [u8],
+    validated: &mut HashSet<&'a str>,
+) {
+    if raw.is_empty() || raw.as_bytes() == empty_literal {
+        out.extend_from_slice(empty_literal);
+        return;
+    }
+    if validated.contains(raw) || is_simple_json_string_array(raw) {
+        out.extend_from_slice(raw.as_bytes());
+        return;
+    }
+    if serde_json::from_str::<serde::de::IgnoredAny>(raw).is_ok() {
+        if validated.len() < 256 {
+            validated.insert(raw);
+        }
+        out.extend_from_slice(raw.as_bytes());
+    } else {
+        out.extend_from_slice(empty_literal);
+    }
+}
+
 /// Serialize the complete board snapshot directly to JSON bytes matching
 /// [`RepositorySnapshotResponseV2`] using 7 bulk SQL queries and zero intermediate
-/// `serde_json::Value` DOM trees (`<50 ms` for 1,000 tasks even in debug builds).
+/// `serde_json::Value` DOM trees (`<50 ms` for 1,000 tasks even in unoptimized debug builds).
 pub async fn build_repository_snapshot_json_bytes(
     pool: &ReadOnlyPool,
     repo: &EnrolledRepository,
@@ -436,74 +494,32 @@ pub async fn build_repository_snapshot_json_bytes(
     allow_writes: bool,
     actor: Option<String>,
 ) -> Result<Vec<u8>, ApiError> {
-    #[derive(Serialize)]
-    struct StaticAction {
-        id: &'static str,
-        label: &'static str,
-        column: &'static str,
-        requires_reason: bool,
-    }
+    const ACT_READY: &[u8] =
+        br#"{"id":"ready","label":"Mark Ready","column":"ready","requires_reason":false}"#;
+    const ACT_BACKLOG: &[u8] = br#"{"id":"backlog","label":"Return to Drafted","column":"drafted","requires_reason":false}"#;
+    const ACT_CLAIM: &[u8] =
+        br#"{"id":"claim","label":"Claim Task","column":"claimed","requires_reason":false}"#;
+    const ACT_RELEASE: &[u8] =
+        br#"{"id":"release","label":"Release Claim","column":"ready","requires_reason":false}"#;
+    const ACT_START: &[u8] = br#"{"id":"start","label":"Start Progress","column":"in_progress","requires_reason":false}"#;
+    const ACT_BLOCK: &[u8] =
+        br#"{"id":"block","label":"Block Task","column":"blocked","requires_reason":true}"#;
+    const ACT_RESUME: &[u8] =
+        br#"{"id":"resume","label":"Resume Task","column":"ready","requires_reason":false}"#;
+    const ACT_APPROVE: &[u8] =
+        br#"{"id":"approve","label":"Approve","column":"accepted","requires_reason":false}"#;
+    const ACT_REJECT: &[u8] =
+        br#"{"id":"reject","label":"Reject","column":"rejected","requires_reason":true}"#;
+    const ACT_CLOSE: &[u8] =
+        br#"{"id":"close","label":"Close Task","column":"closed","requires_reason":true}"#;
 
-    const ACT_READY: StaticAction = StaticAction {
-        id: "ready",
-        label: "Mark Ready",
-        column: "ready",
-        requires_reason: false,
-    };
-    const ACT_BACKLOG: StaticAction = StaticAction {
-        id: "backlog",
-        label: "Return to Drafted",
-        column: "drafted",
-        requires_reason: false,
-    };
-    const ACT_CLAIM: StaticAction = StaticAction {
-        id: "claim",
-        label: "Claim Task",
-        column: "claimed",
-        requires_reason: false,
-    };
-    const ACT_RELEASE: StaticAction = StaticAction {
-        id: "release",
-        label: "Release Claim",
-        column: "ready",
-        requires_reason: false,
-    };
-    const ACT_START: StaticAction = StaticAction {
-        id: "start",
-        label: "Start Progress",
-        column: "in_progress",
-        requires_reason: false,
-    };
-    const ACT_BLOCK: StaticAction = StaticAction {
-        id: "block",
-        label: "Block Task",
-        column: "blocked",
-        requires_reason: true,
-    };
-    const ACT_RESUME: StaticAction = StaticAction {
-        id: "resume",
-        label: "Resume Task",
-        column: "ready",
-        requires_reason: false,
-    };
-    const ACT_APPROVE: StaticAction = StaticAction {
-        id: "approve",
-        label: "Approve",
-        column: "accepted",
-        requires_reason: false,
-    };
-    const ACT_REJECT: StaticAction = StaticAction {
-        id: "reject",
-        label: "Reject",
-        column: "rejected",
-        requires_reason: true,
-    };
-    const ACT_CLOSE: StaticAction = StaticAction {
-        id: "close",
-        label: "Close Task",
-        column: "closed",
-        requires_reason: true,
-    };
+    const EDIT_YES: &[u8] = br#"{"editable":true,"reason":null}"#;
+    const EDIT_LOCKED_STATUS: &[u8] = br#"{"editable":false,"reason":"Task cannot be edited while claimed, under review, or terminal."}"#;
+    const EDIT_BUNDLE: &[u8] =
+        br#"{"editable":false,"reason":"Task belongs to a non-terminal execution bundle."}"#;
+    const EDIT_CLAIMED: &[u8] = br#"{"editable":false,"reason":"Release the active claim before revising task specification."}"#;
+    const EDIT_READONLY: &[u8] =
+        br#"{"editable":false,"reason":"Read-only session or external reader."}"#;
 
     #[derive(Serialize)]
     struct FastPrd<'a> {
@@ -513,25 +529,6 @@ pub async fn build_repository_snapshot_json_bytes(
         content_sha256: &'a str,
         revision: u64,
         approved_revision: Option<u64>,
-        created_at: &'a str,
-        updated_at: &'a str,
-    }
-
-    #[derive(Serialize)]
-    struct FastTask<'a> {
-        id: &'a str,
-        local_id: &'a str,
-        prd_id: &'a str,
-        title: &'a str,
-        status: &'a str,
-        acceptance_criteria: &'a RawValue,
-        verification_contract: &'a RawValue,
-        depends_on: &'a RawValue,
-        conflict_files: &'a RawValue,
-        conflict_groups: &'a RawValue,
-        active_claim_id: Option<&'a str>,
-        block_reason: Option<&'a str>,
-        has_evidence: bool,
         created_at: &'a str,
         updated_at: &'a str,
     }
@@ -547,71 +544,6 @@ pub async fn build_repository_snapshot_json_bytes(
         lease_expires_at: &'a str,
         renewed_count: u64,
         latest_progress_phase: Option<&'a str>,
-    }
-
-    #[derive(Serialize)]
-    struct FastProject<'a> {
-        project_id: &'a str,
-        name: &'a str,
-    }
-
-    #[derive(Serialize)]
-    struct FastPayload<'a> {
-        project: FastProject<'a>,
-        prds: Vec<FastPrd<'a>>,
-        tasks: Vec<FastTask<'a>>,
-        active_claims: Vec<FastActiveClaim<'a>>,
-    }
-
-    #[derive(Serialize)]
-    struct FastSnapshotInner<'a> {
-        operation_id: &'static str,
-        operation_version: u32,
-        output_schema_id: &'static str,
-        api_version: &'static str,
-        schema_version: u32,
-        digest_algorithm: &'static str,
-        digest: String,
-        truncated: bool,
-        last_event_seq: u64,
-        last_event_id: Option<String>,
-        payload: FastPayload<'a>,
-    }
-
-    struct OrderedMapSlice<'a, V>(&'a [(&'a str, V)]);
-
-    impl<V: Serialize> Serialize for OrderedMapSlice<'_, V> {
-        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.collect_map(self.0.iter().map(|(k, v)| (*k, v)))
-        }
-    }
-
-    #[derive(Serialize)]
-    struct FastWorkflow<'a> {
-        enabled: bool,
-        actions: OrderedMapSlice<'a, Vec<&'static StaticAction>>,
-        versions: OrderedMapSlice<'a, String>,
-        closures: BTreeMap<&'static str, &'static str>,
-        reason: Option<&'static str>,
-    }
-
-    #[derive(Serialize)]
-    struct FastEditability {
-        editable: bool,
-        reason: Option<&'static str>,
-    }
-
-    #[derive(Serialize)]
-    struct FastSnapshotResponse<'a> {
-        api_version: &'static str,
-        observed_at: String,
-        machine: &'a MachineIdentityV2,
-        repository: RepositorySummaryV2,
-        snapshot: FastSnapshotInner<'a>,
-        task_revisions: OrderedMapSlice<'a, u64>,
-        task_editability: OrderedMapSlice<'a, FastEditability>,
-        claim_telemetry: BTreeMap<&'a str, ClaimTelemetryV2>,
-        workflow: FastWorkflow<'a>,
     }
 
     let writable = allow_writes && repo.native_writer;
@@ -802,24 +734,15 @@ pub async fn build_repository_snapshot_json_bytes(
             None => (0, None),
         };
 
-        let empty_arr = RawValue::from_string("[]".to_owned())
-            .map_err(|e| ApiError::bad_gateway("json_error", e.to_string(), &forbidden))?;
-        let empty_obj = RawValue::from_string("{}".to_owned())
-            .map_err(|e| ApiError::bad_gateway("json_error", e.to_string(), &forbidden))?;
-
-        let keys: Vec<String> = tasks
-            .iter()
-            .map(|t| task_board_key(&t.prd_id, &t.task_id))
-            .collect();
-
-        let mut task_revisions: Vec<(&str, u64)> = Vec::with_capacity(tasks.len());
-        let mut task_editability: Vec<(&str, FastEditability)> = Vec::with_capacity(tasks.len());
-        let mut claim_telemetry: BTreeMap<&str, ClaimTelemetryV2> = BTreeMap::new();
-        let mut workflow_actions: Vec<(&str, Vec<&'static StaticAction>)> =
-            Vec::with_capacity(tasks.len());
-        let mut workflow_versions: Vec<(&str, String)> = Vec::with_capacity(tasks.len());
-        let mut fast_tasks: Vec<FastTask<'_>> = Vec::with_capacity(tasks.len());
-        let mut raw_cache: HashMap<&str, &RawValue> = HashMap::with_capacity(64);
+        let task_count = tasks.len();
+        let mut tasks_buf = Vec::with_capacity(task_count.saturating_mul(380).max(256));
+        let mut rev_buf = Vec::with_capacity(task_count.saturating_mul(24).max(64));
+        let mut edit_buf = Vec::with_capacity(task_count.saturating_mul(96).max(64));
+        let mut act_buf = Vec::with_capacity(task_count.saturating_mul(240).max(64));
+        let mut ver_buf = Vec::with_capacity(task_count.saturating_mul(88).max(64));
+        let mut claim_telemetry: BTreeMap<String, ClaimTelemetryV2> = BTreeMap::new();
+        let mut validated_json: HashSet<&str> = HashSet::with_capacity(64);
+        let mut key_buf = String::with_capacity(64);
 
         let mut snap_hasher = Sha256::new();
         snap_hasher.update(b"anvil.v2.snapshot\0");
@@ -828,9 +751,20 @@ pub async fn build_repository_snapshot_json_bytes(
             snap_hasher.update(eid.as_bytes());
         }
 
-        for (t, key) in tasks.iter().zip(keys.iter()) {
-            let key_ref = key.as_str();
+        tasks_buf.push(b'[');
+        rev_buf.push(b'{');
+        edit_buf.push(b'{');
+        act_buf.push(b'{');
+        ver_buf.push(b'{');
+
+        for (idx, t) in tasks.iter().enumerate() {
+            let slug = t.prd_id.strip_prefix("PRD-").unwrap_or(&t.prd_id);
             let local_id = local_task_id(&t.task_id, &t.prd_id);
+            key_buf.clear();
+            key_buf.push_str(slug);
+            key_buf.push(':');
+            key_buf.push_str(local_id);
+
             let prd_approved = prd_approved_map.get(&t.prd_id).copied().unwrap_or(false);
             let active_claim = active_claims_by_task.get(&t.task_id);
             let has_active_claim = active_claim.is_some() || t.active_claim_id.is_some();
@@ -848,41 +782,41 @@ pub async fn build_repository_snapshot_json_bytes(
             );
             snap_hasher.update(version.as_bytes());
 
-            task_revisions.push((key_ref, 1));
-            let edit = if matches!(
+            if idx > 0 {
+                tasks_buf.push(b',');
+                rev_buf.push(b',');
+                edit_buf.push(b',');
+                act_buf.push(b',');
+                ver_buf.push(b',');
+            }
+
+            // task_revisions entry
+            push_json_str(&mut rev_buf, &key_buf);
+            rev_buf.extend_from_slice(b":1");
+
+            // task_editability entry
+            push_json_str(&mut edit_buf, &key_buf);
+            edit_buf.push(b':');
+            let edit_json = if matches!(
                 t.status.as_str(),
                 "claimed" | "in_progress" | "blocked" | "needs_review" | "accepted" | "done" | "closed"
             ) {
-                FastEditability {
-                    editable: false,
-                    reason: Some("Task cannot be edited while claimed, under review, or terminal."),
-                }
+                EDIT_LOCKED_STATUS
             } else if bundle_owned {
-                FastEditability {
-                    editable: false,
-                    reason: Some("Task belongs to a non-terminal execution bundle."),
-                }
+                EDIT_BUNDLE
             } else if has_active_claim {
-                FastEditability {
-                    editable: false,
-                    reason: Some("Release the active claim before revising task specification."),
-                }
+                EDIT_CLAIMED
             } else if !writable {
-                FastEditability {
-                    editable: false,
-                    reason: Some("Read-only session or external reader."),
-                }
+                EDIT_READONLY
             } else {
-                FastEditability {
-                    editable: true,
-                    reason: None,
-                }
+                EDIT_YES
             };
-            task_editability.push((key_ref, edit));
+            edit_buf.extend_from_slice(edit_json);
 
+            // claim_telemetry entry (only for active claims)
             if let Some(claim) = active_claim {
                 claim_telemetry.insert(
-                    key_ref,
+                    key_buf.clone(),
                     ClaimTelemetryV2 {
                         claim_id: claim.claim_id.clone(),
                         claimed_by: sanitize_message(&claim.holder, &forbidden),
@@ -907,127 +841,146 @@ pub async fn build_repository_snapshot_json_bytes(
                 );
             }
 
-            let mut acts: Vec<&'static StaticAction> = Vec::with_capacity(4);
+            // workflow.actions entry (zero reflection, pure static byte slices)
+            push_json_str(&mut act_buf, &key_buf);
+            act_buf.extend_from_slice(b":[");
             if writable {
+                let mut first_act = true;
+                let mut push_act = |slice: &'static [u8]| {
+                    if !first_act {
+                        act_buf.push(b',');
+                    }
+                    first_act = false;
+                    act_buf.extend_from_slice(slice);
+                };
                 match t.status.as_str() {
                     "proposed" | "rejected" => {
-                        acts.push(&ACT_BACKLOG);
-                        acts.push(&ACT_CLOSE);
+                        push_act(ACT_BACKLOG);
+                        push_act(ACT_CLOSE);
                     }
                     "drafted" | "reviewed" => {
                         if prd_approved && !has_active_claim {
-                            acts.push(&ACT_READY);
+                            push_act(ACT_READY);
                         }
-                        acts.push(&ACT_CLOSE);
+                        push_act(ACT_CLOSE);
                     }
                     "ready" => {
                         if !has_active_claim && !bundle_owned {
-                            acts.push(&ACT_CLAIM);
+                            push_act(ACT_CLAIM);
                         }
-                        acts.push(&ACT_BLOCK);
-                        acts.push(&ACT_CLOSE);
+                        push_act(ACT_BLOCK);
+                        push_act(ACT_CLOSE);
                     }
                     "claimed" => {
                         if has_active_claim
                             && (actor.is_none()
                                 || active_claim.map(|c| c.holder.as_str()) == actor.as_deref())
                         {
-                            acts.push(&ACT_START);
-                            acts.push(&ACT_RELEASE);
+                            push_act(ACT_START);
+                            push_act(ACT_RELEASE);
                         }
-                        acts.push(&ACT_BLOCK);
-                        acts.push(&ACT_CLOSE);
+                        push_act(ACT_BLOCK);
+                        push_act(ACT_CLOSE);
                     }
                     "in_progress" => {
                         if has_active_claim
                             && (actor.is_none()
                                 || active_claim.map(|c| c.holder.as_str()) == actor.as_deref())
                         {
-                            acts.push(&ACT_RELEASE);
+                            push_act(ACT_RELEASE);
                         }
-                        acts.push(&ACT_BLOCK);
-                        acts.push(&ACT_CLOSE);
+                        push_act(ACT_BLOCK);
+                        push_act(ACT_CLOSE);
                     }
                     "blocked" => {
-                        acts.push(&ACT_RESUME);
-                        acts.push(&ACT_CLOSE);
+                        push_act(ACT_RESUME);
+                        push_act(ACT_CLOSE);
                     }
                     "needs_review" => {
                         if !bundle_owned {
-                            acts.push(&ACT_APPROVE);
+                            push_act(ACT_APPROVE);
                         }
-                        acts.push(&ACT_REJECT);
-                        acts.push(&ACT_BLOCK);
-                        acts.push(&ACT_CLOSE);
+                        push_act(ACT_REJECT);
+                        push_act(ACT_BLOCK);
+                        push_act(ACT_CLOSE);
                     }
                     _ => {}
                 }
             }
-            workflow_actions.push((key_ref, acts));
-            workflow_versions.push((key_ref, version));
+            act_buf.push(b']');
 
-            fn raw_or_cached<'a>(
-                s: &'a str,
-                empty_literal: &str,
-                fallback: &'a RawValue,
-                cache: &mut HashMap<&'a str, &'a RawValue>,
-            ) -> &'a RawValue {
-                if s == empty_literal || s.is_empty() {
-                    return fallback;
-                }
-                if let Some(&cached) = cache.get(s) {
-                    return cached;
-                }
-                let parsed = serde_json::from_str::<&'a RawValue>(s).unwrap_or(fallback);
-                if cache.len() < 256 {
-                    cache.insert(s, parsed);
-                }
-                parsed
-            }
+            // workflow.versions entry
+            push_json_str(&mut ver_buf, &key_buf);
+            ver_buf.extend_from_slice(b":\"");
+            ver_buf.extend_from_slice(version.as_bytes());
+            ver_buf.push(b'"');
 
-            fast_tasks.push(FastTask {
-                id: &t.task_id,
-                local_id,
-                prd_id: &t.prd_id,
-                title: &t.title,
-                status: &t.status,
-                acceptance_criteria: raw_or_cached(
-                    &t.acceptance_criteria_json,
-                    "[]",
-                    empty_arr.as_ref(),
-                    &mut raw_cache,
-                ),
-                verification_contract: raw_or_cached(
-                    &t.verification_contract_json,
-                    "{}",
-                    empty_obj.as_ref(),
-                    &mut raw_cache,
-                ),
-                depends_on: raw_or_cached(
-                    &t.depends_on_json,
-                    "[]",
-                    empty_arr.as_ref(),
-                    &mut raw_cache,
-                ),
-                conflict_files: raw_or_cached(
-                    &t.conflict_files_json,
-                    "[]",
-                    empty_arr.as_ref(),
-                    &mut raw_cache,
-                ),
-                conflict_groups: raw_or_cached(
-                    &t.conflict_groups_json,
-                    "[]",
-                    empty_arr.as_ref(),
-                    &mut raw_cache,
-                ),
-                active_claim_id: t.active_claim_id.as_deref(),
-                block_reason: t.block_reason.as_deref(),
-                has_evidence: ev_seq.is_some(),
-                created_at: &t.created_at,
-                updated_at: &t.updated_at,
+            // snapshot.payload.tasks entry
+            tasks_buf.extend_from_slice(br#"{"id":"#);
+            push_json_str(&mut tasks_buf, &t.task_id);
+            tasks_buf.extend_from_slice(br#","local_id":"#);
+            push_json_str(&mut tasks_buf, local_id);
+            tasks_buf.extend_from_slice(br#","prd_id":"#);
+            push_json_str(&mut tasks_buf, &t.prd_id);
+            tasks_buf.extend_from_slice(br#","title":"#);
+            push_json_str(&mut tasks_buf, &t.title);
+            tasks_buf.extend_from_slice(br#","status":"#);
+            push_json_str(&mut tasks_buf, &t.status);
+            tasks_buf.extend_from_slice(br#","acceptance_criteria":"#);
+            push_validated_json_column(
+                &mut tasks_buf,
+                &t.acceptance_criteria_json,
+                b"[]",
+                &mut validated_json,
+            );
+            tasks_buf.extend_from_slice(br#","verification_contract":"#);
+            push_validated_json_column(
+                &mut tasks_buf,
+                &t.verification_contract_json,
+                b"{}",
+                &mut validated_json,
+            );
+            tasks_buf.extend_from_slice(br#","depends_on":"#);
+            push_validated_json_column(
+                &mut tasks_buf,
+                &t.depends_on_json,
+                b"[]",
+                &mut validated_json,
+            );
+            tasks_buf.extend_from_slice(br#","conflict_files":"#);
+            push_validated_json_column(
+                &mut tasks_buf,
+                &t.conflict_files_json,
+                b"[]",
+                &mut validated_json,
+            );
+            tasks_buf.extend_from_slice(br#","conflict_groups":"#);
+            push_validated_json_column(
+                &mut tasks_buf,
+                &t.conflict_groups_json,
+                b"[]",
+                &mut validated_json,
+            );
+            tasks_buf.extend_from_slice(br#","active_claim_id":"#);
+            push_json_opt_str(&mut tasks_buf, t.active_claim_id.as_deref());
+            tasks_buf.extend_from_slice(br#","block_reason":"#);
+            push_json_opt_str(&mut tasks_buf, t.block_reason.as_deref());
+            tasks_buf.extend_from_slice(if ev_seq.is_some() {
+                br#","has_evidence":true,"created_at":"#
+            } else {
+                br#","has_evidence":false,"created_at":"#
             });
+            push_json_str(&mut tasks_buf, &t.created_at);
+            tasks_buf.extend_from_slice(br#","updated_at":"#);
+            push_json_str(&mut tasks_buf, &t.updated_at);
+            tasks_buf.push(b'}');
         }
+
+        tasks_buf.push(b']');
+        rev_buf.push(b'}');
+        edit_buf.push(b'}');
+        act_buf.push(b'}');
+        ver_buf.push(b'}');
 
         let fast_prds: Vec<FastPrd<'_>> = prds
             .iter()
@@ -1058,53 +1011,69 @@ pub async fn build_repository_snapshot_json_bytes(
             })
             .collect();
 
-        let response = FastSnapshotResponse {
-            api_version: API_V2_VERSION,
-            observed_at: Timestamp::now().to_rfc3339_z(),
-            machine: &machine_clone,
-            repository: repository_summary(&repo_clone, allow_writes),
-            snapshot: FastSnapshotInner {
-                operation_id: "state.project.snapshot",
-                operation_version: 1,
-                output_schema_id: "anvil.state.project-snapshot.v1",
-                api_version: API_V2_VERSION,
-                schema_version: anvil_store::SCHEMA_VERSION,
-                digest_algorithm: "sha256",
-                digest: hex::encode(snap_hasher.finalize()),
-                truncated: false,
-                last_event_seq,
-                last_event_id,
-                payload: FastPayload {
-                    project: FastProject {
-                        project_id: &project_id,
-                        name: &project_name,
-                    },
-                    prds: fast_prds,
-                    tasks: fast_tasks,
-                    active_claims: fast_claims,
-                },
-            },
-            task_revisions: OrderedMapSlice(&task_revisions),
-            task_editability: OrderedMapSlice(&task_editability),
-            claim_telemetry,
-            workflow: FastWorkflow {
-                enabled: writable,
-                actions: OrderedMapSlice(&workflow_actions),
-                versions: OrderedMapSlice(&workflow_versions),
-                closures: BTreeMap::new(),
-                reason: if writable {
-                    None
-                } else if allow_writes {
-                    Some("This repository uses a read-only reader.")
-                } else {
-                    Some("Read-only session.")
-                },
-            },
-        };
-
-        let mut out = Vec::with_capacity(tasks.len().saturating_mul(600).max(4096));
-        serde_json::to_writer(&mut out, &response)
+        let total_cap = tasks_buf.len()
+            + rev_buf.len()
+            + edit_buf.len()
+            + act_buf.len()
+            + ver_buf.len()
+            + 4096;
+        let mut out = Vec::with_capacity(total_cap);
+        out.extend_from_slice(br#"{"api_version":""#);
+        out.extend_from_slice(API_V2_VERSION.as_bytes());
+        out.extend_from_slice(br#"","observed_at":"#);
+        push_json_str(&mut out, &Timestamp::now().to_rfc3339_z());
+        out.extend_from_slice(br#","machine":"#);
+        serde_json::to_writer(&mut out, &machine_clone)
             .map_err(|e| ApiError::bad_gateway("serialize_failed", e.to_string(), &forbidden))?;
+        out.extend_from_slice(br#","repository":"#);
+        serde_json::to_writer(&mut out, &repository_summary(&repo_clone, allow_writes))
+            .map_err(|e| ApiError::bad_gateway("serialize_failed", e.to_string(), &forbidden))?;
+        out.extend_from_slice(
+            br#","snapshot":{"operation_id":"state.project.snapshot","operation_version":1,"output_schema_id":"anvil.state.project-snapshot.v1","api_version":"2.0","schema_version":"#,
+        );
+        out.extend_from_slice(anvil_store::SCHEMA_VERSION.to_string().as_bytes());
+        out.extend_from_slice(br#","digest_algorithm":"sha256","digest":""#);
+        out.extend_from_slice(hex::encode(snap_hasher.finalize()).as_bytes());
+        out.extend_from_slice(br#"","truncated":false,"last_event_seq":"#);
+        out.extend_from_slice(last_event_seq.to_string().as_bytes());
+        out.extend_from_slice(br#","last_event_id":"#);
+        push_json_opt_str(&mut out, last_event_id.as_deref());
+        out.extend_from_slice(br#","payload":{"project":{"project_id":"#);
+        push_json_str(&mut out, &project_id);
+        out.extend_from_slice(br#","name":"#);
+        push_json_str(&mut out, &project_name);
+        out.extend_from_slice(br#"},"prds":"#);
+        serde_json::to_writer(&mut out, &fast_prds)
+            .map_err(|e| ApiError::bad_gateway("serialize_failed", e.to_string(), &forbidden))?;
+        out.extend_from_slice(br#","tasks":"#);
+        out.extend_from_slice(&tasks_buf);
+        out.extend_from_slice(br#","active_claims":"#);
+        serde_json::to_writer(&mut out, &fast_claims)
+            .map_err(|e| ApiError::bad_gateway("serialize_failed", e.to_string(), &forbidden))?;
+        out.extend_from_slice(br#"}},"task_revisions":"#);
+        out.extend_from_slice(&rev_buf);
+        out.extend_from_slice(br#","task_editability":"#);
+        out.extend_from_slice(&edit_buf);
+        out.extend_from_slice(br#","claim_telemetry":"#);
+        serde_json::to_writer(&mut out, &claim_telemetry)
+            .map_err(|e| ApiError::bad_gateway("serialize_failed", e.to_string(), &forbidden))?;
+        out.extend_from_slice(if writable {
+            br#","workflow":{"enabled":true,"actions":"#
+        } else {
+            br#","workflow":{"enabled":false,"actions":"#
+        });
+        out.extend_from_slice(&act_buf);
+        out.extend_from_slice(br#","versions":"#);
+        out.extend_from_slice(&ver_buf);
+        out.extend_from_slice(br#","closures":{},"reason":"#);
+        if writable {
+            out.extend_from_slice(b"null");
+        } else if allow_writes {
+            out.extend_from_slice(br#""This repository uses a read-only reader.""#);
+        } else {
+            out.extend_from_slice(br#""Read-only session.""#);
+        }
+        out.extend_from_slice(b"}}");
         Ok(out)
     })
     .await
