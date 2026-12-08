@@ -31,6 +31,7 @@ use crate::commands::tasks::{
 use crate::describe::{DescribeArgs, handle_describe};
 use crate::doctor::{DoctorArgs, handle_doctor};
 use crate::hooks::{GateCheckArgs, HookArgs, handle_gate_check, handle_hook};
+use crate::mcp::{McpArgs, handle_mcp};
 use crate::workspace::{
     CliError, GlobalOpts, ResolvedWorkspace, count_tasks_by_status, normalize_prd_input,
     read_bounded_json_file, resolve_actor, resolve_task_id, resolve_workspace, safe_task_filename,
@@ -163,6 +164,8 @@ pub enum Commands {
     Describe(DescribeArgs),
     /// Strictly read-only one-shot health diagnosis (`state_db`, `config`, `claims`, `head_parity`, `replay`, `reconciliation`, `--preflight`).
     Doctor(DoctorArgs),
+    /// Serve the built-in MCP JSON-RPC 2.0 server over stdio (`27` execution or `39` full tools per `OQ002`).
+    Mcp(McpArgs),
 }
 
 #[derive(Debug, Args)]
@@ -286,6 +289,7 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
         Commands::GateCheck(_) => "gate-check",
         Commands::Describe(_) => "describe",
         Commands::Doctor(_) => "doctor",
+        Commands::Mcp(_) => "mcp",
     }
 }
 
@@ -312,6 +316,7 @@ pub fn dispatch(
         Commands::Hook(args) => Ok(handle_hook(args, global, now)),
         Commands::GateCheck(args) => handle_gate_check(args, global),
         Commands::Doctor(args) => handle_doctor(args, global, now),
+        Commands::Mcp(args) => Ok(handle_mcp(args, global)),
         Commands::Init(args) => {
             let layout_override = args.layout.map(StateLayout::from);
             let ws = resolve_workspace(global, layout_override)?;
@@ -398,7 +403,8 @@ pub fn dispatch(
                 | Commands::Hook(_)
                 | Commands::GateCheck(_)
                 | Commands::Describe(_)
-                | Commands::Doctor(_) => {
+                | Commands::Doctor(_)
+                | Commands::Mcp(_) => {
                     return Err(CliError::InvalidInput(
                         "unexpected command dispatch".to_owned(),
                     ));

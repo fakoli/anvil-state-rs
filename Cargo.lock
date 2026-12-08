@@ -83,6 +83,7 @@ name = "anvil-cli"
 version = "0.1.0"
 dependencies = [
  "anvil-core",
+ "anvil-mcp",
  "anvil-store",
  "chrono",
  "clap",
@@ -91,6 +92,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
