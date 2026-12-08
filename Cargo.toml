@@ -5,6 +5,7 @@ members = [
     "crates/anvil-protocol",
     "crates/anvil-store",
     "crates/anvil-git",
+    "crates/anvil-mcp",
     "crates/anvil-cli",
 ]
 exclude = [
@@ -21,6 +22,7 @@ description = "Clean-slate Rust event-sourced project-state engine for Anvil Sta
 [workspace.dependencies]
 anvil-core = { path = "crates/anvil-core" }
 anvil-git = { path = "crates/anvil-git" }
+anvil-mcp = { path = "crates/anvil-mcp" }
 anvil-protocol = { path = "crates/anvil-protocol" }
 anvil-store = { path = "crates/anvil-store" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
@@ -32,6 +34,7 @@ libc = "0.2"
 pkcs8 = { version = "0.11", features = ["pem", "std"] }
 proptest = "1.12"
 pulldown-cmark = { version = "0.13", default-features = false }
+rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io"] }
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 serde = { version = "1.0", features = ["derive"] }
 serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize", "serialize"] }
@@ -39,6 +42,7 @@ serde_json = "1.0"
 sha2 = "0.11"
 tempfile = "3.27"
 thiserror = "2.0"
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "io-std", "io-util", "sync"] }
 zeroize = "1.8"
 
 [workspace.lints.rust]
