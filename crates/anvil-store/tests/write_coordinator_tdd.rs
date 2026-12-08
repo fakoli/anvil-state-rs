@@ -901,6 +901,7 @@ fn audit_jsonl_redacts_secrets_from_rejected_errors_and_noops_before_truncation(
                 conflict_files: vec![format!(
                     "../https://alice:{url_secret}@example.test/{ghp_secret}"
                 )],
+                conflict_groups: Vec::new(),
                 depends_on: Vec::new(),
                 verification_contract: VerificationContract::default(),
             },

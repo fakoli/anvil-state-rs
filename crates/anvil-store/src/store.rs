@@ -21,17 +21,20 @@ use anvil_core::{
     AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, ClaimProgressRecordedData,
     ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus, CommandProof, Event,
     EventId, EventPayload, EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData,
-    PrdCreatedData, PrdId, PrdStatus, PrdStatusChangedData, ProjectId, ProjectInitializedData,
-    TaskClaimedData, TaskCompletedData, TaskCompletionInput, TaskCreatedData, TaskId,
-    TaskReviewInput, TaskReviewedData, TaskStatus, TaskStatusChangedData, Timestamp,
-    TransitionError, TrustList, VerificationContract, VerificationRecordedData, VerifiedProof,
-    canonical_json_bytes, redact_text, validate_evidence_submission, validate_prd_transition,
-    validate_task_claim, validate_task_completion, validate_task_progress, validate_task_review,
-    validate_task_status_transition, verify_verified_proof,
+    PrdCreatedData, PrdId, PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectId,
+    ProjectInitializedData, TaskClaimedData, TaskCompletedData, TaskCompletionInput,
+    TaskCreatedData, TaskId, TaskReviewInput, TaskReviewedData, TaskStatus, TaskStatusChangedData,
+    Timestamp, TransitionError, TrustList, VerificationContract, VerificationRecordedData,
+    VerifiedProof, canonical_json_bytes, redact_text, validate_evidence_submission,
+    validate_prd_transition, validate_task_claim, validate_task_completion, validate_task_progress,
+    validate_task_review, validate_task_status_transition, verify_verified_proof,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use crate::claims::{
+    self, AttestProgressInput, ClaimIdentity, ConflictHolderDiagnostics, RenewalOutcome,
+};
 use crate::error::{EventLogCorruptionKind, StoreError};
 use crate::projection;
 use crate::snapshot::{
@@ -110,6 +113,8 @@ pub struct CreateTaskInput {
     pub acceptance_criteria: Vec<String>,
     /// Repository-relative conflict-group file paths (normalized on write).
     pub conflict_files: Vec<String>,
+    /// Optional cross-PRD conflict-group identifiers exclusively locked while claimed.
+    pub conflict_groups: Vec<String>,
     /// Upstream dependencies that must be `done` before claiming.
     pub depends_on: Vec<TaskId>,
     /// Declarative verification contract.
@@ -127,8 +132,10 @@ pub struct ClaimTaskInput {
     pub holder: ActorId,
     /// Initial lease TTL in seconds.
     pub lease_ttl_secs: i64,
-    /// Hard maximum claim age cutoff in seconds from acquisition.
+    /// Hard maximum claim age cutoff in seconds from acquisition (`<= 4x lease_ttl_secs`).
     pub max_claim_age_secs: i64,
+    /// Persisted harness, session, and worktree identity metadata (`OQ001`, `R010`).
+    pub identity: ClaimIdentity,
     /// Claim timestamp.
     pub now: Timestamp,
 }
@@ -142,11 +149,15 @@ pub struct RecordProgressInput {
     pub task_id: TaskId,
     /// Claim holder actor ID.
     pub actor: ActorId,
+    /// Optional expected generation for fail-fast `(task_id, generation)` discrimination.
+    pub expected_generation: Option<u64>,
+    /// Optional session ID for fail-fast session discrimination.
+    pub session_id: Option<String>,
     /// Short phase label.
     pub phase: String,
     /// Progress summary text.
     pub summary: String,
-    /// Repository-relative files touched.
+    /// Repository-relative files touched (non-empty advances renewal eligibility; empty free-text notes never renew).
     pub files_touched: Vec<String>,
     /// Timestamp.
     pub now: Timestamp,
@@ -159,6 +170,10 @@ pub struct RenewClaimInput {
     pub claim_id: ClaimId,
     /// Claim holder actor ID.
     pub actor: ActorId,
+    /// Optional expected generation for fail-fast `(task_id, generation)` discrimination.
+    pub expected_generation: Option<u64>,
+    /// Optional session ID for fail-fast session discrimination.
+    pub session_id: Option<String>,
     /// Requested lease extension in seconds from `now`.
     pub lease_ttl_secs: i64,
     /// Renewal timestamp.
@@ -438,12 +453,14 @@ impl Store {
             }
 
             let conflict_files = projection::normalize_unique_paths(&input.conflict_files)?;
+            let conflict_groups = claims::normalize_unique_conflict_groups(&input.conflict_groups)?;
             let payload = EventPayload::TaskCreated(TaskCreatedData {
                 task_id: input.task_id,
                 prd_id: input.prd_id,
                 title: input.title,
                 acceptance_criteria: input.acceptance_criteria,
                 conflict_files,
+                conflict_groups,
                 depends_on: input.depends_on,
                 verification_contract: input.verification_contract,
             });
@@ -482,22 +499,19 @@ impl Store {
         )
     }
 
-    /// Atomically claim a ready task and acquire cross-PRD file conflict locks.
+    /// Atomically claim a ready task and acquire cross-PRD file & conflict-group locks.
+    ///
+    /// Automatically reaps stale expired/over-age claims at this coordination entry point
+    /// (excluding `accepted`, `done`, and `closed` tasks), assigns a strictly monotonic
+    /// `(task_id, generation)`, persists harness/session/worktree identity metadata, and
+    /// returns rich structured conflict diagnostics on any contention refusal.
     pub fn claim_task(&self, input: ClaimTaskInput) -> Result<Event, StoreError> {
         let actor_ref = input.holder.clone();
         let target_id = input.task_id.as_str().to_owned();
         let now = input.now;
         self.run_locked_mutation(&actor_ref, "task_claimed", &target_id, now, |lock, conn| {
-            if input.lease_ttl_secs <= 0 {
-                return Err(StoreError::InvalidLease(
-                    "lease_ttl_secs must be positive".to_owned(),
-                ));
-            }
-            if input.max_claim_age_secs < input.lease_ttl_secs {
-                return Err(StoreError::InvalidLease(
-                    "max_claim_age_secs must be >= lease_ttl_secs".to_owned(),
-                ));
-            }
+            claims::validate_lease_window(input.lease_ttl_secs, input.max_claim_age_secs)?;
+            let identity = input.identity.validate_and_normalize()?;
 
             let existing_claim: Option<i64> = conn
                 .query_row(
@@ -513,12 +527,66 @@ impl Store {
                 });
             }
 
-            let task = projection::load_task(conn, &input.task_id)?;
-            let ctx = projection::load_task_transition_context(conn, &input.task_id)?;
-            validate_task_claim(&ctx)?;
+            let initial_task = projection::load_task(conn, &input.task_id)?;
+            if matches!(
+                initial_task.status,
+                TaskStatus::Ready
+                    | TaskStatus::Claimed
+                    | TaskStatus::InProgress
+                    | TaskStatus::NeedsReview
+            ) {
+                // Automatic stale-claim reaping at coordination entry point (`R010`, `T007`).
+                let _ = self.reap_stale_claims_locked(lock, conn, &actor_ref, now, false)?;
+            }
 
-            let conflict_files = projection::normalize_unique_paths(&task.conflict_files)?;
-            projection::check_conflict_locks(conn, &conflict_files)?;
+            let (prd_id, conflict_files, conflict_groups, generation) = {
+                // Re-check same-task, expected_files overlap, and cross-PRD conflict-group
+                // contention inside SQLite `BEGIN IMMEDIATE` before appending to `events.jsonl`
+                // (`R010`, `T007`). The subsequent projection commit also enforces SQLite
+                // uniqueness constraints inside `BEGIN IMMEDIATE`.
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let dup_claim: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM claims WHERE claim_id = ?1",
+                        params![input.claim_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if dup_claim.is_some() {
+                    return Err(StoreError::AlreadyExists {
+                        kind: "Claim",
+                        id: input.claim_id.to_string(),
+                    });
+                }
+
+                let task = projection::load_task(&tx, &input.task_id)?;
+                if !matches!(
+                    task.status,
+                    TaskStatus::Ready
+                        | TaskStatus::Claimed
+                        | TaskStatus::InProgress
+                        | TaskStatus::NeedsReview
+                        | TaskStatus::Accepted
+                ) {
+                    let ctx = projection::load_task_transition_context(&tx, &input.task_id)?;
+                    validate_task_claim(&ctx)?;
+                }
+
+                let conflict_files = projection::normalize_unique_paths(&task.conflict_files)?;
+                let conflict_groups =
+                    claims::normalize_unique_conflict_groups(&task.conflict_groups)?;
+
+                // Check same-task, file-overlap, and cross-PRD conflict-group contention first so
+                // any active-claim collision surfaces rich structured holder diagnostics.
+                claims::check_claim_contention(&tx, &task, &conflict_files, &conflict_groups, now)?;
+
+                let ctx = projection::load_task_transition_context(&tx, &input.task_id)?;
+                validate_task_claim(&ctx)?;
+
+                let generation = claims::next_task_generation(&tx, &input.task_id)?;
+                tx.finish()?;
+                (task.prd_id, conflict_files, conflict_groups, generation)
+            };
 
             let lease_expires_at = input
                 .now
@@ -533,17 +601,27 @@ impl Store {
             let payload = EventPayload::TaskClaimed(TaskClaimedData {
                 claim_id: input.claim_id,
                 task_id: input.task_id,
-                prd_id: task.prd_id,
+                prd_id,
                 holder: input.holder,
+                generation,
+                harness_name: identity.harness_name,
+                session_id: identity.session_id,
+                session_tag: identity.session_tag,
+                worktree_kind: identity.worktree_kind,
                 lease_expires_at,
                 max_expires_at,
                 conflict_files,
+                conflict_groups,
             });
             self.append_and_project_locked(lock, conn, holder, input.now, payload)
         })
     }
 
     /// Record progress on an active claim (`claimed -> in_progress` or stays `in_progress`).
+    ///
+    /// Observed file progress (`!files_touched.is_empty()`) authorizes one lease renewal;
+    /// free-text progress notes (`files_touched.is_empty()`) update the heartbeat timestamp
+    /// without authorizing renewal (`R010`, `T007`).
     pub fn record_progress(&self, input: RecordProgressInput) -> Result<Event, StoreError> {
         let actor_ref = input.actor.clone();
         let target_id = input.claim_id.as_str().to_owned();
@@ -565,6 +643,21 @@ impl Store {
                         },
                     ));
                 }
+                if claim.task_id != input.task_id {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "claim {} belongs to task {}, not {}",
+                                claim.claim_id, claim.task_id, input.task_id
+                            ),
+                        },
+                    ));
+                }
+                claims::verify_claim_discriminator(
+                    &claim,
+                    input.expected_generation,
+                    input.session_id.as_deref(),
+                )?;
                 if input.now >= claim.lease_expires_at || input.now >= claim.max_expires_at {
                     return Err(StoreError::ClaimExpired {
                         claim_id: claim.claim_id.to_string(),
@@ -588,23 +681,23 @@ impl Store {
         )
     }
 
-    /// Renew an active claim lease, gated by new progress and hard max-claim-age cutoff.
-    pub fn renew_claim(&self, input: RenewClaimInput) -> Result<Event, StoreError> {
+    /// Record a generation-bound, consume-once `progress.attested` event authorizing one
+    /// subsequent lease renewal (`R010`, `T007`).
+    pub fn attest_progress(&self, input: AttestProgressInput) -> Result<Event, StoreError> {
         let actor_ref = input.actor.clone();
         let target_id = input.claim_id.as_str().to_owned();
         let now = input.now;
         self.run_locked_mutation(
             &actor_ref,
-            "claim_renewed",
+            "progress_attested",
             &target_id,
             now,
             |lock, conn| {
-                if input.lease_ttl_secs <= 0 {
-                    return Err(StoreError::InvalidLease(
-                        "lease_ttl_secs must be positive".to_owned(),
-                    ));
-                }
-
+                let (context_sha256, summary) = claims::validate_attestation_fields(
+                    input.generation,
+                    &input.context_sha256,
+                    &input.summary,
+                )?;
                 let claim = projection::load_claim(conn, &input.claim_id)?;
                 if claim.status != ClaimStatus::Active {
                     return Err(StoreError::Transition(
@@ -616,54 +709,176 @@ impl Store {
                         },
                     ));
                 }
-                if claim.holder != input.actor {
+                if claim.task_id != input.task_id {
                     return Err(StoreError::Transition(
                         TransitionError::ClaimInvariantFailed {
                             reason: format!(
-                                "actor {} cannot renew claim {} held by {}",
-                                input.actor, claim.claim_id, claim.holder
+                                "claim {} belongs to task {}, not {}",
+                                claim.claim_id, claim.task_id, input.task_id
                             ),
                         },
                     ));
                 }
-                if input.now >= claim.lease_expires_at {
+                claims::verify_claim_discriminator(
+                    &claim,
+                    Some(input.generation),
+                    input.session_id.as_deref(),
+                )?;
+                if input.now >= claim.lease_expires_at || input.now >= claim.max_expires_at {
                     return Err(StoreError::ClaimExpired {
                         claim_id: claim.claim_id.to_string(),
                         expired_at: claim.lease_expires_at.to_rfc3339_z(),
                     });
                 }
-                if input.now >= claim.max_expires_at
-                    || claim.lease_expires_at >= claim.max_expires_at
-                {
-                    return Err(StoreError::MaxClaimAgeExceeded {
-                        claim_id: claim.claim_id.to_string(),
-                        max_expires_at: claim.max_expires_at.to_rfc3339_z(),
-                    });
-                }
-                if claim.last_progress_seq <= claim.last_renewed_progress_seq {
-                    return Err(StoreError::RenewalRequiresProgress {
-                        claim_id: claim.claim_id.to_string(),
-                        last_renewed_progress_seq: claim.last_renewed_progress_seq,
-                    });
-                }
 
-                let requested = input
-                    .now
-                    .checked_add_secs(input.lease_ttl_secs)
-                    .ok_or_else(|| {
-                        StoreError::InvalidLease("new_lease_expires_at overflow".to_owned())
-                    })?;
-                let new_lease_expires_at = requested.min(claim.max_expires_at);
+                let ctx = projection::load_task_transition_context(conn, &input.task_id)?;
+                let _ = validate_task_progress(&ctx, &input.claim_id, &input.actor)?;
 
-                let payload = EventPayload::ClaimRenewed(ClaimRenewedData {
-                    claim_id: claim.claim_id,
-                    task_id: claim.task_id,
-                    new_lease_expires_at,
-                    progress_seq: claim.last_progress_seq,
+                let payload = EventPayload::ProgressAttested(ProgressAttestedData {
+                    claim_id: input.claim_id,
+                    task_id: input.task_id,
+                    generation: input.generation,
+                    context_sha256,
+                    summary,
                 });
                 self.append_and_project_locked(lock, conn, input.actor, input.now, payload)
             },
         )
+    }
+
+    /// Progress-gated claim renewal (`R010`, `T007`).
+    ///
+    /// - Refuses expired leases ([`StoreError::ClaimExpired`]), hard `4x` max-claim-age
+    ///   cutoff ([`StoreError::MaxClaimAgeExceeded`]), non-active claims, wrong holder,
+    ///   and mismatched `(task_id, generation)` or `session_id`.
+    /// - Returns [`RenewalOutcome::NoOp`] (and routes an `idempotent_no_op` entry to sibling
+    ///   `audit.jsonl` without touching `events.jsonl`) when no new observed file progress
+    ///   or pending generation-bound `progress.attested` event exists (free-text notes never
+    ///   authorize renewal).
+    /// - Returns [`RenewalOutcome::Renewed`] and consumes the authorizing progress/attestation
+    ///   sequence once when qualifying progress exists.
+    pub fn renew_claim(&self, input: RenewClaimInput) -> Result<RenewalOutcome, StoreError> {
+        let actor_ref = input.actor.clone();
+        let target_id = input.claim_id.as_str().to_owned();
+        let now = input.now;
+        self.run_locked_mutation(
+            &actor_ref,
+            "claim_renewed",
+            &target_id,
+            now,
+            |lock, conn| self.renew_claim_locked(lock, conn, input),
+        )
+    }
+
+    fn renew_claim_locked(
+        &self,
+        lock: &SidecarLockGuard,
+        conn: &mut Connection,
+        input: RenewClaimInput,
+    ) -> Result<RenewalOutcome, StoreError> {
+        if input.lease_ttl_secs <= 0 {
+            return Err(StoreError::InvalidLease(
+                "lease_ttl_secs must be positive".to_owned(),
+            ));
+        }
+
+        let claim = projection::load_claim(conn, &input.claim_id)?;
+        if claim.status != ClaimStatus::Active {
+            return Err(StoreError::Transition(
+                TransitionError::ClaimInvariantFailed {
+                    reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
+                },
+            ));
+        }
+        let task = projection::load_task(conn, &claim.task_id)?;
+        if matches!(
+            task.status,
+            TaskStatus::Accepted | TaskStatus::Done | TaskStatus::Closed
+        ) {
+            return Err(StoreError::Transition(
+                TransitionError::ClaimInvariantFailed {
+                    reason: format!(
+                        "cannot renew claim {} while task {} is {}",
+                        claim.claim_id, task.task_id, task.status
+                    ),
+                },
+            ));
+        }
+        if claim.holder != input.actor {
+            return Err(StoreError::Transition(
+                TransitionError::ClaimInvariantFailed {
+                    reason: format!(
+                        "actor {} cannot renew claim {} held by {}",
+                        input.actor, claim.claim_id, claim.holder
+                    ),
+                },
+            ));
+        }
+        claims::verify_claim_discriminator(
+            &claim,
+            input.expected_generation,
+            input.session_id.as_deref(),
+        )?;
+        if input.now >= claim.lease_expires_at {
+            return Err(StoreError::ClaimExpired {
+                claim_id: claim.claim_id.to_string(),
+                expired_at: claim.lease_expires_at.to_rfc3339_z(),
+            });
+        }
+        if input.now >= claim.max_expires_at || claim.lease_expires_at >= claim.max_expires_at {
+            return Err(StoreError::MaxClaimAgeExceeded {
+                claim_id: claim.claim_id.to_string(),
+                max_expires_at: claim.max_expires_at.to_rfc3339_z(),
+            });
+        }
+        if claim.last_progress_seq <= claim.last_renewed_progress_seq {
+            let reason = format!(
+                "no observed file progress or pending generation-bound attestation since sequence {}",
+                claim.last_renewed_progress_seq
+            );
+            self.append_audit_locked(
+                lock,
+                &AuditRecord {
+                    timestamp: input.now,
+                    kind: AuditKind::IdempotentNoOp,
+                    actor: input.actor,
+                    action: "claim_renewed".to_owned(),
+                    target_id: claim.claim_id.as_str().to_owned(),
+                    event_id: None,
+                    reason: sanitize_audit_text(&reason, MAX_AUDIT_REASON_BYTES),
+                },
+            )?;
+            return Ok(RenewalOutcome::NoOp {
+                claim_id: claim.claim_id,
+                lease_expires_at: claim.lease_expires_at,
+                last_renewed_progress_seq: claim.last_renewed_progress_seq,
+                reason,
+            });
+        }
+
+        let requested = input
+            .now
+            .checked_add_secs(input.lease_ttl_secs)
+            .ok_or_else(|| StoreError::InvalidLease("new_lease_expires_at overflow".to_owned()))?;
+        let new_lease_expires_at = requested
+            .max(claim.lease_expires_at)
+            .min(claim.max_expires_at);
+        let progress_seq = claim.last_progress_seq;
+        let next_renewed_count = claim.renewed_count.saturating_add(1);
+
+        let payload = EventPayload::ClaimRenewed(ClaimRenewedData {
+            claim_id: claim.claim_id,
+            task_id: claim.task_id,
+            new_lease_expires_at,
+            progress_seq,
+        });
+        let event = self.append_and_project_locked(lock, conn, input.actor, input.now, payload)?;
+        Ok(RenewalOutcome::Renewed {
+            event: Box::new(event),
+            new_lease_expires_at,
+            progress_seq,
+            renewed_count: next_renewed_count,
+        })
     }
 
     /// Voluntarily release an active claim and free its conflict locks.
@@ -725,44 +940,57 @@ impl Store {
     ) -> Result<Vec<Event>, StoreError> {
         let actor_ref = actor.clone();
         self.run_locked_mutation(&actor_ref, "claim_reaped", "*", now, |lock, conn| {
-            let stale = projection::find_stale_active_claims(conn, now)?;
-            if stale.is_empty() {
+            self.reap_stale_claims_locked(lock, conn, &actor, now, true)
+        })
+    }
+
+    fn reap_stale_claims_locked(
+        &self,
+        lock: &SidecarLockGuard,
+        conn: &mut Connection,
+        actor: &ActorId,
+        now: Timestamp,
+        log_noop: bool,
+    ) -> Result<Vec<Event>, StoreError> {
+        let stale = projection::find_stale_active_claims(conn, now)?;
+        if stale.is_empty() {
+            if log_noop {
                 self.append_audit_locked(
                     lock,
                     &AuditRecord {
                         timestamp: now,
                         kind: AuditKind::IdempotentNoOp,
-                        actor,
+                        actor: actor.clone(),
                         action: "claim_reaped".to_owned(),
                         target_id: "*".to_owned(),
                         event_id: None,
                         reason: "no stale active claims to reap".to_owned(),
                     },
                 )?;
-                return Ok(Vec::new());
             }
+            return Ok(Vec::new());
+        }
 
-            let mut events = Vec::with_capacity(stale.len());
-            for claim in stale {
-                let reason = if now >= claim.max_expires_at {
-                    format!(
-                        "hard max-claim-age cutoff reached ({})",
-                        claim.max_expires_at.to_rfc3339_z()
-                    )
-                } else {
-                    format!("lease expired ({})", claim.lease_expires_at.to_rfc3339_z())
-                };
-                let payload = EventPayload::ClaimReaped(ClaimReapedData {
-                    claim_id: claim.claim_id,
-                    task_id: claim.task_id,
-                    reason,
-                });
-                let ev = self.append_and_project_locked(lock, conn, actor.clone(), now, payload)?;
-                events.push(ev);
-            }
+        let mut events = Vec::with_capacity(stale.len());
+        for claim in stale {
+            let reason = if now >= claim.max_expires_at {
+                format!(
+                    "hard max-claim-age cutoff reached ({})",
+                    claim.max_expires_at.to_rfc3339_z()
+                )
+            } else {
+                format!("lease expired ({})", claim.lease_expires_at.to_rfc3339_z())
+            };
+            let payload = EventPayload::ClaimReaped(ClaimReapedData {
+                claim_id: claim.claim_id,
+                task_id: claim.task_id,
+                reason,
+            });
+            let ev = self.append_and_project_locked(lock, conn, actor.clone(), now, payload)?;
+            events.push(ev);
+        }
 
-            Ok(events)
-        })
+        Ok(events)
     }
 
     /// Submit completion evidence (`in_progress -> needs_review`) under the strict evidence gate.
@@ -1147,6 +1375,17 @@ impl Store {
     pub fn list_conflict_locks(&self) -> Result<Vec<ConflictLockView>, StoreError> {
         let conn = open_store_db(&self.db_path(), false)?;
         projection::list_conflict_locks(&conn)
+    }
+
+    /// Read-only inspection returning all active conflicts currently blocking `task_id` at `now`,
+    /// including full holder identity metadata, heartbeat age, and `stale_reapable` status.
+    pub fn inspect_claim_conflicts(
+        &self,
+        task_id: &TaskId,
+        now: Timestamp,
+    ) -> Result<Vec<ConflictHolderDiagnostics>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        claims::inspect_task_conflicts(&conn, task_id, now)
     }
 
     /// Produce a deterministic canonical snapshot + SHA-256 digest of the entire SQLite projection.
@@ -1556,6 +1795,7 @@ fn payload_target_id(payload: &EventPayload) -> String {
         EventPayload::TaskStatusChanged(d) => d.task_id.to_string(),
         EventPayload::TaskClaimed(d) => d.task_id.to_string(),
         EventPayload::ClaimProgressRecorded(d) => d.claim_id.to_string(),
+        EventPayload::ProgressAttested(d) => d.claim_id.to_string(),
         EventPayload::ClaimRenewed(d) => d.claim_id.to_string(),
         EventPayload::ClaimReleased(d) => d.claim_id.to_string(),
         EventPayload::ClaimReaped(d) => d.claim_id.to_string(),

@@ -79,9 +79,10 @@ pub use models::{
     DelegatedApprovalPolicy, DiffProof, Event, EventPayload, EvidenceAttemptRecordedData,
     EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, MIN_DELEGATED_REVIEW_RECEIPTS,
     PrdCreatedData, PrdParsedData, PrdRequirementRecord, PrdRevisedData, PrdStatus,
-    PrdStatusChangedData, ProjectInitializedData, ProofKind, TaskClaimedData, TaskCompletedData,
-    TaskCreatedData, TaskReviewedData, TaskStatus, TaskStatusChangedData, VerificationContract,
-    VerificationRecordedData, VerifiedCommandResult, VerifiedProof,
+    PrdStatusChangedData, ProgressAttestedData, ProjectInitializedData, ProofKind, TaskClaimedData,
+    TaskCompletedData, TaskCreatedData, TaskReviewedData, TaskStatus, TaskStatusChangedData,
+    VerificationContract, VerificationRecordedData, VerifiedCommandResult, VerifiedProof,
+    WorktreeKind,
 };
 pub use packets::{
     ATTEMPT_VIEW_SCHEMA_ID, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptView,
