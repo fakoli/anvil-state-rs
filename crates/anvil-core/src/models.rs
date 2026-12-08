@@ -30,6 +30,17 @@ pub enum PrdStatus {
     Archived,
 }
 
+impl PrdStatus {
+    /// All valid PRD lifecycle statuses in canonical lifecycle order.
+    pub const ALL: [Self; 5] = [
+        Self::Draft,
+        Self::Reviewed,
+        Self::Approved,
+        Self::Superseded,
+        Self::Archived,
+    ];
+}
+
 impl fmt::Display for PrdStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let label = match self {
@@ -44,9 +55,14 @@ impl fmt::Display for PrdStatus {
 }
 
 /// Lifecycle status of a task.
+///
+/// Covers all 12 valid statuses (`proposed` through `closed`). The legacy `stale`
+/// task status is permanently absent by design (`R002`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
+    /// Newly proposed task prior to drafting.
+    Proposed,
     /// Newly created, unreviewed task.
     Drafted,
     /// Reviewed task awaiting readiness gate.
@@ -57,14 +73,14 @@ pub enum TaskStatus {
     Claimed,
     /// Active work underway with recorded progress.
     InProgress,
+    /// Blocked on an explicit external or upstream impediment.
+    Blocked,
     /// Evidence submitted and awaiting independent verification/review.
     NeedsReview,
     /// Accepted by an independent reviewer with cryptographic proof.
     Accepted,
     /// Completed terminal state.
     Done,
-    /// Blocked on an explicit external or upstream impediment.
-    Blocked,
     /// Rejected in review; may return to `drafted` for rework.
     Rejected,
     /// Administratively closed terminal state.
@@ -72,25 +88,49 @@ pub enum TaskStatus {
 }
 
 impl TaskStatus {
+    /// All 12 valid task lifecycle statuses.
+    pub const ALL: [Self; 12] = [
+        Self::Proposed,
+        Self::Drafted,
+        Self::Reviewed,
+        Self::Ready,
+        Self::Claimed,
+        Self::InProgress,
+        Self::Blocked,
+        Self::NeedsReview,
+        Self::Accepted,
+        Self::Done,
+        Self::Rejected,
+        Self::Closed,
+    ];
+
     /// Whether this status is terminal (no further transitions permitted).
     #[must_use]
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Done | Self::Closed)
+    }
+
+    /// Whether this status represents an accepted task that stays immutable absent
+    /// completion (`accepted -> done`) or explicit `invalidate-accepted` reopen.
+    #[must_use]
+    pub const fn is_accepted(self) -> bool {
+        matches!(self, Self::Accepted)
     }
 }
 
 impl fmt::Display for TaskStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let label = match self {
+            Self::Proposed => "proposed",
             Self::Drafted => "drafted",
             Self::Reviewed => "reviewed",
             Self::Ready => "ready",
             Self::Claimed => "claimed",
             Self::InProgress => "in_progress",
+            Self::Blocked => "blocked",
             Self::NeedsReview => "needs_review",
             Self::Accepted => "accepted",
             Self::Done => "done",
-            Self::Blocked => "blocked",
             Self::Rejected => "rejected",
             Self::Closed => "closed",
         };
@@ -176,9 +216,71 @@ impl fmt::Display for AcceptanceDecision {
     }
 }
 
+/// Minimum distinct-angle independent reviewer receipts required for opt-in
+/// delegated task acceptance (`A005` / `OQ003`).
+pub const MIN_DELEGATED_REVIEW_RECEIPTS: u32 = 3;
+
+const fn default_min_delegated_reviews() -> u32 {
+    MIN_DELEGATED_REVIEW_RECEIPTS
+}
+
+/// Explicit opt-in policy envelope for delegated task acceptance (`A005` / `OQ003`).
+///
+/// Fail-closed default: `enabled = false`, `min_independent_reviews = 3`.
+/// Single-step explicit human confirmation remains the default gate whenever
+/// `enabled == false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegatedApprovalPolicy {
+    /// Whether policy-bound delegated task acceptance is explicitly opted in.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Minimum distinct-angle independent reviewer receipts required (hard floor: `3`).
+    #[serde(default = "default_min_delegated_reviews")]
+    pub min_independent_reviews: u32,
+}
+
+impl Default for DelegatedApprovalPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_independent_reviews: MIN_DELEGATED_REVIEW_RECEIPTS,
+        }
+    }
+}
+
+impl DelegatedApprovalPolicy {
+    /// Construct a fail-closed disabled delegated approval policy.
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            min_independent_reviews: MIN_DELEGATED_REVIEW_RECEIPTS,
+        }
+    }
+
+    /// Construct an opted-in delegated approval policy enforcing the `N >= 3` floor (`OQ003`).
+    pub fn enabled_with_min_reviews(
+        min_independent_reviews: u32,
+    ) -> Result<Self, crate::error::TransitionError> {
+        if min_independent_reviews < MIN_DELEGATED_REVIEW_RECEIPTS {
+            return Err(crate::error::TransitionError::DelegatedApprovalDenied {
+                reason: format!(
+                    "delegated approval requires at least {MIN_DELEGATED_REVIEW_RECEIPTS} distinct-angle independent reviewer receipts, got {min_independent_reviews}"
+                ),
+            });
+        }
+        Ok(Self {
+            enabled: true,
+            min_independent_reviews,
+        })
+    }
+}
+
 /// Policy controlling strict evidence and verification gates.
 ///
-/// Strict evidence gating is **ON by default** in Anvil State-RS.
+/// Strict evidence gating is **ON by default** in Anvil State-RS, and human
+/// confirmation remains the fail-closed default approval gate (`A005`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceGatePolicy {
@@ -188,6 +290,9 @@ pub struct EvidenceGatePolicy {
     pub require_independent_verification: bool,
     /// Prevent a claim holder from approving their own work.
     pub forbid_self_review: bool,
+    /// Optional opt-in policy envelope for delegated multi-review task acceptance.
+    #[serde(default)]
+    pub delegated_approval: DelegatedApprovalPolicy,
 }
 
 impl Default for EvidenceGatePolicy {
@@ -196,6 +301,7 @@ impl Default for EvidenceGatePolicy {
             strict_evidence_gate: true,
             require_independent_verification: true,
             forbid_self_review: true,
+            delegated_approval: DelegatedApprovalPolicy::default(),
         }
     }
 }
@@ -700,6 +806,9 @@ pub struct TaskCreatedData {
     pub prd_id: PrdId,
     /// Concise task title.
     pub title: String,
+    /// Explicit acceptance criteria required for the `drafted -> reviewed` readiness gate.
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
     /// Normalized repository-relative files guarded by cross-PRD conflict locks.
     pub conflict_files: Vec<String>,
     /// Upstream dependency task IDs that must be `done` before claiming.

@@ -26,11 +26,12 @@ pub use ids::{
 };
 pub use models::{
     AcceptanceDecision, AcceptanceProof, AssertionProof, ClaimProgressRecordedData,
-    ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus, CommandProof, DiffProof,
-    Event, EventPayload, EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, PrdCreatedData,
-    PrdStatus, PrdStatusChangedData, ProjectInitializedData, ProofKind, TaskClaimedData,
-    TaskCompletedData, TaskCreatedData, TaskReviewedData, TaskStatus, TaskStatusChangedData,
-    VerificationContract, VerificationRecordedData, VerifiedCommandResult, VerifiedProof,
+    ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus, CommandProof,
+    DelegatedApprovalPolicy, DiffProof, Event, EventPayload, EvidenceBundle, EvidenceGatePolicy,
+    EvidenceSubmittedData, MIN_DELEGATED_REVIEW_RECEIPTS, PrdCreatedData, PrdStatus,
+    PrdStatusChangedData, ProjectInitializedData, ProofKind, TaskClaimedData, TaskCompletedData,
+    TaskCreatedData, TaskReviewedData, TaskStatus, TaskStatusChangedData, VerificationContract,
+    VerificationRecordedData, VerifiedCommandResult, VerifiedProof,
 };
 pub use signing::{
     ALGORITHM_ED25519, PRIVATE_KEY_FILENAME, SignerKey, TrustList, fingerprint,
@@ -39,9 +40,18 @@ pub use signing::{
 };
 pub use time::Timestamp;
 pub use transitions::{
-    TaskTransitionContext, validate_evidence_submission, validate_prd_transition,
-    validate_task_claim, validate_task_completion, validate_task_progress, validate_task_review,
-    validate_task_status_transition,
+    AcceptedInvalidationRequest, ApprovalAuthority, ClosureResolution, PrdApprovalLineage,
+    PrdEntity, PureTransitionContext, ReviewerReceiptRef, TaskClosure, TaskCompletionInput,
+    TaskEntity, TaskReviewInput, TaskTransitionContext, revise_prd, transition_prd,
+    transition_task_accepted_to_done, transition_task_apply_review,
+    transition_task_drafted_to_reviewed, transition_task_in_progress_to_needs_review,
+    transition_task_invalidate_accepted, transition_task_proposed_to_drafted,
+    transition_task_ready_to_claimed, transition_task_record_progress,
+    transition_task_rejected_to_drafted, transition_task_reviewed_to_ready,
+    transition_task_to_blocked, transition_task_to_closed, transition_task_unblock,
+    validate_evidence_submission, validate_invalidate_accepted, validate_prd_transition,
+    validate_task_claim, validate_task_closure, validate_task_completion, validate_task_progress,
+    validate_task_review, validate_task_status_transition,
 };
 pub use verify::{
     CommandExecution, CommandRunner, CommandSpec, LocalCommandRunner, VerificationRequest,

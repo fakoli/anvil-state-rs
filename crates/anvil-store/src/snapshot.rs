@@ -36,6 +36,9 @@ pub struct TaskView {
     pub title: String,
     /// Current lifecycle status.
     pub status: TaskStatus,
+    /// Explicit acceptance criteria.
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
     /// Verification contract.
     pub verification_contract: VerificationContract,
     /// Upstream dependency task IDs.

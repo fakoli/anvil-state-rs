@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     prd_id                     TEXT NOT NULL REFERENCES prds(prd_id),
     title                      TEXT NOT NULL,
     status                     TEXT NOT NULL,
+    acceptance_criteria_json   TEXT NOT NULL DEFAULT '[]',
     verification_contract_json TEXT NOT NULL,
     depends_on_json            TEXT NOT NULL,
     conflict_files_json        TEXT NOT NULL,
