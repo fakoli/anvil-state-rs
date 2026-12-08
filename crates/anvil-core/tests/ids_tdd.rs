@@ -70,6 +70,20 @@ fn ids_validate_bounds_prefixes_control_chars_and_traversal() {
     assert!(TaskId::new("T01").is_err()); // < 3 root digits
     assert!(TaskId::new("T001\t").is_err());
     assert!(TaskId::new("T001/../T002").is_err());
+    // PRD-qualified TaskId support (`feature-x:T001`)
+    let q = TaskId::qualify("feature-x", "T001.2").unwrap();
+    assert_eq!(q.as_str(), "feature-x:T001.2");
+    assert_eq!(q.prd_prefix(), Some("feature-x"));
+    assert_eq!(q.bare_part(), "T001.2");
+    assert_eq!(TaskId::new("T001").unwrap().prd_prefix(), None);
+    assert_eq!(TaskId::new("T001").unwrap().bare_part(), "T001");
+    assert!(TaskId::new("default:T001").is_ok());
+    assert!(TaskId::new("PRD-feature-x:T001").is_ok());
+    assert!(TaskId::new(":T001").is_err());
+    assert!(TaskId::new("-bad:T001").is_err());
+    assert!(TaskId::new("a:b:T001").is_err());
+    assert!(TaskId::new("feature-x:T1").is_err());
+    assert!(TaskId::new("../bad:T001").is_err());
 
     // ClaimId: ^CLM-[A-Za-z0-9][A-Za-z0-9_-]{0,59}$
     assert!(ClaimId::new("CLM-a").is_ok());

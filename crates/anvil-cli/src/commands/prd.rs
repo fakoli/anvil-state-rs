@@ -1,0 +1,981 @@
+//! PRD management, offline parsing & readiness assessment, planning, deterministic
+//! six-dimension scoring, task review promotion, and pull-boundary `next` offer selection.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use anvil_core::{
+    ActiveClaimRef, ApprovalAuthority, ClaimStatus, DependencyEdit, DependencyGraph,
+    GovernorConfig, MAX_PRD_BYTES, OfferCandidate, OfferRequest, ParsedPrd, PrdId, PrdStatus,
+    ReviewTierThresholds, RiskCeiling, ScoringInput, TaskId, TaskPriority, TaskStatus, TaskType,
+    Timestamp, VerificationContract, assess_behavioral_readiness, derive_review_tier,
+    diagnose_next_offer, parse_prd, redact_text, score_task, sha256_hex, within_risk_ceiling,
+};
+use anvil_store::{CreateTaskInput, ParsedPrdSyncMetadata, PrdSyncOutcome, Store, TaskView};
+use clap::{Args, Subcommand};
+use serde_json::{Value, json};
+
+use crate::workspace::{
+    CliError, GlobalOpts, ResolvedWorkspace, is_default_prd, normalize_prd_input, prd_slug,
+    read_bounded_utf8_with_limit, resolve_actor, resolve_target_prd, resolve_task_id,
+};
+
+#[derive(Debug, Args)]
+pub struct PrdArgs {
+    #[command(subcommand)]
+    pub action: PrdCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PrdCommand {
+    /// Register a new PRD in `draft` status.
+    Create {
+        /// PRD ID (defaults to `--prd` or `PRD-default`).
+        #[arg(long)]
+        id: Option<String>,
+        /// PRD title.
+        #[arg(long)]
+        title: String,
+        /// Optional pre-computed SHA-256 hex digest.
+        #[arg(long)]
+        content_sha256: Option<String>,
+    },
+    /// Parse a CommonMark PRD file offline and atomically sync it into managed `<state_dir>/prds/`.
+    Parse {
+        /// PRD ID (defaults to `--prd` or `PRD-default`).
+        #[arg(long)]
+        id: Option<String>,
+        /// Path to Markdown PRD source file (defaults to managed PRD path or `<repo_root>/prd.md`).
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Run deterministic offline advisory behavioural readiness checks on a PRD file.
+    Assess {
+        /// PRD ID (used to resolve managed PRD path when `--file` is omitted).
+        #[arg(long)]
+        id: Option<String>,
+        /// Optional explicit PRD Markdown file path.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Show detailed 4-tuple revision lineage and managed source path for a PRD.
+    Show {
+        /// PRD ID (defaults to `--prd`, single PRD, or `PRD-default`).
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// List all PRDs with their status, revision, and canonical managed file paths.
+    List,
+    /// Transition a PRD (`draft -> reviewed`, or `reviewed -> approved` with `--approve`).
+    Review {
+        /// PRD ID (defaults to `--prd`, single PRD, or `PRD-default`).
+        #[arg(long)]
+        id: Option<String>,
+        /// Explicitly approve a reviewed PRD (`reviewed -> approved`, human confirmation).
+        #[arg(long)]
+        approve: bool,
+        /// Optional review note.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Explicitly bulk-approve multiple reviewed PRDs with human confirmation (`R016`, `A005`).
+    ApproveBulk {
+        /// Comma-separated list of PRD IDs to approve.
+        #[arg(long, value_delimiter = ',')]
+        prds: Vec<String>,
+        /// Target all PRDs currently in `reviewed` status when `--prds` is omitted.
+        #[arg(long)]
+        all_reviewed: bool,
+        /// Required explicit human confirmation flag; omitting runs read-only preview and fails closed.
+        #[arg(long)]
+        confirm: bool,
+        /// Optional audit note attached to each PRD approval event.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Transition one or more PRDs to `superseded`.
+    Supersede {
+        /// PRD IDs to mark superseded (falls back to `--prd` if omitted).
+        #[arg(long = "id", value_delimiter = ',')]
+        ids: Vec<String>,
+        /// Required rationale note explaining supersession.
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct PlanArgs {
+    /// Optional explicit PRD Markdown file path (defaults to managed PRD path).
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+
+    /// Always qualify created task IDs with `<prd-slug>:T###` even for `PRD-default`.
+    #[arg(long)]
+    pub qualify: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ScoreArgs {
+    /// Optional single task ID to score (scores all tasks in scope if omitted).
+    pub task_id: Option<String>,
+
+    /// Optional risk ceiling for `blast_radius` (`1..=5`).
+    #[arg(long)]
+    pub max_blast: Option<u8>,
+
+    /// Optional risk ceiling for `review_risk` (`1..=5`).
+    #[arg(long)]
+    pub max_review_risk: Option<u8>,
+}
+
+#[derive(Debug, Args)]
+pub struct ReviewArgs {
+    #[command(subcommand)]
+    pub action: ReviewCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReviewCommand {
+    /// Review drafted tasks (`drafted -> reviewed`, and `reviewed -> ready` when `--ready` is passed).
+    Tasks {
+        /// Specific task IDs to review (targets all drafted/reviewed tasks in PRD scope if empty).
+        task_ids: Vec<String>,
+        /// Also promote `reviewed -> ready` (enforces approved owning PRD & readiness gate).
+        #[arg(long)]
+        ready: bool,
+    },
+    /// Review a single task (`drafted -> reviewed`, or `--ready` for `reviewed -> ready`).
+    Task {
+        /// Target task ID.
+        task_id: String,
+        /// Also promote `reviewed -> ready`.
+        #[arg(long)]
+        ready: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct NextArgs {
+    /// Optional risk ceiling on confirmed `blast_radius` (`1..=5`).
+    #[arg(long)]
+    pub max_blast: Option<u8>,
+
+    /// Optional risk ceiling on confirmed `review_risk` (`1..=5`).
+    #[arg(long)]
+    pub max_review_risk: Option<u8>,
+
+    /// Enable the accept-rate pull-boundary governor with default settings.
+    #[arg(long)]
+    pub enable_governor: bool,
+}
+
+/// Best-effort loader for a PRD's managed Markdown file (used by `score`, `packet`, `evidence-preflight`).
+pub fn try_load_parsed_prd(ws: &ResolvedWorkspace, prd_id: &PrdId) -> Option<ParsedPrd> {
+    let path = ws.managed_prd_path(prd_id);
+    let raw = read_bounded_utf8_with_limit(&path, MAX_PRD_BYTES).ok()?;
+    parse_prd(&raw).ok()
+}
+
+fn resolve_prd_source_file(
+    ws: &ResolvedWorkspace,
+    prd_id: &PrdId,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, CliError> {
+    if let Some(p) = explicit {
+        return Ok(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            ws.working_dir.join(p)
+        });
+    }
+    let managed = ws.managed_prd_path(prd_id);
+    if managed.is_file() {
+        return Ok(managed);
+    }
+    let checkout_prd = ws.checkout_root.join("prd.md");
+    if checkout_prd.is_file() {
+        return Ok(checkout_prd);
+    }
+    let repo_prd = ws.repo_root.join("prd.md");
+    if repo_prd.is_file() {
+        return Ok(repo_prd);
+    }
+    Err(CliError::NotFound(format!(
+        "PRD source file not found at {} or {}; pass --file <path>",
+        managed.display(),
+        repo_prd.display()
+    )))
+}
+
+/// Read and parse a PRD Markdown file once (`MAX_PRD_BYTES`, `O_NOFOLLOW | O_NONBLOCK`) so
+/// callers can both inspect the parsed AST and persist the exact same bytes without TOCTOU drift.
+fn read_and_parse_prd_file(path: &Path) -> Result<(String, ParsedPrd), CliError> {
+    let raw = read_bounded_utf8_with_limit(path, MAX_PRD_BYTES)?;
+    let parsed = parse_prd(&raw).map_err(|err| {
+        let count = err.diagnostics.len();
+        let summary = err
+            .diagnostics
+            .first()
+            .map_or_else(|| err.to_string(), |d| d.message.clone());
+        let diagnostics = serde_json::to_value(&err.diagnostics).unwrap_or(Value::Null);
+        CliError::PrdParseFailed {
+            count,
+            summary,
+            diagnostics,
+        }
+    })?;
+    Ok((raw, parsed))
+}
+
+pub fn handle_prd(
+    args: PrdArgs,
+    global: &GlobalOpts,
+    ws: &ResolvedWorkspace,
+    now: Timestamp,
+) -> Result<(String, Value), CliError> {
+    let store = Store::open(&ws.state_dir)?;
+    match args.action {
+        PrdCommand::Create {
+            id,
+            title,
+            content_sha256,
+        } => {
+            let prd_id = match id.as_deref().or(global.prd.as_deref()) {
+                Some(raw) => normalize_prd_input(raw)?,
+                None => PrdId::new("PRD-default")?,
+            };
+            let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
+            let digest = content_sha256.unwrap_or_else(|| sha256_hex(title.as_bytes()));
+            let ev = store.create_prd(prd_id.clone(), &title, digest, actor, now)?;
+            let managed_path = ws.managed_prd_path(&prd_id);
+            Ok((
+                format!("Created PRD {prd_id}: {title}"),
+                json!({
+                    "event_id": ev.id,
+                    "prd_id": prd_id,
+                    "title": title,
+                    "status": PrdStatus::Draft,
+                    "managed_prd_path": managed_path.display().to_string(),
+                }),
+            ))
+        }
+        PrdCommand::Parse { id, file } => {
+            let prd_id = match id.as_deref().or(global.prd.as_deref()) {
+                Some(raw) => normalize_prd_input(raw)?,
+                None => PrdId::new("PRD-default")?,
+            };
+            let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
+            let source_path = resolve_prd_source_file(ws, &prd_id, file.as_deref())?;
+            let (raw_text, parsed) = read_and_parse_prd_file(&source_path)?;
+            let metadata = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
+            let outcome =
+                store.sync_prd_bytes(prd_id.clone(), raw_text.as_bytes(), metadata, actor, now)?;
+
+            let (outcome_label, event_id, managed_path, prd_view) = match &outcome {
+                PrdSyncOutcome::Created {
+                    event,
+                    managed_path,
+                    prd,
+                } => ("created", Some(event.id.clone()), managed_path, prd),
+                PrdSyncOutcome::Revised {
+                    event,
+                    managed_path,
+                    prd,
+                    ..
+                } => ("revised", Some(event.id.clone()), managed_path, prd),
+                PrdSyncOutcome::Unchanged { managed_path, prd } => {
+                    ("unchanged", None, managed_path, prd)
+                }
+            };
+
+            let text = format!(
+                "PRD {prd_id} {outcome_label} (rev {}, {} reqs, {} tasks) -> {}",
+                prd_view.revision,
+                parsed.requirements.len(),
+                parsed.tasks.len(),
+                managed_path.display()
+            );
+            Ok((
+                text,
+                json!({
+                    "outcome": outcome_label,
+                    "event_id": event_id,
+                    "prd_id": prd_id,
+                    "title": prd_view.title,
+                    "status": prd_view.status,
+                    "revision": prd_view.revision,
+                    "source_sha256": prd_view.content_sha256,
+                    "material_sha256": prd_view.material_sha256,
+                    "managed_prd_path": managed_path.display().to_string(),
+                    "requirement_count": parsed.requirements.len(),
+                    "task_count": parsed.tasks.len(),
+                }),
+            ))
+        }
+        PrdCommand::Assess { id, file } => {
+            let prd_id = match id.as_deref().or(global.prd.as_deref()) {
+                Some(raw) => normalize_prd_input(raw)?,
+                None => match resolve_target_prd(&store, None) {
+                    Ok(existing) => existing,
+                    Err(_) => PrdId::new("PRD-default")?,
+                },
+            };
+            let source_path = resolve_prd_source_file(ws, &prd_id, file.as_deref())?;
+            let (_, parsed) = read_and_parse_prd_file(&source_path)?;
+            let report = assess_behavioral_readiness(&parsed);
+            let text = format!(
+                "PRD readiness assessment for {}: {} finding(s) (advisory)",
+                prd_id,
+                report.findings.len()
+            );
+            Ok((
+                text,
+                json!({
+                    "prd_id": prd_id,
+                    "source_path": source_path.display().to_string(),
+                    "advisory_only": true,
+                    "report": report,
+                }),
+            ))
+        }
+        PrdCommand::Show { id } => {
+            let prd_id = resolve_target_prd(&store, id.as_deref().or(global.prd.as_deref()))?;
+            let lineage = store.get_prd_lineage(&prd_id)?;
+            let managed_path = ws.managed_prd_path(&prd_id);
+            let approval_current = lineage.is_approval_current();
+            let text = format!(
+                "{} [{}] rev {} ({}) | managed={}",
+                lineage.prd_id,
+                lineage.status,
+                lineage.current.revision,
+                lineage.title,
+                managed_path.display()
+            );
+            Ok((
+                text,
+                json!({
+                    "prd_id": lineage.prd_id,
+                    "managed_prd_path": managed_path.display().to_string(),
+                    "is_approval_current": approval_current,
+                    "lineage": lineage,
+                }),
+            ))
+        }
+        PrdCommand::List => {
+            let prds = store.list_prds()?;
+            let items: Vec<Value> = prds
+                .iter()
+                .map(|p| {
+                    let managed = ws.managed_prd_path(&p.prd_id);
+                    if global.full {
+                        let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert(
+                                "managed_prd_path".to_owned(),
+                                Value::String(managed.display().to_string()),
+                            );
+                        }
+                        v
+                    } else {
+                        json!({
+                            "prd_id": p.prd_id,
+                            "title": p.title,
+                            "status": p.status,
+                            "revision": p.revision,
+                            "approved_revision": p.approved_revision,
+                            "managed_prd_path": managed.display().to_string(),
+                        })
+                    }
+                })
+                .collect();
+            let text = format!("{} PRD(s)", prds.len());
+            Ok((
+                text,
+                json!({
+                    "compact": !global.full,
+                    "managed_prds_dir": ws.managed_prds_dir.display().to_string(),
+                    "prds": items,
+                }),
+            ))
+        }
+        PrdCommand::Review { id, approve, note } => {
+            let prd_id = resolve_target_prd(&store, id.as_deref().or(global.prd.as_deref()))?;
+            let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
+            let (target, authority) = if approve {
+                (
+                    PrdStatus::Approved,
+                    Some(ApprovalAuthority::human_confirmed(actor.clone())),
+                )
+            } else {
+                (PrdStatus::Reviewed, None)
+            };
+            let ev = store.transition_prd(&prd_id, target, note, authority.as_ref(), actor, now)?;
+            let managed_path = ws.managed_prd_path(&prd_id);
+            Ok((
+                format!("PRD {prd_id} -> {target}"),
+                json!({
+                    "event_id": ev.id,
+                    "prd_id": prd_id,
+                    "status": target,
+                    "managed_prd_path": managed_path.display().to_string(),
+                }),
+            ))
+        }
+        PrdCommand::ApproveBulk {
+            prds,
+            all_reviewed,
+            confirm,
+            note,
+        } => {
+            let actor = resolve_actor(global.actor.as_deref(), "human:approver")?;
+            let targets: Vec<PrdId> = if !prds.is_empty() {
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::with_capacity(prds.len());
+                for raw in prds {
+                    let pid = normalize_prd_input(&raw)?;
+                    if seen.insert(pid.clone()) {
+                        out.push(pid);
+                    }
+                }
+                out
+            } else if all_reviewed {
+                store
+                    .list_prds()?
+                    .into_iter()
+                    .filter(|p| p.status == PrdStatus::Reviewed)
+                    .map(|p| p.prd_id)
+                    .collect()
+            } else {
+                return Err(CliError::InvalidInput(
+                    "specify --prds <ID1,ID2,...> or --all-reviewed".to_owned(),
+                ));
+            };
+
+            if targets.is_empty() {
+                return Err(CliError::NotFound(
+                    "no eligible PRDs found for bulk approval".to_owned(),
+                ));
+            }
+
+            if !confirm {
+                let mut preview = Vec::with_capacity(targets.len());
+                for pid in &targets {
+                    let view = store.get_prd(pid)?;
+                    preview.push(json!({
+                        "prd_id": view.prd_id,
+                        "current_status": view.status,
+                        "eligible": view.status == PrdStatus::Reviewed,
+                    }));
+                }
+                return Err(CliError::ConfirmationRequired(format!(
+                    "explicit human --confirm is required to bulk-approve {} PRD(s); preview: {}",
+                    targets.len(),
+                    serde_json::to_string(&preview).unwrap_or_default()
+                )));
+            }
+
+            let authority = ApprovalAuthority::human_confirmed(actor.clone());
+            let mut approved = Vec::new();
+            let mut failed = Vec::new();
+            for pid in targets {
+                match store.transition_prd(
+                    &pid,
+                    PrdStatus::Approved,
+                    note.clone(),
+                    Some(&authority),
+                    actor.clone(),
+                    now,
+                ) {
+                    Ok(ev) => approved.push(json!({
+                        "prd_id": pid,
+                        "event_id": ev.id,
+                        "status": PrdStatus::Approved,
+                    })),
+                    Err(err) => failed.push(json!({
+                        "prd_id": pid,
+                        "error": redact_text(&err.to_string()),
+                    })),
+                }
+            }
+
+            if !failed.is_empty() {
+                return Err(CliError::BatchPartialFailure {
+                    message: format!(
+                        "bulk PRD approval completed with {} approved and {} failed",
+                        approved.len(),
+                        failed.len()
+                    ),
+                    details: json!({
+                        "approved": approved,
+                        "failed": failed,
+                    }),
+                });
+            }
+
+            let text = format!("Bulk-approved {} PRD(s)", approved.len());
+            Ok((
+                text,
+                json!({
+                    "approved": approved,
+                    "failed": failed,
+                }),
+            ))
+        }
+        PrdCommand::Supersede { ids, note } => {
+            let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
+            let targets: Vec<PrdId> = if !ids.is_empty() {
+                ids.iter()
+                    .map(|raw| normalize_prd_input(raw))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                vec![resolve_target_prd(&store, global.prd.as_deref())?]
+            };
+            let mut superseded = Vec::new();
+            let mut failed = Vec::new();
+            for pid in targets {
+                match store.transition_prd(
+                    &pid,
+                    PrdStatus::Superseded,
+                    note.clone(),
+                    None,
+                    actor.clone(),
+                    now,
+                ) {
+                    Ok(ev) => superseded.push(json!({
+                        "prd_id": pid,
+                        "event_id": ev.id,
+                        "status": PrdStatus::Superseded,
+                    })),
+                    Err(err) => failed.push(json!({
+                        "prd_id": pid,
+                        "error": redact_text(&err.to_string()),
+                    })),
+                }
+            }
+            if !failed.is_empty() {
+                return Err(CliError::BatchPartialFailure {
+                    message: format!(
+                        "prd supersede completed with {} superseded and {} failed",
+                        superseded.len(),
+                        failed.len()
+                    ),
+                    details: json!({ "superseded": superseded, "failed": failed }),
+                });
+            }
+            let text = format!("Superseded {} PRD(s)", superseded.len());
+            Ok((
+                text,
+                json!({
+                    "superseded": superseded,
+                    "failed": failed,
+                }),
+            ))
+        }
+    }
+}
+
+pub fn handle_plan(
+    args: PlanArgs,
+    global: &GlobalOpts,
+    ws: &ResolvedWorkspace,
+    now: Timestamp,
+) -> Result<(String, Value), CliError> {
+    let store = Store::open(&ws.state_dir)?;
+    let prd_id = resolve_target_prd(&store, global.prd.as_deref())?;
+    let actor = resolve_actor(global.actor.as_deref(), "cli:plan")?;
+    let source_path = resolve_prd_source_file(ws, &prd_id, args.file.as_deref())?;
+    let (_, parsed) = read_and_parse_prd_file(&source_path)?;
+
+    let qualify_ids = args.qualify || !is_default_prd(&prd_id);
+    let slug = prd_slug(&prd_id);
+    let map_id = |bare: &TaskId| -> Result<TaskId, CliError> {
+        if qualify_ids && bare.prd_prefix().is_none() {
+            Ok(TaskId::qualify(slug, bare.as_str())?)
+        } else {
+            Ok(bare.clone())
+        }
+    };
+
+    // Validate the parsed task dependency graph is acyclic before mutating the store.
+    let mut graph = DependencyGraph::default();
+    let mut edits = Vec::new();
+    for pt in &parsed.tasks {
+        let qid = map_id(&pt.id)?;
+        graph.edges.entry(qid.clone()).or_default();
+        for dep in &pt.dependencies {
+            let qdep = map_id(dep)?;
+            edits.push(DependencyEdit::Add {
+                task_id: qid.clone(),
+                depends_on: qdep,
+            });
+        }
+    }
+    let _validated_graph = anvil_core::apply_dependency_edits(&graph, &edits)?;
+
+    let existing_ids: BTreeSet<TaskId> =
+        store.list_tasks()?.into_iter().map(|t| t.task_id).collect();
+
+    let mut created = Vec::new();
+    let mut existing = Vec::new();
+
+    for pt in &parsed.tasks {
+        let task_id = map_id(&pt.id)?;
+        if existing_ids.contains(&task_id) {
+            existing.push(task_id.to_string());
+            continue;
+        }
+        let deps: Vec<TaskId> = pt
+            .dependencies
+            .iter()
+            .map(&map_id)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let conflict_files: Vec<String> = pt
+            .likely_files
+            .iter()
+            .filter_map(|p| {
+                let trimmed = p.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            })
+            .collect();
+
+        let _ev = store.create_task(
+            CreateTaskInput {
+                task_id: task_id.clone(),
+                prd_id: prd_id.clone(),
+                title: pt.title.clone(),
+                acceptance_criteria: pt.acceptance_criteria.clone(),
+                conflict_files,
+                conflict_groups: Vec::new(),
+                depends_on: deps,
+                verification_contract: VerificationContract {
+                    required_commands: pt.verification_commands.clone(),
+                    require_independent_verification: true,
+                    require_diff_proof: false,
+                    ..VerificationContract::default()
+                },
+            },
+            actor.clone(),
+            now,
+        )?;
+        created.push(task_id.to_string());
+    }
+
+    let managed_path = ws.managed_prd_path(&prd_id);
+    let text = format!(
+        "Planned PRD {prd_id}: created {} task(s), {} already existed",
+        created.len(),
+        existing.len()
+    );
+    Ok((
+        text,
+        json!({
+            "prd_id": prd_id,
+            "managed_prd_path": managed_path.display().to_string(),
+            "created_count": created.len(),
+            "existing_count": existing.len(),
+            "created_tasks": created,
+            "existing_tasks": existing,
+        }),
+    ))
+}
+
+pub fn score_store_task(task: &TaskView, parsed_prd: Option<&ParsedPrd>) -> anvil_core::TaskScore {
+    let bare = task.task_id.bare_part();
+    let description = parsed_prd
+        .and_then(|p| p.tasks.iter().find(|t| t.id.as_str() == bare))
+        .map(|t| t.description.clone())
+        .unwrap_or_default();
+
+    let input = ScoringInput {
+        title: task.title.clone(),
+        description,
+        likely_files: task.conflict_files.clone(),
+        dependencies: task.depends_on.clone(),
+        conflict_groups: task.conflict_groups.clone(),
+        acceptance_criteria: task.acceptance_criteria.clone(),
+    };
+    score_task(&input)
+}
+
+pub fn handle_score(
+    args: ScoreArgs,
+    global: &GlobalOpts,
+    ws: &ResolvedWorkspace,
+) -> Result<(String, Value), CliError> {
+    let store = Store::open(&ws.state_dir)?;
+    let ceiling = RiskCeiling {
+        max_blast: args.max_blast,
+        max_review_risk: args.max_review_risk,
+    };
+    let thresholds = ReviewTierThresholds {
+        fast_lane_complexity_max: ws.config.fast_lane_complexity_max,
+        fast_lane_blast_radius_max: ws.config.fast_lane_blast_radius_max,
+        review_tier_max_min: ws.config.review_tier_max_min,
+        review_tier_light_risk_max: ws.config.review_tier_light_risk_max,
+    };
+
+    let tasks: Vec<TaskView> = if let Some(ref raw_id) = args.task_id {
+        let tid = resolve_task_id(&store, raw_id, global.prd.as_deref())?;
+        vec![store.get_task(&tid)?]
+    } else if let Some(ref raw_prd) = global.prd {
+        let pid = normalize_prd_input(raw_prd)?;
+        store.list_tasks_for_prd(&pid)?
+    } else {
+        store.list_tasks()?
+    };
+
+    let mut prd_cache: BTreeMap<PrdId, Option<ParsedPrd>> = BTreeMap::new();
+    let mut rows = Vec::with_capacity(tasks.len());
+
+    for task in &tasks {
+        let parsed = prd_cache
+            .entry(task.prd_id.clone())
+            .or_insert_with(|| try_load_parsed_prd(ws, &task.prd_id))
+            .as_ref();
+        let score = score_store_task(task, parsed);
+        let tier = derive_review_tier(&score, &thresholds);
+        let within_ceiling = within_risk_ceiling(&score, &ceiling);
+        rows.push(json!({
+            "task_id": task.task_id,
+            "prd_id": task.prd_id,
+            "status": task.status,
+            "review_tier": tier,
+            "within_risk_ceiling": within_ceiling,
+            "scores": score,
+        }));
+    }
+
+    let text = format!("Scored {} task(s)", rows.len());
+    Ok((
+        text,
+        json!({
+            "count": rows.len(),
+            "risk_ceiling": ceiling,
+            "scores": rows,
+        }),
+    ))
+}
+
+pub fn handle_review(
+    args: ReviewArgs,
+    global: &GlobalOpts,
+    ws: &ResolvedWorkspace,
+    now: Timestamp,
+) -> Result<(String, Value), CliError> {
+    let store = Store::open(&ws.state_dir)?;
+    let actor = resolve_actor(global.actor.as_deref(), "cli:review")?;
+
+    let (task_ids, promote_ready) = match args.action {
+        ReviewCommand::Task { task_id, ready } => {
+            let resolved = resolve_task_id(&store, &task_id, global.prd.as_deref())?;
+            (vec![resolved], ready)
+        }
+        ReviewCommand::Tasks { task_ids, ready } => {
+            if !task_ids.is_empty() {
+                let mut resolved = Vec::with_capacity(task_ids.len());
+                for raw in task_ids {
+                    resolved.push(resolve_task_id(&store, &raw, global.prd.as_deref())?);
+                }
+                (resolved, ready)
+            } else {
+                let all = if let Some(ref raw_prd) = global.prd {
+                    let pid = normalize_prd_input(raw_prd)?;
+                    store.list_tasks_for_prd(&pid)?
+                } else {
+                    store.list_tasks()?
+                };
+                let eligible = all
+                    .into_iter()
+                    .filter(|t| {
+                        t.status == TaskStatus::Drafted
+                            || (ready && t.status == TaskStatus::Reviewed)
+                    })
+                    .map(|t| t.task_id)
+                    .collect();
+                (eligible, ready)
+            }
+        }
+    };
+
+    let mut reviewed = Vec::new();
+    let mut ready_list = Vec::new();
+    let mut failed = Vec::new();
+
+    for tid in task_ids {
+        let task = match store.get_task(&tid) {
+            Ok(t) => t,
+            Err(err) => {
+                failed.push(json!({ "task_id": tid, "error": redact_text(&err.to_string()) }));
+                continue;
+            }
+        };
+
+        let mut current_status = task.status;
+        if current_status == TaskStatus::Drafted {
+            match store.transition_task(&tid, TaskStatus::Reviewed, None, actor.clone(), now) {
+                Ok(_) => {
+                    current_status = TaskStatus::Reviewed;
+                    reviewed.push(tid.to_string());
+                }
+                Err(err) => {
+                    failed.push(json!({ "task_id": tid, "error": redact_text(&err.to_string()) }));
+                    continue;
+                }
+            }
+        }
+
+        if promote_ready && current_status == TaskStatus::Reviewed {
+            match store.transition_task(&tid, TaskStatus::Ready, None, actor.clone(), now) {
+                Ok(_) => ready_list.push(tid.to_string()),
+                Err(err) => {
+                    failed.push(json!({ "task_id": tid, "error": redact_text(&err.to_string()) }))
+                }
+            }
+        }
+    }
+
+    if !failed.is_empty() {
+        return Err(CliError::BatchPartialFailure {
+            message: format!(
+                "review completed with {} reviewed, {} ready, {} failed",
+                reviewed.len(),
+                ready_list.len(),
+                failed.len()
+            ),
+            details: json!({
+                "reviewed": reviewed,
+                "ready": ready_list,
+                "failed": failed,
+            }),
+        });
+    }
+
+    let text = format!(
+        "Reviewed {} task(s), promoted {} to ready",
+        reviewed.len(),
+        ready_list.len()
+    );
+    Ok((
+        text,
+        json!({
+            "reviewed_count": reviewed.len(),
+            "ready_count": ready_list.len(),
+            "reviewed": reviewed,
+            "ready": ready_list,
+        }),
+    ))
+}
+
+pub fn handle_next(
+    args: NextArgs,
+    global: &GlobalOpts,
+    ws: &ResolvedWorkspace,
+    now: Timestamp,
+) -> Result<(String, Value), CliError> {
+    let store = Store::open(&ws.state_dir)?;
+    let actor = resolve_actor(global.actor.as_deref(), "agent")?;
+    let prd_filter = match global.prd.as_deref() {
+        Some(raw) => Some(normalize_prd_input(raw)?),
+        None => None,
+    };
+
+    let snap = store.canonical_snapshot()?;
+    let mut prd_cache: BTreeMap<PrdId, Option<ParsedPrd>> = BTreeMap::new();
+    let mut candidates = Vec::with_capacity(snap.document.tasks.len());
+
+    for task in &snap.document.tasks {
+        let parsed_prd = prd_cache
+            .entry(task.prd_id.clone())
+            .or_insert_with(|| try_load_parsed_prd(ws, &task.prd_id))
+            .as_ref();
+        let parsed_task = parsed_prd.and_then(|p| {
+            p.tasks
+                .iter()
+                .find(|t| t.id.as_str() == task.task_id.bare_part())
+        });
+        let priority = parsed_task.map_or(TaskPriority::Medium, |t| t.priority);
+        let task_type = parsed_task.map_or(TaskType::Feature, |t| t.task_type);
+        let scores = score_store_task(task, parsed_prd);
+
+        // Include both conflict_groups and conflict_files so overlapping files exclude cleanly.
+        let mut groups = task.conflict_groups.clone();
+        for f in &task.conflict_files {
+            groups.push(format!("file:{f}"));
+        }
+
+        candidates.push(OfferCandidate {
+            id: task.task_id.clone(),
+            prd_id: task.prd_id.clone(),
+            status: task.status,
+            priority,
+            task_type,
+            scores,
+            dependencies: task.depends_on.clone(),
+            conflict_groups: groups,
+            created_at: task.created_at,
+        });
+    }
+
+    let active_claims: Vec<ActiveClaimRef> = snap
+        .document
+        .claims
+        .iter()
+        .filter(|c| c.status == ClaimStatus::Active)
+        .map(|c| ActiveClaimRef {
+            claim_id: c.claim_id.clone(),
+            task_id: c.task_id.clone(),
+            claimed_by: c.holder.clone(),
+            lease_expires_at: c.lease_expires_at,
+        })
+        .collect();
+
+    let request = OfferRequest {
+        actor,
+        as_of: now,
+        prd_id: prd_filter,
+        task_type: None,
+        risk_ceiling: RiskCeiling {
+            max_blast: args.max_blast,
+            max_review_risk: args.max_review_risk,
+        },
+        governor: args.enable_governor.then(GovernorConfig::default),
+    };
+
+    let diagnosis = diagnose_next_offer(&request, &candidates, &active_claims, &[], &[])?;
+    let offered_task = diagnosis
+        .task_id
+        .as_ref()
+        .and_then(|tid| snap.document.tasks.iter().find(|t| &t.task_id == tid));
+
+    let text = match offered_task {
+        Some(t) => format!(
+            "Next ready task: {} ({}) — {}",
+            t.task_id, t.prd_id, t.title
+        ),
+        None => format!(
+            "No task offered (reason: {:?}, ready_count={})",
+            diagnosis.withheld_reason, diagnosis.ready_count
+        ),
+    };
+    Ok((
+        text,
+        json!({
+            "offered_task_id": diagnosis.task_id,
+            "task": offered_task.map(|t| json!({
+                "task_id": t.task_id,
+                "prd_id": t.prd_id,
+                "title": t.title,
+                "status": t.status,
+            })),
+            "withheld_reason": diagnosis.withheld_reason,
+            "ready_count": diagnosis.ready_count,
+            "governor": diagnosis.governor,
+        }),
+    ))
+}

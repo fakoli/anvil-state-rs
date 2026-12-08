@@ -109,10 +109,35 @@ define_validated_id! {
 }
 
 define_validated_id! {
-    /// Validated Task identifier (`^T[0-9]{3,9}(\.[0-9]{1,4}){0,4}$`).
+    /// Validated Task identifier (`^([A-Za-z0-9][A-Za-z0-9_-]{0,63}:)?T[0-9]{3,9}(\.[0-9]{1,4}){0,4}$`).
+    ///
+    /// Supports both bare task IDs (`T001`, `T014.3`) and PRD-qualified task IDs
+    /// (`feature-x:T001`, `default:T001`, `PRD-feature-x:T001`).
     pub struct TaskId;
     kind = "TaskId";
     validator = validate_task_id;
+}
+
+impl TaskId {
+    /// Return the optional PRD partition prefix before `':'` (for example, `"feature-x"` for
+    /// `"feature-x:T001"`), or `None` for bare task IDs like `"T001"`.
+    #[must_use]
+    pub fn prd_prefix(&self) -> Option<&str> {
+        self.0.split_once(':').map(|(prefix, _)| prefix)
+    }
+
+    /// Return the bare task ID suffix (`"T001"` for both `"T001"` and `"feature-x:T001"`).
+    #[must_use]
+    pub fn bare_part(&self) -> &str {
+        self.0
+            .split_once(':')
+            .map_or(self.0.as_str(), |(_, bare)| bare)
+    }
+
+    /// Construct a PRD-qualified `TaskId` from a validated prefix slug and bare task ID.
+    pub fn qualify(prd_prefix: &str, bare_task_id: &str) -> Result<Self, CoreError> {
+        Self::new(format!("{prd_prefix}:{bare_task_id}"))
+    }
 }
 
 define_validated_id! {
@@ -184,7 +209,7 @@ fn validate_prd_id(s: &str) -> Result<(), &'static str> {
     validate_prefixed_slug(s, "PRD-", 60)
 }
 
-fn validate_task_id(s: &str) -> Result<(), &'static str> {
+fn validate_bare_task_id(s: &str) -> Result<(), &'static str> {
     let Some(rest) = s.strip_prefix('T') else {
         return Err("must start with 'T'");
     };
@@ -207,6 +232,27 @@ fn validate_task_id(s: &str) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+fn validate_task_id(s: &str) -> Result<(), &'static str> {
+    if let Some((prefix, bare)) = s.split_once(':') {
+        if prefix.is_empty() || prefix.len() > 64 {
+            return Err("PRD prefix length must be 1..=64");
+        }
+        let mut bytes = prefix.bytes();
+        let Some(first) = bytes.next() else {
+            return Err("PRD prefix cannot be empty");
+        };
+        if !first.is_ascii_alphanumeric() {
+            return Err("PRD prefix must start with ASCII alphanumeric");
+        }
+        if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err("PRD prefix may only contain ASCII alphanumeric, '-', or '_'");
+        }
+        validate_bare_task_id(bare)
+    } else {
+        validate_bare_task_id(s)
+    }
 }
 
 fn validate_claim_id(s: &str) -> Result<(), &'static str> {
