@@ -1098,31 +1098,21 @@ impl SyncProvider for GitHubIssuesProvider {
     }
 
     fn map_external_status(&self, remote: &ExternalTask) -> Option<TaskStatus> {
-        if let Some(labels) = remote
-            .provider_metadata
-            .get("labels")
-            .and_then(Value::as_array)
-        {
-            for label in labels {
-                if let Some(name) = label.as_str()
-                    && let Some(status) = label_to_status(name)
-                {
-                    return Some(status);
-                }
-            }
-        }
-        match remote
+        let native_state = remote
             .status_label
             .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
+            .map(str::trim)
+            .map(str::to_ascii_lowercase);
+        let state_reason = remote
+            .provider_metadata
+            .get("state_reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase);
+
+        let native_fallback = match native_state.as_deref() {
             Some("closed") => {
-                let reason = remote
-                    .provider_metadata
-                    .get("state_reason")
-                    .and_then(Value::as_str);
-                if reason == Some("not_planned") {
+                if state_reason.as_deref() == Some("not_planned") {
                     Some(TaskStatus::Closed)
                 } else {
                     Some(TaskStatus::Done)
@@ -1130,6 +1120,60 @@ impl SyncProvider for GitHubIssuesProvider {
             }
             Some("open") => Some(TaskStatus::Ready),
             _ => None,
+        };
+
+        let mut consistent_labels: Vec<TaskStatus> = Vec::new();
+        if let Some(labels) = remote
+            .provider_metadata
+            .get("labels")
+            .and_then(Value::as_array)
+        {
+            for label in labels {
+                let Some(name) = label.as_str() else {
+                    continue;
+                };
+                let Some(status) = label_to_status(name) else {
+                    continue;
+                };
+                if let Some(ref ns) = native_state
+                    && status_to_issue_state(status) != ns.as_str()
+                {
+                    // Stale `status:*` label contradicts GitHub's actual open/closed state
+                    // (e.g. issue was closed or reopened without updating labels).
+                    continue;
+                }
+                if !consistent_labels.contains(&status) {
+                    consistent_labels.push(status);
+                }
+            }
+        }
+
+        match consistent_labels.as_slice() {
+            [only] => {
+                // On closed issues, an explicit contradicting `state_reason` (`not_planned` vs
+                // `completed`) overrides a stale closed-family label (`status:done` vs `status:closed`).
+                if native_state.as_deref() == Some("closed")
+                    && let Some(expected_reason) = status_to_state_reason(*only)
+                    && let Some(ref actual_reason) = state_reason
+                    && actual_reason.as_str() != expected_reason
+                {
+                    return native_fallback;
+                }
+                Some(*only)
+            }
+            [] => native_fallback,
+            many => {
+                // Multiple conflicting labels matching coarse native state: fail closed toward
+                // proof-gated statuses if present so the Local Proof Authority Guard fires,
+                // otherwise fall back deterministically to native state.
+                if many.contains(&TaskStatus::Done) {
+                    Some(TaskStatus::Done)
+                } else if many.contains(&TaskStatus::Accepted) {
+                    Some(TaskStatus::Accepted)
+                } else {
+                    native_fallback.or_else(|| many.first().copied())
+                }
+            }
         }
     }
 }

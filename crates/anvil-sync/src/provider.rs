@@ -559,9 +559,11 @@ pub fn validate_external_url(raw: &str) -> Result<(), SyncError> {
             reason: "url contains disallowed control or bidi characters".to_owned(),
         });
     }
-    let allowed_scheme = raw.starts_with("https://")
-        || raw.starts_with("http://127.0.0.1")
-        || raw.starts_with("beads://");
+    let is_loopback_http = raw
+        .strip_prefix("http://127.0.0.1")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || rest.starts_with(':'));
+    let allowed_scheme =
+        raw.starts_with("https://") || is_loopback_http || raw.starts_with("beads://");
     if !allowed_scheme {
         return Err(SyncError::InvalidInput {
             field: "url",

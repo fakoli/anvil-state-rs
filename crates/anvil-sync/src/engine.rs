@@ -399,8 +399,18 @@ impl<'a> SyncEngine<'a> {
         let digest_moved = match existing.remote_digest.as_deref() {
             Some(prev) => prev != current_remote_digest,
             None => {
-                remote.title != task.title
-                    || remote_status.is_some_and(|status| status != task.status)
+                // Compare against the last pushed/observed remote snapshot (never current local
+                // task fields) so local-only transitions immediately after `push_task` are never
+                // misclassified as remote movement.
+                let title_changed = existing
+                    .remote_observed_title
+                    .as_deref()
+                    .is_some_and(|pushed_title| remote.title != pushed_title);
+                let status_changed = existing
+                    .remote_observed_status
+                    .zip(remote_status)
+                    .is_some_and(|(pushed_status, observed)| observed != pushed_status);
+                title_changed || status_changed
             }
         };
         let remote_moved =
@@ -417,8 +427,123 @@ impl<'a> SyncEngine<'a> {
             );
         }
 
-        // Branch 2: Only local moved — preserve `local_ahead` (NEVER collapse to `in_sync`!).
+        // Branch 2: Only local moved — NEVER downgrade existing `Conflict` or `RemoteAhead`
+        // (which must keep `blocks_push() == true`); otherwise preserve `LocalAhead`.
         if local_moved && !remote_moved {
+            if existing.sync_state == SyncState::Conflict {
+                let mut updated = existing;
+                updated.last_checked_at = Some(now);
+                if updated.remote_digest.is_none() {
+                    updated.remote_digest = Some(current_remote_digest);
+                }
+                self.mappings
+                    .upsert_mapping(updated.clone(), Some(revision))?;
+
+                let resolution = "conflict_pending".to_owned();
+                let entry = self.record_audit(
+                    actor,
+                    SyncAuditEntry {
+                        timestamp: now,
+                        action: SyncAuditAction::SyncPullDeferred,
+                        provider_id: provider_id.to_owned(),
+                        task_id: task_id.clone(),
+                        external_id: Some(updated.external_id.clone()),
+                        sync_state: SyncState::Conflict,
+                        resolution: resolution.clone(),
+                        detail: format!(
+                            "local task '{}' moved while existing sync conflict remains unresolved; preserving conflict",
+                            task.task_id
+                        ),
+                    },
+                )?;
+                return Ok(PullOutcome::Deferred {
+                    mapping: updated,
+                    resolution,
+                    authority_protected: false,
+                    conflict_artifact_path: None,
+                    emitted: vec![entry],
+                });
+            }
+
+            if existing.sync_state == SyncState::RemoteAhead {
+                // Local changed on top of unapplied remote changes -> escalate to Conflict
+                // so `blocks_push()` stays enforced until explicitly resolved.
+                let mut updated = existing;
+                updated.sync_state = SyncState::Conflict;
+                updated.last_checked_at = Some(now);
+                if updated.remote_digest.is_none() {
+                    updated.remote_digest = Some(current_remote_digest);
+                }
+                let conflict_detail = format!(
+                    "local task '{}' moved while remote_ahead update remained pending; escalated to conflict",
+                    task.task_id
+                );
+                let planned_artifact = if strategy == ConflictResolutionStrategy::ManualMerge {
+                    let (name, markdown) = self.build_conflict_file(
+                        &task,
+                        provider_id,
+                        &remote,
+                        remote_status,
+                        &conflict_detail,
+                        now,
+                    );
+                    updated.conflict_artifact = Some(name.clone());
+                    Some((name, markdown))
+                } else {
+                    None
+                };
+
+                self.mappings
+                    .upsert_mapping(updated.clone(), Some(revision))?;
+
+                let artifact_path = if let Some((name, markdown)) = planned_artifact {
+                    Some(self.mappings.write_conflict_artifact(&name, &markdown)?)
+                } else {
+                    None
+                };
+
+                let resolution = if strategy == ConflictResolutionStrategy::ManualMerge {
+                    "manual_merge_pending".to_owned()
+                } else {
+                    "remote_ahead_local_conflict".to_owned()
+                };
+                let emitted = vec![
+                    self.record_audit(
+                        actor,
+                        SyncAuditEntry {
+                            timestamp: now,
+                            action: SyncAuditAction::SyncConflictDetected,
+                            provider_id: provider_id.to_owned(),
+                            task_id: task_id.clone(),
+                            external_id: Some(updated.external_id.clone()),
+                            sync_state: SyncState::Conflict,
+                            resolution: resolution.clone(),
+                            detail: conflict_detail.clone(),
+                        },
+                    )?,
+                    self.record_audit(
+                        actor,
+                        SyncAuditEntry {
+                            timestamp: now,
+                            action: SyncAuditAction::SyncPullDeferred,
+                            provider_id: provider_id.to_owned(),
+                            task_id: task_id.clone(),
+                            external_id: Some(updated.external_id.clone()),
+                            sync_state: SyncState::Conflict,
+                            resolution: resolution.clone(),
+                            detail: conflict_detail,
+                        },
+                    )?,
+                ];
+                return Ok(PullOutcome::Deferred {
+                    mapping: updated,
+                    resolution,
+                    authority_protected: false,
+                    conflict_artifact_path: artifact_path,
+                    emitted,
+                });
+            }
+
             let mut updated = existing;
             updated.sync_state = SyncState::LocalAhead;
             updated.last_checked_at = Some(now);
@@ -470,14 +595,15 @@ impl<'a> SyncEngine<'a> {
             );
         }
 
-        // Branch 4: Divergence / conflict (both sides moved, existing conflict/local_ahead, or
-        // remote proposes a different non-proof status than authoritative local SQLite state).
+        // Branch 4: Divergence / conflict (both sides moved, existing unresolved state, remote
+        // status disagrees with local SQLite status, or remote title diverges from local title).
         let status_diverges = remote_status.is_some_and(|rs| rs != task.status);
+        let title_diverges = remote.title != task.title;
         let prior_unresolved = matches!(
             existing.sync_state,
-            SyncState::LocalAhead | SyncState::Conflict
+            SyncState::LocalAhead | SyncState::RemoteAhead | SyncState::Conflict
         );
-        if local_moved || prior_unresolved || status_diverges {
+        if local_moved || prior_unresolved || status_diverges || title_diverges {
             return self.handle_conflict_or_divergence(
                 &task,
                 existing,
@@ -841,39 +967,23 @@ impl<'a> SyncEngine<'a> {
         actor: &ActorId,
         now: Timestamp,
     ) -> Result<PullOutcome, SyncError> {
-        let mut emitted = Vec::new();
-        let conflict_entry = self.record_audit(
-            actor,
-            SyncAuditEntry {
-                timestamp: now,
-                action: SyncAuditAction::SyncConflictDetected,
-                provider_id: mapping.provider_id.clone(),
-                task_id: task.task_id.clone(),
-                external_id: Some(mapping.external_id.clone()),
-                sync_state: SyncState::Conflict,
-                resolution: "local_proof_authority_protected".to_owned(),
-                detail: reason.clone(),
-            },
-        )?;
-        emitted.push(conflict_entry);
-
-        let (next_state, artifact_path) = match strategy {
+        let (next_state, planned_artifact) = match strategy {
             ConflictResolutionStrategy::LocalWins => (SyncState::LocalAhead, None),
             ConflictResolutionStrategy::RemoteWins => {
                 // Even under RemoteWins, local proof authority CANNOT be weakened: park in Conflict.
                 (SyncState::Conflict, None)
             }
             ConflictResolutionStrategy::ManualMerge => {
-                let (name, path) = self.write_conflict_file(
+                let (name, markdown) = self.build_conflict_file(
                     task,
                     &mapping.provider_id,
                     &remote,
                     remote_status,
                     &reason,
                     now,
-                )?;
-                mapping.conflict_artifact = Some(name);
-                (SyncState::Conflict, Some(path))
+                );
+                mapping.conflict_artifact = Some(name.clone());
+                (SyncState::Conflict, Some((name, markdown)))
             }
         };
 
@@ -885,24 +995,45 @@ impl<'a> SyncEngine<'a> {
         mapping.remote_observed_body = Some(redact_observed_body(&remote.body));
         mapping.provider_metadata = redact_provider_metadata(&remote.provider_metadata);
 
+        // Commit mapping with optimistic revision check BEFORE writing conflict files or audit rows.
         self.mappings
             .upsert_mapping(mapping.clone(), Some(revision))?;
 
+        let artifact_path = if let Some((name, markdown)) = planned_artifact {
+            Some(self.mappings.write_conflict_artifact(&name, &markdown)?)
+        } else {
+            None
+        };
+
         let resolution = "local_proof_authority_protected".to_owned();
-        let deferred_entry = self.record_audit(
-            actor,
-            SyncAuditEntry {
-                timestamp: now,
-                action: SyncAuditAction::SyncPullDeferred,
-                provider_id: mapping.provider_id.clone(),
-                task_id: task.task_id.clone(),
-                external_id: Some(mapping.external_id.clone()),
-                sync_state: next_state,
-                resolution: resolution.clone(),
-                detail: reason,
-            },
-        )?;
-        emitted.push(deferred_entry);
+        let emitted = vec![
+            self.record_audit(
+                actor,
+                SyncAuditEntry {
+                    timestamp: now,
+                    action: SyncAuditAction::SyncConflictDetected,
+                    provider_id: mapping.provider_id.clone(),
+                    task_id: task.task_id.clone(),
+                    external_id: Some(mapping.external_id.clone()),
+                    sync_state: SyncState::Conflict,
+                    resolution: resolution.clone(),
+                    detail: reason.clone(),
+                },
+            )?,
+            self.record_audit(
+                actor,
+                SyncAuditEntry {
+                    timestamp: now,
+                    action: SyncAuditAction::SyncPullDeferred,
+                    provider_id: mapping.provider_id.clone(),
+                    task_id: task.task_id.clone(),
+                    external_id: Some(mapping.external_id.clone()),
+                    sync_state: next_state,
+                    resolution: resolution.clone(),
+                    detail: reason,
+                },
+            )?,
+        ];
 
         Ok(PullOutcome::Deferred {
             mapping,
@@ -926,7 +1057,6 @@ impl<'a> SyncEngine<'a> {
         actor: &ActorId,
         now: Timestamp,
     ) -> Result<PullOutcome, SyncError> {
-        let mut emitted = Vec::new();
         let conflict_detail = format!(
             "divergence detected between local '{}' ({}) and remote {}#{} ({})",
             task.task_id,
@@ -937,22 +1067,8 @@ impl<'a> SyncEngine<'a> {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "unknown".to_owned())
         );
-        let conflict_entry = self.record_audit(
-            actor,
-            SyncAuditEntry {
-                timestamp: now,
-                action: SyncAuditAction::SyncConflictDetected,
-                provider_id: mapping.provider_id.clone(),
-                task_id: task.task_id.clone(),
-                external_id: Some(mapping.external_id.clone()),
-                sync_state: SyncState::Conflict,
-                resolution: strategy.as_str().to_owned(),
-                detail: conflict_detail.clone(),
-            },
-        )?;
-        emitted.push(conflict_entry);
 
-        let (next_state, resolution, artifact_path) = match strategy {
+        let (next_state, resolution, planned_artifact) = match strategy {
             ConflictResolutionStrategy::LocalWins => {
                 mapping.conflict_artifact = None;
                 (
@@ -970,19 +1086,19 @@ impl<'a> SyncEngine<'a> {
                 )
             }
             ConflictResolutionStrategy::ManualMerge => {
-                let (name, path) = self.write_conflict_file(
+                let (name, markdown) = self.build_conflict_file(
                     task,
                     &mapping.provider_id,
                     &remote,
                     remote_status,
                     &conflict_detail,
                     now,
-                )?;
-                mapping.conflict_artifact = Some(name);
+                );
+                mapping.conflict_artifact = Some(name.clone());
                 (
                     SyncState::Conflict,
                     "manual_merge_pending".to_owned(),
-                    Some(path),
+                    Some((name, markdown)),
                 )
             }
         };
@@ -995,26 +1111,47 @@ impl<'a> SyncEngine<'a> {
         mapping.remote_observed_body = Some(redact_observed_body(&remote.body));
         mapping.provider_metadata = redact_provider_metadata(&remote.provider_metadata);
 
+        // Commit mapping with optimistic revision check BEFORE writing conflict files or audit rows.
         self.mappings
             .upsert_mapping(mapping.clone(), Some(revision))?;
 
-        let deferred_entry = self.record_audit(
-            actor,
-            SyncAuditEntry {
-                timestamp: now,
-                action: SyncAuditAction::SyncPullDeferred,
-                provider_id: mapping.provider_id.clone(),
-                task_id: task.task_id.clone(),
-                external_id: Some(mapping.external_id.clone()),
-                sync_state: next_state,
-                resolution: resolution.clone(),
-                detail: format!(
-                    "deferred divergence under strategy '{}' -> state '{}'",
-                    strategy, next_state
-                ),
-            },
-        )?;
-        emitted.push(deferred_entry);
+        let artifact_path = if let Some((name, markdown)) = planned_artifact {
+            Some(self.mappings.write_conflict_artifact(&name, &markdown)?)
+        } else {
+            None
+        };
+
+        let emitted = vec![
+            self.record_audit(
+                actor,
+                SyncAuditEntry {
+                    timestamp: now,
+                    action: SyncAuditAction::SyncConflictDetected,
+                    provider_id: mapping.provider_id.clone(),
+                    task_id: task.task_id.clone(),
+                    external_id: Some(mapping.external_id.clone()),
+                    sync_state: SyncState::Conflict,
+                    resolution: strategy.as_str().to_owned(),
+                    detail: conflict_detail,
+                },
+            )?,
+            self.record_audit(
+                actor,
+                SyncAuditEntry {
+                    timestamp: now,
+                    action: SyncAuditAction::SyncPullDeferred,
+                    provider_id: mapping.provider_id.clone(),
+                    task_id: task.task_id.clone(),
+                    external_id: Some(mapping.external_id.clone()),
+                    sync_state: next_state,
+                    resolution: resolution.clone(),
+                    detail: format!(
+                        "deferred divergence under strategy '{}' -> state '{}'",
+                        strategy, next_state
+                    ),
+                },
+            )?,
+        ];
 
         Ok(PullOutcome::Deferred {
             mapping,
@@ -1025,7 +1162,7 @@ impl<'a> SyncEngine<'a> {
         })
     }
 
-    fn write_conflict_file(
+    fn build_conflict_file(
         &self,
         task: &TaskView,
         provider_id: &str,
@@ -1033,7 +1170,7 @@ impl<'a> SyncEngine<'a> {
         remote_status: Option<TaskStatus>,
         reason: &str,
         now: Timestamp,
-    ) -> Result<(String, PathBuf), SyncError> {
+    ) -> (String, String) {
         let safe_task = sanitize_filename_part(task.task_id.as_str());
         let safe_provider = sanitize_filename_part(provider_id);
         let filename = format!("{safe_task}-{safe_provider}.conflict.md");
@@ -1061,10 +1198,7 @@ impl<'a> SyncEngine<'a> {
             remote_mod = remote.last_modified,
             remote_body = redact_text(&remote.body),
         );
-        let path = self
-            .mappings
-            .write_conflict_artifact(&filename, &markdown)?;
-        Ok((filename, path))
+        (filename, markdown)
     }
 
     fn record_audit(

@@ -15,11 +15,12 @@ use chrono::TimeDelta;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::engine::check_local_proof_authority;
+use crate::engine::{check_local_proof_authority, is_proof_gated_status};
 use crate::error::SyncError;
 use crate::mapping_store::SyncMappingStore;
 use crate::provider::{
-    SyncMapping, SyncProvider, SyncState, sanitize_sync_text, validate_provider_id,
+    SyncMapping, SyncProvider, SyncState, compute_local_task_digest, compute_remote_task_digest,
+    sanitize_sync_text, validate_provider_id,
 };
 
 /// Default staleness threshold in days before an `in_sync` mapping surfaces `drift_sync_state`.
@@ -332,11 +333,30 @@ impl<'a> ReconciliationEngine<'a> {
         }
         filenames.sort();
 
+        // Build reverse lookup for NTFS-safe non-default PRD packet filenames emitted by both
+        // `anvil-cli` (`auth-v2:T001` -> `auth-v2-T001.md`) and `anvil-mcp` (`auth-v2_T001.md`).
+        let mut safe_stem_to_task: BTreeMap<String, &TaskId> = BTreeMap::new();
+        for tid in task_map.keys() {
+            safe_stem_to_task.insert(tid.as_str().replace(':', "-"), *tid);
+            safe_stem_to_task.insert(tid.as_str().replace(':', "_"), *tid);
+        }
+
         for filename in filenames {
             let stem = filename.trim_end_matches(".md");
-            let orphan = match TaskId::new(stem) {
-                Err(_) => true,
-                Ok(tid) => match task_map.get(&tid) {
+            let resolved_tid = TaskId::new(stem)
+                .ok()
+                .or_else(|| safe_stem_to_task.get(stem).map(|tid| (*tid).clone()))
+                .or_else(|| {
+                    stem.rsplit_once('-')
+                        .and_then(|(prefix, bare)| TaskId::qualify(prefix, bare).ok())
+                })
+                .or_else(|| {
+                    stem.rsplit_once('_')
+                        .and_then(|(prefix, bare)| TaskId::qualify(prefix, bare).ok())
+                });
+            let orphan = match resolved_tid {
+                None => true,
+                Some(tid) => match task_map.get(&tid) {
                     None => true,
                     Some(task) => {
                         matches!(
@@ -508,9 +528,13 @@ impl<'a> ReconciliationEngine<'a> {
                             .signed_duration_since(mapping.last_synced_at.as_datetime())
                             > delta
                     });
-                    let local_moved = local_task.updated_at > mapping.last_synced_at;
-                    if is_stale || local_moved {
-                        let reason = if local_moved {
+                    let timestamp_moved = local_task.updated_at > mapping.last_synced_at;
+                    let digest_moved = compute_local_task_digest(local_task)
+                        .map_or(true, |digest| digest != mapping.local_digest);
+                    if is_stale || timestamp_moved || digest_moved {
+                        let reason = if digest_moved && !timestamp_moved {
+                            "local task content/status digest changed since last_synced_at"
+                        } else if timestamp_moved {
                             "local task updated after last_synced_at"
                         } else {
                             "last_synced_at exceeded drift_threshold_days"
@@ -594,6 +618,25 @@ impl<'a> ReconciliationEngine<'a> {
             };
             let remote_status = provider.map_external_status(&remote);
             if let Some(reason) = check_local_proof_authority(local_task.status, remote_status) {
+                // Always flag unauthorized remote promotion to proof-gated `Accepted`/`Done`.
+                // For immutable local `Accepted`/`Done`/`Closed` tasks, distinguish an actual
+                // remote reopen/regression from a stale unpushed local completion (`DriftSyncState`
+                // only when the remote stayed untouched since `last_synced_at`).
+                let is_remote_proof_forge = remote_status
+                    .is_some_and(|rs| is_proof_gated_status(rs) && rs != local_task.status);
+                let remote_moved_or_reopened = remote.last_modified > mapping.last_synced_at
+                    || match mapping.remote_digest.as_deref() {
+                        Some(prev) => {
+                            compute_remote_task_digest(&remote).map_or(true, |d| d != prev)
+                        }
+                        None => mapping
+                            .remote_observed_status
+                            .zip(remote_status)
+                            .is_some_and(|(pushed, observed)| pushed != observed),
+                    };
+                if !is_remote_proof_forge && !remote_moved_or_reopened {
+                    continue;
+                }
                 let mut payload = BTreeMap::new();
                 payload.insert("task_id".to_owned(), json!(mapping.task_id.as_str()));
                 payload.insert(

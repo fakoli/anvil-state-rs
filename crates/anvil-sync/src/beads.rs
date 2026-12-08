@@ -59,25 +59,60 @@ pub const fn status_to_beads_status(status: TaskStatus) -> &'static str {
     }
 }
 
-/// Map a Beads issue back to Anvil [`TaskStatus`], preferring lossless `status:*` labels and
-/// falling back cleanly to Beads native status strings.
+/// Map a Beads issue back to Anvil [`TaskStatus`], honoring lossless `status:*` labels only
+/// when consistent with Beads' native status (`open`, `in_progress`, `blocked`, `closed`),
+/// so native `bd close` / `bd update --status=...` transitions can never be masked by stale labels.
 #[must_use]
 pub fn map_beads_status(native_status: Option<&str>, labels: &[String]) -> Option<TaskStatus> {
-    for label in labels {
-        if let Some(status) = label_to_status(label) {
-            return Some(status);
-        }
-    }
-    match native_status
+    let normalized_native = match native_status
         .map(str::trim)
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
+        Some("open") => Some("open"),
+        Some("in_progress" | "in-progress") => Some("in_progress"),
+        Some("blocked") => Some("blocked"),
+        Some("closed") => Some("closed"),
+        _ => None,
+    };
+
+    let native_fallback = match normalized_native {
         Some("open") => Some(TaskStatus::Ready),
-        Some("in_progress" | "in-progress") => Some(TaskStatus::InProgress),
+        Some("in_progress") => Some(TaskStatus::InProgress),
         Some("blocked") => Some(TaskStatus::Blocked),
         Some("closed") => Some(TaskStatus::Done),
         _ => None,
+    };
+
+    let mut consistent_labels: Vec<TaskStatus> = Vec::new();
+    for label in labels {
+        let Some(status) = label_to_status(label) else {
+            continue;
+        };
+        if let Some(ns) = normalized_native
+            && status_to_beads_status(status) != ns
+        {
+            // Stale `status:*` label contradicts Beads' native status; ignore it so native
+            // closes, reopens, and status transitions trigger authority/divergence checks.
+            continue;
+        }
+        if !consistent_labels.contains(&status) {
+            consistent_labels.push(status);
+        }
+    }
+
+    match consistent_labels.as_slice() {
+        [only] => Some(*only),
+        [] => native_fallback,
+        many => {
+            if many.contains(&TaskStatus::Done) {
+                Some(TaskStatus::Done)
+            } else if many.contains(&TaskStatus::Accepted) {
+                Some(TaskStatus::Accepted)
+            } else {
+                native_fallback.or_else(|| many.first().copied())
+            }
+        }
     }
 }
 

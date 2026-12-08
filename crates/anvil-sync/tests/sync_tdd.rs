@@ -1447,3 +1447,718 @@ fn reconciliation_clamps_escaping_symlink_and_mapping_store_enforces_optimistic_
         .upsert_mapping(created.mapping().clone(), Some(0));
     assert!(matches!(stale_err, Err(SyncError::MappingStore { .. })));
 }
+
+// ===========================================================================
+// 9. Review-driven regressions: stale status:* labels, state preservation, qualified packets & digest drift
+// ===========================================================================
+
+#[test]
+fn stale_status_labels_cannot_mask_github_or_beads_native_close_reopen_or_status_change() {
+    let tmp = TempDir::new().unwrap();
+    let store = init_store_with_tasks(&tmp);
+    let engine = SyncEngine::new(&store).unwrap();
+    let sync_actor = actor("sync-bot");
+    let t1 = task_id("T001");
+
+    // --- GitHub Issues: close with stale `status:ready` still attached ---
+    let gh_transport =
+        RecordedGitHubTransport::new("acme/anvil-state-rs", ts("2026-12-08T08:00:00Z")).unwrap();
+    let gh_provider = GitHubIssuesProvider::new(gh_transport.clone());
+    let gh_pushed = engine
+        .push_task(
+            &t1,
+            &gh_provider,
+            false,
+            &sync_actor,
+            ts("2026-12-08T08:00:00Z"),
+        )
+        .unwrap();
+    let issue_num: u64 = gh_pushed.mapping().external_id.parse().unwrap();
+
+    // User clicks "Close issue" on GitHub without changing `status:ready` label!
+    gh_transport
+        .seed_issue(GitHubIssuePayload {
+            number: issue_num,
+            title: "Implement sync projections".to_owned(),
+            body: "PRD: `PRD-001`\n\n---\n_synced from anvil task T001_".to_owned(),
+            state: "closed".to_owned(),
+            state_reason: Some("completed".to_owned()),
+            labels: vec!["status:ready".to_owned()],
+            assignees: Vec::new(),
+            html_url: Some(format!(
+                "https://example.test/acme/anvil-state-rs/issues/{issue_num}"
+            )),
+            updated_at: ts("2026-12-08T08:01:00Z"),
+            node_id: Some("I_stale_1".to_owned()),
+        })
+        .unwrap();
+
+    let gh_close_res = engine
+        .pull_task(
+            &t1,
+            &gh_provider,
+            ConflictResolutionStrategy::RemoteWins,
+            &sync_actor,
+            ts("2026-12-08T08:02:00Z"),
+        )
+        .unwrap();
+    match gh_close_res {
+        PullOutcome::Deferred {
+            mapping,
+            authority_protected,
+            emitted,
+            ..
+        } => {
+            assert!(authority_protected);
+            assert_eq!(mapping.sync_state, SyncState::Conflict);
+            assert_eq!(mapping.remote_observed_status, Some(TaskStatus::Done));
+            assert!(
+                emitted
+                    .iter()
+                    .all(|e| e.action != SyncAuditAction::SyncPullCompleted)
+            );
+        }
+        other => panic!(
+            "expected authority-protected Deferred on stale-label GitHub close, got {other:?}"
+        ),
+    }
+
+    // --- Beads: native `bd update --status=blocked` and `bd close` with stale `status:ready` ---
+    let bd_transport = RecordedBeadsTransport::new("bd", ts("2026-12-08T08:00:00Z")).unwrap();
+    let bd_provider = BeadsProvider::new(bd_transport.clone());
+    let bd_pushed = engine
+        .push_task(
+            &t1,
+            &bd_provider,
+            false,
+            &sync_actor,
+            ts("2026-12-08T08:00:00Z"),
+        )
+        .unwrap();
+    let bd_id = bd_pushed.mapping().external_id.clone();
+
+    // Native `bd update --status=blocked` leaves stale `status:ready` label attached!
+    bd_transport
+        .seed_issue(BeadsIssuePayload {
+            id: bd_id.clone(),
+            title: "Implement sync projections".to_owned(),
+            description: "PRD: `PRD-001`\n\n---\n_synced from anvil task T001_".to_owned(),
+            status: "blocked".to_owned(),
+            issue_type: "task".to_owned(),
+            priority: 2,
+            labels: vec!["status:ready".to_owned()],
+            dependencies: Vec::new(),
+            updated_at: ts("2026-12-08T08:03:00Z"),
+        })
+        .unwrap();
+    let bd_block_res = engine
+        .pull_task(
+            &t1,
+            &bd_provider,
+            ConflictResolutionStrategy::RemoteWins,
+            &sync_actor,
+            ts("2026-12-08T08:04:00Z"),
+        )
+        .unwrap();
+    match bd_block_res {
+        PullOutcome::Deferred {
+            mapping,
+            authority_protected,
+            ..
+        } => {
+            assert!(!authority_protected);
+            assert_eq!(mapping.sync_state, SyncState::RemoteAhead);
+            assert_eq!(mapping.remote_observed_status, Some(TaskStatus::Blocked));
+        }
+        other => panic!("expected Deferred(RemoteAhead) on stale-label Beads block, got {other:?}"),
+    }
+
+    // Native `bd close` leaves stale `status:ready` label attached -> MUST trigger Proof Authority Guard!
+    bd_transport
+        .seed_issue(BeadsIssuePayload {
+            id: bd_id.clone(),
+            title: "Implement sync projections".to_owned(),
+            description: "PRD: `PRD-001`\n\n---\n_synced from anvil task T001_".to_owned(),
+            status: "closed".to_owned(),
+            issue_type: "task".to_owned(),
+            priority: 2,
+            labels: vec!["status:ready".to_owned()],
+            dependencies: Vec::new(),
+            updated_at: ts("2026-12-08T08:05:00Z"),
+        })
+        .unwrap();
+    let bd_close_res = engine
+        .pull_task(
+            &t1,
+            &bd_provider,
+            ConflictResolutionStrategy::RemoteWins,
+            &sync_actor,
+            ts("2026-12-08T08:06:00Z"),
+        )
+        .unwrap();
+    match bd_close_res {
+        PullOutcome::Deferred {
+            mapping,
+            authority_protected,
+            ..
+        } => {
+            assert!(authority_protected);
+            assert_eq!(mapping.sync_state, SyncState::Conflict);
+            assert_eq!(mapping.remote_observed_status, Some(TaskStatus::Done));
+        }
+        other => panic!(
+            "expected authority-protected Deferred on stale-label Beads close, got {other:?}"
+        ),
+    }
+
+    // Immutable local Closed task reopened on GitHub/Beads with stale `status:closed` attached!
+    store
+        .transition_task(
+            &t1,
+            TaskStatus::Closed,
+            Some("administratively closed".to_owned()),
+            actor("human-lead"),
+            ts("2026-12-08T08:07:00Z"),
+        )
+        .unwrap();
+    gh_transport.set_clock(ts("2026-12-08T08:08:00Z")).unwrap();
+    bd_transport.set_clock(ts("2026-12-08T08:08:00Z")).unwrap();
+    let _ = engine
+        .push_task(
+            &t1,
+            &gh_provider,
+            true,
+            &sync_actor,
+            ts("2026-12-08T08:08:00Z"),
+        )
+        .unwrap();
+    let _ = engine
+        .push_task(
+            &t1,
+            &bd_provider,
+            true,
+            &sync_actor,
+            ts("2026-12-08T08:08:00Z"),
+        )
+        .unwrap();
+
+    // Reopen on GitHub keeping stale `status:closed` label!
+    gh_transport
+        .seed_issue(GitHubIssuePayload {
+            number: issue_num,
+            title: "Implement sync projections".to_owned(),
+            body: "PRD: `PRD-001`\n\n---\n_synced from anvil task T001_".to_owned(),
+            state: "open".to_owned(),
+            state_reason: Some("reopened".to_owned()),
+            labels: vec!["status:closed".to_owned()],
+            assignees: Vec::new(),
+            html_url: Some(format!(
+                "https://example.test/acme/anvil-state-rs/issues/{issue_num}"
+            )),
+            updated_at: ts("2026-12-08T08:09:00Z"),
+            node_id: Some("I_stale_1".to_owned()),
+        })
+        .unwrap();
+    let gh_reopen = engine
+        .pull_task(
+            &t1,
+            &gh_provider,
+            ConflictResolutionStrategy::RemoteWins,
+            &sync_actor,
+            ts("2026-12-08T08:10:00Z"),
+        )
+        .unwrap();
+    assert!(matches!(
+        gh_reopen,
+        PullOutcome::Deferred {
+            authority_protected: true,
+            ..
+        }
+    ));
+
+    // Reopen on Beads (`bd update --status=open`) keeping stale `status:closed` label!
+    bd_transport
+        .seed_issue(BeadsIssuePayload {
+            id: bd_id,
+            title: "Implement sync projections".to_owned(),
+            description: "PRD: `PRD-001`\n\n---\n_synced from anvil task T001_".to_owned(),
+            status: "open".to_owned(),
+            issue_type: "task".to_owned(),
+            priority: 2,
+            labels: vec!["status:closed".to_owned()],
+            dependencies: Vec::new(),
+            updated_at: ts("2026-12-08T08:09:00Z"),
+        })
+        .unwrap();
+    let bd_reopen = engine
+        .pull_task(
+            &t1,
+            &bd_provider,
+            ConflictResolutionStrategy::RemoteWins,
+            &sync_actor,
+            ts("2026-12-08T08:10:00Z"),
+        )
+        .unwrap();
+    assert!(matches!(
+        bd_reopen,
+        PullOutcome::Deferred {
+            authority_protected: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn pull_never_downgrades_conflict_or_remote_ahead_and_defers_remote_title_divergence() {
+    let tmp = TempDir::new().unwrap();
+    let store = init_store_with_tasks(&tmp);
+    let engine = SyncEngine::new(&store).unwrap();
+    let provider =
+        RecordedSyncProvider::new("recorded", "Recorded Fixture", ts("2026-12-08T09:00:00Z"))
+            .unwrap();
+    let sync_actor = actor("sync-bot");
+    let t1 = task_id("T001");
+
+    let created = engine
+        .push_task(
+            &t1,
+            &provider,
+            false,
+            &sync_actor,
+            ts("2026-12-08T09:00:00Z"),
+        )
+        .unwrap();
+    let ext_id = created.mapping().external_id.clone();
+
+    // 1. Remote title edit with unchanged status MUST defer (NOT mark InSync + sync.pull.completed)!
+    provider
+        .seed_remote_task(ExternalTask {
+            external_id: ext_id.clone(),
+            title: "Renamed remotely without local consent".to_owned(),
+            body: String::new(),
+            status_label: Some("ready".to_owned()),
+            url: Some(format!("https://example.test/recorded/items/{ext_id}")),
+            last_modified: ts("2026-12-08T09:00:00Z"), // same timestamp as last_synced_at!
+            depends_on: Vec::new(),
+            provider_metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    let title_pull = engine
+        .pull_task(
+            &t1,
+            &provider,
+            ConflictResolutionStrategy::RemoteWins,
+            &sync_actor,
+            ts("2026-12-08T09:01:00Z"),
+        )
+        .unwrap();
+    assert!(matches!(title_pull, PullOutcome::Deferred { .. }));
+    assert_eq!(title_pull.mapping().sync_state, SyncState::RemoteAhead);
+    assert!(
+        title_pull
+            .emitted()
+            .iter()
+            .all(|e| e.action != SyncAuditAction::SyncPullCompleted)
+    );
+
+    // 2. Subsequent non-status metadata edit on RemoteAhead MUST NOT collapse RemoteAhead -> InSync!
+    provider
+        .seed_remote_task(ExternalTask {
+            external_id: ext_id.clone(),
+            title: "Implement sync projections".to_owned(),
+            body: "Added comment while still remote_ahead".to_owned(),
+            status_label: Some("ready".to_owned()),
+            url: Some(format!("https://example.test/recorded/items/{ext_id}")),
+            last_modified: ts("2026-12-08T09:00:00Z"),
+            depends_on: Vec::new(),
+            provider_metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    let meta_while_remote_ahead = engine
+        .pull_task(
+            &t1,
+            &provider,
+            ConflictResolutionStrategy::RemoteWins,
+            &sync_actor,
+            ts("2026-12-08T09:02:00Z"),
+        )
+        .unwrap();
+    assert!(matches!(
+        meta_while_remote_ahead,
+        PullOutcome::Deferred { .. }
+    ));
+    assert_eq!(
+        meta_while_remote_ahead.mapping().sync_state,
+        SyncState::RemoteAhead
+    );
+
+    // 3. Now local moves while RemoteAhead (`local_moved && !remote_moved`) -> MUST escalate to Conflict
+    //    and keep `blocks_push() == true` (NEVER downgrade to LocalAhead)!
+    store
+        .transition_task(
+            &t1,
+            TaskStatus::Blocked,
+            Some("local edit on remote_ahead".to_owned()),
+            actor("human-lead"),
+            ts("2026-12-08T09:03:00Z"),
+        )
+        .unwrap();
+    let escalated = engine
+        .pull_task(
+            &t1,
+            &provider,
+            ConflictResolutionStrategy::LocalWins,
+            &sync_actor,
+            ts("2026-12-08T09:04:00Z"),
+        )
+        .unwrap();
+    assert_eq!(escalated.mapping().sync_state, SyncState::Conflict);
+    assert!(escalated.mapping().sync_state.blocks_push());
+
+    // 4. Repeat pull while Conflict with `local_moved && !remote_moved` MUST preserve Conflict!
+    let repeat_conflict = engine
+        .pull_task(
+            &t1,
+            &provider,
+            ConflictResolutionStrategy::LocalWins,
+            &sync_actor,
+            ts("2026-12-08T09:05:00Z"),
+        )
+        .unwrap();
+    assert_eq!(repeat_conflict.mapping().sync_state, SyncState::Conflict);
+    assert!(matches!(
+        engine.push_task(
+            &t1,
+            &provider,
+            false,
+            &sync_actor,
+            ts("2026-12-08T09:06:00Z")
+        ),
+        Err(SyncError::PushBlocked {
+            state: SyncState::Conflict,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn reconciliation_recognizes_ntfs_safe_qualified_packets_and_same_second_local_digest_drift() {
+    let tmp = TempDir::new().unwrap();
+    let checkout_root = tmp.path().join("repo");
+    fs::create_dir_all(&checkout_root).unwrap();
+    let store = init_store_with_tasks(&tmp);
+
+    // Create a non-default PRD task `auth-v2:T001` and render both CLI (`auth-v2-T001.md`) and
+    // MCP (`auth-v2_T001.md`) NTFS-safe packet filenames.
+    let qualified_tid = TaskId::qualify("auth-v2", "T001").unwrap();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: qualified_tid.clone(),
+                prd_id: prd_id("PRD-001"),
+                title: "Qualified non-default PRD task".to_owned(),
+                acceptance_criteria: vec!["Qualified packet recognized".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec!["cargo test -p anvil-sync".to_owned()],
+                    ..VerificationContract::default()
+                },
+            },
+            actor("human-lead"),
+            ts("2026-12-08T10:00:00Z"),
+        )
+        .unwrap();
+
+    let packets_dir = store.state_dir().join("packets");
+    fs::create_dir_all(&packets_dir).unwrap();
+    fs::write(packets_dir.join("auth-v2-T001.md"), "# CLI packet\n").unwrap();
+    fs::write(packets_dir.join("auth-v2_T001.md"), "# MCP packet\n").unwrap();
+
+    // Push `auth-v2:T001` at 10:00:00Z, then transition it at the EXACT SAME timestamp 10:00:00Z!
+    let engine = SyncEngine::new(&store).unwrap();
+    let provider =
+        RecordedSyncProvider::new("recorded", "Recorded", ts("2026-12-08T10:00:00Z")).unwrap();
+    let _ = engine
+        .push_task(
+            &qualified_tid,
+            &provider,
+            false,
+            &actor("sync-bot"),
+            ts("2026-12-08T10:00:00Z"),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &qualified_tid,
+            TaskStatus::Reviewed,
+            None,
+            actor("human-lead"),
+            ts("2026-12-08T10:00:00Z"),
+        )
+        .unwrap();
+
+    let reconcile = ReconciliationEngine::new(
+        &store,
+        ReconciliationConfig::new(&checkout_root, Vec::new()),
+    )
+    .unwrap();
+    let report = reconcile.scan(ts("2026-12-08T10:01:00Z")).unwrap();
+    report.validate_summary().unwrap();
+
+    // Neither `auth-v2-T001.md` nor `auth-v2_T001.md` may be falsely flagged as OrphanPacket!
+    assert!(
+        report
+            .discrepancies
+            .iter()
+            .all(|d| d.kind != DiscrepancyKind::OrphanPacket),
+        "active qualified PRD packets must not be flagged as OrphanPacket: {:?}",
+        report.discrepancies
+    );
+
+    // Same-second local digest drift MUST be flagged as DriftSyncState!
+    assert!(
+        report.discrepancies.iter().any(|d| {
+            d.kind == DiscrepancyKind::DriftSyncState
+                && d.target_id == format!("{qualified_tid}:recorded")
+        }),
+        "same-second local digest change must surface DriftSyncState"
+    );
+
+    // Loopback URL host-boundary check (`http://127.0.0.1.example.test` rejected, `http://127.0.0.1:8080/x` accepted).
+    assert!(validate_external_url("http://127.0.0.1.example.test/x").is_err());
+    assert!(validate_external_url("http://127.0.0.1:8080/x").is_ok());
+}
+
+#[test]
+fn push_then_immediate_local_transition_without_noop_pull_preserves_local_ahead_across_all_strategies()
+ {
+    for strategy in [
+        ConflictResolutionStrategy::LocalWins,
+        ConflictResolutionStrategy::RemoteWins,
+        ConflictResolutionStrategy::ManualMerge,
+    ] {
+        // Case A: Ready -> Blocked immediately after push_task (no intervening no-op pull!).
+        let tmp = TempDir::new().unwrap();
+        let store = init_store_with_tasks(&tmp);
+        let engine = SyncEngine::new(&store).unwrap();
+        let gh_transport =
+            RecordedGitHubTransport::new("acme/anvil-state-rs", ts("2026-12-08T11:00:00Z"))
+                .unwrap();
+        let gh_provider = GitHubIssuesProvider::new(gh_transport);
+        let sync_actor = actor("sync-bot");
+        let t1 = task_id("T001");
+
+        let pushed = engine
+            .push_task(
+                &t1,
+                &gh_provider,
+                false,
+                &sync_actor,
+                ts("2026-12-08T11:00:00Z"),
+            )
+            .unwrap();
+        assert_eq!(pushed.mapping().remote_digest, None);
+
+        store
+            .transition_task(
+                &t1,
+                TaskStatus::Blocked,
+                Some("local block right after push".to_owned()),
+                actor("human-lead"),
+                ts("2026-12-08T11:01:00Z"),
+            )
+            .unwrap();
+
+        let pulled = engine
+            .pull_task(
+                &t1,
+                &gh_provider,
+                strategy,
+                &sync_actor,
+                ts("2026-12-08T11:02:00Z"),
+            )
+            .unwrap();
+        match pulled {
+            PullOutcome::Deferred {
+                mapping,
+                resolution,
+                authority_protected,
+                emitted,
+                ..
+            } => {
+                assert_eq!(mapping.sync_state, SyncState::LocalAhead);
+                assert_eq!(resolution, "local_ahead_preserved");
+                assert!(!authority_protected);
+                assert_eq!(emitted.len(), 1);
+                assert_eq!(emitted[0].action, SyncAuditAction::SyncPullDeferred);
+            }
+            other => panic!(
+                "strategy {strategy}: expected LocalAhead deferred after immediate Ready->Blocked, got {other:?}"
+            ),
+        }
+
+        // Case B: Ready -> Closed immediately after push_task (no intervening no-op pull!).
+        let tmp2 = TempDir::new().unwrap();
+        let store2 = init_store_with_tasks(&tmp2);
+        let engine2 = SyncEngine::new(&store2).unwrap();
+        let bd_transport = RecordedBeadsTransport::new("bd", ts("2026-12-08T11:00:00Z")).unwrap();
+        let bd_provider = BeadsProvider::new(bd_transport);
+
+        let pushed2 = engine2
+            .push_task(
+                &t1,
+                &bd_provider,
+                false,
+                &sync_actor,
+                ts("2026-12-08T11:00:00Z"),
+            )
+            .unwrap();
+        assert_eq!(pushed2.mapping().remote_digest, None);
+
+        store2
+            .transition_task(
+                &t1,
+                TaskStatus::Closed,
+                Some("closed locally right after push".to_owned()),
+                actor("human-lead"),
+                ts("2026-12-08T11:01:00Z"),
+            )
+            .unwrap();
+
+        let pulled2 = engine2
+            .pull_task(
+                &t1,
+                &bd_provider,
+                strategy,
+                &sync_actor,
+                ts("2026-12-08T11:02:00Z"),
+            )
+            .unwrap();
+        match pulled2 {
+            PullOutcome::Deferred {
+                mapping,
+                resolution,
+                authority_protected,
+                emitted,
+                ..
+            } => {
+                assert_eq!(mapping.sync_state, SyncState::LocalAhead);
+                assert_eq!(resolution, "local_ahead_preserved");
+                assert!(!authority_protected);
+                assert_eq!(emitted.len(), 1);
+                assert_eq!(emitted[0].action, SyncAuditAction::SyncPullDeferred);
+            }
+            other => panic!(
+                "strategy {strategy}: expected LocalAhead deferred after immediate Ready->Closed, got {other:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn reconciliation_distinguishes_unpushed_local_completion_from_actual_remote_reopen() {
+    let tmp = TempDir::new().unwrap();
+    let checkout_root = tmp.path().join("repo");
+    fs::create_dir_all(&checkout_root).unwrap();
+    let store = init_store_with_tasks(&tmp);
+    let engine = SyncEngine::new(&store).unwrap();
+    let gh_transport =
+        RecordedGitHubTransport::new("acme/anvil-state-rs", ts("2026-12-08T12:00:00Z")).unwrap();
+    let gh_provider = GitHubIssuesProvider::new(gh_transport.clone());
+    let sync_actor = actor("sync-bot");
+    let t1 = task_id("T001");
+
+    // 1. Push T001 at Ready (t=12:00), then close locally at t=12:01 WITHOUT pushing yet.
+    let pushed = engine
+        .push_task(
+            &t1,
+            &gh_provider,
+            false,
+            &sync_actor,
+            ts("2026-12-08T12:00:00Z"),
+        )
+        .unwrap();
+    let issue_num: u64 = pushed.mapping().external_id.parse().unwrap();
+
+    store
+        .transition_task(
+            &t1,
+            TaskStatus::Closed,
+            Some("closed locally before sync push".to_owned()),
+            actor("human-lead"),
+            ts("2026-12-08T12:01:00Z"),
+        )
+        .unwrap();
+
+    let reconcile = ReconciliationEngine::new(
+        &store,
+        ReconciliationConfig::new(&checkout_root, vec![GITHUB_ISSUES_PROVIDER_ID.to_owned()]),
+    )
+    .unwrap();
+
+    // Unpushed local completion with untouched remote MUST emit DriftSyncState ONLY — zero RemoteAuthorityViolation!
+    let report_unpushed = reconcile
+        .scan_with_providers(ts("2026-12-08T12:02:00Z"), &[&gh_provider])
+        .unwrap();
+    report_unpushed.validate_summary().unwrap();
+    assert!(
+        report_unpushed
+            .discrepancies
+            .iter()
+            .any(|d| d.kind == DiscrepancyKind::DriftSyncState),
+        "unpushed local closure must still surface DriftSyncState"
+    );
+    assert!(
+        report_unpushed
+            .discrepancies
+            .iter()
+            .all(|d| d.kind != DiscrepancyKind::RemoteAuthorityViolation),
+        "untouched remote must NOT trigger RemoteAuthorityViolation for unpushed local closure: {:?}",
+        report_unpushed.discrepancies
+    );
+
+    // 2. Push the local Closed state at t=12:03, then remotely reopen the GitHub issue at t=12:04!
+    gh_transport.set_clock(ts("2026-12-08T12:03:00Z")).unwrap();
+    let _ = engine
+        .push_task(
+            &t1,
+            &gh_provider,
+            false,
+            &sync_actor,
+            ts("2026-12-08T12:03:00Z"),
+        )
+        .unwrap();
+
+    gh_transport
+        .seed_issue(GitHubIssuePayload {
+            number: issue_num,
+            title: "Implement sync projections".to_owned(),
+            body: "Reopened remotely on GitHub".to_owned(),
+            state: "open".to_owned(),
+            state_reason: Some("reopened".to_owned()),
+            labels: vec!["status:closed".to_owned()],
+            assignees: Vec::new(),
+            html_url: Some(format!(
+                "https://example.test/acme/anvil-state-rs/issues/{issue_num}"
+            )),
+            updated_at: ts("2026-12-08T12:04:00Z"),
+            node_id: Some("I_reopen_1".to_owned()),
+        })
+        .unwrap();
+
+    // Actual remote reopen after Closed was pushed MUST fire RemoteAuthorityViolation!
+    let report_reopened = reconcile
+        .scan_with_providers(ts("2026-12-08T12:05:00Z"), &[&gh_provider])
+        .unwrap();
+    report_reopened.validate_summary().unwrap();
+    assert!(
+        report_reopened
+            .discrepancies
+            .iter()
+            .any(|d| d.kind == DiscrepancyKind::RemoteAuthorityViolation),
+        "actual remote reopen of closed task MUST surface RemoteAuthorityViolation: {:?}",
+        report_reopened.discrepancies
+    );
+}
