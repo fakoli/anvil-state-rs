@@ -328,6 +328,9 @@ fn ed25519_keygen_permissions_symlink_guard_and_fail_closed_trust_list() {
         fingerprint(&signer1.public_key_hex()).unwrap(),
         signer1.signer_id()
     );
+    let debug_str = format!("{signer1:?}");
+    assert!(!debug_str.contains("PRIVATE KEY"));
+    assert!(debug_str.contains(&signer1.signer_id()));
 
     // Check 0600 permissions on Unix
     #[cfg(unix)]

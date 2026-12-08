@@ -595,6 +595,19 @@ impl Store {
         let mut conn = projection::open_connection(&self.db_path(), false)?;
         let policy = projection::load_policy(&conn)?;
         let ctx = projection::load_task_transition_context(&conn, &acceptance.task_id)?;
+        let submitted_evidence =
+            projection::load_evidence_bundle(&conn, &acceptance.task_id, &acceptance.claim_id)?;
+        let expected_digest = submitted_evidence.digest()?;
+        if acceptance.evidence_digest != expected_digest {
+            return Err(StoreError::Transition(
+                TransitionError::EvidenceGateFailed {
+                    reason: format!(
+                        "AcceptanceProof evidence_digest {} does not match submitted evidence digest {expected_digest}",
+                        acceptance.evidence_digest
+                    ),
+                },
+            ));
+        }
         let verified_proof =
             projection::load_latest_verified_proof(&conn, &acceptance.task_id, &acceptance.claim_id)?;
 

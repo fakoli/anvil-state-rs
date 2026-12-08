@@ -444,6 +444,21 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         )
         .unwrap();
 
+    // Mismatched evidence_digest in AcceptanceProof MUST fail even after independent verification!
+    let mut bad_digest_acc = acceptance.clone();
+    bad_digest_acc.evidence_digest = sha256_hex(b"wrong-evidence-bundle");
+    sign_acceptance_proof(&reviewer_key, &mut bad_digest_acc).unwrap();
+    assert!(matches!(
+        store.apply_review(
+            bad_digest_acc,
+            &reviewer_trust,
+            &verifier_trust,
+            actor("human:reviewer"),
+            ev_time.checked_add_secs(29).unwrap(),
+        ),
+        Err(StoreError::Transition(TransitionError::EvidenceGateFailed { .. }))
+    ));
+
     // Now apply_review -> Accepted, complete_task -> Done (releases conflict lock!)
     store
         .apply_review(
