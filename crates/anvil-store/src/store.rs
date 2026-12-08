@@ -485,23 +485,55 @@ impl Store {
             task_id.as_str(),
             now,
             |lock, conn| {
-                let owning_bundles =
-                    projection::list_blocking_bundles_for_task(conn, task_id, false)?;
-                if let Some((bundle_id, bundle_status)) = owning_bundles.first() {
-                    let bundle = projection::load_bundle(conn, bundle_id)?;
-                    if actor != bundle.coordinator {
-                        return Err(StoreError::BundleInvariant {
-                            code: "bundle_coordinator_required",
-                            reason: format!(
-                                "actor {actor} cannot transition task {task_id} owned by bundle {bundle_id} (status={bundle_status}, coordinator={})",
-                                bundle.coordinator
-                            ),
-                        });
+                let task = projection::load_task(conn, task_id)?;
+                let mut verified_bundle_block = false;
+                if let Some(ref cid) = task.active_claim_id {
+                    let claim = projection::load_claim(conn, cid)?;
+                    if let Some(bc_id) = claim.bundle_claim_id.as_deref() {
+                        let bc = projection::load_bundle_claim(conn, bc_id)?;
+                        let bundle = projection::load_bundle(conn, &bc.bundle_id)?;
+                        if actor != bundle.coordinator {
+                            return Err(StoreError::BundleInvariant {
+                                code: "bundle_coordinator_required",
+                                reason: format!(
+                                    "actor {actor} cannot transition task {task_id} owned by bundle {} (status={}, coordinator={})",
+                                    bundle.bundle_id, bundle.status, bundle.coordinator
+                                ),
+                            });
+                        }
+                        if bundle.status == "active"
+                            && to == TaskStatus::Blocked
+                            && matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress)
+                        {
+                            crate::bundles::verify_member_claim_coordinator_guard(
+                                conn, &claim, &actor, now, false,
+                            )?;
+                            verified_bundle_block = true;
+                        } else {
+                            return Err(StoreError::BundleInvariant {
+                                code: "bundle_use_bundle_lifecycle",
+                                reason: format!(
+                                    "task {task_id} has bundle-bound claim {cid} under bundle {} (status={}); use bundle lifecycle or independent review/apply instead of direct transition_task",
+                                    bundle.bundle_id, bundle.status
+                                ),
+                            });
+                        }
                     }
-                    let task = projection::load_task(conn, task_id)?;
-                    let allow_coordinator_block = to == TaskStatus::Blocked
-                        && matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress);
-                    if !allow_coordinator_block {
+                }
+                if !verified_bundle_block {
+                    let owning_bundles =
+                        projection::list_blocking_bundles_for_task(conn, task_id, false)?;
+                    if let Some((bundle_id, bundle_status)) = owning_bundles.first() {
+                        let bundle = projection::load_bundle(conn, bundle_id)?;
+                        if actor != bundle.coordinator {
+                            return Err(StoreError::BundleInvariant {
+                                code: "bundle_coordinator_required",
+                                reason: format!(
+                                    "actor {actor} cannot transition task {task_id} owned by bundle {bundle_id} (status={bundle_status}, coordinator={})",
+                                    bundle.coordinator
+                                ),
+                            });
+                        }
                         return Err(StoreError::BundleInvariant {
                             code: "bundle_use_bundle_lifecycle",
                             reason: format!(

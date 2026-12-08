@@ -1895,6 +1895,50 @@ fn bundles_regression_reap_preserves_needs_review_and_blocks_dual_bundle_ownersh
         Some(&c1)
     );
 
+    // On a `replan_required` bundle with a preserved `needs_review` member, BOTH a rogue
+    // non-coordinator (`bundle_coordinator_required`) AND the coordinator (`bundle_use_bundle_lifecycle`)
+    // MUST fail closed when attempting `transition_task(Closed | Blocked)`!
+    let rogue_replan_err = store
+        .transition_task(
+            &t001,
+            TaskStatus::Closed,
+            Some("rogue close on replan".to_owned()),
+            ActorId::new("rogue-replan").unwrap(),
+            t_later,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        rogue_replan_err,
+        StoreError::BundleInvariant {
+            code: "bundle_coordinator_required",
+            ..
+        }
+    ));
+    let coord_replan_err = store
+        .transition_task(
+            &t001,
+            TaskStatus::Blocked,
+            Some("bypass".to_owned()),
+            lead.clone(),
+            t_later,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        coord_replan_err,
+        StoreError::BundleInvariant {
+            code: "bundle_use_bundle_lifecycle",
+            ..
+        }
+    ));
+    assert!(
+        store
+            .list_conflict_locks()
+            .unwrap()
+            .iter()
+            .any(|l| l.file_path == "src/nr1.rs" && l.claim_id == c1),
+        "preserved needs_review lock MUST survive rejected transition_task attempts"
+    );
+
     // 2. Post-release TTL reap MUST also preserve a `needs_review` member + its locks,
     //    AND dual-ownership via `claim_bundle(B2)` before supersede OR duplicate `B3 --replaces B1`
     //    at the exact same timestamp MUST fail closed!
@@ -2159,8 +2203,20 @@ fn bundles_regression_ownership_blocked_members_accepted_renew_and_delivery_cont
         }
     ));
 
-    // Coordinator MAY mark an active member `Blocked`; releasing the bundle MUST clear its claim & lock
-    // while preserving `status == Blocked` and `block_reason` (zero zombie lock stranding!).
+    // Coordinator MAY mark an active member `Blocked` ONLY while the bundle lease is unexpired!
+    let exp_block_err = store
+        .transition_task(
+            &t002,
+            TaskStatus::Blocked,
+            Some("too late".to_owned()),
+            lead.clone(),
+            t_exp,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(exp_block_err, StoreError::ClaimExpired { .. }),
+        "blocking an active bundle member after lease expiry must fail closed: {exp_block_err}"
+    );
     store
         .transition_task(
             &t002,
@@ -2408,6 +2464,45 @@ fn bundles_regression_ownership_blocked_members_accepted_renew_and_delivery_cont
             now: t2,
         })
         .unwrap();
+
+    // Once bundle reaches `completed` (pre-merge, T004 still `needs_review`), NEITHER a rogue
+    // actor NOR the coordinator may call `transition_task(T004, Closed)` to bypass `verify`+`apply`!
+    let rogue_completed_close = store
+        .transition_task(
+            &t004,
+            TaskStatus::Closed,
+            Some("rogue bypass".to_owned()),
+            rogue,
+            t2,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        rogue_completed_close,
+        StoreError::BundleInvariant {
+            code: "bundle_coordinator_required",
+            ..
+        }
+    ));
+    let coord_completed_close = store
+        .transition_task(
+            &t004,
+            TaskStatus::Closed,
+            Some("skip verify".to_owned()),
+            lead.clone(),
+            t2,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        coord_completed_close,
+        StoreError::BundleInvariant {
+            code: "bundle_use_bundle_lifecycle",
+            ..
+        }
+    ));
+    assert_eq!(
+        store.get_task(&t004).unwrap().status,
+        TaskStatus::NeedsReview
+    );
 
     // Reject spoofed `http://127.0.0.1.evil.test/pull/1` loopback prefix URL!
     let bad_loopback_err = store
