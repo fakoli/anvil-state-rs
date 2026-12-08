@@ -27,6 +27,7 @@ fn sample_ts() -> Timestamp {
 
 fn make_context(status: TaskStatus, prd_status: PrdStatus) -> TaskTransitionContext {
     TaskTransitionContext {
+        project_id: ProjectId::new("anvil-state-rs").unwrap(),
         task_id: TaskId::new("T001").unwrap(),
         prd_id: PrdId::new("PRD-001").unwrap(),
         prd_status,
@@ -166,10 +167,12 @@ fn timestamp_enforces_strict_rfc3339_z() {
     let roundtrip: Timestamp = serde_json::from_str(&serialized).unwrap();
     assert_eq!(roundtrip, ts);
 
-    // Reject non-Z timezone offsets or missing timezone
+    // Reject non-Z timezone offsets, lowercase 't', space separator, or missing timezone
     assert!(Timestamp::parse_rfc3339_z("2026-12-08T10:15:30+00:00").is_err());
     assert!(Timestamp::parse_rfc3339_z("2026-12-08T10:15:30-05:00").is_err());
     assert!(Timestamp::parse_rfc3339_z("2026-12-08T10:15:30z").is_err());
+    assert!(Timestamp::parse_rfc3339_z("2026-12-08t10:15:30Z").is_err());
+    assert!(Timestamp::parse_rfc3339_z("2026-12-08 10:15:30Z").is_err());
     assert!(Timestamp::parse_rfc3339_z("2026-12-08 10:15:30").is_err());
 
     let plus_60 = ts.checked_add_secs(60).unwrap();
@@ -595,6 +598,89 @@ fn strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle() {
         TaskStatus::Accepted
     );
 
+    // Cross-project AcceptanceProof replay MUST fail!
+    let mut wrong_project_acc = acceptance.clone();
+    wrong_project_acc.project_id = ProjectId::new("other-project").unwrap();
+    sign_acceptance_proof(&reviewer_signer, &mut wrong_project_acc).unwrap();
+    assert!(matches!(
+        validate_task_review(
+            &needs_review,
+            &claim_id,
+            &wrong_project_acc,
+            &reviewer_trust,
+            Some(&verified_proof),
+            &verifier_trust,
+            policy,
+        ),
+        Err(TransitionError::ClaimInvariantFailed { .. })
+    ));
+
+    // Unbound verified_proof_id == None under strict independent verification MUST fail!
+    let mut unbound_acc = acceptance.clone();
+    unbound_acc.verified_proof_id = None;
+    sign_acceptance_proof(&reviewer_signer, &mut unbound_acc).unwrap();
+    assert!(matches!(
+        validate_task_review(
+            &needs_review,
+            &claim_id,
+            &unbound_acc,
+            &reviewer_trust,
+            Some(&verified_proof),
+            &verifier_trust,
+            policy,
+        ),
+        Err(TransitionError::EvidenceGateFailed { .. })
+    ));
+
+    // Self-verification (verifier_id == claim holder) MUST fail under forbid_self_review!
+    let self_verified = verify_task_commands(
+        &VerificationRequest {
+            proof_id: ProofId::new("PRF-ver-self").unwrap(),
+            task_id: needs_review.task_id.clone(),
+            claim_id: claim_id.clone(),
+            verifier_id: worker.clone(),
+            verified_at: sample_ts(),
+            cwd: PathBuf::from("."),
+            contract: &needs_review.verification_contract,
+            recorded_proofs: &passing_ev.command_proofs,
+            signer: &verifier_signer,
+        },
+        &mock_runner,
+    )
+    .unwrap();
+    let mut acc_for_self_vp = acceptance.clone();
+    acc_for_self_vp.verified_proof_id = Some(self_verified.id.clone());
+    sign_acceptance_proof(&reviewer_signer, &mut acc_for_self_vp).unwrap();
+    assert!(matches!(
+        validate_task_review(
+            &needs_review,
+            &claim_id,
+            &acc_for_self_vp,
+            &reviewer_trust,
+            Some(&self_verified),
+            &verifier_trust,
+            policy,
+        ),
+        Err(TransitionError::SelfReviewForbidden { .. })
+    ));
+
+    // Duplicate ProofIds inside an EvidenceBundle MUST be rejected at validation time!
+    let mut dup_ev = make_passing_evidence();
+    let dup_cmd = dup_ev.command_proofs[0].clone();
+    dup_ev.command_proofs.push(dup_cmd);
+    assert!(matches!(
+        validate_evidence_submission(&in_prog, &claim_id, &worker, &dup_ev, policy),
+        Err(TransitionError::EvidenceGateFailed { .. })
+    ));
+
+    // Blocked -> Drafted while active claim is held MUST fail (prevents orphaned locks)!
+    let mut blocked_with_claim = in_prog.clone();
+    blocked_with_claim.status = TaskStatus::Blocked;
+    assert!(matches!(
+        validate_task_status_transition(&blocked_with_claim, TaskStatus::Drafted, None, policy),
+        Err(TransitionError::ClaimInvariantFailed { .. })
+    ));
+
     let mut accepted = needs_review.clone();
     accepted.status = TaskStatus::Accepted;
     assert!(validate_task_completion(&accepted, &claim_id).is_ok());
@@ -695,6 +781,45 @@ fn local_verify_engine_reexecutes_hashes_and_enforces_timeout() {
         "process tree kill should finish promptly, took {}ms",
         timeout_exec.duration_ms
     );
+
+    // 3b. Multi-process grandchild timeout kills ENTIRE process group promptly without hanging pipes
+    let pid_file = dir.path().join("grandchild.pid");
+    let grandchild_cmd = format!(
+        "sleep 5 & echo $! > {}; sleep 5",
+        pid_file.display()
+    );
+    let grandchild_exec = runner
+        .run(&CommandSpec {
+            command: grandchild_cmd,
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_millis(200),
+            max_output_bytes: 1024,
+        })
+        .unwrap();
+    assert!(grandchild_exec.timed_out);
+    assert_ne!(grandchild_exec.exit_code, 0);
+    assert!(
+        grandchild_exec.duration_ms < 1500,
+        "process-group kill must terminate grandchildren promptly, took {}ms",
+        grandchild_exec.duration_ms
+    );
+    #[cfg(unix)]
+    {
+        let grandchild_pid = std::fs::read_to_string(&pid_file).unwrap();
+        let pid_trimmed = grandchild_pid.trim();
+        assert!(!pid_trimmed.is_empty(), "expected grandchild PID to be recorded");
+        // Signal 0 checks whether the grandchild process still exists; it MUST be dead!
+        let alive = std::process::Command::new("kill")
+            .args(["-s", "0", pid_trimmed])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(
+            !alive,
+            "grandchild process {pid_trimmed} survived process-group timeout kill!"
+        );
+    }
 
     // 4. Output ceiling caps captured stdout cleanly without hanging
     let capped = runner

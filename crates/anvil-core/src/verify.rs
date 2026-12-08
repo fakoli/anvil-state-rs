@@ -137,7 +137,7 @@ fn terminate_process_tree(child: &mut Child) {
     {
         let pgid = format!("-{}", child.id());
         let _ = Command::new("kill")
-            .args(["-KILL", &pgid])
+            .args(["-s", "KILL", "--", &pgid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

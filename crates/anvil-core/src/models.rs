@@ -468,10 +468,31 @@ pub struct EvidenceBundle {
     pub assertion_proofs: Vec<AssertionProof>,
 }
 
+#[derive(Serialize)]
+struct CanonicalEvidenceBundle<'a> {
+    command_proofs: Vec<&'a CommandProof>,
+    diff_proofs: Vec<&'a DiffProof>,
+    assertion_proofs: Vec<&'a AssertionProof>,
+}
+
 impl EvidenceBundle {
-    /// Compute the deterministic domain-separated SHA-256 digest of this evidence bundle.
+    /// Compute the deterministic, order-independent domain-separated SHA-256 digest of this bundle.
     pub fn digest(&self) -> Result<String, CanonicalJsonError> {
-        domain_separated_sha256(DOMAIN_EVIDENCE_BUNDLE, self)
+        let mut command_proofs: Vec<&CommandProof> = self.command_proofs.iter().collect();
+        command_proofs.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+
+        let mut diff_proofs: Vec<&DiffProof> = self.diff_proofs.iter().collect();
+        diff_proofs.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+
+        let mut assertion_proofs: Vec<&AssertionProof> = self.assertion_proofs.iter().collect();
+        assertion_proofs.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+
+        let canonical = CanonicalEvidenceBundle {
+            command_proofs,
+            diff_proofs,
+            assertion_proofs,
+        };
+        domain_separated_sha256(DOMAIN_EVIDENCE_BUNDLE, &canonical)
     }
 }
 

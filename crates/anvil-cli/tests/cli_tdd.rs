@@ -110,8 +110,9 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     );
     assert!(ok);
 
-    // 4. Task create -> review -> ready
-    let verify_cmd = "printf 'cli-e2e-ok'";
+    // 4. Task create -> review -> ready (with 2 verification commands to exercise multi-cmd digest parity)
+    let verify_cmd_1 = "printf 'cli-e2e-ok-1'";
+    let verify_cmd_2 = "printf 'cli-e2e-ok-2'";
     let (ok, _) = run_json(
         &state_dir,
         &[
@@ -124,7 +125,9 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
             "--title",
             "Ship fast CLI",
             "--verify-cmd",
-            verify_cmd,
+            verify_cmd_1,
+            "--verify-cmd",
+            verify_cmd_2,
             "--conflict-file",
             "crates/anvil-cli/src/main.rs",
         ],
@@ -197,10 +200,26 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
             "--cwd",
             work_dir.to_str().unwrap(),
             "--cmd",
-            verify_cmd,
+            verify_cmd_1,
+            "--cmd",
+            verify_cmd_2,
         ],
     );
     assert!(ok, "submit failed: {submit_json}");
+    let submit_digest = submit_json["data"]["evidence_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let store_check = anvil_store::Store::open(&state_dir).unwrap();
+    let loaded_digest = store_check
+        .get_evidence_bundle(
+            &anvil_core::TaskId::new("T001").unwrap(),
+            &anvil_core::ClaimId::new("CLM-0001").unwrap(),
+        )
+        .unwrap()
+        .digest()
+        .unwrap();
+    assert_eq!(submit_digest, loaded_digest);
 
     // 6. Apply BEFORE verify MUST FAIL (strict evidence gate ON by default)
     let (ok_early, _) = run_json(

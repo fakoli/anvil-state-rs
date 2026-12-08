@@ -782,3 +782,383 @@ fn concurrent_writers_serialize_cleanly_via_sidecar_lock_and_replay_identically(
         before.state_sha256
     );
 }
+
+#[test]
+fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_accepted_stranding() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let work_dir = tempfile::tempdir().unwrap();
+    let project_id = ProjectId::new("regression-guards").unwrap();
+    let t0 = ts("2026-12-08T12:00:00Z");
+
+    let store = Store::init(
+        state_dir.path(),
+        project_id.clone(),
+        "Regression Guards",
+        actor("human:lead"),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    let prd_id = PrdId::new("PRD-001").unwrap();
+    store
+        .create_prd(
+            prd_id.clone(),
+            "Guards PRD",
+            sha256_hex(b"prd"),
+            actor("human:lead"),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            actor("human:lead"),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            actor("human:lead"),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+
+    let task_id = TaskId::new("T001").unwrap();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: task_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Multi-command evidence & claim safety".to_owned(),
+                conflict_files: vec!["src/lib.rs".to_owned()],
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec![
+                        "printf 'cmd-z'".to_owned(),
+                        "printf 'cmd-a'".to_owned(),
+                    ],
+                    require_independent_verification: true,
+                    require_diff_proof: false,
+                    max_command_timeout_secs: 10,
+                    max_output_bytes: 4096,
+                },
+            },
+            actor("human:lead"),
+            t0.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &task_id,
+            TaskStatus::Reviewed,
+            None,
+            actor("human:lead"),
+            t0.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &task_id,
+            TaskStatus::Ready,
+            None,
+            actor("human:lead"),
+            t0.checked_add_secs(6).unwrap(),
+        )
+        .unwrap();
+
+    let claim_id = ClaimId::new("CLM-0001").unwrap();
+    let worker = actor("agent:worker");
+    let claim_t = t0.checked_add_secs(10).unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            holder: worker.clone(),
+            lease_ttl_secs: 60,
+            max_claim_age_secs: 120,
+            now: claim_t,
+        })
+        .unwrap();
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: claim_id.clone(),
+            task_id: task_id.clone(),
+            actor: worker.clone(),
+            phase: "impl".to_owned(),
+            summary: "Ready".to_owned(),
+            files_touched: vec!["src/lib.rs".to_owned()],
+            now: claim_t.checked_add_secs(10).unwrap(),
+        })
+        .unwrap();
+
+    // 1. Duplicate ProofId in EvidenceBundle MUST fail BEFORE appending to events.jsonl!
+    let lines_before = fs::read_to_string(store.events_log_path())
+        .unwrap()
+        .lines()
+        .count();
+    let dup_bundle = EvidenceBundle {
+        command_proofs: vec![
+            CommandProof {
+                id: ProofId::new("PRF-dup").unwrap(),
+                command: "printf 'cmd-z'".to_owned(),
+                exit_code: 0,
+                stdout_sha256: sha256_hex(b"cmd-z"),
+                stderr_sha256: sha256_hex(b""),
+                duration_ms: 1,
+                recorded_at: claim_t.checked_add_secs(15).unwrap(),
+                working_dir_rel: None,
+            },
+            CommandProof {
+                id: ProofId::new("PRF-dup").unwrap(),
+                command: "printf 'cmd-a'".to_owned(),
+                exit_code: 0,
+                stdout_sha256: sha256_hex(b"cmd-a"),
+                stderr_sha256: sha256_hex(b""),
+                duration_ms: 1,
+                recorded_at: claim_t.checked_add_secs(15).unwrap(),
+                working_dir_rel: None,
+            },
+        ],
+        diff_proofs: Vec::new(),
+        assertion_proofs: Vec::new(),
+    };
+    assert!(matches!(
+        store.submit_evidence(
+            &task_id,
+            &claim_id,
+            dup_bundle,
+            worker.clone(),
+            claim_t.checked_add_secs(15).unwrap(),
+        ),
+        Err(StoreError::Transition(TransitionError::EvidenceGateFailed { .. }))
+    ));
+    let lines_after = fs::read_to_string(store.events_log_path())
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(
+        lines_before, lines_after,
+        "failed duplicate-ProofId submit must NOT append to events.jsonl"
+    );
+
+    // 2. Submitting evidence AFTER lease expiry MUST fail with ClaimExpired!
+    let valid_reverse_id_bundle = EvidenceBundle {
+        command_proofs: vec![
+            // Deliberately reverse ProofId order: PRF-z before PRF-a!
+            CommandProof {
+                id: ProofId::new("PRF-z").unwrap(),
+                command: "printf 'cmd-z'".to_owned(),
+                exit_code: 0,
+                stdout_sha256: sha256_hex(b"cmd-z"),
+                stderr_sha256: sha256_hex(b""),
+                duration_ms: 2,
+                recorded_at: claim_t.checked_add_secs(20).unwrap(),
+                working_dir_rel: None,
+            },
+            CommandProof {
+                id: ProofId::new("PRF-a").unwrap(),
+                command: "printf 'cmd-a'".to_owned(),
+                exit_code: 0,
+                stdout_sha256: sha256_hex(b"cmd-a"),
+                stderr_sha256: sha256_hex(b""),
+                duration_ms: 2,
+                recorded_at: claim_t.checked_add_secs(20).unwrap(),
+                working_dir_rel: None,
+            },
+        ],
+        diff_proofs: Vec::new(),
+        assertion_proofs: Vec::new(),
+    };
+    assert!(matches!(
+        store.submit_evidence(
+            &task_id,
+            &claim_id,
+            valid_reverse_id_bundle.clone(),
+            worker.clone(),
+            claim_t.checked_add_secs(70).unwrap(),
+        ),
+        Err(StoreError::ClaimExpired { .. })
+    ));
+
+    // 3. Submit within lease with reverse ProofId ordering and assert stored digest matches submit digest!
+    let submit_digest = valid_reverse_id_bundle.digest().unwrap();
+    store
+        .submit_evidence(
+            &task_id,
+            &claim_id,
+            valid_reverse_id_bundle.clone(),
+            worker.clone(),
+            claim_t.checked_add_secs(20).unwrap(),
+        )
+        .unwrap();
+    let loaded_bundle = store.get_evidence_bundle(&task_id, &claim_id).unwrap();
+    assert_eq!(
+        loaded_bundle.digest().unwrap(),
+        submit_digest,
+        "stored bundle digest must match submit-time digest regardless of ProofId insertion order"
+    );
+
+    // 4. Self-verification MUST be rejected at record_verification time!
+    let verifier_key = SignerKey::generate().unwrap();
+    let reviewer_key = SignerKey::generate().unwrap();
+    let verifier_trust = TrustList::from_entries([verifier_key.public_key_hex()]);
+    let reviewer_trust = TrustList::from_entries([reviewer_key.public_key_hex()]);
+    let task_view = store.get_task(&task_id).unwrap();
+
+    let self_vp = verify_task_commands(
+        &VerificationRequest {
+            proof_id: ProofId::new("PRF-ver-self").unwrap(),
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            verifier_id: worker.clone(),
+            verified_at: claim_t.checked_add_secs(25).unwrap(),
+            cwd: work_dir.path().to_path_buf(),
+            contract: &task_view.verification_contract,
+            recorded_proofs: &valid_reverse_id_bundle.command_proofs,
+            signer: &verifier_key,
+        },
+        &LocalCommandRunner,
+    )
+    .unwrap();
+    assert!(matches!(
+        store.record_verification(
+            self_vp,
+            &verifier_trust,
+            worker,
+            claim_t.checked_add_secs(25).unwrap(),
+        ),
+        Err(StoreError::Transition(TransitionError::SelfReviewForbidden { .. }))
+    ));
+
+    // Independent verification succeeds
+    let vp = verify_task_commands(
+        &VerificationRequest {
+            proof_id: ProofId::new("PRF-ver-indep").unwrap(),
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            verifier_id: actor("agent:verifier"),
+            verified_at: claim_t.checked_add_secs(26).unwrap(),
+            cwd: work_dir.path().to_path_buf(),
+            contract: &task_view.verification_contract,
+            recorded_proofs: &valid_reverse_id_bundle.command_proofs,
+            signer: &verifier_key,
+        },
+        &LocalCommandRunner,
+    )
+    .unwrap();
+    store
+        .record_verification(
+            vp.clone(),
+            &verifier_trust,
+            actor("agent:verifier"),
+            claim_t.checked_add_secs(26).unwrap(),
+        )
+        .unwrap();
+
+    // 5. Apply review using submit_digest -> moves task to Accepted
+    let mut acc = AcceptanceProof {
+        id: ProofId::new("PRF-acc-1").unwrap(),
+        project_id,
+        prd_id,
+        task_id: task_id.clone(),
+        claim_id: claim_id.clone(),
+        decision: AcceptanceDecision::Approved,
+        reviewer_id: actor("human:reviewer"),
+        accepted_at: claim_t.checked_add_secs(30).unwrap(),
+        evidence_digest: submit_digest,
+        verified_proof_id: Some(vp.id),
+        rationale: Some("Verified".to_owned()),
+        algorithm: String::new(),
+        public_key: String::new(),
+        signer_id: String::new(),
+        signature: String::new(),
+    };
+    sign_acceptance_proof(&reviewer_key, &mut acc).unwrap();
+    store
+        .apply_review(
+            acc,
+            &reviewer_trust,
+            &verifier_trust,
+            actor("human:reviewer"),
+            claim_t.checked_add_secs(30).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(store.get_task(&task_id).unwrap().status, TaskStatus::Accepted);
+
+    // 6. Reaping stale claims or releasing claim while task is Accepted MUST NOT strand the task!
+    let reaped = store
+        .reap_stale_claims(
+            actor("system:reaper"),
+            claim_t.checked_add_secs(500).unwrap(),
+        )
+        .unwrap();
+    assert!(
+        reaped.is_empty(),
+        "reap_stale_claims must not reap claims belonging to Accepted tasks"
+    );
+    assert!(matches!(
+        store.release_claim(
+            &claim_id,
+            "try release accepted",
+            actor("human:lead"),
+            claim_t.checked_add_secs(501).unwrap(),
+        ),
+        Err(StoreError::Transition(TransitionError::ClaimInvariantFailed { .. }))
+    ));
+    // Task can still complete cleanly!
+    store
+        .complete_task(
+            &task_id,
+            &claim_id,
+            actor("human:reviewer"),
+            claim_t.checked_add_secs(502).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(store.get_task(&task_id).unwrap().status, TaskStatus::Done);
+
+    // 7. Log-ahead-of-DB guard: appending directly to events.jsonl ahead of state.db must fail closed on next write!
+    let snap = store.canonical_snapshot().unwrap();
+    let next_seq = snap.document.status.last_event_seq + 1;
+    let extra_ev = anvil_core::Event::new(
+        next_seq,
+        snap.document.status.last_event_id,
+        claim_t.checked_add_secs(600).unwrap(),
+        actor("human:lead"),
+        anvil_core::EventPayload::PrdCreated(anvil_core::PrdCreatedData {
+            prd_id: PrdId::new("PRD-CRASH").unwrap(),
+            title: "Committed to log before crash".to_owned(),
+            content_sha256: sha256_hex(b"crash"),
+        }),
+    )
+    .unwrap();
+    let mut log_line = anvil_core::canonical_json_bytes(&extra_ev).unwrap();
+    log_line.push(b'\n');
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(store.events_log_path())
+        .unwrap();
+    std::io::Write::write_all(&mut f, &log_line).unwrap();
+    drop(f);
+
+    // Next normal write MUST refuse instead of duplicating seq!
+    let desync_err = store
+        .create_prd(
+            PrdId::new("PRD-NEXT").unwrap(),
+            "Should refuse",
+            sha256_hex(b"next"),
+            actor("human:lead"),
+            claim_t.checked_add_secs(601).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(desync_err, StoreError::CorruptEventLog { .. }));
+
+    // And replay_from_empty cleanly recovers the committed log-ahead event!
+    let (recovered, report) = Store::replay_from_empty(state_dir.path()).unwrap();
+    assert_eq!(report.events_replayed, next_seq);
+    assert_eq!(recovered.list_prds().unwrap().len(), 2);
+}

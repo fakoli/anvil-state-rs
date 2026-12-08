@@ -470,6 +470,15 @@ impl Store {
                 reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
             }));
         }
+        let task = projection::load_task(&conn, &claim.task_id)?;
+        if task.status == TaskStatus::Accepted {
+            return Err(StoreError::Transition(TransitionError::ClaimInvariantFailed {
+                reason: format!(
+                    "cannot release claim {} while task {} is accepted; complete the task instead",
+                    claim.claim_id, task.task_id
+                ),
+            }));
+        }
 
         let payload = EventPayload::ClaimReleased(ClaimReleasedData {
             claim_id: claim.claim_id,
@@ -532,6 +541,12 @@ impl Store {
                 reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
             }));
         }
+        if now >= claim.lease_expires_at || now >= claim.max_expires_at {
+            return Err(StoreError::ClaimExpired {
+                claim_id: claim.claim_id.to_string(),
+                expired_at: claim.lease_expires_at.to_rfc3339_z(),
+            });
+        }
         let ctx = projection::load_task_transition_context(&conn, task_id)?;
         validate_evidence_submission(&ctx, claim_id, &actor, &evidence, policy)?;
 
@@ -553,6 +568,7 @@ impl Store {
     ) -> Result<Event, StoreError> {
         let _lock = acquire_sidecar_lock(&self.state_dir)?;
         let mut conn = projection::open_connection(&self.db_path(), false)?;
+        let policy = projection::load_policy(&conn)?;
         let ctx = projection::load_task_transition_context(&conn, &verified_proof.task_id)?;
         if ctx.status != TaskStatus::NeedsReview {
             return Err(StoreError::Transition(
@@ -569,6 +585,16 @@ impl Store {
                     verified_proof.claim_id, verified_proof.task_id
                 ),
             }));
+        }
+        if policy.forbid_self_review
+            && ctx.active_claim_holder.as_ref() == Some(&verified_proof.verifier_id)
+        {
+            return Err(StoreError::Transition(
+                TransitionError::SelfReviewForbidden {
+                    reviewer: verified_proof.verifier_id.to_string(),
+                    holder: verified_proof.verifier_id.to_string(),
+                },
+            ));
         }
         verify_verified_proof(&verified_proof, verifier_trust).map_err(|problems| {
             StoreError::Transition(TransitionError::ProofVerificationFailed { problems })
@@ -782,6 +808,7 @@ impl Store {
         payload: EventPayload,
     ) -> Result<Event, StoreError> {
         let (last_seq, last_event_id) = projection::load_head(conn)?;
+        verify_log_head_matches_db(&self.events_log_path(), last_seq, last_event_id.as_ref())?;
         let next_seq = last_seq.checked_add(1).ok_or_else(|| {
             StoreError::CorruptEventLog {
                 line: 0,
@@ -807,6 +834,66 @@ impl Store {
         tx.commit()?;
 
         Ok(event)
+    }
+}
+
+fn verify_log_head_matches_db(
+    events_path: &Path,
+    db_last_seq: u64,
+    db_last_event_id: Option<&EventId>,
+) -> Result<(), StoreError> {
+    if !events_path.exists() {
+        if db_last_seq == 0 && db_last_event_id.is_none() {
+            return Ok(());
+        }
+        return Err(StoreError::CorruptEventLog {
+            line: 0,
+            reason: format!(
+                "events.jsonl missing while state.db is at seq {db_last_seq}; run replay"
+            ),
+        });
+    }
+
+    let file = File::open(events_path)?;
+    let reader = BufReader::new(file);
+    let mut last_line: Option<(usize, String)> = None;
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res?;
+        if !line.trim().is_empty() {
+            last_line = Some((idx + 1, line));
+        }
+    }
+
+    match last_line {
+        None => {
+            if db_last_seq == 0 && db_last_event_id.is_none() {
+                Ok(())
+            } else {
+                Err(StoreError::CorruptEventLog {
+                    line: 0,
+                    reason: format!(
+                        "events.jsonl is empty while state.db is at seq {db_last_seq}; run replay"
+                    ),
+                })
+            }
+        }
+        Some((line_no, line)) => {
+            let tail: Event =
+                serde_json::from_str(&line).map_err(|e| StoreError::CorruptEventLog {
+                    line: line_no,
+                    reason: format!("corrupt tail event in events.jsonl: {e}"),
+                })?;
+            if tail.seq != db_last_seq || Some(&tail.id) != db_last_event_id {
+                return Err(StoreError::CorruptEventLog {
+                    line: line_no,
+                    reason: format!(
+                        "events.jsonl head (seq={}, id={}) diverges from state.db (seq={db_last_seq}, id={db_last_event_id:?}); run replay_from_empty()",
+                        tail.seq, tail.id
+                    ),
+                });
+            }
+            Ok(())
+        }
     }
 }
 

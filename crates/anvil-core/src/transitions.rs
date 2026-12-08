@@ -1,7 +1,9 @@
 //! Pure, zero-I/O state machine transitions and strict evidence gates.
 
+use std::collections::BTreeSet;
+
 use crate::error::TransitionError;
-use crate::ids::{ActorId, ClaimId, PrdId, TaskId};
+use crate::ids::{ActorId, ClaimId, PrdId, ProjectId, TaskId};
 use crate::models::{
     AcceptanceDecision, AcceptanceProof, EvidenceBundle, EvidenceGatePolicy, PrdStatus, TaskStatus,
     VerificationContract, VerifiedProof,
@@ -11,6 +13,8 @@ use crate::signing::{TrustList, verify_acceptance, verify_verified_proof};
 /// Read-only snapshot of a task's domain attributes needed by the pure state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskTransitionContext {
+    /// Owning project identifier.
+    pub project_id: ProjectId,
     /// Task identifier.
     pub task_id: TaskId,
     /// Owning PRD identifier.
@@ -105,7 +109,15 @@ pub fn validate_task_status_transition(
             require_non_empty_reason(reason, to)?;
             Ok(())
         }
-        (TaskStatus::Blocked, TaskStatus::Drafted) => Ok(()),
+        (TaskStatus::Blocked, TaskStatus::Drafted) => {
+            if ctx.active_claim_id.is_some() {
+                return Err(TransitionError::ClaimInvariantFailed {
+                    reason: "cannot move blocked task to drafted while an active claim is held"
+                        .to_owned(),
+                });
+            }
+            Ok(())
+        }
         (TaskStatus::Blocked, TaskStatus::Ready) => {
             require_approved_prd(ctx)?;
             if ctx.active_claim_id.is_some() {
@@ -193,6 +205,30 @@ pub fn validate_evidence_submission(
     }
     require_matching_active_claim(ctx, claim_id, actor)?;
 
+    // Reject duplicate ProofIds before appending to events.jsonl / SQLite projection.
+    let mut seen_proof_ids = BTreeSet::new();
+    for proof in &evidence.command_proofs {
+        if !seen_proof_ids.insert(proof.id.as_str()) {
+            return Err(TransitionError::EvidenceGateFailed {
+                reason: format!("duplicate ProofId {} in evidence bundle", proof.id),
+            });
+        }
+    }
+    for proof in &evidence.diff_proofs {
+        if !seen_proof_ids.insert(proof.id.as_str()) {
+            return Err(TransitionError::EvidenceGateFailed {
+                reason: format!("duplicate ProofId {} in evidence bundle", proof.id),
+            });
+        }
+    }
+    for proof in &evidence.assertion_proofs {
+        if !seen_proof_ids.insert(proof.id.as_str()) {
+            return Err(TransitionError::EvidenceGateFailed {
+                reason: format!("duplicate ProofId {} in evidence bundle", proof.id),
+            });
+        }
+    }
+
     if !policy.strict_evidence_gate {
         return Ok(());
     }
@@ -271,12 +307,14 @@ pub fn validate_task_review(
         });
     }
 
-    if acceptance.task_id != ctx.task_id
+    if acceptance.project_id != ctx.project_id
+        || acceptance.task_id != ctx.task_id
         || acceptance.claim_id != *claim_id
         || acceptance.prd_id != ctx.prd_id
     {
         return Err(TransitionError::ClaimInvariantFailed {
-            reason: "acceptance proof task/claim/prd bindings do not match task context".to_owned(),
+            reason: "acceptance proof project/task/claim/prd bindings do not match task context"
+                .to_owned(),
         });
     }
 
@@ -311,15 +349,29 @@ pub fn validate_task_review(
                             .to_owned(),
                     });
                 }
-                if let Some(ref expected_vp_id) = acceptance.verified_proof_id
-                    && *expected_vp_id != vp.id
+                if policy.forbid_self_review
+                    && ctx.active_claim_holder.as_ref() == Some(&vp.verifier_id)
                 {
-                    return Err(TransitionError::EvidenceGateFailed {
-                        reason: format!(
-                            "AcceptanceProof references VerifiedProof {expected_vp_id}, got {}",
-                            vp.id
-                        ),
+                    return Err(TransitionError::SelfReviewForbidden {
+                        reviewer: vp.verifier_id.to_string(),
+                        holder: vp.verifier_id.to_string(),
                     });
+                }
+                match acceptance.verified_proof_id.as_ref() {
+                    Some(expected_vp_id) if *expected_vp_id == vp.id => {}
+                    Some(expected_vp_id) => {
+                        return Err(TransitionError::EvidenceGateFailed {
+                            reason: format!(
+                                "AcceptanceProof references VerifiedProof {expected_vp_id}, got {}",
+                                vp.id
+                            ),
+                        });
+                    }
+                    None => {
+                        return Err(TransitionError::EvidenceGateFailed {
+                            reason: "AcceptanceProof must bind verified_proof_id when independent verification is required".to_owned(),
+                        });
+                    }
                 }
                 if !vp.all_passed {
                     return Err(TransitionError::EvidenceGateFailed {

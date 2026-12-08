@@ -927,6 +927,18 @@ pub(crate) fn load_task_transition_context(
     conn: &Connection,
     task_id: &TaskId,
 ) -> Result<TaskTransitionContext, StoreError> {
+    let project_id_raw: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'project_id'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound {
+            kind: "Project",
+            id: "meta.project_id".to_owned(),
+        })?;
+    let project_id = ProjectId::new(project_id_raw)?;
     let task = load_task(conn, task_id)?;
     let prd = load_prd(conn, &task.prd_id)?;
     let active_claim_holder = match &task.active_claim_id {
@@ -949,6 +961,7 @@ pub(crate) fn load_task_transition_context(
     }
 
     Ok(TaskTransitionContext {
+        project_id,
         task_id: task.task_id,
         prd_id: task.prd_id,
         prd_status: prd.status,
@@ -1009,7 +1022,12 @@ pub(crate) fn load_submitted_command_proofs(
     let mut stmt = conn.prepare(
         "SELECT payload_json FROM task_evidence
          WHERE task_id = ?1 AND claim_id = ?2 AND kind = 'command'
-         ORDER BY seq ASC, proof_id ASC",
+           AND seq = (
+               SELECT MAX(seq) FROM task_evidence
+               WHERE task_id = ?1 AND claim_id = ?2
+                 AND kind IN ('command', 'diff', 'assertion')
+           )
+         ORDER BY proof_id ASC",
     )?;
     let rows = stmt.query_map(params![task_id.as_str(), claim_id.as_str()], |r| {
         r.get::<_, String>(0)
@@ -1030,8 +1048,14 @@ pub(crate) fn load_evidence_bundle(
     let mut bundle = anvil_core::EvidenceBundle::default();
     let mut stmt = conn.prepare(
         "SELECT kind, payload_json FROM task_evidence
-         WHERE task_id = ?1 AND claim_id = ?2 AND kind IN ('command', 'diff', 'assertion')
-         ORDER BY seq ASC, kind ASC, proof_id ASC",
+         WHERE task_id = ?1 AND claim_id = ?2
+           AND kind IN ('command', 'diff', 'assertion')
+           AND seq = (
+               SELECT MAX(seq) FROM task_evidence
+               WHERE task_id = ?1 AND claim_id = ?2
+                 AND kind IN ('command', 'diff', 'assertion')
+           )
+         ORDER BY kind ASC, proof_id ASC",
     )?;
     let rows = stmt.query_map(params![task_id.as_str(), claim_id.as_str()], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -1075,13 +1099,41 @@ pub(crate) fn find_stale_active_claims(
     conn: &Connection,
     now: Timestamp,
 ) -> Result<Vec<ClaimView>, StoreError> {
-    let claims = list_claims(conn)?;
-    Ok(claims
-        .into_iter()
-        .filter(|c| {
-            c.status == ClaimStatus::Active && (c.lease_expires_at <= now || c.max_expires_at <= now)
-        })
-        .collect())
+    let mut stmt = conn.prepare(
+        "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.status, c.claimed_at,
+                c.lease_expires_at, c.max_expires_at, c.last_progress_seq,
+                c.last_renewed_progress_seq, c.renewed_count, c.conflict_files_json, c.updated_at
+         FROM claims c
+         INNER JOIN tasks t ON t.task_id = c.task_id
+         WHERE c.status = 'active'
+           AND t.status NOT IN ('accepted', 'done', 'closed')
+         ORDER BY c.claim_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, i64>(8)?,
+            r.get::<_, i64>(9)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, String>(11)?,
+            r.get::<_, String>(12)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let claim = decode_claim_row(row?)?;
+        if claim.lease_expires_at <= now || claim.max_expires_at <= now {
+            out.push(claim);
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn normalize_unique_paths(raw_paths: &[String]) -> Result<Vec<String>, StoreError> {

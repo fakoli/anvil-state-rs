@@ -30,8 +30,14 @@ impl Timestamp {
         self.0
     }
 
-    /// Parse a strict RFC 3339 UTC timestamp ending with uppercase `Z`.
+    /// Parse a strict RFC 3339 UTC timestamp with uppercase `T` separator and trailing `Z`.
     pub fn parse_rfc3339_z(raw: &str) -> Result<Self, CoreError> {
+        if raw.as_bytes().get(10) != Some(&b'T') {
+            return Err(CoreError::InvalidTimestamp {
+                value: raw.to_owned(),
+                reason: "timestamp must use uppercase 'T' date/time separator".to_owned(),
+            });
+        }
         if !raw.ends_with('Z') {
             return Err(CoreError::InvalidTimestamp {
                 value: raw.to_owned(),
