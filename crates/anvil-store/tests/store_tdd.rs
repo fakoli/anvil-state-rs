@@ -12,8 +12,9 @@ use anvil_core::{
     verify_task_commands,
 };
 use anvil_store::{
-    BUSY_TIMEOUT_MS, ClaimTaskInput, CreateTaskInput, EVENTS_LOG_FILENAME, RecordProgressInput,
-    RenewClaimInput, SCHEMA_VERSION, STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, StoreError,
+    BUSY_TIMEOUT_MS, ClaimTaskInput, CreateTaskInput, EVENTS_LOG_FILENAME, EventLogCorruptionKind,
+    REQUIRED_TABLES, RecordProgressInput, RenewClaimInput, SCHEMA_VERSION, SNAPSHOT_COVERED_TABLES,
+    STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, StoreError,
 };
 use rusqlite::Connection;
 
@@ -708,7 +709,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
     let mut rejection = AcceptanceProof {
         id: ProofId::new("PRF-rej-3").unwrap(),
         project_id,
-        prd_id: prd1,
+        prd_id: prd1.clone(),
         task_id: t3.clone(),
         claim_id: clm3,
         decision: AcceptanceDecision::Rejected,
@@ -751,6 +752,43 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
     let before = store.canonical_snapshot().unwrap();
     let expected_events = before.document.status.last_event_seq;
     assert!(expected_events >= 20);
+    assert_eq!(
+        before.document.events_index.len(),
+        usize::try_from(expected_events).unwrap()
+    );
+    assert!(!before.document.meta.is_empty());
+    let prd1_view = before
+        .document
+        .prds
+        .iter()
+        .find(|p| p.prd_id == prd1)
+        .unwrap();
+    assert_eq!(prd1_view.approved_revision, Some(1));
+    assert_eq!(
+        prd1_view.approved_content_sha256.as_deref(),
+        Some(prd1_view.content_sha256.as_str())
+    );
+    assert!(prd1_view.content_event_id.is_some());
+
+    // Online fresh-DB replay while an active SQLite reader holds a live read transaction
+    // on `state.db` MUST produce a byte-identical canonical snapshot and SHA-256 digest!
+    let live_reader = Connection::open(store.db_path()).unwrap();
+    live_reader.execute_batch("BEGIN DEFERRED;").unwrap();
+    let live_count: i64 = live_reader
+        .query_row("SELECT COUNT(*) FROM events_index", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(live_count, i64::try_from(expected_events).unwrap());
+
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let fresh_db = fresh_dir.path().join("replayed_online.db");
+    let (fresh_snap, fresh_report) =
+        Store::replay_into_fresh_db(store.events_log_path(), &fresh_db).unwrap();
+    assert_eq!(fresh_report.events_replayed, expected_events);
+    assert_eq!(fresh_report.state_sha256, before.state_sha256);
+    assert_eq!(fresh_snap.canonical_json, before.canonical_json);
+    assert_eq!(fresh_snap.document, before.document);
+    live_reader.execute_batch("COMMIT;").unwrap();
+    drop(live_reader);
 
     // Wipe SQLite files completely, leaving ONLY events.jsonl
     for suffix in ["", "-wal", "-shm"] {
@@ -803,7 +841,14 @@ fn replay_from_empty_detects_tampered_event_log() {
     fs::write(&log_path, tampered).unwrap();
 
     let err = Store::replay_from_empty(dir.path()).unwrap_err();
-    assert!(matches!(err, StoreError::CorruptEventLog { line: 2, .. }));
+    assert!(matches!(
+        err,
+        StoreError::CorruptEventLog {
+            line: 2,
+            kind: EventLogCorruptionKind::EventIdMismatch,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -1284,4 +1329,602 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
     let (recovered, report) = Store::replay_from_empty(state_dir.path()).unwrap();
     assert_eq!(report.events_replayed, next_seq);
     assert_eq!(recovered.list_prds().unwrap().len(), 2);
+}
+
+#[test]
+fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = ts("2026-12-08T10:00:00Z");
+    let store = Store::init(
+        dir.path(),
+        ProjectId::new("zero-skiplist").unwrap(),
+        "Zero Skip-List Snapshot Test",
+        actor("human:lead"),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+
+    let prd_id = PrdId::new("PRD-001").unwrap();
+    store
+        .create_prd(
+            prd_id.clone(),
+            "Core PRD",
+            sha256_hex(b"prd"),
+            actor("human:lead"),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            actor("human:lead"),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    let lead_auth = ApprovalAuthority::human_confirmed(actor("human:lead"));
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&lead_auth),
+            actor("human:lead"),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+
+    let task_id = TaskId::new("T001").unwrap();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: task_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Task 1".to_owned(),
+                acceptance_criteria: vec!["passes".to_owned()],
+                conflict_files: vec!["src/lib.rs".to_owned()],
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec!["true".to_owned()],
+                    ..VerificationContract::default()
+                },
+            },
+            actor("human:lead"),
+            t0.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &task_id,
+            TaskStatus::Reviewed,
+            None,
+            actor("human:lead"),
+            t0.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &task_id,
+            TaskStatus::Ready,
+            None,
+            actor("human:lead"),
+            t0.checked_add_secs(6).unwrap(),
+        )
+        .unwrap();
+    let claim_id = ClaimId::new("CLM-001").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id,
+            claim_id,
+            holder: actor("agent:w1"),
+            lease_ttl_secs: 300,
+            max_claim_age_secs: 1200,
+            now: t0.checked_add_secs(7).unwrap(),
+        })
+        .unwrap();
+
+    // 1. Introspect sqlite_master: SNAPSHOT_COVERED_TABLES MUST match all 12 tables exactly.
+    let conn = Connection::open(store.db_path()).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC")
+        .unwrap();
+    let actual_tables: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let expected_tables: Vec<String> = SNAPSHOT_COVERED_TABLES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    assert_eq!(actual_tables, expected_tables);
+    assert_eq!(SNAPSHOT_COVERED_TABLES, REQUIRED_TABLES);
+    assert_eq!(actual_tables.len(), 12);
+
+    // Assert every single column of all 12 tables is accounted for (99/99 columns, zero skipped).
+    let expected_col_counts: [(&str, usize); 12] = [
+        ("bundle_claims", 8),
+        ("bundle_members", 3),
+        ("bundle_review_verdicts", 8),
+        ("bundles", 10),
+        ("claims", 19),
+        ("conflict_locks", 4),
+        ("events_index", 7),
+        ("meta", 2),
+        ("prds", 12),
+        ("progress_entries", 7),
+        ("task_evidence", 7),
+        ("tasks", 12),
+    ];
+    for (table, expected_cols) in expected_col_counts {
+        let mut col_stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        let cols: Vec<String> = col_stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            cols.len(),
+            expected_cols,
+            "schema table {table} column list drifted from CanonicalStateDocument view: {cols:?}"
+        );
+    }
+
+    // 2. Verify CanonicalStateSnapshot round-trips and enforces #[serde(deny_unknown_fields)].
+    let base_snap = store.canonical_snapshot().unwrap();
+    let roundtrip: anvil_store::CanonicalStateSnapshot =
+        serde_json::from_str(&serde_json::to_string(&base_snap).unwrap()).unwrap();
+    assert_eq!(roundtrip, base_snap);
+    let mut bad_doc: serde_json::Value = serde_json::to_value(&base_snap.document).unwrap();
+    bad_doc
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_skip_field".to_owned(), serde_json::json!(1));
+    assert!(serde_json::from_value::<anvil_store::CanonicalStateDocument>(bad_doc).is_err());
+
+    // 3. Prove EVERY SINGLE ONE of the 12 tables affects `canonical_snapshot().state_sha256`
+    //    (mathematical proof of zero skip-lists across all 12 tables and new lineage/session columns).
+    let mutations: [(&str, &str); 12] = [
+        (
+            "meta",
+            "INSERT INTO meta (key, value) VALUES ('diag_key', 'v1');",
+        ),
+        (
+            "prds",
+            "UPDATE prds SET revision = 2, material_sha256 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' WHERE prd_id = 'PRD-001';",
+        ),
+        (
+            "tasks",
+            "UPDATE tasks SET block_reason = 'snapshot sensitivity check' WHERE task_id = 'T001';",
+        ),
+        (
+            "claims",
+            "UPDATE claims SET generation = 2, harness_name = 'codex', session_id = 'sess-1', session_tag = 'tag-a', worktree_kind = 'anvil_managed' WHERE claim_id = 'CLM-001';",
+        ),
+        (
+            "conflict_locks",
+            "INSERT INTO conflict_locks (file_path, claim_id, task_id, prd_id) VALUES ('src/extra.rs', 'CLM-001', 'T001', 'PRD-001');",
+        ),
+        (
+            "progress_entries",
+            "INSERT INTO progress_entries (seq, claim_id, task_id, phase, summary, files_touched_json, recorded_at) VALUES (99, 'CLM-001', 'T001', 'verify', 'extra', '[]', '2026-12-08T10:05:00Z');",
+        ),
+        (
+            "task_evidence",
+            "INSERT INTO task_evidence (seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at) VALUES (99, 'T001', 'CLM-001', 'diff', 'PRF-extra', '{}', '2026-12-08T10:05:00Z');",
+        ),
+        (
+            "events_index",
+            "UPDATE events_index SET actor = 'human:other' WHERE seq = 1;",
+        ),
+        (
+            "bundles",
+            "INSERT INTO bundles (bundle_id, prd_id, coordinator, status, review_policy_json, created_at, updated_at) VALUES ('BND-001', 'PRD-001', 'agent:coord', 'planned', '{}', '2026-12-08T10:05:00Z', '2026-12-08T10:05:00Z');",
+        ),
+        (
+            "bundle_claims",
+            "INSERT INTO bundle_claims (bundle_claim_id, bundle_id, holder, status, claimed_at, lease_expires_at, max_expires_at, updated_at) VALUES ('BCLM-001', 'BND-001', 'agent:coord', 'active', '2026-12-08T10:05:00Z', '2026-12-08T11:05:00Z', '2026-12-08T14:05:00Z', '2026-12-08T10:05:00Z');",
+        ),
+        (
+            "bundle_members",
+            "INSERT INTO bundle_members (bundle_id, task_id, position) VALUES ('BND-001', 'T001', 0);",
+        ),
+        (
+            "bundle_review_verdicts",
+            "INSERT INTO bundle_review_verdicts (verdict_id, bundle_id, review_round, angle, reviewer_id, decision, notes, recorded_at) VALUES ('VRD-001', 'BND-001', 1, 'security', 'agent:rev', 'approved', 'ok', '2026-12-08T10:06:00Z');",
+        ),
+    ];
+
+    let mut prev_hash = base_snap.state_sha256;
+    for (table, sql) in mutations {
+        conn.execute_batch(sql).unwrap();
+        let next_snap = store.canonical_snapshot().unwrap();
+        assert_ne!(
+            next_snap.state_sha256, prev_hash,
+            "mutating table {table} MUST change canonical_snapshot().state_sha256 (zero skip-lists)"
+        );
+        prev_hash = next_snap.state_sha256;
+    }
+    drop(stmt);
+    drop(conn);
+
+    // 4. `replay_from_empty()` discards all manual SQLite tampering and restores exact base SHA-256!
+    let (replayed, report) = Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(
+        report.state_sha256,
+        replayed.canonical_snapshot().unwrap().state_sha256
+    );
+    assert_eq!(report.events_replayed, 8);
+}
+
+#[test]
+fn replay_rejects_sequence_gaps_hash_chain_tamper_genesis_and_projection_errors() {
+    let t0 = ts("2026-12-08T10:00:00Z");
+
+    let write_events = |dir: &std::path::Path, events: &[anvil_core::Event]| {
+        let mut buf = Vec::new();
+        for ev in events {
+            buf.extend_from_slice(&anvil_core::canonical_json_bytes(ev).unwrap());
+            buf.push(b'\n');
+        }
+        fs::write(dir.join(EVENTS_LOG_FILENAME), buf).unwrap();
+    };
+
+    let init_ev = anvil_core::Event::new(
+        1,
+        None,
+        t0,
+        actor("human:lead"),
+        anvil_core::EventPayload::ProjectInitialized(anvil_core::ProjectInitializedData {
+            project_id: ProjectId::new("replay-integrity").unwrap(),
+            name: "Replay Integrity".to_owned(),
+            policy: EvidenceGatePolicy::default(),
+        }),
+    )
+    .unwrap();
+
+    let prd_ev = |seq: u64, parent: Option<anvil_core::EventId>, id: &str| {
+        anvil_core::Event::new(
+            seq,
+            parent,
+            t0.checked_add_secs(i64::try_from(seq).unwrap()).unwrap(),
+            actor("human:lead"),
+            anvil_core::EventPayload::PrdCreated(anvil_core::PrdCreatedData {
+                prd_id: PrdId::new(id).unwrap(),
+                title: format!("Title {id}"),
+                content_sha256: sha256_hex(id.as_bytes()),
+            }),
+        )
+        .unwrap()
+    };
+
+    // 1. Missing sequence number (seq 1 -> seq 3 skipping seq 2) -> SequenceGap at line 2
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ev3 = prd_ev(3, Some(init_ev.id.clone()), "PRD-3");
+        write_events(dir.path(), &[init_ev.clone(), ev3]);
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::CorruptEventLog {
+                line: 2,
+                kind: EventLogCorruptionKind::SequenceGap,
+                ..
+            })
+        ));
+    }
+
+    // 2. Duplicate sequence number (seq 1, 2, 2) -> SequenceGap at line 3
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ev2 = prd_ev(2, Some(init_ev.id.clone()), "PRD-2");
+        let ev2_dup = prd_ev(2, Some(ev2.id.clone()), "PRD-2B");
+        write_events(dir.path(), &[init_ev.clone(), ev2, ev2_dup]);
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::CorruptEventLog {
+                line: 3,
+                kind: EventLogCorruptionKind::SequenceGap,
+                ..
+            })
+        ));
+    }
+
+    // 3. Non-1 genesis sequence (starts at seq 2) -> SequenceGap at line 1
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ev2 = prd_ev(2, Some(init_ev.id.clone()), "PRD-2");
+        write_events(dir.path(), &[ev2]);
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::CorruptEventLog {
+                line: 1,
+                kind: EventLogCorruptionKind::SequenceGap,
+                ..
+            })
+        ));
+    }
+
+    // 4. Broken parent_id hash chain (valid seq 2 + valid self-EventId, wrong parent_id)
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_parent = anvil_core::EventId::new(format!("E-{}", "a".repeat(64))).unwrap();
+        let ev2 = prd_ev(2, Some(fake_parent), "PRD-2");
+        write_events(dir.path(), &[init_ev.clone(), ev2]);
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::CorruptEventLog {
+                line: 2,
+                kind: EventLogCorruptionKind::BrokenHashChain,
+                ..
+            })
+        ));
+    }
+
+    // 5. Non-ProjectInitialized genesis at seq 1 -> InvalidGenesis at line 1
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_genesis = prd_ev(1, None, "PRD-1");
+        write_events(dir.path(), &[bad_genesis]);
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::CorruptEventLog {
+                line: 1,
+                kind: EventLogCorruptionKind::InvalidGenesis,
+                ..
+            })
+        ));
+    }
+
+    // 6. Duplicate ProjectInitialized at seq 2 -> InvalidGenesis at line 2
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let dup_init = anvil_core::Event::new(
+            2,
+            Some(init_ev.id.clone()),
+            t0.checked_add_secs(2).unwrap(),
+            actor("human:lead"),
+            anvil_core::EventPayload::ProjectInitialized(anvil_core::ProjectInitializedData {
+                project_id: ProjectId::new("hijack-proj").unwrap(),
+                name: "Hijack".to_owned(),
+                policy: EvidenceGatePolicy::default(),
+            }),
+        )
+        .unwrap();
+        write_events(dir.path(), &[init_ev.clone(), dup_init]);
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::CorruptEventLog {
+                line: 2,
+                kind: EventLogCorruptionKind::InvalidGenesis,
+                ..
+            })
+        ));
+    }
+
+    // 7. Unknown field on event JSON -> MalformedJson at line 2
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ev2 = prd_ev(2, Some(init_ev.id.clone()), "PRD-2");
+        let l1 = String::from_utf8(anvil_core::canonical_json_bytes(&init_ev).unwrap()).unwrap();
+        let mut v2: serde_json::Value = serde_json::to_value(&ev2).unwrap();
+        v2.as_object_mut()
+            .unwrap()
+            .insert("unknown_extra".to_owned(), serde_json::json!(true));
+        fs::write(
+            dir.path().join(EVENTS_LOG_FILENAME),
+            format!("{l1}\n{}\n", serde_json::to_string(&v2).unwrap()),
+        )
+        .unwrap();
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::CorruptEventLog {
+                line: 2,
+                kind: EventLogCorruptionKind::MalformedJson,
+                ..
+            })
+        ));
+    }
+
+    // 8. Unterminated final line -> UnterminatedLine
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let l1 = String::from_utf8(anvil_core::canonical_json_bytes(&init_ev).unwrap()).unwrap();
+        fs::write(dir.path().join(EVENTS_LOG_FILENAME), l1).unwrap();
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::CorruptEventLog {
+                kind: EventLogCorruptionKind::UnterminatedLine,
+                ..
+            })
+        ));
+    }
+
+    // 9. Empty log -> EmptyLog
+    {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(EVENTS_LOG_FILENAME), b"").unwrap();
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::CorruptEventLog {
+                kind: EventLogCorruptionKind::EmptyLog,
+                ..
+            })
+        ));
+    }
+
+    // 10. Hash-valid event violating pure-apply projection invariant (0-row UPDATE) -> ProjectionInvariant at exact line 2
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ghost_transition = anvil_core::Event::new(
+            2,
+            Some(init_ev.id.clone()),
+            t0.checked_add_secs(2).unwrap(),
+            actor("human:lead"),
+            anvil_core::EventPayload::PrdStatusChanged(anvil_core::PrdStatusChangedData {
+                prd_id: PrdId::new("PRD-GHOST").unwrap(),
+                from: PrdStatus::Draft,
+                to: PrdStatus::Reviewed,
+                note: None,
+            }),
+        )
+        .unwrap();
+        write_events(dir.path(), &[init_ev.clone(), ghost_transition]);
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::CorruptEventLog {
+                line: 2,
+                kind: EventLogCorruptionKind::ProjectionInvariant,
+                ..
+            })
+        ));
+    }
+
+    // 11. Hash-valid event violating SQLite PK constraint -> ProjectionInvariant at exact line 3
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ev2 = prd_ev(2, Some(init_ev.id.clone()), "PRD-DUP");
+        let ev3 = prd_ev(3, Some(ev2.id.clone()), "PRD-DUP");
+        write_events(dir.path(), &[init_ev, ev2, ev3]);
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::CorruptEventLog {
+                line: 3,
+                kind: EventLogCorruptionKind::ProjectionInvariant,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn replay_and_snapshot_never_open_raw_os_fd_on_active_state_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = ts("2026-12-08T10:00:00Z");
+    let store = Arc::new(
+        Store::init(
+            dir.path(),
+            ProjectId::new("fd-safety").unwrap(),
+            "Active DB FD Safety",
+            actor("human:lead"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap(),
+    );
+
+    // Hold a live SQLite WAL read transaction (POSIX fcntl locks on `state.db`) while
+    // executing concurrent writes, atomic MVCC snapshots, head-parity checks, and
+    // online `replay_into_fresh_db()`.
+    let pinned_reader = Connection::open(store.db_path()).unwrap();
+    pinned_reader.execute_batch("BEGIN DEFERRED;").unwrap();
+    let pinned_seq: String = pinned_reader
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'last_event_seq'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pinned_seq, "1");
+
+    // Concurrent writers + atomic snapshot readers: every snapshot MUST be self-consistent
+    // (`status.last_event_seq == events_index.len() == prds.len() + 1`, zero torn reads!).
+    let writer_store = Arc::clone(&store);
+    let writer = thread::spawn(move || {
+        for i in 1..=12u32 {
+            writer_store
+                .create_prd(
+                    PrdId::new(format!("PRD-{i:03}")).unwrap(),
+                    format!("PRD {i}"),
+                    sha256_hex(format!("prd-{i}").as_bytes()),
+                    actor("human:lead"),
+                    t0.checked_add_secs(i64::from(i)).unwrap(),
+                )
+                .unwrap();
+        }
+    });
+
+    let snap_store = Arc::clone(&store);
+    let reader = thread::spawn(move || {
+        for _ in 0..25 {
+            let snap = snap_store.canonical_snapshot().unwrap();
+            let seq = snap.document.status.last_event_seq;
+            assert_eq!(
+                snap.document.events_index.len(),
+                usize::try_from(seq).unwrap(),
+                "MVCC snapshot must never observe torn meta vs events_index"
+            );
+            assert_eq!(
+                snap.document.prds.len() + 1,
+                usize::try_from(seq).unwrap(),
+                "MVCC snapshot must never observe torn prds vs last_event_seq"
+            );
+        }
+    });
+
+    writer.join().unwrap();
+    reader.join().unwrap();
+
+    // Pinned SQLite reader still sees its exact original MVCC snapshot (`seq == 1`) untouched.
+    let still_pinned: String = pinned_reader
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'last_event_seq'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(still_pinned, "1");
+
+    // `replay_into_fresh_db` refuses overwriting an active/existing `state.db`.
+    assert!(matches!(
+        Store::replay_into_fresh_db(store.events_log_path(), store.db_path()),
+        Err(StoreError::AlreadyInitialized(_))
+    ));
+
+    // Online fresh replay into a separate DB matches live canonical snapshot bit-for-bit
+    // while `pinned_reader` STILL holds its live transaction on `state.db`!
+    let live_snap = store.canonical_snapshot().unwrap();
+    assert_eq!(live_snap.document.status.last_event_seq, 13);
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let (fresh_snap, report) = Store::replay_into_fresh_db(
+        store.events_log_path(),
+        fresh_dir.path().join("fresh_verify.db"),
+    )
+    .unwrap();
+    assert_eq!(report.events_replayed, 13);
+    assert_eq!(fresh_snap.canonical_json, live_snap.canonical_json);
+    assert_eq!(fresh_snap.state_sha256, live_snap.state_sha256);
+
+    pinned_reader.execute_batch("COMMIT;").unwrap();
+    drop(pinned_reader);
+
+    // Structural invariant check: `anvil-store` source explicitly guards `open_regular_file`
+    // against `STATE_DB_FILENAME` and never calls `File::open` on `state.db`.
+    let store_rs =
+        fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/store.rs")).unwrap();
+    assert!(
+        store_rs.contains("refusing to open raw OS file descriptor on active SQLite database file"),
+        "store.rs must enforce runtime refusal against opening raw OS fds on active state.db"
+    );
+    for file in [
+        "src/store.rs",
+        "src/projection.rs",
+        "src/schema.rs",
+        "src/snapshot.rs",
+    ] {
+        let src = fs::read_to_string(format!("{}/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert!(
+            !src.contains("File::open(&db_path)")
+                && !src.contains("File::open(db_path)")
+                && !src.contains("File::open(&final_db)")
+                && !src.contains("fs::read(&db_path)")
+                && !src.contains("fs::copy(&db_path"),
+            "{file} must never open/read/copy raw OS fds against an active state.db"
+        );
+    }
 }

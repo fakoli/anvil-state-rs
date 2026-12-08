@@ -10,14 +10,15 @@ pub mod schema;
 pub mod snapshot;
 pub mod store;
 
-pub use error::StoreError;
+pub use error::{EventLogCorruptionKind, StoreError};
 pub use schema::{
     BUSY_TIMEOUT_MS, REQUIRED_TABLES, SCHEMA_V2_DDL, SCHEMA_VERSION, SchemaPragmas,
     inspect_pragmas, open_connection, verify_foreign_keys,
 };
 pub use snapshot::{
-    CanonicalStateDocument, CanonicalStateSnapshot, ClaimView, ConflictLockView,
-    EvidenceRecordView, PrdView, ProgressView, ProjectStatus, ReplayReport, TaskView,
+    BundleClaimView, BundleMemberView, BundleReviewVerdictView, BundleView, CanonicalStateDocument,
+    CanonicalStateSnapshot, ClaimView, ConflictLockView, EventIndexView, EvidenceRecordView,
+    PrdView, ProgressView, ProjectStatus, ReplayReport, SNAPSHOT_COVERED_TABLES, TaskView,
 };
 pub use store::{
     AUDIT_LOG_FILENAME, AuditKind, AuditRecord, ClaimTaskInput, CreateTaskInput,

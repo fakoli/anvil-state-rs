@@ -1,6 +1,7 @@
-//! SQLite v2 projection engine shared by live commits and `replay_from_empty()`.
+//! Deterministic pure-apply SQLite v2 projection engine shared by live commits,
+//! `replay_from_empty()`, and `replay_into_fresh_db()` (`R008`, `R009`, `T006.3`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anvil_core::{
@@ -9,14 +10,24 @@ use anvil_core::{
     TaskId, TaskStatus, TaskTransitionContext, Timestamp, VerificationContract, VerifiedProof,
     canonical_json_bytes, domain_separated_sha256,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::error::StoreError;
+use crate::error::{EventLogCorruptionKind, StoreError};
 use crate::schema::{self, SCHEMA_VERSION};
 use crate::snapshot::{
-    CanonicalStateDocument, CanonicalStateSnapshot, ClaimView, ConflictLockView,
-    EvidenceRecordView, PrdView, ProgressView, ProjectStatus, TaskView,
+    BundleClaimView, BundleMemberView, BundleReviewVerdictView, BundleView, CanonicalStateDocument,
+    CanonicalStateSnapshot, ClaimView, ConflictLockView, EventIndexView, EvidenceRecordView,
+    PrdView, ProgressView, ProjectStatus, TaskView,
 };
+
+const PRD_SELECT_COLUMNS: &str = "prd_id, title, status, content_sha256, revision, material_sha256, \
+     approved_revision, approved_content_sha256, approved_material_sha256, \
+     content_event_id, created_at, updated_at";
+
+const CLAIM_SELECT_COLUMNS: &str = "claim_id, task_id, prd_id, holder, status, generation, \
+     bundle_claim_id, harness_name, session_id, session_tag, worktree_kind, \
+     claimed_at, lease_expires_at, max_expires_at, last_progress_seq, \
+     last_renewed_progress_seq, renewed_count, conflict_files_json, updated_at";
 
 /// Open and configure a v2 SQLite projection connection (WAL, `foreign_keys = ON`, `busy_timeout`).
 pub(crate) fn open_connection(
@@ -26,21 +37,46 @@ pub(crate) fn open_connection(
     schema::open_connection(db_path, create_if_missing)
 }
 
-/// Apply a validated domain [`Event`] inside an open SQLite `BEGIN IMMEDIATE` transaction.
+/// Apply a validated domain [`Event`] deterministically inside an open SQLite
+/// `BEGIN IMMEDIATE` transaction.
+///
+/// Fails closed if genesis invariants or row-level mutation preconditions do not hold
+/// (zero silent 0-row updates).
 pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(), StoreError> {
+    if event.seq == 1 && !matches!(event.payload, EventPayload::ProjectInitialized(_)) {
+        return Err(StoreError::CorruptEventLog {
+            line: 0,
+            kind: EventLogCorruptionKind::InvalidGenesis,
+            reason: format!(
+                "event seq 1 must be project_initialized, got {}",
+                event.payload.action_name()
+            ),
+        });
+    }
+    if event.seq > 1 && matches!(event.payload, EventPayload::ProjectInitialized(_)) {
+        return Err(StoreError::CorruptEventLog {
+            line: 0,
+            kind: EventLogCorruptionKind::InvalidGenesis,
+            reason: format!("duplicate project_initialized at seq {}", event.seq),
+        });
+    }
+
     let ts_str = event.timestamp.to_rfc3339_z();
     let payload_bytes = canonical_json_bytes(&event.payload)?;
     let payload_json = String::from_utf8(payload_bytes)
         .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
 
+    let seq_i64 = i64::try_from(event.seq).map_err(|_| StoreError::CorruptEventLog {
+        line: 0,
+        kind: EventLogCorruptionKind::SequenceGap,
+        reason: "event seq exceeds i64::MAX".to_owned(),
+    })?;
+
     tx.execute(
         "INSERT INTO events_index (seq, event_id, parent_id, timestamp, actor, action, payload_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
-            i64::try_from(event.seq).map_err(|_| StoreError::CorruptEventLog {
-                line: 0,
-                reason: "event seq exceeds i64::MAX".to_owned(),
-            })?,
+            seq_i64,
             event.id.as_str(),
             event.parent_id.as_ref().map(EventId::as_str),
             &ts_str,
@@ -59,23 +95,38 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
         }
         EventPayload::PrdCreated(data) => {
             tx.execute(
-                "INSERT INTO prds (prd_id, title, status, content_sha256, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO prds (
+                    prd_id, title, status, content_sha256, revision,
+                    content_event_id, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)",
                 params![
                     data.prd_id.as_str(),
                     &data.title,
                     PrdStatus::Draft.to_string(),
                     &data.content_sha256,
+                    event.id.as_str(),
                     &ts_str,
                     &ts_str,
                 ],
             )?;
         }
         EventPayload::PrdStatusChanged(data) => {
-            tx.execute(
-                "UPDATE prds SET status = ?1, updated_at = ?2 WHERE prd_id = ?3",
-                params![data.to.to_string(), &ts_str, data.prd_id.as_str()],
+            let rows = tx.execute(
+                "UPDATE prds
+                 SET status = ?1,
+                     approved_revision = CASE WHEN ?1 = 'approved' THEN revision ELSE approved_revision END,
+                     approved_content_sha256 = CASE WHEN ?1 = 'approved' THEN content_sha256 ELSE approved_content_sha256 END,
+                     approved_material_sha256 = CASE WHEN ?1 = 'approved' THEN material_sha256 ELSE approved_material_sha256 END,
+                     updated_at = ?2
+                 WHERE prd_id = ?3 AND status = ?4",
+                params![
+                    data.to.to_string(),
+                    &ts_str,
+                    data.prd_id.as_str(),
+                    data.from.to_string(),
+                ],
             )?;
+            expect_one_row(rows, event.seq, "prd_status_changed")?;
         }
         EventPayload::TaskCreated(data) => {
             let criteria_json = canonical_json_string(&data.acceptance_criteria)?;
@@ -112,38 +163,55 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 // Release any active claim and conflict locks when closing a task.
                 let active_claim: Option<String> = tx
                     .query_row(
-                        "SELECT active_claim_id FROM tasks WHERE task_id = ?1",
-                        params![data.task_id.as_str()],
+                        "SELECT active_claim_id FROM tasks WHERE task_id = ?1 AND status = ?2",
+                        params![data.task_id.as_str(), data.from.to_string()],
                         |r| r.get(0),
                     )
                     .optional()?
                     .flatten();
                 if let Some(claim_id) = active_claim {
-                    tx.execute(
-                        "UPDATE claims SET status = ?1, updated_at = ?2 WHERE claim_id = ?3",
-                        params![ClaimStatus::Released.to_string(), &ts_str, &claim_id],
+                    let claim_rows = tx.execute(
+                        "UPDATE claims SET status = ?1, updated_at = ?2
+                         WHERE claim_id = ?3 AND task_id = ?4 AND status = 'active'",
+                        params![
+                            ClaimStatus::Released.to_string(),
+                            &ts_str,
+                            &claim_id,
+                            data.task_id.as_str(),
+                        ],
                     )?;
+                    expect_one_row(claim_rows, event.seq, "task_closed_release_claim")?;
                     tx.execute(
                         "DELETE FROM conflict_locks WHERE claim_id = ?1",
                         params![&claim_id],
                     )?;
                 }
-                tx.execute(
+                let rows = tx.execute(
                     "UPDATE tasks
                      SET status = ?1, block_reason = ?2, active_claim_id = NULL, updated_at = ?3
-                     WHERE task_id = ?4",
+                     WHERE task_id = ?4 AND status = ?5",
                     params![
                         data.to.to_string(),
                         block_reason,
                         &ts_str,
-                        data.task_id.as_str()
+                        data.task_id.as_str(),
+                        data.from.to_string(),
                     ],
                 )?;
+                expect_one_row(rows, event.seq, "task_status_changed_closed")?;
             } else {
-                tx.execute(
-                    "UPDATE tasks SET status = ?1, block_reason = ?2, updated_at = ?3 WHERE task_id = ?4",
-                    params![data.to.to_string(), block_reason, &ts_str, data.task_id.as_str()],
+                let rows = tx.execute(
+                    "UPDATE tasks SET status = ?1, block_reason = ?2, updated_at = ?3
+                     WHERE task_id = ?4 AND status = ?5",
+                    params![
+                        data.to.to_string(),
+                        block_reason,
+                        &ts_str,
+                        data.task_id.as_str(),
+                        data.from.to_string(),
+                    ],
                 )?;
+                expect_one_row(rows, event.seq, "task_status_changed")?;
             }
         }
         EventPayload::TaskClaimed(data) => {
@@ -168,8 +236,9 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &ts_str,
                 ],
             )?;
-            tx.execute(
-                "UPDATE tasks SET status = ?1, active_claim_id = ?2, updated_at = ?3 WHERE task_id = ?4",
+            let rows = tx.execute(
+                "UPDATE tasks SET status = ?1, active_claim_id = ?2, updated_at = ?3
+                 WHERE task_id = ?4 AND status = 'ready' AND active_claim_id IS NULL",
                 params![
                     TaskStatus::Claimed.to_string(),
                     data.claim_id.as_str(),
@@ -177,6 +246,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     data.task_id.as_str(),
                 ],
             )?;
+            expect_one_row(rows, event.seq, "task_claimed")?;
             for file_path in &data.conflict_files {
                 tx.execute(
                     "INSERT INTO conflict_locks (file_path, claim_id, task_id, prd_id)
@@ -191,10 +261,6 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             }
         }
         EventPayload::ClaimProgressRecorded(data) => {
-            let seq_i64 = i64::try_from(event.seq).map_err(|_| StoreError::CorruptEventLog {
-                line: 0,
-                reason: "progress seq exceeds i64::MAX".to_owned(),
-            })?;
             let files_json = canonical_json_string(&data.files_touched)?;
             tx.execute(
                 "INSERT INTO progress_entries (seq, claim_id, task_id, phase, summary, files_touched_json, recorded_at)
@@ -209,89 +275,106 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &ts_str,
                 ],
             )?;
-            tx.execute(
-                "UPDATE claims SET last_progress_seq = ?1, updated_at = ?2 WHERE claim_id = ?3",
-                params![seq_i64, &ts_str, data.claim_id.as_str()],
+            let claim_rows = tx.execute(
+                "UPDATE claims SET last_progress_seq = ?1, updated_at = ?2
+                 WHERE claim_id = ?3 AND task_id = ?4 AND status = 'active'",
+                params![
+                    seq_i64,
+                    &ts_str,
+                    data.claim_id.as_str(),
+                    data.task_id.as_str(),
+                ],
             )?;
-            tx.execute(
-                "UPDATE tasks SET status = ?1, updated_at = ?2 WHERE task_id = ?3",
+            expect_one_row(claim_rows, event.seq, "claim_progress_recorded_claim")?;
+            let task_rows = tx.execute(
+                "UPDATE tasks SET status = ?1, updated_at = ?2
+                 WHERE task_id = ?3 AND active_claim_id = ?4 AND status IN ('claimed', 'in_progress')",
                 params![
                     TaskStatus::InProgress.to_string(),
                     &ts_str,
                     data.task_id.as_str(),
+                    data.claim_id.as_str(),
                 ],
             )?;
+            expect_one_row(task_rows, event.seq, "claim_progress_recorded_task")?;
         }
         EventPayload::ClaimRenewed(data) => {
             let prog_seq =
                 i64::try_from(data.progress_seq).map_err(|_| StoreError::CorruptEventLog {
                     line: 0,
+                    kind: EventLogCorruptionKind::SequenceGap,
                     reason: "progress_seq exceeds i64::MAX".to_owned(),
                 })?;
-            tx.execute(
+            let rows = tx.execute(
                 "UPDATE claims
                  SET lease_expires_at = ?1,
                      last_renewed_progress_seq = ?2,
                      renewed_count = renewed_count + 1,
                      updated_at = ?3
-                 WHERE claim_id = ?4",
+                 WHERE claim_id = ?4 AND task_id = ?5 AND status = 'active'",
                 params![
                     data.new_lease_expires_at.to_rfc3339_z(),
                     prog_seq,
                     &ts_str,
                     data.claim_id.as_str(),
+                    data.task_id.as_str(),
                 ],
             )?;
+            expect_one_row(rows, event.seq, "claim_renewed")?;
         }
         EventPayload::ClaimReleased(data) => {
-            tx.execute(
-                "UPDATE claims SET status = ?1, updated_at = ?2 WHERE claim_id = ?3",
+            let claim_rows = tx.execute(
+                "UPDATE claims SET status = ?1, updated_at = ?2
+                 WHERE claim_id = ?3 AND task_id = ?4 AND status = 'active'",
                 params![
                     ClaimStatus::Released.to_string(),
                     &ts_str,
-                    data.claim_id.as_str()
+                    data.claim_id.as_str(),
+                    data.task_id.as_str(),
                 ],
             )?;
+            expect_one_row(claim_rows, event.seq, "claim_released_claim")?;
             tx.execute(
                 "DELETE FROM conflict_locks WHERE claim_id = ?1",
                 params![data.claim_id.as_str()],
             )?;
-            tx.execute(
+            let task_rows = tx.execute(
                 "UPDATE tasks
                  SET active_claim_id = NULL,
                      status = CASE WHEN status IN ('claimed', 'in_progress', 'needs_review') THEN 'ready' ELSE status END,
                      updated_at = ?1
-                 WHERE task_id = ?2",
-                params![&ts_str, data.task_id.as_str()],
+                 WHERE task_id = ?2 AND active_claim_id = ?3",
+                params![&ts_str, data.task_id.as_str(), data.claim_id.as_str()],
             )?;
+            expect_one_row(task_rows, event.seq, "claim_released_task")?;
         }
         EventPayload::ClaimReaped(data) => {
-            tx.execute(
-                "UPDATE claims SET status = ?1, updated_at = ?2 WHERE claim_id = ?3",
+            let claim_rows = tx.execute(
+                "UPDATE claims SET status = ?1, updated_at = ?2
+                 WHERE claim_id = ?3 AND task_id = ?4 AND status = 'active'",
                 params![
                     ClaimStatus::Expired.to_string(),
                     &ts_str,
-                    data.claim_id.as_str()
+                    data.claim_id.as_str(),
+                    data.task_id.as_str(),
                 ],
             )?;
+            expect_one_row(claim_rows, event.seq, "claim_reaped_claim")?;
             tx.execute(
                 "DELETE FROM conflict_locks WHERE claim_id = ?1",
                 params![data.claim_id.as_str()],
             )?;
-            tx.execute(
+            let task_rows = tx.execute(
                 "UPDATE tasks
                  SET active_claim_id = NULL,
                      status = CASE WHEN status IN ('claimed', 'in_progress', 'needs_review') THEN 'ready' ELSE status END,
                      updated_at = ?1
-                 WHERE task_id = ?2",
-                params![&ts_str, data.task_id.as_str()],
+                 WHERE task_id = ?2 AND active_claim_id = ?3",
+                params![&ts_str, data.task_id.as_str(), data.claim_id.as_str()],
             )?;
+            expect_one_row(task_rows, event.seq, "claim_reaped_task")?;
         }
         EventPayload::EvidenceSubmitted(data) => {
-            let seq_i64 = i64::try_from(event.seq).map_err(|_| StoreError::CorruptEventLog {
-                line: 0,
-                reason: "evidence seq exceeds i64::MAX".to_owned(),
-            })?;
             for proof in &data.evidence.command_proofs {
                 insert_evidence(
                     tx,
@@ -328,20 +411,37 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &ts_str,
                 )?;
             }
-            tx.execute(
-                "UPDATE tasks SET status = ?1, updated_at = ?2 WHERE task_id = ?3",
+            let rows = tx.execute(
+                "UPDATE tasks SET status = ?1, updated_at = ?2
+                 WHERE task_id = ?3 AND active_claim_id = ?4 AND status = 'in_progress'",
                 params![
                     TaskStatus::NeedsReview.to_string(),
                     &ts_str,
                     data.task_id.as_str(),
+                    data.claim_id.as_str(),
                 ],
             )?;
+            expect_one_row(rows, event.seq, "evidence_submitted")?;
         }
         EventPayload::VerificationRecorded(data) => {
-            let seq_i64 = i64::try_from(event.seq).map_err(|_| StoreError::CorruptEventLog {
-                line: 0,
-                reason: "verification seq exceeds i64::MAX".to_owned(),
-            })?;
+            let matching_task: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM tasks
+                     WHERE task_id = ?1 AND active_claim_id = ?2 AND status = 'needs_review'",
+                    params![data.task_id.as_str(), data.claim_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if matching_task.is_none() {
+                return Err(StoreError::CorruptEventLog {
+                    line: 0,
+                    kind: EventLogCorruptionKind::ProjectionInvariant,
+                    reason: format!(
+                        "event seq {} (verification_recorded) requires task {} in needs_review with active claim {}",
+                        event.seq, data.task_id, data.claim_id
+                    ),
+                });
+            }
             insert_evidence(
                 tx,
                 seq_i64,
@@ -354,10 +454,19 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             )?;
         }
         EventPayload::TaskReviewed(data) => {
-            let seq_i64 = i64::try_from(event.seq).map_err(|_| StoreError::CorruptEventLog {
-                line: 0,
-                reason: "review seq exceeds i64::MAX".to_owned(),
-            })?;
+            if !matches!(
+                data.target_status,
+                TaskStatus::Accepted | TaskStatus::Rejected
+            ) {
+                return Err(StoreError::CorruptEventLog {
+                    line: 0,
+                    kind: EventLogCorruptionKind::ProjectionInvariant,
+                    reason: format!(
+                        "event seq {} (task_reviewed) has invalid target_status {}",
+                        event.seq, data.target_status
+                    ),
+                });
+            }
             insert_evidence(
                 tx,
                 seq_i64,
@@ -369,63 +478,91 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 &ts_str,
             )?;
             if data.target_status == TaskStatus::Rejected {
-                tx.execute(
-                    "UPDATE claims SET status = ?1, updated_at = ?2 WHERE claim_id = ?3",
+                let claim_rows = tx.execute(
+                    "UPDATE claims SET status = ?1, updated_at = ?2
+                     WHERE claim_id = ?3 AND task_id = ?4 AND status = 'active'",
                     params![
                         ClaimStatus::Superseded.to_string(),
                         &ts_str,
                         data.claim_id.as_str(),
+                        data.task_id.as_str(),
                     ],
                 )?;
+                expect_one_row(claim_rows, event.seq, "task_reviewed_rejected_claim")?;
                 tx.execute(
                     "DELETE FROM conflict_locks WHERE claim_id = ?1",
                     params![data.claim_id.as_str()],
                 )?;
-                tx.execute(
+                let task_rows = tx.execute(
                     "UPDATE tasks
                      SET status = ?1, active_claim_id = NULL, updated_at = ?2
-                     WHERE task_id = ?3",
+                     WHERE task_id = ?3 AND active_claim_id = ?4 AND status = 'needs_review'",
                     params![
                         TaskStatus::Rejected.to_string(),
                         &ts_str,
                         data.task_id.as_str(),
+                        data.claim_id.as_str(),
                     ],
                 )?;
+                expect_one_row(task_rows, event.seq, "task_reviewed_rejected_task")?;
             } else {
-                tx.execute(
-                    "UPDATE tasks SET status = ?1, updated_at = ?2 WHERE task_id = ?3",
+                let task_rows = tx.execute(
+                    "UPDATE tasks SET status = ?1, updated_at = ?2
+                     WHERE task_id = ?3 AND active_claim_id = ?4 AND status = 'needs_review'",
                     params![
                         data.target_status.to_string(),
                         &ts_str,
-                        data.task_id.as_str()
+                        data.task_id.as_str(),
+                        data.claim_id.as_str(),
                     ],
                 )?;
+                expect_one_row(task_rows, event.seq, "task_reviewed_accepted")?;
             }
         }
         EventPayload::TaskCompleted(data) => {
-            tx.execute(
-                "UPDATE claims SET status = ?1, updated_at = ?2 WHERE claim_id = ?3",
+            let claim_rows = tx.execute(
+                "UPDATE claims SET status = ?1, updated_at = ?2
+                 WHERE claim_id = ?3 AND task_id = ?4 AND status = 'active'",
                 params![
                     ClaimStatus::Completed.to_string(),
                     &ts_str,
                     data.claim_id.as_str(),
+                    data.task_id.as_str(),
                 ],
             )?;
+            expect_one_row(claim_rows, event.seq, "task_completed_claim")?;
             tx.execute(
                 "DELETE FROM conflict_locks WHERE claim_id = ?1",
                 params![data.claim_id.as_str()],
             )?;
-            tx.execute(
+            let task_rows = tx.execute(
                 "UPDATE tasks
                  SET status = ?1, active_claim_id = NULL, updated_at = ?2
-                 WHERE task_id = ?3",
-                params![TaskStatus::Done.to_string(), &ts_str, data.task_id.as_str()],
+                 WHERE task_id = ?3 AND active_claim_id = ?4 AND status = 'accepted'",
+                params![
+                    TaskStatus::Done.to_string(),
+                    &ts_str,
+                    data.task_id.as_str(),
+                    data.claim_id.as_str(),
+                ],
             )?;
+            expect_one_row(task_rows, event.seq, "task_completed_task")?;
         }
     }
 
     upsert_meta(tx, "last_event_seq", &event.seq.to_string())?;
     upsert_meta(tx, "last_event_id", event.id.as_str())?;
+    Ok(())
+}
+
+fn expect_one_row(rows: usize, seq: u64, context: &str) -> Result<(), StoreError> {
+    if rows != 1 {
+        return Err(StoreError::CorruptEventLog {
+            line: 0,
+            kind: EventLogCorruptionKind::ProjectionInvariant,
+            reason: format!("event seq {seq} ({context}) affected {rows} rows; expected 1"),
+        });
+    }
     Ok(())
 }
 
@@ -472,6 +609,17 @@ fn canonical_json_string<T: serde::Serialize>(value: &T) -> Result<String, Store
         .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
 }
 
+fn decode_non_negative_u64(raw: i64, column: &str) -> Result<u64, StoreError> {
+    u64::try_from(raw)
+        .map_err(|_| StoreError::InvalidSchema(format!("negative integer {raw} in {column}")))
+}
+
+fn decode_non_negative_usize(raw: i64, column: &str) -> Result<usize, StoreError> {
+    usize::try_from(raw).map_err(|_| {
+        StoreError::InvalidSchema(format!("invalid count {raw} in {column} (out of range)"))
+    })
+}
+
 pub(crate) fn load_head(conn: &Connection) -> Result<(u64, Option<EventId>), StoreError> {
     let seq_str: Option<String> = conn
         .query_row(
@@ -483,6 +631,7 @@ pub(crate) fn load_head(conn: &Connection) -> Result<(u64, Option<EventId>), Sto
     let seq = match seq_str {
         Some(s) => s.parse::<u64>().map_err(|e| StoreError::CorruptEventLog {
             line: 0,
+            kind: EventLogCorruptionKind::ProjectionInvariant,
             reason: format!("invalid last_event_seq in meta: {e}"),
         })?,
         None => 0,
@@ -515,12 +664,24 @@ pub(crate) fn load_events_index_head(
         Some((raw_seq, raw_id)) => {
             let seq = u64::try_from(raw_seq).map_err(|_| StoreError::CorruptEventLog {
                 line: 0,
+                kind: EventLogCorruptionKind::ProjectionInvariant,
                 reason: format!("negative seq {raw_seq} in events_index"),
             })?;
             Ok((seq, Some(EventId::new(raw_id)?)))
         }
         None => Ok((0, None)),
     }
+}
+
+pub(crate) fn load_meta_map(conn: &Connection) -> Result<BTreeMap<String, String>, StoreError> {
+    let mut stmt = conn.prepare("SELECT key, value FROM meta ORDER BY key ASC")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (k, v) = row?;
+        out.insert(k, v);
+    }
+    Ok(out)
 }
 
 pub(crate) fn load_policy(conn: &Connection) -> Result<EvidenceGatePolicy, StoreError> {
@@ -557,11 +718,18 @@ pub(crate) fn load_status(conn: &Connection) -> Result<ProjectStatus, StoreError
         .unwrap_or_default();
     let policy = load_policy(conn)?;
     let (last_event_seq, last_event_id) = load_head(conn)?;
-    let prd_count = query_count(conn, "SELECT COUNT(*) FROM prds")?;
-    let task_count = query_count(conn, "SELECT COUNT(*) FROM tasks")?;
-    let active_claim_count =
-        query_count(conn, "SELECT COUNT(*) FROM claims WHERE status = 'active'")?;
-    let conflict_lock_count = query_count(conn, "SELECT COUNT(*) FROM conflict_locks")?;
+    let prd_count = query_count(conn, "SELECT COUNT(*) FROM prds", "prds.count")?;
+    let task_count = query_count(conn, "SELECT COUNT(*) FROM tasks", "tasks.count")?;
+    let active_claim_count = query_count(
+        conn,
+        "SELECT COUNT(*) FROM claims WHERE status = 'active'",
+        "claims.active_count",
+    )?;
+    let conflict_lock_count = query_count(
+        conn,
+        "SELECT COUNT(*) FROM conflict_locks",
+        "conflict_locks.count",
+    )?;
 
     Ok(ProjectStatus {
         project_id: ProjectId::new(project_id_raw)?,
@@ -577,28 +745,73 @@ pub(crate) fn load_status(conn: &Connection) -> Result<ProjectStatus, StoreError
     })
 }
 
-fn query_count(conn: &Connection, sql: &str) -> Result<usize, StoreError> {
+fn query_count(conn: &Connection, sql: &str, label: &str) -> Result<usize, StoreError> {
     let count: i64 = conn.query_row(sql, [], |r| r.get(0))?;
-    Ok(usize::try_from(count).unwrap_or(0))
+    decode_non_negative_usize(count, label)
+}
+
+struct RawPrdRow {
+    prd_id: String,
+    title: String,
+    status: String,
+    content_sha256: String,
+    revision: i64,
+    material_sha256: Option<String>,
+    approved_revision: Option<i64>,
+    approved_content_sha256: Option<String>,
+    approved_material_sha256: Option<String>,
+    content_event_id: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+fn read_raw_prd_row(r: &Row<'_>) -> rusqlite::Result<RawPrdRow> {
+    Ok(RawPrdRow {
+        prd_id: r.get(0)?,
+        title: r.get(1)?,
+        status: r.get(2)?,
+        content_sha256: r.get(3)?,
+        revision: r.get(4)?,
+        material_sha256: r.get(5)?,
+        approved_revision: r.get(6)?,
+        approved_content_sha256: r.get(7)?,
+        approved_material_sha256: r.get(8)?,
+        content_event_id: r.get(9)?,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
+    })
+}
+
+fn decode_prd_row(row: RawPrdRow) -> Result<PrdView, StoreError> {
+    let revision = decode_non_negative_u64(row.revision, "prds.revision")?;
+    let approved_revision = match row.approved_revision {
+        Some(v) => Some(decode_non_negative_u64(v, "prds.approved_revision")?),
+        None => None,
+    };
+    let content_event_id = match row.content_event_id {
+        Some(id) => Some(EventId::new(id)?),
+        None => None,
+    };
+    Ok(PrdView {
+        prd_id: PrdId::new(row.prd_id)?,
+        title: row.title,
+        status: parse_prd_status(&row.status)?,
+        content_sha256: row.content_sha256,
+        revision,
+        material_sha256: row.material_sha256,
+        approved_revision,
+        approved_content_sha256: row.approved_content_sha256,
+        approved_material_sha256: row.approved_material_sha256,
+        content_event_id,
+        created_at: Timestamp::parse_rfc3339_z(&row.created_at)?,
+        updated_at: Timestamp::parse_rfc3339_z(&row.updated_at)?,
+    })
 }
 
 pub(crate) fn load_prd(conn: &Connection, prd_id: &PrdId) -> Result<PrdView, StoreError> {
+    let sql = format!("SELECT {PRD_SELECT_COLUMNS} FROM prds WHERE prd_id = ?1");
     let row = conn
-        .query_row(
-            "SELECT prd_id, title, status, content_sha256, created_at, updated_at
-             FROM prds WHERE prd_id = ?1",
-            params![prd_id.as_str()],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            },
-        )
+        .query_row(&sql, params![prd_id.as_str()], read_raw_prd_row)
         .optional()?
         .ok_or_else(|| StoreError::NotFound {
             kind: "PRD",
@@ -608,38 +821,14 @@ pub(crate) fn load_prd(conn: &Connection, prd_id: &PrdId) -> Result<PrdView, Sto
 }
 
 pub(crate) fn list_prds(conn: &Connection) -> Result<Vec<PrdView>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT prd_id, title, status, content_sha256, created_at, updated_at
-         FROM prds ORDER BY prd_id ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
-        ))
-    })?;
+    let sql = format!("SELECT {PRD_SELECT_COLUMNS} FROM prds ORDER BY prd_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], read_raw_prd_row)?;
     let mut out = Vec::new();
     for row in rows {
         out.push(decode_prd_row(row?)?);
     }
     Ok(out)
-}
-
-fn decode_prd_row(
-    row: (String, String, String, String, String, String),
-) -> Result<PrdView, StoreError> {
-    Ok(PrdView {
-        prd_id: PrdId::new(row.0)?,
-        title: row.1,
-        status: parse_prd_status(&row.2)?,
-        content_sha256: row.3,
-        created_at: Timestamp::parse_rfc3339_z(&row.4)?,
-        updated_at: Timestamp::parse_rfc3339_z(&row.5)?,
-    })
 }
 
 pub(crate) fn load_task(conn: &Connection, task_id: &TaskId) -> Result<TaskView, StoreError> {
@@ -746,32 +935,86 @@ fn decode_task_row(
     })
 }
 
+struct RawClaimRow {
+    claim_id: String,
+    task_id: String,
+    prd_id: String,
+    holder: String,
+    status: String,
+    generation: i64,
+    bundle_claim_id: Option<String>,
+    harness_name: Option<String>,
+    session_id: Option<String>,
+    session_tag: Option<String>,
+    worktree_kind: Option<String>,
+    claimed_at: String,
+    lease_expires_at: String,
+    max_expires_at: String,
+    last_progress_seq: i64,
+    last_renewed_progress_seq: i64,
+    renewed_count: i64,
+    conflict_files_json: String,
+    updated_at: String,
+}
+
+fn read_raw_claim_row(r: &Row<'_>) -> rusqlite::Result<RawClaimRow> {
+    Ok(RawClaimRow {
+        claim_id: r.get(0)?,
+        task_id: r.get(1)?,
+        prd_id: r.get(2)?,
+        holder: r.get(3)?,
+        status: r.get(4)?,
+        generation: r.get(5)?,
+        bundle_claim_id: r.get(6)?,
+        harness_name: r.get(7)?,
+        session_id: r.get(8)?,
+        session_tag: r.get(9)?,
+        worktree_kind: r.get(10)?,
+        claimed_at: r.get(11)?,
+        lease_expires_at: r.get(12)?,
+        max_expires_at: r.get(13)?,
+        last_progress_seq: r.get(14)?,
+        last_renewed_progress_seq: r.get(15)?,
+        renewed_count: r.get(16)?,
+        conflict_files_json: r.get(17)?,
+        updated_at: r.get(18)?,
+    })
+}
+
+fn decode_claim_row(row: RawClaimRow) -> Result<ClaimView, StoreError> {
+    Ok(ClaimView {
+        claim_id: ClaimId::new(row.claim_id)?,
+        task_id: TaskId::new(row.task_id)?,
+        prd_id: PrdId::new(row.prd_id)?,
+        holder: ActorId::new(row.holder)?,
+        status: parse_claim_status(&row.status)?,
+        generation: decode_non_negative_u64(row.generation, "claims.generation")?,
+        bundle_claim_id: row.bundle_claim_id,
+        harness_name: row.harness_name,
+        session_id: row.session_id,
+        session_tag: row.session_tag,
+        worktree_kind: row.worktree_kind,
+        claimed_at: Timestamp::parse_rfc3339_z(&row.claimed_at)?,
+        lease_expires_at: Timestamp::parse_rfc3339_z(&row.lease_expires_at)?,
+        max_expires_at: Timestamp::parse_rfc3339_z(&row.max_expires_at)?,
+        last_progress_seq: decode_non_negative_u64(
+            row.last_progress_seq,
+            "claims.last_progress_seq",
+        )?,
+        last_renewed_progress_seq: decode_non_negative_u64(
+            row.last_renewed_progress_seq,
+            "claims.last_renewed_progress_seq",
+        )?,
+        renewed_count: decode_non_negative_u64(row.renewed_count, "claims.renewed_count")?,
+        conflict_files: serde_json::from_str(&row.conflict_files_json)?,
+        updated_at: Timestamp::parse_rfc3339_z(&row.updated_at)?,
+    })
+}
+
 pub(crate) fn load_claim(conn: &Connection, claim_id: &ClaimId) -> Result<ClaimView, StoreError> {
+    let sql = format!("SELECT {CLAIM_SELECT_COLUMNS} FROM claims WHERE claim_id = ?1");
     let row = conn
-        .query_row(
-            "SELECT claim_id, task_id, prd_id, holder, status, claimed_at,
-                    lease_expires_at, max_expires_at, last_progress_seq,
-                    last_renewed_progress_seq, renewed_count, conflict_files_json, updated_at
-             FROM claims WHERE claim_id = ?1",
-            params![claim_id.as_str()],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, String>(11)?,
-                    r.get::<_, String>(12)?,
-                ))
-            },
-        )
+        .query_row(&sql, params![claim_id.as_str()], read_raw_claim_row)
         .optional()?
         .ok_or_else(|| StoreError::NotFound {
             kind: "Claim",
@@ -781,69 +1024,14 @@ pub(crate) fn load_claim(conn: &Connection, claim_id: &ClaimId) -> Result<ClaimV
 }
 
 pub(crate) fn list_claims(conn: &Connection) -> Result<Vec<ClaimView>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT claim_id, task_id, prd_id, holder, status, claimed_at,
-                lease_expires_at, max_expires_at, last_progress_seq,
-                last_renewed_progress_seq, renewed_count, conflict_files_json, updated_at
-         FROM claims ORDER BY claim_id ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, String>(6)?,
-            r.get::<_, String>(7)?,
-            r.get::<_, i64>(8)?,
-            r.get::<_, i64>(9)?,
-            r.get::<_, i64>(10)?,
-            r.get::<_, String>(11)?,
-            r.get::<_, String>(12)?,
-        ))
-    })?;
+    let sql = format!("SELECT {CLAIM_SELECT_COLUMNS} FROM claims ORDER BY claim_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], read_raw_claim_row)?;
     let mut out = Vec::new();
     for row in rows {
         out.push(decode_claim_row(row?)?);
     }
     Ok(out)
-}
-
-#[allow(clippy::type_complexity)]
-fn decode_claim_row(
-    row: (
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        i64,
-        i64,
-        i64,
-        String,
-        String,
-    ),
-) -> Result<ClaimView, StoreError> {
-    Ok(ClaimView {
-        claim_id: ClaimId::new(row.0)?,
-        task_id: TaskId::new(row.1)?,
-        prd_id: PrdId::new(row.2)?,
-        holder: ActorId::new(row.3)?,
-        status: parse_claim_status(&row.4)?,
-        claimed_at: Timestamp::parse_rfc3339_z(&row.5)?,
-        lease_expires_at: Timestamp::parse_rfc3339_z(&row.6)?,
-        max_expires_at: Timestamp::parse_rfc3339_z(&row.7)?,
-        last_progress_seq: u64::try_from(row.8).unwrap_or(0),
-        last_renewed_progress_seq: u64::try_from(row.9).unwrap_or(0),
-        renewed_count: u64::try_from(row.10).unwrap_or(0),
-        conflict_files: serde_json::from_str(&row.11)?,
-        updated_at: Timestamp::parse_rfc3339_z(&row.12)?,
-    })
 }
 
 pub(crate) fn list_conflict_locks(conn: &Connection) -> Result<Vec<ConflictLockView>, StoreError> {
@@ -892,7 +1080,7 @@ pub(crate) fn list_progress_entries(conn: &Connection) -> Result<Vec<ProgressVie
     for row in rows {
         let (seq, claim_id, task_id, phase, summary, files_json, recorded_at) = row?;
         out.push(ProgressView {
-            seq: u64::try_from(seq).unwrap_or(0),
+            seq: decode_non_negative_u64(seq, "progress_entries.seq")?,
             claim_id: ClaimId::new(claim_id)?,
             task_id: TaskId::new(task_id)?,
             phase,
@@ -926,12 +1114,206 @@ pub(crate) fn list_evidence_records(
     for row in rows {
         let (seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at) = row?;
         out.push(EvidenceRecordView {
-            seq: u64::try_from(seq).unwrap_or(0),
+            seq: decode_non_negative_u64(seq, "task_evidence.seq")?,
             task_id: TaskId::new(task_id)?,
             claim_id: ClaimId::new(claim_id)?,
             kind,
             proof_id: ProofId::new(proof_id)?,
             payload: serde_json::from_str(&payload_json)?,
+            recorded_at: Timestamp::parse_rfc3339_z(&recorded_at)?,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_events_index(conn: &Connection) -> Result<Vec<EventIndexView>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, event_id, parent_id, timestamp, actor, action, payload_json
+         FROM events_index ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (seq, event_id, parent_id, timestamp, actor, action, payload_json) = row?;
+        let parent_id = match parent_id {
+            Some(p) => Some(EventId::new(p)?),
+            None => None,
+        };
+        out.push(EventIndexView {
+            seq: decode_non_negative_u64(seq, "events_index.seq")?,
+            event_id: EventId::new(event_id)?,
+            parent_id,
+            timestamp: Timestamp::parse_rfc3339_z(&timestamp)?,
+            actor: ActorId::new(actor)?,
+            action,
+            payload_json,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_bundles(conn: &Connection) -> Result<Vec<BundleView>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT bundle_id, prd_id, coordinator, status, superseded_by, active_claim_id,
+                review_policy_json, checkpoint_json, created_at, updated_at
+         FROM bundles ORDER BY bundle_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, String>(8)?,
+            r.get::<_, String>(9)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            bundle_id,
+            prd_id,
+            coordinator,
+            status,
+            superseded_by,
+            active_claim_id,
+            review_policy_json,
+            checkpoint_json,
+            created_at,
+            updated_at,
+        ) = row?;
+        out.push(BundleView {
+            bundle_id,
+            prd_id: PrdId::new(prd_id)?,
+            coordinator: ActorId::new(coordinator)?,
+            status,
+            superseded_by,
+            active_claim_id,
+            review_policy_json,
+            checkpoint_json,
+            created_at: Timestamp::parse_rfc3339_z(&created_at)?,
+            updated_at: Timestamp::parse_rfc3339_z(&updated_at)?,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_bundle_claims(conn: &Connection) -> Result<Vec<BundleClaimView>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT bundle_claim_id, bundle_id, holder, status,
+                claimed_at, lease_expires_at, max_expires_at, updated_at
+         FROM bundle_claims ORDER BY bundle_claim_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            bundle_claim_id,
+            bundle_id,
+            holder,
+            status,
+            claimed_at,
+            lease_expires_at,
+            max_expires_at,
+            updated_at,
+        ) = row?;
+        out.push(BundleClaimView {
+            bundle_claim_id,
+            bundle_id,
+            holder: ActorId::new(holder)?,
+            status: parse_claim_status(&status)?,
+            claimed_at: Timestamp::parse_rfc3339_z(&claimed_at)?,
+            lease_expires_at: Timestamp::parse_rfc3339_z(&lease_expires_at)?,
+            max_expires_at: Timestamp::parse_rfc3339_z(&max_expires_at)?,
+            updated_at: Timestamp::parse_rfc3339_z(&updated_at)?,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_bundle_members(conn: &Connection) -> Result<Vec<BundleMemberView>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT bundle_id, task_id, position
+         FROM bundle_members ORDER BY bundle_id ASC, position ASC, task_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (bundle_id, task_id, position) = row?;
+        out.push(BundleMemberView {
+            bundle_id,
+            task_id: TaskId::new(task_id)?,
+            position: decode_non_negative_u64(position, "bundle_members.position")?,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_bundle_review_verdicts(
+    conn: &Connection,
+) -> Result<Vec<BundleReviewVerdictView>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT verdict_id, bundle_id, review_round, angle, reviewer_id, decision, notes, recorded_at
+         FROM bundle_review_verdicts ORDER BY verdict_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, String>(7)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (verdict_id, bundle_id, review_round, angle, reviewer_id, decision, notes, recorded_at) =
+            row?;
+        out.push(BundleReviewVerdictView {
+            verdict_id,
+            bundle_id,
+            review_round: decode_non_negative_u64(
+                review_round,
+                "bundle_review_verdicts.review_round",
+            )?,
+            angle,
+            reviewer_id: ActorId::new(reviewer_id)?,
+            decision,
+            notes,
             recorded_at: Timestamp::parse_rfc3339_z(&recorded_at)?,
         });
     }
@@ -973,10 +1355,14 @@ pub(crate) fn load_task_transition_context(
         }
     }
 
-    let prd_lineage = if prd.status == PrdStatus::Approved {
-        PrdApprovalLineage::approved(1, prd.content_sha256, None)
-    } else {
-        PrdApprovalLineage::unapproved(prd.status, 1, prd.content_sha256, None)
+    let prd_lineage = PrdApprovalLineage {
+        status: prd.status,
+        current_revision: prd.revision,
+        current_content_sha256: prd.content_sha256,
+        current_material_sha256: prd.material_sha256,
+        approved_revision: prd.approved_revision,
+        approved_content_sha256: prd.approved_content_sha256,
+        approved_material_sha256: prd.approved_material_sha256,
     };
 
     Ok(TaskTransitionContext {
@@ -1121,8 +1507,9 @@ pub(crate) fn find_stale_active_claims(
     now: Timestamp,
 ) -> Result<Vec<ClaimView>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.status, c.claimed_at,
-                c.lease_expires_at, c.max_expires_at, c.last_progress_seq,
+        "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.status, c.generation,
+                c.bundle_claim_id, c.harness_name, c.session_id, c.session_tag, c.worktree_kind,
+                c.claimed_at, c.lease_expires_at, c.max_expires_at, c.last_progress_seq,
                 c.last_renewed_progress_seq, c.renewed_count, c.conflict_files_json, c.updated_at
          FROM claims c
          INNER JOIN tasks t ON t.task_id = c.task_id
@@ -1130,23 +1517,7 @@ pub(crate) fn find_stale_active_claims(
            AND t.status NOT IN ('accepted', 'done', 'closed')
          ORDER BY c.claim_id ASC",
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, String>(6)?,
-            r.get::<_, String>(7)?,
-            r.get::<_, i64>(8)?,
-            r.get::<_, i64>(9)?,
-            r.get::<_, i64>(10)?,
-            r.get::<_, String>(11)?,
-            r.get::<_, String>(12)?,
-        ))
-    })?;
+    let rows = stmt.query_map([], read_raw_claim_row)?;
     let mut out = Vec::new();
     for row in rows {
         let claim = decode_claim_row(row?)?;
@@ -1166,18 +1537,29 @@ pub(crate) fn normalize_unique_paths(raw_paths: &[String]) -> Result<Vec<String>
     Ok(set.into_iter().collect())
 }
 
+/// Build an atomic MVCC point-in-time canonical snapshot covering all 12 v2 SQLite tables
+/// (zero skip-lists) inside a single read-only `BEGIN DEFERRED` WAL transaction.
 pub(crate) fn build_canonical_snapshot(
-    conn: &Connection,
+    conn: &mut Connection,
 ) -> Result<CanonicalStateSnapshot, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
     let document = CanonicalStateDocument {
-        status: load_status(conn)?,
-        prds: list_prds(conn)?,
-        tasks: list_tasks(conn)?,
-        claims: list_claims(conn)?,
-        conflict_locks: list_conflict_locks(conn)?,
-        progress_entries: list_progress_entries(conn)?,
-        evidence_records: list_evidence_records(conn)?,
+        status: load_status(&tx)?,
+        meta: load_meta_map(&tx)?,
+        prds: list_prds(&tx)?,
+        tasks: list_tasks(&tx)?,
+        claims: list_claims(&tx)?,
+        conflict_locks: list_conflict_locks(&tx)?,
+        progress_entries: list_progress_entries(&tx)?,
+        evidence_records: list_evidence_records(&tx)?,
+        events_index: list_events_index(&tx)?,
+        bundles: list_bundles(&tx)?,
+        bundle_claims: list_bundle_claims(&tx)?,
+        bundle_members: list_bundle_members(&tx)?,
+        bundle_review_verdicts: list_bundle_review_verdicts(&tx)?,
     };
+    drop(tx);
+
     let canonical_bytes = canonical_json_bytes(&document)?;
     let canonical_json = String::from_utf8(canonical_bytes)
         .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
@@ -1196,10 +1578,9 @@ fn parse_prd_status(raw: &str) -> Result<PrdStatus, StoreError> {
         "approved" => Ok(PrdStatus::Approved),
         "superseded" => Ok(PrdStatus::Superseded),
         "archived" => Ok(PrdStatus::Archived),
-        other => Err(StoreError::CorruptEventLog {
-            line: 0,
-            reason: format!("unknown PRD status in SQLite projection: {other:?}"),
-        }),
+        other => Err(StoreError::InvalidSchema(format!(
+            "unknown PRD status in SQLite projection: {other:?}"
+        ))),
     }
 }
 
@@ -1217,10 +1598,9 @@ fn parse_task_status(raw: &str) -> Result<TaskStatus, StoreError> {
         "blocked" => Ok(TaskStatus::Blocked),
         "rejected" => Ok(TaskStatus::Rejected),
         "closed" => Ok(TaskStatus::Closed),
-        other => Err(StoreError::CorruptEventLog {
-            line: 0,
-            reason: format!("unknown Task status in SQLite projection: {other:?}"),
-        }),
+        other => Err(StoreError::InvalidSchema(format!(
+            "unknown Task status in SQLite projection: {other:?}"
+        ))),
     }
 }
 
@@ -1231,9 +1611,8 @@ fn parse_claim_status(raw: &str) -> Result<ClaimStatus, StoreError> {
         "released" => Ok(ClaimStatus::Released),
         "expired" => Ok(ClaimStatus::Expired),
         "superseded" => Ok(ClaimStatus::Superseded),
-        other => Err(StoreError::CorruptEventLog {
-            line: 0,
-            reason: format!("unknown Claim status in SQLite projection: {other:?}"),
-        }),
+        other => Err(StoreError::InvalidSchema(format!(
+            "unknown Claim status in SQLite projection: {other:?}"
+        ))),
     }
 }

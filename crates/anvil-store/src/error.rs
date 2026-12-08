@@ -1,6 +1,48 @@
 //! Typed error hierarchy for `anvil-store`.
 
+use std::fmt;
+
 use thiserror::Error;
+
+/// Typed integrity violation category for [`StoreError::CorruptEventLog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EventLogCorruptionKind {
+    /// `events.jsonl` is empty (missing genesis event).
+    EmptyLog,
+    /// Final non-empty line in `events.jsonl` lacks a terminating `\n`.
+    UnterminatedLine,
+    /// Line exceeds maximum allowed byte length or is not valid UTF-8.
+    LineEncoding,
+    /// Line failed strict `Event` JSON deserialization (syntax or unknown fields).
+    MalformedJson,
+    /// Sequence number gap, duplicate sequence, overflow, or non-1 genesis sequence.
+    SequenceGap,
+    /// `parent_id` does not match the preceding event's `EventId`.
+    BrokenHashChain,
+    /// Recomputed canonical SHA-256 `EventId` differs from persisted `event.id`.
+    EventIdMismatch,
+    /// Event `seq == 1` is not `ProjectInitialized`, or a duplicate `ProjectInitialized` appeared.
+    InvalidGenesis,
+    /// Pure-apply SQLite projection invariant violated while applying a verified event.
+    ProjectionInvariant,
+}
+
+impl fmt::Display for EventLogCorruptionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::EmptyLog => "empty_log",
+            Self::UnterminatedLine => "unterminated_line",
+            Self::LineEncoding => "line_encoding",
+            Self::MalformedJson => "malformed_json",
+            Self::SequenceGap => "sequence_gap",
+            Self::BrokenHashChain => "broken_hash_chain",
+            Self::EventIdMismatch => "event_id_mismatch",
+            Self::InvalidGenesis => "invalid_genesis",
+            Self::ProjectionInvariant => "projection_invariant",
+        };
+        f.write_str(label)
+    }
+}
 
 /// Errors returned by event-sourced storage and SQLite projection operations.
 #[derive(Debug, Error)]
@@ -153,12 +195,14 @@ pub enum StoreError {
         reason: String,
     },
 
-    /// Event log failed sequence, parent hash-chain, or EventId verification.
-    #[error("corrupt event log at line {line}: {reason}")]
+    /// Event log failed sequence, parent hash-chain, EventId, genesis, or projection verification.
+    #[error("corrupt event log ({kind}) at line {line}: {reason}")]
     CorruptEventLog {
-        /// 1-based line number in `events.jsonl`.
+        /// 1-based line number in `events.jsonl` (`0` when not attributable to a specific line).
         line: usize,
-        /// Specific integrity violation.
+        /// Typed integrity violation category.
+        kind: EventLogCorruptionKind,
+        /// Specific integrity violation detail.
         reason: String,
     },
 
