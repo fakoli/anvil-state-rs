@@ -22,9 +22,10 @@ use anvil_core::{
 };
 use anvil_protocol::v2::{
     ActionConfirmation, ApiV2ErrorEnvelope, CatalogResponseV2, CloseResolution,
-    ConfirmTaskActionOutcomeV2, FrontierEventV2, InboxResponseV2, PreviewResponseV2,
-    RepositorySnapshotResponseV2, TaskActionKind, TaskActionPreviewRequestV2,
-    TaskInspectionResponseV2, TaskReviseRequestV2,
+    ConfirmTaskActionOutcomeV2, FrontierEventV2, InboxResponseV2, PlanConfirmRequestV2,
+    PlanOutcomeV2, PlanPreviewRequestV2, PreviewResponseV2, RepositorySnapshotResponseV2,
+    ScoreConfirmRequestV2, ScoreJobStateV2, ScoreJobStatusV2, ScorePreviewRequestV2,
+    TaskActionKind, TaskActionPreviewRequestV2, TaskInspectionResponseV2, TaskReviseRequestV2,
 };
 use anvil_server::{
     API_CSP_HEADER, AnvilServer, EnrolledRepository, FrontierNotification, ServerConfig,
@@ -3433,4 +3434,486 @@ async fn server_tdd_task_revise_enforces_cas_non_editable_csrf_origin_readonly_a
         .complete_task(&t1, &claim_id, &r_trust, &v_trust, seeded.actor, now)
         .expect("complete T001");
     assert_409_not_editable("T001").await; // done
+}
+
+async fn try_read_next_raw_sse_frame(
+    client: &mut SseClient,
+    timeout: Duration,
+) -> Result<(String, Option<String>, String), tokio::time::error::Elapsed> {
+    tokio::time::timeout(timeout, async {
+        let mut event_name = String::new();
+        let mut event_id: Option<String> = None;
+        let mut data_payload = String::new();
+        loop {
+            let mut line = String::new();
+            let n = client
+                .reader
+                .read_line(&mut line)
+                .await
+                .expect("read sse line");
+            assert!(n > 0, "SSE stream closed unexpectedly");
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                if !event_name.is_empty() && !data_payload.is_empty() {
+                    return (event_name, event_id, data_payload);
+                }
+                continue;
+            }
+            if trimmed.starts_with(':') || trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            if let Some(ev) = trimmed.strip_prefix("event:") {
+                event_name = ev.trim().to_owned();
+            } else if let Some(id) = trimmed.strip_prefix("id:") {
+                event_id = Some(id.trim().to_owned());
+            } else if let Some(d) = trimmed.strip_prefix("data:") {
+                data_payload = d.trim().to_owned();
+            }
+        }
+    })
+    .await
+}
+
+async fn read_next_raw_sse_frame(
+    client: &mut SseClient,
+    timeout: Duration,
+) -> (String, Option<String>, String) {
+    try_read_next_raw_sse_frame(client, timeout)
+        .await
+        .expect("timed out waiting for raw SSE frame")
+}
+
+#[tokio::test]
+async fn server_tdd_score_confirm_runs_in_background_persists_scores_and_streams_sse_score_job_frames()
+ {
+    let repo_a = SeededRepo::new("score-alpha", "score-alpha-proj");
+    let repo_b = SeededRepo::new("score-beta", "score-beta-proj");
+    let settings_tmp = TempDir::new().expect("settings tmp");
+    let settings_path = settings_tmp.path().join("settings.yaml");
+
+    let mut cfg = ServerConfig::loopback(settings_path);
+    cfg.allow_writes = true;
+    cfg.actor = Some(ActorId::new("human:operator").expect("actor"));
+    cfg.repositories = vec![repo_a.enrolled.clone(), repo_b.enrolled.clone()];
+    cfg.enable_fs_watcher = false;
+    cfg.frontier_rescan_interval = Duration::from_secs(60);
+
+    let server = AnvilServer::new(cfg).expect("server");
+    let bound = server.bind_loopback().await.expect("bind");
+    let addr = bound.local_addr();
+    let port = addr.port();
+    let csrf = bound.csrf_token().expect("csrf").to_owned();
+    let router = bound.router();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = bound
+            .serve_with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    // Connect two repo-filtered SSE streams BEFORE triggering score jobs.
+    let mut sse_a = connect_sse(
+        addr,
+        &format!("/api/v2/events?repository_id={}", repo_a.enrolled.id),
+    )
+    .await;
+    let (ev_a0, _, _) = read_next_raw_sse_frame(&mut sse_a, Duration::from_secs(3)).await;
+    assert_eq!(ev_a0, "hello");
+
+    let mut sse_b = connect_sse(
+        addr,
+        &format!("/api/v2/events?repository_id={}", repo_b.enrolled.id),
+    )
+    .await;
+    let (ev_b0, _, _) = read_next_raw_sse_frame(&mut sse_b, Duration::from_secs(3)).await;
+    assert_eq!(ev_b0, "hello");
+
+    // 1. Trigger POST /score/preview -> POST /score/confirm on repo_a.
+    let (st_prev, prev): (_, PreviewResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{}/score/preview", repo_a.enrolled.id),
+                port,
+                &csrf,
+                &ScorePreviewRequestV2 {
+                    prd_id: Some("default".to_owned()),
+                    all_prds: false,
+                    task_id: None,
+                    rescore: false,
+                    use_llm: false,
+                    provider: None,
+                    model: None,
+                    reasoning_effort: None,
+                },
+            ))
+            .await
+            .expect("score preview"),
+    )
+    .await;
+    assert_eq!(st_prev, StatusCode::OK);
+
+    let (st_conf, queued_job): (_, ScoreJobStatusV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{}/score/confirm", repo_a.enrolled.id),
+                port,
+                &csrf,
+                &ScoreConfirmRequestV2 {
+                    preview_id: prev.preview_id,
+                    confirmed: true,
+                },
+            ))
+            .await
+            .expect("score confirm"),
+    )
+    .await;
+    assert_eq!(st_conf, StatusCode::ACCEPTED);
+    assert_eq!(queued_job.job_id.len(), 32);
+    assert_eq!(
+        queued_job.state,
+        ScoreJobStateV2::Queued,
+        "POST /score/confirm must return queued job handle immediately before background execution"
+    );
+
+    // 2. Receive live `event: score_job` SSE frames on repo_a's stream until terminal `succeeded`.
+    let mut observed_states = Vec::new();
+    let mut final_sse_job: Option<ScoreJobStatusV2> = None;
+    for _ in 0..8 {
+        let (ev_name, ev_id, data_json) =
+            read_next_raw_sse_frame(&mut sse_a, Duration::from_secs(5)).await;
+        if ev_name == "score_job" {
+            let status: ScoreJobStatusV2 =
+                serde_json::from_str(&data_json).expect("decode SSE ScoreJobStatusV2");
+            assert_eq!(status.job_id, queued_job.job_id);
+            assert_eq!(status.repository_id, repo_a.enrolled.id);
+            let expected_state_str = match status.state {
+                ScoreJobStateV2::Queued => "queued",
+                ScoreJobStateV2::Running => "running",
+                ScoreJobStateV2::Succeeded => "succeeded",
+                ScoreJobStateV2::Failed => "failed",
+            };
+            assert_eq!(
+                ev_id.as_deref(),
+                Some(format!("score-{}-{expected_state_str}", status.job_id).as_str())
+            );
+            observed_states.push(status.state);
+            if status.state == ScoreJobStateV2::Succeeded {
+                final_sse_job = Some(status);
+                break;
+            }
+        }
+    }
+    let done_sse = final_sse_job.expect("expected live `event: score_job` succeeded frame");
+    assert!(
+        observed_states.contains(&ScoreJobStateV2::Queued)
+            && observed_states.contains(&ScoreJobStateV2::Running)
+            && observed_states.contains(&ScoreJobStateV2::Succeeded),
+        "expected queued -> running -> succeeded SSE progression, saw {observed_states:?}"
+    );
+    assert_eq!(done_sse.scored_count, 1);
+    assert_eq!(done_sse.scored_task_ids, vec!["T001".to_owned()]);
+    assert_eq!(
+        done_sse.provider_used.as_deref(),
+        Some("heuristic-deterministic")
+    );
+
+    // 3. Confirm GET /score/jobs/{job_id} reflects terminal `succeeded` state.
+    let (st_get, fetched): (_, ScoreJobStatusV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req_port(
+                &format!(
+                    "/api/v2/repositories/{}/score/jobs/{}",
+                    repo_a.enrolled.id, queued_job.job_id
+                ),
+                port,
+            ))
+            .await
+            .expect("get score job"),
+    )
+    .await;
+    assert_eq!(st_get, StatusCode::OK);
+    assert_eq!(fetched.state, ScoreJobStateV2::Succeeded);
+    assert_eq!(fetched.scored_task_ids, vec!["T001".to_owned()]);
+
+    // 4. Confirm persisted score metadata exists atomically under `<state_dir>/scores.json`
+    //    and never perturbs `Store::replay_from_empty()` parity.
+    let scores_path = repo_a.state_dir.join("scores.json");
+    let scores_meta = std::fs::symlink_metadata(&scores_path).expect("scores.json metadata");
+    assert!(scores_meta.is_file() && !scores_meta.file_type().is_symlink());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(scores_meta.permissions().mode() & 0o777, 0o600);
+    }
+    let scores_doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&scores_path).expect("read scores.json"))
+            .expect("parse scores.json");
+    assert_eq!(scores_doc["last_job_id"], queued_job.job_id);
+    assert_eq!(scores_doc["tasks"]["T001"]["job_id"], queued_job.job_id);
+    assert!(scores_doc["tasks"]["T001"]["complexity"].as_u64().is_some());
+
+    let store_a = Store::open(&repo_a.state_dir).expect("open store_a");
+    let live_snap = store_a.canonical_snapshot().expect("live snap");
+    let fresh_db = settings_tmp.path().join("replay-a.db");
+    let (_replayed, report) =
+        Store::replay_into_fresh_db(store_a.events_log_path(), &fresh_db).expect("replay");
+    assert_eq!(live_snap.state_sha256, report.state_sha256);
+
+    // 5. Confirm repo_b's filtered SSE stream did NOT receive repo_a's score_job frames,
+    //    and verify symlinked `<state_dir>/scores.json` on repo_b fails closed with `failed` SSE frame!
+    let leaked = try_read_next_raw_sse_frame(&mut sse_b, Duration::from_millis(200)).await;
+    assert!(
+        leaked.is_err(),
+        "repo_b filtered SSE must not receive repo_a score_job frames"
+    );
+
+    #[cfg(unix)]
+    {
+        let decoy = settings_tmp.path().join("decoy-scores.json");
+        std::fs::write(&decoy, "UNTOUCHED").expect("write decoy");
+        std::os::unix::fs::symlink(&decoy, repo_b.state_dir.join("scores.json"))
+            .expect("symlink scores.json");
+
+        let (_, prev_b): (_, PreviewResponseV2) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req_port(
+                    &format!("/api/v2/repositories/{}/score/preview", repo_b.enrolled.id),
+                    port,
+                    &csrf,
+                    &ScorePreviewRequestV2 {
+                        prd_id: Some("default".to_owned()),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .expect("score preview b"),
+        )
+        .await;
+        let (st_cb, job_b): (_, ScoreJobStatusV2) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req_port(
+                    &format!("/api/v2/repositories/{}/score/confirm", repo_b.enrolled.id),
+                    port,
+                    &csrf,
+                    &ScoreConfirmRequestV2 {
+                        preview_id: prev_b.preview_id,
+                        confirmed: true,
+                    },
+                ))
+                .await
+                .expect("score confirm b"),
+        )
+        .await;
+        assert_eq!(st_cb, StatusCode::ACCEPTED);
+        let mut failed_job: Option<ScoreJobStatusV2> = None;
+        for _ in 0..8 {
+            let (ev_name, ev_id, data_json) =
+                read_next_raw_sse_frame(&mut sse_b, Duration::from_secs(5)).await;
+            if ev_name == "score_job" {
+                let st_ev: ScoreJobStatusV2 =
+                    serde_json::from_str(&data_json).expect("decode failed score job");
+                if st_ev.state == ScoreJobStateV2::Failed {
+                    assert_eq!(
+                        ev_id.as_deref(),
+                        Some(format!("score-{}-failed", job_b.job_id).as_str())
+                    );
+                    failed_job = Some(st_ev);
+                    break;
+                }
+            }
+        }
+        let fj = failed_job.expect("expected live failed score_job SSE frame for symlinked scores");
+        assert_eq!(fj.error_code.as_deref(), Some("symlink_refused"));
+        assert_eq!(
+            std::fs::read_to_string(&decoy).expect("read decoy"),
+            "UNTOUCHED"
+        );
+    }
+
+    drop(sse_a);
+    drop(sse_b);
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+}
+
+#[tokio::test]
+async fn server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity() {
+    let seeded = SeededRepo::new("plan-scale", "plan-scale-proj");
+    let settings_tmp = TempDir::new().expect("settings tmp");
+    let settings_path = settings_tmp.path().join("settings.yaml");
+
+    // Build a realistic 1,000-task PRD with sequential dependencies.
+    let mut prd_md = String::with_capacity(280_000);
+    prd_md.push_str(
+        "# Project: Scale 1000\n\n\
+         ## Summary\n\n\
+         1000-task batched HTTP planning test.\n\n\
+         ## Goals\n\n\
+         - Plan 1000 tasks in a single atomic batch.\n\n\
+         ## Requirements\n\n\
+         - R001: Atomic single-batch planning.\n\n\
+         ## Features\n\n\
+         ### F001: Scale Feature\n\n\
+         Bulk batched HTTP planning.\n\n\
+         **Requirements:** R001\n\n\
+         ## Tasks\n\n",
+    );
+    for idx in 1..=1_000usize {
+        prd_md.push_str(&format!("### T{idx:04}: Scale task {idx:04}\n\n"));
+        prd_md.push_str("**Feature:** F001\n");
+        prd_md.push_str("**Priority:** medium\n");
+        prd_md.push_str(&format!("**Likely files:** src/mod_{idx:04}.rs\n"));
+        if idx > 1 {
+            prd_md.push_str(&format!("**Dependencies:** T{:04}\n", idx - 1));
+        }
+        prd_md.push_str(&format!(
+            "\nImplement scale unit {idx:04}.\n\n\
+             **Acceptance criteria:**\n\n\
+             - Task {idx:04} passes checks.\n\n\
+             **Verification:**\n\n\
+             - `cargo test -p anvil-server`\n\n"
+        ));
+    }
+
+    let store = Store::open(&seeded.state_dir).expect("open store");
+    let prd_id = PrdId::new("PRD-scale1000").expect("prd id");
+    let parsed = parse_prd(&prd_md).expect("parse 1000-task prd");
+    assert_eq!(parsed.tasks.len(), 1_000);
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            prd_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            seeded.actor.clone(),
+            Timestamp::now(),
+        )
+        .expect("sync 1000-task prd");
+
+    let mut cfg = ServerConfig::loopback(settings_path);
+    cfg.allow_writes = true;
+    cfg.actor = Some(seeded.actor.clone());
+    cfg.repositories = vec![seeded.enrolled.clone()];
+    cfg.enable_fs_watcher = false;
+    let server = AnvilServer::new(cfg).expect("server");
+    let csrf = server.csrf_token().expect("csrf").to_owned();
+    let router = server.router();
+
+    let (st_prev, prev): (_, PreviewResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{}/plan/preview", seeded.enrolled.id),
+                8780,
+                &csrf,
+                &PlanPreviewRequestV2 {
+                    prd_id: Some("scale1000".to_owned()),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("plan preview"),
+    )
+    .await;
+    assert_eq!(st_prev, StatusCode::OK);
+
+    let start = std::time::Instant::now();
+    let (st_conf, outcome): (_, PlanOutcomeV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{}/plan/confirm", seeded.enrolled.id),
+                8780,
+                &csrf,
+                &PlanConfirmRequestV2 {
+                    preview_id: prev.preview_id,
+                    confirmed: true,
+                },
+            ))
+            .await
+            .expect("plan confirm"),
+    )
+    .await;
+    let elapsed = start.elapsed();
+
+    assert_eq!(st_conf, StatusCode::OK);
+    assert!(outcome.ok);
+    assert_eq!(outcome.tasks, 1_000);
+    assert_eq!(outcome.promoted_to_drafted.len(), 1_000);
+    assert!(
+        elapsed < Duration::from_millis(1_000),
+        "1000-task batched POST /plan/confirm exceeded 1000ms budget: {elapsed:?}"
+    );
+
+    // Prove single-batch write (all 1,000 tasks persisted with identical batch timestamp)
+    // and byte-identical `replay_from_empty()` SHA-256 snapshot parity!
+    let planned_tasks = store
+        .list_tasks_for_prd(&prd_id)
+        .expect("list 1000 planned tasks");
+    assert_eq!(planned_tasks.len(), 1_000);
+    let batch_ts = planned_tasks[0].created_at;
+    assert!(
+        planned_tasks.iter().all(|t| t.created_at == batch_ts),
+        "all 1,000 planned tasks must share the single batched write timestamp"
+    );
+
+    let live_snap = store.canonical_snapshot().expect("live snapshot");
+    drop(router);
+    drop(server);
+    drop(store);
+    let (_replayed_store, replayed_report) =
+        Store::replay_from_empty(&seeded.state_dir).expect("replay from empty");
+    assert_eq!(
+        live_snap.state_sha256, replayed_report.state_sha256,
+        "1000-task batched HTTP plan must preserve byte-identical replay_from_empty() SHA-256 parity"
+    );
+
+    // Re-running plan confirm must be cleanly idempotent with 0 newly created tasks.
+    let mut cfg2 = ServerConfig::loopback(settings_tmp.path().join("settings2.yaml"));
+    cfg2.allow_writes = true;
+    cfg2.actor = Some(seeded.actor.clone());
+    cfg2.repositories = vec![seeded.enrolled.clone()];
+    cfg2.enable_fs_watcher = false;
+    let server2 = AnvilServer::new(cfg2).expect("server2");
+    let csrf2 = server2.csrf_token().expect("csrf2").to_owned();
+    let router2 = server2.router();
+    let (_, prev2): (_, PreviewResponseV2) = read_json(
+        router2
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{}/plan/preview", seeded.enrolled.id),
+                8780,
+                &csrf2,
+                &PlanPreviewRequestV2 {
+                    prd_id: Some("scale1000".to_owned()),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("plan preview 2"),
+    )
+    .await;
+    let (st_conf2, outcome2): (_, PlanOutcomeV2) = read_json(
+        router2
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{}/plan/confirm", seeded.enrolled.id),
+                8780,
+                &csrf2,
+                &PlanConfirmRequestV2 {
+                    preview_id: prev2.preview_id,
+                    confirmed: true,
+                },
+            ))
+            .await
+            .expect("plan confirm 2"),
+    )
+    .await;
+    assert_eq!(st_conf2, StatusCode::OK);
+    assert!(outcome2.promoted_to_drafted.is_empty());
 }

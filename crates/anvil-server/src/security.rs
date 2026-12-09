@@ -13,19 +13,25 @@ use anvil_protocol::v2::{
     API_V2_VERSION, BundleCreatePreviewRequestV2, ExecutionOperation, ExecutionOptions,
     HarnessBillingModeV2, HarnessCapabilityV2, HarnessIdV2, HarnessesResponseV2, HostLogEntryV2,
     HostLogLevelV2, HostLogSourceV2, LlmProviderNameV2, LlmReasoningEffortV2, PrdActionKind,
-    ScoreJobStatusV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
+    ScoreJobStateV2, ScoreJobStatusV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
 };
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, Request, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use tokio::sync::Semaphore;
 
 use crate::error::{ApiError, ServerError, apply_security_headers, sanitize_message};
 use crate::settings::StoredGlobalSettings;
 
 const MAX_HOST_LOGS: usize = 256;
 const MAX_SCORE_JOBS_PER_REPO: usize = 128;
+const MAX_SCORE_JOB_UPDATES: usize = 256;
+/// Maximum active (`queued` + `running`) background scoring jobs across the controller.
+pub const MAX_ACTIVE_SCORE_JOBS: usize = 8;
+/// Maximum concurrently executing background scoring jobs.
+pub const MAX_CONCURRENT_SCORE_JOBS: usize = 2;
 
 /// Generate a cryptographically random lowercase hex token of `byte_len * 2` characters.
 pub fn generate_hex_token(byte_len: usize) -> Result<String, ServerError> {
@@ -682,38 +688,157 @@ impl HostLogRing {
     }
 }
 
-/// Bounded in-memory score job registry scoped by `repository_id`.
 #[derive(Debug, Default)]
+struct ScoreJobState {
+    jobs_by_repo: HashMap<String, VecDeque<ScoreJobStatusV2>>,
+    seq: u64,
+    updates: VecDeque<(u64, ScoreJobStatusV2)>,
+}
+
+impl ScoreJobState {
+    fn active_count(&self) -> usize {
+        self.jobs_by_repo
+            .values()
+            .flat_map(|q| q.iter())
+            .filter(|j| matches!(j.state, ScoreJobStateV2::Queued | ScoreJobStateV2::Running))
+            .count()
+    }
+
+    fn record_upsert(&mut self, job: ScoreJobStatusV2) {
+        let queue = self
+            .jobs_by_repo
+            .entry(job.repository_id.clone())
+            .or_default();
+        if let Some(existing) = queue.iter_mut().find(|j| j.job_id == job.job_id) {
+            *existing = job.clone();
+        } else {
+            if queue.len() >= MAX_SCORE_JOBS_PER_REPO
+                && let Some(pos) = queue.iter().rposition(|j| {
+                    matches!(
+                        j.state,
+                        ScoreJobStateV2::Succeeded | ScoreJobStateV2::Failed
+                    )
+                })
+            {
+                queue.remove(pos);
+            }
+            queue.push_front(job.clone());
+        }
+        self.seq = self.seq.saturating_add(1);
+        if self.updates.len() >= MAX_SCORE_JOB_UPDATES {
+            self.updates.pop_front();
+        }
+        self.updates.push_back((self.seq, job));
+    }
+}
+
+/// Bounded in-memory score job registry scoped by `repository_id` with SSE update feed
+/// and bounded background execution concurrency (`T005.2`).
+#[derive(Debug)]
 pub struct ScoreJobRegistry {
-    jobs_by_repo: Mutex<HashMap<String, VecDeque<ScoreJobStatusV2>>>,
+    state: Mutex<ScoreJobState>,
+    slots: Arc<Semaphore>,
+}
+
+impl Default for ScoreJobRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ScoreJobRegistry {
-    /// Record or update a score job for `repository_id`.
-    pub fn upsert(&self, job: ScoreJobStatusV2) {
-        let mut guard = self
-            .jobs_by_repo
+    /// Construct a new bounded score job registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(ScoreJobState::default()),
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SCORE_JOBS)),
+        }
+    }
+
+    /// Return the bounded concurrency semaphore governing background score workers.
+    #[must_use]
+    pub fn concurrency_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.slots)
+    }
+
+    /// Return the number of currently active (`queued` + `running`) scoring jobs.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        let guard = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let queue = guard.entry(job.repository_id.clone()).or_default();
-        if let Some(existing) = queue.iter_mut().find(|j| j.job_id == job.job_id) {
-            *existing = job;
-            return;
+        guard.active_count()
+    }
+
+    /// Atomically enqueue a new active score job while enforcing [`MAX_ACTIVE_SCORE_JOBS`].
+    pub fn try_enqueue(&self, job: ScoreJobStatusV2) -> Result<ScoreJobStatusV2, ApiError> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.active_count() >= MAX_ACTIVE_SCORE_JOBS {
+            return Err(ApiError::busy(
+                "busy",
+                "Too many active scoring jobs. Retry shortly.",
+            ));
         }
-        if queue.len() >= MAX_SCORE_JOBS_PER_REPO {
-            queue.pop_back();
-        }
-        queue.push_front(job);
+        guard.record_upsert(job.clone());
+        Ok(job)
+    }
+
+    /// Record or update a score job for `repository_id` and append an SSE update frame.
+    pub fn upsert(&self, job: ScoreJobStatusV2) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.record_upsert(job);
+    }
+
+    /// Return the current monotonic update sequence cursor for SSE subscription bootstrapping.
+    #[must_use]
+    pub fn current_seq(&self) -> u64 {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.seq
+    }
+
+    /// Return `(latest_seq, updates)` strictly after `since_seq`, optionally filtered to one repository.
+    #[must_use]
+    pub fn updates_since(
+        &self,
+        since_seq: u64,
+        filter_repo_id: Option<&str>,
+    ) -> (u64, Vec<ScoreJobStatusV2>) {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = guard
+            .updates
+            .iter()
+            .filter(|(seq, status)| {
+                *seq > since_seq
+                    && filter_repo_id.is_none_or(|want| want == status.repository_id.as_str())
+            })
+            .map(|(_, status)| status.clone())
+            .collect();
+        (guard.seq, matched)
     }
 
     /// List all tracked score jobs for a repository (newest first).
     #[must_use]
     pub fn list(&self, repository_id: &str) -> Vec<ScoreJobStatusV2> {
         let guard = self
-            .jobs_by_repo
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
+            .jobs_by_repo
             .get(repository_id)
             .map(|q| q.iter().cloned().collect())
             .unwrap_or_default()
@@ -723,10 +848,11 @@ impl ScoreJobRegistry {
     #[must_use]
     pub fn get(&self, repository_id: &str, job_id: &str) -> Option<ScoreJobStatusV2> {
         let guard = self
-            .jobs_by_repo
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
+            .jobs_by_repo
             .get(repository_id)
             .and_then(|q| q.iter().find(|j| j.job_id == job_id).cloned())
     }
@@ -737,11 +863,14 @@ impl ScoreJobRegistry {
     #[must_use]
     pub fn list_all(&self, limit: usize) -> (Vec<ScoreJobStatusV2>, bool) {
         let guard = self
-            .jobs_by_repo
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut all: Vec<ScoreJobStatusV2> =
-            guard.values().flat_map(|q| q.iter().cloned()).collect();
+        let mut all: Vec<ScoreJobStatusV2> = guard
+            .jobs_by_repo
+            .values()
+            .flat_map(|q| q.iter().cloned())
+            .collect();
         all.sort_by(|a, b| {
             let a_ts = a
                 .finished_at
@@ -1061,4 +1190,76 @@ pub fn probe_harnesses_from_system(settings: &StoredGlobalSettings) -> Harnesses
     probe_harnesses_with_env(settings, path_var.as_deref(), |name| {
         std::env::var(name).ok()
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn dummy_job(repo_id: &str, job_id: &str, state: ScoreJobStateV2) -> ScoreJobStatusV2 {
+        ScoreJobStatusV2 {
+            api_version: API_V2_VERSION.to_owned(),
+            job_id: job_id.to_owned(),
+            repository_id: repo_id.to_owned(),
+            state,
+            prd_id: Some("default".to_owned()),
+            all_prds: false,
+            task_id: None,
+            rescore: false,
+            use_llm: false,
+            provider: None,
+            model: None,
+            reasoning_effort: None,
+            queued_at: "2026-12-09T00:00:00Z".to_owned(),
+            started_at: None,
+            finished_at: None,
+            scored_count: 0,
+            scored_task_ids: Vec::new(),
+            provider_used: None,
+            expansion_queue: Vec::new(),
+            error_code: None,
+            error_message: None,
+        }
+    }
+
+    #[test]
+    fn score_job_registry_enforces_active_cap_and_filtered_update_feed() {
+        let reg = ScoreJobRegistry::new();
+        assert_eq!(reg.current_seq(), 0);
+        for idx in 0..MAX_ACTIVE_SCORE_JOBS {
+            let repo = if idx % 2 == 0 { "repo-a" } else { "repo-b" };
+            reg.try_enqueue(dummy_job(
+                repo,
+                &format!("{idx:032x}"),
+                ScoreJobStateV2::Queued,
+            ))
+            .expect("enqueue within cap");
+        }
+        assert_eq!(reg.active_count(), MAX_ACTIVE_SCORE_JOBS);
+        let overflow = reg
+            .try_enqueue(dummy_job(
+                "repo-a",
+                &format!("{:032x}", 999),
+                ScoreJobStateV2::Queued,
+            ))
+            .expect_err("9th active job must return busy");
+        assert_eq!(overflow.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(overflow.code, "busy");
+
+        // Completing one active job frees capacity and emits an update at seq > cursor.
+        let cursor = reg.current_seq();
+        reg.upsert(dummy_job(
+            "repo-a",
+            &format!("{:032x}", 0),
+            ScoreJobStateV2::Succeeded,
+        ));
+        assert_eq!(reg.active_count(), MAX_ACTIVE_SCORE_JOBS - 1);
+        let (next_seq_a, updates_a) = reg.updates_since(cursor, Some("repo-a"));
+        assert!(next_seq_a > cursor);
+        assert_eq!(updates_a.len(), 1);
+        assert_eq!(updates_a[0].state, ScoreJobStateV2::Succeeded);
+        let (_, updates_b) = reg.updates_since(cursor, Some("repo-b"));
+        assert!(updates_b.is_empty());
+    }
 }
