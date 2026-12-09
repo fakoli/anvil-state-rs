@@ -228,6 +228,21 @@ impl SecurityPolicy {
 
     /// Enforce Host, Origin, Sec-Fetch-Site, write-enablement, and CSRF checks.
     pub fn check_request(&self, method: &Method, headers: &HeaderMap) -> Result<(), ApiError> {
+        self.check_request_for_path(method, "/api/v2/", headers)
+    }
+
+    /// Enforce Host, Origin, Sec-Fetch-Site, write-enablement, and path-aware CSRF checks.
+    ///
+    /// For local `/api/v2/*` mutations, `X-Anvil-CSRF` must match this server's session token in
+    /// constant time. For gateway-proxied `/hosts/*` mutations, this server still enforces exact
+    /// local `Host`, `Origin`, `Sec-Fetch-Site`, and `allow_writes`, plus a single visible-ASCII
+    /// `X-Anvil-CSRF` header that is forwarded to the target remote host for constant-time check.
+    pub fn check_request_for_path(
+        &self,
+        method: &Method,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> Result<(), ApiError> {
         // 1. Single valid Host header.
         let hosts: Vec<_> = headers.get_all(header::HOST).iter().collect();
         if hosts.len() != 1 {
@@ -287,7 +302,7 @@ impl SecurityPolicy {
             None
         };
 
-        // 4. Mutating HTTP methods require write mode, matching Origin, and exact CSRF header.
+        // 4. Mutating HTTP methods require write mode, matching Origin, and CSRF header.
         let is_safe_method = *method == Method::GET || *method == Method::HEAD;
         if !is_safe_method {
             let Some(origin_auth) = parsed_origin_authority else {
@@ -308,25 +323,30 @@ impl SecurityPolicy {
                     "Server is running in read-only mode; mutations are disabled.",
                 ));
             }
-            let Some(expected_csrf) = self.csrf_token.as_deref() else {
-                return Err(ApiError::forbidden(
-                    "read_only_session",
-                    "CSRF protection token is unavailable in read-only mode.",
-                ));
-            };
-            let csrf_headers: Vec<_> = headers.get_all("x-anvil-csrf").iter().collect();
-            if csrf_headers.len() != 1 {
-                return Err(ApiError::forbidden(
-                    "invalid_csrf_token",
-                    "Missing or duplicate X-Anvil-CSRF header.",
-                ));
-            }
-            let provided = csrf_headers[0].as_bytes();
-            if !constant_time_eq(provided, expected_csrf.as_bytes()) {
-                return Err(ApiError::forbidden(
-                    "invalid_csrf_token",
-                    "Invalid X-Anvil-CSRF header.",
-                ));
+            let is_proxy_path = path == "/hosts" || path.starts_with("/hosts/");
+            if is_proxy_path {
+                let _ = crate::proxy::validate_forwarded_csrf_header(headers)?;
+            } else {
+                let Some(expected_csrf) = self.csrf_token.as_deref() else {
+                    return Err(ApiError::forbidden(
+                        "read_only_session",
+                        "CSRF protection token is unavailable in read-only mode.",
+                    ));
+                };
+                let csrf_headers: Vec<_> = headers.get_all("x-anvil-csrf").iter().collect();
+                if csrf_headers.len() != 1 {
+                    return Err(ApiError::forbidden(
+                        "invalid_csrf_token",
+                        "Missing or duplicate X-Anvil-CSRF header.",
+                    ));
+                }
+                let provided = csrf_headers[0].as_bytes();
+                if !constant_time_eq(provided, expected_csrf.as_bytes()) {
+                    return Err(ApiError::forbidden(
+                        "invalid_csrf_token",
+                        "Invalid X-Anvil-CSRF header.",
+                    ));
+                }
             }
         }
 
@@ -340,11 +360,14 @@ pub async fn security_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    if let Err(api_err) = policy.check_request(req.method(), req.headers()) {
+    let path = req.uri().path().to_owned();
+    if let Err(api_err) = policy.check_request_for_path(req.method(), &path, req.headers()) {
         return api_err.into_response();
     }
-    let path = req.uri().path();
-    let is_api_path = path == "/api" || path.starts_with("/api/");
+    let is_api_path = path == "/api"
+        || path.starts_with("/api/")
+        || path == "/hosts"
+        || path.starts_with("/hosts/");
     let mut resp = next.run(req).await;
     let status = resp.status();
     if is_api_path || !resp.headers().contains_key(header::CONTENT_SECURITY_POLICY) {

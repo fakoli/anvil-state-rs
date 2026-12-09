@@ -40,8 +40,12 @@ pub fn embedded_asset_paths() -> Vec<String> {
 pub async fn serve_embedded_web(method: Method, uri: Uri, headers: HeaderMap) -> Response {
     let raw_path = uri.path();
 
-    // Never shadow API routes with SPA HTML fallback.
-    if raw_path == "/api" || raw_path.starts_with("/api/") {
+    // Never shadow API or multi-host proxy routes with SPA HTML fallback.
+    if raw_path == "/api"
+        || raw_path.starts_with("/api/")
+        || raw_path == "/hosts"
+        || raw_path.starts_with("/hosts/")
+    {
         return ApiError::not_found("not_found", "API endpoint not found.").into_response();
     }
 

@@ -259,7 +259,7 @@ fn is_bidi_control(c: char) -> bool {
     )
 }
 
-fn validate_workspace_label(raw: &str) -> Result<String, ApiError> {
+pub(crate) fn validate_workspace_label(raw: &str) -> Result<String, ApiError> {
     reject_secret_or_control(raw, "label")?;
     if raw.chars().any(is_bidi_control) {
         return Err(ApiError::bad_request(
@@ -278,97 +278,11 @@ fn validate_workspace_label(raw: &str) -> Result<String, ApiError> {
 }
 
 fn validate_remote_host_id(raw: &str) -> Result<(), ApiError> {
-    reject_secret_or_control(raw, "remote_host.id")?;
-    let valid = !raw.is_empty()
-        && raw.len() <= 64
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
-    if !valid {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "remote_host.id must be 1..=64 ASCII [A-Za-z0-9._-] characters.",
-        ));
-    }
-    Ok(())
+    crate::proxy::validate_remote_host_id(raw)
 }
 
 fn validate_remote_host_url(raw: &str) -> Result<(), ApiError> {
-    reject_secret_or_control(raw, "remote_host.url")?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_whitespace) {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "remote_host.url must be a compact URL (1..=512 chars) without whitespace.",
-        ));
-    }
-    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "remote_host.url must use https:// or loopback http://127.0.0.1.",
-        ));
-    };
-    if rest.contains('?') || rest.contains('#') {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "remote_host.url cannot contain query parameters or fragments.",
-        ));
-    }
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "remote_host.url contains an invalid or credentialed authority.",
-        ));
-    }
-    let host = match authority.rsplit_once(':') {
-        Some((h, port_str)) => {
-            if h.is_empty() || h.contains(':') {
-                return Err(ApiError::bad_request(
-                    "invalid_request",
-                    "remote_host.url contains a malformed host.",
-                ));
-            }
-            let port = port_str.parse::<u16>().map_err(|_| {
-                ApiError::bad_request(
-                    "invalid_request",
-                    "remote_host.url contains an invalid port.",
-                )
-            })?;
-            if port == 0 {
-                return Err(ApiError::bad_request(
-                    "invalid_request",
-                    "remote_host.url port cannot be 0.",
-                ));
-            }
-            h
-        }
-        None => authority,
-    };
-    let valid_host = !host.is_empty()
-        && host.len() <= 253
-        && !host.starts_with('.')
-        && !host.ends_with('.')
-        && !host.contains("..")
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
-    if !valid_host {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "remote_host.url contains an invalid hostname.",
-        ));
-    }
-    if !is_https && host != "127.0.0.1" {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "Non-HTTPS remote_host.url is permitted only for 127.0.0.1.",
-        ));
-    }
+    let _ = crate::proxy::validate_remote_host_url(raw)?;
     Ok(())
 }
 

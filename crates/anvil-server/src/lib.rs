@@ -4,6 +4,7 @@
 
 pub mod assets;
 pub mod error;
+pub mod proxy;
 pub mod read_pool;
 pub mod routes;
 pub mod security;
@@ -28,6 +29,10 @@ use tokio::sync::{Semaphore, broadcast, watch};
 
 pub use assets::{WEB_UI_CSP_HEADER, WebAssets, embedded_asset_paths};
 pub use error::{API_CSP_HEADER, ApiError, ServerError};
+pub use proxy::{
+    MAX_PROXY_RESPONSE_BYTES, ParsedUpstreamOrigin, ProxyClient, UpstreamScheme,
+    validate_remote_host_id, validate_remote_host_url,
+};
 use read_pool::ReadOnlyPool;
 use routes::{AppState, build_api_v2_router};
 use security::{HostLogRing, PreviewStore, ScoreJobRegistry, SecurityPolicy};
@@ -38,16 +43,16 @@ pub use sse::{
     MIN_WATCHER_DEBOUNCE_MS,
 };
 pub use workspaces::{
-    CatalogRemoteHostEntry, CatalogWorkspaceEntry, MAX_MERGED_WORKSPACES, ManagedRepository,
-    SERVE_CATALOG_FILENAME, SERVE_CATALOG_SCHEMA_V1, SERVE_CATALOG_SCHEMA_V2, ServeCatalogFile,
-    WorkspaceRegistry,
+    CatalogRemoteHostEntry, CatalogWorkspaceEntry, MAX_MERGED_WORKSPACES, MAX_REMOTE_HOSTS,
+    ManagedRepository, SERVE_CATALOG_FILENAME, SERVE_CATALOG_SCHEMA_V1, SERVE_CATALOG_SCHEMA_V2,
+    ServeCatalogFile, WorkspaceRegistry,
 };
 use writer::WriteActorHandle;
 
 /// Default strict IPv4 loopback bind host (`127.0.0.1`, never `localhost`).
 pub const DEFAULT_LOOPBACK_HOST: &str = "127.0.0.1";
 /// Default loopback TCP port for `anvil-rs serve` / `anvil-rs web`.
-pub const DEFAULT_LOOPBACK_PORT: u16 = 8741;
+pub const DEFAULT_LOOPBACK_PORT: u16 = 8780;
 /// Default maximum HTTP request body size (`1 MiB`).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1_048_576;
 /// Default maximum concurrent SSE connections.
@@ -159,6 +164,10 @@ pub struct ServerConfig {
     pub repositories: Vec<EnrolledRepository>,
     /// Configured read-only remote host summaries.
     pub remote_hosts: Vec<RemoteHostSummaryV2>,
+    /// Configured gateway reverse-proxy remote host targets (`id`, `label`, strict origin `url`).
+    pub proxy_hosts: Vec<CatalogRemoteHostEntry>,
+    /// Maximum buffered upstream JSON proxy response body size in bytes.
+    pub max_proxy_response_bytes: usize,
     /// Enable mutating API v2 endpoints (fail-closed `false` by default).
     pub allow_writes: bool,
     /// Actor recorded on server-initiated mutations (required when `allow_writes == true`).
@@ -204,6 +213,8 @@ impl ServerConfig {
             },
             repositories: Vec::new(),
             remote_hosts: Vec::new(),
+            proxy_hosts: Vec::new(),
+            max_proxy_response_bytes: MAX_PROXY_RESPONSE_BYTES,
             allow_writes: false,
             actor: None,
             allowed_https_origins: Vec::new(),
@@ -288,6 +299,30 @@ impl ServerConfig {
                 "enrolled repositories cannot exceed {MAX_MERGED_WORKSPACES}"
             )));
         }
+        if self.max_proxy_response_bytes == 0 {
+            return Err(ServerError::InvalidConfig(
+                "max_proxy_response_bytes must be >= 1".to_owned(),
+            ));
+        }
+        if self.proxy_hosts.len() > MAX_REMOTE_HOSTS {
+            return Err(ServerError::InvalidConfig(format!(
+                "proxy_hosts cannot exceed {MAX_REMOTE_HOSTS} entries"
+            )));
+        }
+        let mut seen_proxy_ids = HashSet::with_capacity(self.proxy_hosts.len());
+        for host in &self.proxy_hosts {
+            validate_remote_host_id(&host.id).map_err(|e| ServerError::InvalidConfig(e.message))?;
+            if !seen_proxy_ids.insert(host.id.as_str()) {
+                return Err(ServerError::InvalidConfig(format!(
+                    "duplicate proxy_hosts id {:?}",
+                    host.id
+                )));
+            }
+            let _ = workspaces::validate_workspace_label(&host.label)
+                .map_err(|e| ServerError::InvalidConfig(e.message))?;
+            let _ = validate_remote_host_url(&host.url)
+                .map_err(|e| ServerError::InvalidConfig(e.message))?;
+        }
         if let Some(ref catalog_path) = self.catalog_path {
             settings::ensure_no_symlink_target(catalog_path)
                 .map_err(|e| ServerError::InvalidConfig(e.message))?;
@@ -355,11 +390,15 @@ impl AnvilServer {
         ));
         let read_pool = Arc::new(ReadOnlyPool::new(config.read_pool_size));
         let sse_permits = Arc::new(Semaphore::new(config.max_sse_connections));
+        let proxy_client =
+            Arc::new(ProxyClient::new().with_max_response_bytes(config.max_proxy_response_bytes));
 
         let state = Arc::new(AppState {
             machine: config.machine,
             workspaces,
             remote_hosts: config.remote_hosts,
+            proxy_hosts: config.proxy_hosts,
+            proxy_client,
             actor: config.actor,
             settings_path: config.settings_path,
             max_body_bytes: config.max_body_bytes,
@@ -494,14 +533,14 @@ mod tests {
             Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         );
         assert_eq!(
-            parse_loopback_bind_addr("  127.0.0.1  ", 8741).ok(),
-            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 8741)))
+            parse_loopback_bind_addr("  127.0.0.1  ", DEFAULT_LOOPBACK_PORT).ok(),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 8780)))
         );
 
         for bad_ip in ["0.0.0.0", "127.0.0.2", "192.168.1.5", "::1", "::"] {
             assert!(
                 matches!(
-                    parse_loopback_bind_addr(bad_ip, 8741),
+                    parse_loopback_bind_addr(bad_ip, DEFAULT_LOOPBACK_PORT),
                     Err(ServerError::NonLoopbackBind(_))
                 ),
                 "expected NonLoopbackBind for {bad_ip:?}"
@@ -516,7 +555,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    parse_loopback_bind_addr(bad_host, 8741),
+                    parse_loopback_bind_addr(bad_host, DEFAULT_LOOPBACK_PORT),
                     Err(ServerError::NonLoopbackHost(_))
                 ),
                 "expected NonLoopbackHost for {bad_host:?}"
