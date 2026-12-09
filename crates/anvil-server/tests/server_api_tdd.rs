@@ -4095,3 +4095,1284 @@ async fn security_hardening_settings_bounds_redaction_symlinks_and_config_valida
         );
     }
 }
+
+const SECONDARY_WIRE_PRD_MD: &str = r#"# Project: Auth V2 Campaign
+
+## Summary
+
+Deliver multi-PRD wire parity for the workbench SPA.
+
+## Goals
+
+- Align PRD refs, dependency refs, features, closures, review blockers, and bundle counts.
+
+## Requirements
+
+- R001: Emit canonical SPA wire projections for non-default PRDs.
+- R002: Surface structured bundle counts and coordinator state.
+
+## Features
+
+### F001: Wire Identity
+
+Align task and PRD references across snapshots.
+
+**Requirements:** R001
+
+### F002: Bundle Telemetry
+
+Surface structured bundle plans for BundlesLens.
+
+**Requirements:** R002
+
+## Tasks
+
+### T001: Align task refs
+
+**Feature:** F001
+**Priority:** critical
+**Type:** feature
+**Likely files:** crates/anvil-server/src/snapshot.rs
+
+Emit ref and prd_ref fields.
+
+**Acceptance criteria:**
+
+- Task ref matches prd_id and local_id.
+
+**Verification:**
+
+- `cargo test -p anvil-server`
+
+### T002: Emit dependency refs
+
+**Feature:** F002
+**Priority:** high
+**Type:** feature
+**Dependencies:** T001
+**Likely files:** crates/anvil-server/src/snapshot.rs
+
+Emit structured dependency_refs.
+
+**Acceptance criteria:**
+
+- DAG edges resolve cross-PRD and intra-PRD refs.
+
+**Verification:**
+
+- `cargo test -p anvil-server`
+
+### T003: Expose bundle counts
+
+**Feature:** F002
+**Priority:** medium
+**Type:** feature
+**Likely files:** crates/anvil-server/src/snapshot.rs
+
+Emit bundle counts and structured coordinator objects.
+
+**Acceptance criteria:**
+
+- BundlesLens renders counts and Claim Bundle button accurately.
+
+**Verification:**
+
+- `cargo test -p anvil-server`
+
+### T004: Legacy duplicate cleanup
+
+**Feature:** F001
+**Priority:** low
+**Type:** feature
+**Likely files:** crates/anvil-server/src/writer.rs
+
+Duplicate placeholder task closed for wire testing.
+
+**Acceptance criteria:**
+
+- Closure metadata appears in task.closure and workflow.closures.
+
+**Verification:**
+
+- `cargo test -p anvil-server`
+"#;
+
+#[tokio::test]
+async fn multi_prd_snapshot_dag_features_closures_review_blockers_and_bundles_wire_parity() {
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).expect("open store");
+    let now = Timestamp::now();
+
+    // Persist managed PRD markdown for both default and auth-v2 so feature extraction runs end-to-end.
+    let prds_dir = h.state_dir.join("prds");
+    std::fs::create_dir_all(&prds_dir).expect("mkdir prds");
+    std::fs::write(prds_dir.join("PRD-default.md"), SAMPLE_PRD_MD).expect("write default prd");
+    std::fs::write(prds_dir.join("PRD-auth-v2.md"), SECONDARY_WIRE_PRD_MD)
+        .expect("write auth-v2 prd");
+
+    // Sync & approve secondary PRD `PRD-auth-v2`.
+    let auth_pid = PrdId::new("PRD-auth-v2").expect("auth pid");
+    let parsed_auth = parse_prd(SECONDARY_WIRE_PRD_MD).expect("parse auth prd");
+    store
+        .sync_prd_bytes(
+            auth_pid.clone(),
+            SECONDARY_WIRE_PRD_MD.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_auth),
+            h.actor.clone(),
+            now,
+        )
+        .expect("sync auth-v2");
+    store
+        .transition_prd(
+            &auth_pid,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            h.actor.clone(),
+            now,
+        )
+        .expect("review auth-v2");
+    let authority = anvil_core::ApprovalAuthority::human_confirmed(h.actor.clone());
+    store
+        .transition_prd(
+            &auth_pid,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            h.actor.clone(),
+            now,
+        )
+        .expect("approve auth-v2");
+
+    // Create secondary PRD tasks with intra-PRD (`auth-v2:T001`) and cross-PRD (`T001`) deps.
+    let vc = VerificationContract {
+        required_commands: vec!["cargo test -p anvil-server".to_owned()],
+        ..VerificationContract::default()
+    };
+    let specs: &[(&str, &str, Vec<&str>)] = &[
+        ("auth-v2:T001", "Align task refs", vec![]),
+        ("auth-v2:T002", "Emit dependency refs", vec!["auth-v2:T001"]),
+        ("auth-v2:T003", "Expose bundle counts", vec![]),
+        (
+            "auth-v2:T004",
+            "Legacy duplicate cleanup",
+            vec!["T001", "auth-v2:T001"],
+        ),
+    ];
+    for (tid_s, title, deps) in specs {
+        let tid = TaskId::new((*tid_s).to_owned()).expect("tid");
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: tid.clone(),
+                    prd_id: auth_pid.clone(),
+                    title: (*title).to_owned(),
+                    acceptance_criteria: vec!["Wire contract matches SPA".to_owned()],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: deps
+                        .iter()
+                        .map(|d| TaskId::new((*d).to_owned()).expect("dep"))
+                        .collect(),
+                    verification_contract: vc.clone(),
+                },
+                h.actor.clone(),
+                now,
+            )
+            .expect("create auth task");
+        store
+            .transition_task(&tid, TaskStatus::Reviewed, None, h.actor.clone(), now)
+            .expect("review auth task");
+        store
+            .transition_task(&tid, TaskStatus::Ready, None, h.actor.clone(), now)
+            .expect("ready auth task");
+    }
+
+    // Move `default:T001` to `needs_review` WITH evidence (not bundle-owned -> no review blocker).
+    let t1_id = TaskId::new("T001").expect("T001");
+    store
+        .transition_task(&t1_id, TaskStatus::Reviewed, None, h.actor.clone(), now)
+        .expect("review T001");
+    store
+        .transition_task(&t1_id, TaskStatus::Ready, None, h.actor.clone(), now)
+        .expect("ready T001");
+    let t1_claim = anvil_core::ClaimId::new("CLM-WIRE-T1").expect("cid");
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: t1_id.clone(),
+            claim_id: t1_claim.clone(),
+            holder: h.actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 14_400,
+            identity: ClaimIdentity::default(),
+            now,
+        })
+        .expect("claim T001");
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: t1_claim.clone(),
+            task_id: t1_id.clone(),
+            actor: h.actor.clone(),
+            expected_generation: None,
+            session_id: None,
+            phase: "implementation".to_owned(),
+            summary: "Implemented T001".to_owned(),
+            files_touched: Vec::new(),
+            now,
+        })
+        .expect("progress T001");
+    store
+        .submit_evidence(
+            &t1_id,
+            &t1_claim,
+            EvidenceBundle {
+                command_proofs: vec![CommandProof {
+                    id: ProofId::new("PRF-WIRE-T1").expect("prf"),
+                    command: "cargo test -p anvil-server".to_owned(),
+                    exit_code: 0,
+                    stdout_sha256: sha256_hex(b"ok"),
+                    stderr_sha256: sha256_hex(b""),
+                    duration_ms: 4,
+                    recorded_at: now,
+                    working_dir_rel: None,
+                }],
+                diff_proofs: Vec::new(),
+                assertion_proofs: Vec::new(),
+            },
+            h.actor.clone(),
+            now,
+        )
+        .expect("submit T001");
+
+    let server = h.build_server(true);
+    let router = server.router();
+    let csrf = server.csrf_token().expect("csrf").to_owned();
+
+    // Close `default:T002` with WontDo and `auth-v2:T004` as Duplicate of `auth-v2:T001` via API v2.
+    let (_, snap_pre): (_, RepositorySnapshotResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{}/snapshot",
+                h.repo_id
+            )))
+            .await
+            .expect("snap pre"),
+    )
+    .await;
+    let t2_ver = snap_pre.workflow["versions"]["default:T002"]
+        .as_str()
+        .expect("default:T002 ver")
+        .to_owned();
+    let (_, p_t2): (_, PreviewResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!(
+                    "/api/v2/repositories/{}/tasks/default/T002/preview",
+                    h.repo_id
+                ),
+                &csrf,
+                &TaskActionPreviewRequestV2 {
+                    action: TaskActionKind::Close,
+                    task_version: t2_ver,
+                    snapshot_digest: snap_pre
+                        .snapshot
+                        .get("snapshot_digest")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                },
+            ))
+            .await
+            .expect("prev close T002"),
+    )
+    .await;
+    let (st_c2, _): (_, ConfirmTaskActionOutcomeV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!(
+                    "/api/v2/repositories/{}/tasks/default/T002/confirm",
+                    h.repo_id
+                ),
+                &csrf,
+                &ActionConfirmation {
+                    preview_id: p_t2.preview_id,
+                    confirmed: true,
+                    reason: Some("Replaced by auth-v2".to_owned()),
+                    resolution: Some(CloseResolution::WontDo),
+                    duplicate_of: None,
+                },
+            ))
+            .await
+            .expect("confirm close T002"),
+    )
+    .await;
+    assert_eq!(st_c2, StatusCode::OK);
+
+    let (_, snap_mid): (_, RepositorySnapshotResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{}/snapshot",
+                h.repo_id
+            )))
+            .await
+            .expect("snap mid"),
+    )
+    .await;
+    let t4_ver = snap_mid.workflow["versions"]["auth-v2:T004"]
+        .as_str()
+        .expect("auth-v2:T004 ver")
+        .to_owned();
+    let (_, p_t4): (_, PreviewResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!(
+                    "/api/v2/repositories/{}/tasks/auth-v2/T004/preview",
+                    h.repo_id
+                ),
+                &csrf,
+                &TaskActionPreviewRequestV2 {
+                    action: TaskActionKind::Close,
+                    task_version: t4_ver,
+                    snapshot_digest: None,
+                },
+            ))
+            .await
+            .expect("prev close auth T004"),
+    )
+    .await;
+    let (st_c4, _): (_, ConfirmTaskActionOutcomeV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!(
+                    "/api/v2/repositories/{}/tasks/auth-v2/T004/confirm",
+                    h.repo_id
+                ),
+                &csrf,
+                &ActionConfirmation {
+                    preview_id: p_t4.preview_id,
+                    confirmed: true,
+                    reason: Some("Duplicate of align task refs".to_owned()),
+                    resolution: Some(CloseResolution::Duplicate),
+                    duplicate_of: Some("auth-v2:T001".to_owned()),
+                },
+            ))
+            .await
+            .expect("confirm close auth T004"),
+    )
+    .await;
+    assert_eq!(st_c4, StatusCode::OK);
+
+    // Create & claim active bundle `B-WIRE-1` (members: T001, T002), advance auth-v2:T001 to needs_review.
+    for (bid, task_ids) in [
+        ("B-WIRE-1", vec!["T001".to_owned(), "T002".to_owned()]),
+        ("B-WIRE-2", vec!["T003".to_owned()]),
+    ] {
+        let (st_bp, bp): (_, PreviewResponseV2) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req(
+                    &format!("/api/v2/repositories/{}/bundles/create/preview", h.repo_id),
+                    &csrf,
+                    &BundleCreatePreviewRequestV2 {
+                        bundle_id: bid.to_owned(),
+                        prd_id: "auth-v2".to_owned(),
+                        task_ids,
+                        coordinator: None,
+                        required_angles: Vec::new(),
+                        max_reviews: 3,
+                        max_rereviews: 1,
+                        max_tasks: 12,
+                        max_serial_stages: 6,
+                    },
+                ))
+                .await
+                .expect("bundle create prev"),
+        )
+        .await;
+        assert_eq!(st_bp, StatusCode::OK);
+        let (st_bc, _): (_, BundleCreateOutcomeV2) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req(
+                    &format!("/api/v2/repositories/{}/bundles/create/confirm", h.repo_id),
+                    &csrf,
+                    &BundleCreateConfirmRequestV2 {
+                        preview_id: bp.preview_id,
+                        confirmed: true,
+                    },
+                ))
+                .await
+                .expect("bundle create conf"),
+        )
+        .await;
+        assert_eq!(st_bc, StatusCode::OK);
+    }
+    let (_, bclm_prev): (_, PreviewResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!(
+                    "/api/v2/repositories/{}/bundles/B-WIRE-1/claim/preview",
+                    h.repo_id
+                ),
+                &csrf,
+                &BundleClaimPreviewRequestV2::default(),
+            ))
+            .await
+            .expect("bundle claim prev"),
+    )
+    .await;
+    let (st_bclm, _): (_, BundleClaimOutcomeV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!(
+                    "/api/v2/repositories/{}/bundles/B-WIRE-1/claim/confirm",
+                    h.repo_id
+                ),
+                &csrf,
+                &BundleClaimConfirmRequestV2 {
+                    preview_id: bclm_prev.preview_id,
+                    confirmed: true,
+                },
+            ))
+            .await
+            .expect("bundle claim conf"),
+    )
+    .await;
+    assert_eq!(st_bclm, StatusCode::OK);
+
+    // Move bundle member `auth-v2:T001` into `needs_review` so it triggers `workflow.review_blockers`.
+    let auth_t1 = TaskId::new("auth-v2:T001").expect("auth T001");
+    let auth_t1_claim = store
+        .get_task(&auth_t1)
+        .expect("get auth T001")
+        .active_claim_id
+        .expect("bundle member claim");
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: auth_t1_claim.clone(),
+            task_id: auth_t1.clone(),
+            actor: h.actor.clone(),
+            expected_generation: None,
+            session_id: None,
+            phase: "implementation".to_owned(),
+            summary: "Completed auth T001".to_owned(),
+            files_touched: Vec::new(),
+            now,
+        })
+        .expect("progress auth T001");
+    store
+        .submit_evidence(
+            &auth_t1,
+            &auth_t1_claim,
+            EvidenceBundle {
+                command_proofs: vec![CommandProof {
+                    id: ProofId::new("PRF-WIRE-A1").expect("prf"),
+                    command: "cargo test -p anvil-server".to_owned(),
+                    exit_code: 0,
+                    stdout_sha256: sha256_hex(b"ok"),
+                    stderr_sha256: sha256_hex(b""),
+                    duration_ms: 4,
+                    recorded_at: now,
+                    working_dir_rel: None,
+                }],
+                diff_proofs: Vec::new(),
+                assertion_proofs: Vec::new(),
+            },
+            h.actor.clone(),
+            now,
+        )
+        .expect("submit auth T001");
+
+    // 1. Assert full multi-PRD snapshot wire parity.
+    let (status, snap): (_, RepositorySnapshotResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{}/snapshot",
+                h.repo_id
+            )))
+            .await
+            .expect("snapshot"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 1a. snapshot.snapshot_digest matches snapshot.digest and is 64 lowercase hex chars.
+    let snap_digest = snap
+        .snapshot
+        .get("snapshot_digest")
+        .and_then(Value::as_str)
+        .expect("snapshot.snapshot_digest must be present");
+    assert_eq!(snap_digest.len(), 64);
+    assert!(
+        snap_digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert_eq!(
+        snap.snapshot.get("digest").and_then(Value::as_str),
+        Some(snap_digest)
+    );
+
+    // 1b. payload.prds emit aligned `prd_id` and `ref.prd_id` slugs for default and non-default PRDs.
+    let payload = snap.snapshot["payload"].as_object().expect("payload obj");
+    let prds = payload["prds"].as_array().expect("payload.prds");
+    let prd_slugs: Vec<&str> = prds
+        .iter()
+        .map(|p| {
+            let pid = p["prd_id"].as_str().expect("prd.prd_id");
+            assert_eq!(p["ref"]["prd_id"].as_str(), Some(pid));
+            pid
+        })
+        .collect();
+    assert!(prd_slugs.contains(&"default"));
+    assert!(prd_slugs.contains(&"auth-v2"));
+
+    // 1c. payload.features populated with ref, prd_ref, local_id, title, status across PRDs.
+    let features = payload["features"]
+        .as_array()
+        .expect("payload.features array");
+    let has_feature = |prd: &str, fid: &str| {
+        features.iter().any(|f| {
+            f["prd_ref"]["prd_id"].as_str() == Some(prd)
+                && f["ref"]["prd_id"].as_str() == Some(prd)
+                && f["ref"]["feature_id"].as_str() == Some(fid)
+                && f["local_id"].as_str() == Some(fid)
+                && f["title"].as_str().is_some_and(|t| !t.is_empty())
+                && f["status"].as_str().is_some_and(|s| !s.is_empty())
+        })
+    };
+    assert!(
+        has_feature("default", "F001"),
+        "missing default:F001 feature"
+    );
+    assert!(
+        has_feature("auth-v2", "F001"),
+        "missing auth-v2:F001 feature"
+    );
+    assert!(
+        has_feature("auth-v2", "F002"),
+        "missing auth-v2:F002 feature"
+    );
+
+    // 1d. payload.tasks emit ref, prd_ref, feature_ref, dependency_refs, priority, closure.
+    let tasks = payload["tasks"].as_array().expect("payload.tasks");
+    let find_task = |prd: &str, local: &str| {
+        tasks
+            .iter()
+            .find(|t| {
+                t["ref"]["prd_id"].as_str() == Some(prd)
+                    && t["ref"]["task_id"].as_str() == Some(local)
+            })
+            .unwrap_or_else(|| panic!("missing task {prd}:{local}"))
+    };
+    let auth_t1_json = find_task("auth-v2", "T001");
+    assert_eq!(auth_t1_json["prd_ref"]["prd_id"].as_str(), Some("auth-v2"));
+    assert_eq!(auth_t1_json["prd_id"].as_str(), Some("auth-v2"));
+    assert_eq!(auth_t1_json["local_id"].as_str(), Some("T001"));
+    assert_eq!(
+        auth_t1_json["feature_ref"],
+        serde_json::json!({"prd_id": "auth-v2", "feature_id": "F001"})
+    );
+    assert_eq!(auth_t1_json["priority"].as_str(), Some("critical"));
+    assert_eq!(auth_t1_json["dependency_refs"], serde_json::json!([]));
+
+    let auth_t2_json = find_task("auth-v2", "T002");
+    assert_eq!(
+        auth_t2_json["feature_ref"],
+        serde_json::json!({"prd_id": "auth-v2", "feature_id": "F002"})
+    );
+    assert_eq!(
+        auth_t2_json["dependency_refs"],
+        serde_json::json!([{"prd_id": "auth-v2", "task_id": "T001"}])
+    );
+
+    let auth_t4_json = find_task("auth-v2", "T004");
+    assert_eq!(
+        auth_t4_json["dependency_refs"],
+        serde_json::json!([
+            {"prd_id": "default", "task_id": "T001"},
+            {"prd_id": "auth-v2", "task_id": "T001"}
+        ])
+    );
+
+    // 1e. workflow.actions columns strictly use canonical 6-column KanbanColumnId values.
+    let valid_columns = [
+        "backlog",
+        "ready",
+        "active",
+        "needs_review",
+        "blocked",
+        "closed",
+    ];
+    let actions_map = snap.workflow["actions"]
+        .as_object()
+        .expect("workflow.actions");
+    assert!(actions_map.contains_key("default:T001"));
+    assert!(actions_map.contains_key("auth-v2:T001"));
+    assert!(actions_map.contains_key("auth-v2:T003"));
+    for (task_key, acts) in actions_map {
+        for act in acts.as_array().expect("actions array") {
+            let col = act["column"].as_str().expect("action.column");
+            assert!(
+                valid_columns.contains(&col),
+                "task {task_key} emitted non-canonical Kanban column '{col}' for action {:?}",
+                act["id"]
+            );
+        }
+    }
+
+    // 1f. workflow.review_blockers flags bundle-owned needs_review task, omits non-bundle task with evidence.
+    let blockers = snap.workflow["review_blockers"]
+        .as_object()
+        .expect("workflow.review_blockers");
+    let auth_t1_blocker = blockers
+        .get("auth-v2:T001")
+        .and_then(Value::as_str)
+        .expect("bundle-owned needs_review task must appear in workflow.review_blockers");
+    assert!(
+        auth_t1_blocker.contains("B-WIRE-1"),
+        "expected bundle ID in review blocker, got: {auth_t1_blocker}"
+    );
+    assert!(
+        !blockers.contains_key("default:T001"),
+        "non-bundle needs_review task with evidence must not be review-blocked"
+    );
+
+    // 1g. workflow.closures and task.closure populated with canonical resolution and duplicate_of refs.
+    let closures = snap.workflow["closures"]
+        .as_object()
+        .expect("workflow.closures");
+    let def_t2_closure = closures
+        .get("default:T002")
+        .and_then(Value::as_object)
+        .expect("default:T002 closure");
+    assert_eq!(def_t2_closure["resolution"].as_str(), Some("wont_do"));
+    assert_eq!(
+        def_t2_closure["reason"].as_str(),
+        Some("Replaced by auth-v2")
+    );
+    assert_eq!(
+        find_task("default", "T002")["closure"]["resolution"].as_str(),
+        Some("wont_do")
+    );
+
+    let auth_t4_closure = closures
+        .get("auth-v2:T004")
+        .and_then(Value::as_object)
+        .expect("auth-v2:T004 closure");
+    assert_eq!(auth_t4_closure["resolution"].as_str(), Some("duplicate"));
+    assert_eq!(
+        auth_t4_closure["duplicate_of"],
+        serde_json::json!({"prd_id": "auth-v2", "task_id": "T001"})
+    );
+    assert_eq!(
+        find_task("auth-v2", "T004")["closure"]["resolution"].as_str(),
+        Some("duplicate")
+    );
+
+    // 2. Assert GET /bundles returns structured `counts` and structured `coordinator` objects.
+    let (b_status, bundles): (_, BundlesResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{}/bundles?prd_id=auth-v2",
+                h.repo_id
+            )))
+            .await
+            .expect("list bundles"),
+    )
+    .await;
+    assert_eq!(b_status, StatusCode::OK);
+    let b1 = bundles
+        .plans
+        .iter()
+        .find(|p| p.get("bundle_id").and_then(Value::as_str) == Some("B-WIRE-1"))
+        .expect("B-WIRE-1 plan");
+    assert_eq!(b1["counts"]["total"].as_u64(), Some(2));
+    assert_eq!(b1["counts"]["runnable"].as_u64(), Some(0));
+    assert_eq!(b1["counts"]["pending_review"].as_u64(), Some(1));
+    assert_eq!(b1["counts"]["completed"].as_u64(), Some(0));
+    let b1_coord = b1["coordinator"]
+        .as_object()
+        .expect("B-WIRE-1 coordinator must be structured object");
+    assert_eq!(b1_coord["actor"].as_str(), Some(h.actor.as_str()));
+    assert_eq!(b1_coord["claim_status"].as_str(), Some("active"));
+    assert!(b1_coord["claim_id"].as_str().is_some());
+    assert!(b1_coord["lease_expires_at"].as_str().is_some());
+
+    let b2 = bundles
+        .plans
+        .iter()
+        .find(|p| p.get("bundle_id").and_then(Value::as_str) == Some("B-WIRE-2"))
+        .expect("B-WIRE-2 plan");
+    assert_eq!(b2["counts"]["total"].as_u64(), Some(1));
+    assert_eq!(b2["counts"]["runnable"].as_u64(), Some(1));
+    assert_eq!(b2["counts"]["pending_review"].as_u64(), Some(0));
+    assert_eq!(b2["counts"]["completed"].as_u64(), Some(0));
+    let b2_coord = b2["coordinator"]
+        .as_object()
+        .expect("B-WIRE-2 coordinator must be structured object");
+    assert_eq!(b2_coord["actor"].as_str(), Some(h.actor.as_str()));
+    assert!(
+        b2_coord["claim_status"].is_null(),
+        "planned bundle coordinator.claim_status must be null so BundlesLens enables Claim Bundle"
+    );
+}
+
+#[tokio::test]
+async fn kanban_six_column_moves_preview_and_confirm_cleanly_without_column_mismatch() {
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).expect("open store");
+    let now = Timestamp::now();
+
+    // Configure fail-closed reviewer trust list so `needs_review -> closed (approve)` & `reject` work cleanly.
+    let signer = load_or_create_signer(&h.state_dir.join("keys")).expect("signer");
+    std::fs::write(
+        h.state_dir.join("trusted_reviewers.txt"),
+        format!("{}\n", signer.public_key_hex()),
+    )
+    .expect("write trust list");
+
+    // Add a non-default approved PRD `kanban-v2` with two drafted tasks.
+    let k_pid = PrdId::new("PRD-kanban-v2").expect("k pid");
+    let parsed = parse_prd(SAMPLE_PRD_MD).expect("parse");
+    store
+        .sync_prd_bytes(
+            k_pid.clone(),
+            SAMPLE_PRD_MD.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            h.actor.clone(),
+            now,
+        )
+        .expect("sync kanban-v2");
+    store
+        .transition_prd(
+            &k_pid,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            h.actor.clone(),
+            now,
+        )
+        .expect("review kanban-v2");
+    let authority = anvil_core::ApprovalAuthority::human_confirmed(h.actor.clone());
+    store
+        .transition_prd(
+            &k_pid,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            h.actor.clone(),
+            now,
+        )
+        .expect("approve kanban-v2");
+
+    let vc = VerificationContract {
+        required_commands: vec!["cargo test -p anvil-server".to_owned()],
+        ..VerificationContract::default()
+    };
+    for (tid_s, title) in [
+        ("kanban-v2:T001", "Kanban round-trip task"),
+        ("kanban-v2:T002", "Kanban approve task"),
+    ] {
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: TaskId::new(tid_s.to_owned()).expect("tid"),
+                    prd_id: k_pid.clone(),
+                    title: title.to_owned(),
+                    acceptance_criteria: vec!["Moves cleanly across columns".to_owned()],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: vc.clone(),
+                },
+                h.actor.clone(),
+                now,
+            )
+            .expect("create kanban task");
+    }
+
+    let server = h.build_server(true);
+    let router = server.router();
+    let csrf = server.csrf_token().expect("csrf").to_owned();
+
+    // Helper mirroring `ColumnsView.tsx::pickActionForColumn` + preview/confirm HTTP calls.
+    let move_to_column = |router: axum::Router,
+                          repo_id: String,
+                          csrf: String,
+                          prd: &'static str,
+                          local_id: &'static str,
+                          target_col: &'static str,
+                          reason: Option<&'static str>,
+                          resolution: Option<CloseResolution>| async move {
+        let (_, snap): (_, RepositorySnapshotResponseV2) = read_json(
+            router
+                .clone()
+                .oneshot(get_req(&format!("/api/v2/repositories/{repo_id}/snapshot")))
+                .await
+                .expect("snap"),
+        )
+        .await;
+        let key = format!("{prd}:{local_id}");
+        let actions = snap.workflow["actions"][&key]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing workflow.actions[{key}]"));
+        let candidates: Vec<&Value> = actions
+            .iter()
+            .filter(|a| a["column"].as_str() == Some(target_col))
+            .collect();
+        assert!(
+            !candidates.is_empty(),
+            "no action matching canonical column '{target_col}' for {key}; actions={actions:?}"
+        );
+        let picked = if target_col == "closed" {
+            candidates
+                .iter()
+                .copied()
+                .find(|a| a["id"].as_str() == Some("approve"))
+                .unwrap_or(candidates[0])
+        } else {
+            candidates[0]
+        };
+        let action_id = picked["id"].as_str().expect("action.id");
+        let action: TaskActionKind =
+            serde_json::from_value(Value::String(action_id.to_owned())).expect("TaskActionKind");
+        let ver = snap.workflow["versions"][&key]
+            .as_str()
+            .expect("task version")
+            .to_owned();
+        let snap_digest = snap
+            .snapshot
+            .get("snapshot_digest")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+
+        let (st_p, prev): (_, PreviewResponseV2) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req(
+                    &format!("/api/v2/repositories/{repo_id}/tasks/{prd}/{local_id}/preview"),
+                    &csrf,
+                    &TaskActionPreviewRequestV2 {
+                        action,
+                        task_version: ver,
+                        snapshot_digest: snap_digest,
+                    },
+                ))
+                .await
+                .expect("preview"),
+        )
+        .await;
+        assert_eq!(
+            st_p,
+            StatusCode::OK,
+            "preview failed for {key} -> {target_col}"
+        );
+
+        let (st_c, _): (_, ConfirmTaskActionOutcomeV2) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req(
+                    &format!("/api/v2/repositories/{repo_id}/tasks/{prd}/{local_id}/confirm"),
+                    &csrf,
+                    &ActionConfirmation {
+                        preview_id: prev.preview_id,
+                        confirmed: true,
+                        reason: reason.map(ToOwned::to_owned),
+                        resolution,
+                        duplicate_of: None,
+                    },
+                ))
+                .await
+                .expect("confirm"),
+        )
+        .await;
+        assert_eq!(
+            st_c,
+            StatusCode::OK,
+            "confirm failed for {key} -> {target_col}"
+        );
+        action_id.to_owned()
+    };
+
+    // Exercise backlog -> ready -> active (claim) -> active (start) -> blocked -> active (resume)
+    // -> ready (release) -> blocked -> backlog (drafted) -> closed!
+    let a1 = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T001",
+        "ready",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(a1, "ready");
+    assert_eq!(
+        store
+            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
+            .expect("t1")
+            .status,
+        TaskStatus::Ready
+    );
+
+    let a2 = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T001",
+        "active",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(a2, "claim");
+    assert_eq!(
+        store
+            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
+            .expect("t1")
+            .status,
+        TaskStatus::Claimed
+    );
+
+    // Start claimed work (stays in `active` column -> `in_progress`).
+    let a3 = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T001",
+        "active",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(a3, "start");
+    assert_eq!(
+        store
+            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
+            .expect("t1")
+            .status,
+        TaskStatus::InProgress
+    );
+
+    // Block claimed task -> `blocked`, then resume -> `active` (`in_progress`).
+    let a4 = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T001",
+        "blocked",
+        Some("Waiting on upstream fixture"),
+        None,
+    )
+    .await;
+    assert_eq!(a4, "block");
+    assert_eq!(
+        store
+            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
+            .expect("t1")
+            .status,
+        TaskStatus::Blocked
+    );
+
+    let a5 = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T001",
+        "active",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(a5, "resume");
+    assert_eq!(
+        store
+            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
+            .expect("t1")
+            .status,
+        TaskStatus::InProgress
+    );
+
+    // Release active claim -> `ready`, block unclaimed -> `blocked`, move back to `backlog` (`drafted`), then `closed`.
+    let a6 = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T001",
+        "ready",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(a6, "release");
+    assert_eq!(
+        store
+            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
+            .expect("t1")
+            .status,
+        TaskStatus::Ready
+    );
+
+    let _ = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T001",
+        "blocked",
+        Some("Blocked while unclaimed"),
+        None,
+    )
+    .await;
+    // Unclaimed `blocked` -> `ready` (`resume` with canonical column `"ready"`).
+    let a_unclaimed_resume = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T001",
+        "ready",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(a_unclaimed_resume, "resume");
+    assert_eq!(
+        store
+            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
+            .expect("t1")
+            .status,
+        TaskStatus::Ready
+    );
+
+    let _ = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T001",
+        "blocked",
+        Some("Blocked again before returning to backlog"),
+        None,
+    )
+    .await;
+    let a7 = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T001",
+        "backlog",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(a7, "backlog");
+    assert_eq!(
+        store
+            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
+            .expect("t1")
+            .status,
+        TaskStatus::Drafted
+    );
+
+    let a8 = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T001",
+        "closed",
+        Some("No longer needed"),
+        Some(CloseResolution::Obsolete),
+    )
+    .await;
+    assert_eq!(a8, "close");
+    assert_eq!(
+        store
+            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
+            .expect("t1")
+            .status,
+        TaskStatus::Closed
+    );
+
+    // Exercise `needs_review` -> `backlog` (reject -> rejected -> backlog -> drafted) AND
+    // `needs_review` -> `closed` (approve -> accepted) with an independent worker actor!
+    let _ = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T002",
+        "ready",
+        None,
+        None,
+    )
+    .await;
+
+    let kt2 = TaskId::new("kanban-v2:T002").expect("kt2");
+    let worker_actor = ActorId::new("agent:kanban-worker").expect("worker actor");
+    let worker_claim_and_submit = |store: &Store, cid_s: &str, prf_c: &str, prf_v: &str| {
+        let ts = Timestamp::now();
+        let cid = anvil_core::ClaimId::new(cid_s).expect("cid");
+        store
+            .claim_task(ClaimTaskInput {
+                task_id: kt2.clone(),
+                claim_id: cid.clone(),
+                holder: worker_actor.clone(),
+                lease_ttl_secs: 3600,
+                max_claim_age_secs: 14_400,
+                identity: ClaimIdentity::default(),
+                now: ts,
+            })
+            .expect("worker claim kt2");
+        store
+            .record_progress(RecordProgressInput {
+                claim_id: cid.clone(),
+                task_id: kt2.clone(),
+                actor: worker_actor.clone(),
+                expected_generation: None,
+                session_id: None,
+                phase: "implementation".to_owned(),
+                summary: "Implemented kt2".to_owned(),
+                files_touched: Vec::new(),
+                now: ts,
+            })
+            .expect("worker progress kt2");
+        store
+            .submit_evidence(
+                &kt2,
+                &cid,
+                EvidenceBundle {
+                    command_proofs: vec![CommandProof {
+                        id: ProofId::new(prf_c).expect("prf"),
+                        command: "cargo test -p anvil-server".to_owned(),
+                        exit_code: 0,
+                        stdout_sha256: sha256_hex(b"ok"),
+                        stderr_sha256: sha256_hex(b""),
+                        duration_ms: 4,
+                        recorded_at: ts,
+                        working_dir_rel: None,
+                    }],
+                    diff_proofs: Vec::new(),
+                    assertion_proofs: Vec::new(),
+                },
+                worker_actor.clone(),
+                ts,
+            )
+            .expect("submit kt2");
+        let v_actor = ActorId::new("agent:kanban-verifier").expect("v actor");
+        let mut vp = VerifiedProof {
+            id: ProofId::new(prf_v).expect("vp"),
+            task_id: kt2.clone(),
+            claim_id: cid,
+            verifier_id: v_actor.clone(),
+            verified_at: ts,
+            results: vec![VerifiedCommandResult {
+                command: "cargo test -p anvil-server".to_owned(),
+                expected_exit_code: 0,
+                actual_exit_code: 0,
+                stdout_sha256: sha256_hex(b"ok"),
+                stderr_sha256: sha256_hex(b""),
+                output_sha256: sha256_hex(b"ok"),
+                duration_ms: 4,
+                timed_out: false,
+                truncated: false,
+                passed: true,
+            }],
+            all_passed: true,
+            algorithm: String::new(),
+            public_key: String::new(),
+            signer_id: String::new(),
+            signature: String::new(),
+        };
+        sign_verified_proof(&signer, &mut vp).expect("sign vp");
+        let trust = TrustList::from_entries([signer.public_key_hex()]);
+        store
+            .record_verification(vp, &trust, v_actor, ts)
+            .expect("record vp");
+    };
+    worker_claim_and_submit(&store, "CLM-KANBAN-1", "PRF-K-C1", "PRF-K-V1");
+
+    // Drag needs_review -> backlog (reject).
+    let a_rej = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T002",
+        "backlog",
+        Some("Needs additional assertion"),
+        None,
+    )
+    .await;
+    assert_eq!(a_rej, "reject");
+    assert_eq!(
+        store.get_task(&kt2).expect("kt2").status,
+        TaskStatus::Rejected
+    );
+
+    // Move rejected -> backlog (drafted) -> ready -> worker re-claims & submits -> closed (approve)!
+    let a_bl = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T002",
+        "backlog",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(a_bl, "backlog");
+    assert_eq!(
+        store.get_task(&kt2).expect("kt2").status,
+        TaskStatus::Drafted
+    );
+
+    let _ = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T002",
+        "ready",
+        None,
+        None,
+    )
+    .await;
+    worker_claim_and_submit(&store, "CLM-KANBAN-2", "PRF-K-C2", "PRF-K-V2");
+
+    let a_app = move_to_column(
+        router.clone(),
+        h.repo_id.clone(),
+        csrf.clone(),
+        "kanban-v2",
+        "T002",
+        "closed",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(a_app, "approve");
+    assert_eq!(
+        store.get_task(&kt2).expect("kt2").status,
+        TaskStatus::Accepted
+    );
+}

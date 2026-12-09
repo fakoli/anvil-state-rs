@@ -13,7 +13,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anvil_core::{
-    MAX_PRD_BYTES, PrdDecisionError, PrdId, TaskStatus, Timestamp, VerificationContract, sha256_hex,
+    MAX_PRD_BYTES, PrdDecisionError, PrdId, TaskPriority, TaskStatus, Timestamp,
+    VerificationContract, parse_prd, sha256_hex,
 };
 use anvil_git::{GitRepo, merge_check};
 use anvil_protocol::v2::{
@@ -251,6 +252,13 @@ pub fn normalize_prd_id(raw: &str) -> Result<PrdId, ApiError> {
     }
 }
 
+/// Strip leading `"PRD-"` prefix from a stored PRD ID into its canonical SPA slug
+/// (`"PRD-default"` -> `"default"`, `"PRD-auth-v2"` -> `"auth-v2"`).
+#[must_use]
+pub fn prd_slug(stored_prd_id: &str) -> &str {
+    stored_prd_id.strip_prefix("PRD-").unwrap_or(stored_prd_id)
+}
+
 /// Strip leading `<prd_id>:` prefix from a stored task ID with zero allocations.
 #[must_use]
 pub fn local_task_id<'a>(stored_task_id: &'a str, _prd_id: &str) -> &'a str {
@@ -262,8 +270,104 @@ pub fn local_task_id<'a>(stored_task_id: &'a str, _prd_id: &str) -> &'a str {
 /// Format the canonical board map key (`"<prd_slug>:<local_task_id>"`).
 #[must_use]
 pub fn task_board_key(prd_id: &str, stored_task_id: &str) -> String {
-    let slug = prd_id.strip_prefix("PRD-").unwrap_or(prd_id);
+    let slug = prd_slug(prd_id);
     format!("{slug}:{}", local_task_id(stored_task_id, prd_id))
+}
+
+fn resolve_dep_ref<'a>(
+    dep: &'a str,
+    owner_slug: &'a str,
+    task_ref_by_stored: &HashMap<&str, (&'a str, &'a str)>,
+) -> (&'a str, &'a str) {
+    if let Some(&(s, l)) = task_ref_by_stored.get(dep) {
+        return (s, l);
+    }
+    if let Some((raw_prd, raw_local)) = dep.split_once(':') {
+        return (prd_slug(raw_prd), raw_local);
+    }
+    (owner_slug, dep)
+}
+
+fn normalize_closure_resolution(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "duplicate" => Some("duplicate"),
+        "cancelled" | "canceled" => Some("cancelled"),
+        "wont_do" | "wontdo" => Some("wont_do"),
+        "obsolete" => Some("obsolete"),
+        "cannot_reproduce" | "cannotreproduce" => Some("cannot_reproduce"),
+        _ => None,
+    }
+}
+
+struct ParsedClosure<'a> {
+    resolution: &'static str,
+    reason: String,
+    duplicate_of: Option<(&'a str, &'a str)>,
+}
+
+fn parse_task_closure<'a>(
+    raw_reason: Option<&'a str>,
+    owner_slug: &'a str,
+    task_ref_by_stored: &HashMap<&str, (&'a str, &'a str)>,
+    forbidden: &[&Path],
+) -> ParsedClosure<'a> {
+    let raw = raw_reason.unwrap_or("").trim();
+    let (resolution, duplicate_of, clean_reason) = if let Some(rest) = raw.strip_prefix('[')
+        && let Some((tag, after)) = rest.split_once(']')
+    {
+        if let Some((kind, dup_raw)) = tag.split_once(':')
+            && kind.eq_ignore_ascii_case("duplicate")
+        {
+            let dup_trimmed = dup_raw.trim();
+            let dup_ref = if dup_trimmed.is_empty() {
+                None
+            } else {
+                Some(resolve_dep_ref(dup_trimmed, owner_slug, task_ref_by_stored))
+            };
+            ("duplicate", dup_ref, after.trim())
+        } else if let Some(norm) = normalize_closure_resolution(tag) {
+            (norm, None, after.trim())
+        } else {
+            ("cancelled", None, raw)
+        }
+    } else {
+        ("cancelled", None, raw)
+    };
+    ParsedClosure {
+        resolution,
+        reason: sanitize_message(clean_reason, forbidden),
+        duplicate_of,
+    }
+}
+
+fn write_closure_json(out: &mut Vec<u8>, parsed: &ParsedClosure<'_>, closed_at: &str) {
+    out.extend_from_slice(br#"{"resolution":"#);
+    push_json_str(out, parsed.resolution);
+    out.extend_from_slice(br#","reason":"#);
+    push_json_str(out, &parsed.reason);
+    out.extend_from_slice(br#","closed_at":"#);
+    push_json_str(out, closed_at);
+    out.extend_from_slice(br#","duplicate_of":"#);
+    match parsed.duplicate_of {
+        Some((dup_prd, dup_task)) => {
+            out.extend_from_slice(br#"{"prd_id":"#);
+            push_json_str(out, dup_prd);
+            out.extend_from_slice(br#","task_id":"#);
+            push_json_str(out, dup_task);
+            out.push(b'}');
+        }
+        None => out.extend_from_slice(b"null"),
+    }
+    out.push(b'}');
+}
+
+fn task_priority_wire(priority: TaskPriority) -> &'static str {
+    match priority {
+        TaskPriority::Low => "low",
+        TaskPriority::Medium => "medium",
+        TaskPriority::High => "high",
+        TaskPriority::Critical => "critical",
+    }
 }
 
 /// Resolve the stored `tasks.task_id` for `(prd_id, task_id)` by checking both bare and
@@ -479,7 +583,16 @@ pub fn compute_task_actions(
             ids.push("close");
         }
         "blocked" => {
-            ids.push("resume");
+            if has_active_claim {
+                if actor.is_none() || claim_holder == actor {
+                    ids.push("resume");
+                }
+            } else {
+                if prd_approved {
+                    ids.push("resume");
+                }
+                ids.push("backlog");
+            }
             ids.push("close");
         }
         "needs_review" => {
@@ -500,17 +613,18 @@ pub fn compute_task_actions(
     ids.into_iter()
         .map(|id| {
             let (label, column) = match id {
-                "ready" => ("Mark Ready", "ready"),
-                "backlog" => ("Return to Drafted", "drafted"),
-                "claim" => ("Claim Task", "claimed"),
-                "release" => ("Release Claim", "ready"),
-                "start" => ("Start Progress", "in_progress"),
-                "block" => ("Block Task", "blocked"),
-                "resume" => ("Resume Task", "ready"),
-                "approve" => ("Approve", "accepted"),
-                "reject" => ("Reject", "rejected"),
-                "close" => ("Close Task", "closed"),
-                _ => ("Action", "unknown"),
+                "ready" => ("Make ready", "ready"),
+                "backlog" => ("Return to backlog", "backlog"),
+                "claim" => ("Claim task", "active"),
+                "release" => ("Release claim", "ready"),
+                "start" => ("Start claimed work", "active"),
+                "block" => ("Mark blocked", "blocked"),
+                "resume" if has_active_claim => ("Resume work", "active"),
+                "resume" => ("Resume to ready", "ready"),
+                "approve" => ("Approve and close", "closed"),
+                "reject" => ("Request changes", "backlog"),
+                "close" => ("Close without completion", "closed"),
+                _ => ("Action", "backlog"),
             };
             let mut m = Map::new();
             m.insert("id".to_owned(), Value::String(id.to_owned()));
@@ -635,23 +749,27 @@ pub async fn build_repository_snapshot_json_bytes(
     actor: Option<String>,
 ) -> Result<Vec<u8>, ApiError> {
     const ACT_READY: &[u8] =
-        br#"{"id":"ready","label":"Mark Ready","column":"ready","requires_reason":false}"#;
-    const ACT_BACKLOG: &[u8] = br#"{"id":"backlog","label":"Return to Drafted","column":"drafted","requires_reason":false}"#;
+        br#"{"id":"ready","label":"Make ready","column":"ready","requires_reason":false}"#;
+    const ACT_BACKLOG: &[u8] =
+        br#"{"id":"backlog","label":"Return to backlog","column":"backlog","requires_reason":false}"#;
     const ACT_CLAIM: &[u8] =
-        br#"{"id":"claim","label":"Claim Task","column":"claimed","requires_reason":false}"#;
+        br#"{"id":"claim","label":"Claim task","column":"active","requires_reason":false}"#;
     const ACT_RELEASE: &[u8] =
-        br#"{"id":"release","label":"Release Claim","column":"ready","requires_reason":false}"#;
-    const ACT_START: &[u8] = br#"{"id":"start","label":"Start Progress","column":"in_progress","requires_reason":false}"#;
+        br#"{"id":"release","label":"Release claim","column":"ready","requires_reason":false}"#;
+    const ACT_START: &[u8] =
+        br#"{"id":"start","label":"Start claimed work","column":"active","requires_reason":false}"#;
     const ACT_BLOCK: &[u8] =
-        br#"{"id":"block","label":"Block Task","column":"blocked","requires_reason":true}"#;
-    const ACT_RESUME: &[u8] =
-        br#"{"id":"resume","label":"Resume Task","column":"ready","requires_reason":false}"#;
+        br#"{"id":"block","label":"Mark blocked","column":"blocked","requires_reason":true}"#;
+    const ACT_RESUME_ACTIVE: &[u8] =
+        br#"{"id":"resume","label":"Resume work","column":"active","requires_reason":false}"#;
+    const ACT_RESUME_READY: &[u8] =
+        br#"{"id":"resume","label":"Resume to ready","column":"ready","requires_reason":false}"#;
     const ACT_APPROVE: &[u8] =
-        br#"{"id":"approve","label":"Approve","column":"accepted","requires_reason":false}"#;
+        br#"{"id":"approve","label":"Approve and close","column":"closed","requires_reason":false}"#;
     const ACT_REJECT: &[u8] =
-        br#"{"id":"reject","label":"Reject","column":"rejected","requires_reason":true}"#;
+        br#"{"id":"reject","label":"Request changes","column":"backlog","requires_reason":true}"#;
     const ACT_CLOSE: &[u8] =
-        br#"{"id":"close","label":"Close Task","column":"closed","requires_reason":true}"#;
+        br#"{"id":"close","label":"Close without completion","column":"closed","requires_reason":true}"#;
 
     const EDIT_UNSUPPORTED: &[u8] = br#"{"editable":false,"reason":"Inline task metadata revision requires a v2 TaskRevised event; revise via PRD and re-plan."}"#;
     const EDIT_LOCKED_STATUS: &[u8] = br#"{"editable":false,"reason":"Task cannot be edited while claimed, under review, or terminal."}"#;
@@ -662,8 +780,23 @@ pub async fn build_repository_snapshot_json_bytes(
         br#"{"editable":false,"reason":"Read-only session or external reader."}"#;
 
     #[derive(Serialize)]
+    struct FastPrdRef<'a> {
+        prd_id: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct FastFeatureRef<'a> {
+        prd_id: &'a str,
+        feature_id: &'a str,
+    }
+
+    #[derive(Serialize)]
     struct FastPrd<'a> {
         id: &'a str,
+        prd_id: &'a str,
+        local_id: &'a str,
+        #[serde(rename = "ref")]
+        ref_: FastPrdRef<'a>,
         title: &'a str,
         status: &'a str,
         content_sha256: &'a str,
@@ -671,6 +804,56 @@ pub async fn build_repository_snapshot_json_bytes(
         approved_revision: Option<u64>,
         created_at: &'a str,
         updated_at: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct FastFeature<'a> {
+        id: String,
+        local_id: &'a str,
+        prd_id: &'a str,
+        #[serde(rename = "ref")]
+        ref_: FastFeatureRef<'a>,
+        prd_ref: FastPrdRef<'a>,
+        title: &'a str,
+        status: &'static str,
+    }
+
+    #[derive(Default)]
+    struct FeatureStatusAcc {
+        total: usize,
+        terminal: usize,
+        active: usize,
+        ready: usize,
+        drafted: usize,
+    }
+
+    impl FeatureStatusAcc {
+        fn record(&mut self, status: &str) {
+            self.total += 1;
+            match status {
+                "accepted" | "done" | "closed" => self.terminal += 1,
+                "claimed" | "in_progress" | "needs_review" | "blocked" => self.active += 1,
+                "ready" => self.ready += 1,
+                "drafted" | "reviewed" | "rejected" => self.drafted += 1,
+                _ => {}
+            }
+        }
+
+        fn derive(&self) -> &'static str {
+            if self.total == 0 {
+                "proposed"
+            } else if self.terminal == self.total {
+                "done"
+            } else if self.active > 0 {
+                "in_progress"
+            } else if self.ready > 0 {
+                "ready"
+            } else if self.drafted > 0 {
+                "drafted"
+            } else {
+                "proposed"
+            }
+        }
     }
 
     #[derive(Serialize)]
@@ -822,23 +1005,24 @@ pub async fn build_repository_snapshot_json_bytes(
             }
         }
 
-        let mut bundle_owned_tasks: HashSet<String> = HashSet::new();
+        let mut bundle_owned_tasks: HashMap<String, String> = HashMap::new();
         {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT bm.task_id
+                    "SELECT bm.task_id, bm.bundle_id
                      FROM bundle_members bm
                      INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
                      WHERE b.status NOT IN ('completed', 'superseded', 'withdrawn')",
                 )
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             for r in rows {
-                bundle_owned_tasks.insert(r.map_err(|e| {
+                let (tid, bid) = r.map_err(|e| {
                     ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?);
+                })?;
+                bundle_owned_tasks.entry(tid).or_insert(bid);
             }
         }
 
@@ -874,12 +1058,68 @@ pub async fn build_repository_snapshot_json_bytes(
             None => (0, None),
         };
 
+        // Extract features & parsed task metadata (feature_ref, priority) from managed PRD files
+        // when present (zero extra queries; fast ENOENT skip when no managed markdown exists).
+        let mut parsed_features: Vec<(String, String, String)> = Vec::new();
+        let mut task_feature_by_key: HashMap<String, String> = HashMap::new();
+        let mut task_priority_by_key: HashMap<String, &'static str> = HashMap::new();
+        for p in &prds {
+            let slug = prd_slug(&p.prd_id);
+            match read_managed_prd_markdown(&repo_clone.state_dir, &p.prd_id) {
+                Ok(Some(md)) => {
+                    if let Ok(parsed) = parse_prd(&md) {
+                        for feat in parsed.features {
+                            parsed_features.push((
+                                slug.to_owned(),
+                                feat.id,
+                                sanitize_message(&feat.title, &forbidden),
+                            ));
+                        }
+                        for pt in parsed.tasks {
+                            let bare = local_task_id(pt.id.as_str(), &p.prd_id);
+                            let tkey = format!("{slug}:{bare}");
+                            task_feature_by_key.insert(tkey.clone(), pt.feature_id);
+                            task_priority_by_key.insert(tkey, task_priority_wire(pt.priority));
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) if err.code == "symlink_refused" => return Err(err),
+                Err(_) => {}
+            }
+        }
+
+        let needs_ref_map = tasks.iter().any(|t| {
+            (!t.depends_on_json.is_empty() && t.depends_on_json != "[]") || t.status == "closed"
+        });
+        let task_ref_by_stored: HashMap<&str, (&str, &str)> = if needs_ref_map {
+            let mut m = HashMap::with_capacity(tasks.len());
+            for t in &tasks {
+                m.insert(
+                    t.task_id.as_str(),
+                    (prd_slug(&t.prd_id), local_task_id(&t.task_id, &t.prd_id)),
+                );
+            }
+            m
+        } else {
+            HashMap::new()
+        };
+        let mut feature_status_acc: HashMap<(String, String), FeatureStatusAcc> = HashMap::new();
+        let has_parsed_meta = !task_feature_by_key.is_empty() || !task_priority_by_key.is_empty();
+        let has_bundle_owned = !bundle_owned_tasks.is_empty();
+        let has_active_claims = !active_claims_by_task.is_empty();
+
         let task_count = tasks.len();
-        let mut tasks_buf = Vec::with_capacity(task_count.saturating_mul(380).max(256));
+        let mut tasks_buf = Vec::with_capacity(task_count.saturating_mul(1100).max(256));
         let mut rev_buf = Vec::with_capacity(task_count.saturating_mul(24).max(64));
         let mut edit_buf = Vec::with_capacity(task_count.saturating_mul(96).max(64));
         let mut act_buf = Vec::with_capacity(task_count.saturating_mul(240).max(64));
         let mut ver_buf = Vec::with_capacity(task_count.saturating_mul(88).max(64));
+        let mut closures_buf = Vec::with_capacity(64);
+        let mut review_blockers_buf = Vec::with_capacity(64);
+        let mut closure_tmp = Vec::with_capacity(192);
+        let mut first_closure = true;
+        let mut first_blocker = true;
         let mut claim_telemetry: BTreeMap<String, ClaimTelemetryV2> = BTreeMap::new();
         let mut validated_json: HashSet<&str> = HashSet::with_capacity(64);
         let mut key_buf = String::with_capacity(64);
@@ -896,9 +1136,11 @@ pub async fn build_repository_snapshot_json_bytes(
         edit_buf.push(b'{');
         act_buf.push(b'{');
         ver_buf.push(b'{');
+        closures_buf.push(b'{');
+        review_blockers_buf.push(b'{');
 
         for (idx, t) in tasks.iter().enumerate() {
-            let slug = t.prd_id.strip_prefix("PRD-").unwrap_or(&t.prd_id);
+            let slug = prd_slug(&t.prd_id);
             let local_id = local_task_id(&t.task_id, &t.prd_id);
             key_buf.clear();
             key_buf.push_str(slug);
@@ -906,10 +1148,38 @@ pub async fn build_repository_snapshot_json_bytes(
             key_buf.push_str(local_id);
 
             let prd_approved = prd_approved_map.get(&t.prd_id).copied().unwrap_or(false);
-            let active_claim = active_claims_by_task.get(&t.task_id);
+            let active_claim = if has_active_claims {
+                active_claims_by_task.get(&t.task_id)
+            } else {
+                None
+            };
             let has_active_claim = active_claim.is_some() || t.active_claim_id.is_some();
-            let bundle_owned = bundle_owned_tasks.contains(&t.task_id);
+            let owning_bundle = if has_bundle_owned {
+                bundle_owned_tasks.get(&t.task_id)
+            } else {
+                None
+            };
+            let bundle_owned = owning_bundle.is_some();
             let ev_seq = latest_evidence_seq.get(&t.task_id).copied();
+            let feature_id = if has_parsed_meta {
+                task_feature_by_key.get(&key_buf).map(String::as_str)
+            } else {
+                None
+            };
+            let priority = if has_parsed_meta {
+                task_priority_by_key
+                    .get(&key_buf)
+                    .copied()
+                    .unwrap_or("medium")
+            } else {
+                "medium"
+            };
+            if let Some(fid) = feature_id {
+                feature_status_acc
+                    .entry((slug.to_owned(), fid.to_owned()))
+                    .or_default()
+                    .record(&t.status);
+            }
 
             let version = compute_task_version(
                 &t.task_id,
@@ -981,7 +1251,7 @@ pub async fn build_repository_snapshot_json_bytes(
                 );
             }
 
-            // workflow.actions entry (zero reflection, pure static byte slices)
+            // workflow.actions entry (zero reflection, pure static byte slices with canonical KanbanColumnId)
             push_json_str(&mut act_buf, &key_buf);
             act_buf.extend_from_slice(b":[");
             if writable {
@@ -1033,7 +1303,18 @@ pub async fn build_repository_snapshot_json_bytes(
                         push_act(ACT_CLOSE);
                     }
                     "blocked" => {
-                        push_act(ACT_RESUME);
+                        if has_active_claim {
+                            if actor.is_none()
+                                || active_claim.map(|c| c.holder.as_str()) == actor.as_deref()
+                            {
+                                push_act(ACT_RESUME_ACTIVE);
+                            }
+                        } else {
+                            if prd_approved {
+                                push_act(ACT_RESUME_READY);
+                            }
+                            push_act(ACT_BACKLOG);
+                        }
                         push_act(ACT_CLOSE);
                     }
                     "needs_review" => {
@@ -1055,17 +1336,104 @@ pub async fn build_repository_snapshot_json_bytes(
             ver_buf.extend_from_slice(version.as_bytes());
             ver_buf.push(b'"');
 
+            // workflow.review_blockers entry (bundle-owned or evidence-missing needs_review tasks)
+            if t.status == "needs_review" {
+                let blocker_msg = if let Some(bid) = owning_bundle {
+                    Some(format!(
+                        "Task is owned by active execution bundle {bid}; finalize bundle review instead of single-task approval."
+                    ))
+                } else if ev_seq.is_none() {
+                    Some("Submit completion evidence before approval.".to_owned())
+                } else {
+                    None
+                };
+                if let Some(msg) = blocker_msg {
+                    let clean_msg = sanitize_message(&msg, &forbidden);
+                    if !first_blocker {
+                        review_blockers_buf.push(b',');
+                    }
+                    first_blocker = false;
+                    push_json_str(&mut review_blockers_buf, &key_buf);
+                    review_blockers_buf.push(b':');
+                    push_json_str(&mut review_blockers_buf, &clean_msg);
+                }
+            }
+
+            // workflow.closures & task.closure entry (closed tasks only)
+            closure_tmp.clear();
+            if t.status == "closed" {
+                let parsed_closure = parse_task_closure(
+                    t.block_reason.as_deref(),
+                    slug,
+                    &task_ref_by_stored,
+                    &forbidden,
+                );
+                write_closure_json(&mut closure_tmp, &parsed_closure, &t.updated_at);
+                if !first_closure {
+                    closures_buf.push(b',');
+                }
+                first_closure = false;
+                push_json_str(&mut closures_buf, &key_buf);
+                closures_buf.push(b':');
+                closures_buf.extend_from_slice(&closure_tmp);
+            }
+
             // snapshot.payload.tasks entry
             tasks_buf.extend_from_slice(br#"{"id":"#);
             push_json_str(&mut tasks_buf, &t.task_id);
             tasks_buf.extend_from_slice(br#","local_id":"#);
             push_json_str(&mut tasks_buf, local_id);
             tasks_buf.extend_from_slice(br#","prd_id":"#);
-            push_json_str(&mut tasks_buf, &t.prd_id);
+            push_json_str(&mut tasks_buf, slug);
+            tasks_buf.extend_from_slice(br#","ref":{"prd_id":"#);
+            push_json_str(&mut tasks_buf, slug);
+            tasks_buf.extend_from_slice(br#","task_id":"#);
+            push_json_str(&mut tasks_buf, local_id);
+            tasks_buf.extend_from_slice(br#"},"prd_ref":{"prd_id":"#);
+            push_json_str(&mut tasks_buf, slug);
+            tasks_buf.extend_from_slice(br#"},"feature_ref":"#);
+            match feature_id {
+                Some(fid) => {
+                    tasks_buf.extend_from_slice(br#"{"prd_id":"#);
+                    push_json_str(&mut tasks_buf, slug);
+                    tasks_buf.extend_from_slice(br#","feature_id":"#);
+                    push_json_str(&mut tasks_buf, fid);
+                    tasks_buf.push(b'}');
+                }
+                None => tasks_buf.extend_from_slice(b"null"),
+            }
             tasks_buf.extend_from_slice(br#","title":"#);
             push_json_str(&mut tasks_buf, &t.title);
             tasks_buf.extend_from_slice(br#","status":"#);
             push_json_str(&mut tasks_buf, &t.status);
+            tasks_buf.extend_from_slice(br#","priority":"#);
+            push_json_str(&mut tasks_buf, priority);
+            tasks_buf.extend_from_slice(br#","closure":"#);
+            if closure_tmp.is_empty() {
+                tasks_buf.extend_from_slice(b"null");
+            } else {
+                tasks_buf.extend_from_slice(&closure_tmp);
+            }
+            tasks_buf.extend_from_slice(br#","dependency_refs":"#);
+            if t.depends_on_json.is_empty() || t.depends_on_json == "[]" {
+                tasks_buf.extend_from_slice(b"[]");
+            } else if let Ok(deps) = serde_json::from_str::<Vec<String>>(&t.depends_on_json) {
+                tasks_buf.push(b'[');
+                for (d_idx, dep) in deps.iter().enumerate() {
+                    if d_idx > 0 {
+                        tasks_buf.push(b',');
+                    }
+                    let (dep_prd, dep_local) = resolve_dep_ref(dep, slug, &task_ref_by_stored);
+                    tasks_buf.extend_from_slice(br#"{"prd_id":"#);
+                    push_json_str(&mut tasks_buf, dep_prd);
+                    tasks_buf.extend_from_slice(br#","task_id":"#);
+                    push_json_str(&mut tasks_buf, dep_local);
+                    tasks_buf.push(b'}');
+                }
+                tasks_buf.push(b']');
+            } else {
+                tasks_buf.extend_from_slice(b"[]");
+            }
             tasks_buf.extend_from_slice(br#","acceptance_criteria":"#);
             push_validated_json_column(
                 &mut tasks_buf,
@@ -1121,18 +1489,54 @@ pub async fn build_repository_snapshot_json_bytes(
         edit_buf.push(b'}');
         act_buf.push(b'}');
         ver_buf.push(b'}');
+        closures_buf.push(b'}');
+        review_blockers_buf.push(b'}');
 
         let fast_prds: Vec<FastPrd<'_>> = prds
             .iter()
-            .map(|p| FastPrd {
-                id: &p.prd_id,
-                title: &p.title,
-                status: &p.status,
-                content_sha256: &p.content_sha256,
-                revision: p.revision,
-                approved_revision: p.approved_revision,
-                created_at: &p.created_at,
-                updated_at: &p.updated_at,
+            .map(|p| {
+                let slug = prd_slug(&p.prd_id);
+                FastPrd {
+                    id: &p.prd_id,
+                    prd_id: slug,
+                    local_id: slug,
+                    ref_: FastPrdRef { prd_id: slug },
+                    title: &p.title,
+                    status: &p.status,
+                    content_sha256: &p.content_sha256,
+                    revision: p.revision,
+                    approved_revision: p.approved_revision,
+                    created_at: &p.created_at,
+                    updated_at: &p.updated_at,
+                }
+            })
+            .collect();
+
+        let fast_features: Vec<FastFeature<'_>> = parsed_features
+            .iter()
+            .map(|(slug, fid, title)| {
+                let status = feature_status_acc
+                    .get(&(slug.clone(), fid.clone()))
+                    .map_or("proposed", FeatureStatusAcc::derive);
+                let id = if slug == "default" {
+                    fid.clone()
+                } else {
+                    format!("{slug}:{fid}")
+                };
+                FastFeature {
+                    id,
+                    local_id: fid.as_str(),
+                    prd_id: slug.as_str(),
+                    ref_: FastFeatureRef {
+                        prd_id: slug.as_str(),
+                        feature_id: fid.as_str(),
+                    },
+                    prd_ref: FastPrdRef {
+                        prd_id: slug.as_str(),
+                    },
+                    title: title.as_str(),
+                    status,
+                }
             })
             .collect();
 
@@ -1157,11 +1561,14 @@ pub async fn build_repository_snapshot_json_bytes(
             })
             .collect();
 
+        let snapshot_digest_hex = hex::encode(snap_hasher.finalize());
         let total_cap = tasks_buf.len()
             + rev_buf.len()
             + edit_buf.len()
             + act_buf.len()
             + ver_buf.len()
+            + closures_buf.len()
+            + review_blockers_buf.len()
             + 4096;
         let mut out = Vec::with_capacity(total_cap);
         out.extend_from_slice(br#"{"api_version":""#);
@@ -1179,7 +1586,9 @@ pub async fn build_repository_snapshot_json_bytes(
         );
         out.extend_from_slice(anvil_store::SCHEMA_VERSION.to_string().as_bytes());
         out.extend_from_slice(br#","digest_algorithm":"sha256","digest":""#);
-        out.extend_from_slice(hex::encode(snap_hasher.finalize()).as_bytes());
+        out.extend_from_slice(snapshot_digest_hex.as_bytes());
+        out.extend_from_slice(br#"","snapshot_digest":""#);
+        out.extend_from_slice(snapshot_digest_hex.as_bytes());
         out.extend_from_slice(br#"","truncated":false,"last_event_seq":"#);
         out.extend_from_slice(last_event_seq.to_string().as_bytes());
         out.extend_from_slice(br#","last_event_id":"#);
@@ -1190,6 +1599,9 @@ pub async fn build_repository_snapshot_json_bytes(
         push_json_str(&mut out, &project_name);
         out.extend_from_slice(br#"},"prds":"#);
         serde_json::to_writer(&mut out, &fast_prds)
+            .map_err(|e| ApiError::bad_gateway("serialize_failed", e.to_string(), &forbidden))?;
+        out.extend_from_slice(br#","features":"#);
+        serde_json::to_writer(&mut out, &fast_features)
             .map_err(|e| ApiError::bad_gateway("serialize_failed", e.to_string(), &forbidden))?;
         out.extend_from_slice(br#","tasks":"#);
         out.extend_from_slice(&tasks_buf);
@@ -1211,7 +1623,11 @@ pub async fn build_repository_snapshot_json_bytes(
         out.extend_from_slice(&act_buf);
         out.extend_from_slice(br#","versions":"#);
         out.extend_from_slice(&ver_buf);
-        out.extend_from_slice(br#","closures":{},"reason":"#);
+        out.extend_from_slice(br#","closures":"#);
+        out.extend_from_slice(&closures_buf);
+        out.extend_from_slice(br#","review_blockers":"#);
+        out.extend_from_slice(&review_blockers_buf);
+        out.extend_from_slice(br#","reason":"#);
         if writable {
             out.extend_from_slice(b"null");
         } else if allow_writes {
@@ -1845,11 +2261,90 @@ pub async fn build_task_inspection(
                 .map(|s| sanitize_message(s, &forbidden)),
         });
 
+        let task_slug = prd_slug(&task_row.prd_id);
+        let task_local_id = local_task_id(&task_row.task_id, &task_row.prd_id);
+        let raw_deps: Vec<String> =
+            serde_json::from_str(&task_row.depends_on_json).unwrap_or_default();
+        let mut all_task_refs_owned: Vec<(String, String)> = Vec::new();
+        if !raw_deps.is_empty() || task_row.status == "closed" {
+            let mut stmt = conn
+                .prepare_cached("SELECT task_id, prd_id FROM tasks")
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                all_task_refs_owned.push(r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?);
+            }
+        }
+        let insp_ref_map: HashMap<&str, (&str, &str)> = all_task_refs_owned
+            .iter()
+            .map(|(tid, pid)| (tid.as_str(), (prd_slug(pid), local_task_id(tid, pid))))
+            .collect();
+        let dep_refs_val: Vec<Value> = raw_deps
+            .iter()
+            .map(|d| {
+                let (dp, dl) = resolve_dep_ref(d, task_slug, &insp_ref_map);
+                json!({"prd_id": dp, "task_id": dl})
+            })
+            .collect();
+        let closure_val = if task_row.status == "closed" {
+            let parsed_c = parse_task_closure(
+                task_row.block_reason.as_deref(),
+                task_slug,
+                &insp_ref_map,
+                &forbidden,
+            );
+            json!({
+                "resolution": parsed_c.resolution,
+                "reason": parsed_c.reason,
+                "closed_at": task_row.updated_at,
+                "duplicate_of": parsed_c.duplicate_of.map(|(dp, dl)| json!({"prd_id": dp, "task_id": dl})),
+            })
+        } else {
+            Value::Null
+        };
+
+        let (insp_feature_id, insp_priority) = match read_managed_prd_markdown(
+            &repo_clone.state_dir,
+            &task_row.prd_id,
+        ) {
+            Ok(Some(md)) => parse_prd(&md).ok().map_or((None, "medium"), |parsed| {
+                parsed
+                    .tasks
+                    .into_iter()
+                    .find(|pt| local_task_id(pt.id.as_str(), &task_row.prd_id) == task_local_id)
+                    .map_or((None, "medium"), |pt| {
+                        (Some(pt.feature_id), task_priority_wire(pt.priority))
+                    })
+            }),
+            Ok(None) => (None, "medium"),
+            Err(err) if err.code == "symlink_refused" => return Err(err),
+            Err(_) => (None, "medium"),
+        };
+
         let mut task_map = Map::new();
         task_map.insert("id".to_owned(), Value::String(task_row.task_id.clone()));
-        task_map.insert("prd_id".to_owned(), Value::String(task_row.prd_id.clone()));
+        task_map.insert("local_id".to_owned(), Value::String(task_local_id.to_owned()));
+        task_map.insert("prd_id".to_owned(), Value::String(task_slug.to_owned()));
+        task_map.insert(
+            "ref".to_owned(),
+            json!({"prd_id": task_slug, "task_id": task_local_id}),
+        );
+        task_map.insert("prd_ref".to_owned(), json!({"prd_id": task_slug}));
+        task_map.insert(
+            "feature_ref".to_owned(),
+            insp_feature_id.map_or(Value::Null, |fid| {
+                json!({"prd_id": task_slug, "feature_id": fid})
+            }),
+        );
         task_map.insert("title".to_owned(), Value::String(task_row.title.clone()));
         task_map.insert("status".to_owned(), Value::String(task_row.status.clone()));
+        task_map.insert("priority".to_owned(), Value::String(insp_priority.to_owned()));
+        task_map.insert("closure".to_owned(), closure_val);
+        task_map.insert("dependency_refs".to_owned(), Value::Array(dep_refs_val));
         task_map.insert(
             "acceptance_criteria".to_owned(),
             serde_json::from_str(&task_row.acceptance_criteria_json).unwrap_or_else(|_| json!([])),
@@ -1858,10 +2353,7 @@ pub async fn build_task_inspection(
             "verification_contract".to_owned(),
             serde_json::to_value(&vc).unwrap_or_else(|_| json!({})),
         );
-        task_map.insert(
-            "depends_on".to_owned(),
-            serde_json::from_str(&task_row.depends_on_json).unwrap_or_else(|_| json!([])),
-        );
+        task_map.insert("depends_on".to_owned(), json!(raw_deps));
         task_map.insert(
             "conflict_files".to_owned(),
             serde_json::from_str(&task_row.conflict_files_json).unwrap_or_else(|_| json!([])),
@@ -2264,7 +2756,10 @@ pub async fn build_bundles(
     let repo_clone = repo.clone();
 
     pool.with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-        let forbidden = [repo_clone.repo_root.as_path(), repo_clone.state_dir.as_path()];
+        let forbidden = [
+            repo_clone.repo_root.as_path(),
+            repo_clone.state_dir.as_path(),
+        ];
         let mut all_bundles = Vec::new();
         {
             let mut stmt = conn
@@ -2312,21 +2807,106 @@ pub async fn build_bundles(
         let truncated = all_bundles.len() > BUNDLES_PAGE_LIMIT;
         all_bundles.truncate(BUNDLES_PAGE_LIMIT);
 
-        let mut members_by_bundle: HashMap<String, Vec<String>> = HashMap::new();
+        struct BundleMemberRow {
+            task_id: String,
+            status: String,
+            depends_on_json: String,
+        }
+        #[derive(Clone)]
+        struct BundleClaimRow {
+            claim_id: String,
+            status: String,
+            claimed_at: String,
+            lease_expires_at: String,
+        }
+
+        let mut members_by_bundle: HashMap<String, Vec<BundleMemberRow>> = HashMap::new();
+        let mut task_status_by_id: HashMap<String, String> = HashMap::new();
+        let mut claim_by_id: HashMap<String, BundleClaimRow> = HashMap::new();
+        let mut latest_claim_by_bundle: HashMap<String, BundleClaimRow> = HashMap::new();
         if !all_bundles.is_empty() {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT bundle_id, task_id FROM bundle_members ORDER BY bundle_id ASC, position ASC",
-                )
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                let (bid, tid) = r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?;
-                members_by_bundle.entry(bid).or_default().push(tid);
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT bm.bundle_id, bm.task_id, t.status, t.depends_on_json
+                         FROM bundle_members bm
+                         INNER JOIN tasks t ON t.task_id = bm.task_id
+                         ORDER BY bm.bundle_id ASC, bm.position ASC",
+                    )
+                    .map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            BundleMemberRow {
+                                task_id: r.get(1)?,
+                                status: r.get(2)?,
+                                depends_on_json: r.get(3)?,
+                            },
+                        ))
+                    })
+                    .map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                for r in rows {
+                    let (bid, member) = r.map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                    members_by_bundle.entry(bid).or_default().push(member);
+                }
+            }
+            {
+                let mut stmt = conn
+                    .prepare_cached("SELECT task_id, status FROM tasks")
+                    .map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                for r in rows {
+                    let (tid, st) = r.map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                    task_status_by_id.insert(tid, st);
+                }
+            }
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT bundle_claim_id, bundle_id, status, claimed_at, lease_expires_at
+                         FROM bundle_claims
+                         ORDER BY claimed_at ASC, bundle_claim_id ASC",
+                    )
+                    .map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(1)?,
+                            BundleClaimRow {
+                                claim_id: r.get(0)?,
+                                status: r.get(2)?,
+                                claimed_at: r.get(3)?,
+                                lease_expires_at: r.get(4)?,
+                            },
+                        ))
+                    })
+                    .map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                for r in rows {
+                    let (bid, row) = r.map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                    claim_by_id.insert(row.claim_id.clone(), row.clone());
+                    latest_claim_by_bundle.insert(bid, row);
+                }
             }
         }
 
@@ -2339,21 +2919,117 @@ pub async fn build_bundles(
         let plans: Vec<Map<String, Value>> = all_bundles
             .into_iter()
             .map(
-                |(bid, pid, coord, status, sup, active_cid, policy_json, ckpt_json, created, updated)| {
+                |(
+                    bid,
+                    pid,
+                    coord,
+                    status,
+                    sup,
+                    active_cid,
+                    policy_json,
+                    ckpt_json,
+                    created,
+                    updated,
+                )| {
                     let members = members_by_bundle.remove(&bid).unwrap_or_default();
-                    let policy: Value = serde_json::from_str(&policy_json).unwrap_or_else(|_| json!({}));
+                    let member_ids: Vec<String> =
+                        members.iter().map(|m| m.task_id.clone()).collect();
+                    let total = members.len();
+                    let mut runnable: usize = 0;
+                    let mut running: usize = 0;
+                    let mut pending_review: usize = 0;
+                    let mut completed: usize = 0;
+                    let mut attention_required: usize = 0;
+                    for member in &members {
+                        match member.status.as_str() {
+                            "in_progress" => running += 1,
+                            "needs_review" => pending_review += 1,
+                            "accepted" | "done" => completed += 1,
+                            "blocked" | "rejected" | "drafted" | "closed" => {
+                                attention_required += 1;
+                            }
+                            _ => {}
+                        }
+                        let eligible_for_run = match status.as_str() {
+                            "active" => matches!(member.status.as_str(), "claimed" | "ready"),
+                            "planned" => member.status == "ready",
+                            _ => false,
+                        };
+                        if eligible_for_run {
+                            let deps_done = if member.depends_on_json.is_empty()
+                                || member.depends_on_json == "[]"
+                            {
+                                true
+                            } else {
+                                let pid_slug_ref = prd_slug(&pid);
+                                serde_json::from_str::<Vec<String>>(&member.depends_on_json)
+                                    .is_ok_and(|deps| {
+                                        deps.iter().all(|dep| {
+                                            let st = task_status_by_id
+                                                .get(dep)
+                                                .or_else(|| {
+                                                    if dep.contains(':') {
+                                                        None
+                                                    } else {
+                                                        task_status_by_id
+                                                            .get(&format!("{pid_slug_ref}:{dep}"))
+                                                    }
+                                                })
+                                                .map(String::as_str);
+                                            matches!(st, Some("accepted" | "done"))
+                                        })
+                                    })
+                            };
+                            if deps_done {
+                                runnable += 1;
+                            }
+                        }
+                    }
+
+                    let claim_row = active_cid
+                        .as_deref()
+                        .and_then(|cid| claim_by_id.get(cid))
+                        .or_else(|| {
+                            if status == "planned" {
+                                None
+                            } else {
+                                latest_claim_by_bundle.get(&bid)
+                            }
+                        });
+                    let coordinator_obj = json!({
+                        "actor": sanitize_message(&coord, &forbidden),
+                        "claim_id": claim_row.map(|c| c.claim_id.as_str()),
+                        "claim_status": claim_row.map(|c| c.status.as_str()),
+                        "claimed_at": claim_row.map(|c| c.claimed_at.as_str()),
+                        "lease_expires_at": claim_row.map(|c| c.lease_expires_at.as_str()),
+                    });
+                    let counts_obj = json!({
+                        "total": total,
+                        "runnable": runnable,
+                        "running": running,
+                        "pending_review": pending_review,
+                        "completed": completed,
+                        "attention_required": attention_required,
+                    });
+
+                    let pid_slug = prd_slug(&pid).to_owned();
+                    let policy: Value =
+                        serde_json::from_str(&policy_json).unwrap_or_else(|_| json!({}));
                     let checkpoint: Value = ckpt_json
                         .as_deref()
-                        .and_then(|s| serde_json::from_str(s).ok())
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .map(|v| sanitize_json_value(&v, &forbidden))
                         .unwrap_or(Value::Null);
                     let mut m = Map::new();
                     m.insert("bundle_id".to_owned(), Value::String(bid));
-                    m.insert("prd_id".to_owned(), Value::String(pid));
-                    m.insert("coordinator".to_owned(), Value::String(coord));
+                    m.insert("prd_id".to_owned(), Value::String(pid_slug.clone()));
+                    m.insert("prd_ref".to_owned(), json!({"prd_id": pid_slug}));
+                    m.insert("coordinator".to_owned(), coordinator_obj);
+                    m.insert("counts".to_owned(), counts_obj);
                     m.insert("status".to_owned(), Value::String(status));
                     m.insert("superseded_by".to_owned(), json!(sup));
                     m.insert("active_claim_id".to_owned(), json!(active_cid));
-                    m.insert("task_ids".to_owned(), json!(members));
+                    m.insert("task_ids".to_owned(), json!(member_ids));
                     m.insert("review_policy".to_owned(), policy);
                     m.insert("checkpoint".to_owned(), checkpoint);
                     m.insert("created_at".to_owned(), Value::String(created));
