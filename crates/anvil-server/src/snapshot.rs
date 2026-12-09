@@ -20,14 +20,18 @@ use anvil_core::{
     ClosureResolution, MAX_PRD_BYTES, PrdDecisionError, PrdId, TaskPriority, TaskStatus, Timestamp,
     VerificationContract, parse_prd, redact_text, sha256_hex,
 };
-use anvil_git::{GitRepo, merge_check};
+use anvil_git::GitRepo;
 use anvil_protocol::v2::{
     API_V2_VERSION, ActiveClaimSummaryV2, BundlesResponseV2, ClaimTelemetryV2, ConflictGroupItemV2,
     ConflictsResponseV2, FrontierEventV2, FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2,
-    InboxDecisionItemV2, InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2, InboxTaskItemV2,
-    MachineIdentityV2, MergeCheckResponseV2, MergeCheckSiblingsV2, PrdDecisionItemV2,
-    PrdDocumentResponseV2, RepositorySnapshotResponseV2, RepositorySourceV2, RepositorySummaryV2,
-    TaskEditabilityV2, TaskInspectionResponseV2,
+    HostDiagnosticsResponseV2, HostLogEntryV2, HostLogLevelV2, HostLogSourceV2, HostWriteModeV2,
+    HostWritePolicyV2, InboxDecisionItemV2, InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2,
+    InboxTaskItemV2, MachineIdentityV2, MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2,
+    MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2, MergeCheckSiblingSkippedV2,
+    MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2,
+    PrdDecisionItemV2, PrdDocumentResponseV2, RepositorySnapshotResponseV2, RepositorySourceV2,
+    RepositorySummaryV2, ScoreJobStateV2, ScoreJobStatusV2, TaskEditabilityV2,
+    TaskInspectionResponseV2,
 };
 use anvil_store::{EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -48,6 +52,12 @@ const GIT_DIFF_REDACT_LOOKAHEAD_BYTES: usize = 4_096;
 const MAX_GIT_DIFF_NUMSTAT_BYTES: usize = 262_144;
 const MAX_GIT_DIFF_FILES: usize = 200;
 const GIT_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_MERGE_TREE_BYTES: usize = 262_144;
+const MAX_MERGE_CHECK_SIBLINGS: usize = 16;
+const MERGE_CHECK_SIBLING_BUDGET: Duration = Duration::from_secs(15);
+const MAX_HOST_EVENT_TAIL_BYTES: u64 = 131_072;
+const MAX_HOST_EVENTS_PER_REPO: usize = 64;
+const MAX_HOST_LOG_ENTRIES: usize = 256;
 
 /// Validate a 24-character lowercase hex `repository_id` (`^[0-9a-f]{24}$`).
 pub fn validate_repo_id(raw: &str) -> Result<&str, ApiError> {
@@ -571,6 +581,7 @@ fn run_readonly_git_bounded(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0")
         .env("GIT_ASKPASS", "")
         .env("GIT_SSH_COMMAND", "/bin/false")
         .env("GIT_PAGER", "cat")
@@ -648,7 +659,7 @@ fn run_readonly_git_bounded(
                     let status = child.wait().ok();
                     if timed_out && !hit_trunc {
                         let _ = reader.join();
-                        return Err("Git diff timed out.");
+                        return Err("Git command timed out.");
                     }
                     break status.and_then(|s| s.code()).unwrap_or(1);
                 }
@@ -3787,7 +3798,478 @@ pub async fn build_task_inspection(
     Ok(response)
 }
 
-/// Build [`MergeCheckResponseV2`] natively via `anvil_git::merge_check` (pure read-only `gix`).
+struct MergeCheckDbContext {
+    stored_task_id: String,
+    local_id: String,
+    recorded_branch: Option<String>,
+    sibling_claims: Vec<SiblingClaimRow>,
+}
+
+struct SiblingClaimRow {
+    claim_id: String,
+    task_id: String,
+    holder: String,
+    branch: Option<String>,
+}
+
+enum MergeTreeProbe {
+    Clean,
+    Conflicted(Vec<String>),
+    Skipped,
+}
+
+fn parse_merge_tree_name_only_z(stdout: &[u8]) -> Option<Vec<String>> {
+    if stdout.is_empty() {
+        return None;
+    }
+    let header_end = stdout
+        .windows(2)
+        .position(|w| w == b"\0\0")
+        .unwrap_or(stdout.len());
+    let header = &stdout[..header_end];
+    let mut parts = header.split(|&b| b == 0);
+    let tree_oid_bytes = parts.next()?;
+    let tree_oid = std::str::from_utf8(tree_oid_bytes).ok()?.trim();
+    if !is_hex_commit_sha(tree_oid) {
+        return None;
+    }
+    let mut files = BTreeSet::new();
+    for part in parts {
+        if !part.is_empty() {
+            files.insert(String::from_utf8_lossy(part).into_owned());
+        }
+    }
+    if files.is_empty() {
+        None
+    } else {
+        Some(files.into_iter().collect())
+    }
+}
+
+fn probe_merge_tree(repo_root: &Path, base_sha: &str, head_sha: &str) -> MergeTreeProbe {
+    if !is_hex_commit_sha(base_sha) || !is_hex_commit_sha(head_sha) {
+        return MergeTreeProbe::Skipped;
+    }
+    let Ok((rc, stdout, _truncated)) = run_readonly_git_bounded(
+        repo_root,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "-z",
+            base_sha,
+            head_sha,
+        ],
+        MAX_MERGE_TREE_BYTES,
+    ) else {
+        return MergeTreeProbe::Skipped;
+    };
+    match rc {
+        0 => MergeTreeProbe::Clean,
+        1 => match parse_merge_tree_name_only_z(&stdout) {
+            Some(files) => MergeTreeProbe::Conflicted(files),
+            None => MergeTreeProbe::Skipped,
+        },
+        _ => MergeTreeProbe::Skipped,
+    }
+}
+
+fn discover_task_branch_ref(
+    repo_root: &Path,
+    stored_task_id: &str,
+    local_id: &str,
+) -> Option<String> {
+    let mut candidate_ids: Vec<String> = Vec::new();
+    let stored_safe = stored_task_id.replace(':', "-");
+    for id in [stored_safe, local_id.to_owned()] {
+        if !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            && !candidate_ids.contains(&id)
+        {
+            candidate_ids.push(id);
+        }
+    }
+    for safe_id in candidate_ids {
+        let nested_pat = format!("refs/heads/*/{safe_id}-*");
+        let root_pat = format!("refs/heads/{safe_id}-*");
+        let Ok((rc, stdout, _)) = run_readonly_git_bounded(
+            repo_root,
+            &[
+                "for-each-ref",
+                "--format=%(refname:short)",
+                "--sort=-committerdate",
+                &nested_pat,
+                &root_pat,
+            ],
+            4_096,
+        ) else {
+            continue;
+        };
+        if rc != 0 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&stdout);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && is_safe_git_ref(trimmed) {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_merge_check_base_ref(repo_root: &Path) -> Option<(String, String)> {
+    if let Ok((0, stdout, false)) = run_readonly_git_bounded(
+        repo_root,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+        256,
+    ) {
+        let candidate = String::from_utf8_lossy(&stdout).trim().to_owned();
+        if is_safe_git_ref(&candidate)
+            && let Some(sha) = resolve_git_commit_sha(repo_root, &candidate)
+        {
+            return Some((candidate, sha));
+        }
+    }
+    for cand in ["origin/main", "origin/master", "main", "master"] {
+        if let Some(sha) = resolve_git_commit_sha(repo_root, cand) {
+            return Some((cand.to_owned(), sha));
+        }
+    }
+    None
+}
+
+fn git_rev_list_behind_count(repo_root: &Path, branch_sha: &str, base_sha: &str) -> Option<u64> {
+    if !is_hex_commit_sha(branch_sha) || !is_hex_commit_sha(base_sha) {
+        return None;
+    }
+    let range = format!("{branch_sha}..{base_sha}");
+    let (rc, stdout, truncated) =
+        run_readonly_git_bounded(repo_root, &["rev-list", "--count", &range], 64).ok()?;
+    if rc != 0 || truncated {
+        return None;
+    }
+    String::from_utf8_lossy(&stdout).trim().parse::<u64>().ok()
+}
+
+fn git_diff_name_only_z(
+    repo_root: &Path,
+    range_args: &[&str],
+) -> Result<Vec<String>, &'static str> {
+    let mut args = vec![
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-relative",
+        "--no-ext-diff",
+        "--no-textconv",
+    ];
+    args.extend_from_slice(range_args);
+    args.push("--");
+    let (rc, stdout, truncated) = run_readonly_git_bounded(repo_root, &args, MAX_MERGE_TREE_BYTES)?;
+    if truncated {
+        return Err("Changed-file list exceeded safety limit.");
+    }
+    if rc != 0 {
+        return Err("Unable to enumerate changed files.");
+    }
+    let mut files = BTreeSet::new();
+    for part in stdout.split(|&b| b == 0) {
+        if !part.is_empty() {
+            files.insert(String::from_utf8_lossy(part).into_owned());
+        }
+    }
+    Ok(files.into_iter().collect())
+}
+
+fn is_shared_surface_filename(filename: &str) -> bool {
+    let low = filename.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "package.json"
+            | "pyproject.toml"
+            | "setup.py"
+            | "setup.cfg"
+            | "pipfile"
+            | "cargo.toml"
+            | "go.mod"
+            | "gemfile"
+            | "pom.xml"
+            | "composer.json"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "pnpm-lock.yaml"
+            | "go.sum"
+            | "bun.lockb"
+            | ".env.example"
+            | ".env.sample"
+            | ".env.template"
+    ) || (low.starts_with("requirements") && low.ends_with(".txt"))
+        || low.starts_with("build.gradle")
+        || low.ends_with(".csproj")
+        || low.ends_with(".lock")
+        || low.contains(".generated.")
+}
+
+fn surface_key(raw_path: &str) -> Option<String> {
+    let normalized = raw_path.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    if parts.len() > 1 {
+        for (idx, seg) in parts[..parts.len() - 1].iter().enumerate() {
+            let low = seg.to_ascii_lowercase();
+            if matches!(low.as_str(), "migrations" | "migrate" | "generated") {
+                return Some(parts[..=idx].join("/"));
+            }
+        }
+    }
+    let filename = parts[parts.len() - 1];
+    if is_shared_surface_filename(filename) {
+        Some(parts.join("/"))
+    } else {
+        None
+    }
+}
+
+fn group_files_by_surface(files: &[String]) -> BTreeMap<String, Vec<String>> {
+    let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for file in files {
+        if let Some(surface) = surface_key(file) {
+            grouped.entry(surface).or_default().insert(file.clone());
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect()
+}
+
+fn probe_merge_check_siblings(
+    repo_root: &Path,
+    branch: &str,
+    branch_sha: &str,
+    base_sha: &str,
+    sibling_claims: &[SiblingClaimRow],
+    forbidden: &[&Path],
+) -> MergeCheckSiblingsV2 {
+    let mut out = MergeCheckSiblingsV2::default();
+    let mut unbranched_holders: Vec<MergeCheckSiblingHolderV2> = Vec::new();
+    let mut grouped: BTreeMap<String, Vec<MergeCheckSiblingHolderV2>> = BTreeMap::new();
+
+    for claim in sibling_claims {
+        let holder = MergeCheckSiblingHolderV2 {
+            task_id: sanitize_message(&claim.task_id, forbidden),
+            claim_id: sanitize_message(&claim.claim_id, forbidden),
+            claimed_by: sanitize_message(&claim.holder, forbidden),
+        };
+        let trimmed_branch = claim
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty());
+        let Some(sib_branch) = trimmed_branch else {
+            unbranched_holders.push(holder);
+            continue;
+        };
+        if sib_branch == branch {
+            // Bundle co-members sharing the same task branch never conflict with themselves.
+            continue;
+        }
+        grouped
+            .entry(sib_branch.to_owned())
+            .or_default()
+            .push(holder);
+    }
+
+    if !unbranched_holders.is_empty() {
+        const MAX_UNBRANCHED_HOLDERS: usize = 64;
+        if unbranched_holders.len() > MAX_UNBRANCHED_HOLDERS {
+            unbranched_holders.truncate(MAX_UNBRANCHED_HOLDERS);
+            out.truncated = true;
+        }
+        out.skipped.push(MergeCheckSiblingSkippedV2 {
+            branch: None,
+            tasks: unbranched_holders,
+            reason: "No branch recorded on the claim.".to_owned(),
+        });
+    }
+
+    if grouped.is_empty() {
+        return out;
+    }
+
+    if grouped.len() > MAX_MERGE_CHECK_SIBLINGS {
+        out.truncated = true;
+    }
+
+    let deadline = Instant::now() + MERGE_CHECK_SIBLING_BUDGET;
+    let mut our_surfaces_cache: Option<Result<BTreeMap<String, Vec<String>>, &'static str>> = None;
+
+    for (sib_branch, holders) in grouped.into_iter().take(MAX_MERGE_CHECK_SIBLINGS) {
+        let safe_sib_branch = sanitize_message(&sib_branch, forbidden);
+        if Instant::now() >= deadline {
+            out.truncated = true;
+            out.skipped.push(MergeCheckSiblingSkippedV2 {
+                branch: Some(safe_sib_branch),
+                tasks: holders,
+                reason: "Sibling probe time budget exceeded.".to_owned(),
+            });
+            break;
+        }
+
+        if !is_safe_git_ref(&sib_branch) {
+            out.skipped.push(MergeCheckSiblingSkippedV2 {
+                branch: Some(safe_sib_branch),
+                tasks: holders,
+                reason: "Sibling claim branch name is invalid.".to_owned(),
+            });
+            continue;
+        }
+
+        let Some(sib_sha) = resolve_git_commit_sha(repo_root, &sib_branch) else {
+            out.skipped.push(MergeCheckSiblingSkippedV2 {
+                branch: Some(safe_sib_branch),
+                tasks: holders,
+                reason: "Sibling branch does not exist in this repository.".to_owned(),
+            });
+            continue;
+        };
+
+        let conflict_files = match probe_merge_tree(repo_root, branch_sha, &sib_sha) {
+            MergeTreeProbe::Clean => {
+                out.probed = out.probed.saturating_add(1);
+                Vec::new()
+            }
+            MergeTreeProbe::Conflicted(files) => {
+                out.probed = out.probed.saturating_add(1);
+                let safe_files: Vec<String> = files
+                    .iter()
+                    .map(|f| sanitize_message(f, forbidden))
+                    .collect();
+                out.conflicts.push(MergeCheckSiblingConflictV2 {
+                    branch: safe_sib_branch.clone(),
+                    tasks: holders.clone(),
+                    files: safe_files,
+                });
+                files
+            }
+            MergeTreeProbe::Skipped => {
+                out.skipped.push(MergeCheckSiblingSkippedV2 {
+                    branch: Some(safe_sib_branch),
+                    tasks: holders,
+                    reason: "Conflict probe unavailable for sibling branch.".to_owned(),
+                });
+                continue;
+            }
+        };
+
+        let our_surfaces = our_surfaces_cache.get_or_insert_with(|| {
+            let range = format!("{base_sha}...{branch_sha}");
+            git_diff_name_only_z(repo_root, &[&range]).map(|files| group_files_by_surface(&files))
+        });
+
+        let Ok(our_surface_map) = our_surfaces.as_ref() else {
+            out.surface_skipped.push(MergeCheckSurfaceSkippedV2 {
+                branch: safe_sib_branch,
+                reason: "Unable to enumerate changed files for target branch.".to_owned(),
+            });
+            continue;
+        };
+        if our_surface_map.is_empty() {
+            continue;
+        }
+
+        let sib_range = format!("{base_sha}...{sib_sha}");
+        let sib_surface_map = match git_diff_name_only_z(repo_root, &[&sib_range]) {
+            Ok(files) => group_files_by_surface(&files),
+            Err(reason) => {
+                out.surface_skipped.push(MergeCheckSurfaceSkippedV2 {
+                    branch: safe_sib_branch,
+                    reason: sanitize_message(reason, forbidden),
+                });
+                continue;
+            }
+        };
+
+        let shared_keys: Vec<&String> = our_surface_map
+            .keys()
+            .filter(|k| sib_surface_map.contains_key(*k))
+            .collect();
+        if shared_keys.is_empty() {
+            continue;
+        }
+
+        let differing: HashSet<String> =
+            match git_diff_name_only_z(repo_root, &[branch_sha, &sib_sha]) {
+                Ok(files) => {
+                    let conflicted_set: HashSet<&str> =
+                        conflict_files.iter().map(String::as_str).collect();
+                    files
+                        .into_iter()
+                        .filter(|f| !conflicted_set.contains(f.as_str()))
+                        .collect()
+                }
+                Err(reason) => {
+                    out.surface_skipped.push(MergeCheckSurfaceSkippedV2 {
+                        branch: safe_sib_branch,
+                        reason: sanitize_message(reason, forbidden),
+                    });
+                    continue;
+                }
+            };
+
+        let mut hits: Vec<MergeCheckSharedSurfaceHitV2> = Vec::new();
+        for key in shared_keys {
+            let Some(our_files) = our_surface_map.get(key) else {
+                continue;
+            };
+            let Some(sib_files) = sib_surface_map.get(key) else {
+                continue;
+            };
+            let filtered_ours: Vec<String> = our_files
+                .iter()
+                .filter(|f| differing.contains(f.as_str()))
+                .map(|f| sanitize_message(f, forbidden))
+                .collect();
+            let filtered_sibs: Vec<String> = sib_files
+                .iter()
+                .filter(|f| differing.contains(f.as_str()))
+                .map(|f| sanitize_message(f, forbidden))
+                .collect();
+            if !filtered_ours.is_empty() && !filtered_sibs.is_empty() {
+                hits.push(MergeCheckSharedSurfaceHitV2 {
+                    surface: sanitize_message(key, forbidden),
+                    files: filtered_ours,
+                    sibling_files: filtered_sibs,
+                });
+            }
+        }
+        if !hits.is_empty() {
+            out.shared_surfaces.push(MergeCheckSiblingSurfaceV2 {
+                branch: safe_sib_branch,
+                tasks: holders,
+                surfaces: hits,
+            });
+        }
+    }
+
+    out
+}
+
+/// Build [`MergeCheckResponseV2`] using non-mutating `git merge-tree --write-tree` conflict
+/// diagnostics plus bounded sibling branch overlap and shared-surface checks (`R005`, `F003`).
 pub async fn build_merge_check(
     pool: &ReadOnlyPool,
     repo: &EnrolledRepository,
@@ -3800,91 +4282,248 @@ pub async fn build_merge_check(
     let task_owned = task_id.to_owned();
     let repo_clone = repo.clone();
 
-    pool.with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-        let Some(stored_task_id) = resolve_stored_task_id_in_conn(conn, &prd_owned, &task_owned)?
+    let prd_for_db = prd_owned.clone();
+    let task_for_db = task_owned.clone();
+    let repo_for_db = repo_clone.clone();
+    let db_ctx = pool
+        .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+            let forbidden = [
+                repo_for_db.repo_root.as_path(),
+                repo_for_db.state_dir.as_path(),
+            ];
+            let Some(stored_task_id) =
+                resolve_stored_task_id_in_conn(conn, &prd_for_db, &task_for_db)?
+            else {
+                return Err(ApiError::not_found(
+                    "task_not_found",
+                    "Task does not exist in this campaign.",
+                ));
+            };
+            let local_id = local_task_id(&stored_task_id, &prd_for_db).to_owned();
+            let has_branch_col = table_has_column(conn, "claims", "branch");
+
+            let recorded_branch: Option<String> = if has_branch_col {
+                conn.query_row(
+                    "SELECT branch FROM claims
+                     WHERE task_id = ?1
+                     ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END,
+                              claimed_at DESC, claim_id DESC
+                     LIMIT 1",
+                    params![stored_task_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?
+                .flatten()
+            } else {
+                None
+            };
+
+            let mut sibling_claims: Vec<SiblingClaimRow> = Vec::new();
+            let sibling_sql = if has_branch_col {
+                "SELECT claim_id, task_id, holder, branch
+                 FROM claims
+                 WHERE status = 'active' AND task_id != ?1
+                 ORDER BY claimed_at ASC, claim_id ASC"
+            } else {
+                "SELECT claim_id, task_id, holder, NULL
+                 FROM claims
+                 WHERE status = 'active' AND task_id != ?1
+                 ORDER BY claimed_at ASC, claim_id ASC"
+            };
+            let mut stmt = conn
+                .prepare_cached(sibling_sql)
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map(params![stored_task_id], |r| {
+                    Ok(SiblingClaimRow {
+                        claim_id: r.get(0)?,
+                        task_id: r.get(1)?,
+                        holder: r.get(2)?,
+                        branch: r.get(3)?,
+                    })
+                })
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                sibling_claims.push(r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?);
+            }
+
+            Ok(MergeCheckDbContext {
+                stored_task_id,
+                local_id,
+                recorded_branch,
+                sibling_claims,
+            })
+        })
+        .await?;
+
+    // Execute all read-only Git diagnostics AFTER releasing the SQLite ReadOnlyPool connection.
+    tokio::task::spawn_blocking(move || {
+        let forbidden = [
+            repo_clone.repo_root.as_path(),
+            repo_clone.state_dir.as_path(),
+        ];
+        let unavailable = |branch: Option<String>,
+                           base_ref: Option<String>,
+                           base_reason: Option<String>,
+                           reason: String| MergeCheckResponseV2 {
+            api_version: API_V2_VERSION.to_owned(),
+            repository_id: repo_clone.id.clone(),
+            prd_id: prd_owned.clone(),
+            task_id: db_ctx.local_id.clone(),
+            stored_task_id: db_ctx.stored_task_id.clone(),
+            available: false,
+            ok: false,
+            branch,
+            base_ref,
+            remote_checked: false,
+            base_reason,
+            behind_count: None,
+            has_conflicts: None,
+            conflict_probe: None,
+            reason: Some(reason),
+            siblings: MergeCheckSiblingsV2::default(),
+        };
+
+        let dot_git_meta = std::fs::symlink_metadata(repo_clone.repo_root.join(".git")).ok();
+        let has_local_git_marker = dot_git_meta
+            .as_ref()
+            .is_some_and(|m| !m.file_type().is_symlink() && (m.is_dir() || m.is_file()));
+        if !has_local_git_marker || GitRepo::discover(&repo_clone.repo_root).is_err() {
+            return unavailable(
+                None,
+                None,
+                Some("Not a Git repository.".to_owned()),
+                "Repository root is not a Git repository.".to_owned(),
+            );
+        }
+
+        let resolved_branch = match db_ctx
+            .recorded_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+        {
+            Some(raw_branch) => {
+                if !is_safe_git_ref(raw_branch) {
+                    return unavailable(
+                        None,
+                        None,
+                        None,
+                        "Recorded claim branch name is invalid.".to_owned(),
+                    );
+                }
+                raw_branch.to_owned()
+            }
+            None => match discover_task_branch_ref(
+                &repo_clone.repo_root,
+                &db_ctx.stored_task_id,
+                &db_ctx.local_id,
+            ) {
+                Some(found) => found,
+                None => {
+                    return unavailable(
+                        None,
+                        None,
+                        None,
+                        "No claim with a recorded branch found for this task.".to_owned(),
+                    );
+                }
+            },
+        };
+
+        let safe_branch = sanitize_message(&resolved_branch, &forbidden);
+        let Some(branch_sha) = resolve_git_commit_sha(&repo_clone.repo_root, &resolved_branch)
         else {
-            return Err(ApiError::not_found(
-                "task_not_found",
-                "Task does not exist in this campaign.",
-            ));
-        };
-        let local_id = local_task_id(&stored_task_id, &prd_owned).to_owned();
-
-        let Ok(git_repo) = GitRepo::discover(&repo_clone.repo_root) else {
-            return Ok(MergeCheckResponseV2 {
-                api_version: API_V2_VERSION.to_owned(),
-                repository_id: repo_clone.id,
-                prd_id: prd_owned,
-                task_id: local_id,
-                stored_task_id,
-                available: false,
-                ok: true,
-                branch: None,
-                base_ref: None,
-                remote_checked: false,
-                base_reason: Some("Not a Git repository.".to_owned()),
-                behind_count: None,
-                has_conflicts: None,
-                conflict_probe: None,
-                reason: Some("Repository root is not a Git repository.".to_owned()),
-                siblings: MergeCheckSiblingsV2::default(),
-            });
+            return unavailable(
+                Some(safe_branch),
+                None,
+                None,
+                "Task branch does not exist in this repository.".to_owned(),
+            );
         };
 
-        let head_info = git_repo.head_info().ok();
-        let branch = head_info.as_ref().and_then(|h| h.branch.clone());
-        let base_ref = if git_repo.rev_parse_commit("main").is_ok() {
-            "main"
-        } else if git_repo.rev_parse_commit("master").is_ok() {
-            "master"
+        let Some((base_ref, base_sha)) = resolve_merge_check_base_ref(&repo_clone.repo_root) else {
+            return unavailable(
+                Some(safe_branch),
+                None,
+                Some(
+                    "Could not determine a base branch (origin/HEAD, main, or master).".to_owned(),
+                ),
+                "Base branch could not be resolved.".to_owned(),
+            );
+        };
+        let safe_base_ref = sanitize_message(&base_ref, &forbidden);
+
+        let Some(behind_count) =
+            git_rev_list_behind_count(&repo_clone.repo_root, &branch_sha, &base_sha)
+        else {
+            return unavailable(
+                Some(safe_branch),
+                Some(safe_base_ref),
+                None,
+                "Unable to compute commit distance from base branch.".to_owned(),
+            );
+        };
+
+        let (has_conflicts, conflict_probe, base_conflict_count) =
+            match probe_merge_tree(&repo_clone.repo_root, &base_sha, &branch_sha) {
+                MergeTreeProbe::Clean => (Some(false), Some("merge-tree".to_owned()), 0usize),
+                MergeTreeProbe::Conflicted(files) => {
+                    (Some(true), Some("merge-tree".to_owned()), files.len())
+                }
+                MergeTreeProbe::Skipped => (None, Some("skipped".to_owned()), 0usize),
+            };
+
+        let siblings = probe_merge_check_siblings(
+            &repo_clone.repo_root,
+            &resolved_branch,
+            &branch_sha,
+            &base_sha,
+            &db_ctx.sibling_claims,
+            &forbidden,
+        );
+
+        let stale = behind_count > 0;
+        let conflicted = has_conflicts == Some(true);
+        let ok = !stale && !conflicted;
+        let reason = if conflicted {
+            Some(format!(
+                "Branch conflicts with {safe_base_ref} ({base_conflict_count} file(s))."
+            ))
+        } else if stale {
+            Some(format!(
+                "Branch is {behind_count} commit(s) behind {safe_base_ref}."
+            ))
+        } else if has_conflicts.is_none() {
+            Some("Conflict probe unavailable on this Git version.".to_owned())
         } else {
-            "HEAD"
+            None
         };
 
-        match merge_check(&git_repo, base_ref, Some("HEAD")) {
-            Ok(report) => Ok(MergeCheckResponseV2 {
-                api_version: API_V2_VERSION.to_owned(),
-                repository_id: repo_clone.id,
-                prd_id: prd_owned,
-                task_id: local_id,
-                stored_task_id,
-                available: true,
-                ok: report.fresh,
-                branch,
-                base_ref: Some(report.base_ref),
-                remote_checked: false,
-                base_reason: None,
-                behind_count: Some(u64::try_from(report.behind_base).unwrap_or(u64::MAX)),
-                has_conflicts: None,
-                conflict_probe: None,
-                reason: if report.fresh {
-                    None
-                } else {
-                    Some("Branch is behind base or working tree is dirty.".to_owned())
-                },
-                siblings: MergeCheckSiblingsV2::default(),
-            }),
-            Err(err) => Ok(MergeCheckResponseV2 {
-                api_version: API_V2_VERSION.to_owned(),
-                repository_id: repo_clone.id,
-                prd_id: prd_owned,
-                task_id: local_id,
-                stored_task_id,
-                available: false,
-                ok: true,
-                branch,
-                base_ref: Some(base_ref.to_owned()),
-                remote_checked: false,
-                base_reason: Some(sanitize_message(&err.to_string(), &[&repo_clone.repo_root])),
-                behind_count: None,
-                has_conflicts: None,
-                conflict_probe: None,
-                reason: Some(sanitize_message(&err.to_string(), &[&repo_clone.repo_root])),
-                siblings: MergeCheckSiblingsV2::default(),
-            }),
+        MergeCheckResponseV2 {
+            api_version: API_V2_VERSION.to_owned(),
+            repository_id: repo_clone.id,
+            prd_id: prd_owned,
+            task_id: db_ctx.local_id,
+            stored_task_id: db_ctx.stored_task_id,
+            available: true,
+            ok,
+            branch: Some(safe_branch),
+            base_ref: Some(safe_base_ref),
+            remote_checked: false,
+            base_reason: None,
+            behind_count: Some(behind_count),
+            has_conflicts,
+            conflict_probe,
+            reason,
+            siblings,
         }
     })
     .await
+    .map_err(|e| ApiError::bad_gateway("merge_check_worker_failed", e.to_string(), &[]))
 }
 
 /// Build [`ConflictsResponseV2`] via bulk SQL reads of tasks, active claims, and conflict locks.
@@ -4570,4 +5209,655 @@ pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> Fron
 #[must_use]
 pub fn task_status_str(status: TaskStatus) -> String {
     status.to_string()
+}
+
+fn is_host_path_boundary(prev: Option<char>) -> bool {
+    prev.is_none_or(|c| {
+        c.is_whitespace() || matches!(c, '=' | '(' | '[' | '{' | '"' | '\'' | '`' | ':' | ',')
+    })
+}
+
+fn is_host_path_terminator(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|')
+}
+
+fn is_allowed_api_route_path(rest: &str) -> bool {
+    if rest == "api" || rest.starts_with("api/") {
+        return true;
+    }
+    if let Some(after_hosts) = rest.strip_prefix("hosts/")
+        && let Some((slug, tail)) = after_hosts.split_once('/')
+    {
+        let valid_slug = !slug.is_empty()
+            && slug.as_bytes()[0].is_ascii_alphanumeric()
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        return valid_slug && (tail == "api" || tail.starts_with("api/"));
+    }
+    false
+}
+
+fn consume_path_token(s: &str) -> usize {
+    for (idx, ch) in s.char_indices() {
+        if is_host_path_terminator(ch) {
+            return idx;
+        }
+    }
+    s.len()
+}
+
+fn scrub_absolute_fs_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut prev: Option<char> = None;
+
+    while i < input.len() {
+        let rest = &input[i..];
+        let mut chars = rest.chars();
+        let Some(ch) = chars.next() else {
+            break;
+        };
+
+        if is_host_path_boundary(prev) {
+            if rest.starts_with("file://") {
+                let len = consume_path_token(rest);
+                if len > "file://".len() {
+                    out.push_str("[path]");
+                    i += len;
+                    prev = Some(']');
+                    continue;
+                }
+            }
+            if ch.is_ascii_alphabetic()
+                && rest.as_bytes().get(1) == Some(&b':')
+                && rest.as_bytes().get(2) == Some(&b'\\')
+            {
+                let len = consume_path_token(rest);
+                if len > 3 {
+                    out.push_str("[path]");
+                    i += len;
+                    prev = Some(']');
+                    continue;
+                }
+            }
+            if ch == '/' {
+                let next_ch = chars.next();
+                if let Some(nc) = next_ch
+                    && nc != '/'
+                    && !is_host_path_terminator(nc)
+                {
+                    let len = consume_path_token(rest);
+                    let candidate_rest = &rest[1..len];
+                    if !candidate_rest.is_empty() && !is_allowed_api_route_path(candidate_rest) {
+                        out.push_str("[path]");
+                        i += len;
+                        prev = Some(']');
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+        prev = Some(ch);
+    }
+    out
+}
+
+fn sanitize_host_log_text(
+    raw: &str,
+    forbidden_paths: &[&Path],
+    max_len: usize,
+    fallback: &str,
+) -> String {
+    let mut cleaned = scrub_untruncated(raw, forbidden_paths);
+    cleaned = scrub_absolute_fs_paths(&cleaned);
+    let normalized: String = cleaned
+        .chars()
+        .map(|ch| if ch < ' ' || ch == '\u{7f}' { ' ' } else { ch })
+        .collect();
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return fallback.to_owned();
+    }
+    if trimmed.len() <= max_len {
+        return trimmed.to_owned();
+    }
+    let mut cut = max_len;
+    while cut > 0 && !trimmed.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    trimmed[..cut].to_owned()
+}
+
+fn normalize_host_timestamp(raw: Option<&str>, fallback: &str) -> String {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback.to_owned();
+    };
+    if let Ok(ts) = Timestamp::parse_rfc3339_z(text) {
+        return ts.to_rfc3339_z();
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(text) {
+        return dt
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    }
+    fallback.to_owned()
+}
+
+fn extract_frontier_target_and_details(
+    action: &str,
+    record: &Map<String, Value>,
+    data_obj: Option<&Map<String, Value>>,
+    forbidden: &[&Path],
+) -> (Option<String>, String) {
+    let raw_target = if let Some(tid) = record.get("target_id").and_then(Value::as_str)
+        && !tid.trim().is_empty()
+    {
+        let kind = record
+            .get("target_kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if kind.is_empty() {
+            Some(tid.trim().to_owned())
+        } else {
+            Some(format!("{kind}:{}", tid.trim()))
+        }
+    } else if let Some(d) = data_obj {
+        if let Some(tid) = d.get("task_id").and_then(Value::as_str) {
+            Some(format!("task:{tid}"))
+        } else if let Some(bid) = d.get("bundle_id").and_then(Value::as_str) {
+            Some(format!("bundle:{bid}"))
+        } else if let Some(pid) = d.get("prd_id").and_then(Value::as_str) {
+            Some(format!("prd:{pid}"))
+        } else if let Some(cid) = d.get("claim_id").and_then(Value::as_str) {
+            Some(format!("claim:{cid}"))
+        } else {
+            d.get("project_id")
+                .and_then(Value::as_str)
+                .map(|p| format!("project:{p}"))
+        }
+    } else {
+        None
+    };
+
+    let target = raw_target
+        .as_deref()
+        .map(|t| sanitize_host_log_text(t, forbidden, 256, ""))
+        .filter(|t| !t.is_empty());
+
+    let mut details: Vec<String> = Vec::new();
+    if let Some(d) = data_obj {
+        if let (Some(src), Some(dst)) = (
+            d.get("from").and_then(Value::as_str),
+            d.get("to").and_then(Value::as_str),
+        ) {
+            details.push(format!("{src} -> {dst}"));
+        }
+        if let Some(phase) = d.get("phase").and_then(Value::as_str)
+            && !phase.trim().is_empty()
+        {
+            details.push(format!("phase={}", phase.trim()));
+        }
+        if let Some(status) = d.get("status").and_then(Value::as_str)
+            && !status.trim().is_empty()
+        {
+            details.push(format!("status={}", status.trim()));
+        }
+        if let Some(reason) = d.get("reason").and_then(Value::as_str)
+            && !reason.trim().is_empty()
+        {
+            details.push(format!("reason={}", reason.trim()));
+        }
+        if let Some(msg) = d.get("message").and_then(Value::as_str)
+            && !msg.trim().is_empty()
+        {
+            details.push(msg.trim().to_owned());
+        }
+    }
+
+    let base = match target.as_deref() {
+        Some(t) => format!("{action} ({t})"),
+        None => action.to_owned(),
+    };
+    let raw_msg = if details.is_empty() {
+        base
+    } else {
+        format!("{base}: {}", details.join("; "))
+    };
+    let message = sanitize_host_log_text(&raw_msg, forbidden, 1_024, action);
+    (target, message)
+}
+
+fn read_repo_frontier_log_tail(
+    repo: &EnrolledRepository,
+    observed_at: &str,
+    forbidden: &[&Path],
+) -> (Vec<HostLogEntryV2>, bool) {
+    let safe_label = sanitize_host_log_text(&repo.label, forbidden, 256, &repo.id);
+    let warn_entry = |msg: &str| HostLogEntryV2 {
+        timestamp: observed_at.to_owned(),
+        source: HostLogSourceV2::Frontier,
+        level: HostLogLevelV2::Warn,
+        action: "frontier.unavailable".to_owned(),
+        repository_id: Some(repo.id.clone()),
+        repository_label: Some(safe_label.clone()),
+        actor: None,
+        target: None,
+        message: msg.to_owned(),
+    };
+
+    let Ok(root_meta) = std::fs::symlink_metadata(&repo.repo_root) else {
+        return (
+            vec![warn_entry("Enrolled repository root is unavailable.")],
+            false,
+        );
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return (
+            vec![warn_entry("Enrolled repository root is unavailable.")],
+            false,
+        );
+    }
+
+    if ensure_no_symlink_under(&repo.state_dir, Path::new(EVENTS_LOG_FILENAME)).is_err() {
+        return (
+            vec![warn_entry(
+                "Repository event frontier log is unavailable or refused.",
+            )],
+            false,
+        );
+    }
+    let events_path = repo.state_dir.join(EVENTS_LOG_FILENAME);
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let Ok(mut file) = opts.open(&events_path) else {
+        return (
+            vec![warn_entry(
+                "Repository event frontier log is unavailable or refused.",
+            )],
+            false,
+        );
+    };
+
+    let Ok(meta) = file.metadata() else {
+        return (
+            vec![warn_entry(
+                "Repository event frontier log metadata unavailable.",
+            )],
+            false,
+        );
+    };
+    if !meta.is_file() {
+        return (
+            vec![warn_entry(
+                "Repository event frontier log is not a regular file.",
+            )],
+            false,
+        );
+    }
+
+    let size = meta.len();
+    let mut truncated = false;
+    let sought_past_start = if size > MAX_HOST_EVENT_TAIL_BYTES {
+        use std::io::{Seek, SeekFrom};
+        truncated = true;
+        let seek_pos = size.saturating_sub(MAX_HOST_EVENT_TAIL_BYTES);
+        if file.seek(SeekFrom::Start(seek_pos)).is_err() {
+            return (
+                vec![warn_entry("Unable to seek repository event frontier log.")],
+                false,
+            );
+        }
+        true
+    } else {
+        false
+    };
+
+    let mut raw = Vec::new();
+    let read_cap = MAX_HOST_EVENT_TAIL_BYTES.saturating_add(1);
+    if std::io::Read::by_ref(&mut file)
+        .take(read_cap)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return (
+            vec![warn_entry("Unable to read repository event frontier log.")],
+            false,
+        );
+    }
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_HOST_EVENT_TAIL_BYTES {
+        truncated = true;
+        let drop_prefix = raw
+            .len()
+            .saturating_sub(usize::try_from(MAX_HOST_EVENT_TAIL_BYTES).unwrap_or(131_072));
+        raw.drain(..drop_prefix);
+    }
+
+    let slice = if sought_past_start || truncated {
+        match raw.iter().position(|&b| b == b'\n') {
+            Some(pos) => &raw[pos + 1..],
+            None => &[][..],
+        }
+    } else {
+        &raw[..]
+    };
+
+    let text = String::from_utf8_lossy(slice);
+    let mut entries: Vec<HostLogEntryV2> = Vec::new();
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if entries.len() >= MAX_HOST_EVENTS_PER_REPO {
+            truncated = true;
+            break;
+        }
+
+        let payload_obj = record.get("payload").and_then(Value::as_object);
+        let raw_action = payload_obj
+            .and_then(|p| p.get("action"))
+            .and_then(Value::as_str)
+            .or_else(|| record.get("action").and_then(Value::as_str))
+            .unwrap_or("event");
+        let action = sanitize_host_log_text(raw_action, forbidden, 128, "event");
+
+        let data_obj = payload_obj
+            .and_then(|p| p.get("data"))
+            .and_then(Value::as_object)
+            .or_else(|| record.get("payload_json").and_then(Value::as_object));
+
+        let ts_raw = record
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .or_else(|| record.get("created_at").and_then(Value::as_str));
+        let timestamp = normalize_host_timestamp(ts_raw, observed_at);
+
+        let actor = record
+            .get("actor")
+            .and_then(Value::as_str)
+            .map(|a| sanitize_host_log_text(a, forbidden, 256, ""))
+            .filter(|a| !a.is_empty());
+
+        let (target, message) =
+            extract_frontier_target_and_details(&action, &record, data_obj, forbidden);
+        let lower_action = action.to_ascii_lowercase();
+        let level = if lower_action.contains("reject")
+            || lower_action.contains("expire")
+            || lower_action.contains("reap")
+            || lower_action.contains("block")
+        {
+            HostLogLevelV2::Warn
+        } else {
+            HostLogLevelV2::Info
+        };
+
+        entries.push(HostLogEntryV2 {
+            timestamp,
+            source: HostLogSourceV2::Frontier,
+            level,
+            action,
+            repository_id: Some(repo.id.clone()),
+            repository_label: Some(safe_label.clone()),
+            actor,
+            target,
+            message,
+        });
+    }
+
+    (entries, truncated)
+}
+
+fn score_job_to_host_log(
+    job: ScoreJobStatusV2,
+    repo_labels: &HashMap<String, String>,
+    observed_at: &str,
+    forbidden: &[&Path],
+) -> HostLogEntryV2 {
+    let (state_str, level) = match job.state {
+        ScoreJobStateV2::Queued => ("queued", HostLogLevelV2::Info),
+        ScoreJobStateV2::Running => ("running", HostLogLevelV2::Info),
+        ScoreJobStateV2::Succeeded => ("succeeded", HostLogLevelV2::Info),
+        ScoreJobStateV2::Failed => ("failed", HostLogLevelV2::Error),
+    };
+    let action = format!("score.{state_str}");
+    let raw_ts = job
+        .finished_at
+        .as_deref()
+        .or(job.started_at.as_deref())
+        .unwrap_or(&job.queued_at);
+    let timestamp = normalize_host_timestamp(Some(raw_ts), observed_at);
+    let repository_label = repo_labels
+        .get(&job.repository_id)
+        .map(|l| sanitize_host_log_text(l, forbidden, 256, &job.repository_id));
+    let target = job
+        .task_id
+        .as_deref()
+        .or(job.prd_id.as_deref())
+        .or(Some(job.job_id.as_str()))
+        .map(|t| sanitize_host_log_text(t, forbidden, 256, ""))
+        .filter(|t| !t.is_empty());
+
+    let mut msg_parts = vec![format!(
+        "Score job {} {state_str} (scored={})",
+        job.job_id, job.scored_count
+    )];
+    if let Some(ref prov) = job.provider_used
+        && !prov.trim().is_empty()
+    {
+        msg_parts.push(format!("provider={}", prov.trim()));
+    }
+    if let Some(ref code) = job.error_code
+        && !code.trim().is_empty()
+    {
+        msg_parts.push(format!("error={}", code.trim()));
+    }
+    if let Some(ref err_msg) = job.error_message
+        && !err_msg.trim().is_empty()
+    {
+        msg_parts.push(err_msg.trim().to_owned());
+    }
+    let message = sanitize_host_log_text(&msg_parts.join("; "), forbidden, 1_024, &action);
+
+    HostLogEntryV2 {
+        timestamp,
+        source: HostLogSourceV2::ScoreJob,
+        level,
+        action,
+        repository_id: Some(job.repository_id),
+        repository_label,
+        actor: None,
+        target,
+        message,
+    }
+}
+
+fn sanitize_controller_log_entry(
+    entry: HostLogEntryV2,
+    observed_at: &str,
+    forbidden: &[&Path],
+) -> HostLogEntryV2 {
+    let action = sanitize_host_log_text(&entry.action, forbidden, 128, "controller.event");
+    let message = sanitize_host_log_text(&entry.message, forbidden, 1_024, &action);
+    HostLogEntryV2 {
+        timestamp: normalize_host_timestamp(Some(&entry.timestamp), observed_at),
+        source: entry.source,
+        level: entry.level,
+        action,
+        repository_id: entry.repository_id,
+        repository_label: entry
+            .repository_label
+            .as_deref()
+            .map(|s| sanitize_host_log_text(s, forbidden, 256, ""))
+            .filter(|s| !s.is_empty()),
+        actor: entry
+            .actor
+            .as_deref()
+            .map(|s| sanitize_host_log_text(s, forbidden, 256, ""))
+            .filter(|s| !s.is_empty()),
+        target: entry
+            .target
+            .as_deref()
+            .map(|s| sanitize_host_log_text(s, forbidden, 256, ""))
+            .filter(|s| !s.is_empty()),
+        message,
+    }
+}
+
+/// Build bounded, path-redacted [`HostDiagnosticsResponseV2`] merging enrolled repositories'
+/// `events.jsonl` tails, tracked score jobs, and controller diagnostic logs (`R005`, `F003`).
+#[allow(clippy::too_many_arguments)]
+pub async fn build_host_diagnostics(
+    machine: MachineIdentityV2,
+    allow_writes: bool,
+    actor: Option<String>,
+    allowed_origins_count: u64,
+    repositories: Vec<EnrolledRepository>,
+    controller_logs: (Vec<HostLogEntryV2>, bool),
+    score_jobs: (Vec<ScoreJobStatusV2>, bool),
+) -> HostDiagnosticsResponseV2 {
+    let observed_at = Timestamp::now().to_rfc3339_z();
+    let writable_count = repositories
+        .iter()
+        .filter(|r| allow_writes && r.native_writer)
+        .count();
+    let enrolled_count = repositories.len();
+    let read_only_count = enrolled_count.saturating_sub(writable_count);
+
+    let machine_fallback = machine.clone();
+    let actor_fallback = actor.clone();
+    let observed_fallback = observed_at.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let mut forbidden_owned: Vec<PathBuf> = Vec::with_capacity(repositories.len() * 2);
+        let mut repo_labels: HashMap<String, String> = HashMap::with_capacity(repositories.len());
+        for repo in &repositories {
+            forbidden_owned.push(repo.repo_root.clone());
+            forbidden_owned.push(repo.state_dir.clone());
+            repo_labels.insert(repo.id.clone(), repo.label.clone());
+        }
+        let forbidden_refs: Vec<&Path> = forbidden_owned.iter().map(PathBuf::as_path).collect();
+
+        let (raw_controller_logs, controller_truncated) = controller_logs;
+        let (raw_score_jobs, score_jobs_truncated) = score_jobs;
+        let mut logs_truncated = controller_truncated || score_jobs_truncated;
+        let mut entries: Vec<HostLogEntryV2> = Vec::new();
+
+        // 1. Enrolled repository `events.jsonl` bounded tails (O_NOFOLLOW + fstat).
+        for repo in &repositories {
+            let (repo_logs, repo_trunc) =
+                read_repo_frontier_log_tail(repo, &observed_at, &forbidden_refs);
+            if repo_trunc {
+                logs_truncated = true;
+            }
+            entries.extend(repo_logs);
+        }
+
+        // 2. Score job records.
+        for job in raw_score_jobs {
+            entries.push(score_job_to_host_log(
+                job,
+                &repo_labels,
+                &observed_at,
+                &forbidden_refs,
+            ));
+        }
+
+        // 3. Controller logs (re-scrubbed against all enrolled repo/state paths).
+        let has_controller_entry = raw_controller_logs
+            .iter()
+            .any(|e| e.source == HostLogSourceV2::Controller);
+        for entry in raw_controller_logs {
+            entries.push(sanitize_controller_log_entry(
+                entry,
+                &observed_at,
+                &forbidden_refs,
+            ));
+        }
+        if !has_controller_entry {
+            entries.push(HostLogEntryV2 {
+                timestamp: observed_at.clone(),
+                source: HostLogSourceV2::Controller,
+                level: HostLogLevelV2::Info,
+                action: "controller.ready".to_owned(),
+                repository_id: None,
+                repository_label: None,
+                actor: None,
+                target: None,
+                message: "Anvil API v2 controller is running.".to_owned(),
+            });
+        }
+
+        // Deterministic newest-first merge capped at MAX_HOST_LOG_ENTRIES.
+        entries.sort_by(|a, b| {
+            b.timestamp
+                .cmp(&a.timestamp)
+                .then_with(|| a.action.cmp(&b.action))
+                .then_with(|| a.repository_id.cmp(&b.repository_id))
+                .then_with(|| a.target.cmp(&b.target))
+                .then_with(|| a.message.cmp(&b.message))
+        });
+        if entries.len() > MAX_HOST_LOG_ENTRIES {
+            entries.truncate(MAX_HOST_LOG_ENTRIES);
+            logs_truncated = true;
+        }
+
+        HostDiagnosticsResponseV2 {
+            api_version: API_V2_VERSION.to_owned(),
+            observed_at,
+            host_label: machine.label.clone(),
+            machine,
+            anvil_version: env!("CARGO_PKG_VERSION").to_owned(),
+            schema_version: u64::from(anvil_store::SCHEMA_VERSION),
+            enrolled_repositories: u64::try_from(enrolled_count).unwrap_or(u64::MAX),
+            write_policy: HostWritePolicyV2 {
+                allow_writes,
+                actor: if allow_writes { actor } else { None },
+                mode: if allow_writes {
+                    HostWriteModeV2::ReadWrite
+                } else {
+                    HostWriteModeV2::ReadOnly
+                },
+                writable_repositories: u64::try_from(writable_count).unwrap_or(u64::MAX),
+                read_only_repositories: u64::try_from(read_only_count).unwrap_or(u64::MAX),
+                allowed_origins_count,
+            },
+            logs: entries,
+            logs_truncated,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| HostDiagnosticsResponseV2 {
+        api_version: API_V2_VERSION.to_owned(),
+        observed_at: observed_fallback,
+        host_label: machine_fallback.label.clone(),
+        machine: machine_fallback,
+        anvil_version: env!("CARGO_PKG_VERSION").to_owned(),
+        schema_version: u64::from(anvil_store::SCHEMA_VERSION),
+        enrolled_repositories: u64::try_from(enrolled_count).unwrap_or(u64::MAX),
+        write_policy: HostWritePolicyV2 {
+            allow_writes,
+            actor: if allow_writes { actor_fallback } else { None },
+            mode: if allow_writes {
+                HostWriteModeV2::ReadWrite
+            } else {
+                HostWriteModeV2::ReadOnly
+            },
+            writable_repositories: u64::try_from(writable_count).unwrap_or(u64::MAX),
+            read_only_repositories: u64::try_from(read_only_count).unwrap_or(u64::MAX),
+            allowed_origins_count,
+        },
+        logs: Vec::new(),
+        logs_truncated: false,
+    })
 }
