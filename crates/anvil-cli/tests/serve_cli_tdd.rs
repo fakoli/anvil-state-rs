@@ -1500,3 +1500,767 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
         );
     }
 }
+
+fn http_get_with_headers(port: u16, path: &str, extra_headers: &[(&str, &str)]) -> HttpResp {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect 127.0.0.1");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let has_host = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let mut req = format!("GET {path} HTTP/1.1\r\n");
+    if !has_host {
+        req.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header separator");
+    let header_text = String::from_utf8_lossy(&raw[..sep]).into_owned();
+    let status = header_text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("HTTP status code");
+    let body = decode_http_body(&header_text, &raw[sep + 4..]);
+    HttpResp {
+        status,
+        headers: header_text,
+        body,
+    }
+}
+
+#[test]
+fn serve_cli_tdd_web_host_add_list_remove_strict_validation_and_caps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let neutral_cwd = tmp.path().join("neutral");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&neutral_cwd).unwrap();
+
+    // 1. `describe --json` exposes `serve host-add`, `serve host-list`, `serve host-remove`, `serve config`,
+    //    and `web --help` advertises default port `8780`.
+    let (ok_help, _, help_out, err_help) = run_cli(&neutral_cwd, &home, &[], &["web", "--help"]);
+    assert!(ok_help, "web --help failed: {err_help}");
+    assert!(
+        help_out.contains("8780"),
+        "web --help must document default port 8780: {help_out}"
+    );
+    assert!(
+        !help_out.contains("8741"),
+        "web --help must not carry stale port 8741: {help_out}"
+    );
+
+    let (ok_d, desc_j, _, _) = run_cli(&neutral_cwd, &home, &[], &["describe", "--json"]);
+    assert!(ok_d);
+    let cmds = desc_j["data"]["commands"].as_array().unwrap();
+    for sub in [
+        "serve host-add",
+        "serve host-list",
+        "serve host-remove",
+        "serve config",
+    ] {
+        assert!(
+            cmds.iter().any(|c| c["path"].as_str() == Some(sub)),
+            "describe must expose `{sub}`"
+        );
+    }
+
+    // 2. AC2: Disallowed URLs (`http://example.test`, `http://localhost:8780`, paths, credentials,
+    //    unspecified IPs, reserved/invalid IDs, secret labels) MUST exit non-zero WITHOUT creating
+    //    or mutating `~/.anvil/serve-catalog.json`!
+    let default_catalog = home.join(".anvil").join("serve-catalog.json");
+    for (bad_id, bad_url) in [
+        ("peer-http", "http://example.test"),
+        ("peer-localhost", "http://localhost:8780"),
+        ("peer-https-localhost", "https://localhost:8780"),
+        ("peer-path", "https://peer.example.test/api"),
+        ("peer-creds", "https://user:pass@peer.example.test"),
+        ("peer-unspec", "https://0.0.0.0:8780"),
+        ("peer-loop2", "http://127.0.0.2:8780"),
+        ("local", "https://peer.example.test"),
+        ("local-controller", "https://peer.example.test"),
+        ("BadUpper", "https://peer.example.test"),
+    ] {
+        let (ok_bad, bad_j, _, _) = run_cli(
+            &neutral_cwd,
+            &home,
+            &[],
+            &["--json", "web", "host-add", bad_id, bad_url],
+        );
+        assert!(
+            !ok_bad,
+            "host-add({bad_id:?}, {bad_url:?}) must fail closed: {bad_j}"
+        );
+        assert_eq!(bad_j["ok"], false);
+        assert_eq!(bad_j["error"]["code"], "invalid_input");
+        assert!(
+            !default_catalog.exists(),
+            "rejected host-add({bad_id:?}, {bad_url:?}) must not create serve-catalog.json"
+        );
+    }
+
+    let (ok_sec, sec_j, _, _) = run_cli(
+        &neutral_cwd,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "host-add",
+            "peer-sec",
+            "https://peer.example.test",
+            "--label",
+            "ghp_0123456789abcdefghijklmnopqrstuvwxyz",
+        ],
+    );
+    assert!(!ok_sec, "secret-bearing label must fail closed: {sec_j}");
+    assert!(!default_catalog.exists());
+
+    // 3. AC1: `host-add`, `host-list`, and `host-remove` with `--json` persist `0600` symlink-safe
+    //    `~/.anvil/serve-catalog.json` v2 with canonical origin normalization and zero `~/.anvil/web/`.
+    let (ok_add, add_j, _, err_add) = run_cli(
+        &neutral_cwd,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "host-add",
+            "peer-east",
+            "https://Peer.Example.Test:8443",
+            "--label",
+            "East Build Node",
+        ],
+    );
+    assert!(ok_add, "host-add failed: {add_j} / {err_add}");
+    assert_eq!(add_j["data"]["schema_version"], 2);
+    assert_eq!(add_j["data"]["host_count"], 1);
+    assert_eq!(add_j["data"]["host"]["id"], "peer-east");
+    assert_eq!(add_j["data"]["host"]["label"], "East Build Node");
+    assert_eq!(
+        add_j["data"]["host"]["url"],
+        "https://peer.example.test:8443"
+    );
+    assert_eq!(add_j["data"]["host"]["proxy_path"], "/hosts/peer-east");
+    assert!(default_catalog.is_file());
+    assert!(!home.join(".anvil").join("web").exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&default_catalog).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "serve-catalog.json must be owner-private 0600");
+    }
+
+    // Confirm invalid host-add after catalog exists leaves existing file byte-for-byte unchanged!
+    let bytes_before = fs::read(&default_catalog).unwrap();
+    let (ok_bad2, _, _, _) = run_cli(
+        &neutral_cwd,
+        &home,
+        &[],
+        &["--json", "web", "host-add", "bad", "http://example.test"],
+    );
+    assert!(!ok_bad2);
+    assert_eq!(
+        fs::read(&default_catalog).unwrap(),
+        bytes_before,
+        "failed host-add must not mutate existing serve-catalog.json"
+    );
+
+    // Wire round-trip verification via `anvil_server::workspaces::load_serve_catalog`.
+    let server_cat = anvil_server::workspaces::load_serve_catalog(&default_catalog)
+        .expect("anvil-server must load host-add serve-catalog.json cleanly");
+    assert_eq!(server_cat.schema_version, 2);
+    assert_eq!(server_cat.remote_hosts.len(), 1);
+    assert_eq!(server_cat.remote_hosts[0].id, "peer-east");
+    assert_eq!(
+        server_cat.remote_hosts[0].url,
+        "https://peer.example.test:8443"
+    );
+
+    // Upsert same ID updates label & URL cleanly without duplicating.
+    let (ok_upd, upd_j, _, err_upd) = run_cli(
+        &neutral_cwd,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "host-add",
+            "peer-east",
+            "http://127.0.0.1:8781",
+            "--label",
+            "East Loopback",
+        ],
+    );
+    assert!(ok_upd, "host-add upsert failed: {upd_j} / {err_upd}");
+    assert_eq!(upd_j["data"]["host_count"], 1);
+    assert_eq!(upd_j["data"]["host"]["url"], "http://127.0.0.1:8781");
+
+    let (ok_list, list_j, _, err_list) =
+        run_cli(&neutral_cwd, &home, &[], &["--json", "web", "host-list"]);
+    assert!(ok_list, "host-list failed: {list_j} / {err_list}");
+    assert_eq!(list_j["data"]["count"], 1);
+    assert_eq!(list_j["data"]["hosts"][0]["id"], "peer-east");
+    assert_eq!(list_j["data"]["hosts"][0]["label"], "East Loopback");
+    assert_eq!(list_j["data"]["hosts"][0]["url"], "http://127.0.0.1:8781");
+    assert_eq!(list_j["data"]["hosts"][0]["proxy_path"], "/hosts/peer-east");
+
+    // `host-remove` removes configured host and returns `not_found` for unknown ID.
+    let (ok_rm, rm_j, _, err_rm) = run_cli(
+        &neutral_cwd,
+        &home,
+        &[],
+        &["--json", "web", "host-remove", "peer-east"],
+    );
+    assert!(ok_rm, "host-remove failed: {rm_j} / {err_rm}");
+    assert_eq!(rm_j["data"]["removed"], true);
+    assert_eq!(rm_j["data"]["host_id"], "peer-east");
+    assert_eq!(rm_j["data"]["remaining_count"], 0);
+
+    let (ok_rm_missing, rm_miss_j, _, _) = run_cli(
+        &neutral_cwd,
+        &home,
+        &[],
+        &["--json", "web", "host-remove", "peer-east"],
+    );
+    assert!(!ok_rm_missing);
+    assert_eq!(rm_miss_j["error"]["code"], "not_found");
+
+    // 4. Enforce `<= 16` remote hosts cap fail-closed.
+    let cap_cfg = tmp.path().join("cap-hosts.json");
+    let cap_s = cap_cfg.to_str().unwrap();
+    for idx in 0..16usize {
+        let id = format!("node-{idx:02}");
+        let url = format!("https://node-{idx:02}.example.test");
+        let (ok_i, j_i, _, e_i) = run_cli(
+            &neutral_cwd,
+            &home,
+            &[],
+            &["--json", "web", "--config", cap_s, "host-add", &id, &url],
+        );
+        assert!(ok_i, "host {idx} failed: {j_i} / {e_i}");
+    }
+    let (ok_17, j_17, _, _) = run_cli(
+        &neutral_cwd,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "--config",
+            cap_s,
+            "host-add",
+            "node-16",
+            "https://node-16.example.test",
+        ],
+    );
+    assert!(!ok_17, "17th remote host must fail closed: {j_17}");
+    assert_eq!(j_17["error"]["code"], "invalid_input");
+
+    // 5. Symlinked `--config` fails closed on `host-add`, `host-list`, `host-remove`, and `config`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let decoy = tmp.path().join("host-decoy.json");
+        fs::write(&decoy, "{}\n").unwrap();
+        let sym = tmp.path().join("sym-hosts.json");
+        symlink(&decoy, &sym).unwrap();
+        let sym_s = sym.to_str().unwrap();
+
+        for sub_args in [
+            &[
+                "--json",
+                "web",
+                "--config",
+                sym_s,
+                "host-add",
+                "peer-1",
+                "https://peer.example.test",
+            ][..],
+            &["--json", "web", "--config", sym_s, "host-list"][..],
+            &["--json", "web", "--config", sym_s, "host-remove", "peer-1"][..],
+            &[
+                "--json", "web", "--config", sym_s, "config", "--port", "8785",
+            ][..],
+        ] {
+            let (ok_s, j_s, _, _) = run_cli(&neutral_cwd, &home, &[], sub_args);
+            assert!(
+                !ok_s,
+                "symlinked --config must fail for {sub_args:?}: {j_s}"
+            );
+            assert_eq!(j_s["error"]["code"], "invalid_input");
+        }
+        assert_eq!(fs::read_to_string(&decoy).unwrap(), "{}\n");
+    }
+}
+
+#[test]
+fn serve_cli_tdd_web_config_persists_port_origins_default_8780_and_live_binding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("cfg-repo");
+    fs::create_dir_all(&home).unwrap();
+    bootstrap_demo_repo(&repo, &home);
+
+    let cfg_path = tmp.path().join("web-config-catalog.json");
+    let cfg_s = cfg_path.to_str().unwrap();
+
+    // 1. Default effective port is `8780` with zero persisted overrides.
+    let (ok_def, def_j, _, err_def) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &["--json", "web", "--config", cfg_s, "config"],
+    );
+    assert!(ok_def, "web config failed: {def_j} / {err_def}");
+    assert_eq!(def_j["data"]["port"], Value::Null);
+    assert_eq!(def_j["data"]["effective_port"], 8780);
+    assert_eq!(
+        def_j["data"]["allowed_https_origins"],
+        serde_json::json!([])
+    );
+    assert!(
+        !cfg_path.exists(),
+        "read-only web config must not create catalog"
+    );
+
+    // When `127.0.0.1:8780` is free, verify `anvil-rs web` binds `127.0.0.1:8780` by default!
+    if let Ok(probe_listener) = std::net::TcpListener::bind(("127.0.0.1", 8780)) {
+        drop(probe_listener);
+        let (server_8780, ready_8780, _) =
+            ServerGuard::spawn(&repo, &home, &["--json", "web", "--config", cfg_s]);
+        assert_eq!(ready_8780["data"]["host"], "127.0.0.1");
+        assert_eq!(ready_8780["data"]["port"], 8780);
+        assert_eq!(ready_8780["data"]["url"], "http://127.0.0.1:8780/");
+        let _ = server_8780.terminate_gracefully();
+    }
+
+    // 2. Reserve a free loopback port, persist `port` and `allowed_https_origins` (`<=4`).
+    let free_port = {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let free_port_s = free_port.to_string();
+
+    // Reject `--port 0` and non-HTTPS origin fail-closed before writing disk.
+    let (ok_p0, p0_j, _, _) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &["--json", "web", "--config", cfg_s, "config", "--port", "0"],
+    );
+    assert!(!ok_p0);
+    assert_eq!(p0_j["error"]["code"], "invalid_input");
+
+    let (ok_http_o, http_o_j, _, _) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "--config",
+            cfg_s,
+            "config",
+            "--add-origin",
+            "http://insecure.example.test",
+        ],
+    );
+    assert!(!ok_http_o);
+    assert_eq!(http_o_j["error"]["code"], "invalid_input");
+    assert!(!cfg_path.exists());
+
+    // Persist `port` and 1 valid HTTPS origin.
+    let (ok_set, set_j, _, err_set) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "--config",
+            cfg_s,
+            "config",
+            "--port",
+            &free_port_s,
+            "--add-origin",
+            "https://workbench.example.test",
+        ],
+    );
+    assert!(ok_set, "web config persist failed: {set_j} / {err_set}");
+    assert_eq!(set_j["data"]["port"], free_port);
+    assert_eq!(set_j["data"]["effective_port"], free_port);
+    assert_eq!(
+        set_j["data"]["allowed_https_origins"],
+        serde_json::json!(["https://workbench.example.test"])
+    );
+
+    // Launch `anvil-rs web --config <cfg>` with NO `--port` and NO `--allowed-origin`:
+    // MUST bind the persisted `port` AND authorize the persisted HTTPS origin!
+    let (server, ready, _) =
+        ServerGuard::spawn(&repo, &home, &["--json", "web", "--config", cfg_s]);
+    assert_eq!(ready["data"]["port"], free_port);
+    assert_eq!(
+        ready["data"]["allowed_https_origins"],
+        serde_json::json!(["https://workbench.example.test"])
+    );
+
+    let allowed_resp = http_get_with_headers(
+        free_port,
+        "/api/v2/catalog",
+        &[
+            ("Host", "workbench.example.test"),
+            ("Origin", "https://workbench.example.test"),
+        ],
+    );
+    assert_eq!(
+        allowed_resp.status, 200,
+        "persisted allowed_https_origins must authorize matching Host/Origin: {}",
+        allowed_resp.headers
+    );
+
+    let denied_resp = http_get_with_headers(
+        free_port,
+        "/api/v2/catalog",
+        &[
+            ("Host", "evil.example.test"),
+            ("Origin", "https://evil.example.test"),
+        ],
+    );
+    assert_eq!(
+        denied_resp.status, 403,
+        "untrusted Host/Origin must be rejected with 403"
+    );
+    let _ = server.terminate_gracefully();
+
+    // 3. Enforce `<= 4` origins cap both in `web config` AND when merging catalog + CLI `--allowed-origin`.
+    let (ok_add3, add3_j, _, err_add3) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "--config",
+            cfg_s,
+            "config",
+            "--add-origin",
+            "https://two.example.test",
+            "--add-origin",
+            "https://three.example.test",
+            "--add-origin",
+            "https://four.example.test",
+        ],
+    );
+    assert!(
+        ok_add3,
+        "adding up to 4 origins failed: {add3_j} / {err_add3}"
+    );
+
+    let (ok_5th_cfg, j_5th_cfg, _, _) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "--config",
+            cfg_s,
+            "config",
+            "--add-origin",
+            "https://five.example.test",
+        ],
+    );
+    assert!(
+        !ok_5th_cfg,
+        "5th persisted origin must fail closed: {j_5th_cfg}"
+    );
+    assert_eq!(j_5th_cfg["error"]["code"], "invalid_input");
+
+    let (ok_5th_cli, j_5th_cli, _, _) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "--config",
+            cfg_s,
+            "--port",
+            "0",
+            "--allowed-origin",
+            "https://five.example.test",
+        ],
+    );
+    assert!(
+        !ok_5th_cli,
+        "merged catalog + CLI origins > 4 must fail closed: {j_5th_cli}"
+    );
+    assert_eq!(j_5th_cli["error"]["code"], "invalid_server_config");
+
+    // 4. Explicit CLI `--port 0` overrides persisted `catalog.port`.
+    let (server_override, ready_override, _) = ServerGuard::spawn(
+        &repo,
+        &home,
+        &["--json", "web", "--config", cfg_s, "--port", "0"],
+    );
+    let override_port = u16::try_from(ready_override["data"]["port"].as_u64().unwrap()).unwrap();
+    assert!(override_port > 0);
+    let _ = server_override.terminate_gracefully();
+}
+
+#[test]
+fn serve_cli_tdd_live_two_instance_gateway_proxy_json_csrf_write_and_sse() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home_gw = tmp.path().join("home-gateway");
+    let home_remote = tmp.path().join("home-remote");
+    let neutral_gw = tmp.path().join("neutral-gw");
+    let repo_remote = tmp.path().join("remote-repo");
+    fs::create_dir_all(&home_gw).unwrap();
+    fs::create_dir_all(&home_remote).unwrap();
+    fs::create_dir_all(&neutral_gw).unwrap();
+    bootstrap_demo_repo(&repo_remote, &home_remote);
+
+    // 1. Launch live Remote Instance B on an ephemeral loopback port (`--allow-writes`).
+    let (remote_server, remote_ready, _) = ServerGuard::spawn(
+        &repo_remote,
+        &home_remote,
+        &[
+            "--json",
+            "--actor",
+            "remote-op",
+            "web",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--allow-writes",
+            "--frontier-rescan-ms",
+            "100",
+        ],
+    );
+    let port_b = u16::try_from(remote_ready["data"]["port"].as_u64().unwrap()).unwrap();
+    let remote_repo_id = remote_ready["data"]["repositories"][0]["id"]
+        .as_str()
+        .expect("remote repo id")
+        .to_owned();
+    let remote_url = format!("http://127.0.0.1:{port_b}");
+
+    // 2. Register Remote Instance B in Gateway A's `~/.anvil/serve-catalog.json` via `anvil-rs web host-add`.
+    let (ok_add, add_j, _, err_add) = run_cli(
+        &neutral_gw,
+        &home_gw,
+        &[],
+        &[
+            "--json",
+            "web",
+            "host-add",
+            "peer-b",
+            &remote_url,
+            "--label",
+            "Remote Peer B",
+        ],
+    );
+    assert!(ok_add, "gateway host-add failed: {add_j} / {err_add}");
+    assert_eq!(add_j["data"]["host"]["id"], "peer-b");
+    assert_eq!(add_j["data"]["host"]["proxy_path"], "/hosts/peer-b");
+
+    // 3. Launch live Gateway Instance A reading `~/.anvil/serve-catalog.json`.
+    let (gw_server, gw_ready, _) = ServerGuard::spawn(
+        &neutral_gw,
+        &home_gw,
+        &[
+            "--json",
+            "--actor",
+            "gateway-op",
+            "web",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--allow-writes",
+        ],
+    );
+    let port_a = u16::try_from(gw_ready["data"]["port"].as_u64().unwrap()).unwrap();
+    assert_eq!(gw_ready["data"]["remote_hosts"][0]["id"], "peer-b");
+    assert_eq!(
+        gw_ready["data"]["remote_hosts"][0]["proxy_path"],
+        "/hosts/peer-b"
+    );
+
+    // 4. `GET /api/v2/hosts` on Gateway A advertises `peer-b` without leaking raw upstream URL.
+    let hosts_resp = http_get(port_a, "/api/v2/hosts");
+    assert_eq!(hosts_resp.status, 200);
+    let hosts_j: Value = serde_json::from_slice(&hosts_resp.body).unwrap();
+    let remote_hosts = hosts_j["remote_hosts"].as_array().expect("remote_hosts");
+    assert_eq!(remote_hosts.len(), 1);
+    assert_eq!(remote_hosts[0]["id"], "peer-b");
+    assert_eq!(remote_hosts[0]["label"], "Remote Peer B");
+    assert_eq!(remote_hosts[0]["proxy_path"], "/hosts/peer-b");
+    assert!(
+        !serde_json::to_string(&hosts_j)
+            .unwrap()
+            .contains(&remote_url),
+        "GET /api/v2/hosts must not leak raw upstream URL"
+    );
+
+    // 5. Proxied `GET /hosts/peer-b/api/v2/catalog` returns Instance B's repo & remote CSRF token.
+    let proxied_cat = http_get(port_a, "/hosts/peer-b/api/v2/catalog");
+    assert_eq!(
+        proxied_cat.status,
+        200,
+        "proxied catalog failed: {} / {}",
+        proxied_cat.headers,
+        String::from_utf8_lossy(&proxied_cat.body)
+    );
+    let proxied_cat_j: Value = serde_json::from_slice(&proxied_cat.body).unwrap();
+    assert_eq!(proxied_cat_j["repositories"][0]["id"], remote_repo_id);
+    let remote_csrf = proxied_cat_j["csrf_token"]
+        .as_str()
+        .expect("remote csrf token")
+        .to_owned();
+
+    // 6. Proxied task inspection + CSRF-authenticated write `POST /hosts/peer-b/api/v2/repositories/{id}/tasks/default/T001/revise`
+    //    forwards Instance B's `X-Anvil-CSRF` and persists the mutation on Instance B!
+    let proxied_insp = http_get(
+        port_a,
+        &format!(
+            "/hosts/peer-b/api/v2/repositories/{remote_repo_id}/tasks/default/T001/inspection"
+        ),
+    );
+    assert_eq!(proxied_insp.status, 200);
+    let proxied_insp_j: Value = serde_json::from_slice(&proxied_insp.body).unwrap();
+    let expected_revision = proxied_insp_j["revision"]
+        .as_u64()
+        .expect("task inspection revision");
+    let expected_status = proxied_insp_j["task"]["status"]
+        .as_str()
+        .expect("task status");
+    let expected_updated_at = proxied_insp_j["task"]["updated_at"]
+        .as_str()
+        .expect("task updated_at");
+
+    let revise_body = serde_json::json!({
+        "title": "Revised Through Gateway Proxy",
+        "expected_status": expected_status,
+        "expected_revision": expected_revision,
+        "expected_updated_at": expected_updated_at
+    })
+    .to_string();
+    let proxied_revise = http_post_json(
+        port_a,
+        &format!("/hosts/peer-b/api/v2/repositories/{remote_repo_id}/tasks/default/T001/revise"),
+        &remote_csrf,
+        &revise_body,
+    );
+    assert_eq!(
+        proxied_revise.status,
+        200,
+        "proxied task revise failed: {} / {}",
+        proxied_revise.headers,
+        String::from_utf8_lossy(&proxied_revise.body)
+    );
+    let revise_j: Value = serde_json::from_slice(&proxied_revise.body).unwrap();
+    assert_eq!(revise_j["task"]["title"], "Revised Through Gateway Proxy");
+    assert_eq!(revise_j["revision"], expected_revision + 1);
+
+    // 7. Proxied SSE `GET /hosts/peer-b/api/v2/events?repository_id={id}` streams `hello` and live `frontier`!
+    let mut sse_stream = TcpStream::connect(("127.0.0.1", port_a)).expect("connect gateway SSE");
+    sse_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let sse_req = format!(
+        "GET /hosts/peer-b/api/v2/events?repository_id={remote_repo_id} HTTP/1.1\r\nHost: 127.0.0.1:{port_a}\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    sse_stream.write_all(sse_req.as_bytes()).unwrap();
+    let mut sse_reader = BufReader::new(sse_stream);
+    let mut status_line = String::new();
+    sse_reader.read_line(&mut status_line).unwrap();
+    assert!(
+        status_line.contains("200"),
+        "proxied SSE must return 200, got: {status_line}"
+    );
+    let mut hdr = String::new();
+    loop {
+        hdr.clear();
+        sse_reader.read_line(&mut hdr).unwrap();
+        if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+            break;
+        }
+    }
+    let (hello_ev, _) = read_sse_event(&mut sse_reader);
+    assert_eq!(hello_ev, "hello", "first proxied SSE event must be hello");
+
+    let (ok_mut, mut_j, _, err_mut) = run_cli(
+        &repo_remote,
+        &home_remote,
+        &[],
+        &[
+            "--json",
+            "--actor",
+            "remote-sse-tester",
+            "task",
+            "create",
+            "--id",
+            "T002",
+            "--title",
+            "Remote Frontier SSE Trigger",
+            "--acceptance-criterion",
+            "Propagates over gateway SSE proxy",
+            "--verify-cmd",
+            "echo ok",
+        ],
+    );
+    assert!(ok_mut, "remote CLI mutation failed: {mut_j} / {err_mut}");
+
+    let (frontier_ev, frontier_data) = read_sse_event(&mut sse_reader);
+    assert_eq!(
+        frontier_ev, "frontier",
+        "proxied SSE must emit live frontier event from remote instance"
+    );
+    assert!(
+        frontier_data.contains(&remote_repo_id),
+        "proxied frontier event should reference {remote_repo_id}: {frontier_data}"
+    );
+
+    // 8. Graceful SIGTERM shutdown on Gateway A (even with proxied SSE open), then `host-remove`, then shutdown B.
+    let gw_exit = gw_server.terminate_gracefully();
+    #[cfg(unix)]
+    assert!(
+        gw_exit.success(),
+        "gateway server must exit 0 cleanly on SIGTERM: {gw_exit:?}"
+    );
+
+    let (ok_rm, rm_j, _, err_rm) = run_cli(
+        &neutral_gw,
+        &home_gw,
+        &[],
+        &["--json", "web", "host-remove", "peer-b"],
+    );
+    assert!(ok_rm, "gateway host-remove failed: {rm_j} / {err_rm}");
+    assert_eq!(rm_j["data"]["remaining_count"], 0);
+
+    let remote_exit = remote_server.terminate_gracefully();
+    #[cfg(unix)]
+    assert!(
+        remote_exit.success(),
+        "remote server must exit 0 cleanly on SIGTERM: {remote_exit:?}"
+    );
+    assert!(!home_gw.join(".anvil").join("web").exists());
+    assert!(!home_remote.join(".anvil").join("web").exists());
+}

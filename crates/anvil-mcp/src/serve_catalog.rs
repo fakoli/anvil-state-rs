@@ -20,6 +20,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
+use std::net::Ipv4Addr;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -48,6 +49,8 @@ pub const MAX_SERVE_CATALOG_BYTES: usize = 1_048_576;
 pub const MAX_WORKSPACE_LABEL_BYTES: usize = 256;
 /// Environment variable controlling automatic `prd parse` enrollment (set to `0` to opt out).
 pub const WEB_AUTO_ENROLL_ENV_VAR: &str = "ANVIL_WEB_AUTO_ENROLL";
+
+const RESERVED_REMOTE_HOST_IDS: &[&str] = &["local", "local-controller"];
 
 static CATALOG_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -311,7 +314,8 @@ fn validate_catalog_path_chars(path: &Path, field: &str) -> Result<(), ServeCata
     Ok(())
 }
 
-fn validate_https_origin(raw: &str) -> Result<(), ServeCatalogError> {
+/// Validate an explicit `https://<host>[:port]` browser origin string.
+pub fn validate_https_origin(raw: &str) -> Result<(), ServeCatalogError> {
     if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(ServeCatalogError::InvalidInput(format!(
             "allowed_https_origins entry contains whitespace or control characters: {raw:?}"
@@ -378,89 +382,154 @@ fn validate_https_origin(raw: &str) -> Result<(), ServeCatalogError> {
     Ok(())
 }
 
-fn validate_remote_host_id(raw: &str) -> Result<(), ServeCatalogError> {
+fn is_valid_ascii_hostname(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validate a remote host identifier against the canonical gateway grammar
+/// (`^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$`, excluding reserved `"local"` / `"local-controller"`).
+///
+/// Matches `anvil_server::proxy::validate_remote_host_id` identically.
+pub fn validate_remote_host_id(raw: &str) -> Result<(), ServeCatalogError> {
     reject_secret_or_control(raw, "remote_host.id")?;
-    let valid = !raw.is_empty()
-        && raw.len() <= 64
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
-    if !valid {
+    let bytes = raw.as_bytes();
+    let valid_shape = !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .last()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_');
+    if !valid_shape {
         return Err(ServeCatalogError::InvalidInput(
-            "remote_host.id must be 1..=64 ASCII [A-Za-z0-9._-] characters".to_owned(),
+            "remote_host.id must match ^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$".to_owned(),
         ));
+    }
+    if RESERVED_REMOTE_HOST_IDS.contains(&raw) {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "remote_host.id {raw:?} is reserved for the local controller"
+        )));
     }
     Ok(())
 }
 
-fn validate_remote_host_url(raw: &str) -> Result<(), ServeCatalogError> {
+/// Strictly validate and canonicalize a remote host origin URL.
+///
+/// Permits ONLY exact `https://<dns-or-ipv4>[:port]` (excluding `localhost`, `*.localhost`,
+/// `0.0.0.0`, link-local, broadcast, multicast) or exact `http://127.0.0.1[:port]`.
+/// Matches `anvil_server::proxy::ParsedUpstreamOrigin::parse` identically.
+pub fn validate_remote_host_url(raw: &str) -> Result<String, ServeCatalogError> {
     reject_secret_or_control(raw, "remote_host.url")?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_whitespace) {
+    if raw.is_empty()
+        || raw.len() > 512
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || raw.contains('\\')
+    {
         return Err(ServeCatalogError::InvalidInput(
-            "remote_host.url must be a compact URL (1..=512 chars) without whitespace".to_owned(),
+            "remote_host.url must be a compact origin URL (1..=512 chars) without whitespace or backslashes".to_owned(),
         ));
     }
-    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
+    let (scheme, is_https, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        ("https", true, r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        ("http", false, r)
     } else {
         return Err(ServeCatalogError::InvalidInput(
             "remote_host.url must use https:// or loopback http://127.0.0.1".to_owned(),
         ));
     };
-    if rest.contains('?') || rest.contains('#') {
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.contains('[')
+        || rest.contains(']')
+    {
         return Err(ServeCatalogError::InvalidInput(
-            "remote_host.url cannot contain query parameters or fragments".to_owned(),
+            "remote_host.url must be an exact origin without paths, queries, fragments, credentials, or IPv6 literals".to_owned(),
         ));
     }
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
-        return Err(ServeCatalogError::InvalidInput(
-            "remote_host.url contains an invalid or credentialed authority".to_owned(),
-        ));
-    }
-    let host = match authority.rsplit_once(':') {
+    let (raw_host, explicit_port) = match rest.rsplit_once(':') {
         Some((h, port_str)) => {
-            if h.is_empty() || h.contains(':') {
+            if h.is_empty() || h.contains(':') || port_str.is_empty() {
                 return Err(ServeCatalogError::InvalidInput(
-                    "remote_host.url contains a malformed host".to_owned(),
+                    "remote_host.url contains a malformed host or port".to_owned(),
+                ));
+            }
+            if !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ServeCatalogError::InvalidInput(
+                    "remote_host.url contains a non-numeric port".to_owned(),
                 ));
             }
             let port = port_str.parse::<u16>().map_err(|_| {
                 ServeCatalogError::InvalidInput(
-                    "remote_host.url contains an invalid port".to_owned(),
+                    "remote_host.url contains an out-of-range port".to_owned(),
                 )
             })?;
-            if port == 0 {
+            if port == 0 || port.to_string() != port_str {
                 return Err(ServeCatalogError::InvalidInput(
-                    "remote_host.url port cannot be 0".to_owned(),
+                    "remote_host.url port must be a canonical integer in 1..=65535".to_owned(),
                 ));
             }
-            h
+            (h, Some(port))
         }
-        None => authority,
+        None => (rest, None),
     };
-    let valid_host = !host.is_empty()
-        && host.len() <= 253
-        && !host.starts_with('.')
-        && !host.ends_with('.')
-        && !host.contains("..")
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
-    if !valid_host {
+    if !is_valid_ascii_hostname(raw_host) {
         return Err(ServeCatalogError::InvalidInput(
-            "remote_host.url contains an invalid hostname".to_owned(),
+            "remote_host.url contains an invalid ASCII hostname or IPv4 address".to_owned(),
         ));
     }
-    if !is_https && host != "127.0.0.1" {
+    let host = raw_host.to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
         return Err(ServeCatalogError::InvalidInput(
-            "non-HTTPS remote_host.url is permitted only for 127.0.0.1".to_owned(),
+            "host 'localhost' is refused; use 127.0.0.1 loopback or an explicit HTTPS origin"
+                .to_owned(),
         ));
     }
-    Ok(())
+    if !is_https {
+        if host != "127.0.0.1" {
+            return Err(ServeCatalogError::InvalidInput(
+                "plaintext http:// remote hosts are restricted exclusively to 127.0.0.1".to_owned(),
+            ));
+        }
+    } else if let Ok(v4) = host.parse::<Ipv4Addr>()
+        && (v4.is_unspecified() || v4.is_link_local() || v4.is_broadcast() || v4.is_multicast())
+    {
+        return Err(ServeCatalogError::InvalidInput(
+            "HTTPS remote host cannot target unspecified, link-local, broadcast, or multicast addresses".to_owned(),
+        ));
+    }
+
+    Ok(match explicit_port {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
 }
 
 /// Validate all schema, count, identifier, path, origin, and remote-host invariants on a [`ServeCatalogFile`].
@@ -520,7 +589,7 @@ pub fn validate_serve_catalog(catalog: &ServeCatalogFile) -> Result<(), ServeCat
             )));
         }
         let _ = validate_workspace_label(&host.label)?;
-        validate_remote_host_url(&host.url)?;
+        let _ = validate_remote_host_url(&host.url)?;
     }
     Ok(())
 }
@@ -1386,5 +1455,58 @@ mod tests {
                 .join(SERVE_CATALOG_FILENAME)
                 .exists()
         );
+    }
+
+    #[test]
+    fn remote_host_id_and_url_validators_match_proxy_allowlist_strictly() {
+        for good_id in ["a", "peer-1", "gpu_node_2", "node-east-01"] {
+            assert!(
+                validate_remote_host_id(good_id).is_ok(),
+                "expected valid host id {good_id:?}"
+            );
+        }
+        for bad_id in [
+            "",
+            "local",
+            "local-controller",
+            "Upper",
+            "-leading",
+            "trailing-",
+            "dot.host",
+            "space host",
+        ] {
+            assert!(
+                validate_remote_host_id(bad_id).is_err(),
+                "expected rejected host id {bad_id:?}"
+            );
+        }
+
+        assert_eq!(
+            validate_remote_host_url("https://Peer.Example.Test:8443").unwrap(),
+            "https://peer.example.test:8443"
+        );
+        assert_eq!(
+            validate_remote_host_url("http://127.0.0.1:8780").unwrap(),
+            "http://127.0.0.1:8780"
+        );
+        for bad_url in [
+            "http://example.test",
+            "http://localhost:8780",
+            "https://localhost:8780",
+            "https://sub.localhost",
+            "https://0.0.0.0:8780",
+            "https://169.254.169.254",
+            "https://peer.example.test/api",
+            "https://peer.example.test?x=1",
+            "https://user:pass@peer.example.test",
+            "http://127.0.0.1:08780",
+            "http://127.0.0.2:8780",
+            "http://[::1]:8780",
+        ] {
+            assert!(
+                validate_remote_host_url(bad_url).is_err(),
+                "expected rejected remote host url {bad_url:?}"
+            );
+        }
     }
 }
