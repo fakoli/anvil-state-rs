@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 
 use anvil_core::{
     AcceptanceProof, DelegatedApprovalPolicy, DriftClaimRef, DriftInputs, DriftTaskRef,
-    EvidenceGatePolicy, MIN_DELEGATED_REVIEW_RECEIPTS, ProjectId, StateLayout, TaskId, Timestamp,
-    TrustList, VerifiedProof, diagnose_local_drift, load_or_create_signer, verify_acceptance,
-    verify_verified_proof,
+    EventPayload, EvidenceGatePolicy, MIN_DELEGATED_REVIEW_RECEIPTS, ProjectId, StateLayout,
+    TaskId, Timestamp, TrustList, VerifiedProof, diagnose_local_drift, load_or_create_signer,
+    verify_acceptance, verify_verified_proof,
 };
-use anvil_store::{Store, restore_from_snapshot_backup, verify_snapshot_backup};
+use anvil_store::{ReadOnlyStore, Store, restore_from_snapshot_backup, verify_snapshot_backup};
 use clap::{Args, Command as ClapCommand, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
@@ -37,8 +37,11 @@ use crate::install::{InstallArgs, McpConfigArgs, handle_install, handle_mcp_conf
 use crate::mcp::{McpArgs, handle_mcp};
 use crate::serve::{ServeArgs, handle_serve};
 use crate::workspace::{
-    CliError, GlobalOpts, ResolvedWorkspace, count_tasks_by_status, normalize_prd_input,
-    read_bounded_json_file, resolve_actor, resolve_task_id, resolve_workspace, safe_task_filename,
+    CliError, GlobalOpts, PROOFS_DIRNAME, ResolvedWorkspace, count_tasks_by_status,
+    encode_canonical_proof_json, normalize_prd_input, proof_export_filename,
+    read_bounded_json_file, resolve_actor, resolve_task_id, resolve_task_id_from_views,
+    resolve_workspace, safe_task_filename, validate_proofs_dir_under,
+    validate_symlink_safe_out_dir, write_symlink_safe_file_under,
 };
 
 /// Uniform rendered output & exit code produced by every CLI command handler.
@@ -160,7 +163,7 @@ pub enum Commands {
     Drift,
     /// Generate or load a `0600` Ed25519 PKCS#8 PEM keypair and print its public key/fingerprint.
     Keygen(KeygenArgs),
-    /// Inspect, list, or offline-verify portable Ed25519 `AcceptanceProof` and `VerifiedProof` files.
+    /// Export, inspect, list, or offline-verify portable Ed25519 `AcceptanceProof` and `VerifiedProof` files.
     Proof(ProofArgs),
     /// Coalesced silent `<10 ms` native hooks (`session-start`, `pre-edit`, `post-edit`, `post-bash`, `stop-gate`, `heartbeat`, `smoke`, `dispatch`).
     Hook(HookArgs),
@@ -254,6 +257,18 @@ pub enum ProofCommand {
     List {
         /// Task ID (bare or PRD-qualified).
         task_id: String,
+    },
+    /// Export signed `VerifiedProof` and `AcceptanceProof` JSON files (`0600`) from canonical store records.
+    Export {
+        /// Target task ID (bare or PRD-qualified; omit when passing `--all`).
+        #[arg(value_name = "TASK_ID", conflicts_with = "all")]
+        task_id: Option<String>,
+        /// Export all signed proofs across the workspace (or scoped to `--prd`).
+        #[arg(long, conflicts_with = "task_id")]
+        all: bool,
+        /// Optional destination directory (defaults to `<state_dir>/proofs`).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
     },
     /// Inspect a portable `AcceptanceProof` or `VerifiedProof` JSON file without trusting it.
     Inspect {
@@ -813,9 +828,163 @@ fn handle_proof(
                 }),
             ))
         }
+        ProofCommand::Export {
+            task_id,
+            all,
+            out_dir,
+        } => handle_proof_export(task_id.as_deref(), all, out_dir.as_deref(), global, ws),
         ProofCommand::Inspect { file } => handle_proof_inspect(&file),
         ProofCommand::Verify { file, trust_list } => handle_proof_verify(&file, &trust_list),
     }
+}
+
+fn handle_proof_export(
+    raw_task_id: Option<&str>,
+    all: bool,
+    out_dir: Option<&Path>,
+    global: &GlobalOpts,
+    ws: &ResolvedWorkspace,
+) -> Result<(String, Value), CliError> {
+    if raw_task_id.is_none() && !all {
+        return Err(CliError::InvalidInput(
+            "proof export requires either <TASK_ID> or --all".to_owned(),
+        ));
+    }
+
+    let (base_dir, subdirs, resolved_out_dir): (PathBuf, Vec<String>, PathBuf) = match out_dir {
+        Some(explicit) => validate_symlink_safe_out_dir(explicit, &ws.working_dir)?,
+        None => {
+            let proofs_dir = validate_proofs_dir_under(&ws.state_dir)?;
+            (
+                ws.state_dir.clone(),
+                vec![PROOFS_DIRNAME.to_owned()],
+                proofs_dir,
+            )
+        }
+    };
+
+    let mut store = ReadOnlyStore::open(&ws.state_dir)?;
+    let _ = store.verify_head_parity_readonly()?;
+    let snap = store.canonical_snapshot()?;
+
+    let target_task_id: Option<TaskId> = match raw_task_id {
+        Some(raw) => Some(resolve_task_id_from_views(
+            &snap.document.tasks,
+            raw,
+            global.prd.as_deref(),
+        )?),
+        None => None,
+    };
+
+    let target_prd_id = if all {
+        match global
+            .prd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_prd) => Some(normalize_prd_input(raw_prd)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let prd_task_ids: Option<BTreeSet<&TaskId>> = target_prd_id.as_ref().map(|pid| {
+        snap.document
+            .tasks
+            .iter()
+            .filter(|t| t.prd_id == *pid)
+            .map(|t| &t.task_id)
+            .collect()
+    });
+
+    let subdir_refs: Vec<&str> = subdirs.iter().map(String::as_str).collect();
+    let mut exported = Vec::new();
+    let mut proof_paths = Vec::new();
+
+    for ev in &snap.document.events_index {
+        match ev.action.as_str() {
+            "verification_recorded" => {
+                let EventPayload::VerificationRecorded(data) =
+                    serde_json::from_str::<EventPayload>(&ev.payload_json)?
+                else {
+                    continue;
+                };
+                if let Some(ref want) = target_task_id
+                    && data.task_id != *want
+                {
+                    continue;
+                }
+                if let Some(ref allowed) = prd_task_ids
+                    && !allowed.contains(&data.task_id)
+                {
+                    continue;
+                }
+                let content = encode_canonical_proof_json(&data.verified_proof)?;
+                let filename = proof_export_filename(&data.task_id, &ev.event_id);
+                let out_path =
+                    write_symlink_safe_file_under(&base_dir, &subdir_refs, &filename, &content)?;
+                let path_str = out_path.display().to_string();
+                proof_paths.push(path_str.clone());
+                exported.push(json!({
+                    "task_id": data.task_id,
+                    "event_id": ev.event_id,
+                    "proof_id": data.verified_proof.id,
+                    "proof_type": "verified_proof",
+                    "signer_id": data.verified_proof.signer_id,
+                    "proof_path": path_str,
+                }));
+            }
+            "task_reviewed" => {
+                let EventPayload::TaskReviewed(data) =
+                    serde_json::from_str::<EventPayload>(&ev.payload_json)?
+                else {
+                    continue;
+                };
+                if let Some(ref want) = target_task_id
+                    && data.task_id != *want
+                {
+                    continue;
+                }
+                if let Some(ref allowed) = prd_task_ids
+                    && !allowed.contains(&data.task_id)
+                {
+                    continue;
+                }
+                let content = encode_canonical_proof_json(&data.acceptance_proof)?;
+                let filename = proof_export_filename(&data.task_id, &ev.event_id);
+                let out_path =
+                    write_symlink_safe_file_under(&base_dir, &subdir_refs, &filename, &content)?;
+                let path_str = out_path.display().to_string();
+                proof_paths.push(path_str.clone());
+                exported.push(json!({
+                    "task_id": data.task_id,
+                    "event_id": ev.event_id,
+                    "proof_id": data.acceptance_proof.id,
+                    "proof_type": "acceptance_proof",
+                    "signer_id": data.acceptance_proof.signer_id,
+                    "proof_path": path_str,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    let text = format!(
+        "Exported {} proof file(s) to {}",
+        exported.len(),
+        resolved_out_dir.display()
+    );
+    Ok((
+        text,
+        json!({
+            "out_dir": resolved_out_dir.display().to_string(),
+            "exported_count": exported.len(),
+            "proof_paths": proof_paths,
+            "proofs": exported,
+        }),
+    ))
 }
 
 fn handle_proof_inspect(file: &Path) -> Result<(String, Value), CliError> {
