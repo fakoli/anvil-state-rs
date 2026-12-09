@@ -4107,12 +4107,14 @@ fn verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess() {
 
     if std::env::var_os(CHILD_SENTINEL).is_none() {
         let exe = std::env::current_exe().expect("resolve current test binary");
-        let mut child_cmd = std::process::Command::new(exe);
+        // Phase A: spawn with all poisoned overrides + explicit test CARGO_HOME/RUSTUP_HOME/VIRTUAL_ENV
+        // and case-distinct keys to verify exact env scrubbing & preservation via `env`.
+        let mut child_cmd = std::process::Command::new(&exe);
         child_cmd
             .arg("--exact")
             .arg("verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess")
             .arg("--nocapture")
-            .env(CHILD_SENTINEL, "1");
+            .env(CHILD_SENTINEL, "env-probe");
         for (k, v) in poisoned_pairs {
             child_cmd.env(k, v);
         }
@@ -4121,16 +4123,38 @@ fn verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess() {
         }
         let output = child_cmd
             .output()
-            .expect("spawn poisoned-parent subprocess test");
+            .expect("spawn poisoned-parent env-probe subprocess");
         assert!(
             output.status.success(),
-            "poisoned-parent subprocess test failed:\nstdout:\n{}\nstderr:\n{}",
+            "poisoned-parent env-probe subprocess failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+
+        // Phase B: spawn with all poisoned overrides while keeping real host CARGO_HOME / RUSTUP_HOME
+        // intact so `cargo --version` executes offline against the installed toolchain.
+        let mut cargo_child = std::process::Command::new(&exe);
+        cargo_child
+            .arg("--exact")
+            .arg("verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess")
+            .arg("--nocapture")
+            .env(CHILD_SENTINEL, "cargo-probe");
+        for (k, v) in poisoned_pairs {
+            cargo_child.env(k, v);
+        }
+        let cargo_out = cargo_child
+            .output()
+            .expect("spawn poisoned-parent cargo-probe subprocess");
+        assert!(
+            cargo_out.status.success(),
+            "poisoned-parent cargo-probe subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&cargo_out.stdout),
+            String::from_utf8_lossy(&cargo_out.stderr)
         );
         return;
     }
 
+    let mode = std::env::var(CHILD_SENTINEL).unwrap_or_default();
     // Inside the poisoned-parent child process: confirm parent actually has the poisoned env.
     assert_eq!(
         std::env::var("PYTEST_ADDOPTS").as_deref(),
@@ -4140,6 +4164,30 @@ fn verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess() {
 
     let dir = tempfile::tempdir().unwrap();
     let runner = LocalCommandRunner;
+
+    if mode == "cargo-probe" {
+        // Normal `cargo --version` still exits 0 under scrubbed child env using the real host toolchain.
+        let cargo_exec = runner
+            .run(&CommandSpec {
+                command: "cargo --version".to_owned(),
+                cwd: dir.path().to_path_buf(),
+                timeout: Duration::from_secs(10),
+                max_output_bytes: 8 * 1024,
+            })
+            .unwrap();
+        assert_eq!(
+            cargo_exec.exit_code,
+            0,
+            "cargo --version must succeed under scrubbed child env: {}",
+            String::from_utf8_lossy(&cargo_exec.stderr)
+        );
+        assert_eq!(
+            std::env::var("PYTEST_ADDOPTS").as_deref(),
+            Ok("--co"),
+            "LocalCommandRunner must never mutate parent process environment"
+        );
+        return;
+    }
 
     // 1. Inspect child environment via `env`: every override variable is absent, while
     //    PATH, HOME, TMPDIR, VIRTUAL_ENV, CARGO_HOME, RUSTUP_HOME, and case-distinct keys remain.
@@ -4177,23 +4225,7 @@ fn verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess() {
         );
     }
 
-    // 2. Normal `cargo --version` still exits 0 under scrubbed child env.
-    let cargo_exec = runner
-        .run(&CommandSpec {
-            command: "cargo --version".to_owned(),
-            cwd: dir.path().to_path_buf(),
-            timeout: Duration::from_secs(10),
-            max_output_bytes: 8 * 1024,
-        })
-        .unwrap();
-    assert_eq!(
-        cargo_exec.exit_code,
-        0,
-        "cargo --version must succeed under scrubbed child env: {}",
-        String::from_utf8_lossy(&cargo_exec.stderr)
-    );
-
-    // 3. Independent verification under poisoned `PYTEST_ADDOPTS=--co` MUST fail closed
+    // 2. Independent verification under poisoned `PYTEST_ADDOPTS=--co` MUST fail closed
     //    when the test command fails (and cannot be neutralized by inherited `PYTEST_ADDOPTS`).
     let signer = SignerKey::generate().unwrap();
     let probe_cmd = "if [ -n \"${PYTEST_ADDOPTS:-}\" ]; then exit 0; else exit 1; fi".to_owned();
