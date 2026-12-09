@@ -1431,15 +1431,34 @@ fn resolve_duplicate_target_task_id(
     owning_prd_id: &PrdId,
     raw_dup: &str,
 ) -> Result<TaskId, ApiError> {
-    if !raw_dup.contains(':')
-        && owning_prd_id.as_str() != "PRD-default"
-        && owning_prd_id.as_str() != "default"
-    {
-        let qualified = format!("{}:{raw_dup}", owning_prd_id.as_str());
-        if let Ok(qtid) = TaskId::new(qualified)
-            && store.get_task(&qtid).is_ok()
+    let mut candidates: Vec<String> = Vec::with_capacity(4);
+    if let Some((dup_prd_part, dup_local_part)) = raw_dup.split_once(':') {
+        let dup_slug = dup_prd_part.strip_prefix("PRD-").unwrap_or(dup_prd_part);
+        candidates.push(raw_dup.to_owned());
+        candidates.push(format!("{dup_slug}:{dup_local_part}"));
+        candidates.push(format!("PRD-{dup_slug}:{dup_local_part}"));
+        if dup_slug == "default" {
+            candidates.push(dup_local_part.to_owned());
+        }
+    } else if owning_prd_id.as_str() != "PRD-default" && owning_prd_id.as_str() != "default" {
+        let slug = owning_prd_id
+            .as_str()
+            .strip_prefix("PRD-")
+            .unwrap_or(owning_prd_id.as_str());
+        candidates.push(format!("{slug}:{raw_dup}"));
+        candidates.push(format!("{}:{raw_dup}", owning_prd_id.as_str()));
+        candidates.push(raw_dup.to_owned());
+    } else {
+        candidates.push(raw_dup.to_owned());
+        candidates.push(format!("default:{raw_dup}"));
+        candidates.push(format!("PRD-default:{raw_dup}"));
+    }
+
+    for candidate in candidates {
+        if let Ok(tid) = TaskId::new(candidate)
+            && store.get_task(&tid).is_ok()
         {
-            return Ok(qtid);
+            return Ok(tid);
         }
     }
     TaskId::new(raw_dup.to_owned())

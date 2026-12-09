@@ -2699,44 +2699,50 @@ async fn server_tdd_task_revise_optimistic_cas_live_sse_frontier_and_typed_close
     .await;
     assert_eq!(st_bad1, StatusCode::BAD_REQUEST);
 
-    // Self-duplicate -> 409 Conflict
-    let (_, p_self): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req_port(
-                &format!("/api/v2/repositories/{repo_id}/tasks/default/T002/preview"),
-                port,
-                &csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Close,
-                    task_version: t2_ver.clone(),
-                    snapshot_digest: None,
-                },
-            ))
-            .await
-            .expect("prev self"),
-    )
-    .await;
-    let (st_self, _): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req_port(
-                &format!("/api/v2/repositories/{repo_id}/tasks/default/T002/confirm"),
-                port,
-                &csrf,
-                &ActionConfirmation {
-                    preview_id: p_self.preview_id,
-                    confirmed: true,
-                    reason: Some("Self duplicate".to_owned()),
-                    resolution: Some(CloseResolution::Duplicate),
-                    duplicate_of: Some("T002".to_owned()),
-                },
-            ))
-            .await
-            .expect("conf self"),
-    )
-    .await;
-    assert_eq!(st_self, StatusCode::CONFLICT);
+    // Self-duplicate (bare "T002" AND aliased "default:T002" / "PRD-default:T002") -> 409 Conflict
+    for self_ref in ["T002", "default:T002", "PRD-default:T002"] {
+        let (_, p_self): (_, PreviewResponseV2) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req_port(
+                    &format!("/api/v2/repositories/{repo_id}/tasks/default/T002/preview"),
+                    port,
+                    &csrf,
+                    &TaskActionPreviewRequestV2 {
+                        action: TaskActionKind::Close,
+                        task_version: t2_ver.clone(),
+                        snapshot_digest: None,
+                    },
+                ))
+                .await
+                .expect("prev self"),
+        )
+        .await;
+        let (st_self, _): (_, ApiV2ErrorEnvelope) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req_port(
+                    &format!("/api/v2/repositories/{repo_id}/tasks/default/T002/confirm"),
+                    port,
+                    &csrf,
+                    &ActionConfirmation {
+                        preview_id: p_self.preview_id,
+                        confirmed: true,
+                        reason: Some("Self duplicate".to_owned()),
+                        resolution: Some(CloseResolution::Duplicate),
+                        duplicate_of: Some(self_ref.to_owned()),
+                    },
+                ))
+                .await
+                .expect("conf self"),
+        )
+        .await;
+        assert_eq!(
+            st_self,
+            StatusCode::CONFLICT,
+            "default PRD self-duplicate {self_ref:?} must fail closed with 409"
+        );
+    }
 
     // Valid duplicate of T001 -> 200 OK, typed ClosureResolution persisted & replayed identically!
     let (_, p_ok): (_, PreviewResponseV2) = read_json(
@@ -2788,6 +2794,165 @@ async fn server_tdd_task_revise_optimistic_cas_live_sse_frontier_and_typed_close
         Some(ClosureResolution::Duplicate {
             duplicate_of: TaskId::new("T001").expect("T001"),
         })
+    );
+
+    // 5. Named-PRD regression (`PRD-v2` storing slug-qualified `v2:T001` & `v2:T002`):
+    //    bare self-duplicate `"T001"` and `"PRD-v2:T001"` must fail 409, and bare intra-PRD
+    //    `"T002"` must resolve to `"v2:T002"` in both store and snapshot/inspection!
+    let named_prd = PrdId::new("PRD-v2").expect("PRD-v2");
+    store
+        .create_prd(
+            named_prd.clone(),
+            "Named V2 PRD",
+            sha256_hex(b"prd-v2"),
+            seeded.actor.clone(),
+            now,
+        )
+        .expect("create PRD-v2");
+    for local_id in ["T001", "T002"] {
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: TaskId::new(format!("v2:{local_id}")).expect("v2 tid"),
+                    prd_id: named_prd.clone(),
+                    title: format!("Named PRD task {local_id}"),
+                    acceptance_criteria: vec!["AC named".to_owned()],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test --locked -p anvil-server".to_owned()],
+                        ..VerificationContract::default()
+                    },
+                },
+                seeded.actor.clone(),
+                now,
+            )
+            .expect("create named task");
+    }
+    let (_, snap_v2): (_, RepositorySnapshotResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req_port(
+                &format!("/api/v2/repositories/{repo_id}/snapshot"),
+                port,
+            ))
+            .await
+            .expect("snap v2"),
+    )
+    .await;
+    let v2_t1_ver = snap_v2.workflow["versions"]["v2:T001"]
+        .as_str()
+        .expect("v2:T001 ver")
+        .to_owned();
+
+    // Bare self-duplicate "T001" AND canonical-prefixed "PRD-v2:T001" must both fail 409!
+    for self_dup_ref in ["T001", "PRD-v2:T001"] {
+        let (_, p_v2_self): (_, PreviewResponseV2) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req_port(
+                    &format!("/api/v2/repositories/{repo_id}/tasks/v2/T001/preview"),
+                    port,
+                    &csrf,
+                    &TaskActionPreviewRequestV2 {
+                        action: TaskActionKind::Close,
+                        task_version: v2_t1_ver.clone(),
+                        snapshot_digest: None,
+                    },
+                ))
+                .await
+                .expect("prev v2 self"),
+        )
+        .await;
+        let (st_v2_self, _): (_, ApiV2ErrorEnvelope) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req_port(
+                    &format!("/api/v2/repositories/{repo_id}/tasks/v2/T001/confirm"),
+                    port,
+                    &csrf,
+                    &ActionConfirmation {
+                        preview_id: p_v2_self.preview_id,
+                        confirmed: true,
+                        reason: Some("Self dup named PRD".to_owned()),
+                        resolution: Some(CloseResolution::Duplicate),
+                        duplicate_of: Some(self_dup_ref.to_owned()),
+                    },
+                ))
+                .await
+                .expect("conf v2 self"),
+        )
+        .await;
+        assert_eq!(
+            st_v2_self,
+            StatusCode::CONFLICT,
+            "named PRD self-duplicate {self_dup_ref:?} must fail closed with 409"
+        );
+    }
+
+    // Bare intra-PRD duplicate_of="T002" resolves to stored "v2:T002"
+    let (_, p_v2_ok): (_, PreviewResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/v2/T001/preview"),
+                port,
+                &csrf,
+                &TaskActionPreviewRequestV2 {
+                    action: TaskActionKind::Close,
+                    task_version: v2_t1_ver,
+                    snapshot_digest: None,
+                },
+            ))
+            .await
+            .expect("prev v2 ok"),
+    )
+    .await;
+    let (st_v2_ok, _): (_, ConfirmTaskActionOutcomeV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/v2/T001/confirm"),
+                port,
+                &csrf,
+                &ActionConfirmation {
+                    preview_id: p_v2_ok.preview_id,
+                    confirmed: true,
+                    reason: Some("Merged into T002".to_owned()),
+                    resolution: Some(CloseResolution::Duplicate),
+                    duplicate_of: Some("T002".to_owned()),
+                },
+            ))
+            .await
+            .expect("conf v2 ok"),
+    )
+    .await;
+    assert_eq!(st_v2_ok, StatusCode::OK);
+    let closed_v2_t1 = store
+        .get_task(&TaskId::new("v2:T001").expect("v2:T001"))
+        .expect("closed v2:T001");
+    assert_eq!(
+        closed_v2_t1.closure_resolution,
+        Some(ClosureResolution::Duplicate {
+            duplicate_of: TaskId::new("v2:T002").expect("v2:T002"),
+        })
+    );
+    let (st_v2_insp, v2_insp): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/v2/T001/inspection"),
+                port,
+            ))
+            .await
+            .expect("insp v2:T001"),
+    )
+    .await;
+    assert_eq!(st_v2_insp, StatusCode::OK);
+    assert_eq!(
+        v2_insp.task["closure"]["duplicate_of"],
+        serde_json::json!({"prd_id": "v2", "task_id": "T002"})
     );
 
     let live_snap = store.canonical_snapshot().expect("live canonical snapshot");
