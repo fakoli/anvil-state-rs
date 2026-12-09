@@ -2,7 +2,7 @@
 //! (surviving atomic `events.jsonl` renames), hot workspace watch reloading (`T004.1`),
 //! normalized zero-byte WAL `state_revision_tag` tracking, and periodic rescan fallback (`R022`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anvil_core::sha256_hex;
-use anvil_protocol::v2::{FrontierRepoStateV2, HostLogLevelV2, HostLogSourceV2};
+use anvil_protocol::v2::{FrontierRepoStateV2, HostLogLevelV2, HostLogSourceV2, ScoreJobStateV2};
 use anvil_store::{EVENTS_LOG_FILENAME, STATE_DB_FILENAME};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -22,7 +22,7 @@ use notify::{Event as NotifyEvent, EventKind, RecommendedWatcher, RecursiveMode,
 use tokio::sync::{OwnedSemaphorePermit, broadcast, watch};
 
 use crate::error::{ApiError, ServerError, sanitize_message};
-use crate::security::HostLogRing;
+use crate::security::{HostLogRing, ScoreJobRegistry};
 use crate::settings::{ensure_no_symlink_target, ensure_no_symlink_under};
 use crate::snapshot::{scan_frontier, scan_single_repo_frontier};
 use crate::workspaces::WorkspaceRegistry;
@@ -728,21 +728,34 @@ fn frontier_states_signature(states: &[FrontierRepoStateV2]) -> Vec<(String, Fro
         .collect()
 }
 
+fn score_job_state_wire(state: ScoreJobStateV2) -> &'static str {
+    match state {
+        ScoreJobStateV2::Queued => "queued",
+        ScoreJobStateV2::Running => "running",
+        ScoreJobStateV2::Succeeded => "succeeded",
+        ScoreJobStateV2::Failed => "failed",
+    }
+}
+
 /// Build an owned, deduplicated SSE `/api/v2/events` HTTP response.
 ///
-/// Subscribes to `frontier_tx` BEFORE performing the initial `hello` scan so no updates
-/// occurring between subscription and initial response can be lost, queries the live
-/// [`WorkspaceRegistry`] on every notification so dynamically opened/closed workspaces stream
-/// immediately without reconnecting, and deduplicates consecutive identical frontier snapshots.
+/// Subscribes to `frontier_tx` BEFORE capturing the initial `score_jobs` cursor and performing
+/// the initial `hello` scan so no frontier or `event: score_job` updates occurring between
+/// subscription and initial response can be lost, queries the live [`WorkspaceRegistry`] on
+/// every notification so dynamically opened/closed workspaces stream immediately without
+/// reconnecting, and deduplicates consecutive identical frontier snapshots.
+#[allow(clippy::too_many_arguments)]
 pub async fn build_sse_response(
     permit: OwnedSemaphorePermit,
     frontier_tx: &broadcast::Sender<FrontierNotification>,
     shutdown_rx: watch::Receiver<bool>,
     workspaces: Arc<WorkspaceRegistry>,
+    score_jobs: Arc<ScoreJobRegistry>,
     filter_repo_id: Option<String>,
     keepalive: Duration,
 ) -> Result<Response, ApiError> {
     let rx = frontier_tx.subscribe();
+    let initial_score_seq = score_jobs.current_seq();
     let initial_repos = workspaces.enrolled_repositories();
     let initial = scan_frontier(initial_repos, filter_repo_id.clone()).await;
     let initial_sig = frontier_states_signature(&initial.repositories);
@@ -758,9 +771,11 @@ pub async fn build_sse_response(
         initial_id,
         initial_json,
         initial_sig,
+        initial_score_seq,
         rx,
         shutdown_rx,
         workspaces,
+        score_jobs,
         filter_repo_id,
     );
     let sse = Sse::new(stream).keep_alive(KeepAlive::new().interval(keepalive).text("keepalive"));
@@ -778,9 +793,11 @@ fn make_sse_stream(
     initial_id: String,
     initial_json: String,
     initial_sig: Vec<(String, FrontierSignature)>,
+    initial_score_seq: u64,
     rx: broadcast::Receiver<FrontierNotification>,
     shutdown_rx: watch::Receiver<bool>,
     workspaces: Arc<WorkspaceRegistry>,
+    score_jobs: Arc<ScoreJobRegistry>,
     filter_repo_id: Option<String>,
 ) -> Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible>> + Send>> {
     struct InnerState {
@@ -788,14 +805,38 @@ fn make_sse_stream(
         rx: broadcast::Receiver<FrontierNotification>,
         shutdown_rx: watch::Receiver<bool>,
         workspaces: Arc<WorkspaceRegistry>,
+        score_jobs: Arc<ScoreJobRegistry>,
         filter_repo_id: Option<String>,
         last_sent: Vec<(String, FrontierSignature)>,
+        last_score_seq: u64,
+        pending_events: VecDeque<SseEvent>,
     }
 
     type NextFut =
         Pin<Box<dyn std::future::Future<Output = Option<(SseEvent, InnerState)>> + Send>>;
 
+    fn enqueue_score_job_updates(state: &mut InnerState) {
+        let (latest_seq, updates) = state
+            .score_jobs
+            .updates_since(state.last_score_seq, state.filter_repo_id.as_deref());
+        state.last_score_seq = latest_seq;
+        for job in updates {
+            if let Ok(json) = serde_json::to_string(&job) {
+                let id = format!("score-{}-{}", job.job_id, score_job_state_wire(job.state));
+                state
+                    .pending_events
+                    .push_back(SseEvent::default().event("score_job").id(id).data(json));
+            }
+        }
+    }
+
     async fn wait_next_frontier(mut state: InnerState) -> Option<(SseEvent, InnerState)> {
+        if *state.shutdown_rx.borrow() {
+            return None;
+        }
+        if let Some(ev) = state.pending_events.pop_front() {
+            return Some((ev, state));
+        }
         loop {
             if *state.shutdown_rx.borrow() {
                 return None;
@@ -819,35 +860,42 @@ fn make_sse_stream(
                     if !matches {
                         continue;
                     }
-                    let repos = state.workspaces.enrolled_repositories();
-                    let ev = scan_frontier(repos, state.filter_repo_id.clone()).await;
-                    let sig = frontier_states_signature(&ev.repositories);
-                    if sig == state.last_sent {
-                        continue;
+                    enqueue_score_job_updates(&mut state);
+                    if notif.reason != "score_job" {
+                        let repos = state.workspaces.enrolled_repositories();
+                        let ev = scan_frontier(repos, state.filter_repo_id.clone()).await;
+                        let sig = frontier_states_signature(&ev.repositories);
+                        if sig != state.last_sent {
+                            state.last_sent = sig;
+                            if let Ok(json) = serde_json::to_string(&ev) {
+                                let id: String =
+                                    sha256_hex(json.as_bytes()).chars().take(16).collect();
+                                state.pending_events.push_back(
+                                    SseEvent::default().event("frontier").id(id).data(json),
+                                );
+                            }
+                        }
                     }
-                    state.last_sent = sig;
-                    if let Ok(json) = serde_json::to_string(&ev) {
-                        let id: String = sha256_hex(json.as_bytes()).chars().take(16).collect();
-                        return Some((
-                            SseEvent::default().event("frontier").id(id).data(json),
-                            state,
-                        ));
+                    if let Some(ev) = state.pending_events.pop_front() {
+                        return Some((ev, state));
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
+                    enqueue_score_job_updates(&mut state);
                     let repos = state.workspaces.enrolled_repositories();
                     let ev = scan_frontier(repos, state.filter_repo_id.clone()).await;
                     let sig = frontier_states_signature(&ev.repositories);
-                    if sig == state.last_sent {
-                        continue;
+                    if sig != state.last_sent {
+                        state.last_sent = sig;
+                        if let Ok(json) = serde_json::to_string(&ev) {
+                            let id: String = sha256_hex(json.as_bytes()).chars().take(16).collect();
+                            state
+                                .pending_events
+                                .push_back(SseEvent::default().event("frontier").id(id).data(json));
+                        }
                     }
-                    state.last_sent = sig;
-                    if let Ok(json) = serde_json::to_string(&ev) {
-                        let id: String = sha256_hex(json.as_bytes()).chars().take(16).collect();
-                        return Some((
-                            SseEvent::default().event("frontier").id(id).data(json),
-                            state,
-                        ));
+                    if let Some(ev) = state.pending_events.pop_front() {
+                        return Some((ev, state));
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
@@ -912,8 +960,11 @@ fn make_sse_stream(
                 rx,
                 shutdown_rx,
                 workspaces,
+                score_jobs,
                 filter_repo_id,
                 last_sent: initial_sig,
+                last_score_seq: initial_score_seq,
+                pending_events: VecDeque::new(),
             }),
         },
     })

@@ -3513,7 +3513,35 @@ Wire middleware.
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED);
-    assert_eq!(sc_job.scored_task_ids, vec!["auth-v2:T010".to_owned()]);
+    assert_eq!(sc_job.job_id.len(), 32);
+    let mut final_sc_job = sc_job.clone();
+    for _ in 0..100 {
+        if final_sc_job.state == anvil_protocol::v2::ScoreJobStateV2::Succeeded {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let (st_poll, polled): (_, ScoreJobStatusV2) = read_json(
+            router
+                .clone()
+                .oneshot(get_req(&format!(
+                    "/api/v2/repositories/{}/score/jobs/{}",
+                    h.repo_id, sc_job.job_id
+                )))
+                .await
+                .expect("poll sc job"),
+        )
+        .await;
+        assert_eq!(st_poll, StatusCode::OK);
+        final_sc_job = polled;
+    }
+    assert_eq!(
+        final_sc_job.state,
+        anvil_protocol::v2::ScoreJobStateV2::Succeeded
+    );
+    assert_eq!(
+        final_sc_job.scored_task_ids,
+        vec!["auth-v2:T010".to_owned()]
+    );
 
     let (_, sc_zero_prev): (_, PreviewResponseV2) = read_json(
         router

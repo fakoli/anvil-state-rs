@@ -47,8 +47,9 @@ use crate::proxy::{
 };
 use crate::read_pool::ReadOnlyPool;
 use crate::security::{
-    HostLogRing, PreviewBinding, PreviewKind, PreviewStore, ScoreJobRegistry, SecurityPolicy,
-    generate_hex_token, probe_harnesses_from_system, security_middleware,
+    HostLogRing, MAX_ACTIVE_SCORE_JOBS, PreviewBinding, PreviewKind, PreviewStore,
+    ScoreJobRegistry, SecurityPolicy, generate_hex_token, probe_harnesses_from_system,
+    security_middleware,
 };
 use crate::settings::{
     load_global_settings, reject_secret_or_control, reject_secret_or_control_multiline,
@@ -66,7 +67,8 @@ use crate::snapshot::{
 use crate::sse::{FrontierWatcher, build_sse_response};
 use crate::workspaces::{CatalogRemoteHostEntry, ManagedRepository, WorkspaceRegistry};
 use crate::writer::{
-    WriteActorHandle, WriteCommand, prepare_validated_plan_tasks, validate_bundle_create_policy,
+    WriteActorHandle, WriteCommand, prepare_validated_plan_tasks, run_background_score_job,
+    validate_bundle_create_policy,
 };
 use crate::{EnrolledRepository, FrontierNotification};
 
@@ -702,6 +704,7 @@ async fn stream_events(State(state): State<Arc<AppState>>, uri: Uri) -> Result<R
         &state.frontier_tx,
         state.shutdown_tx.subscribe(),
         Arc::clone(&state.workspaces),
+        Arc::clone(&state.score_jobs),
         filter_repo_id,
         state.sse_keepalive_interval,
     )
@@ -2006,6 +2009,18 @@ async fn confirm_score_tasks(
 ) -> Result<(StatusCode, Json<ScoreJobStatusV2>), ApiError> {
     reject_any_query(&uri)?;
     let (repo, _) = state.lookup_writable_repo(&repository_id)?;
+    if *state.shutdown_tx.borrow() {
+        return Err(ApiError::busy(
+            "server_shutdown",
+            "Server is shutting down.",
+        ));
+    }
+    if state.score_jobs.active_count() >= MAX_ACTIVE_SCORE_JOBS {
+        return Err(ApiError::busy(
+            "busy",
+            "Too many active scoring jobs. Retry shortly.",
+        ));
+    }
     let binding =
         state
             .previews
@@ -2027,24 +2042,58 @@ async fn confirm_score_tasks(
             "Preview does not match score confirmation.",
         ));
     };
-    let repo_owned = repo.clone();
-    let job = state
-        .writer
-        .execute(|reply| WriteCommand::ConfirmScoreTasks {
-            repo: repo_owned,
-            prd_id,
-            all_prds,
-            task_id,
-            rescore,
-            use_llm,
-            provider,
-            model,
-            reasoning_effort,
-            expected_scope_digest: scope_digest,
-            reply,
-        })
-        .await?;
-    Ok((StatusCode::ACCEPTED, Json(job)))
+    let (enqueue_tx, enqueue_rx) =
+        tokio::sync::oneshot::channel::<Result<ScoreJobStatusV2, ApiError>>();
+    let bg_writer = state.writer.clone();
+    let bg_score_jobs = Arc::clone(&state.score_jobs);
+    let bg_host_logs = Arc::clone(&state.host_logs);
+    let bg_frontier_tx = state.frontier_tx.clone();
+    let bg_shutdown_rx = state.shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        let repo_for_writer = repo.clone();
+        let plan_res = bg_writer
+            .execute(|reply| WriteCommand::ConfirmScoreTasks {
+                repo: repo_for_writer,
+                prd_id,
+                all_prds,
+                task_id,
+                rescore,
+                use_llm,
+                provider,
+                model,
+                reasoning_effort,
+                expected_scope_digest: scope_digest,
+                reply,
+            })
+            .await;
+        match plan_res {
+            Ok(plan) => {
+                let queued_job = plan.job.clone();
+                let _ = enqueue_tx.send(Ok(queued_job));
+                run_background_score_job(
+                    repo,
+                    plan,
+                    bg_writer,
+                    bg_score_jobs,
+                    bg_host_logs,
+                    bg_frontier_tx,
+                    bg_shutdown_rx,
+                )
+                .await;
+            }
+            Err(err) => {
+                let _ = enqueue_tx.send(Err(err));
+            }
+        }
+    });
+    let queued_job = enqueue_rx.await.map_err(|_| {
+        ApiError::bad_gateway(
+            "score_worker_failed",
+            "Background score task dropped before enqueueing.",
+            &[],
+        )
+    })??;
+    Ok((StatusCode::ACCEPTED, Json(queued_job)))
 }
 
 // ---------------------------------------------------------------------------
