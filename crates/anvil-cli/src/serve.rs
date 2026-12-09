@@ -18,13 +18,15 @@ use std::time::Duration;
 
 use anvil_core::{ActorId, Timestamp, redact_text};
 use anvil_mcp::serve_catalog::{
-    CatalogWorkspaceEntry, CatalogWorkspaceSource, MAX_MERGED_WORKSPACES, SERVE_CATALOG_FILENAME,
+    CatalogRemoteHostEntry, CatalogWorkspaceEntry, CatalogWorkspaceSource,
+    MAX_ALLOWED_HTTPS_ORIGINS, MAX_MERGED_WORKSPACES, MAX_REMOTE_HOSTS, SERVE_CATALOG_FILENAME,
     SERVE_CATALOG_SCHEMA_V2, ServeCatalogError, ServeCatalogFile, ServeCatalogLockGuard,
     acquire_serve_catalog_lock, load_serve_catalog, save_serve_catalog, validate_workspace_label,
 };
 use anvil_server::{
-    AnvilServer, DEFAULT_LOOPBACK_HOST, DEFAULT_LOOPBACK_PORT, EnrolledRepository, ServerConfig,
-    ServerError, parse_loopback_bind_addr,
+    AnvilServer, DEFAULT_LOOPBACK_HOST, DEFAULT_LOOPBACK_PORT, EnrolledRepository,
+    ParsedUpstreamOrigin, ServerConfig, ServerError, parse_loopback_bind_addr,
+    validate_remote_host_id,
 };
 use anvil_store::{ANVIL_STATE_DIRNAME, Store};
 use clap::{Args, Subcommand};
@@ -42,9 +44,9 @@ pub struct ServeArgs {
     #[arg(long, default_value = DEFAULT_LOOPBACK_HOST)]
     pub host: String,
 
-    /// Loopback TCP port (`0` selects an OS-assigned ephemeral port).
-    #[arg(long, default_value_t = DEFAULT_LOOPBACK_PORT)]
-    pub port: u16,
+    /// Loopback TCP port (`0` selects an OS-assigned ephemeral port; defaults to catalog `port` or `8780`).
+    #[arg(long)]
+    pub port: Option<u16>,
 
     /// Owner-private JSON catalog file for enrolled repositories (defaults to `~/.anvil/serve-catalog.json`).
     #[arg(long)]
@@ -70,12 +72,12 @@ pub struct ServeArgs {
     #[arg(long)]
     pub frontier_rescan_ms: Option<u64>,
 
-    /// Optional repository catalog management subcommand (`enroll`, `list`, `unenroll`).
+    /// Optional repository or remote-host catalog subcommand (`enroll`, `list`, `unenroll`, `host-add`, `host-list`, `host-remove`, `config`).
     #[command(subcommand)]
     pub action: Option<ServeCommand>,
 }
 
-/// Repository catalog management subcommands under `anvil-rs serve` / `anvil-rs web`.
+/// Repository and remote-host catalog subcommands under `anvil-rs serve` / `anvil-rs web`.
 #[derive(Debug, Subcommand)]
 pub enum ServeCommand {
     /// Enroll an existing initialized Anvil repository into the local catalog (does not mutate task state).
@@ -98,6 +100,47 @@ pub enum ServeCommand {
     Unenroll {
         /// Enrolled 24-hex repository ID or repository path.
         target: String,
+    },
+    /// Register or update a gateway-managed remote Anvil host in `~/.anvil/serve-catalog.json` (`<=16`).
+    HostAdd {
+        /// Stable lowercase host identifier (`^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$`, excluding `local`).
+        id: String,
+
+        /// Exact upstream origin URL (`https://<host>[:port]` or loopback `http://127.0.0.1[:port]`).
+        url: String,
+
+        /// Optional human-readable display label for the remote host (defaults to `<id>`).
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List remote Anvil hosts configured in `~/.anvil/serve-catalog.json` without network calls.
+    HostList,
+    /// Remove a remote Anvil host from `~/.anvil/serve-catalog.json` by ID.
+    HostRemove {
+        /// Configured remote host identifier to remove.
+        id: String,
+    },
+    /// Inspect or persist `port` (default `8780`) and `allowed_https_origins` (`<=4`) in `~/.anvil/serve-catalog.json`.
+    Config {
+        /// Persist a default loopback TCP port (`1..=65535`) in `serve-catalog.json`.
+        #[arg(long)]
+        port: Option<u16>,
+
+        /// Clear the persisted `port` override (reverts to default `8780`).
+        #[arg(long)]
+        clear_port: bool,
+
+        /// Add an authorized `https://<host>[:port]` browser origin (`<=4`, repeatable).
+        #[arg(long = "add-origin")]
+        add_origins: Vec<String>,
+
+        /// Remove an authorized `https://<host>[:port]` browser origin (repeatable).
+        #[arg(long = "remove-origin")]
+        remove_origins: Vec<String>,
+
+        /// Clear all persisted `allowed_https_origins` entries.
+        #[arg(long)]
+        clear_origins: bool,
     },
 }
 
@@ -146,7 +189,16 @@ impl CatalogLocation {
     }
 }
 
-/// Dispatch `anvil-rs serve` / `anvil-rs web` and its catalog subcommands (`enroll`, `list`, `unenroll`).
+fn remote_host_entry_to_json(host: &CatalogRemoteHostEntry) -> serde_json::Value {
+    json!({
+        "id": host.id,
+        "label": host.label,
+        "url": host.url,
+        "proxy_path": format!("/hosts/{}", host.id),
+    })
+}
+
+/// Dispatch `anvil-rs serve` / `anvil-rs web` and its catalog subcommands (`enroll`, `list`, `unenroll`, `host-add`, `host-list`, `host-remove`, `config`).
 pub fn handle_serve(args: ServeArgs, global: &GlobalOpts) -> Result<CommandOutput, CliError> {
     let catalog_loc = resolve_catalog_location(args.config.as_deref(), global)?;
     match args.action {
@@ -157,6 +209,25 @@ pub fn handle_serve(args: ServeArgs, global: &GlobalOpts) -> Result<CommandOutpu
         }) => handle_enroll(&catalog_loc, path, label, read_only, global),
         Some(ServeCommand::List) => handle_list(&catalog_loc),
         Some(ServeCommand::Unenroll { target }) => handle_unenroll(&catalog_loc, &target, global),
+        Some(ServeCommand::HostAdd { id, url, label }) => {
+            handle_host_add(&catalog_loc, &id, &url, label.as_deref())
+        }
+        Some(ServeCommand::HostList) => handle_host_list(&catalog_loc),
+        Some(ServeCommand::HostRemove { id }) => handle_host_remove(&catalog_loc, &id),
+        Some(ServeCommand::Config {
+            port,
+            clear_port,
+            add_origins,
+            remove_origins,
+            clear_origins,
+        }) => handle_config(
+            &catalog_loc,
+            port,
+            clear_port,
+            &add_origins,
+            &remove_origins,
+            clear_origins,
+        ),
         None => run_http_server(args, global, &catalog_loc),
     }
 }
@@ -514,6 +585,246 @@ fn handle_unenroll(
     ))
 }
 
+fn handle_host_add(
+    catalog_loc: &CatalogLocation,
+    raw_id: &str,
+    raw_url: &str,
+    explicit_label: Option<&str>,
+) -> Result<CommandOutput, CliError> {
+    // Strictly validate host ID, origin URL, and label BEFORE acquiring locks or mutating disk.
+    let trimmed_id = raw_id.trim();
+    validate_remote_host_id(trimmed_id).map_err(|e| CliError::InvalidInput(e.message))?;
+
+    let trimmed_url = raw_url.trim();
+    let parsed_origin =
+        ParsedUpstreamOrigin::parse(trimmed_url).map_err(|e| CliError::InvalidInput(e.message))?;
+
+    let label_source = explicit_label.unwrap_or(trimmed_id);
+    let label = validate_workspace_label(label_source).map_err(map_catalog_err)?;
+
+    let entry = CatalogRemoteHostEntry {
+        id: trimmed_id.to_owned(),
+        label,
+        url: parsed_origin.origin,
+    };
+
+    let _lock = acquire_catalog_lock(catalog_loc)?;
+    let mut catalog = load_catalog(catalog_loc)?;
+    if let Some(existing) = catalog.remote_hosts.iter_mut().find(|h| h.id == entry.id) {
+        *existing = entry.clone();
+    } else {
+        if catalog.remote_hosts.len() >= MAX_REMOTE_HOSTS {
+            return Err(CliError::InvalidInput(format!(
+                "serve catalog already contains the maximum of {MAX_REMOTE_HOSTS} remote hosts"
+            )));
+        }
+        catalog.remote_hosts.push(entry.clone());
+    }
+    catalog.schema_version = SERVE_CATALOG_SCHEMA_V2;
+    catalog.remote_hosts.sort_by(|a, b| a.id.cmp(&b.id));
+    save_catalog(catalog_loc, &catalog)?;
+
+    let text = format!(
+        "Configured remote host {} ({}) -> {} (/hosts/{}) in {}",
+        entry.label,
+        entry.id,
+        entry.url,
+        entry.id,
+        catalog_loc.path().display()
+    );
+    Ok(CommandOutput::ok(
+        text,
+        json!({
+            "catalog_path": catalog_loc.path().display().to_string(),
+            "schema_version": SERVE_CATALOG_SCHEMA_V2,
+            "host": remote_host_entry_to_json(&entry),
+            "host_count": catalog.remote_hosts.len(),
+        }),
+    ))
+}
+
+fn handle_host_list(catalog_loc: &CatalogLocation) -> Result<CommandOutput, CliError> {
+    let catalog = load_catalog(catalog_loc)?;
+    let mut lines = Vec::new();
+    if catalog.remote_hosts.is_empty() {
+        lines.push(format!(
+            "No remote hosts configured in {}",
+            catalog_loc.path().display()
+        ));
+    } else {
+        for host in &catalog.remote_hosts {
+            lines.push(format!(
+                "{}  {}  {}  (proxy=/hosts/{})",
+                host.id, host.label, host.url, host.id
+            ));
+        }
+    }
+    let host_views: Vec<serde_json::Value> = catalog
+        .remote_hosts
+        .iter()
+        .map(remote_host_entry_to_json)
+        .collect();
+    Ok(CommandOutput::ok(
+        lines.join("\n"),
+        json!({
+            "catalog_path": catalog_loc.path().display().to_string(),
+            "schema_version": catalog.schema_version,
+            "count": catalog.remote_hosts.len(),
+            "hosts": host_views,
+        }),
+    ))
+}
+
+fn handle_host_remove(
+    catalog_loc: &CatalogLocation,
+    raw_id: &str,
+) -> Result<CommandOutput, CliError> {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err(CliError::InvalidInput(
+            "host id cannot be empty or contain control characters".to_owned(),
+        ));
+    }
+
+    let _lock = acquire_catalog_lock(catalog_loc)?;
+    let mut catalog = load_catalog(catalog_loc)?;
+    let Some(idx) = catalog.remote_hosts.iter().position(|h| h.id == trimmed) else {
+        return Err(CliError::NotFound(format!(
+            "remote host {:?} is not configured in {}",
+            trimmed,
+            catalog_loc.path().display()
+        )));
+    };
+
+    let removed = catalog.remote_hosts.remove(idx);
+    catalog.schema_version = SERVE_CATALOG_SCHEMA_V2;
+    save_catalog(catalog_loc, &catalog)?;
+
+    let text = format!(
+        "Removed remote host {} ({}) from {}",
+        removed.label,
+        removed.id,
+        catalog_loc.path().display()
+    );
+    Ok(CommandOutput::ok(
+        text,
+        json!({
+            "catalog_path": catalog_loc.path().display().to_string(),
+            "host_id": removed.id,
+            "removed": true,
+            "remaining_count": catalog.remote_hosts.len(),
+        }),
+    ))
+}
+
+fn handle_config(
+    catalog_loc: &CatalogLocation,
+    port: Option<u16>,
+    clear_port: bool,
+    add_origins: &[String],
+    remove_origins: &[String],
+    clear_origins: bool,
+) -> Result<CommandOutput, CliError> {
+    if port.is_some() && clear_port {
+        return Err(CliError::InvalidInput(
+            "--port and --clear-port cannot be used together".to_owned(),
+        ));
+    }
+    if port == Some(0) {
+        return Err(CliError::InvalidInput(
+            "persisted catalog port must be between 1 and 65535 (use `anvil-rs web --port 0` for an ephemeral port)".to_owned(),
+        ));
+    }
+    if clear_origins && (!add_origins.is_empty() || !remove_origins.is_empty()) {
+        return Err(CliError::InvalidInput(
+            "--clear-origins cannot be combined with --add-origin or --remove-origin".to_owned(),
+        ));
+    }
+
+    let mut validated_add = Vec::with_capacity(add_origins.len());
+    for raw in add_origins {
+        let trimmed = raw.trim();
+        anvil_mcp::serve_catalog::validate_https_origin(trimmed).map_err(map_catalog_err)?;
+        let (canonical, _) = anvil_server::security::validate_https_origin(trimmed)
+            .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+        if !validated_add.contains(&canonical) {
+            validated_add.push(canonical);
+        }
+    }
+    for raw in remove_origins {
+        if raw.trim().is_empty() || raw.chars().any(|c| c.is_control()) {
+            return Err(CliError::InvalidInput(
+                "--remove-origin value cannot be empty or contain control characters".to_owned(),
+            ));
+        }
+    }
+
+    let is_mutating = port.is_some()
+        || clear_port
+        || !validated_add.is_empty()
+        || !remove_origins.is_empty()
+        || clear_origins;
+
+    let catalog = if is_mutating {
+        let _lock = acquire_catalog_lock(catalog_loc)?;
+        let mut catalog = load_catalog(catalog_loc)?;
+        if clear_port {
+            catalog.port = None;
+        } else if let Some(p) = port {
+            catalog.port = Some(p);
+        }
+
+        if clear_origins {
+            catalog.allowed_https_origins.clear();
+        } else {
+            for raw in remove_origins {
+                let target = raw.trim();
+                catalog.allowed_https_origins.retain(|o| o != target);
+            }
+            for origin in validated_add {
+                if !catalog.allowed_https_origins.contains(&origin) {
+                    if catalog.allowed_https_origins.len() >= MAX_ALLOWED_HTTPS_ORIGINS {
+                        return Err(CliError::InvalidInput(format!(
+                            "allowed_https_origins cannot exceed {MAX_ALLOWED_HTTPS_ORIGINS} entries"
+                        )));
+                    }
+                    catalog.allowed_https_origins.push(origin);
+                }
+            }
+        }
+        catalog.schema_version = SERVE_CATALOG_SCHEMA_V2;
+        save_catalog(catalog_loc, &catalog)?;
+        catalog
+    } else {
+        load_catalog(catalog_loc)?
+    };
+
+    let effective_port = catalog.port.unwrap_or(DEFAULT_LOOPBACK_PORT);
+    let text = format!(
+        "Serve catalog {} (port={} [configured={}], origins={}, repositories={}, remote_hosts={})",
+        catalog_loc.path().display(),
+        effective_port,
+        catalog
+            .port
+            .map_or_else(|| "default".to_owned(), |p| p.to_string()),
+        catalog.allowed_https_origins.len(),
+        catalog.repositories.len(),
+        catalog.remote_hosts.len()
+    );
+    Ok(CommandOutput::ok(
+        text,
+        json!({
+            "catalog_path": catalog_loc.path().display().to_string(),
+            "schema_version": catalog.schema_version,
+            "port": catalog.port,
+            "effective_port": effective_port,
+            "allowed_https_origins": catalog.allowed_https_origins,
+            "repository_count": catalog.repositories.len(),
+            "remote_host_count": catalog.remote_hosts.len(),
+        }),
+    ))
+}
+
 fn resolve_explicit_write_actor(global: &GlobalOpts) -> Result<ActorId, CliError> {
     if let Some(raw) = global
         .actor
@@ -642,13 +953,31 @@ fn build_readiness_repo_summaries(
     items.into_iter().map(|(_, v)| v).collect()
 }
 
+fn merge_allowed_https_origins(
+    catalog_origins: &[String],
+    cli_origins: &[String],
+) -> Result<Vec<String>, CliError> {
+    let mut merged = Vec::with_capacity(catalog_origins.len() + cli_origins.len());
+    for origin in catalog_origins.iter().chain(cli_origins.iter()) {
+        if !merged.contains(origin) {
+            merged.push(origin.clone());
+        }
+    }
+    if merged.len() > MAX_ALLOWED_HTTPS_ORIGINS {
+        return Err(CliError::Server(ServerError::InvalidConfig(format!(
+            "allowed_https_origins cannot exceed {MAX_ALLOWED_HTTPS_ORIGINS} entries"
+        ))));
+    }
+    Ok(merged)
+}
+
 fn run_http_server(
     args: ServeArgs,
     global: &GlobalOpts,
     catalog_loc: &CatalogLocation,
 ) -> Result<CommandOutput, CliError> {
     // 1. Strict `127.0.0.1`-only loopback bind enforcement BEFORE spawning Tokio or touching files.
-    let bind_addr = parse_loopback_bind_addr(&args.host, args.port)?;
+    let _ = parse_loopback_bind_addr(&args.host, args.port.unwrap_or(DEFAULT_LOOPBACK_PORT))?;
 
     // 2. Enforce explicit actor identity whenever write mode is requested.
     let actor = if args.allow_writes {
@@ -657,13 +986,30 @@ fn run_http_server(
         None
     };
 
-    // 3. Resolve settings file, validate `serve-catalog.json` v2, and detect optional CWD fallback.
+    // 3. Resolve settings file, validate `serve-catalog.json` v2, merge port/origins, and detect optional CWD fallback.
     let settings_path = resolve_settings_path(args.settings_path.as_deref(), global)?;
     let catalog = load_catalog(catalog_loc)?;
+    let effective_port = args
+        .port
+        .unwrap_or_else(|| catalog.port.unwrap_or(DEFAULT_LOOPBACK_PORT));
+    let bind_addr = parse_loopback_bind_addr(&args.host, effective_port)?;
+    let merged_origins =
+        merge_allowed_https_origins(&catalog.allowed_https_origins, &args.allowed_origins)?;
     let static_repos: Vec<EnrolledRepository> = collect_cwd_fallback_repository(&catalog, global)?
         .into_iter()
         .collect();
     let repo_summaries = build_readiness_repo_summaries(&static_repos, &catalog.repositories);
+    let remote_host_summaries: Vec<serde_json::Value> = catalog
+        .remote_hosts
+        .iter()
+        .map(|h| {
+            json!({
+                "id": h.id,
+                "label": h.label,
+                "proxy_path": format!("/hosts/{}", h.id),
+            })
+        })
+        .collect();
 
     let mut config = ServerConfig::loopback(settings_path);
     config.bind_addr = bind_addr;
@@ -672,7 +1018,7 @@ fn run_http_server(
     config.home_dir = catalog_loc.home_dir();
     config.allow_writes = args.allow_writes;
     config.actor = actor;
-    config.allowed_https_origins = args.allowed_origins;
+    config.allowed_https_origins = merged_origins.clone();
     config.enable_fs_watcher = !args.no_fs_watcher;
     if let Some(ms) = args.frontier_rescan_ms {
         config.frontier_rescan_interval = Duration::from_millis(ms);
@@ -707,6 +1053,8 @@ fn run_http_server(
             allow_writes,
             &catalog_path_str,
             &repo_summaries,
+            &remote_host_summaries,
+            &merged_origins,
         )?;
 
         bound
@@ -718,6 +1066,7 @@ fn run_http_server(
     Ok(CommandOutput::silent(0))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_readiness(
     json_mode: bool,
     url: &str,
@@ -725,6 +1074,8 @@ fn emit_readiness(
     allow_writes: bool,
     catalog_path: &str,
     repositories: &[serde_json::Value],
+    remote_hosts: &[serde_json::Value],
+    allowed_https_origins: &[String],
 ) -> Result<(), CliError> {
     let mut stdout = io::stdout().lock();
     if json_mode {
@@ -739,9 +1090,12 @@ fn emit_readiness(
                 "allow_writes": allow_writes,
                 "catalog_path": redact_text(catalog_path),
                 "repositories": repositories,
+                "remote_hosts": remote_hosts,
+                "allowed_https_origins": allowed_https_origins,
                 "endpoints": {
                     "catalog": "/api/v2/catalog",
                     "events": "/api/v2/events",
+                    "hosts": "/api/v2/hosts",
                     "ui": "/",
                 },
             },
@@ -752,9 +1106,10 @@ fn emit_readiness(
         writeln!(stdout, "Anvil State-RS server listening on {url}")?;
         writeln!(
             stdout,
-            "Catalog: {} ({} repository(ies))",
+            "Catalog: {} ({} repository(ies), {} remote host(s))",
             redact_text(catalog_path),
-            repositories.len()
+            repositories.len(),
+            remote_hosts.len()
         )?;
         writeln!(
             stdout,
