@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Anvil State-RS Web Workbench — Hardened macOS launchd LaunchAgent Template
+
+  Install (macOS per-user LaunchAgent):
+    mkdir -p ~/Library/LaunchAgents
+    cp deploy/launchd/dev.anvil.web.plist ~/Library/LaunchAgents/dev.anvil.web.plist
+    # Update `/usr/local/bin/anvil-rs` below to match `command -v anvil-rs`
+    # (for example `/opt/homebrew/bin/anvil-rs`).
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.anvil.web.plist
+    launchctl kickstart -k gui/$(id -u)/dev.anvil.web
+
+  Keep WorkingDirectory set to `/` so the service stays CWD-independent and
+  reads workspaces and remote hosts from `~/.anvil/serve-catalog.json`.
+  Umask 63 (octal 0077) ensures newly created files remain owner-private.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.anvil.web</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/anvil-rs</string>
+    <string>web</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>8780</string>
+    <!-- Read-only by default (fail-closed). See docs/web-setup.md to enable browser writes with an explicit actor. -->
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/</string>
+
+  <key>Umask</key>
+  <integer>63</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+
+  <key>ExitTimeOut</key>
+  <integer>15</integer>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>1024</integer>
+  </dict>
+
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>2048</integer>
+  </dict>
+
+  <!--
+    Optional: to capture logs into an owner-private (`0700`) log directory instead
+    of the system unified log, add StandardOutPath and StandardErrorPath pointing
+    to files inside your user Library/Logs/Anvil directory (never world-writable temp dirs).
+  -->
+</dict>
+</plist>

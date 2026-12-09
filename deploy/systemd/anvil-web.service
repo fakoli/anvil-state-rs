@@ -1,0 +1,48 @@
+# Anvil State-RS Web Workbench — Hardened systemd User Service Template
+#
+# Install (Linux user service — runs without root privileges):
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/systemd/anvil-web.service ~/.config/systemd/user/anvil-web.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now anvil-web.service
+#
+# Verify binary path (`command -v anvil-rs`) and adjust ExecStart if installed
+# outside `%h/.local/bin/anvil-rs` (for example `/usr/local/bin/anvil-rs`).
+# Keep WorkingDirectory=/ so the service stays CWD-independent and loads
+# workspaces and remote hosts from `~/.anvil/serve-catalog.json`.
+
+[Unit]
+Description=Anvil State-RS Local Web Workbench (127.0.0.1:8780)
+Documentation=https://github.com/fakoli/anvil-state-rs/blob/main/docs/web-setup.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/
+
+# Fail-closed read-only default on strict IPv4 loopback 127.0.0.1:8780.
+# Invokes `anvil-rs web` directly (no shell wrapper, no separate binary alias).
+ExecStart=%h/.local/bin/anvil-rs web --host 127.0.0.1 --port 8780
+
+# To enable browser mutations (requires explicit actor attribution), replace
+# ExecStart above with:
+# ExecStart=%h/.local/bin/anvil-rs web --host 127.0.0.1 --port 8780 --allow-writes --actor operator
+
+# Graceful SIGTERM shutdown drains active HTTP and SSE streams cleanly.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=3
+
+# Owner-private files (`0600`/`0700`) and bounded unprivileged resource limits.
+UMask=0077
+NoNewPrivileges=yes
+MemoryMax=512M
+TasksMax=64
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
