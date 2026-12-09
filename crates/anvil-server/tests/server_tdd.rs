@@ -14,10 +14,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anvil_core::{
-    AcceptanceDecision, ActorId, ApprovalAuthority, BundleReviewPolicy, ClaimId, CommandProof,
-    DiffProof, EvidenceBundle, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
-    TaskPriority, TaskStatus, Timestamp, TrustList, VerificationContract, VerifiedCommandResult,
-    VerifiedProof, load_or_create_signer, parse_prd, sha256_hex, sign_verified_proof,
+    AcceptanceDecision, ActorId, ApprovalAuthority, BundleReviewPolicy, ClaimId, ClosureResolution,
+    CommandProof, DiffProof, EvidenceBundle, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId,
+    ProofId, TaskId, TaskPriority, TaskStatus, Timestamp, TrustList, VerificationContract,
+    VerifiedCommandResult, VerifiedProof, load_or_create_signer, parse_prd, sha256_hex,
+    sign_verified_proof,
 };
 use anvil_protocol::v2::{
     ActionConfirmation, ApiV2ErrorEnvelope, CatalogResponseV2, ConfirmTaskActionOutcomeV2,
@@ -2060,4 +2061,346 @@ async fn server_tdd_git_diff_truncates_over_64kib_and_redacts_secrets_and_paths_
     assert_eq!(st2, StatusCode::OK);
     assert!(!insp2.git_diff.available);
     assert!(!sentinel_file.exists());
+}
+
+#[tokio::test]
+async fn server_tdd_multibyte_utf8_diff_boundary_typed_closure_and_cleared_description() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo_root = tmp.path().join("utf8-closure-repo");
+    let state_dir = tmp.path().join("utf8-closure-repo.anvil");
+    std::fs::create_dir_all(repo_root.join("src")).expect("mkdir src");
+
+    // 1. Real Git repo with a >70 KiB single-line & multi-line multi-byte UTF-8 diff where 4-byte
+    //    characters straddle BOTH `65_536 - 256` and `65_536` (must never panic on char boundary).
+    run_git_test(&repo_root, &["init", "-b", "main"]);
+    std::fs::write(repo_root.join("src/utf8.txt"), "base\n").expect("write base");
+    run_git_test(&repo_root, &["add", "."]);
+    run_git_test(&repo_root, &["commit", "-m", "base"]);
+    let base_sha = run_git_test(&repo_root, &["rev-parse", "HEAD"]);
+
+    run_git_test(&repo_root, &["checkout", "-b", "feat/utf8-boundary"]);
+    // Repeat 4-byte UTF-8 sequence ("🦀") continuously without newlines across 64 KiB + 256 B window.
+    let mut utf8_payload = String::with_capacity(72_000);
+    utf8_payload.push_str("prefix-");
+    while utf8_payload.len() < 70_000 {
+        utf8_payload.push('🦀');
+    }
+    utf8_payload.push('\n');
+    std::fs::write(repo_root.join("src/utf8.txt"), &utf8_payload).expect("write utf8 payload");
+    run_git_test(&repo_root, &["add", "."]);
+    run_git_test(&repo_root, &["commit", "-m", "add multibyte utf8 payload"]);
+    let head_sha = run_git_test(&repo_root, &["rev-parse", "HEAD"]);
+
+    // 2. Seed store with managed PRD containing a non-empty task description for T001.
+    let prd_md = r#"# Project: UTF8 & Closure Regression
+
+## Summary
+
+Verify multi-byte UTF-8 diff truncation, typed ClosureResolution JSON, and cleared descriptions.
+
+## Goals
+
+- Never panic on multi-byte UTF-8 truncation boundaries.
+
+## Requirements
+
+- R001: Preserve exact closure resolution and cleared task descriptions.
+
+## Features
+
+### F001: Regression Coverage
+
+Regression suite.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Multi-byte diff and cleared description
+
+**Feature:** F001
+**Priority:** medium
+**Type:** feature
+**Likely files:** src/utf8.txt
+
+Stale PRD markdown description that must NOT resurrect after revise_task clears it.
+
+**Acceptance criteria:**
+
+- Description stays empty once cleared.
+
+**Verification:**
+
+- `cargo test`
+
+### T002: Duplicate task closed with typed ClosureResolution
+
+**Feature:** F001
+**Priority:** low
+**Type:** feature
+**Likely files:** src/utf8.txt
+
+Duplicate of T001.
+
+**Acceptance criteria:**
+
+- Closure emits duplicate_of T001.
+
+**Verification:**
+
+- `cargo test`
+"#;
+
+    let actor = ActorId::new("human:operator").expect("actor");
+    let now = Timestamp::now();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("utf8-proj").expect("proj"),
+        "UTF8 Closure Repo",
+        actor.clone(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .expect("init store");
+    let prds_dir = state_dir.join("prds");
+    std::fs::create_dir_all(&prds_dir).expect("mkdir prds");
+    std::fs::write(prds_dir.join("PRD-default.md"), prd_md).expect("write managed prd");
+
+    let prd_id = PrdId::new("PRD-default").expect("prd");
+    let parsed = parse_prd(prd_md).expect("parse prd");
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            prd_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            actor.clone(),
+            now,
+        )
+        .expect("sync prd");
+    store
+        .transition_prd(&prd_id, PrdStatus::Reviewed, None, None, actor.clone(), now)
+        .expect("review prd");
+    let auth = ApprovalAuthority::human_confirmed(actor.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&auth),
+            actor.clone(),
+            now,
+        )
+        .expect("approve prd");
+
+    let vc = VerificationContract {
+        required_commands: vec!["cargo test".to_owned()],
+        ..VerificationContract::default()
+    };
+    let t1 = TaskId::new("T001").expect("T001");
+    let t2 = TaskId::new("T002").expect("T002");
+    store
+        .create_task_with_metadata(
+            CreateTaskInput {
+                task_id: t1.clone(),
+                prd_id: prd_id.clone(),
+                title: "Multi-byte diff and cleared description".to_owned(),
+                acceptance_criteria: vec!["Description stays empty once cleared.".to_owned()],
+                conflict_files: vec!["src/utf8.txt".to_owned()],
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: vc.clone(),
+            },
+            "Initial persisted description.".to_owned(),
+            TaskPriority::Medium,
+            actor.clone(),
+            now,
+        )
+        .expect("create T001");
+
+    // Explicitly clear T001 description to "" via Store::revise_task (revision 1 -> 2).
+    store
+        .revise_task(
+            ReviseTaskInput {
+                task_id: t1.clone(),
+                expected_revision: 1,
+                expected_status: Some(TaskStatus::Drafted),
+                expected_updated_at: None,
+                title: None,
+                description: Some(String::new()),
+                priority: None,
+                acceptance_criteria: None,
+                verification_commands: None,
+                likely_files: None,
+                note: Some("Intentionally cleared description".to_owned()),
+            },
+            actor.clone(),
+            now,
+        )
+        .expect("clear T001 description");
+
+    store
+        .transition_task(&t1, TaskStatus::Reviewed, None, actor.clone(), now)
+        .expect("review T001");
+    store
+        .transition_task(&t1, TaskStatus::Ready, None, actor.clone(), now)
+        .expect("ready T001");
+    let cid1 = ClaimId::new("CLM-UTF8-1").expect("cid1");
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: t1.clone(),
+            claim_id: cid1.clone(),
+            holder: actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 14_400,
+            identity: ClaimIdentity::default(),
+            now,
+        })
+        .expect("claim T001");
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: cid1.clone(),
+            task_id: t1.clone(),
+            actor: actor.clone(),
+            expected_generation: None,
+            session_id: None,
+            phase: "implementation".to_owned(),
+            summary: "Added multi-byte UTF-8 file".to_owned(),
+            files_touched: vec!["src/utf8.txt".to_owned()],
+            now,
+        })
+        .expect("progress T001");
+    store
+        .submit_evidence(
+            &t1,
+            &cid1,
+            EvidenceBundle {
+                command_proofs: vec![CommandProof {
+                    id: ProofId::new("PRF-UTF8-CMD").expect("prf"),
+                    command: "cargo test".to_owned(),
+                    exit_code: 0,
+                    stdout_sha256: sha256_hex(b"ok"),
+                    stderr_sha256: sha256_hex(b""),
+                    duration_ms: 2,
+                    recorded_at: now,
+                    working_dir_rel: None,
+                }],
+                diff_proofs: vec![DiffProof {
+                    id: ProofId::new("PRF-UTF8-DIFF").expect("dprf"),
+                    base_commit: Some(base_sha),
+                    head_commit: Some(head_sha),
+                    files_changed: vec!["src/utf8.txt".to_owned()],
+                    diff_sha256: sha256_hex(b"utf8"),
+                    recorded_at: now,
+                }],
+                assertion_proofs: Vec::new(),
+            },
+            actor.clone(),
+            now,
+        )
+        .expect("submit T001");
+
+    // Create & close T002 via typed `Store::close_task_with_resolution` (`ClosureResolution::Duplicate`)
+    // with an unprefixed plain reason string (no `[duplicate:...]` tag in block_reason!).
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: t2.clone(),
+                prd_id,
+                title: "Duplicate task".to_owned(),
+                acceptance_criteria: vec!["Closure emits duplicate_of T001.".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: vc,
+            },
+            actor.clone(),
+            now,
+        )
+        .expect("create T002");
+    store
+        .close_task_with_resolution(
+            &t2,
+            ClosureResolution::Duplicate {
+                duplicate_of: t1.clone(),
+            },
+            "Plain unprefixed duplicate reason".to_owned(),
+            actor.clone(),
+            now,
+        )
+        .expect("close T002 with typed resolution");
+
+    let enrolled = EnrolledRepository::new("utf8-closure-repo", repo_root, state_dir, "utf8-proj");
+    let repo_id = enrolled.id.clone();
+    let mut cfg = ServerConfig::loopback(tmp.path().join("settings.yaml"));
+    cfg.allow_writes = true;
+    cfg.actor = Some(actor);
+    cfg.repositories = vec![enrolled];
+    let server = AnvilServer::new(cfg).expect("server");
+    let router = server.router();
+
+    // A. Inspect T001: multi-byte UTF-8 truncation succeeds <= 64 KiB without panic,
+    //    AND cleared description stays "" (does NOT resurrect stale PRD markdown!).
+    let (st1, insp1): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T001/inspection"
+            )))
+            .await
+            .expect("insp T001"),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(insp1.revision, 2);
+    assert_eq!(
+        insp1.task["description"].as_str(),
+        Some(""),
+        "cleared task description must NOT resurrect stale PRD markdown"
+    );
+    assert!(insp1.git_diff.available);
+    assert!(insp1.git_diff.truncated);
+    assert!(insp1.git_diff.patch.len() <= 65_536);
+    assert!(insp1.git_diff.patch.contains('🦀'));
+
+    // B. Inspect T002 & snapshot: typed ClosureResolution::Duplicate JSON parses accurately!
+    let (st2, insp2): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T002/inspection"
+            )))
+            .await
+            .expect("insp T002"),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(
+        insp2.task["closure"]["resolution"].as_str(),
+        Some("duplicate")
+    );
+    assert_eq!(
+        insp2.task["closure"]["reason"].as_str(),
+        Some("Plain unprefixed duplicate reason")
+    );
+    assert_eq!(
+        insp2.task["closure"]["duplicate_of"],
+        serde_json::json!({"prd_id": "default", "task_id": "T001"})
+    );
+
+    let (st_snap, snap): (_, RepositorySnapshotResponseV2) = read_json(
+        router
+            .oneshot(get_req(&format!("/api/v2/repositories/{repo_id}/snapshot")))
+            .await
+            .expect("snap"),
+    )
+    .await;
+    assert_eq!(st_snap, StatusCode::OK);
+    assert_eq!(
+        snap.workflow["closures"]["default:T002"]["resolution"].as_str(),
+        Some("duplicate")
+    );
+    assert_eq!(
+        snap.workflow["closures"]["default:T002"]["duplicate_of"],
+        serde_json::json!({"prd_id": "default", "task_id": "T001"})
+    );
 }

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anvil_core::{
-    MAX_PRD_BYTES, PrdDecisionError, PrdId, TaskPriority, TaskStatus, Timestamp,
+    ClosureResolution, MAX_PRD_BYTES, PrdDecisionError, PrdId, TaskPriority, TaskStatus, Timestamp,
     VerificationContract, parse_prd, redact_text, sha256_hex,
 };
 use anvil_git::{GitRepo, merge_check};
@@ -308,21 +308,21 @@ fn normalize_closure_resolution(raw: &str) -> Option<&'static str> {
     }
 }
 
-struct ParsedClosure<'a> {
+struct ParsedClosure {
     resolution: &'static str,
     reason: String,
-    duplicate_of: Option<(&'a str, &'a str)>,
+    duplicate_of: Option<(String, String)>,
 }
 
-fn parse_task_closure<'a>(
-    raw_reason: Option<&'a str>,
-    explicit_resolution: Option<&'a str>,
-    owner_slug: &'a str,
-    task_ref_by_stored: &HashMap<&str, (&'a str, &'a str)>,
+fn parse_task_closure(
+    raw_reason: Option<&str>,
+    explicit_resolution: Option<&str>,
+    owner_slug: &str,
+    task_ref_by_stored: &HashMap<&str, (&str, &str)>,
     forbidden: &[&Path],
-) -> ParsedClosure<'a> {
+) -> ParsedClosure {
     let raw = raw_reason.unwrap_or("").trim();
-    let (parsed_res, duplicate_of, clean_reason) = if let Some(rest) = raw.strip_prefix('[')
+    let (parsed_res, parsed_dup, clean_reason) = if let Some(rest) = raw.strip_prefix('[')
         && let Some((tag, after)) = rest.split_once(']')
     {
         if let Some((kind, dup_raw)) = tag.split_once(':')
@@ -332,7 +332,8 @@ fn parse_task_closure<'a>(
             let dup_ref = if dup_trimmed.is_empty() {
                 None
             } else {
-                Some(resolve_dep_ref(dup_trimmed, owner_slug, task_ref_by_stored))
+                let (dp, dl) = resolve_dep_ref(dup_trimmed, owner_slug, task_ref_by_stored);
+                Some((dp.to_owned(), dl.to_owned()))
             };
             ("duplicate", dup_ref, after.trim())
         } else if let Some(norm) = normalize_closure_resolution(tag) {
@@ -343,9 +344,36 @@ fn parse_task_closure<'a>(
     } else {
         ("cancelled", None, raw)
     };
-    let resolution = explicit_resolution
-        .and_then(normalize_closure_resolution)
-        .unwrap_or(parsed_res);
+
+    let (resolution, duplicate_of) = if let Some(explicit_raw) = explicit_resolution {
+        if let Ok(typed) = serde_json::from_str::<ClosureResolution>(explicit_raw) {
+            match typed {
+                ClosureResolution::Duplicate { duplicate_of } => {
+                    let (dp, dl) =
+                        resolve_dep_ref(duplicate_of.as_str(), owner_slug, task_ref_by_stored);
+                    ("duplicate", Some((dp.to_owned(), dl.to_owned())))
+                }
+                ClosureResolution::Cancelled => ("cancelled", None),
+                ClosureResolution::WontDo => ("wont_do", None),
+                ClosureResolution::Obsolete => ("obsolete", None),
+                ClosureResolution::CannotReproduce => ("cannot_reproduce", None),
+            }
+        } else if let Some(norm) = normalize_closure_resolution(explicit_raw) {
+            (
+                norm,
+                if norm == "duplicate" {
+                    parsed_dup
+                } else {
+                    None
+                },
+            )
+        } else {
+            (parsed_res, parsed_dup)
+        }
+    } else {
+        (parsed_res, parsed_dup)
+    };
+
     ParsedClosure {
         resolution,
         reason: sanitize_message(clean_reason, forbidden),
@@ -353,7 +381,7 @@ fn parse_task_closure<'a>(
     }
 }
 
-fn write_closure_json(out: &mut Vec<u8>, parsed: &ParsedClosure<'_>, closed_at: &str) {
+fn write_closure_json(out: &mut Vec<u8>, parsed: &ParsedClosure, closed_at: &str) {
     out.extend_from_slice(br#"{"resolution":"#);
     push_json_str(out, parsed.resolution);
     out.extend_from_slice(br#","reason":"#);
@@ -361,7 +389,7 @@ fn write_closure_json(out: &mut Vec<u8>, parsed: &ParsedClosure<'_>, closed_at: 
     out.extend_from_slice(br#","closed_at":"#);
     push_json_str(out, closed_at);
     out.extend_from_slice(br#","duplicate_of":"#);
-    match parsed.duplicate_of {
+    match parsed.duplicate_of.as_ref() {
         Some((dup_prd, dup_task)) => {
             out.extend_from_slice(br#"{"prd_id":"#);
             push_json_str(out, dup_prd);
@@ -454,9 +482,13 @@ fn truncate_utf8_clean(input: &str, max_bytes: usize) -> (String, bool) {
     while cut > 0 && !input.is_char_boundary(cut) {
         cut -= 1;
     }
-    // Prefer ending on a newline within the last 256 bytes so diff lines & redaction markers stay intact.
+    // Search raw bytes for the last newline within 256 bytes so multi-byte UTF-8 sequences
+    // straddling `cut - 256` never trigger a char-boundary slice panic (`0x0A` is never a UTF-8 continuation byte).
     let search_start = cut.saturating_sub(256);
-    if let Some(rel_nl) = input[search_start..cut].rfind('\n') {
+    if let Some(rel_nl) = input.as_bytes()[search_start..cut]
+        .iter()
+        .rposition(|&b| b == b'\n')
+    {
         let nl_end = search_start + rel_nl + 1;
         if nl_end > 0 {
             cut = nl_end;
@@ -472,6 +504,50 @@ fn truncate_utf8_clean(input: &str, max_bytes: usize) -> (String, bool) {
         }
     }
     (input[..cut].to_owned(), true)
+}
+
+#[cfg(unix)]
+fn resolve_kill_binary() -> &'static str {
+    if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else if Path::new("/usr/bin/kill").is_file() {
+        "/usr/bin/kill"
+    } else {
+        "kill"
+    }
+}
+
+fn terminate_git_process_group(pgid: u32) {
+    #[cfg(unix)]
+    {
+        if pgid <= 1 || i32::try_from(pgid).is_err() {
+            return;
+        }
+        let target = format!("-{pgid}");
+        let _ = Command::new(resolve_kill_binary())
+            .args(["-s", "KILL", "--", &target])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        if pgid != 0 {
+            let pid_str = pgid.to_string();
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid_str, "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pgid;
+    }
 }
 
 fn run_readonly_git_bounded(
@@ -498,6 +574,7 @@ fn run_readonly_git_bounded(
         .env("GIT_ASKPASS", "")
         .env("GIT_SSH_COMMAND", "/bin/false")
         .env("GIT_PAGER", "cat")
+        .arg("--no-pager")
         .arg("-C")
         .arg(repo_root)
         .args([
@@ -515,8 +592,16 @@ fn run_readonly_git_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
     let mut child = cmd.spawn().map_err(|_| "Git executable unavailable.")?;
+    let pgid = child.id();
     let Some(mut stdout) = child.stdout.take() else {
+        terminate_git_process_group(pgid);
         let _ = child.kill();
         let _ = child.wait();
         return Err("Unable to capture Git stdout.");
@@ -556,6 +641,9 @@ fn run_readonly_git_bounded(
                 let hit_trunc = reader_truncated.load(Ordering::Acquire);
                 let timed_out = Instant::now() >= deadline;
                 if hit_trunc || timed_out {
+                    // Terminate entire process group BEFORE reaping `child.wait()` so no grandchild
+                    // holds stdout open and no recycled PID is ever signaled.
+                    terminate_git_process_group(pgid);
                     let _ = child.kill();
                     let status = child.wait().ok();
                     if timed_out && !hit_trunc {
@@ -567,6 +655,7 @@ fn run_readonly_git_bounded(
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(_) => {
+                terminate_git_process_group(pgid);
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
@@ -813,7 +902,14 @@ fn build_bounded_git_diff(
                     // Fall back to tracked working-tree diff against HEAD only when non-empty.
                     let wt_check = run_readonly_git_bounded(
                         repo_root,
-                        &["diff", "--numstat", &head_sha, "--"],
+                        &[
+                            "diff",
+                            "--numstat",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            &head_sha,
+                            "--",
+                        ],
                         MAX_GIT_DIFF_NUMSTAT_BYTES,
                     );
                     if wt_check
@@ -842,7 +938,14 @@ fn build_bounded_git_diff(
 
     let (stat_rc, stat_bytes, stat_truncated) = match run_readonly_git_bounded(
         repo_root,
-        &["diff", "--numstat", &diff_spec, "--"],
+        &[
+            "diff",
+            "--numstat",
+            "--no-ext-diff",
+            "--no-textconv",
+            &diff_spec,
+            "--",
+        ],
         MAX_GIT_DIFF_NUMSTAT_BYTES,
     ) {
         Ok(res) => res,
@@ -3395,7 +3498,8 @@ pub async fn build_task_inspection(
             } else {
                 parsed_priority.unwrap_or("medium")
             };
-            let effective_description = if !task_row.description.is_empty() {
+            let effective_description = if task_row.revision > 1 || !task_row.description.is_empty()
+            {
                 scrub_untruncated(&task_row.description, &forbidden)
             } else {
                 scrub_untruncated(&parsed_description, &forbidden)
@@ -3552,8 +3656,9 @@ pub async fn build_task_inspection(
                 problems.push("evidence_missing".to_owned());
             }
             for cmd in &vc.required_commands {
-                let satisfied = passed_commands.contains(cmd);
                 let safe_cmd = sanitize_message(cmd, &forbidden);
+                let satisfied =
+                    passed_commands.contains(cmd) || passed_commands.contains(&safe_cmd);
                 if !satisfied {
                     problems.push(format!("missing_command_proof: {safe_cmd}"));
                 }
@@ -3567,6 +3672,7 @@ pub async fn build_task_inspection(
             }
             if task_row.status == "needs_review"
                 && !vc.required_commands.is_empty()
+                && vc.require_independent_verification
                 && !has_verified_pass
             {
                 problems.push("missing_verified_proof".to_owned());
