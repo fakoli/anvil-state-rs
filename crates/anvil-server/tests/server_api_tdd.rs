@@ -124,6 +124,7 @@ struct TestHarness {
     repo_root: PathBuf,
     state_dir: PathBuf,
     settings_path: PathBuf,
+    mock_bin_path: std::ffi::OsString,
     repo_id: String,
     actor: ActorId,
 }
@@ -216,11 +217,39 @@ impl TestHarness {
             .expect("create T002");
 
         let repo_id = EnrolledRepository::repository_id_for_root(&repo_root);
+        let mock_bin = tmp.path().join("mock-exec-bin");
+        std::fs::create_dir_all(&mock_bin).expect("mkdir mock-exec-bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let claude_path = mock_bin.join("claude");
+            std::fs::write(
+                &claude_path,
+                "#!/bin/sh\ncat >/dev/null\nprintf 'mock-claude-ok'\n",
+            )
+            .expect("write mock claude");
+            std::fs::set_permissions(&claude_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod mock claude");
+        }
+        #[cfg(windows)]
+        {
+            std::fs::write(
+                mock_bin.join("claude.cmd"),
+                "@echo off\r\necho mock-claude-ok\r\n",
+            )
+            .expect("write mock claude cmd");
+        }
+        let mut path_entries = vec![mock_bin];
+        if let Some(sys_path) = std::env::var_os("PATH") {
+            path_entries.extend(std::env::split_paths(&sys_path));
+        }
+        let mock_bin_path = std::env::join_paths(path_entries).expect("join mock PATH");
         Self {
             _tmp: tmp,
             repo_root,
             state_dir,
             settings_path,
+            mock_bin_path,
             repo_id,
             actor,
         }
@@ -236,6 +265,7 @@ impl TestHarness {
             None
         };
         cfg.allowed_https_origins = vec!["https://anvil.example.test".to_owned()];
+        cfg.execution_path_override = Some(self.mock_bin_path.clone());
         cfg.repositories = vec![EnrolledRepository::new(
             "demo-repo",
             self.repo_root.clone(),
@@ -1518,7 +1548,7 @@ async fn prd_plan_review_score_bundle_and_execution_flows_preserve_store_parity(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(bc_out.bundle_id, "B001");
 
-    // 8. Execution & execution metadata preview -> confirm (202, acceptance = not_granted).
+    // 8. Execution & execution metadata preview -> confirm (200 OK, real local CLI runner, acceptance = not_granted).
     let (_, meta_prev): (_, ExecutionPreviewResponseV2) = read_json(
         router
             .clone()
@@ -1553,9 +1583,10 @@ async fn prd_plan_review_score_bundle_and_execution_flows_preserve_store_parity(
             .expect("meta confirm"),
     )
     .await;
-    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(st, StatusCode::OK);
     assert_eq!(meta_out.acceptance, API_V2_ACCEPTANCE_NOT_GRANTED);
     assert_eq!(meta_out.dispatch_state, DispatchState::Consumed);
+    assert!(meta_out.continuation.reason.contains("claude=available"));
 
     let (_, snap_now): (_, RepositorySnapshotResponseV2) = read_json(
         router
@@ -1607,8 +1638,9 @@ async fn prd_plan_review_score_bundle_and_execution_flows_preserve_store_parity(
             .expect("exec confirm"),
     )
     .await;
-    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(st, StatusCode::OK);
     assert_eq!(exec_out.acceptance, API_V2_ACCEPTANCE_NOT_GRANTED);
+    assert!(exec_out.continuation.reason.contains("mock-claude-ok"));
 
     // 9. Claim renew on bundle-owned T001 must fail closed (`409 bundle_use_bundle_lifecycle`),
     //    proving bundle custody protection is preserved across single-task endpoints.

@@ -6,32 +6,32 @@
 //! writer, and immediate SSE frontier broadcast upon every committed mutation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use anvil_core::{
     AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, BundleReviewPolicy, ClaimId,
     ClosureResolution, ConfigError, ConfigLayer, DependencyEdit, DependencyGraph, EventPayload,
     MIN_DELEGATED_REVIEW_RECEIPTS, ParsedPrd, PrdId, PrdStatus, ProofId, ScoringInput, TaskId,
     TaskStatus, Timestamp, TrustList, VerificationContract, YamlLimits, apply_dependency_edits,
-    load_config_layer_from_path, load_or_create_signer, parse_prd, score_task, sha256_hex,
-    sign_acceptance_proof,
+    contains_secret_literal, load_config_layer_from_path, load_or_create_signer, parse_prd,
+    score_task, sha256_hex, sign_acceptance_proof,
 };
 use anvil_protocol::v2::{
-    API_V2_ACCEPTANCE_NOT_GRANTED, API_V2_VERSION, ActionOutcomeV2, BundleCheckpointOutcomeV2,
-    BundleClaimOutcomeV2, BundleCreateOutcomeV2, BundleCreatePreviewRequestV2, ClaimRenewOutcomeV2,
-    CloseResolution, ConfirmTaskActionOutcomeV2, ContinuationState, DispatchState,
-    ExecutionContinuation, ExecutionOperation, ExecutionRunState, ExecutionStatusResponseV2,
-    HostLogLevelV2, HostLogSourceV2, LlmProviderNameV2, LlmReasoningEffortV2, PlanOutcomeV2,
-    PrdActionKind, PrdDocumentResponseV2, ReviewTaskBlockedItemV2, ReviewTasksOutcomeV2,
-    ScoreExpansionCandidateV2, ScoreJobStateV2, ScoreJobStatusV2, SettingsUpdateOutcomeV2,
-    SettingsUpdatePreviewRequestV2, TaskActionKind, TaskLockActionKind, TaskLockOutcomeV2,
-    TaskReviseRequestV2,
+    API_V2_VERSION, ActionOutcomeV2, BundleCheckpointOutcomeV2, BundleClaimOutcomeV2,
+    BundleCreateOutcomeV2, BundleCreatePreviewRequestV2, ClaimRenewOutcomeV2, CloseResolution,
+    ConfirmTaskActionOutcomeV2, ExecutionOperation, HostLogLevelV2, HostLogSourceV2,
+    LlmProviderNameV2, LlmReasoningEffortV2, PlanOutcomeV2, PrdActionKind, PrdDocumentResponseV2,
+    ReviewTaskBlockedItemV2, ReviewTasksOutcomeV2, ScoreExpansionCandidateV2, ScoreJobStateV2,
+    ScoreJobStatusV2, SettingsUpdateOutcomeV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
+    TaskLockActionKind, TaskLockOutcomeV2, TaskReviseRequestV2,
 };
 use anvil_store::{
     BatchMutation, BundleCheckpointInput, ClaimBundleInput, ClaimIdentity, ClaimTaskInput,
@@ -45,6 +45,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::error::{ApiError, ServerError, map_store_error, sanitize_message};
+use crate::execution::{
+    DEFAULT_EXECUTION_TIMEOUT_SECS, ExecutionRequest, LocalExecutionRunner, LocalHarnessCli,
+    probe_harness_capabilities,
+};
 use crate::security::{HostLogRing, ScoreJobRegistry, generate_hex_token};
 use crate::settings::{
     ensure_no_symlink_target, ensure_no_symlink_under, load_global_settings,
@@ -63,6 +67,32 @@ const DEFAULT_MAX_CLAIM_AGE_SECS: i64 = 14_400;
 const SCORES_METADATA_FILENAME: &str = "scores.json";
 const SCORES_METADATA_SCHEMA_VERSION: u32 = 1;
 const MAX_SCORES_METADATA_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LLM_PLAN_TASKS: usize = 64;
+const MAX_LLM_PLAN_PRD_EXCERPT_BYTES: usize = 64 * 1024;
+
+/// CAS-verified read-only task snapshot returned by the writer before spawning a local CLI run.
+#[derive(Debug, Clone)]
+pub struct PreparedExecutionContext {
+    pub task_id: String,
+    pub prd_id: String,
+    pub title: String,
+    pub status: String,
+    pub acceptance_criteria: Vec<String>,
+    pub conflict_files: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub required_commands: Vec<String>,
+}
+
+/// Strictly validated task proposal returned by a bounded local CLI during `plan` with `use_llm: true`.
+#[derive(Debug, Clone)]
+pub struct LlmProposedPlanTask {
+    pub task_id: TaskId,
+    pub title: String,
+    pub acceptance_criteria: Vec<String>,
+    pub conflict_files: Vec<String>,
+    pub depends_on: Vec<TaskId>,
+    pub required_commands: Vec<String>,
+}
 
 /// Prepared background scoring plan returned synchronously after CAS verification and queueing.
 #[derive(Debug)]
@@ -194,6 +224,9 @@ pub enum WriteCommand {
         prd_id: String,
         expected_revision: u64,
         expected_source_sha256: String,
+        extra_tasks: Vec<LlmProposedPlanTask>,
+        llm_provider_used: Option<String>,
+        llm_warnings: Vec<String>,
         reply: oneshot::Sender<Result<PlanOutcomeV2, ApiError>>,
     },
     ConfirmReviewTasks {
@@ -253,16 +286,9 @@ pub enum WriteCommand {
     },
     ConfirmExecutionRun {
         repo: EnrolledRepository,
-        inspection_id: String,
-        operation: ExecutionOperation,
         stored_task_id: String,
         expected_task_version: String,
-        reply: oneshot::Sender<Result<ExecutionStatusResponseV2, ApiError>>,
-    },
-    ConfirmExecutionMetadata {
-        repo: EnrolledRepository,
-        inspection_id: String,
-        reply: oneshot::Sender<Result<ExecutionStatusResponseV2, ApiError>>,
+        reply: oneshot::Sender<Result<PreparedExecutionContext, ApiError>>,
     },
     ConfirmSettingsUpdate {
         settings_path: PathBuf,
@@ -577,6 +603,9 @@ fn handle_command(
             prd_id,
             expected_revision,
             expected_source_sha256,
+            extra_tasks,
+            llm_provider_used,
+            llm_warnings,
             reply,
         } => {
             let res = exec_confirm_plan_prd(
@@ -585,9 +614,13 @@ fn handle_command(
                 &prd_id,
                 expected_revision,
                 &expected_source_sha256,
+                extra_tasks,
+                llm_provider_used,
+                llm_warnings,
             );
             if res.is_ok() {
-                host_logs.record(
+                let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+                host_logs.record_with_forbidden_paths(
                     HostLogSourceV2::Controller,
                     HostLogLevelV2::Info,
                     "plan.confirm",
@@ -596,6 +629,7 @@ fn handle_command(
                     Some(actor.to_string()),
                     Some(prd_id),
                     "PRD tasks planned into store.",
+                    &forbidden,
                 );
                 emit_frontier(frontier_tx, Some(&repo.id), "plan_prd");
             }
@@ -775,51 +809,12 @@ fn handle_command(
         }
         WriteCommand::ConfirmExecutionRun {
             repo,
-            inspection_id,
-            operation,
             stored_task_id,
             expected_task_version,
             reply,
         } => {
-            let res = exec_confirm_execution_run(
-                &repo,
-                inspection_id,
-                operation,
-                &stored_task_id,
-                &expected_task_version,
-            );
-            let _ = reply.send(res);
-        }
-        WriteCommand::ConfirmExecutionMetadata {
-            repo,
-            inspection_id,
-            reply,
-        } => {
-            let res = Ok(ExecutionStatusResponseV2 {
-                inspection_id,
-                operation: ExecutionOperation::Metadata,
-                state: ExecutionRunState::CapabilitiesReady,
-                dispatch_state: DispatchState::Consumed,
-                run_id: None,
-                task_id: None,
-                local_children_stopped: Some(true),
-                acceptance: API_V2_ACCEPTANCE_NOT_GRANTED.to_owned(),
-                continuation: ExecutionContinuation {
-                    state: ContinuationState::Unavailable,
-                    reason: "Metadata capability probe completed in-process.".to_owned(),
-                    prior_run_id: None,
-                },
-            });
-            host_logs.record(
-                HostLogSourceV2::Controller,
-                HostLogLevelV2::Info,
-                "execution.metadata",
-                Some(repo.id.clone()),
-                Some(repo.label.clone()),
-                None,
-                None,
-                "Execution metadata probe confirmed.",
-            );
+            let res =
+                exec_prepare_execution_context(&repo, &stored_task_id, &expected_task_version);
             let _ = reply.send(res);
         }
         WriteCommand::ConfirmSettingsUpdate {
@@ -1810,12 +1805,16 @@ fn exec_confirm_prd_action(
     build_prd_response_from_store(repo, &store, &pid)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_confirm_plan_prd(
     repo: &EnrolledRepository,
     actor: ActorId,
     prd_id: &str,
     expected_revision: u64,
     expected_source_sha256: &str,
+    extra_tasks: Vec<LlmProposedPlanTask>,
+    llm_provider_used: Option<String>,
+    llm_warnings: Vec<String>,
 ) -> Result<PlanOutcomeV2, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
@@ -1842,16 +1841,16 @@ fn exec_confirm_plan_prd(
     let existing_tasks = store
         .list_tasks()
         .map_err(|e| map_store_error(&e, &forbidden))?;
-    let existing_ids: HashSet<String> = existing_tasks
+    let mut known_ids: HashSet<String> = existing_tasks
         .into_iter()
         .map(|t| t.task_id.to_string())
         .collect();
 
     let now = Timestamp::now();
-    let mut created_ids = Vec::with_capacity(parsed.tasks.len());
-    let mut mutations = Vec::with_capacity(parsed.tasks.len());
+    let mut created_ids = Vec::with_capacity(parsed.tasks.len() + extra_tasks.len());
+    let mut mutations = Vec::with_capacity(parsed.tasks.len() + extra_tasks.len());
     for (pt, prep) in parsed.tasks.iter().zip(prepared) {
-        if existing_ids.contains(prep.task_id.as_str()) {
+        if !known_ids.insert(prep.task_id.to_string()) {
             continue;
         }
         created_ids.push(prep.task_id.to_string());
@@ -1869,25 +1868,57 @@ fn exec_confirm_plan_prd(
             },
         }));
     }
+
+    let mut llm_generated: u64 = 0;
+    for extra in extra_tasks {
+        if !known_ids.insert(extra.task_id.to_string()) {
+            continue;
+        }
+        let filtered_deps: Vec<TaskId> = extra
+            .depends_on
+            .into_iter()
+            .filter(|d| known_ids.contains(d.as_str()) && d != &extra.task_id)
+            .collect();
+        created_ids.push(extra.task_id.to_string());
+        mutations.push(BatchMutation::CreateTask(CreateTaskInput {
+            task_id: extra.task_id,
+            prd_id: pid.clone(),
+            title: extra.title,
+            acceptance_criteria: extra.acceptance_criteria,
+            conflict_files: extra.conflict_files,
+            conflict_groups: Vec::new(),
+            depends_on: filtered_deps,
+            verification_contract: VerificationContract {
+                required_commands: extra.required_commands,
+                ..VerificationContract::default()
+            },
+        }));
+        llm_generated = llm_generated.saturating_add(1);
+    }
+
     if !mutations.is_empty() {
         store
             .append_events_batch(mutations, actor, now)
             .map_err(|e| map_store_error(&e, &forbidden))?;
     }
 
+    let total_tasks = u64::try_from(parsed.tasks.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(llm_generated);
+    let warning_count = u64::try_from(llm_warnings.len()).unwrap_or(u64::MAX);
     Ok(PlanOutcomeV2 {
         ok: true,
         prd_id: pid.to_string(),
         features: u64::try_from(parsed.features.len()).unwrap_or(u64::MAX),
-        tasks: u64::try_from(parsed.tasks.len()).unwrap_or(u64::MAX),
+        tasks: total_tasks,
         promoted_to_drafted: created_ids,
         conflict_groups: 0,
         pruned_task_ids: Vec::new(),
         pruned_feature_ids: Vec::new(),
-        warnings: Vec::new(),
-        warning_count: 0,
-        llm_generated: 0,
-        llm_provider_used: None,
+        warnings: llm_warnings,
+        warning_count,
+        llm_generated,
+        llm_provider_used,
         bundle_plan: None,
     })
 }
@@ -2311,8 +2342,9 @@ fn compute_score_batch_blocking(
 }
 
 /// Execute a queued scoring job asynchronously under the bounded concurrency semaphore,
+/// optionally refining scores via the bounded local harness CLI runner when `use_llm == true`,
 /// persist score metadata through the single-writer actor, update [`ScoreJobRegistry`],
-/// and broadcast live `event: score_job` SSE notifications (`T005.2`).
+/// and broadcast live `event: score_job` SSE notifications (`T005.2`, `T011.2`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_background_score_job(
     repo: EnrolledRepository,
@@ -2320,6 +2352,10 @@ pub(crate) async fn run_background_score_job(
     writer: WriteActorHandle,
     score_jobs: Arc<ScoreJobRegistry>,
     host_logs: Arc<HostLogRing>,
+    execution_runner: Arc<LocalExecutionRunner>,
+    execution_path_override: Option<OsString>,
+    settings_path: PathBuf,
+    actor: Option<String>,
     frontier_tx: broadcast::Sender<FrontierNotification>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -2332,17 +2368,18 @@ pub(crate) async fn run_background_score_job(
         job.error_code = Some(code.chars().take(128).collect());
         job.error_message = Some(sanitize_message(message, &forbidden));
         score_jobs.upsert(job.clone());
-        host_logs.record(
+        host_logs.record_with_forbidden_paths(
             HostLogSourceV2::ScoreJob,
             HostLogLevelV2::Error,
             "score.failed",
             Some(repo.id.clone()),
             Some(repo.label.clone()),
-            None,
+            actor.clone(),
             Some(job.job_id.clone()),
             job.error_message
                 .as_deref()
                 .unwrap_or("Background scoring job failed."),
+            &forbidden,
         );
         emit_frontier(&frontier_tx, Some(&repo.id), "score_job");
     };
@@ -2400,12 +2437,13 @@ pub(crate) async fn run_background_score_job(
 
     let repo_for_score = repo.clone();
     let job_id_for_score = job.job_id.clone();
+    let tasks_for_score = tasks.clone();
     let computed = tokio::task::spawn_blocking(move || {
-        compute_score_batch_blocking(&repo_for_score, &job_id_for_score, &tasks)
+        compute_score_batch_blocking(&repo_for_score, &job_id_for_score, &tasks_for_score)
     })
     .await;
 
-    let batch = match computed {
+    let mut batch = match computed {
         Ok(Ok(b)) => b,
         Ok(Err(err)) => {
             drop(permit);
@@ -2422,6 +2460,74 @@ pub(crate) async fn run_background_score_job(
             return;
         }
     };
+
+    if job.use_llm {
+        let settings_for_load = settings_path.clone();
+        let eff_path_for_resolve = execution_path_override
+            .clone()
+            .or_else(|| std::env::var_os("PATH"));
+        let job_provider = job.provider;
+        let harness = match tokio::task::spawn_blocking(move || {
+            let settings_provider = load_global_settings(&settings_for_load)
+                .ok()
+                .and_then(|(s, _)| s.llm_provider);
+            resolve_llm_provider_to_cli(
+                job_provider,
+                settings_provider,
+                eff_path_for_resolve.as_deref(),
+            )
+        })
+        .await
+        {
+            Ok(Ok(h)) => h,
+            Ok(Err(err)) => {
+                drop(permit);
+                fail_job(&mut job, &err.code, &err.message);
+                return;
+            }
+            Err(join_err) => {
+                drop(permit);
+                fail_job(
+                    &mut job,
+                    "score_failed",
+                    &format!("Background provider probe worker aborted: {join_err}"),
+                );
+                return;
+            }
+        };
+
+        let prompt = build_score_llm_prompt(&tasks, &batch.entries);
+        let mut exec_req = ExecutionRequest::new(harness, prompt);
+        exec_req.model = job.model.clone();
+        exec_req.thinking = map_reasoning_effort_to_thinking(job.reasoning_effort);
+        exec_req.cwd = Some(repo.repo_root.clone());
+        exec_req.repository_id = Some(repo.id.clone());
+        exec_req.repository_label = Some(repo.label.clone());
+        exec_req.actor = actor.clone();
+        exec_req.task_id = Some(job.job_id.clone());
+        exec_req.timeout = Duration::from_secs(DEFAULT_EXECUTION_TIMEOUT_SECS);
+        exec_req.path_override = execution_path_override;
+        exec_req.forbidden_paths = vec![repo.repo_root.clone(), repo.state_dir.clone()];
+
+        match execution_runner.run(exec_req, shutdown_rx.clone()).await {
+            Ok(run_res) => {
+                let provider_tag = format!("local-cli:{}", harness.binary_name());
+                apply_llm_score_overrides(
+                    &mut batch,
+                    &tasks,
+                    &run_res.stdout,
+                    &provider_tag,
+                    &forbidden,
+                );
+            }
+            Err(exec_err) => {
+                drop(permit);
+                let api_err = exec_err.to_api_error();
+                fail_job(&mut job, &api_err.code, &api_err.message);
+                return;
+            }
+        }
+    }
 
     if *shutdown_rx.borrow() {
         drop(permit);
@@ -2458,21 +2564,23 @@ pub(crate) async fn run_background_score_job(
     job.finished_at = Some(Timestamp::now().to_rfc3339_z());
     job.scored_count = u64::try_from(batch.scored_task_ids.len()).unwrap_or(u64::MAX);
     job.scored_task_ids = batch.scored_task_ids;
+    let provider_label = batch.provider_used.clone();
     job.provider_used = Some(batch.provider_used);
     job.expansion_queue = batch.expansion_queue;
     score_jobs.upsert(job.clone());
-    host_logs.record(
+    host_logs.record_with_forbidden_paths(
         HostLogSourceV2::ScoreJob,
         HostLogLevelV2::Info,
         "score.succeeded",
         Some(repo.id.clone()),
         Some(repo.label.clone()),
-        None,
+        actor,
         Some(job.job_id.clone()),
         &format!(
-            "Deterministic scoring job completed ({} task(s)).",
-            job.scored_count
+            "Scoring job completed via {} ({} task(s)).",
+            provider_label, job.scored_count
         ),
+        &forbidden,
     );
     emit_frontier(&frontier_tx, Some(&repo.id), "score_job");
     drop(permit);
@@ -2712,13 +2820,11 @@ fn exec_confirm_bundle_checkpoint(
     })
 }
 
-fn exec_confirm_execution_run(
+fn exec_prepare_execution_context(
     repo: &EnrolledRepository,
-    inspection_id: String,
-    operation: ExecutionOperation,
     stored_task_id: &str,
     expected_task_version: &str,
-) -> Result<ExecutionStatusResponseV2, ApiError> {
+) -> Result<PreparedExecutionContext, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
     let tid = TaskId::new(stored_task_id.to_owned())
@@ -2730,23 +2836,488 @@ fn exec_confirm_execution_run(
             "Task state changed since execution preview. Preview again.",
         ));
     }
-    let run_id = generate_hex_token(16)
-        .map_err(|e| ApiError::bad_gateway("csprng_failed", e.to_string(), &forbidden))?;
-    Ok(ExecutionStatusResponseV2 {
-        inspection_id,
-        operation,
-        state: ExecutionRunState::Dispatched,
-        dispatch_state: DispatchState::Consumed,
-        run_id: Some(run_id),
-        task_id: Some(stored_task_id.to_owned()),
-        local_children_stopped: Some(true),
-        acceptance: API_V2_ACCEPTANCE_NOT_GRANTED.to_owned(),
-        continuation: ExecutionContinuation {
-            state: ContinuationState::RequiresPreview,
-            reason: "Execution dispatch acknowledged in-process without spawning external CLI subprocesses.".to_owned(),
-            prior_run_id: None,
-        },
+    let task = store
+        .get_task(&tid)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    Ok(PreparedExecutionContext {
+        task_id: task.task_id.to_string(),
+        prd_id: task.prd_id.to_string(),
+        title: task.title,
+        status: task.status.to_string(),
+        acceptance_criteria: task.acceptance_criteria,
+        conflict_files: task.conflict_files,
+        depends_on: task.depends_on.into_iter().map(|d| d.to_string()).collect(),
+        required_commands: task.verification_contract.required_commands,
     })
+}
+
+/// Resolve an API v2 [`LlmProviderNameV2`] (or settings fallback / first available local CLI)
+/// strictly to an allowlisted [`LocalHarnessCli`] (`claude`, `codex`, `agy`, `pi`).
+///
+/// Rejects direct API providers (`openai`, `anthropic`, `bedrock`, `custom`) fail-closed (`400`)
+/// so `anvil-server` never invokes non-allowlisted backends or depends on `reqwest`/`oauth2`.
+pub(crate) fn resolve_llm_provider_to_cli(
+    explicit: Option<LlmProviderNameV2>,
+    settings_provider: Option<LlmProviderNameV2>,
+    path_var: Option<&OsStr>,
+) -> Result<LocalHarnessCli, ApiError> {
+    let map_provider = |p: LlmProviderNameV2| -> Result<Option<LocalHarnessCli>, ApiError> {
+        match p {
+            LlmProviderNameV2::AgentSdk => Ok(Some(LocalHarnessCli::Claude)),
+            LlmProviderNameV2::Codex => Ok(Some(LocalHarnessCli::Codex)),
+            LlmProviderNameV2::Agy => Ok(Some(LocalHarnessCli::Agy)),
+            LlmProviderNameV2::Harness => Ok(None),
+            LlmProviderNameV2::Openai
+            | LlmProviderNameV2::Anthropic
+            | LlmProviderNameV2::Bedrock
+            | LlmProviderNameV2::Custom => Err(ApiError::bad_request(
+                "disallowed_harness",
+                "Local server execution supports only allowlisted first-party local CLIs (agent-sdk/claude, codex, agy, pi).",
+            )),
+        }
+    };
+
+    if let Some(p) = explicit {
+        if let Some(cli) = map_provider(p)? {
+            return Ok(cli);
+        }
+    } else if let Some(sp) = settings_provider
+        && let Ok(Some(cli)) = map_provider(sp)
+    {
+        return Ok(cli);
+    }
+
+    let caps = probe_harness_capabilities(path_var);
+    if let Some(first) = caps.into_iter().find(|c| c.available) {
+        return Ok(first.harness);
+    }
+    Ok(LocalHarnessCli::Claude)
+}
+
+/// Resolve an optional free-form execution provider string strictly against the closed local CLI allowlist.
+pub(crate) fn resolve_execution_provider_to_cli(
+    explicit: Option<&str>,
+    settings_provider: Option<LlmProviderNameV2>,
+    path_var: Option<&OsStr>,
+) -> Result<LocalHarnessCli, ApiError> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return LocalHarnessCli::parse(raw).map_err(|e| e.to_api_error());
+    }
+    resolve_llm_provider_to_cli(None, settings_provider, path_var)
+}
+
+/// Map API v2 reasoning effort enum to a validated `LocalHarnessCli` thinking token.
+pub(crate) fn map_reasoning_effort_to_thinking(
+    effort: Option<LlmReasoningEffortV2>,
+) -> Option<String> {
+    effort.map(|e| match e {
+        LlmReasoningEffortV2::Low => "low".to_owned(),
+        LlmReasoningEffortV2::Medium => "medium".to_owned(),
+        LlmReasoningEffortV2::High => "high".to_owned(),
+        LlmReasoningEffortV2::Xhigh | LlmReasoningEffortV2::Max => "xhigh".to_owned(),
+    })
+}
+
+/// Build a bounded, read-only execution prompt delivered strictly over `stdin`.
+pub(crate) fn build_execution_task_prompt(
+    operation: ExecutionOperation,
+    ctx: &PreparedExecutionContext,
+) -> String {
+    let op_name = match operation {
+        ExecutionOperation::Run => "run",
+        ExecutionOperation::Continue => "continue",
+        ExecutionOperation::Metadata => "metadata",
+    };
+    let mut prompt = format!(
+        "Anvil bounded read-only execution ({op_name}) for task {} (PRD {}, status {}).\n\
+         Title: {}\n\
+         Do not claim approval or acceptance; return a concise implementation & verification summary.\n",
+        ctx.task_id, ctx.prd_id, ctx.status, ctx.title
+    );
+    if !ctx.acceptance_criteria.is_empty() {
+        prompt.push_str("\nAcceptance Criteria:\n");
+        for ac in ctx.acceptance_criteria.iter().take(16) {
+            prompt.push_str("- ");
+            prompt.push_str(&ac.chars().take(256).collect::<String>());
+            prompt.push('\n');
+        }
+    }
+    if !ctx.conflict_files.is_empty() {
+        prompt.push_str("\nLikely Files:\n");
+        for file in ctx.conflict_files.iter().take(32) {
+            prompt.push_str("- ");
+            prompt.push_str(&file.chars().take(256).collect::<String>());
+            prompt.push('\n');
+        }
+    }
+    if !ctx.depends_on.is_empty() {
+        prompt.push_str("\nDependencies:\n");
+        for dep in ctx.depends_on.iter().take(16) {
+            prompt.push_str("- ");
+            prompt.push_str(&dep.chars().take(128).collect::<String>());
+            prompt.push('\n');
+        }
+    }
+    if !ctx.required_commands.is_empty() {
+        prompt.push_str("\nVerification Commands:\n");
+        for cmd in ctx.required_commands.iter().take(16) {
+            prompt.push_str("- ");
+            prompt.push_str(&cmd.chars().take(256).collect::<String>());
+            prompt.push('\n');
+        }
+    }
+    prompt
+}
+
+/// Build a bounded `stdin` prompt asking a local CLI for optional structured task proposals.
+pub(crate) fn build_plan_llm_prompt(
+    prd_id: &str,
+    markdown: &str,
+    parsed_tasks_summary: &[(String, String)],
+) -> String {
+    let mut cut = markdown.len().min(MAX_LLM_PLAN_PRD_EXCERPT_BYTES);
+    while cut > 0 && !markdown.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let prd_excerpt = &markdown[..cut];
+    let mut prompt = format!(
+        "Anvil bounded read-only PRD planning pass for PRD {prd_id}.\n\
+         Return a JSON object `{{\"tasks\":[{{\"id\":\"T901\",\"title\":\"...\",\"acceptance_criteria\":[\"...\"],\"verification_commands\":[\"...\"],\"likely_files\":[\"...\"],\"depends_on\":[]}}],\"warnings\":[]}}`.\n\
+         Only include strictly missing tasks beyond the parsed tasks below (or return `{{\"tasks\":[],\"warnings\":[]}}`).\n\n\
+         Already parsed tasks:\n"
+    );
+    for (tid, title) in parsed_tasks_summary.iter().take(128) {
+        prompt.push_str("- ");
+        prompt.push_str(tid);
+        prompt.push_str(": ");
+        prompt.push_str(&title.chars().take(160).collect::<String>());
+        prompt.push('\n');
+    }
+    prompt.push_str("\nPRD Markdown:\n");
+    prompt.push_str(prd_excerpt);
+    prompt
+}
+
+fn build_score_llm_prompt(tasks: &[TaskView], baseline: &[PersistedTaskScoreEntry]) -> String {
+    let mut prompt = String::from(
+        "Anvil bounded read-only task scoring pass.\n\
+         Return a JSON object `{\"scores\":[{\"task_id\":\"...\",\"complexity\":1..5,\"parallelizability\":1..5,\"context_load\":1..5,\"blast_radius\":1..5,\"review_risk\":1..5,\"agent_suitability\":1..5,\"explanation\":\"...\"}]}`.\n\
+         Only score task_ids listed below.\n\nScoped tasks:\n",
+    );
+    for (task, base) in tasks.iter().zip(baseline.iter()).take(128) {
+        let title: String = task.title.chars().take(160).collect();
+        prompt.push_str(&format!(
+            "- {} | title={} | files={} | deps={} | baseline_complexity={:?}\n",
+            task.task_id,
+            title,
+            task.conflict_files.len(),
+            task.depends_on.len(),
+            base.complexity
+        ));
+    }
+    prompt
+}
+
+/// Extract a JSON object from raw or markdown-fenced CLI output without backtracking.
+pub(crate) fn extract_json_object_from_output(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && val.is_object()
+    {
+        return Some(val);
+    }
+    if let Some(fence_start) = trimmed.find("```") {
+        let after_fence = &trimmed[fence_start + 3..];
+        let body_start = after_fence.find('\n').map_or(0, |i| i + 1);
+        let body = &after_fence[body_start..];
+        if let Some(fence_end) = body.find("```") {
+            let candidate = body[..fence_end].trim();
+            if let Ok(val) = serde_json::from_str::<Value>(candidate)
+                && val.is_object()
+            {
+                return Some(val);
+            }
+        }
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start < end
+    {
+        let slice = &trimmed[start..=end];
+        if let Ok(val) = serde_json::from_str::<Value>(slice)
+            && val.is_object()
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn clamp_score_dim(val: Option<&Value>) -> Option<u8> {
+    let n = val?.as_u64()?;
+    let clamped = n.clamp(1, 5);
+    u8::try_from(clamped).ok()
+}
+
+fn apply_llm_score_overrides(
+    batch: &mut ComputedScoreBatch,
+    tasks: &[TaskView],
+    raw_stdout: &str,
+    provider_tag: &str,
+    forbidden: &[&Path],
+) {
+    batch.provider_used = provider_tag.to_owned();
+    for entry in &mut batch.entries {
+        entry.provider_used = provider_tag.to_owned();
+    }
+
+    if let Some(root) = extract_json_object_from_output(raw_stdout)
+        && let Some(items) = root.get("scores").and_then(Value::as_array)
+    {
+        let mut by_tid: HashMap<String, &Value> = HashMap::new();
+        for item in items.iter().take(256) {
+            if let Some(tid) = item.get("task_id").and_then(Value::as_str) {
+                by_tid.insert(tid.trim().to_owned(), item);
+            }
+        }
+        for entry in &mut batch.entries {
+            let matched = by_tid.get(&entry.task_id).or_else(|| {
+                entry
+                    .task_id
+                    .split_once(':')
+                    .and_then(|(_, bare)| by_tid.get(bare))
+            });
+            if let Some(item) = matched {
+                if let Some(v) = clamp_score_dim(item.get("complexity")) {
+                    entry.complexity = Some(v);
+                }
+                if let Some(v) = clamp_score_dim(item.get("parallelizability")) {
+                    entry.parallelizability = Some(v);
+                }
+                if let Some(v) = clamp_score_dim(item.get("context_load")) {
+                    entry.context_load = Some(v);
+                }
+                if let Some(v) = clamp_score_dim(item.get("blast_radius")) {
+                    entry.blast_radius = Some(v);
+                }
+                if let Some(v) = clamp_score_dim(item.get("review_risk")) {
+                    entry.review_risk = Some(v);
+                }
+                if let Some(v) = clamp_score_dim(item.get("agent_suitability")) {
+                    entry.agent_suitability = Some(v);
+                }
+                if let Some(exp) = item.get("explanation").and_then(Value::as_str)
+                    && !exp.trim().is_empty()
+                {
+                    entry.explanation = sanitize_message(exp.trim(), forbidden);
+                }
+            }
+        }
+    }
+
+    let titles: HashMap<String, &str> = tasks
+        .iter()
+        .map(|t| (t.task_id.to_string(), t.title.as_str()))
+        .collect();
+    batch.expansion_queue.clear();
+    for entry in &batch.entries {
+        if let Some(c) = entry.complexity
+            && c >= 4
+        {
+            batch.expansion_queue.push(ScoreExpansionCandidateV2 {
+                task_id: entry.task_id.clone(),
+                title: titles
+                    .get(&entry.task_id)
+                    .copied()
+                    .unwrap_or_default()
+                    .to_owned(),
+                complexity: u64::from(c),
+                suggested_subtasks: 2,
+                depth: 1,
+            });
+        }
+    }
+}
+
+fn sanitize_proposed_rel_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.chars().any(char::is_control)
+        || contains_secret_literal(trimmed)
+    {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Parse and strictly validate bounded LLM-proposed additional tasks for `POST /plan/confirm`.
+pub(crate) fn parse_llm_proposed_plan_tasks(
+    raw_stdout: &str,
+    prd_id: &PrdId,
+    existing_ids: &HashSet<String>,
+    forbidden: &[&Path],
+) -> (Vec<LlmProposedPlanTask>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let Some(root) = extract_json_object_from_output(raw_stdout) else {
+        if !raw_stdout.trim().is_empty() {
+            warnings.push(sanitize_message(
+                "Local CLI returned non-JSON advisory output; committed deterministic PRD plan.",
+                forbidden,
+            ));
+        }
+        return (Vec::new(), warnings);
+    };
+
+    if let Some(w_arr) = root.get("warnings").and_then(Value::as_array) {
+        for w in w_arr.iter().take(16) {
+            if let Some(s) = w.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                warnings.push(sanitize_message(s, forbidden));
+            }
+        }
+    }
+
+    let Some(items) = root.get("tasks").and_then(Value::as_array) else {
+        return (Vec::new(), warnings);
+    };
+
+    let slug = prd_id
+        .as_str()
+        .strip_prefix("PRD-")
+        .unwrap_or(prd_id.as_str());
+    let mut seen = existing_ids.clone();
+    let mut proposed = Vec::new();
+
+    for item in items.iter().take(MAX_LLM_PLAN_TASKS) {
+        let Some(raw_id) = item.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let Ok(parsed_tid) = TaskId::new(raw_id.to_owned()) else {
+            continue;
+        };
+        let canonical_tid = if prd_id.as_str() != "PRD-default" {
+            match parsed_tid.prd_prefix() {
+                None => match TaskId::qualify(slug, parsed_tid.as_str()) {
+                    Ok(q) => q,
+                    Err(_) => continue,
+                },
+                Some(prefix) if prefix == slug => parsed_tid,
+                Some(_) => continue,
+            }
+        } else if parsed_tid.prd_prefix().is_none() {
+            parsed_tid
+        } else {
+            continue;
+        };
+        if !seen.insert(canonical_tid.to_string()) {
+            continue;
+        }
+        let Some(raw_title) = item.get("title").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if raw_title.is_empty()
+            || raw_title.chars().any(char::is_control)
+            || contains_secret_literal(raw_title)
+        {
+            continue;
+        }
+        let title: String = sanitize_message(raw_title, forbidden)
+            .chars()
+            .take(200)
+            .collect();
+        if title.is_empty() {
+            continue;
+        }
+
+        let mut acceptance_criteria: Vec<String> = item
+            .get("acceptance_criteria")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(16)
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !contains_secret_literal(s))
+                    .map(|s| sanitize_message(s, forbidden))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if acceptance_criteria.is_empty() {
+            acceptance_criteria
+                .push("Verify proposed task behavior against owning PRD requirements.".to_owned());
+        }
+
+        let conflict_files: Vec<String> = item
+            .get("likely_files")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(32)
+                    .filter_map(Value::as_str)
+                    .filter_map(sanitize_proposed_rel_path)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let required_commands: Vec<String> = item
+            .get("verification_commands")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(8)
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= 256
+                            && !s.chars().any(char::is_control)
+                            && !contains_secret_literal(s)
+                    })
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let depends_on: Vec<TaskId> = item
+            .get("depends_on")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(16)
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter_map(|raw_d| {
+                        let d = TaskId::new(raw_d.to_owned()).ok()?;
+                        if prd_id.as_str() != "PRD-default" && d.prd_prefix().is_none() {
+                            TaskId::qualify(slug, d.as_str()).ok()
+                        } else {
+                            Some(d)
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        proposed.push(LlmProposedPlanTask {
+            task_id: canonical_tid,
+            title,
+            acceptance_criteria,
+            conflict_files,
+            depends_on,
+            required_commands,
+        });
+    }
+
+    (proposed, warnings)
 }
 
 fn exec_confirm_settings_update(
