@@ -7,10 +7,29 @@ const CONFIG_DIR = fs.existsSync(path.join(process.cwd(), "e2e", "fixture-server
   ? process.cwd()
   : path.join(process.cwd(), "apps", "web");
 const PORT = Number(process.env.ANVIL_E2E_PORT || "18781");
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+  throw new Error(`Invalid ANVIL_E2E_PORT: ${String(process.env.ANVIL_E2E_PORT)}`);
+}
 const BASE_URL = `http://127.0.0.1:${PORT}`;
-const META_FILE =
-  process.env.ANVIL_E2E_META_FILE ||
-  path.join(os.tmpdir(), `anvil-rs-e2e-meta-${PORT}.json`);
+
+function resolveMetadataFile(): string {
+  const existing = process.env.ANVIL_E2E_META_FILE?.trim();
+  if (existing) {
+    return existing;
+  }
+  const metaDir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rs-e2e-meta-"));
+  fs.chmodSync(metaDir, 0o700);
+  process.once("exit", () => {
+    try {
+      fs.rmSync(metaDir, { recursive: true, force: true });
+    } catch {
+      // Ignore best-effort cleanup on process exit.
+    }
+  });
+  return path.join(metaDir, "meta.json");
+}
+
+const META_FILE = resolveMetadataFile();
 process.env.ANVIL_E2E_META_FILE = META_FILE;
 
 function resolveChromiumExecutable(): string | undefined {
@@ -90,8 +109,12 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   webServer: {
-    command: `node e2e/fixture-server.mjs --port ${PORT} --metadata-file ${JSON.stringify(META_FILE)}`,
+    command: `node e2e/fixture-server.mjs --port ${PORT} --metadata-file-env ANVIL_E2E_META_FILE`,
     cwd: CONFIG_DIR,
+    env: {
+      ...process.env,
+      ANVIL_E2E_META_FILE: META_FILE,
+    },
     url: `${BASE_URL}/api/v2/catalog`,
     reuseExistingServer: false,
     timeout: 45_000,

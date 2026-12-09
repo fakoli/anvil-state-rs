@@ -131,6 +131,24 @@ function formatError(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback;
 }
 
+function resolveSelectedRepoId(
+  nextCatalog: CatalogResponseV2,
+  current: string | null,
+  preferredRepoId: string | null,
+): string | null {
+  if (
+    preferredRepoId &&
+    nextCatalog.repositories.some((repo) => repo.id === preferredRepoId)
+  ) {
+    return preferredRepoId;
+  }
+  if (current && nextCatalog.repositories.some((repo) => repo.id === current)) {
+    return current;
+  }
+  const firstWritable = nextCatalog.repositories.find((repo) => repo.writable);
+  return firstWritable?.id ?? nextCatalog.repositories[0]?.id ?? null;
+}
+
 export function App({ client: providedClient, createEventSource }: AppProps) {
   const [hostStore, setHostStore] = useState<HostStoreState>(() => loadHostStore());
   const [hostTokens, setHostTokens] = useState<HostTokenMap>({});
@@ -242,6 +260,8 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   const loadedSnapshotRepoIdRef = useRef<string | null>(null);
   const loadedRightKeyRef = useRef<string | null>(null);
   const lastRepoSigsRef = useRef<Record<string, string> | null>(null);
+  const catalogRef = useRef<CatalogResponseV2 | null>(null);
+  catalogRef.current = catalog;
   const catalogRepoIdsRef = useRef<string>("");
   const selectedRepoIdRef = useRef<string | null>(null);
   selectedRepoIdRef.current = selectedRepoId;
@@ -249,6 +269,8 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     .map((repo) => repo.id)
     .sort()
     .join(",");
+  const hostEpochRef = useRef(0);
+  const pendingSelectRepoIdRef = useRef<string | null>(null);
   const hiddenAtRef = useRef<number | null>(null);
   const pendingJumpRef = useRef<PendingJump | null>(null);
   const casLatestTaskRef = useRef<TaskInspectionResponseV2 | null>(null);
@@ -328,11 +350,12 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         }
         setCatalog(nextCatalog);
         setSelectedRepoId((current) => {
-          if (current && nextCatalog.repositories.some((repo) => repo.id === current)) {
-            return current;
+          const preferred = pendingSelectRepoIdRef.current;
+          const nextId = resolveSelectedRepoId(nextCatalog, current, preferred);
+          if (preferred !== null && nextId === preferred) {
+            pendingSelectRepoIdRef.current = null;
           }
-          const firstWritable = nextCatalog.repositories.find((repo) => repo.writable);
-          return firstWritable?.id ?? nextCatalog.repositories[0]?.id ?? null;
+          return nextId;
         });
         setErrors((prev) => (prev.catalog === undefined ? prev : { ...prev, catalog: undefined }));
       } catch (err) {
@@ -776,13 +799,20 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
               return;
             }
             setCatalog(nextCatalog);
-            setSelectedRepoId((current) => {
-              if (current && nextCatalog.repositories.some((repo) => repo.id === current)) {
-                return current;
-              }
-              const firstWritable = nextCatalog.repositories.find((repo) => repo.writable);
-              return firstWritable?.id ?? nextCatalog.repositories[0]?.id ?? null;
-            });
+            const currentRepoId = selectedRepoIdRef.current;
+            const preferred = pendingSelectRepoIdRef.current;
+            const nextRepoId = resolveSelectedRepoId(nextCatalog, currentRepoId, preferred);
+            if (preferred !== null && nextRepoId === preferred) {
+              pendingSelectRepoIdRef.current = null;
+            }
+            if (nextRepoId !== currentRepoId) {
+              selectedRepoIdRef.current = nextRepoId;
+              setSelectedPrdId(null);
+              setRightMode(null);
+              setTaskInspection(null);
+              setPrdDocument(null);
+              setSelectedRepoId(nextRepoId);
+            }
             setRefreshTick((count) => count + 1);
           })
           .catch(() => {
@@ -894,6 +924,8 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     (inbox?.summary.needs_review_count ?? 0) + (inbox?.summary.decision_count ?? 0);
 
   const resetHostContext = useCallback(() => {
+    hostEpochRef.current += 1;
+    pendingSelectRepoIdRef.current = null;
     bootstrapSeqRef.current += 1;
     selectionSeqRef.current += 1;
     inboxSeqRef.current += 1;
@@ -1092,7 +1124,12 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         bundles: undefined,
         conflicts: undefined,
       }));
+      const unchanged = selectedRepoIdRef.current === nextRepoId;
+      selectedRepoIdRef.current = nextRepoId;
       setSelectedRepoId(nextRepoId);
+      if (unchanged && nextRepoId !== null) {
+        setRefreshTick((t) => t + 1);
+      }
     },
     [],
   );
@@ -1102,6 +1139,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       if (modalBusyRef.current) {
         return;
       }
+      pendingSelectRepoIdRef.current = null;
       pendingJumpRef.current = null;
       setNoticeBanner(null);
       if (repositoryId !== selectedRepoId) {
@@ -1115,21 +1153,30 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   const handleRepositoryOpened = useCallback(
     async (response: RepositoryOpenResponseV2) => {
       setOpenRepoModalOpen(false);
+      const hostEpoch = hostEpochRef.current;
+      const openedId = response.repository.id;
+      pendingSelectRepoIdRef.current = openedId;
       const seq = ++bootstrapSeqRef.current;
+      let nextCatalog: CatalogResponseV2 | null = null;
       try {
-        const nextCatalog = await client.getCatalog();
-        if (seq !== bootstrapSeqRef.current) {
-          return;
-        }
+        nextCatalog = await client.getCatalog();
+      } catch {
+        setRefreshTick((t) => t + 1);
+      }
+      if (hostEpoch !== hostEpochRef.current) {
+        return;
+      }
+      if (nextCatalog !== null && seq === bootstrapSeqRef.current) {
         setCatalog(nextCatalog);
         setErrors((prev) =>
           prev.catalog === undefined ? prev : { ...prev, catalog: undefined },
         );
-      } catch {
-        setRefreshTick((t) => t + 1);
+        if (pendingSelectRepoIdRef.current === openedId) {
+          pendingSelectRepoIdRef.current = null;
+        }
       }
-      if (response.repository.id !== selectedRepoId) {
-        resetRepoContext(response.repository.id, null);
+      if (openedId !== selectedRepoIdRef.current) {
+        resetRepoContext(openedId, null);
       } else {
         setRefreshTick((t) => t + 1);
       }
@@ -1141,7 +1188,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       );
       void refreshInbox();
     },
-    [client, selectedRepoId, resetRepoContext, refreshInbox],
+    [client, resetRepoContext, refreshInbox],
   );
 
   const handleCloseRepository = useCallback(
@@ -1149,34 +1196,57 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       if (modalBusyRef.current) {
         return;
       }
+      const hostEpoch = hostEpochRef.current;
+      const wasSelected = selectedRepoIdRef.current === repo.id;
       try {
         await client.closeRepository(repo.id);
-        const seq = ++bootstrapSeqRef.current;
-        const nextCatalog = await client.getCatalog();
-        if (seq !== bootstrapSeqRef.current) {
+        if (hostEpoch !== hostEpochRef.current) {
           return;
         }
-        setCatalog(nextCatalog);
-        setErrors((prev) =>
-          prev.catalog === undefined ? prev : { ...prev, catalog: undefined },
-        );
-        if (selectedRepoId === repo.id) {
+        if (pendingSelectRepoIdRef.current === repo.id) {
+          pendingSelectRepoIdRef.current = null;
+        }
+        const seq = ++bootstrapSeqRef.current;
+        let nextCatalog: CatalogResponseV2 | null = null;
+        try {
+          nextCatalog = await client.getCatalog();
+        } catch {
+          setRefreshTick((t) => t + 1);
+        }
+        if (hostEpoch !== hostEpochRef.current) {
+          return;
+        }
+        if (nextCatalog !== null && seq === bootstrapSeqRef.current) {
+          setCatalog(nextCatalog);
+          setErrors((prev) =>
+            prev.catalog === undefined ? prev : { ...prev, catalog: undefined },
+          );
+        }
+        if (selectedRepoIdRef.current === repo.id) {
+          const remainingRepos =
+            nextCatalog?.repositories ??
+            (catalogRef.current?.repositories ?? []).filter((item) => item.id !== repo.id);
           const nextFallback =
-            nextCatalog.repositories.find((item) => item.writable)?.id ??
-            nextCatalog.repositories[0]?.id ??
+            remainingRepos.find((item) => item.writable)?.id ??
+            remainingRepos[0]?.id ??
             null;
           resetRepoContext(nextFallback, null);
+        } else if (wasSelected) {
+          setRefreshTick((t) => t + 1);
         }
         setNoticeBanner(`Closed workspace "${repo.label}" (files kept on disk).`);
         void refreshInbox();
       } catch (err) {
+        if (hostEpoch !== hostEpochRef.current) {
+          return;
+        }
         setErrors((prev) => ({
           ...prev,
           catalog: formatError(err, `Failed to close workspace "${repo.label}".`),
         }));
       }
     },
-    [client, selectedRepoId, resetRepoContext, refreshInbox],
+    [client, resetRepoContext, refreshInbox],
   );
 
   const handleSelectPrd = useCallback((prdId: string) => {

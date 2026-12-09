@@ -6001,7 +6001,7 @@ fn cli_tdd_v02_parity_describe_cold_start_and_all_eight_capabilities_end_to_end(
         );
     };
 
-    // T008: serve / web alias + catalog commands
+    // T008 & v0.3 web surface: serve / web alias + catalog/host/config subcommands
     let serve_cmd = find_cmd("serve");
     assert!(
         serve_cmd["aliases"]
@@ -6015,6 +6015,10 @@ fn cli_tdd_v02_parity_describe_cold_start_and_all_eight_capabilities_end_to_end(
     let _ = find_cmd("serve enroll");
     let _ = find_cmd("serve list");
     let _ = find_cmd("serve unenroll");
+    let _ = find_cmd("serve host-add");
+    let _ = find_cmd("serve host-list");
+    let _ = find_cmd("serve host-remove");
+    let _ = find_cmd("serve config");
 
     // T005: merge-check
     let mc_cmd = find_cmd("merge-check");
@@ -6044,13 +6048,29 @@ fn cli_tdd_v02_parity_describe_cold_start_and_all_eight_capabilities_end_to_end(
     assert_has_flag(proof_exp_cmd, "all");
     assert_has_flag(proof_exp_cmd, "out-dir");
 
-    // Verify `anvil-rs web --help` alias runs cleanly.
+    // Verify `anvil-rs web --help` alias runs cleanly and advertises the v0.3 host/config surface.
     let web_help = anvil_bin().args(["web", "--help"]).output().unwrap();
     assert!(
         web_help.status.success(),
         "web --help failed: {}",
         String::from_utf8_lossy(&web_help.stderr)
     );
+    let web_help_text = String::from_utf8_lossy(&web_help.stdout);
+    for expected in [
+        "enroll",
+        "list",
+        "unenroll",
+        "host-add",
+        "host-list",
+        "host-remove",
+        "config",
+        "8780",
+    ] {
+        assert!(
+            web_help_text.contains(expected),
+            "web --help missing {expected:?}:\n{web_help_text}"
+        );
+    }
 
     // 1. Cold-start latency verification for non-server CLI (`--version`) and silent `hook post-edit`.
     // Enforce strict `<10 ms` median on release builds and a generous debug-build ceiling so noisy
