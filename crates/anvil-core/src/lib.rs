@@ -100,11 +100,14 @@ pub use packets::{
 pub use prd_parser::{
     ArtifactAssertion, ArtifactFormat, AssertionValue, DOMAIN_PRD_MATERIAL,
     MAX_ASSERTIONS_YAML_BYTES, MAX_ASSUMPTION_RATIONALE_CHARS, MAX_ASSUMPTION_REQUIREMENTS,
-    MAX_ASSUMPTION_STATEMENT_CHARS, MAX_ASSUMPTIONS, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_DIAGNOSTICS,
-    MAX_PRD_BYTES, MAX_TITLE_BYTES, PRD_MATERIAL_TITLE_SENTINEL, ParsedAssumption, ParsedFeature,
-    ParsedPrd, ParsedRelease, ParsedRequirement, ParsedTask, PrdErrorCode, PrdParseDiagnostic,
+    MAX_ASSUMPTION_STATEMENT_CHARS, MAX_ASSUMPTIONS, MAX_DECISION_ID_BYTES,
+    MAX_DECISION_RESOLUTION_BYTES, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_DIAGNOSTICS, MAX_PRD_BYTES,
+    MAX_TITLE_BYTES, PRD_MATERIAL_TITLE_SENTINEL, ParsedAssumption, ParsedFeature, ParsedPrd,
+    ParsedRelease, ParsedRequirement, ParsedTask, PrdDecisionError, PrdDecisionItem,
+    PrdDecisionKind, PrdDecisionResolution, PrdDecisionsReport, PrdErrorCode, PrdParseDiagnostic,
     PrdParseError, Predicate, PredicateOp, TaskClaimKind, TaskClaimSpec, TaskPriority, TaskType,
-    compute_material_sha256, parse_prd,
+    apply_prd_decision_resolution, compute_material_sha256, extract_prd_decisions,
+    extract_prd_decisions_from_parsed, parse_prd,
 };
 pub use readiness::{
     ReadinessFinding, ReadinessReport, ReadinessSeverity, assess_behavioral_readiness,

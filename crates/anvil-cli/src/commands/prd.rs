@@ -2,22 +2,28 @@
 //! six-dimension scoring, task review promotion, and pull-boundary `next` offer selection.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
     ActiveClaimRef, ApprovalAuthority, ClaimStatus, DependencyEdit, DependencyGraph,
-    GovernorConfig, MAX_PRD_BYTES, OfferCandidate, OfferRequest, ParsedPrd, PrdId, PrdStatus,
-    ReviewTierThresholds, RiskCeiling, ScoringInput, TaskId, TaskPriority, TaskStatus, TaskType,
-    Timestamp, VerificationContract, assess_behavioral_readiness, derive_review_tier,
-    diagnose_next_offer, parse_prd, redact_text, score_task, sha256_hex, within_risk_ceiling,
+    GovernorConfig, MAX_PRD_BYTES, OfferCandidate, OfferRequest, ParsedPrd, PrdDecisionError,
+    PrdId, PrdParseError, PrdStatus, ReviewTierThresholds, RiskCeiling, ScoringInput, TaskId,
+    TaskPriority, TaskStatus, TaskType, Timestamp, TransitionError, VerificationContract,
+    apply_prd_decision_resolution, assess_behavioral_readiness, derive_review_tier,
+    diagnose_next_offer, extract_prd_decisions_from_parsed, parse_prd, redact_text, score_task,
+    sha256_hex, within_risk_ceiling,
 };
-use anvil_store::{CreateTaskInput, ParsedPrdSyncMetadata, PrdSyncOutcome, Store, TaskView};
+use anvil_store::{
+    CreateTaskInput, ParsedPrdSyncMetadata, PrdSyncOutcome, Store, StoreError, TaskView,
+};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
 use crate::workspace::{
     CliError, GlobalOpts, ResolvedWorkspace, is_default_prd, normalize_prd_input, prd_slug,
     read_bounded_utf8_with_limit, resolve_actor, resolve_target_prd, resolve_task_id,
+    write_symlink_safe_file,
 };
 
 #[derive(Debug, Args)]
@@ -55,6 +61,29 @@ pub enum PrdCommand {
         #[arg(long)]
         id: Option<String>,
         /// Optional explicit PRD Markdown file path.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Scan a PRD for open inline `[NEEDS DECISION]` markers and `## Open Questions` items.
+    FindDecisions {
+        /// PRD ID (defaults to `--prd`, single PRD, or `PRD-default`).
+        #[arg(long)]
+        id: Option<String>,
+        /// Optional explicit PRD Markdown file path (defaults to managed PRD path).
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Resolve an open PRD decision (`OQ###` or `ND-###`), update `## Decisions`, and sync revision lineage.
+    ResolveDecision {
+        /// Decision ID reported by `prd find-decisions` (for example, `OQ001` or `ND-001`).
+        decision_id: String,
+        /// Resolution text recorded in `## Decisions` (and rewritten inline for `ND-###` markers).
+        #[arg(long, short = 'r')]
+        resolution: String,
+        /// PRD ID (defaults to `--prd`, single PRD, or `PRD-default`).
+        #[arg(long)]
+        id: Option<String>,
+        /// Optional explicit PRD Markdown file path (updated atomically alongside managed store).
         #[arg(long)]
         file: Option<PathBuf>,
     },
@@ -208,23 +237,100 @@ pub(crate) fn resolve_prd_source_file(
     )))
 }
 
+fn prd_parse_error_to_cli(err: PrdParseError) -> CliError {
+    let count = err.diagnostics.len();
+    let summary = err
+        .diagnostics
+        .first()
+        .map_or_else(|| err.to_string(), |d| d.message.clone());
+    let diagnostics = serde_json::to_value(&err.diagnostics).unwrap_or(Value::Null);
+    CliError::PrdParseFailed {
+        count,
+        summary,
+        diagnostics,
+    }
+}
+
+fn map_decision_error(err: PrdDecisionError) -> CliError {
+    match err {
+        PrdDecisionError::UnsafeControlChar { .. } | PrdDecisionError::InvalidInput(_) => {
+            CliError::InvalidInput(err.to_string())
+        }
+        PrdDecisionError::SecretLiteralForbidden { .. } => {
+            CliError::SecretLiteralForbidden(err.to_string())
+        }
+        PrdDecisionError::DecisionNotFound { .. } => CliError::NotFound(err.to_string()),
+        PrdDecisionError::ParseFailed(parse_err) => prd_parse_error_to_cli(parse_err),
+    }
+}
+
+fn validate_symlink_safe_write_target(path: &Path) -> Result<(), CliError> {
+    let parent = path.parent().ok_or_else(|| {
+        CliError::InvalidInput(format!("invalid PRD output path: {}", path.display()))
+    })?;
+    let pmeta = fs::symlink_metadata(parent)?;
+    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        return Err(CliError::InvalidInput(format!(
+            "refusing to write PRD through symlink or non-directory parent at {}",
+            parent.display()
+        )));
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(CliError::InvalidInput(format!(
+            "refusing to overwrite symlink or non-regular file at {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_decision_prd_source_file(
+    ws: &ResolvedWorkspace,
+    prd_id: &PrdId,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, CliError> {
+    if let Some(p) = explicit {
+        return Ok(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            ws.working_dir.join(p)
+        });
+    }
+    if let Ok(dir_meta) = fs::symlink_metadata(&ws.managed_prds_dir)
+        && (dir_meta.file_type().is_symlink() || !dir_meta.is_dir())
+    {
+        return Err(CliError::InvalidInput(format!(
+            "refusing to read managed PRD through symlink or non-directory path: {}",
+            ws.managed_prds_dir.display()
+        )));
+    }
+    let managed = ws.managed_prd_path(prd_id);
+    if fs::symlink_metadata(&managed).is_ok() {
+        return Ok(managed);
+    }
+    if is_default_prd(prd_id) {
+        let checkout_prd = ws.checkout_root.join("prd.md");
+        if fs::symlink_metadata(&checkout_prd).is_ok() {
+            return Ok(checkout_prd);
+        }
+        let repo_prd = ws.repo_root.join("prd.md");
+        if fs::symlink_metadata(&repo_prd).is_ok() {
+            return Ok(repo_prd);
+        }
+    }
+    Err(CliError::NotFound(format!(
+        "PRD source file not found for {prd_id} at {}; run `anvil-rs prd parse` or pass --file <path>",
+        managed.display()
+    )))
+}
+
 /// Read and parse a PRD Markdown file once (`MAX_PRD_BYTES`, `O_NOFOLLOW | O_NONBLOCK`) so
 /// callers can both inspect the parsed AST and persist the exact same bytes without TOCTOU drift.
 pub(crate) fn read_and_parse_prd_file(path: &Path) -> Result<(String, ParsedPrd), CliError> {
     let raw = read_bounded_utf8_with_limit(path, MAX_PRD_BYTES)?;
-    let parsed = parse_prd(&raw).map_err(|err| {
-        let count = err.diagnostics.len();
-        let summary = err
-            .diagnostics
-            .first()
-            .map_or_else(|| err.to_string(), |d| d.message.clone());
-        let diagnostics = serde_json::to_value(&err.diagnostics).unwrap_or(Value::Null);
-        CliError::PrdParseFailed {
-            count,
-            summary,
-            diagnostics,
-        }
-    })?;
+    let parsed = parse_prd(&raw).map_err(prd_parse_error_to_cli)?;
     Ok((raw, parsed))
 }
 
@@ -336,6 +442,166 @@ pub fn handle_prd(
                     "source_path": source_path.display().to_string(),
                     "advisory_only": true,
                     "report": report,
+                }),
+            ))
+        }
+        PrdCommand::FindDecisions { id, file } => {
+            let prd_id = match id.as_deref().or(global.prd.as_deref()) {
+                Some(raw) => normalize_prd_input(raw)?,
+                None => match resolve_target_prd(&store, None) {
+                    Ok(existing) => existing,
+                    Err(CliError::NotFound(_)) if file.is_some() => PrdId::new("PRD-default")?,
+                    Err(other) => return Err(other),
+                },
+            };
+            let source_path = resolve_decision_prd_source_file(ws, &prd_id, file.as_deref())?;
+            let (raw_text, parsed) = read_and_parse_prd_file(&source_path)?;
+            let report = extract_prd_decisions_from_parsed(prd_id.as_str(), &raw_text, &parsed);
+            let count = report.decisions.len();
+            let text = if count == 0 {
+                format!("PRD {prd_id}: 0 open decision(s)")
+            } else {
+                let mut lines = Vec::with_capacity(count + 1);
+                let nd_count = report
+                    .counts_by_kind
+                    .get("needs_decision")
+                    .copied()
+                    .unwrap_or(0);
+                let oq_count = report
+                    .counts_by_kind
+                    .get("open_question")
+                    .copied()
+                    .unwrap_or(0);
+                lines.push(format!(
+                    "PRD {prd_id}: {count} open decision(s) ({nd_count} needs_decision, {oq_count} open_question)"
+                ));
+                for item in &report.decisions {
+                    lines.push(format!(
+                        "  [{}] ({}) {}: {}",
+                        item.id, item.kind, item.location, item.text
+                    ));
+                }
+                lines.join("\n")
+            };
+            Ok((
+                text,
+                json!({
+                    "prd_id": prd_id,
+                    "source_path": source_path.display().to_string(),
+                    "count": count,
+                    "decision_count": count,
+                    "counts_by_kind": report.counts_by_kind,
+                    "decisions": report.decisions,
+                }),
+            ))
+        }
+        PrdCommand::ResolveDecision {
+            decision_id,
+            resolution,
+            id,
+            file,
+        } => {
+            let prd_id = match id.as_deref().or(global.prd.as_deref()) {
+                Some(raw) => normalize_prd_input(raw)?,
+                None => match resolve_target_prd(&store, None) {
+                    Ok(existing) => existing,
+                    Err(CliError::NotFound(_)) if file.is_some() => PrdId::new("PRD-default")?,
+                    Err(other) => return Err(other),
+                },
+            };
+            if let Ok(existing) = store.get_prd(&prd_id)
+                && matches!(existing.status, PrdStatus::Superseded | PrdStatus::Archived)
+            {
+                return Err(CliError::Store(StoreError::Transition(
+                    TransitionError::InvalidPrdTransition {
+                        from: existing.status.to_string(),
+                        to: PrdStatus::Draft.to_string(),
+                    },
+                )));
+            }
+            let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
+            let source_path = resolve_decision_prd_source_file(ws, &prd_id, file.as_deref())?;
+            let raw_text = read_bounded_utf8_with_limit(&source_path, MAX_PRD_BYTES)?;
+            let resolved = apply_prd_decision_resolution(
+                prd_id.as_str(),
+                &raw_text,
+                &decision_id,
+                &resolution,
+            )
+            .map_err(map_decision_error)?;
+            let updated_parsed =
+                parse_prd(&resolved.updated_markdown).map_err(prd_parse_error_to_cli)?;
+            let expected_managed_path = ws.managed_prd_path(&prd_id);
+            let same_as_expected_managed = source_path == expected_managed_path
+                || (fs::canonicalize(&source_path).ok().is_some()
+                    && fs::canonicalize(&source_path).ok()
+                        == fs::canonicalize(&expected_managed_path).ok());
+            if !same_as_expected_managed {
+                // Fail closed on symlinked parent/target BEFORE mutating SQLite or events.jsonl.
+                validate_symlink_safe_write_target(&source_path)?;
+            }
+            let metadata = ParsedPrdSyncMetadata::from_parsed_prd(&updated_parsed);
+            let outcome = store.sync_prd_bytes(
+                prd_id.clone(),
+                resolved.updated_markdown.as_bytes(),
+                metadata,
+                actor,
+                now,
+            )?;
+
+            let (outcome_label, event_id, managed_path, prd_view) = match &outcome {
+                PrdSyncOutcome::Created {
+                    event,
+                    managed_path,
+                    prd,
+                } => ("created", Some(event.id.clone()), managed_path, prd),
+                PrdSyncOutcome::Revised {
+                    event,
+                    managed_path,
+                    prd,
+                    ..
+                } => ("revised", Some(event.id.clone()), managed_path, prd),
+                PrdSyncOutcome::Unchanged { managed_path, prd } => {
+                    ("unchanged", None, managed_path, prd)
+                }
+            };
+
+            if !same_as_expected_managed && source_path != *managed_path {
+                write_symlink_safe_file(&source_path, &resolved.updated_markdown)?;
+            }
+
+            let remaining = extract_prd_decisions_from_parsed(
+                prd_id.as_str(),
+                &resolved.updated_markdown,
+                &updated_parsed,
+            );
+            let text = format!(
+                "Resolved {} on {prd_id} ({outcome_label}, rev {}, {} remaining) -> {}",
+                resolved.decision_id,
+                prd_view.revision,
+                remaining.decisions.len(),
+                managed_path.display()
+            );
+            Ok((
+                text,
+                json!({
+                    "prd_id": prd_id,
+                    "decision_id": resolved.decision_id,
+                    "decision_kind": resolved.decision_kind,
+                    "prd_ref": resolved.prd_ref,
+                    "resolution": resolution.trim(),
+                    "section": resolved.section,
+                    "before": resolved.before,
+                    "after": resolved.after,
+                    "outcome": outcome_label,
+                    "event_id": event_id,
+                    "status": prd_view.status,
+                    "revision": prd_view.revision,
+                    "source_sha256": prd_view.content_sha256,
+                    "material_sha256": prd_view.material_sha256,
+                    "source_path": source_path.display().to_string(),
+                    "managed_prd_path": managed_path.display().to_string(),
+                    "remaining_decision_count": remaining.decisions.len(),
                 }),
             ))
         }

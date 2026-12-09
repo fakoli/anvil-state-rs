@@ -13,7 +13,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anvil_core::{
-    MAX_PRD_BYTES, PrdId, TaskStatus, Timestamp, VerificationContract, parse_prd, sha256_hex,
+    MAX_PRD_BYTES, PrdDecisionError, PrdId, TaskStatus, Timestamp, VerificationContract, sha256_hex,
 };
 use anvil_git::{GitRepo, merge_check};
 use anvil_protocol::v2::{
@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use crate::EnrolledRepository;
 use crate::error::{ApiError, sanitize_json_value, sanitize_message};
 use crate::read_pool::ReadOnlyPool;
-use crate::settings::{ensure_no_symlink_under, reject_secret_or_control};
+use crate::settings::ensure_no_symlink_under;
 
 const BUNDLES_PAGE_LIMIT: usize = 50;
 const FRONTIER_FULL_HASH_MAX_BYTES: u64 = 33_554_432;
@@ -1304,333 +1304,58 @@ pub fn read_managed_prd_markdown(
     Ok(Some(text))
 }
 
-/// Extract an explicit leading decision ID token (such as `"OQ001"` in `"OQ001: ..."`).
-fn extract_leading_decision_id(text: &str) -> Option<String> {
-    let trimmed = text.trim_start();
-    let (prefix, _) = trimmed.split_once(':')?;
-    let id = prefix.trim();
-    if id.len() >= 3
-        && id.len() <= 64
-        && id.as_bytes()[0].is_ascii_alphabetic()
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        Some(id.to_ascii_uppercase())
-    } else {
-        None
-    }
-}
-
-/// Extract open questions / decisions from PRD markdown, excluding any decision IDs
-/// already recorded under `## Decisions`.
+/// Extract open inline `[NEEDS DECISION]` markers and `## Open Questions` items from
+/// PRD markdown via shared [`anvil_core::extract_prd_decisions`], excluding any decision
+/// IDs already recorded under `## Decisions`.
 #[must_use]
 pub fn extract_prd_decisions(
     prd_id: &str,
     markdown: &str,
 ) -> (Vec<PrdDecisionItemV2>, BTreeMap<String, u64>, Vec<String>) {
-    let mut decisions = Vec::new();
-    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-    let mut warnings = Vec::new();
-
-    match parse_prd(markdown) {
-        Ok(parsed) => {
-            let resolved_ids: HashSet<String> = parsed
-                .decisions
-                .iter()
-                .filter_map(|d| extract_leading_decision_id(d))
-                .collect();
-            let mut next_auto: usize = 1;
-            for question in &parsed.open_questions {
-                let id = if let Some(explicit) = extract_leading_decision_id(question) {
-                    if resolved_ids.contains(&explicit) {
-                        continue;
-                    }
-                    explicit
-                } else {
-                    loop {
-                        let candidate = format!("OQ{next_auto:03}");
-                        next_auto += 1;
-                        if !resolved_ids.contains(&candidate) {
-                            break candidate;
-                        }
-                    }
-                };
-                decisions.push(PrdDecisionItemV2 {
-                    id: id.clone(),
-                    kind: "open_question".to_owned(),
-                    location: "Open Questions".to_owned(),
-                    text: question.clone(),
-                    context_paragraph: question.clone(),
-                    suggested_resolution_field: "Decisions".to_owned(),
-                    prd_ref: format!("{prd_id}#{id}"),
-                });
-                *counts.entry("open_question".to_owned()).or_insert(0) += 1;
-            }
-        }
-        Err(err) => {
-            for diag in err.diagnostics.into_iter().take(10) {
-                warnings.push(format!("line {}: {}", diag.line, diag.message));
-            }
-        }
-    }
-
-    (decisions, counts, warnings)
+    let report = anvil_core::extract_prd_decisions(prd_id, markdown);
+    let decisions = report
+        .decisions
+        .into_iter()
+        .map(|item| PrdDecisionItemV2 {
+            id: item.id,
+            kind: item.kind.as_str().to_owned(),
+            location: item.location,
+            text: item.text,
+            context_paragraph: item.context_paragraph,
+            suggested_resolution_field: item.suggested_resolution_field,
+            prd_ref: item.prd_ref,
+        })
+        .collect();
+    (decisions, report.counts_by_kind, report.parse_warnings)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct FenceState {
-    marker: u8,
-    len: usize,
-}
-
-fn update_fence_state(line: &str, fence: &mut Option<FenceState>) -> bool {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
-        i += 1;
-    }
-    if i >= bytes.len() {
-        return false;
-    }
-    let ch = bytes[i];
-    if ch != b'`' && ch != b'~' {
-        return false;
-    }
-    let mut run = 0usize;
-    while i + run < bytes.len() && bytes[i + run] == ch {
-        run += 1;
-    }
-    if run < 3 {
-        return false;
-    }
-    let rest = &line[i + run..];
-    match *fence {
-        None => {
-            if ch == b'`' && rest.contains('`') {
-                return false;
-            }
-            *fence = Some(FenceState {
-                marker: ch,
-                len: run,
-            });
-            true
-        }
-        Some(active) => {
-            if active.marker == ch && run >= active.len && rest.trim().is_empty() {
-                *fence = None;
-                return true;
-            }
-            false
-        }
-    }
-}
-
-fn parse_h2_heading_normalized(line: &str) -> Option<String> {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
-        i += 1;
-    }
-    let rest = line.get(i..)?;
-    let after_hashes = rest.strip_prefix("##")?;
-    if !after_hashes.starts_with(' ') && !after_hashes.starts_with('\t') {
-        return None;
-    }
-    let trimmed = after_hashes.trim().trim_end_matches('#').trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(trimmed.to_ascii_lowercase())
-}
-
-fn is_top_level_bullet_line(line: &str) -> bool {
-    let trimmed_left = line.trim_start_matches(' ');
-    let leading_spaces = line.len().saturating_sub(trimmed_left.len());
-    if leading_spaces > 3 {
-        return false;
-    }
-    trimmed_left.starts_with("- ")
-        || trimmed_left.starts_with("* ")
-        || trimmed_left.starts_with("+ ")
-}
-
-/// Fence-aware PRD decision resolver: validates that `decision_id` exists in open decisions,
-/// removes the matched bullet from `## Open Questions`, and appends `- {decision_id}: {resolution}`
-/// inside the top-level `## Decisions` section (never corrupting later `## Tasks` sections).
+/// Fence-aware PRD decision resolver delegating to shared
+/// [`anvil_core::apply_prd_decision_resolution`]: validates that `decision_id` exists in
+/// open decisions, removes the matched bullet from `## Open Questions` (or rewrites inline
+/// `[NEEDS DECISION]` markers), and appends `- {decision_id}: {resolution}` inside the
+/// top-level `## Decisions` section (never corrupting later `## Tasks` sections).
 pub fn apply_prd_decision_resolution(
     prd_id: &str,
     markdown: &str,
     decision_id: &str,
     resolution: &str,
 ) -> Result<String, ApiError> {
-    reject_secret_or_control(decision_id, "decision_id")?;
-    reject_secret_or_control(resolution, "resolution")?;
-    let dec_id = decision_id.trim();
-    let res_text = resolution.trim();
-    if dec_id.is_empty() || dec_id.len() > 128 {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "decision_id must be between 1 and 128 characters.",
-        ));
-    }
-    if res_text.is_empty() || res_text.len() > 8192 {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "resolution must be between 1 and 8192 characters.",
-        ));
-    }
-
-    let parsed =
-        parse_prd(markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-    let (open_items, _, _) = extract_prd_decisions(prd_id, markdown);
-    let Some(matched_item) = open_items.iter().find(|item| item.id == dec_id) else {
-        return Err(ApiError::not_found(
-            "decision_not_found",
-            format!("Open decision {dec_id} was not found in this PRD."),
-        ));
-    };
-
-    // Determine which 0-based open-question bullet corresponds to `matched_item`.
-    let resolved_ids: HashSet<String> = parsed
-        .decisions
-        .iter()
-        .filter_map(|d| extract_leading_decision_id(d))
-        .collect();
-    let mut target_oq_idx: Option<usize> = None;
-    let mut next_auto: usize = 1;
-    for (idx, q) in parsed.open_questions.iter().enumerate() {
-        let q_id = if let Some(explicit) = extract_leading_decision_id(q) {
-            if resolved_ids.contains(&explicit) {
-                continue;
+    anvil_core::apply_prd_decision_resolution(prd_id, markdown, decision_id, resolution)
+        .map(|resolved| resolved.updated_markdown)
+        .map_err(|err| match err {
+            PrdDecisionError::UnsafeControlChar { .. } | PrdDecisionError::InvalidInput(_) => {
+                ApiError::bad_request("invalid_request", err.to_string())
             }
-            explicit
-        } else {
-            loop {
-                let candidate = format!("OQ{next_auto:03}");
-                next_auto += 1;
-                if !resolved_ids.contains(&candidate) {
-                    break candidate;
-                }
+            PrdDecisionError::SecretLiteralForbidden { .. } => {
+                ApiError::bad_request("secret_literal_forbidden", err.to_string())
             }
-        };
-        if q_id == matched_item.id {
-            target_oq_idx = Some(idx);
-            break;
-        }
-    }
-
-    let mut lines: Vec<String> = markdown.lines().map(ToOwned::to_owned).collect();
-
-    // Locate top-level `##` section ranges outside fenced code blocks.
-    let locate_sections = |ls: &[String]| -> Vec<(String, usize, usize)> {
-        let mut h2s: Vec<(String, usize)> = Vec::new();
-        let mut fence: Option<FenceState> = None;
-        for (i, line) in ls.iter().enumerate() {
-            if update_fence_state(line, &mut fence) || fence.is_some() {
-                continue;
+            PrdDecisionError::DecisionNotFound { .. } => {
+                ApiError::not_found("decision_not_found", err.to_string())
             }
-            if let Some(title) = parse_h2_heading_normalized(line) {
-                h2s.push((title, i));
+            PrdDecisionError::ParseFailed(parse_err) => {
+                ApiError::bad_request("parse_error", parse_err.to_string())
             }
-        }
-        let mut ranges = Vec::with_capacity(h2s.len());
-        for (idx, (title, start)) in h2s.iter().enumerate() {
-            let end = h2s.get(idx + 1).map_or(ls.len(), |(_, next_s)| *next_s);
-            ranges.push((title.clone(), *start, end));
-        }
-        ranges
-    };
-
-    // Step 1: Remove the matched bullet (and any indented continuation lines) from `## Open Questions`.
-    if let Some(target_idx) = target_oq_idx {
-        let sections = locate_sections(&lines);
-        if let Some((_, oq_start, oq_end)) = sections.iter().find(|(t, _, _)| t == "open questions")
-        {
-            let mut fence: Option<FenceState> = None;
-            let mut bullet_idx: usize = 0;
-            let mut remove_range: Option<(usize, usize)> = None;
-            let mut i = oq_start + 1;
-            while i < *oq_end {
-                if update_fence_state(&lines[i], &mut fence) || fence.is_some() {
-                    i += 1;
-                    continue;
-                }
-                if is_top_level_bullet_line(&lines[i]) {
-                    if bullet_idx == target_idx {
-                        let start_rm = i;
-                        let mut end_rm = i + 1;
-                        while end_rm < *oq_end {
-                            let next_l = &lines[end_rm];
-                            if next_l.trim().is_empty()
-                                || is_top_level_bullet_line(next_l)
-                                || parse_h2_heading_normalized(next_l).is_some()
-                            {
-                                break;
-                            }
-                            end_rm += 1;
-                        }
-                        remove_range = Some((start_rm, end_rm));
-                        break;
-                    }
-                    bullet_idx += 1;
-                }
-                i += 1;
-            }
-            if let Some((rm_start, rm_end)) = remove_range {
-                lines.drain(rm_start..rm_end);
-            }
-        }
-    }
-
-    // Step 2: Insert `- {dec_id}: {res_text}` inside the top-level `## Decisions` section
-    // (or create a clean `## Decisions` section right after `## Open Questions` or before `## Features`/`## Tasks`).
-    let decision_bullet = format!("- {dec_id}: {res_text}");
-    let sections = locate_sections(&lines);
-    if let Some((_, dec_start, dec_end)) = sections.iter().find(|(t, _, _)| t == "decisions") {
-        let mut insert_at = *dec_end;
-        while insert_at > dec_start + 1 && lines[insert_at - 1].trim().is_empty() {
-            insert_at -= 1;
-        }
-        if insert_at == dec_start + 1 {
-            // Section had only heading (and optional blank lines): ensure one blank line after heading.
-            lines.insert(insert_at, String::new());
-            insert_at += 1;
-        }
-        lines.insert(insert_at, decision_bullet);
-        // Ensure a blank line separates this section from a following `## ` heading.
-        if insert_at + 1 < lines.len() && !lines[insert_at + 1].trim().is_empty() {
-            lines.insert(insert_at + 1, String::new());
-        }
-    } else {
-        let insert_at = sections
-            .iter()
-            .find(|(t, _, _)| t == "open questions")
-            .map(|(_, _, end)| *end)
-            .or_else(|| {
-                sections
-                    .iter()
-                    .find(|(t, _, _)| t == "features" || t == "tasks")
-                    .map(|(_, start, _)| *start)
-            })
-            .unwrap_or(lines.len());
-        let mut block = Vec::with_capacity(4);
-        if insert_at > 0 && !lines[insert_at - 1].trim().is_empty() {
-            block.push(String::new());
-        }
-        block.push("## Decisions".to_owned());
-        block.push(String::new());
-        block.push(decision_bullet);
-        if insert_at < lines.len() && !lines[insert_at].trim().is_empty() {
-            block.push(String::new());
-        }
-        lines.splice(insert_at..insert_at, block);
-    }
-
-    let mut updated = lines.join("\n");
-    updated.push('\n');
-    let _ = parse_prd(&updated).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-    Ok(updated)
+        })
 }
 
 /// Build [`PrdDocumentResponseV2`] for `GET /api/v2/repositories/{id}/prds/{prd_id}`.

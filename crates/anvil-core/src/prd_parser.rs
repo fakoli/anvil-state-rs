@@ -19,11 +19,16 @@ use thiserror::Error;
 
 use crate::canonical::sha256_hex;
 use crate::ids::{TaskId, normalize_conflict_path};
+use crate::redact::{contains_secret_literal, redact_text};
 
 /// Maximum accepted PRD markdown size in bytes (`4 MiB`).
 pub const MAX_PRD_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum canonical H1 project title size in UTF-8 bytes.
 pub const MAX_TITLE_BYTES: usize = 512;
+/// Maximum decision identifier length in UTF-8 bytes.
+pub const MAX_DECISION_ID_BYTES: usize = 128;
+/// Maximum single-line decision resolution length in UTF-8 bytes.
+pub const MAX_DECISION_RESOLUTION_BYTES: usize = 8_192;
 /// Maximum number of typed `A###` assumptions per PRD.
 pub const MAX_ASSUMPTIONS: usize = 100;
 /// Maximum statement length in Unicode scalar characters for an assumption.
@@ -2849,4 +2854,812 @@ fn unwrap_backticks(s: &str) -> &str {
     } else {
         trimmed
     }
+}
+
+/// Category of an unresolved decision discovered in a PRD document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrdDecisionKind {
+    /// Inline `[NEEDS DECISION]` or `[NEEDS DECISION: <question>]` marker in PRD prose.
+    NeedsDecision,
+    /// Open bullet under `## Open Questions` not yet recorded under `## Decisions`.
+    OpenQuestion,
+}
+
+impl PrdDecisionKind {
+    /// Canonical snake_case identifier (`"needs_decision"` or `"open_question"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NeedsDecision => "needs_decision",
+            Self::OpenQuestion => "open_question",
+        }
+    }
+}
+
+impl fmt::Display for PrdDecisionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One unresolved decision item extracted from a CommonMark PRD document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdDecisionItem {
+    /// Stable decision identifier (`ND-001`, `OQ001`, or explicit leading ID such as `OQ007`).
+    pub id: String,
+    /// Decision category (`needs_decision` or `open_question`).
+    pub kind: PrdDecisionKind,
+    /// Human-readable location in the PRD (`"Open Questions"` or `"<Section> (line N)"`).
+    pub location: String,
+    /// Question or marker text.
+    pub text: String,
+    /// Surrounding paragraph or bullet context.
+    pub context_paragraph: String,
+    /// Suggested target for resolution (`"Decisions"` or `"inline rewrite"`).
+    pub suggested_resolution_field: String,
+    /// Canonical back-reference (`"{prd_id}#{id}"`).
+    pub prd_ref: String,
+    /// 1-based source line number when anchored to a specific line in the Markdown source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+}
+
+/// Complete result of scanning a PRD document for unresolved decisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdDecisionsReport {
+    /// Open decisions in deterministic order (`needs_decision` in source order, then `open_question`).
+    pub decisions: Vec<PrdDecisionItem>,
+    /// Counts grouped by [`PrdDecisionKind::as_str`].
+    pub counts_by_kind: BTreeMap<String, u64>,
+    /// Bounded parse warnings if strict parsing failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parse_warnings: Vec<String>,
+}
+
+/// Result of cleanly applying one PRD decision resolution to CommonMark source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdDecisionResolution {
+    /// Complete updated PRD Markdown (re-validated via [`parse_prd`]).
+    pub updated_markdown: String,
+    /// Canonical resolved decision ID.
+    pub decision_id: String,
+    /// Category of the resolved decision.
+    pub decision_kind: PrdDecisionKind,
+    /// Canonical decision anchor (`"{prd_id}#{decision_id}"`).
+    pub prd_ref: String,
+    /// Human-readable description of the PRD section(s) modified.
+    pub section: String,
+    /// Original line or bullet text prior to applying the resolution.
+    pub before: String,
+    /// Resulting rewritten line or `## Decisions` bullet after applying the resolution.
+    pub after: String,
+}
+
+/// Typed fail-closed error returned by [`apply_prd_decision_resolution`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PrdDecisionError {
+    /// Input contained forbidden control, separator, or bidi format characters.
+    #[error("{field} cannot contain control characters.")]
+    UnsafeControlChar {
+        /// Offending field name (`"decision_id"` or `"resolution"`).
+        field: &'static str,
+    },
+    /// Input contained a literal secret, token, PEM key, or cloud access key ID.
+    #[error("{field} cannot contain a secret or credential value.")]
+    SecretLiteralForbidden {
+        /// Offending field name (`"decision_id"` or `"resolution"`).
+        field: &'static str,
+    },
+    /// Input was empty, exceeded byte limits, or violated resolution syntax constraints.
+    #[error("{0}")]
+    InvalidInput(String),
+    /// Requested `decision_id` does not exist among open decisions in the PRD.
+    #[error("Open decision {decision_id} was not found in this PRD.")]
+    DecisionNotFound {
+        /// Requested decision identifier.
+        decision_id: String,
+    },
+    /// Input or resulting PRD markdown failed strict CommonMark parsing.
+    #[error(transparent)]
+    ParseFailed(#[from] PrdParseError),
+}
+
+#[derive(Debug, Clone)]
+struct MarkerSpan {
+    start: usize,
+    end: usize,
+    question: String,
+}
+
+#[derive(Debug, Clone)]
+struct AnchoredNeedsDecision {
+    item: PrdDecisionItem,
+    line_idx: usize,
+    byte_start: usize,
+    byte_end: usize,
+    section_name: String,
+}
+
+#[derive(Debug, Clone)]
+struct AnchoredOpenQuestion {
+    item: PrdDecisionItem,
+    line_idx: usize,
+}
+
+/// Extract an explicit leading decision ID token (such as `"OQ001"` in `"OQ001: ..."`,
+/// `"**OQ001:** ..."`, `"**OQ001**: ..."`, or `` "`ND-001`: ..." ``).
+///
+/// Requires at least one ASCII digit so ordinary prose prefixes (`"Auth: ..."`,
+/// `"Note: ..."`, `"https://..."`) are never misclassified as explicit decision IDs.
+fn extract_leading_decision_id(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    let (raw_prefix, raw_rest) = trimmed.split_once(':')?;
+    let mut id = raw_prefix.trim();
+    if let Some(inner) = id.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
+        id = inner.trim();
+    } else if let Some(inner) = id.strip_prefix("**")
+        && raw_rest.starts_with("**")
+    {
+        id = inner.trim();
+    } else if let Some(inner) = id.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+        id = inner.trim();
+    }
+
+    if id.len() >= 2
+        && id.len() <= 64
+        && id.as_bytes()[0].is_ascii_alphabetic()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && id.bytes().any(|b| b.is_ascii_digit())
+    {
+        Some(id.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+fn is_none_placeholder(text: &str) -> bool {
+    let cleaned = text
+        .trim()
+        .trim_end_matches('.')
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        cleaned.as_str(),
+        "none" | "none identified" | "none declared" | "n/a" | "na"
+    )
+}
+
+fn contains_aws_key_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 20 {
+        let prefix = &bytes[i..i + 4];
+        if (prefix == b"AKIA" || prefix == b"ASIA" || prefix == b"AROA" || prefix == b"AIDA")
+            && bytes[i + 4..i + 20]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_decision_input(value: &str, field: &'static str) -> Result<(), PrdDecisionError> {
+    if value.chars().any(is_unsafe_control_or_format_char) {
+        return Err(PrdDecisionError::UnsafeControlChar { field });
+    }
+    if contains_secret_literal(value)
+        || redact_text(value) != value
+        || value.contains("PRIVATE KEY-----")
+        || contains_aws_key_id(value)
+    {
+        return Err(PrdDecisionError::SecretLiteralForbidden { field });
+    }
+    Ok(())
+}
+
+fn find_matching_backtick_close(bytes: &[u8], start: usize, run_len: usize) -> Option<usize> {
+    let mut j = start;
+    while j < bytes.len() {
+        if bytes[j] == b'`' {
+            let mut k = j;
+            while k < bytes.len() && bytes[k] == b'`' {
+                k += 1;
+            }
+            if k - j == run_len {
+                return Some(k);
+            }
+            j = k;
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+/// Strictly linear-time, UTF-8-safe single-pass scanner for inline `[NEEDS DECISION]` and
+/// `[NEEDS DECISION: <question>]` markers on a single source line, returning both the
+/// anchored marker spans and the comment-stripped visible text for paragraph context.
+///
+/// Skips HTML comments (`<!-- ... -->`, tracking multi-line comment state across lines)
+/// and CommonMark inline backtick code spans (`` `[NEEDS DECISION]` ``, `` `<!--` ``) in
+/// one pass so comment tracking can never diverge between detection and context capture.
+fn scan_line_needs_decision_markers(
+    line: &str,
+    in_comment: &mut bool,
+) -> (Vec<MarkerSpan>, String) {
+    const PREFIX: &str = "[NEEDS DECISION";
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut visible = String::with_capacity(line.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if *in_comment {
+            if let Some(rest) = line.get(i..)
+                && let Some(pos) = rest.find("-->")
+            {
+                i += pos + 3;
+                *in_comment = false;
+                continue;
+            }
+            break;
+        }
+
+        match bytes[i] {
+            b'<' => {
+                if line.get(i..).is_some_and(|rest| rest.starts_with("<!--")) {
+                    *in_comment = true;
+                    i += 4;
+                } else {
+                    visible.push('<');
+                    i += 1;
+                }
+            }
+            b'`' => {
+                let mut run = 0usize;
+                while i + run < bytes.len() && bytes[i + run] == b'`' {
+                    run += 1;
+                }
+                let next_i = find_matching_backtick_close(bytes, i + run, run).unwrap_or(i + run);
+                if let Some(span_text) = line.get(i..next_i) {
+                    visible.push_str(span_text);
+                }
+                i = next_i;
+            }
+            b'[' => {
+                if line.get(i..).is_some_and(|rest| rest.starts_with(PREFIX)) {
+                    let after_kw = i + PREFIX.len();
+                    match bytes.get(after_kw).copied() {
+                        Some(b']') => {
+                            let end = after_kw + 1;
+                            if let Some(span_text) = line.get(i..end) {
+                                visible.push_str(span_text);
+                            }
+                            out.push(MarkerSpan {
+                                start: i,
+                                end,
+                                question: String::new(),
+                            });
+                            i = end;
+                            continue;
+                        }
+                        Some(b':') => {
+                            if let Some(after_colon) = line.get(after_kw + 1..)
+                                && let Some(rel_close) = after_colon.find(']')
+                            {
+                                let question = after_colon[..rel_close].trim().to_owned();
+                                let end = after_kw + 1 + rel_close + 1;
+                                if let Some(span_text) = line.get(i..end) {
+                                    visible.push_str(span_text);
+                                }
+                                out.push(MarkerSpan {
+                                    start: i,
+                                    end,
+                                    question,
+                                });
+                                i = end;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                visible.push('[');
+                i += 1;
+            }
+            _ => {
+                if let Some(ch) = line.get(i..).and_then(|s| s.chars().next()) {
+                    visible.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    (out, visible)
+}
+
+fn extract_needs_decisions_anchored(
+    prd_id: &str,
+    markdown: &str,
+    resolved_ids: &BTreeSet<String>,
+) -> Vec<AnchoredNeedsDecision> {
+    let mut out = Vec::new();
+    let mut next_nd: usize = 1;
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_comment = false;
+    let mut current_h2 = "Top-Level".to_owned();
+    let mut current_h3: Option<String> = None;
+
+    let mut paragraph_lines: Vec<String> = Vec::new();
+    let mut pending: Vec<(usize, MarkerSpan, String)> = Vec::new();
+
+    let flush = |paragraph_lines: &mut Vec<String>,
+                 pending: &mut Vec<(usize, MarkerSpan, String)>,
+                 next_nd: &mut usize,
+                 out: &mut Vec<AnchoredNeedsDecision>| {
+        if pending.is_empty() {
+            paragraph_lines.clear();
+            return;
+        }
+        let context_paragraph = paragraph_lines
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for (line_idx, span, section_name) in pending.drain(..) {
+            let id = loop {
+                let candidate = format!("ND-{:03}", *next_nd);
+                *next_nd += 1;
+                if !resolved_ids.contains(&candidate) {
+                    break candidate;
+                }
+            };
+            let line_no = line_idx + 1;
+            let text = if span.question.is_empty() {
+                "(no question provided)".to_owned()
+            } else {
+                span.question
+            };
+            let prd_ref = format!("{prd_id}#{id}");
+            out.push(AnchoredNeedsDecision {
+                item: PrdDecisionItem {
+                    id,
+                    kind: PrdDecisionKind::NeedsDecision,
+                    location: format!("{section_name} (line {line_no})"),
+                    text,
+                    context_paragraph: context_paragraph.clone(),
+                    suggested_resolution_field: "inline rewrite".to_owned(),
+                    prd_ref,
+                    line: Some(line_no),
+                },
+                line_idx,
+                byte_start: span.start,
+                byte_end: span.end,
+                section_name,
+            });
+        }
+        paragraph_lines.clear();
+    };
+
+    for (line_idx, line) in markdown.lines().enumerate() {
+        if !in_comment {
+            if let Some((ch, min_len)) = fence {
+                if is_fence_close(line, ch, min_len) {
+                    fence = None;
+                }
+                continue;
+            }
+            if let Some((ch, len, _info)) = parse_fence_open(line) {
+                flush(&mut paragraph_lines, &mut pending, &mut next_nd, &mut out);
+                fence = Some((ch, len));
+                continue;
+            }
+            if let Some((h2_text, _)) = parse_atx_heading_slice(line, 0, line.len(), 2) {
+                flush(&mut paragraph_lines, &mut pending, &mut next_nd, &mut out);
+                current_h2 = h2_text;
+                current_h3 = None;
+                continue;
+            }
+            if let Some((h3_text, _)) = parse_atx_heading_slice(line, 0, line.len(), 3) {
+                flush(&mut paragraph_lines, &mut pending, &mut next_nd, &mut out);
+                current_h3 = Some(h3_text);
+                continue;
+            }
+            if line.trim().is_empty() {
+                flush(&mut paragraph_lines, &mut pending, &mut next_nd, &mut out);
+                continue;
+            }
+        }
+
+        let section_name = match &current_h3 {
+            Some(h3) => format!("{current_h2} -> {h3}"),
+            None => current_h2.clone(),
+        };
+        let (markers, visible) = scan_line_needs_decision_markers(line, &mut in_comment);
+        if !visible.trim().is_empty() {
+            paragraph_lines.push(visible);
+        }
+        for span in markers {
+            pending.push((line_idx, span, section_name.clone()));
+        }
+    }
+
+    flush(&mut paragraph_lines, &mut pending, &mut next_nd, &mut out);
+    out
+}
+
+fn extract_open_questions_anchored(
+    prd_id: &str,
+    markdown: &str,
+    resolved_ids: &BTreeSet<String>,
+) -> Vec<AnchoredOpenQuestion> {
+    let line_starts = compute_line_starts(markdown);
+    let headings = extract_root_atx_headings(markdown, &line_starts);
+    let h2_indices: Vec<usize> = headings
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, h)| (h.level == 2).then_some(idx))
+        .collect();
+
+    let mut oq_span: Option<(usize, usize)> = None;
+    for (pos, &heading_idx) in h2_indices.iter().enumerate() {
+        let h2 = &headings[heading_idx];
+        if normalize_section_name(&h2.text) == "open questions" {
+            let body_start = h2.end;
+            let body_end = h2_indices
+                .get(pos + 1)
+                .map_or(markdown.len(), |&next_idx| headings[next_idx].start);
+            oq_span = Some((body_start, body_end));
+            break;
+        }
+    }
+
+    let Some((body_start, body_end)) = oq_span else {
+        return Vec::new();
+    };
+    let start_line = byte_offset_to_line(&line_starts, body_start);
+    let body = strip_html_comments_preserving_lines(&markdown[body_start..body_end]);
+    let raw_bullets: Vec<(usize, String)> = extract_bullets(&body)
+        .into_iter()
+        .filter(|(_, text)| !is_none_placeholder(text))
+        .collect();
+
+    let mut reserved_ids = resolved_ids.clone();
+    for (_, question) in &raw_bullets {
+        if let Some(explicit) = extract_leading_decision_id(question) {
+            reserved_ids.insert(explicit);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut next_auto: usize = 1;
+    for (rel_idx, question) in raw_bullets {
+        let id = if let Some(explicit) = extract_leading_decision_id(&question) {
+            if resolved_ids.contains(&explicit) {
+                continue;
+            }
+            explicit
+        } else {
+            loop {
+                let candidate = format!("OQ{next_auto:03}");
+                next_auto += 1;
+                if !reserved_ids.contains(&candidate) {
+                    reserved_ids.insert(candidate.clone());
+                    break candidate;
+                }
+            }
+        };
+        let line_idx = start_line.saturating_sub(1).saturating_add(rel_idx);
+        let line_no = line_idx + 1;
+        out.push(AnchoredOpenQuestion {
+            item: PrdDecisionItem {
+                id: id.clone(),
+                kind: PrdDecisionKind::OpenQuestion,
+                location: "Open Questions".to_owned(),
+                text: question.clone(),
+                context_paragraph: question,
+                suggested_resolution_field: "Decisions".to_owned(),
+                prd_ref: format!("{prd_id}#{id}"),
+                line: Some(line_no),
+            },
+            line_idx,
+        });
+    }
+
+    out
+}
+
+/// Extract unresolved inline `[NEEDS DECISION]` markers and `## Open Questions` items
+/// from an already-parsed PRD document, excluding decision IDs recorded under `## Decisions`.
+#[must_use]
+pub fn extract_prd_decisions_from_parsed(
+    prd_id: &str,
+    markdown: &str,
+    parsed: &ParsedPrd,
+) -> PrdDecisionsReport {
+    let resolved_ids: BTreeSet<String> = parsed
+        .decisions
+        .iter()
+        .filter_map(|d| extract_leading_decision_id(d))
+        .collect();
+
+    let needs_decisions = extract_needs_decisions_anchored(prd_id, markdown, &resolved_ids);
+    let open_questions = extract_open_questions_anchored(prd_id, markdown, &resolved_ids);
+
+    let mut decisions = Vec::with_capacity(needs_decisions.len() + open_questions.len());
+    let mut counts_by_kind: BTreeMap<String, u64> = BTreeMap::new();
+
+    for nd in needs_decisions {
+        *counts_by_kind
+            .entry(nd.item.kind.as_str().to_owned())
+            .or_insert(0) += 1;
+        decisions.push(nd.item);
+    }
+    for oq in open_questions {
+        *counts_by_kind
+            .entry(oq.item.kind.as_str().to_owned())
+            .or_insert(0) += 1;
+        decisions.push(oq.item);
+    }
+
+    PrdDecisionsReport {
+        decisions,
+        counts_by_kind,
+        parse_warnings: Vec::new(),
+    }
+}
+
+/// Extract open inline `[NEEDS DECISION]` markers and `## Open Questions` items from
+/// raw PRD Markdown. When strict CommonMark parsing fails, returns bounded
+/// `parse_warnings` without panicking.
+#[must_use]
+pub fn extract_prd_decisions(prd_id: &str, markdown: &str) -> PrdDecisionsReport {
+    match parse_prd(markdown) {
+        Ok(parsed) => extract_prd_decisions_from_parsed(prd_id, markdown, &parsed),
+        Err(err) => {
+            let parse_warnings = err
+                .diagnostics
+                .into_iter()
+                .take(10)
+                .map(|diag| format!("line {}: {}", diag.line, diag.message))
+                .collect();
+            PrdDecisionsReport {
+                decisions: Vec::new(),
+                counts_by_kind: BTreeMap::new(),
+                parse_warnings,
+            }
+        }
+    }
+}
+
+fn is_bullet_start(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ")
+}
+
+fn locate_root_h2_line_ranges(lines: &[String]) -> Vec<(String, usize, usize)> {
+    let joined = lines.join("\n");
+    let line_starts = compute_line_starts(&joined);
+    let headings = extract_root_atx_headings(&joined, &line_starts);
+    let h2s: Vec<(String, usize)> = headings
+        .into_iter()
+        .filter(|h| h.level == 2)
+        .map(|h| (normalize_section_name(&h.text), h.line.saturating_sub(1)))
+        .collect();
+
+    let mut ranges = Vec::with_capacity(h2s.len());
+    for (idx, (title, start)) in h2s.iter().enumerate() {
+        let end = h2s.get(idx + 1).map_or(lines.len(), |(_, next_s)| *next_s);
+        ranges.push((title.clone(), *start, end));
+    }
+    ranges
+}
+
+fn append_decision_bullet(lines: &mut Vec<String>, decision_bullet: String) {
+    let sections = locate_root_h2_line_ranges(lines);
+    if let Some((_, dec_start, dec_end)) = sections.iter().find(|(t, _, _)| t == "decisions") {
+        let mut insert_at = *dec_end;
+        while insert_at > dec_start + 1 && lines[insert_at - 1].trim().is_empty() {
+            insert_at -= 1;
+        }
+        if insert_at == dec_start + 1 {
+            lines.insert(insert_at, String::new());
+            insert_at += 1;
+        }
+        lines.insert(insert_at, decision_bullet);
+        if insert_at + 1 < lines.len() && !lines[insert_at + 1].trim().is_empty() {
+            lines.insert(insert_at + 1, String::new());
+        }
+    } else {
+        let insert_at = sections
+            .iter()
+            .find(|(t, _, _)| t == "open questions")
+            .map(|(_, _, end)| *end)
+            .or_else(|| {
+                sections
+                    .iter()
+                    .find(|(t, _, _)| t == "features" || t == "tasks")
+                    .map(|(_, start, _)| *start)
+            })
+            .unwrap_or(lines.len());
+        let mut block = Vec::with_capacity(5);
+        if insert_at > 0 && !lines[insert_at - 1].trim().is_empty() {
+            block.push(String::new());
+        }
+        block.push("## Decisions".to_owned());
+        block.push(String::new());
+        block.push(decision_bullet);
+        if insert_at < lines.len() && !lines[insert_at].trim().is_empty() {
+            block.push(String::new());
+        }
+        lines.splice(insert_at..insert_at, block);
+    }
+}
+
+/// Fence-aware, CommonMark-validated PRD decision resolver:
+///
+/// - Rejects control/bidi characters, literal secrets/credentials, empty/oversized inputs,
+///   re-injected `[NEEDS DECISION` markers, and unknown `decision_id` values fail-closed.
+/// - For `open_question` items (`OQ###` or explicit ID): removes the matched bullet (and any
+///   indented continuation lines) from the top-level `## Open Questions` section and appends
+///   `- {decision_id}: {resolution}` inside the top-level `## Decisions` section (never
+///   matching fenced/quoted/commented headings and never corrupting `## Tasks`).
+/// - For inline `needs_decision` markers (`ND-###`): replaces the exact `[NEEDS DECISION...]`
+///   span inline on its source line AND appends `- {decision_id}: {resolution}` inside
+///   `## Decisions` so remaining marker IDs stay stable across passes.
+/// - Re-parses the resulting Markdown with [`parse_prd`] before returning.
+pub fn apply_prd_decision_resolution(
+    prd_id: &str,
+    markdown: &str,
+    decision_id: &str,
+    resolution: &str,
+) -> Result<PrdDecisionResolution, PrdDecisionError> {
+    validate_decision_input(decision_id, "decision_id")?;
+    validate_decision_input(resolution, "resolution")?;
+
+    let dec_id = decision_id.trim();
+    let res_text = resolution.trim();
+    if dec_id.is_empty() || dec_id.len() > MAX_DECISION_ID_BYTES {
+        return Err(PrdDecisionError::InvalidInput(format!(
+            "decision_id must be between 1 and {MAX_DECISION_ID_BYTES} characters."
+        )));
+    }
+    if res_text.is_empty() || res_text.len() > MAX_DECISION_RESOLUTION_BYTES {
+        return Err(PrdDecisionError::InvalidInput(format!(
+            "resolution must be between 1 and {MAX_DECISION_RESOLUTION_BYTES} characters."
+        )));
+    }
+    if res_text.contains("[NEEDS DECISION") {
+        return Err(PrdDecisionError::InvalidInput(
+            "resolution cannot contain an inline '[NEEDS DECISION' marker.".to_owned(),
+        ));
+    }
+
+    let parsed = parse_prd(markdown)?;
+    let resolved_ids: BTreeSet<String> = parsed
+        .decisions
+        .iter()
+        .filter_map(|d| extract_leading_decision_id(d))
+        .collect();
+
+    let needs_decisions = extract_needs_decisions_anchored(prd_id, markdown, &resolved_ids);
+    let open_questions = extract_open_questions_anchored(prd_id, markdown, &resolved_ids);
+
+    let mut lines: Vec<String> = markdown.lines().map(ToOwned::to_owned).collect();
+
+    if let Some(matched_nd) = needs_decisions.into_iter().find(|d| d.item.id == dec_id) {
+        let Some(orig_line) = lines.get(matched_nd.line_idx).cloned() else {
+            return Err(PrdDecisionError::InvalidInput(format!(
+                "anchored line {} is out of range for decision {}",
+                matched_nd.line_idx + 1,
+                matched_nd.item.id
+            )));
+        };
+        if matched_nd.byte_end > orig_line.len()
+            || !orig_line.is_char_boundary(matched_nd.byte_start)
+            || !orig_line.is_char_boundary(matched_nd.byte_end)
+        {
+            return Err(PrdDecisionError::InvalidInput(format!(
+                "anchored marker span is invalid for decision {}",
+                matched_nd.item.id
+            )));
+        }
+
+        let mut rewritten = String::with_capacity(orig_line.len() + res_text.len());
+        rewritten.push_str(&orig_line[..matched_nd.byte_start]);
+        rewritten.push_str(res_text);
+        rewritten.push_str(&orig_line[matched_nd.byte_end..]);
+        lines[matched_nd.line_idx] = rewritten.clone();
+
+        let decision_bullet = format!("- {}: {res_text}", matched_nd.item.id);
+        append_decision_bullet(&mut lines, decision_bullet);
+
+        let mut updated = lines.join("\n");
+        updated.push('\n');
+        let _ = parse_prd(&updated)?;
+
+        return Ok(PrdDecisionResolution {
+            updated_markdown: updated,
+            decision_id: matched_nd.item.id,
+            decision_kind: PrdDecisionKind::NeedsDecision,
+            prd_ref: matched_nd.item.prd_ref,
+            section: format!("{} -> ## Decisions", matched_nd.section_name),
+            before: orig_line,
+            after: rewritten,
+        });
+    }
+
+    if let Some(matched_oq) = open_questions.into_iter().find(|d| d.item.id == dec_id) {
+        let sections = locate_root_h2_line_ranges(&lines);
+        let Some((_, oq_start, oq_end)) = sections.iter().find(|(t, _, _)| t == "open questions")
+        else {
+            return Err(PrdDecisionError::DecisionNotFound {
+                decision_id: dec_id.to_owned(),
+            });
+        };
+        let rm_start = matched_oq.line_idx;
+        if rm_start <= *oq_start || rm_start >= *oq_end || rm_start >= lines.len() {
+            return Err(PrdDecisionError::DecisionNotFound {
+                decision_id: dec_id.to_owned(),
+            });
+        }
+        let mut rm_end = rm_start + 1;
+        while rm_end < *oq_end {
+            let next_l = &lines[rm_end];
+            if next_l.trim().is_empty()
+                || is_bullet_start(next_l)
+                || parse_fence_open(next_l).is_some()
+                || parse_atx_heading_slice(next_l, 0, next_l.len(), 2).is_some()
+                || parse_atx_heading_slice(next_l, 0, next_l.len(), 3).is_some()
+                || next_l.trim_start().starts_with("<!--")
+            {
+                break;
+            }
+            rm_end += 1;
+        }
+        let before = lines[rm_start..rm_end].join("\n");
+        lines.drain(rm_start..rm_end);
+        if rm_start > 0
+            && rm_start < lines.len()
+            && lines[rm_start - 1].trim().is_empty()
+            && lines[rm_start].trim().is_empty()
+        {
+            lines.remove(rm_start);
+        }
+
+        let decision_bullet = format!("- {}: {res_text}", matched_oq.item.id);
+        append_decision_bullet(&mut lines, decision_bullet.clone());
+
+        let mut updated = lines.join("\n");
+        updated.push('\n');
+        let _ = parse_prd(&updated)?;
+
+        return Ok(PrdDecisionResolution {
+            updated_markdown: updated,
+            decision_id: matched_oq.item.id,
+            decision_kind: PrdDecisionKind::OpenQuestion,
+            prd_ref: matched_oq.item.prd_ref,
+            section: "## Open Questions -> ## Decisions".to_owned(),
+            before,
+            after: decision_bullet,
+        });
+    }
+
+    Err(PrdDecisionError::DecisionNotFound {
+        decision_id: dec_id.to_owned(),
+    })
 }

@@ -113,7 +113,7 @@ pub enum Commands {
     Init(InitArgs),
     /// Show project status summary and canonical managed PRD paths.
     Status,
-    /// Manage PRDs (`create`, `parse`, `assess`, `show`, `list`, `review`, `approve-bulk`, `supersede`).
+    /// Manage PRDs (`create`, `parse`, `assess`, `find-decisions`, `resolve-decision`, `show`, `list`, `review`, `approve-bulk`, `supersede`).
     Prd(PrdArgs),
     /// Draft tasks from a managed PRD Markdown document with cycle-free dependency validation.
     Plan(PlanArgs),
