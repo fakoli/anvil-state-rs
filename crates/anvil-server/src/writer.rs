@@ -1146,11 +1146,16 @@ fn exec_confirm_task_action(
                     "Closing a task requires a non-empty reason.",
                 ));
             };
-            let annotated = match (resolution, duplicate_of.as_deref()) {
-                (Some(CloseResolution::Duplicate), Some(dup)) => {
-                    format!("[duplicate:{dup}] {close_reason}")
-                }
-                (Some(res), _) => format!("[{res:?}] {close_reason}"),
+            let res_tag = resolution.map(|res| match res {
+                CloseResolution::Duplicate => "duplicate",
+                CloseResolution::Cancelled => "cancelled",
+                CloseResolution::WontDo => "wont_do",
+                CloseResolution::Obsolete => "obsolete",
+                CloseResolution::CannotReproduce => "cannot_reproduce",
+            });
+            let annotated = match (res_tag, duplicate_of.as_deref()) {
+                (Some("duplicate"), Some(dup)) => format!("[duplicate:{dup}] {close_reason}"),
+                (Some(tag), _) => format!("[{tag}] {close_reason}"),
                 (None, _) => close_reason,
             };
             store
