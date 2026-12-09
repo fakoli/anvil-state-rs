@@ -1,8 +1,40 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const NOFOLLOW_FLAG = fs.constants.O_NOFOLLOW ?? 0;
+const NONBLOCK_FLAG = fs.constants.O_NONBLOCK ?? 0;
+
+function isWithinDir(baseDir, candidatePath) {
+  const rel = path.relative(baseDir, candidatePath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function resolveAncestorWalkRoot(baseDir, parentDir) {
+  const resolvedBase = path.resolve(baseDir);
+  if (isWithinDir(resolvedBase, parentDir)) {
+    return resolvedBase;
+  }
+
+  const tmpCandidates = [path.resolve(os.tmpdir())];
+  try {
+    const realTmp = fs.realpathSync(tmpCandidates[0]);
+    if (realTmp !== tmpCandidates[0]) {
+      tmpCandidates.push(realTmp);
+    }
+  } catch {
+    // Fall back to resolved os.tmpdir() if realpath fails.
+  }
+
+  for (const tmpRoot of tmpCandidates) {
+    if (isWithinDir(tmpRoot, parentDir)) {
+      return tmpRoot;
+    }
+  }
+
+  return path.parse(parentDir).root;
+}
 
 export function assertRegularNonSymlink(filePath, { allowMissing = false } = {}) {
   let stat;
@@ -25,32 +57,11 @@ export function assertNoSymlinkParentChain(
   targetPath,
   { allowMissingParent = false } = {},
 ) {
-  const parentDir = path.dirname(targetPath);
-  const rel = path.relative(baseDir, parentDir);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
-    let cursor = parentDir;
-    while (true) {
-      try {
-        const st = fs.lstatSync(cursor);
-        if (st.isSymbolicLink() || !st.isDirectory()) {
-          throw new Error(`Refusing symlink or non-directory parent: ${cursor}`);
-        }
-        return;
-      } catch (err) {
-        if (allowMissingParent && err && err.code === "ENOENT") {
-          const next = path.dirname(cursor);
-          if (next === cursor) {
-            return;
-          }
-          cursor = next;
-          continue;
-        }
-        throw err;
-      }
-    }
-  }
+  const parentDir = path.resolve(path.dirname(targetPath));
+  const walkRoot = resolveAncestorWalkRoot(baseDir, parentDir);
+  const rel = path.relative(walkRoot, parentDir);
 
-  let cursor = baseDir;
+  let cursor = walkRoot;
   for (const segment of rel.split(path.sep).filter(Boolean)) {
     cursor = path.join(cursor, segment);
     try {
@@ -71,7 +82,7 @@ export function readBoundedBufferNoFollow(filePath, maxBytes) {
   assertRegularNonSymlink(filePath);
   let fd;
   try {
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | NOFOLLOW_FLAG);
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | NOFOLLOW_FLAG | NONBLOCK_FLAG);
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) {
       throw new Error(`Refusing non-regular file: ${filePath}`);

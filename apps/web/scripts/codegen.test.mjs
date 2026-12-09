@@ -76,21 +76,34 @@ test("codegen scripts detect missing/stale outputs and refuse symlink targets fa
       assert.equal(fs.readFileSync(targetPath, "utf8"), "sentinel");
       assert.notEqual(runNodeScript(scriptPath, ["--check", "--out", linkPath]).status, 0);
 
-      // Symlink parent directory (direct and nested) refused for write and --check
+      // Symlink parent directory (direct, missing subdir, and already-existing subdir) refused for write and --check
       const realDir = path.join(tmpDir, `${filename}.dir`);
+      const existingSubDir = path.join(realDir, "existing-sub");
+      const existingSubRealFile = path.join(existingSubDir, filename);
       const linkDir = path.join(tmpDir, `${filename}.dirlink`);
-      fs.mkdirSync(realDir, { recursive: true });
+      fs.mkdirSync(existingSubDir, { recursive: true });
+      fs.writeFileSync(existingSubRealFile, "existing-sentinel", "utf8");
       fs.symlinkSync(realDir, linkDir);
       assert.notEqual(
         runNodeScript(scriptPath, ["--out", path.join(linkDir, filename)]).status,
         0,
       );
       assert.notEqual(
-        runNodeScript(scriptPath, ["--out", path.join(linkDir, "sub", filename)]).status,
+        runNodeScript(scriptPath, ["--out", path.join(linkDir, "missing-sub", filename)]).status,
         0,
       );
       assert.notEqual(
+        runNodeScript(scriptPath, ["--out", path.join(linkDir, "existing-sub", filename)]).status,
+        0,
+      );
+      assert.equal(fs.readFileSync(existingSubRealFile, "utf8"), "existing-sentinel");
+      assert.notEqual(
         runNodeScript(scriptPath, ["--check", "--out", path.join(linkDir, filename)]).status,
+        0,
+      );
+      assert.notEqual(
+        runNodeScript(scriptPath, ["--check", "--out", path.join(linkDir, "existing-sub", filename)])
+          .status,
         0,
       );
 
