@@ -1014,9 +1014,20 @@ pub fn handle_claim(
     let max_claim_age_secs = args.max_age_secs.unwrap_or(default_max_age);
     validate_lease_window(lease_ttl_secs, max_claim_age_secs)?;
 
+    // Validate & normalize harness/session/session_tag identity BEFORE creating any Git
+    // worktree or branch so invalid identity inputs can never leak a newly created worktree.
+    let mut identity = build_claim_identity(
+        &ws.working_dir,
+        args.harness.as_deref(),
+        args.session_id.as_deref(),
+        global.session_tag.as_deref(),
+        args.worktree_kind.map(WorktreeKind::from),
+    )?;
+
     let git_config = GitCommandConfig::default();
     let skip_git = should_skip_git_for_known_store_rejection(&store, &task, &claim_id, now)?;
     let explicit_worktree_requested = args.worktree || args.worktree_path.is_some();
+    let explicit_git_required = explicit_worktree_requested || args.base_ref.is_some();
 
     let git_outcome = if skip_git {
         ClaimGitOutcome {
@@ -1042,17 +1053,11 @@ pub fn handle_claim(
         prepare_claim_git_isolation(&task, &args, ws, now, &git_config)?
     };
 
-    let explicit_or_detected_kind = args
-        .worktree_kind
-        .map(WorktreeKind::from)
-        .or(git_outcome.worktree_kind_hint);
-    let identity = build_claim_identity(
-        &ws.working_dir,
-        args.harness.as_deref(),
-        args.session_id.as_deref(),
-        global.session_tag.as_deref(),
-        explicit_or_detected_kind,
-    )?;
+    if args.worktree_kind.is_none()
+        && let Some(kind) = git_outcome.worktree_kind_hint
+    {
+        identity.worktree_kind = Some(kind);
+    }
 
     let ev = match store.claim_task(ClaimTaskInput {
         task_id: task_id.clone(),
@@ -1066,9 +1071,7 @@ pub fn handle_claim(
         Ok(ev) => {
             // Guard against a rare TOCTOU race where a transient conflict cleared between
             // preflight and `store.claim_task`, bypassing git isolation / dirty-tree checks.
-            if skip_git
-                && (explicit_worktree_requested || GitRepo::discover(&ws.working_dir).is_ok())
-            {
+            if skip_git && (explicit_git_required || GitRepo::discover(&ws.working_dir).is_ok()) {
                 if let Err(rb_err) = store.release_claim(
                     &claim_id,
                     "rolled back claim acquired after transient conflict cleared before git isolation",

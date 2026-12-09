@@ -976,3 +976,129 @@ fn worktree_cli_tdd_custom_path_base_ref_sibling_from_anvil_wt_contradiction_and
     assert_eq!(sib_j["data"]["auto_enabled_worktree"], true);
     assert_eq!(sib_j["data"]["worktree_kind"], "anvil_managed");
 }
+
+#[test]
+fn worktree_cli_tdd_invalid_identity_fails_before_git_mutation_without_leaking_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("identity-guard-repo");
+    fs::create_dir_all(&home).unwrap();
+    let _base = init_git_repo(&repo);
+    bootstrap_ready_tasks(
+        &repo,
+        &home,
+        &[("T001", "Identity Guard Task", "src/alpha.rs")],
+    );
+
+    let oversized = "x".repeat(300);
+    let bad_cases = [
+        (
+            "control char in --session-id",
+            vec![],
+            vec![
+                "--json",
+                "--actor",
+                "id-worker",
+                "claim",
+                "T001",
+                "--worktree",
+                "--session-id",
+                "bad\nsession",
+            ],
+        ),
+        (
+            "control char in --session-tag",
+            vec![],
+            vec![
+                "--json",
+                "--actor",
+                "id-worker",
+                "--session-tag",
+                "bad\rtag",
+                "claim",
+                "T001",
+                "--worktree",
+            ],
+        ),
+        (
+            "oversized --harness",
+            vec![],
+            vec![
+                "--json",
+                "--actor",
+                "id-worker",
+                "claim",
+                "T001",
+                "--worktree",
+                "--harness",
+                oversized.as_str(),
+            ],
+        ),
+        (
+            "control char in ambient ANVIL_SESSION_ID",
+            vec![("ANVIL_SESSION_ID", "ambient\x07bad")],
+            vec![
+                "--json",
+                "--actor",
+                "id-worker",
+                "claim",
+                "T001",
+                "--worktree",
+            ],
+        ),
+    ];
+
+    for (label, env_vars, args) in bad_cases {
+        let (ok, resp, _, _) = run_cli(&repo, &home, &env_vars, &args);
+        assert!(!ok, "invalid identity ({label}) must fail closed: {resp}");
+        assert_eq!(resp["ok"], false, "expected ok=false for {label}: {resp}");
+        assert!(
+            !repo.join(".worktrees/wt-t001").exists(),
+            "invalid identity ({label}) must NOT create or leak .worktrees/wt-t001"
+        );
+        let git_repo = GitRepo::discover(&repo).unwrap();
+        assert!(
+            git_repo.list_linked_worktrees().unwrap().is_empty(),
+            "invalid identity ({label}) must leave zero linked worktrees"
+        );
+        assert!(
+            git_cmd(&repo, &["branch", "--list", "agent/*"]).is_empty(),
+            "invalid identity ({label}) must leave zero agent/* branches"
+        );
+    }
+
+    // Confirm T001 stayed `ready` and a subsequent valid `--worktree` claim succeeds cleanly!
+    let (ok_show, show_j, _, _) = run_cli(&repo, &home, &[], &["--json", "show", "T001"]);
+    assert!(ok_show);
+    assert_eq!(show_j["data"]["status"], "ready");
+    assert!(show_j["data"]["active_claim_id"].is_null());
+
+    let (ok_retry, retry_j, _, err_retry) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "--actor",
+            "id-worker",
+            "--session-tag",
+            "lane-clean",
+            "claim",
+            "T001",
+            "--worktree",
+            "--harness",
+            "codex",
+            "--session-id",
+            "sess-clean-01",
+        ],
+    );
+    assert!(
+        ok_retry,
+        "valid --worktree retry after rejected invalid identity must succeed: {retry_j} / {err_retry}"
+    );
+    assert_eq!(retry_j["data"]["worktree_created"], true);
+    assert_eq!(retry_j["data"]["claim"]["worktree_kind"], "anvil_managed");
+    assert_eq!(retry_j["data"]["claim"]["harness_name"], "codex");
+    assert_eq!(retry_j["data"]["claim"]["session_id"], "sess-clean-01");
+    assert_eq!(retry_j["data"]["claim"]["session_tag"], "lane-clean");
+}
