@@ -5,9 +5,10 @@
 //! (`.github/workflows/ci.yml`), and cross-OS release workflow security &
 //! signing readiness hooks (`.github/workflows/release.yml`) for `T018.1`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde_json::Value;
 
@@ -847,5 +848,166 @@ fn workspace_lockfile_and_packaging_files_are_public_safe_and_policy_clean() {
                 "{rel} contains forbidden private/secret marker {marker:?}"
             );
         }
+    }
+}
+
+fn run_cargo_tree(root: &Path, args: &[&str]) -> String {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let output = Command::new(cargo)
+        .current_dir(root)
+        .env("CARGO_TERM_COLOR", "never")
+        .args(["tree", "--locked", "--offline", "--color=never"])
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run cargo tree {args:?}: {e}"));
+    assert!(
+        output.status.success(),
+        "cargo tree {args:?} failed (status={:?})\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn packaging_tdd_workspace_policy_guards_serde_json_cli_isolation_yaml_and_msrv() {
+    let root = repo_root();
+
+    // 1. Live `cargo tree` guard: `serde_json/preserve_order` must never be active in workspace.
+    let serde_tree = run_cargo_tree(
+        &root,
+        &[
+            "--workspace",
+            "-e",
+            "features",
+            "-i",
+            "serde_json",
+            "--prefix",
+            "none",
+        ],
+    );
+    assert!(
+        !serde_tree
+            .lines()
+            .any(|line| line.trim() == r#"serde_json feature "preserve_order""#),
+        "serde_json/preserve_order MUST NOT be activated in the workspace:\n{serde_tree}"
+    );
+
+    // 2. Live `cargo tree` guard: core `anvil-cli` must exclude `reqwest`, `oauth2`, `anvil-sync`, `anvil-llm`.
+    let cli_tree = run_cargo_tree(
+        &root,
+        &["-p", "anvil-cli", "--prefix", "none", "--format", "{p}"],
+    );
+    let cli_crates: BTreeSet<&str> = cli_tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    for forbidden in ["reqwest", "oauth2", "anvil-sync", "anvil-llm"] {
+        assert!(
+            !cli_crates.contains(forbidden),
+            "anvil-cli dependency graph MUST NOT contain {forbidden} (A002/A006):\n{cli_tree}"
+        );
+    }
+
+    // 3. Live `cargo tree` guard: entire workspace must contain zero banned/unsound YAML crates.
+    let ws_tree = run_cargo_tree(
+        &root,
+        &["--workspace", "--prefix", "none", "--format", "{p}"],
+    );
+    let ws_crates: BTreeSet<&str> = ws_tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    for banned in BANNED_YAML_CRATES {
+        assert!(
+            !ws_crates.contains(*banned),
+            "workspace dependency graph MUST NOT contain banned YAML crate {banned}"
+        );
+    }
+
+    // 4. Workspace lints, edition 2024, resolver 3, and A002 MSRV parity (`rust-version = "1.95"`).
+    let root_toml = parse_toml_sections(
+        &fs::read_to_string(root.join("Cargo.toml")).expect("root Cargo.toml must exist"),
+    );
+    let ws = root_toml.get("workspace").expect("[workspace] must exist");
+    assert_eq!(
+        unquote_toml_string(ws.get("resolver").expect("resolver must be set")),
+        "3"
+    );
+    let ws_pkg = root_toml
+        .get("workspace.package")
+        .expect("[workspace.package] must exist");
+    assert_eq!(
+        unquote_toml_string(ws_pkg.get("edition").expect("edition must be set")),
+        "2024"
+    );
+    let rust_lints = root_toml
+        .get("workspace.lints.rust")
+        .expect("[workspace.lints.rust] must exist");
+    assert_eq!(
+        unquote_toml_string(
+            rust_lints
+                .get("unsafe_code")
+                .expect("unsafe_code lint must be set")
+        ),
+        "forbid"
+    );
+    let clippy_lints = root_toml
+        .get("workspace.lints.clippy")
+        .expect("[workspace.lints.clippy] must exist");
+    for denied in [
+        "unwrap_used",
+        "expect_used",
+        "panic",
+        "todo",
+        "unimplemented",
+        "dbg_macro",
+    ] {
+        assert_eq!(
+            unquote_toml_string(
+                clippy_lints
+                    .get(denied)
+                    .unwrap_or_else(|| panic!("clippy lint {denied} must be configured"))
+            ),
+            "deny",
+            "clippy lint {denied} must remain denied"
+        );
+    }
+
+    for crate_manifest in [
+        "crates/anvil-cli/Cargo.toml",
+        "crates/anvil-git/Cargo.toml",
+        "crates/anvil-server/Cargo.toml",
+    ] {
+        let parsed = parse_toml_sections(
+            &fs::read_to_string(root.join(crate_manifest))
+                .unwrap_or_else(|e| panic!("missing {crate_manifest}: {e}")),
+        );
+        let pkg = parsed
+            .get("package")
+            .unwrap_or_else(|| panic!("{crate_manifest} must define [package]"));
+        assert_eq!(
+            unquote_toml_string(
+                pkg.get("rust-version")
+                    .unwrap_or_else(|| panic!("{crate_manifest} must declare rust-version (A002)"))
+            ),
+            "1.95",
+            "{crate_manifest} must declare rust-version = \"1.95\" per A002"
+        );
+    }
+
+    let cli_manifest = parse_toml_sections(
+        &fs::read_to_string(root.join("crates/anvil-cli/Cargo.toml"))
+            .expect("crates/anvil-cli/Cargo.toml must exist"),
+    );
+    let cli_deps = cli_manifest
+        .get("dependencies")
+        .expect("crates/anvil-cli/Cargo.toml must define [dependencies]");
+    for forbidden in ["reqwest", "oauth2", "anvil-sync", "anvil-llm"] {
+        assert!(
+            !cli_deps.contains_key(forbidden),
+            "crates/anvil-cli/Cargo.toml must not directly depend on {forbidden}"
+        );
     }
 }
