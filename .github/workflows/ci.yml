@@ -118,6 +118,9 @@ jobs:
 
       - name: Verify release SLOs (<10ms cold start, <20ms MCP p95, <50ms 1k snapshot, <1s 1k plan)
         shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           set -euo pipefail
           cargo test --locked --release -p anvil-cli -p anvil-server \

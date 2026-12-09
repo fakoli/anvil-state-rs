@@ -522,4 +522,235 @@ describe("App shell", () => {
     });
     expect(screen.queryByText("Detail T002")).toBeNull();
   });
+
+  it("selects opened workspace and shows banner even when concurrent SSE catalogChanged arrives mid-open or mid-close", async () => {
+    const betaRepo = {
+      id: REPO_ID,
+      label: "Beta Service",
+      project_id: "beta-service",
+      expected_schema_version: 28,
+      native_writer: true,
+      writable: true,
+      source: "config",
+      removable: false,
+    };
+    const deltaRepo = {
+      id: REPO_B_ID,
+      label: "Delta Openable",
+      project_id: "delta-openable",
+      expected_schema_version: 28,
+      native_writer: true,
+      writable: true,
+      source: "web_ui",
+      removable: true,
+    };
+
+    let phase: "initial" | "opening" | "closing" = "initial";
+    let openCatalogCalls = 0;
+    let closeCatalogCalls = 0;
+    let resolveDelayedOpenCatalog: ((res: Response) => void) | null = null;
+    let resolveDelayedCloseCatalog: ((res: Response) => void) | null = null;
+
+    const makeCatalogPayload = (repos: Array<typeof betaRepo>) => ({
+      api_version: "2.0",
+      machine: { id: "local-box", kind: "local", label: "dev-box" },
+      repositories: repos,
+      workflow: { enabled: true, actor: "operator", reason: null },
+      csrf_token: "tok-race",
+    });
+
+    const makeSnapshotPayload = (repo: typeof betaRepo, taskId: string, taskTitle: string) => ({
+      api_version: "2.0",
+      observed_at: "2026-12-09T07:40:00Z",
+      machine: { id: "local-box", kind: "local", label: "dev-box" },
+      repository: repo,
+      snapshot: {
+        payload: {
+          prds: [{ ref: { prd_id: "default" }, title: `${repo.label} PRD`, status: "approved" }],
+          features: [],
+          tasks: [
+            {
+              ref: { prd_id: "default", task_id: taskId },
+              local_id: taskId,
+              prd_ref: { prd_id: "default" },
+              title: taskTitle,
+              status: "ready",
+              priority: "high",
+              dependency_refs: [],
+              acceptance_criteria: ["Clean race handling"],
+            },
+          ],
+        },
+      },
+      task_revisions: { [`default:${taskId}`]: 1 },
+      task_editability: {},
+      workflow: { enabled: true, versions: {}, actions: {} },
+    });
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url.endsWith("/api/v2/catalog")) {
+        if (phase === "initial") {
+          return jsonResponse(makeCatalogPayload([betaRepo]));
+        }
+        if (phase === "opening") {
+          openCatalogCalls += 1;
+          if (openCatalogCalls === 1) {
+            return new Promise<Response>((resolve) => {
+              resolveDelayedOpenCatalog = resolve;
+            });
+          }
+          return jsonResponse(makeCatalogPayload([betaRepo, deltaRepo]));
+        }
+        closeCatalogCalls += 1;
+        if (closeCatalogCalls === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveDelayedCloseCatalog = resolve;
+          });
+        }
+        return jsonResponse(makeCatalogPayload([betaRepo]));
+      }
+
+      if (url.includes("/api/v2/filesystem/browse")) {
+        return jsonResponse({
+          api_version: "2.0",
+          current_path: "/workspaces",
+          parent_path: "/",
+          roots: [],
+          entries: [],
+        });
+      }
+
+      if (url.endsWith("/api/v2/repositories/open") && method === "POST") {
+        phase = "opening";
+        return jsonResponse({
+          api_version: "2.0",
+          action: "opened",
+          repository: deltaRepo,
+        });
+      }
+
+      if (url.endsWith(`/api/v2/repositories/${REPO_B_ID}/close`) && method === "POST") {
+        phase = "closing";
+        return jsonResponse({
+          api_version: "2.0",
+          closed: true,
+          repository_id: REPO_B_ID,
+        });
+      }
+
+      if (url.endsWith("/api/v2/inbox")) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-09T07:40:00Z",
+          summary: {
+            repositories_total: phase === "opening" ? 2 : 1,
+            repositories_ok: phase === "opening" ? 2 : 1,
+            repositories_failed: 0,
+            needs_review_count: 0,
+            decision_count: 0,
+          },
+          tasks: [],
+          decisions: [],
+          repository_errors: [],
+        });
+      }
+
+      if (url.includes(`/api/v2/repositories/${REPO_ID}/snapshot`)) {
+        return jsonResponse(makeSnapshotPayload(betaRepo, "TB1", "Implement health check handler"));
+      }
+      if (url.includes(`/api/v2/repositories/${REPO_B_ID}/snapshot`)) {
+        return jsonResponse(makeSnapshotPayload(deltaRepo, "TD1", "Implement delta sync handler"));
+      }
+      return jsonResponse({});
+    });
+
+    let capturedSource: ControlledEventSource | null = null;
+    const client = new AnvilApiClient({ fetchImpl: fetchMock });
+    render(
+      <App
+        client={client}
+        createEventSource={() => {
+          capturedSource = new ControlledEventSource();
+          return capturedSource;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Implement health check handler")).toBeTruthy();
+    });
+
+    // Open Delta Openable via modal while handleRepositoryOpened's getCatalog() stays delayed.
+    fireEvent.click(screen.getByRole("button", { name: "Open repository directory" }));
+    const pathInput = await screen.findByLabelText("Workspace path");
+    fireEvent.change(pathInput, { target: { value: "/workspaces/delta-openable" } });
+    fireEvent.click(screen.getByRole("button", { name: "Open Path" }));
+
+    await waitFor(() => {
+      expect(resolveDelayedOpenCatalog).not.toBeNull();
+    });
+
+    // Concurrent SSE catalogChanged arrives mid-open and its getCatalog() resolves FIRST.
+    act(() => {
+      capturedSource?.emitOpen();
+      capturedSource?.emitFrontier({
+        api_version: "2.0",
+        observed_at: "2026-12-09T07:40:01Z",
+        repositories: [
+          { repository_id: REPO_ID, available: true, event_count: 1, frontier_sha256: "a".repeat(64) },
+          { repository_id: REPO_B_ID, available: true, event_count: 1, frontier_sha256: "b".repeat(64) },
+        ],
+      });
+    });
+
+    // Even before the delayed open getCatalog() settles, SSE must prefer the pending opened repo.
+    await waitFor(() => {
+      const selector = screen.getByLabelText("Select repository") as HTMLSelectElement;
+      expect(selector.value).toBe(REPO_B_ID);
+      expect(screen.getByText("Implement delta sync handler")).toBeTruthy();
+    });
+
+    // Delayed getCatalog() from handleRepositoryOpened now settles with a stale seq;
+    // Delta Openable must remain selected and the Opened banner must still appear.
+    await act(async () => {
+      resolveDelayedOpenCatalog?.(jsonResponse(makeCatalogPayload([betaRepo, deltaRepo])));
+    });
+    await waitFor(() => {
+      const selector = screen.getByLabelText("Select repository") as HTMLSelectElement;
+      expect(selector.value).toBe(REPO_B_ID);
+      expect(screen.getByText('Opened workspace "Delta Openable".')).toBeTruthy();
+      expect(screen.getByText("Implement delta sync handler")).toBeTruthy();
+    });
+
+    // Now trigger Close while handleCloseRepository's getCatalog() is delayed and SSE beats it.
+    fireEvent.click(screen.getByRole("button", { name: "Close Delta Openable" }));
+    await waitFor(() => {
+      expect(resolveDelayedCloseCatalog).not.toBeNull();
+    });
+
+    act(() => {
+      capturedSource?.emitFrontier({
+        api_version: "2.0",
+        observed_at: "2026-12-09T07:40:02Z",
+        repositories: [
+          { repository_id: REPO_ID, available: true, event_count: 1, frontier_sha256: "a".repeat(64) },
+        ],
+      });
+    });
+
+    await act(async () => {
+      resolveDelayedCloseCatalog?.(jsonResponse(makeCatalogPayload([betaRepo])));
+    });
+
+    await waitFor(() => {
+      const selector = screen.getByLabelText("Select repository") as HTMLSelectElement;
+      expect(selector.value).toBe(REPO_ID);
+      expect(screen.queryByRole("option", { name: "Delta Openable" })).toBeNull();
+      expect(screen.getByText('Closed workspace "Delta Openable" (files kept on disk).')).toBeTruthy();
+      expect(screen.getByText("Implement health check handler")).toBeTruthy();
+    });
+  });
 });
