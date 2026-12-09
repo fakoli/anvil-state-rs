@@ -2996,3 +2996,700 @@ fn cli_security_hardening_deep_error_redaction_and_symlink_config_guards() {
         assert_eq!(dir_json["error"]["code"], "config_error");
     }
 }
+
+#[test]
+fn cli_tdd_prd_decisions_find_and_resolve_end_to_end_multi_prd_and_inline_markers() {
+    let temp = tempfile::tempdir().unwrap();
+    let home_dir = temp.path().join("home");
+    let repo_dir = temp.path().join("demo-repo");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let home = home_dir.to_str().unwrap();
+    let repo_s = repo_dir.to_str().unwrap();
+
+    let (ok_init, init_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "init",
+            "--name",
+            "Decisions Demo",
+        ],
+    );
+    assert!(ok_init, "init failed: {init_json}");
+
+    let default_prd = r#"# Project: Default PRD
+
+## Summary
+
+Default PRD verifying open question resolution.
+
+## Goals
+
+- Keep tasks intact when resolving decisions.
+
+## Requirements
+
+- R001: Validate audit retention configuration.
+
+## Open Questions
+
+- Should audit retention default to 30 days or 90 days?
+
+## Features
+
+### F001: Audit Config
+
+Audit retention controls.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Enforce retention window
+
+**Feature:** F001
+**Priority:** high
+**Type:** feature
+**Likely files:** src/audit.rs
+
+Enforce configured retention window.
+
+**Acceptance criteria:**
+
+- Retention defaults cleanly.
+
+**Verification:**
+
+- `cargo test -p anvil-cli cli_tdd`
+"#;
+
+    let feature_prd = r#"# Project: Feature Decisions PRD
+
+## Summary
+
+Feature PRD with inline markers and open questions, plus a fenced fake Decisions block.
+
+```markdown
+## Decisions
+
+- FAKE001: Fenced heading must be ignored
+```
+
+## Goals
+
+- Serialize envelopes using [NEEDS DECISION: JSON or CBOR?].
+
+## Requirements
+
+- R001: Wire CLI find-decisions and resolve-decision cleanly.
+
+## Open Questions
+
+- Should default lease TTL remain 60 minutes?
+- Should SSE keepalive default to 15 seconds?
+
+## Features
+
+### F001: Decisions CLI
+
+Expose offline decision inspection and resolution.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Keep task verification exact
+
+**Feature:** F001
+**Priority:** high
+**Type:** feature
+**Likely files:** crates/anvil-cli/src/commands/prd.rs
+
+Ensure task block survives decision edits untouched.
+
+**Acceptance criteria:**
+
+- Verification command stays exact.
+
+**Verification:**
+
+- `cargo test -p anvil-cli cli_tdd`
+"#;
+
+    let default_src = temp.path().join("default.md");
+    let feature_src = temp.path().join("feature.md");
+    fs::write(&default_src, default_prd).unwrap();
+    fs::write(&feature_src, feature_prd).unwrap();
+
+    let (ok_p1, p1_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "prd",
+            "parse",
+            "--file",
+            default_src.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_p1, "default prd parse failed: {p1_json}");
+
+    let (ok_p2, p2_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "prd",
+            "parse",
+            "--prd",
+            "feature-decisions",
+            "--file",
+            feature_src.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_p2, "feature prd parse failed: {p2_json}");
+
+    // 1. `anvil-rs describe --json` automatically exposes both new PRD commands.
+    let (ok_desc, desc_json, _, _) =
+        run_cli_with_env(None, &[("HOME", home)], &["describe", "--json"]);
+    assert!(ok_desc, "describe failed: {desc_json}");
+    let cmd_paths: Vec<&str> = desc_json["data"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["path"].as_str())
+        .collect();
+    assert!(
+        cmd_paths.contains(&"prd find-decisions"),
+        "missing prd find-decisions in describe"
+    );
+    assert!(
+        cmd_paths.contains(&"prd resolve-decision"),
+        "missing prd resolve-decision in describe"
+    );
+
+    // 2. `prd find-decisions --prd feature-decisions --json` finds inline marker + both open questions.
+    let (ok_find, find_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "find-decisions",
+            "--prd",
+            "feature-decisions",
+            "--json",
+        ],
+    );
+    assert!(ok_find, "find-decisions failed: {find_json}");
+    assert_eq!(find_json["ok"], true);
+    assert_eq!(find_json["data"]["prd_id"], "PRD-feature-decisions");
+    assert_eq!(find_json["data"]["count"], 3);
+    assert_eq!(find_json["data"]["decision_count"], 3);
+    assert_eq!(find_json["data"]["counts_by_kind"]["needs_decision"], 1);
+    assert_eq!(find_json["data"]["counts_by_kind"]["open_question"], 2);
+    let ids: Vec<&str> = find_json["data"]["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["ND-001", "OQ001", "OQ002"]);
+
+    // 3. Resolve OQ001 on feature PRD -> updates ## Decisions, preserves ## Tasks, clears OQ001, keeps OQ002/ND-001 stable.
+    let (ok_res1, res1_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "resolve-decision",
+            "OQ001",
+            "--resolution",
+            "Keep 60-minute default lease TTL.",
+            "--prd",
+            "feature-decisions",
+            "--json",
+        ],
+    );
+    assert!(ok_res1, "resolve-decision OQ001 failed: {res1_json}");
+    assert_eq!(res1_json["ok"], true);
+    assert_eq!(res1_json["data"]["decision_id"], "OQ001");
+    assert_eq!(res1_json["data"]["decision_kind"], "open_question");
+    assert_eq!(res1_json["data"]["outcome"], "revised");
+    assert_eq!(res1_json["data"]["revision"], 2);
+    assert_eq!(res1_json["data"]["remaining_decision_count"], 2);
+
+    let managed_feature = Path::new(res1_json["data"]["managed_prd_path"].as_str().unwrap());
+    let updated_md = fs::read_to_string(managed_feature).unwrap();
+    let reparsed = anvil_core::parse_prd(&updated_md).expect("reparse updated feature PRD");
+    assert_eq!(reparsed.tasks.len(), 1);
+    assert_eq!(
+        reparsed.tasks[0].verification_commands,
+        vec!["cargo test -p anvil-cli cli_tdd".to_owned()]
+    );
+    assert!(
+        reparsed
+            .decisions
+            .iter()
+            .any(|d| d == "OQ001: Keep 60-minute default lease TTL.")
+    );
+
+    // Subsequent find-decisions clears OQ001 while preserving ND-001 and OQ002!
+    let (ok_find2, find2_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "find-decisions",
+            "--prd",
+            "feature-decisions",
+            "--json",
+        ],
+    );
+    assert!(ok_find2, "find-decisions after OQ001 failed: {find2_json}");
+    let ids2: Vec<&str> = find2_json["data"]["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    assert_eq!(ids2, vec!["ND-001", "OQ002"]);
+
+    // 4. Resolve inline marker ND-001 -> rewrites marker inline, records in ## Decisions, leaves OQ002.
+    let (ok_res2, res2_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "resolve-decision",
+            "ND-001",
+            "--resolution",
+            "canonical UTF-8 JSON",
+            "--prd",
+            "feature-decisions",
+            "--json",
+        ],
+    );
+    assert!(ok_res2, "resolve-decision ND-001 failed: {res2_json}");
+    assert_eq!(res2_json["data"]["decision_kind"], "needs_decision");
+    assert_eq!(res2_json["data"]["remaining_decision_count"], 1);
+
+    let (ok_find3, find3_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "find-decisions",
+            "--prd",
+            "feature-decisions",
+            "--json",
+        ],
+    );
+    assert!(ok_find3);
+    let ids3: Vec<&str> = find3_json["data"]["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    assert_eq!(ids3, vec!["OQ002"]);
+
+    // 5. Default PRD remained strictly isolated; resolve OQ001 on default PRD cleanly.
+    let (ok_def_find, def_find_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "prd", "find-decisions", "--json"],
+    );
+    assert!(
+        ok_def_find,
+        "default find-decisions failed: {def_find_json}"
+    );
+    assert_eq!(def_find_json["data"]["prd_id"], "PRD-default");
+    assert_eq!(def_find_json["data"]["count"], 1);
+    assert_eq!(def_find_json["data"]["decisions"][0]["id"], "OQ001");
+
+    let (ok_def_res, def_res_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "resolve-decision",
+            "OQ001",
+            "--resolution",
+            "Default audit retention is 30 days.",
+            "--json",
+        ],
+    );
+    assert!(
+        ok_def_res,
+        "default resolve-decision failed: {def_res_json}"
+    );
+    assert_eq!(def_res_json["data"]["remaining_decision_count"], 0);
+
+    let (ok_def_after, def_after_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "prd", "find-decisions", "--json"],
+    );
+    assert!(ok_def_after);
+    assert_eq!(def_after_json["data"]["count"], 0);
+}
+
+#[test]
+fn cli_tdd_prd_decisions_fail_closed_on_unknown_id_control_chars_secrets_missing_prd_and_symlinks()
+{
+    let temp = tempfile::tempdir().unwrap();
+    let home_dir = temp.path().join("home");
+    let repo_dir = temp.path().join("sec-repo");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let home = home_dir.to_str().unwrap();
+    let repo_s = repo_dir.to_str().unwrap();
+
+    let (ok_init, init_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "init", "--name", "Sec Demo"],
+    );
+    assert!(ok_init, "init failed: {init_json}");
+
+    let sample_prd = r#"# Project: Security PRD
+
+## Summary
+
+Validate fail-closed decision security invariants.
+
+## Goals
+
+- Never corrupt markdown or accept secret literals.
+
+## Requirements
+
+- R001: Reject control chars and literal credentials in resolutions.
+
+## Open Questions
+
+- Should tokens expire after 1 hour?
+
+## Features
+
+### F001: Security
+
+Fail-closed guards.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Guard decision resolution
+
+**Feature:** F001
+**Priority:** high
+**Type:** feature
+**Likely files:** crates/anvil-cli/src/commands/prd.rs
+
+Keep tasks pristine.
+
+**Acceptance criteria:**
+
+- Secret literals are refused.
+
+**Verification:**
+
+- `cargo test -p anvil-cli cli_tdd`
+"#;
+
+    // Place a default `prd.md` in repo_root to verify named missing PRDs never fall back to it!
+    fs::write(repo_dir.join("prd.md"), sample_prd).unwrap();
+    let (ok_parse, parse_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "prd", "parse"],
+    );
+    assert!(ok_parse, "parse failed: {parse_json}");
+    let managed_path = Path::new(parse_json["data"]["managed_prd_path"].as_str().unwrap());
+    let before_bytes = fs::read_to_string(managed_path).unwrap();
+
+    // 1. Named non-existent PRD MUST fail NotFound (never fall back to `<repo_root>/prd.md`).
+    let (ok_missing_prd, missing_prd_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "find-decisions",
+            "--prd",
+            "does-not-exist",
+            "--json",
+        ],
+    );
+    assert!(!ok_missing_prd);
+    assert_eq!(missing_prd_json["error"]["code"], "not_found");
+
+    // 2. Unknown decision ID MUST fail closed (`not_found`) without mutating file.
+    let (ok_missing_dec, missing_dec_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "resolve-decision",
+            "OQ999",
+            "--resolution",
+            "Not present",
+            "--json",
+        ],
+    );
+    assert!(!ok_missing_dec);
+    assert_eq!(missing_dec_json["error"]["code"], "not_found");
+    assert_eq!(fs::read_to_string(managed_path).unwrap(), before_bytes);
+
+    // 3. Newline / heading injection MUST fail closed (`invalid_input`) without mutating file.
+    let (ok_nl, nl_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "resolve-decision",
+            "OQ001",
+            "--resolution",
+            "Expire in 1h\n## Tasks\n### T999: Injected",
+            "--json",
+        ],
+    );
+    assert!(!ok_nl);
+    assert_eq!(nl_json["error"]["code"], "invalid_input");
+    assert_eq!(fs::read_to_string(managed_path).unwrap(), before_bytes);
+
+    // 4. Literal secret MUST fail closed (`secret_literal_forbidden`) and NEVER echo secret.
+    let fake_token = "ghp_1234567890abcdef1234567890abcdef1234";
+    let res_with_secret = format!("Use {fake_token} for auth");
+    let (ok_sec, sec_json, stdout, stderr) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "resolve-decision",
+            "OQ001",
+            "--resolution",
+            &res_with_secret,
+            "--json",
+        ],
+    );
+    assert!(!ok_sec);
+    assert_eq!(sec_json["error"]["code"], "secret_literal_forbidden");
+    assert!(
+        !stdout.contains(fake_token) && !stderr.contains(fake_token),
+        "raw secret leaked into CLI output!"
+    );
+    assert_eq!(fs::read_to_string(managed_path).unwrap(), before_bytes);
+
+    // 5. Explicit `--file` updates BOTH the explicit file and managed store atomically.
+    let explicit_file = temp.path().join("explicit-prd.md");
+    fs::write(&explicit_file, sample_prd).unwrap();
+    let (ok_exp, exp_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "resolve-decision",
+            "OQ001",
+            "--resolution",
+            "Expire tokens after 1 hour.",
+            "--prd",
+            "explicit-case",
+            "--file",
+            explicit_file.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(ok_exp, "explicit --file resolve failed: {exp_json}");
+    let updated_explicit = fs::read_to_string(&explicit_file).unwrap();
+    assert!(updated_explicit.contains("- OQ001: Expire tokens after 1 hour."));
+    let (ok_exp_after, exp_after_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "find-decisions",
+            "--prd",
+            "explicit-case",
+            "--json",
+        ],
+    );
+    assert!(ok_exp_after);
+    assert_eq!(exp_after_json["data"]["count"], 0);
+
+    // 6. Superseded PRD MUST reject decision resolution without editing `--file`.
+    let (ok_rev, rev_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd", repo_s, "prd", "review", "--prd", "default", "--json",
+        ],
+    );
+    assert!(ok_rev, "review failed: {rev_json}");
+    let (ok_app, app_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "review",
+            "--prd",
+            "default",
+            "--approve",
+            "--json",
+        ],
+    );
+    assert!(ok_app, "approve failed: {app_json}");
+    let (ok_sup, sup_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "supersede",
+            "--prd",
+            "default",
+            "--note",
+            "Retired",
+            "--json",
+        ],
+    );
+    assert!(ok_sup, "supersede failed: {sup_json}");
+    let (ok_sup_res, sup_res_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "prd",
+            "resolve-decision",
+            "OQ001",
+            "--resolution",
+            "Should fail on superseded PRD.",
+            "--prd",
+            "default",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_sup_res,
+        "superseded PRD must refuse resolve-decision: {sup_res_json}"
+    );
+    assert_eq!(fs::read_to_string(managed_path).unwrap(), before_bytes);
+
+    // 7. Unix symlink fail-closed check on `--file`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_target = temp.path().join("real-target.md");
+        fs::write(&real_target, sample_prd).unwrap();
+        let link_file = temp.path().join("linked-prd.md");
+        symlink(&real_target, &link_file).unwrap();
+
+        let (ok_link, link_json, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd",
+                repo_s,
+                "prd",
+                "find-decisions",
+                "--prd",
+                "symlink-case",
+                "--file",
+                link_file.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(
+            !ok_link,
+            "symlinked PRD file must fail closed on O_NOFOLLOW: {link_json}"
+        );
+
+        // Symlinked parent directory on explicit `--file` MUST fail closed BEFORE mutating store!
+        let real_dir = temp.path().join("real-dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let real_in_dir = real_dir.join("prd.md");
+        fs::write(&real_in_dir, sample_prd).unwrap();
+        let link_dir = temp.path().join("link-dir");
+        symlink(&real_dir, &link_dir).unwrap();
+        let via_link_dir = link_dir.join("prd.md");
+
+        let (ok_link_dir, link_dir_json, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd",
+                repo_s,
+                "prd",
+                "resolve-decision",
+                "OQ001",
+                "--resolution",
+                "Should fail before touching store.",
+                "--prd",
+                "symlink-parent-case",
+                "--file",
+                via_link_dir.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(
+            !ok_link_dir,
+            "symlinked parent dir on --file must fail closed: {link_dir_json}"
+        );
+        assert_eq!(link_dir_json["error"]["code"], "invalid_input");
+        let (ok_check_missing, _, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd",
+                repo_s,
+                "prd",
+                "show",
+                "--prd",
+                "symlink-parent-case",
+                "--json",
+            ],
+        );
+        assert!(
+            !ok_check_missing,
+            "symlink-parent failure must not have created a PRD in the store"
+        );
+    }
+}

@@ -1,9 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use anvil_core::{
-    ArtifactFormat, AssertionValue, MAX_ASSUMPTIONS, MAX_TITLE_BYTES, PrdErrorCode, PredicateOp,
-    ReadinessSeverity, TaskClaimKind, TaskId, TaskPriority, TaskType, assess_behavioral_readiness,
-    canonical_json_bytes, compute_material_sha256, parse_prd,
+    ArtifactFormat, AssertionValue, MAX_ASSUMPTIONS, MAX_TITLE_BYTES, PrdDecisionError,
+    PrdDecisionKind, PrdErrorCode, PredicateOp, ReadinessSeverity, TaskClaimKind, TaskId,
+    TaskPriority, TaskType, apply_prd_decision_resolution, assess_behavioral_readiness,
+    canonical_json_bytes, compute_material_sha256, extract_prd_decisions, parse_prd,
 };
 use proptest::prelude::*;
 
@@ -1088,6 +1089,368 @@ fn readiness_assess_has_zero_warnings_for_well_specified_behavioral_prd() {
         "well-specified PRD should have 0 warnings, got: {:?}",
         report.findings
     );
+}
+
+#[test]
+fn prd_parser_decisions_extract_inline_markers_and_open_questions_ignoring_fences_comments_and_code()
+ {
+    let md = r#"# Project: Decision Extraction Fixture
+
+## Summary
+
+Use `[NEEDS DECISION: backtick docs example]` strictly as syntax documentation.
+<!-- [NEEDS DECISION: commented out single-line] -->
+<!--
+[NEEDS DECISION: commented out multi-line]
+-->
+
+```markdown
+## Decisions
+
+- FAKE001: Inside backtick fence
+
+## Open Questions
+
+- Should fenced question be ignored?
+
+[NEEDS DECISION: inside backtick fence]
+```
+
+~~~markdown
+[NEEDS DECISION: inside tilde fence]
+~~~
+
+> ## Decisions
+> - QUOTED001: Inside blockquote
+
+## Goals
+
+- Support deterministic offline resolution ignoring `<!--` in backticks [NEEDS DECISION: JSON or CBOR?] and [NEEDS DECISION].
+
+## Requirements
+
+- R001: Preserve task blocks cleanly during decision back-propagation.
+
+## Open Questions
+
+<!--
+- Commented out question inside HTML comment?
+-->
+- None identified.
+- OQ007: Should retries use exponential backoff?
+- Auth: Should session tokens expire in 1 hour or 24 hours?
+- Should SSE keepalive default to 15 seconds?
+- D001: Already decided item should be excluded.
+
+## Decisions
+
+- D001: Use pure-Rust CommonMark parsing offline.
+
+## Features
+
+### F001: Decision Engine
+
+Resolves inline markers [NEEDS DECISION: keep audit trail?] cleanly.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Verify preservation
+
+**Feature:** F001
+**Priority:** high
+**Type:** feature
+**Likely files:** crates/anvil-core/src/prd_parser.rs
+
+Verify task metadata survives edits.
+
+**Acceptance criteria:**
+
+- Task verification commands stay exact.
+
+**Verification:**
+
+- `cargo test -p anvil-core prd_parser`
+"#;
+
+    let report = extract_prd_decisions("PRD-demo", md);
+    assert!(
+        report.parse_warnings.is_empty(),
+        "expected clean parse: {:?}",
+        report.parse_warnings
+    );
+
+    let ids: Vec<&str> = report.decisions.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["ND-001", "ND-002", "ND-003", "OQ007", "OQ001", "OQ002"],
+        "unexpected extracted decision IDs: {:?}",
+        report.decisions
+    );
+
+    assert_eq!(report.counts_by_kind.get("needs_decision"), Some(&3));
+    assert_eq!(report.counts_by_kind.get("open_question"), Some(&3));
+
+    assert_eq!(report.decisions[0].kind, PrdDecisionKind::NeedsDecision);
+    assert_eq!(report.decisions[0].text, "JSON or CBOR?");
+    assert_eq!(report.decisions[0].prd_ref, "PRD-demo#ND-001");
+    assert!(report.decisions[0].location.starts_with("Goals (line "));
+    assert!(report.decisions[0].line.is_some());
+
+    assert_eq!(report.decisions[1].kind, PrdDecisionKind::NeedsDecision);
+    assert_eq!(report.decisions[1].text, "(no question provided)");
+
+    assert_eq!(report.decisions[2].kind, PrdDecisionKind::NeedsDecision);
+    assert_eq!(report.decisions[2].text, "keep audit trail?");
+    assert!(
+        report.decisions[2]
+            .location
+            .starts_with("Features -> F001: Decision Engine (line ")
+    );
+
+    // Prose prefix "Auth:" must NOT become ID "AUTH"; it receives auto-assigned OQ001.
+    assert_eq!(report.decisions[3].id, "OQ007");
+    assert_eq!(report.decisions[4].id, "OQ001");
+    assert!(report.decisions[4].text.starts_with("Auth:"));
+    assert_eq!(report.decisions[5].id, "OQ002");
+}
+
+#[test]
+fn prd_parser_decision_resolution_preserves_tasks_handles_crlf_and_keeps_remaining_ids_stable() {
+    let md_lf = r#"# Project: Resolution Stability Fixture
+
+## Summary
+
+Choose serialization format [NEEDS DECISION: JSON or CBOR?] and transport [NEEDS DECISION: stdio or socket?].
+
+```markdown
+## Decisions
+
+- FAKE001: Fenced heading must never receive resolved bullets
+```
+
+## Goals
+
+- Keep task definitions byte-accurate during decision resolution.
+
+## Requirements
+
+- R001: Persist resolved decisions in top-level ## Decisions.
+
+## Open Questions
+
+<!--
+- Commented question before real bullets must not shift line indices
+-->
+- Should default lease TTL remain 60 minutes?
+  Continuation details that belong to the first open question.
+- Should SSE keepalive default to 15 seconds?
+
+## Features
+
+### F001: Core Flow
+
+Core decision resolution flow.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Preserve verification block
+
+**Feature:** F001
+**Priority:** high
+**Type:** feature
+**Likely files:** crates/anvil-core/src/prd_parser.rs
+
+Keep verification commands exact.
+
+**Acceptance criteria:**
+
+- Verification commands are preserved verbatim.
+
+**Verification:**
+
+- `cargo test -p anvil-core prd_parser`
+"#;
+
+    // Exercise CRLF line endings as well.
+    let md_crlf = md_lf.replace('\n', "\r\n");
+
+    // 1. Resolve OQ001 (creates real top-level ## Decisions before ## Features/## Tasks, ignores fenced ## Decisions).
+    let step1 = apply_prd_decision_resolution(
+        "PRD-stable",
+        &md_crlf,
+        "OQ001",
+        "Keep 60-minute default lease TTL.",
+    )
+    .expect("resolve OQ001");
+    assert_eq!(step1.decision_id, "OQ001");
+    assert_eq!(step1.decision_kind, PrdDecisionKind::OpenQuestion);
+    assert!(step1.before.contains("Continuation details"));
+    assert_eq!(step1.after, "- OQ001: Keep 60-minute default lease TTL.");
+
+    let parsed1 = parse_prd(&step1.updated_markdown).expect("reparse after OQ001");
+    assert_eq!(parsed1.tasks.len(), 1);
+    assert_eq!(
+        parsed1.tasks[0].verification_commands,
+        vec!["cargo test -p anvil-core prd_parser".to_owned()]
+    );
+    assert!(
+        parsed1
+            .decisions
+            .iter()
+            .any(|d| d == "OQ001: Keep 60-minute default lease TTL."),
+        "expected OQ001 in ## Decisions: {:?}",
+        parsed1.decisions
+    );
+    assert!(
+        !step1.updated_markdown.contains("Continuation details"),
+        "indented continuation lines for resolved bullet must be removed"
+    );
+    assert!(
+        step1
+            .updated_markdown
+            .contains("- FAKE001: Fenced heading must never receive resolved bullets"),
+        "fenced code block must remain untouched"
+    );
+    let after1 = extract_prd_decisions("PRD-stable", &step1.updated_markdown);
+    let ids1: Vec<&str> = after1.decisions.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(
+        ids1,
+        vec!["ND-001", "ND-002", "OQ002"],
+        "OQ001 must clear while OQ002/ND-001/ND-002 stay stable"
+    );
+
+    // 2. Resolve ND-001 on a two-marker line -> rewrites ONLY marker 1 and keeps ND-002 stable!
+    let step2 = apply_prd_decision_resolution(
+        "PRD-stable",
+        &step1.updated_markdown,
+        "ND-001",
+        "canonical UTF-8 JSON",
+    )
+    .expect("resolve ND-001");
+    assert_eq!(step2.decision_id, "ND-001");
+    assert_eq!(step2.decision_kind, PrdDecisionKind::NeedsDecision);
+    assert!(step2.after.contains("canonical UTF-8 JSON"));
+    assert!(step2.after.contains("[NEEDS DECISION: stdio or socket?]"));
+
+    let after2 = extract_prd_decisions("PRD-stable", &step2.updated_markdown);
+    let ids2: Vec<&str> = after2.decisions.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(
+        ids2,
+        vec!["ND-002", "OQ002"],
+        "ND-001 must clear while ND-002 and OQ002 retain stable IDs"
+    );
+
+    // 3. Resolve remaining ND-002 and OQ002 -> 0 open decisions, tasks intact!
+    let step3 =
+        apply_prd_decision_resolution("PRD-stable", &step2.updated_markdown, "ND-002", "stdio")
+            .expect("resolve ND-002");
+    let step4 = apply_prd_decision_resolution(
+        "PRD-stable",
+        &step3.updated_markdown,
+        "OQ002",
+        "Keep 15-second SSE keepalive.",
+    )
+    .expect("resolve OQ002");
+
+    let final_report = extract_prd_decisions("PRD-stable", &step4.updated_markdown);
+    assert!(
+        final_report.decisions.is_empty(),
+        "all decisions should be resolved, remaining: {:?}",
+        final_report.decisions
+    );
+    let final_parsed = parse_prd(&step4.updated_markdown).expect("final reparse");
+    assert_eq!(final_parsed.tasks.len(), 1);
+    assert_eq!(
+        final_parsed.tasks[0].verification_commands,
+        vec!["cargo test -p anvil-core prd_parser".to_owned()]
+    );
+    assert_eq!(final_parsed.decisions.len(), 4);
+}
+
+#[test]
+fn prd_parser_decision_resolution_rejects_unknown_ids_control_chars_secrets_and_marker_injection() {
+    let md = valid_prd_template("Fail Closed Decisions");
+
+    // 1. Unknown decision ID fails closed with DecisionNotFound.
+    let err_missing =
+        apply_prd_decision_resolution("PRD-sec", &md, "OQ999", "Safe resolution").unwrap_err();
+    assert_eq!(
+        err_missing,
+        PrdDecisionError::DecisionNotFound {
+            decision_id: "OQ999".to_owned()
+        }
+    );
+
+    // 2. Newline / heading injection & Unicode bidi override fail closed.
+    for bad in [
+        "Keep default\n## Tasks\n### T999: Injected",
+        "Keep\rdefault",
+        "Keep\0default",
+        "Keep \u{202E}bidi",
+    ] {
+        let err = apply_prd_decision_resolution("PRD-sec", &md, "OQ001", bad).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PrdDecisionError::UnsafeControlChar {
+                    field: "resolution"
+                }
+            ),
+            "expected UnsafeControlChar for {bad:?}, got {err:?}"
+        );
+    }
+    let err_bad_id =
+        apply_prd_decision_resolution("PRD-sec", &md, "OQ001\n", "Safe resolution").unwrap_err();
+    assert!(matches!(
+        err_bad_id,
+        PrdDecisionError::UnsafeControlChar {
+            field: "decision_id"
+        }
+    ));
+
+    // 3. Literal secrets / tokens / cloud key IDs fail closed without echoing the secret.
+    let secrets = [
+        "ghp_1234567890abcdef1234567890abcdef1234",
+        "AKIAIOSFODNN7EXAMPLE",
+        "-----BEGIN PRIVATE KEY-----",
+        "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig",
+    ];
+    for secret in secrets {
+        let resolution = format!("Use credential {secret} in prod");
+        let err = apply_prd_decision_resolution("PRD-sec", &md, "OQ001", &resolution).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PrdDecisionError::SecretLiteralForbidden {
+                    field: "resolution"
+                }
+            ),
+            "expected SecretLiteralForbidden for {secret}, got {err:?}"
+        );
+        assert!(
+            !err.to_string().contains(secret),
+            "error message must never echo secret literal: {err}"
+        );
+    }
+
+    // 4. Empty, oversized, or marker-re-injecting resolutions fail closed.
+    assert!(matches!(
+        apply_prd_decision_resolution("PRD-sec", &md, "OQ001", "   "),
+        Err(PrdDecisionError::InvalidInput(_))
+    ));
+    let huge = "a".repeat(8_193);
+    assert!(matches!(
+        apply_prd_decision_resolution("PRD-sec", &md, "OQ001", &huge),
+        Err(PrdDecisionError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        apply_prd_decision_resolution("PRD-sec", &md, "OQ001", "Pick [NEEDS DECISION: loop]"),
+        Err(PrdDecisionError::InvalidInput(_))
+    ));
 }
 
 proptest! {

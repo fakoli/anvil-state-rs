@@ -130,6 +130,9 @@ pub enum CliError {
     #[error("{0}")]
     InvalidInput(String),
 
+    #[error("{0}")]
+    SecretLiteralForbidden(String),
+
     #[error("{message}")]
     GateRejected { message: String, details: Value },
 
@@ -148,6 +151,7 @@ impl CliError {
             Self::NotFound(_) => "not_found",
             Self::ConfirmationRequired(_) => "confirmation_required",
             Self::InvalidInput(_) => "invalid_input",
+            Self::SecretLiteralForbidden(_) => "secret_literal_forbidden",
             Self::PrdParseFailed { .. } => "prd_parse_failed",
             Self::GateRejected { .. } => "evidence_gate_failed",
             Self::BatchPartialFailure { .. } => "batch_partial_failure",
