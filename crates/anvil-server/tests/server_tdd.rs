@@ -21,9 +21,10 @@ use anvil_core::{
     sign_verified_proof,
 };
 use anvil_protocol::v2::{
-    ActionConfirmation, ApiV2ErrorEnvelope, CatalogResponseV2, ConfirmTaskActionOutcomeV2,
-    FrontierEventV2, InboxResponseV2, PreviewResponseV2, RepositorySnapshotResponseV2,
-    TaskActionKind, TaskActionPreviewRequestV2, TaskInspectionResponseV2,
+    ActionConfirmation, ApiV2ErrorEnvelope, CatalogResponseV2, CloseResolution,
+    ConfirmTaskActionOutcomeV2, FrontierEventV2, InboxResponseV2, PreviewResponseV2,
+    RepositorySnapshotResponseV2, TaskActionKind, TaskActionPreviewRequestV2,
+    TaskInspectionResponseV2, TaskReviseRequestV2,
 };
 use anvil_server::{
     API_CSP_HEADER, AnvilServer, EnrolledRepository, FrontierNotification, ServerConfig,
@@ -2403,4 +2404,1033 @@ Duplicate of T001.
         snap.workflow["closures"]["default:T002"]["duplicate_of"],
         serde_json::json!({"prd_id": "default", "task_id": "T001"})
     );
+}
+
+#[tokio::test]
+async fn server_tdd_task_revise_optimistic_cas_live_sse_frontier_and_typed_close_resolution() {
+    let seeded = SeededRepo::new("revise-live", "revise-proj");
+    let store = Store::open(&seeded.state_dir).expect("open store");
+    let now = Timestamp::now();
+
+    // Seed a second task T002 for typed ClosureResolution::Duplicate close testing.
+    let t2_id = TaskId::new("T002").expect("T002");
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: t2_id.clone(),
+                prd_id: PrdId::new("PRD-default").expect("prd"),
+                title: "Duplicate candidate".to_owned(),
+                acceptance_criteria: vec!["AC T002".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec!["cargo test --locked -p anvil-server".to_owned()],
+                    ..VerificationContract::default()
+                },
+            },
+            seeded.actor.clone(),
+            now,
+        )
+        .expect("create T002");
+
+    // Configure live server with fs watcher DISABLED and 60s rescan so any SSE `frontier`
+    // event received immediately after POST /revise is strictly from the writer broadcast!
+    let settings_dir = TempDir::new().expect("settings tmp");
+    let mut cfg = ServerConfig::loopback(settings_dir.path().join("settings.yaml"));
+    cfg.allow_writes = true;
+    cfg.actor = Some(seeded.actor.clone());
+    cfg.repositories = vec![seeded.enrolled.clone()];
+    cfg.enable_fs_watcher = false;
+    cfg.frontier_rescan_interval = Duration::from_secs(60);
+
+    let server = AnvilServer::new(cfg).expect("build server");
+    let csrf = server.csrf_token().expect("csrf token").to_owned();
+    let router = server.router();
+    let bound = server.bind_loopback().await.expect("bind 127.0.0.1:0");
+    let addr = bound.local_addr();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let task_handle = tokio::spawn(async move {
+        let _ = bound
+            .serve_with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let mut sse = connect_sse(addr, "/api/v2/events").await;
+    let (ev0, hello) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
+    assert_eq!(ev0, "hello");
+    let initial_count = hello.repositories[0].event_count.expect("initial count");
+    let initial_sha = hello.repositories[0]
+        .frontier_sha256
+        .clone()
+        .expect("initial sha");
+
+    let repo_id = &seeded.enrolled.id;
+    let port = addr.port();
+
+    // 1. Snapshot and inspection report `editable: true` on drafted T001.
+    let (st_snap, snap): (_, RepositorySnapshotResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req_port(
+                &format!("/api/v2/repositories/{repo_id}/snapshot"),
+                port,
+            ))
+            .await
+            .expect("snap"),
+    )
+    .await;
+    assert_eq!(st_snap, StatusCode::OK);
+    assert!(snap.task_editability["default:T001"].editable);
+    assert!(snap.task_editability["default:T001"].reason.is_none());
+    assert_eq!(snap.task_revisions["default:T001"], 1);
+
+    let (st_insp0, insp0): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/default/T001/inspection"),
+                port,
+            ))
+            .await
+            .expect("insp0"),
+    )
+    .await;
+    assert_eq!(st_insp0, StatusCode::OK);
+    assert!(insp0.editable);
+    assert_eq!(insp0.revision, 1);
+
+    let t1_updated_0 = store
+        .get_task(&TaskId::new("T001").expect("T001"))
+        .expect("t1")
+        .updated_at
+        .to_rfc3339_z();
+
+    // 2. POST /revise with valid CSRF + matching expected_revision=1 on drafted T001 updates all
+    //    fields including multi-line description/note, increments revision -> 2, and broadcasts SSE!
+    let (st_rev1, insp1): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/default/T001/revise"),
+                port,
+                &csrf,
+                &TaskReviseRequestV2 {
+                    expected_revision: 1,
+                    expected_status: "drafted".to_owned(),
+                    expected_updated_at: t1_updated_0,
+                    title: Some("Revised Ready Task Title".to_owned()),
+                    description: Some("Line 1 details\nLine 2\tindented".to_owned()),
+                    priority: Some(TaskPriority::High),
+                    acceptance_criteria: Some(vec![
+                        "AC1 updated via API".to_owned(),
+                        "AC2 added via API".to_owned(),
+                    ]),
+                    verification_commands: Some(vec![
+                        "cargo test --locked -p anvil-server".to_owned(),
+                        "cargo clippy --locked -p anvil-server --all-targets -- -D warnings"
+                            .to_owned(),
+                    ]),
+                    likely_files: Some(vec![
+                        "./crates/anvil-server//src/writer.rs".to_owned(),
+                        "crates/anvil-server/src/routes.rs".to_owned(),
+                    ]),
+                    note: Some("Tightened scope\nfor Wave 4".to_owned()),
+                },
+            ))
+            .await
+            .expect("revise 1"),
+    )
+    .await;
+    assert_eq!(st_rev1, StatusCode::OK);
+    assert_eq!(insp1.revision, 2);
+    assert!(insp1.editable);
+    assert_eq!(
+        insp1.task["title"].as_str(),
+        Some("Revised Ready Task Title")
+    );
+    assert_eq!(
+        insp1.task["description"].as_str(),
+        Some("Line 1 details\nLine 2\tindented")
+    );
+    assert_eq!(insp1.task["priority"].as_str(), Some("high"));
+    assert_eq!(
+        insp1.task["acceptance_criteria"],
+        serde_json::json!(["AC1 updated via API", "AC2 added via API"])
+    );
+    assert_eq!(
+        insp1.task["verification_commands"],
+        serde_json::json!([
+            "cargo test --locked -p anvil-server",
+            "cargo clippy --locked -p anvil-server --all-targets -- -D warnings"
+        ])
+    );
+    assert_eq!(
+        insp1.task["likely_files"],
+        serde_json::json!([
+            "crates/anvil-server/src/routes.rs",
+            "crates/anvil-server/src/writer.rs"
+        ])
+    );
+
+    let (ev1, frontier1) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
+    assert_eq!(ev1, "frontier");
+    assert_eq!(
+        frontier1.repositories[0].event_count,
+        Some(initial_count + 1)
+    );
+    assert_ne!(
+        frontier1.repositories[0].frontier_sha256.as_deref(),
+        Some(initial_sha.as_str())
+    );
+
+    // 3. Promote T001 to ready, then POST /revise (revision 2 -> 3) clearing description to ""
+    //    stays "" cleanly and broadcasts a fresh SSE frontier notification.
+    let t1_id = TaskId::new("T001").expect("T001");
+    store
+        .transition_task(
+            &t1_id,
+            TaskStatus::Reviewed,
+            None,
+            seeded.actor.clone(),
+            now,
+        )
+        .expect("review T001");
+    store
+        .transition_task(&t1_id, TaskStatus::Ready, None, seeded.actor.clone(), now)
+        .expect("ready T001");
+    let t1_updated_1 = store
+        .get_task(&t1_id)
+        .expect("t1 rev2")
+        .updated_at
+        .to_rfc3339_z();
+    let (st_rev2, insp2): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/default/T001/revise"),
+                port,
+                &csrf,
+                &TaskReviseRequestV2 {
+                    expected_revision: 2,
+                    expected_status: "ready".to_owned(),
+                    expected_updated_at: t1_updated_1,
+                    title: None,
+                    description: Some(String::new()),
+                    priority: Some(TaskPriority::Critical),
+                    acceptance_criteria: None,
+                    verification_commands: None,
+                    likely_files: None,
+                    note: None,
+                },
+            ))
+            .await
+            .expect("revise 2"),
+    )
+    .await;
+    assert_eq!(st_rev2, StatusCode::OK);
+    assert_eq!(insp2.revision, 3);
+    assert_eq!(insp2.task["description"].as_str(), Some(""));
+    assert_eq!(insp2.task["priority"].as_str(), Some("critical"));
+
+    let (ev2, frontier2) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
+    assert_eq!(ev2, "frontier");
+    assert_eq!(
+        frontier2.repositories[0].event_count,
+        Some(initial_count + 4)
+    );
+
+    // 4. Close T002 via preview+confirm with typed CloseResolution::Duplicate -> persists
+    //    typed ClosureResolution JSON in SQLite & events.jsonl, rejects invalid/self duplicate.
+    let (_, snap_t2): (_, RepositorySnapshotResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req_port(
+                &format!("/api/v2/repositories/{repo_id}/snapshot"),
+                port,
+            ))
+            .await
+            .expect("snap t2"),
+    )
+    .await;
+    let t2_ver = snap_t2.workflow["versions"]["default:T002"]
+        .as_str()
+        .expect("t2 ver")
+        .to_owned();
+
+    // Missing duplicate_of on resolution=duplicate -> 400
+    let (_, p_bad1): (_, PreviewResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/default/T002/preview"),
+                port,
+                &csrf,
+                &TaskActionPreviewRequestV2 {
+                    action: TaskActionKind::Close,
+                    task_version: t2_ver.clone(),
+                    snapshot_digest: None,
+                },
+            ))
+            .await
+            .expect("prev bad1"),
+    )
+    .await;
+    let (st_bad1, _): (_, ApiV2ErrorEnvelope) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/default/T002/confirm"),
+                port,
+                &csrf,
+                &ActionConfirmation {
+                    preview_id: p_bad1.preview_id,
+                    confirmed: true,
+                    reason: Some("Missing target".to_owned()),
+                    resolution: Some(CloseResolution::Duplicate),
+                    duplicate_of: None,
+                },
+            ))
+            .await
+            .expect("conf bad1"),
+    )
+    .await;
+    assert_eq!(st_bad1, StatusCode::BAD_REQUEST);
+
+    // Self-duplicate (bare "T002" AND aliased "default:T002" / "PRD-default:T002") -> 409 Conflict
+    for self_ref in ["T002", "default:T002", "PRD-default:T002"] {
+        let (_, p_self): (_, PreviewResponseV2) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req_port(
+                    &format!("/api/v2/repositories/{repo_id}/tasks/default/T002/preview"),
+                    port,
+                    &csrf,
+                    &TaskActionPreviewRequestV2 {
+                        action: TaskActionKind::Close,
+                        task_version: t2_ver.clone(),
+                        snapshot_digest: None,
+                    },
+                ))
+                .await
+                .expect("prev self"),
+        )
+        .await;
+        let (st_self, _): (_, ApiV2ErrorEnvelope) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req_port(
+                    &format!("/api/v2/repositories/{repo_id}/tasks/default/T002/confirm"),
+                    port,
+                    &csrf,
+                    &ActionConfirmation {
+                        preview_id: p_self.preview_id,
+                        confirmed: true,
+                        reason: Some("Self duplicate".to_owned()),
+                        resolution: Some(CloseResolution::Duplicate),
+                        duplicate_of: Some(self_ref.to_owned()),
+                    },
+                ))
+                .await
+                .expect("conf self"),
+        )
+        .await;
+        assert_eq!(
+            st_self,
+            StatusCode::CONFLICT,
+            "default PRD self-duplicate {self_ref:?} must fail closed with 409"
+        );
+    }
+
+    // Valid duplicate of T001 -> 200 OK, typed ClosureResolution persisted & replayed identically!
+    let (_, p_ok): (_, PreviewResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/default/T002/preview"),
+                port,
+                &csrf,
+                &TaskActionPreviewRequestV2 {
+                    action: TaskActionKind::Close,
+                    task_version: t2_ver,
+                    snapshot_digest: None,
+                },
+            ))
+            .await
+            .expect("prev ok"),
+    )
+    .await;
+    let (st_close, _): (_, ConfirmTaskActionOutcomeV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/default/T002/confirm"),
+                port,
+                &csrf,
+                &ActionConfirmation {
+                    preview_id: p_ok.preview_id,
+                    confirmed: true,
+                    reason: Some("Covered by revised T001".to_owned()),
+                    resolution: Some(CloseResolution::Duplicate),
+                    duplicate_of: Some("T001".to_owned()),
+                },
+            ))
+            .await
+            .expect("conf ok"),
+    )
+    .await;
+    assert_eq!(st_close, StatusCode::OK);
+
+    let closed_t2 = store.get_task(&t2_id).expect("load closed T002");
+    assert_eq!(closed_t2.status, TaskStatus::Closed);
+    assert_eq!(
+        closed_t2.block_reason.as_deref(),
+        Some("Covered by revised T001")
+    );
+    assert_eq!(
+        closed_t2.closure_resolution,
+        Some(ClosureResolution::Duplicate {
+            duplicate_of: TaskId::new("T001").expect("T001"),
+        })
+    );
+
+    // 5. Named-PRD regression (`PRD-v2` storing slug-qualified `v2:T001` & `v2:T002`):
+    //    bare self-duplicate `"T001"` and `"PRD-v2:T001"` must fail 409, and bare intra-PRD
+    //    `"T002"` must resolve to `"v2:T002"` in both store and snapshot/inspection!
+    let named_prd = PrdId::new("PRD-v2").expect("PRD-v2");
+    store
+        .create_prd(
+            named_prd.clone(),
+            "Named V2 PRD",
+            sha256_hex(b"prd-v2"),
+            seeded.actor.clone(),
+            now,
+        )
+        .expect("create PRD-v2");
+    for local_id in ["T001", "T002"] {
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: TaskId::new(format!("v2:{local_id}")).expect("v2 tid"),
+                    prd_id: named_prd.clone(),
+                    title: format!("Named PRD task {local_id}"),
+                    acceptance_criteria: vec!["AC named".to_owned()],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test --locked -p anvil-server".to_owned()],
+                        ..VerificationContract::default()
+                    },
+                },
+                seeded.actor.clone(),
+                now,
+            )
+            .expect("create named task");
+    }
+    let (_, snap_v2): (_, RepositorySnapshotResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req_port(
+                &format!("/api/v2/repositories/{repo_id}/snapshot"),
+                port,
+            ))
+            .await
+            .expect("snap v2"),
+    )
+    .await;
+    let v2_t1_ver = snap_v2.workflow["versions"]["v2:T001"]
+        .as_str()
+        .expect("v2:T001 ver")
+        .to_owned();
+
+    // Bare self-duplicate "T001" AND canonical-prefixed "PRD-v2:T001" must both fail 409!
+    for self_dup_ref in ["T001", "PRD-v2:T001"] {
+        let (_, p_v2_self): (_, PreviewResponseV2) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req_port(
+                    &format!("/api/v2/repositories/{repo_id}/tasks/v2/T001/preview"),
+                    port,
+                    &csrf,
+                    &TaskActionPreviewRequestV2 {
+                        action: TaskActionKind::Close,
+                        task_version: v2_t1_ver.clone(),
+                        snapshot_digest: None,
+                    },
+                ))
+                .await
+                .expect("prev v2 self"),
+        )
+        .await;
+        let (st_v2_self, _): (_, ApiV2ErrorEnvelope) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req_port(
+                    &format!("/api/v2/repositories/{repo_id}/tasks/v2/T001/confirm"),
+                    port,
+                    &csrf,
+                    &ActionConfirmation {
+                        preview_id: p_v2_self.preview_id,
+                        confirmed: true,
+                        reason: Some("Self dup named PRD".to_owned()),
+                        resolution: Some(CloseResolution::Duplicate),
+                        duplicate_of: Some(self_dup_ref.to_owned()),
+                    },
+                ))
+                .await
+                .expect("conf v2 self"),
+        )
+        .await;
+        assert_eq!(
+            st_v2_self,
+            StatusCode::CONFLICT,
+            "named PRD self-duplicate {self_dup_ref:?} must fail closed with 409"
+        );
+    }
+
+    // Bare intra-PRD duplicate_of="T002" resolves to stored "v2:T002"
+    let (_, p_v2_ok): (_, PreviewResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/v2/T001/preview"),
+                port,
+                &csrf,
+                &TaskActionPreviewRequestV2 {
+                    action: TaskActionKind::Close,
+                    task_version: v2_t1_ver,
+                    snapshot_digest: None,
+                },
+            ))
+            .await
+            .expect("prev v2 ok"),
+    )
+    .await;
+    let (st_v2_ok, _): (_, ConfirmTaskActionOutcomeV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/v2/T001/confirm"),
+                port,
+                &csrf,
+                &ActionConfirmation {
+                    preview_id: p_v2_ok.preview_id,
+                    confirmed: true,
+                    reason: Some("Merged into T002".to_owned()),
+                    resolution: Some(CloseResolution::Duplicate),
+                    duplicate_of: Some("T002".to_owned()),
+                },
+            ))
+            .await
+            .expect("conf v2 ok"),
+    )
+    .await;
+    assert_eq!(st_v2_ok, StatusCode::OK);
+    let closed_v2_t1 = store
+        .get_task(&TaskId::new("v2:T001").expect("v2:T001"))
+        .expect("closed v2:T001");
+    assert_eq!(
+        closed_v2_t1.closure_resolution,
+        Some(ClosureResolution::Duplicate {
+            duplicate_of: TaskId::new("v2:T002").expect("v2:T002"),
+        })
+    );
+    let (st_v2_insp, v2_insp): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/v2/T001/inspection"),
+                port,
+            ))
+            .await
+            .expect("insp v2:T001"),
+    )
+    .await;
+    assert_eq!(st_v2_insp, StatusCode::OK);
+    assert_eq!(
+        v2_insp.task["closure"]["duplicate_of"],
+        serde_json::json!({"prd_id": "v2", "task_id": "T002"})
+    );
+
+    let live_snap = store.canonical_snapshot().expect("live canonical snapshot");
+    let (_, replay_report) =
+        Store::replay_from_empty(&seeded.state_dir).expect("replay_from_empty");
+    assert_eq!(replay_report.state_sha256, live_snap.state_sha256);
+
+    let _ = shutdown_tx.send(());
+    let _ = task_handle.await;
+}
+
+#[tokio::test]
+async fn server_tdd_task_revise_enforces_cas_non_editable_csrf_origin_readonly_and_hygiene() {
+    let seeded = SeededRepo::new("revise-guards", "revise-guards-proj");
+    let store = Store::open(&seeded.state_dir).expect("open store");
+    let now = Timestamp::now();
+    let prd_id = PrdId::new("PRD-default").expect("prd");
+
+    // Seed tasks covering every non-editable state + bundle ownership:
+    // T001 (ready -> claimed -> in_progress -> needs_review -> accepted -> done)
+    // T002 (blocked), T003 (closed), T004 (ready inside planned bundle)
+    let make_ready = |id: &str| {
+        let tid = TaskId::new(id).expect("tid");
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: tid.clone(),
+                    prd_id: prd_id.clone(),
+                    title: format!("Task {id}"),
+                    acceptance_criteria: vec!["AC1".to_owned()],
+                    conflict_files: vec![format!("src/{id}.rs")],
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test".to_owned()],
+                        require_independent_verification: false,
+                        ..VerificationContract::default()
+                    },
+                },
+                seeded.actor.clone(),
+                now,
+            )
+            .expect("create task");
+        store
+            .transition_task(&tid, TaskStatus::Reviewed, None, seeded.actor.clone(), now)
+            .expect("review");
+        store
+            .transition_task(&tid, TaskStatus::Ready, None, seeded.actor.clone(), now)
+            .expect("ready");
+        tid
+    };
+    let t1 = TaskId::new("T001").expect("T001");
+    store
+        .transition_task(&t1, TaskStatus::Reviewed, None, seeded.actor.clone(), now)
+        .expect("review T001");
+    store
+        .transition_task(&t1, TaskStatus::Ready, None, seeded.actor.clone(), now)
+        .expect("ready T001");
+    let t2 = make_ready("T002");
+    let t3 = make_ready("T003");
+    let t4 = make_ready("T004");
+
+    store
+        .transition_task(
+            &t2,
+            TaskStatus::Blocked,
+            Some("upstream wait".to_owned()),
+            seeded.actor.clone(),
+            now,
+        )
+        .expect("block T002");
+    store
+        .transition_task(
+            &t3,
+            TaskStatus::Closed,
+            Some("cancelled".to_owned()),
+            seeded.actor.clone(),
+            now,
+        )
+        .expect("close T003");
+    store
+        .create_bundle(CreateBundleInput {
+            bundle_id: "BND-LOCKED".to_owned(),
+            prd_id: prd_id.clone(),
+            coordinator: seeded.actor.clone(),
+            member_task_ids: vec![t4.clone()],
+            review_policy: BundleReviewPolicy::default(),
+            replaces_bundle_id: None,
+            actor: seeded.actor.clone(),
+            now,
+        })
+        .expect("create bundle");
+
+    let settings_dir = TempDir::new().expect("settings");
+    let mut cfg = ServerConfig::loopback(settings_dir.path().join("settings.yaml"));
+    cfg.allow_writes = true;
+    cfg.actor = Some(seeded.actor.clone());
+    cfg.repositories = vec![seeded.enrolled.clone()];
+    let server = AnvilServer::new(cfg).expect("writable server");
+    let csrf = server.csrf_token().expect("csrf").to_owned();
+    let router = server.router();
+    let repo_id = &seeded.enrolled.id;
+
+    let events_path = seeded.state_dir.join(EVENTS_LOG_FILENAME);
+    let t1_updated = store.get_task(&t1).expect("t1").updated_at.to_rfc3339_z();
+    let base_req = TaskReviseRequestV2 {
+        expected_revision: 1,
+        expected_status: "ready".to_owned(),
+        expected_updated_at: t1_updated.clone(),
+        title: Some("Updated title".to_owned()),
+        description: None,
+        priority: None,
+        acceptance_criteria: None,
+        verification_commands: None,
+        likely_files: None,
+        note: None,
+    };
+
+    // 1. CSRF & Origin refusal (403) without mutating events.jsonl
+    let bytes_before = std::fs::read(&events_path).expect("read events");
+    let no_csrf_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "/api/v2/repositories/{repo_id}/tasks/default/T001/revise"
+        ))
+        .header(header::HOST, "127.0.0.1:8780")
+        .header(header::ORIGIN, "http://127.0.0.1:8780")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&base_req).expect("serialize"),
+        ))
+        .expect("req");
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(no_csrf_req)
+            .await
+            .expect("resp")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let bad_origin_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "/api/v2/repositories/{repo_id}/tasks/default/T001/revise"
+        ))
+        .header(header::HOST, "127.0.0.1:8780")
+        .header(header::ORIGIN, "https://evil.example.test")
+        .header("x-anvil-csrf", &csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&base_req).expect("serialize"),
+        ))
+        .expect("req");
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(bad_origin_req)
+            .await
+            .expect("resp")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 2. Read-only server reports editable:false and refuses POST /revise with 403
+    let mut ro_cfg = ServerConfig::loopback(settings_dir.path().join("ro-settings.yaml"));
+    ro_cfg.allow_writes = false;
+    ro_cfg.repositories = vec![seeded.enrolled.clone()];
+    let ro_server = AnvilServer::new(ro_cfg).expect("ro server");
+    let ro_router = ro_server.router();
+    let (_, ro_insp): (_, TaskInspectionResponseV2) = read_json(
+        ro_router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T001/inspection"
+            )))
+            .await
+            .expect("ro insp"),
+    )
+    .await;
+    assert!(!ro_insp.editable);
+    let ro_post = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "/api/v2/repositories/{repo_id}/tasks/default/T001/revise"
+        ))
+        .header(header::HOST, "127.0.0.1:8780")
+        .header(header::ORIGIN, "http://127.0.0.1:8780")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&base_req).expect("serialize"),
+        ))
+        .expect("ro post");
+    assert_eq!(
+        ro_router.oneshot(ro_post).await.expect("ro resp").status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 3. Stale CAS (expected_revision=0, expected_revision=2, wrong status, wrong timestamp) -> 409 stale_state
+    for stale_req in [
+        TaskReviseRequestV2 {
+            expected_revision: 0,
+            ..base_req.clone()
+        },
+        TaskReviseRequestV2 {
+            expected_revision: 2,
+            ..base_req.clone()
+        },
+        TaskReviseRequestV2 {
+            expected_status: "drafted".to_owned(),
+            ..base_req.clone()
+        },
+        TaskReviseRequestV2 {
+            expected_updated_at: "2020-01-01T00:00:00Z".to_owned(),
+            ..base_req.clone()
+        },
+    ] {
+        let (st, err): (_, ApiV2ErrorEnvelope) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req_port(
+                    &format!("/api/v2/repositories/{repo_id}/tasks/default/T001/revise"),
+                    8780,
+                    &csrf,
+                    &stale_req,
+                ))
+                .await
+                .expect("stale req"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(err.error.code, "stale_state");
+    }
+
+    // 4. Hygiene & validation failures -> 400 without mutating events.jsonl
+    let (st_sec, sec_err): (_, ApiV2ErrorEnvelope) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/default/T001/revise"),
+                8780,
+                &csrf,
+                &TaskReviseRequestV2 {
+                    title: None,
+                    description: Some("secret=ghp_1234567890abcdefghijklmnopqrstuvwxyz".to_owned()),
+                    ..base_req.clone()
+                },
+            ))
+            .await
+            .expect("secret desc"),
+    )
+    .await;
+    assert_eq!(st_sec, StatusCode::BAD_REQUEST);
+    assert_eq!(sec_err.error.code, "secret_literal_forbidden");
+
+    let (st_nul, _): (_, ApiV2ErrorEnvelope) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/default/T001/revise"),
+                8780,
+                &csrf,
+                &TaskReviseRequestV2 {
+                    title: None,
+                    description: Some("bad\0nul".to_owned()),
+                    ..base_req.clone()
+                },
+            ))
+            .await
+            .expect("nul desc"),
+    )
+    .await;
+    assert_eq!(st_nul, StatusCode::BAD_REQUEST);
+
+    let (st_clear_vc, _): (_, ApiV2ErrorEnvelope) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req_port(
+                &format!("/api/v2/repositories/{repo_id}/tasks/default/T001/revise"),
+                8780,
+                &csrf,
+                &TaskReviseRequestV2 {
+                    title: None,
+                    verification_commands: Some(Vec::new()),
+                    ..base_req.clone()
+                },
+            ))
+            .await
+            .expect("clear vc"),
+    )
+    .await;
+    assert_eq!(st_clear_vc, StatusCode::BAD_REQUEST);
+
+    assert_eq!(
+        std::fs::read(&events_path).expect("events unchanged"),
+        bytes_before,
+        "all 403/409/400 rejections must leave events.jsonl byte-identical"
+    );
+
+    // 5. Non-editable statuses: blocked (T002), closed (T003), planned bundle (T004),
+    //    plus claimed -> in_progress -> needs_review -> accepted -> done (T001).
+    let assert_409_not_editable = |tid_str: &str| {
+        let router_c = router.clone();
+        let csrf_c = csrf.clone();
+        let repo_c = repo_id.clone();
+        let state_dir_c = seeded.state_dir.clone();
+        let tid_owned = tid_str.to_owned();
+        async move {
+            let st_store = Store::open(&state_dir_c).expect("open store");
+            let task_v = st_store
+                .get_task(&TaskId::new(tid_owned.clone()).expect("tid"))
+                .expect("task");
+            let pre_bytes = std::fs::read(state_dir_c.join(EVENTS_LOG_FILENAME)).expect("pre");
+            let (st, err): (_, ApiV2ErrorEnvelope) = read_json(
+                router_c
+                    .oneshot(post_json_req_port(
+                        &format!("/api/v2/repositories/{repo_c}/tasks/default/{tid_owned}/revise"),
+                        8780,
+                        &csrf_c,
+                        &TaskReviseRequestV2 {
+                            expected_revision: task_v.revision,
+                            expected_status: task_v.status.to_string(),
+                            expected_updated_at: task_v.updated_at.to_rfc3339_z(),
+                            title: Some("Illegal edit".to_owned()),
+                            description: None,
+                            priority: None,
+                            acceptance_criteria: None,
+                            verification_commands: None,
+                            likely_files: None,
+                            note: None,
+                        },
+                    ))
+                    .await
+                    .expect("revise non-editable"),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::CONFLICT,
+                "expected 409 for {tid_owned} in status {}",
+                task_v.status
+            );
+            assert_eq!(err.error.code, "task_not_editable");
+            assert_eq!(
+                std::fs::read(state_dir_c.join(EVENTS_LOG_FILENAME)).expect("post"),
+                pre_bytes,
+                "non-editable rejection must not mutate events.jsonl"
+            );
+        }
+    };
+
+    assert_409_not_editable("T002").await; // blocked
+    assert_409_not_editable("T003").await; // closed
+    assert_409_not_editable("T004").await; // planned bundle
+
+    // Claimed -> InProgress -> NeedsReview -> Accepted -> Done on T001
+    let worker = ActorId::new("agent:builder").expect("worker");
+    let claim_id = ClaimId::new("CLM-GUARD-1").expect("clm");
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: t1.clone(),
+            claim_id: claim_id.clone(),
+            holder: worker.clone(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 1800,
+            identity: ClaimIdentity::default(),
+            now,
+        })
+        .expect("claim T001");
+    assert_409_not_editable("T001").await; // claimed
+
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: claim_id.clone(),
+            task_id: t1.clone(),
+            actor: worker.clone(),
+            expected_generation: Some(1),
+            session_id: None,
+            phase: "green".to_owned(),
+            summary: "working".to_owned(),
+            files_touched: vec!["src/lib.rs".to_owned()],
+            now,
+        })
+        .expect("progress T001");
+    assert_409_not_editable("T001").await; // in_progress
+
+    let ev_bundle = EvidenceBundle {
+        command_proofs: vec![CommandProof {
+            id: ProofId::new("PRF-CMD-G1").expect("prf"),
+            command: "cargo test -p anvil-server server_tdd".to_owned(),
+            exit_code: 0,
+            stdout_sha256: sha256_hex(b"ok"),
+            stderr_sha256: sha256_hex(b""),
+            duration_ms: 5,
+            recorded_at: now,
+            working_dir_rel: None,
+        }],
+        diff_proofs: Vec::new(),
+        assertion_proofs: Vec::new(),
+    };
+    store
+        .submit_evidence(&t1, &claim_id, ev_bundle.clone(), worker, now)
+        .expect("submit T001");
+    assert_409_not_editable("T001").await; // needs_review
+
+    // Independently verify, accept, and complete T001 -> verify both `accepted` and `done` return 409!
+    let verifier_actor = ActorId::new("agent:verifier").expect("verifier");
+    let reviewer_actor = ActorId::new("human:reviewer").expect("reviewer");
+    let key_dir = TempDir::new().expect("keys");
+    let verifier_key = load_or_create_signer(key_dir.path()).expect("vkey");
+    let v_trust = TrustList::from_entries([verifier_key.public_key_hex()]);
+    let mut vp = VerifiedProof {
+        id: ProofId::new("PRF-VER-G1").expect("vprf"),
+        task_id: t1.clone(),
+        claim_id: claim_id.clone(),
+        verifier_id: verifier_actor.clone(),
+        verified_at: now,
+        results: vec![VerifiedCommandResult {
+            command: "cargo test -p anvil-server server_tdd".to_owned(),
+            expected_exit_code: 0,
+            actual_exit_code: 0,
+            stdout_sha256: sha256_hex(b"ok"),
+            stderr_sha256: sha256_hex(b""),
+            output_sha256: sha256_hex(b"ok"),
+            duration_ms: 5,
+            timed_out: false,
+            truncated: false,
+            passed: true,
+        }],
+        all_passed: true,
+        algorithm: String::new(),
+        public_key: String::new(),
+        signer_id: String::new(),
+        signature: String::new(),
+    };
+    sign_verified_proof(&verifier_key, &mut vp).expect("sign vp");
+    let vp_id = vp.id.clone();
+    store
+        .record_verification(vp, &v_trust, verifier_actor, now)
+        .expect("record verification");
+
+    let rev_key_dir = TempDir::new().expect("rev keys");
+    let reviewer_key = load_or_create_signer(rev_key_dir.path()).expect("rkey");
+    let r_trust = TrustList::from_entries([reviewer_key.public_key_hex()]);
+    let mut acc = anvil_core::AcceptanceProof {
+        id: ProofId::new("PRF-ACC-G1").expect("aprf"),
+        project_id: ProjectId::new("revise-guards-proj").expect("pid"),
+        prd_id,
+        task_id: t1.clone(),
+        claim_id: claim_id.clone(),
+        decision: AcceptanceDecision::Approved,
+        reviewer_id: reviewer_actor.clone(),
+        accepted_at: now,
+        evidence_digest: ev_bundle.digest().expect("digest"),
+        verified_proof_id: Some(vp_id),
+        rationale: Some("verified".to_owned()),
+        algorithm: String::new(),
+        public_key: String::new(),
+        signer_id: String::new(),
+        signature: String::new(),
+    };
+    anvil_core::sign_acceptance_proof(&reviewer_key, &mut acc).expect("sign acc");
+    let rev_auth = ApprovalAuthority::human_confirmed(reviewer_actor.clone());
+    store
+        .apply_review(
+            acc,
+            &r_trust,
+            &v_trust,
+            Some(&rev_auth),
+            reviewer_actor,
+            now,
+        )
+        .expect("apply review");
+    assert_409_not_editable("T001").await; // accepted
+
+    store
+        .complete_task(&t1, &claim_id, &r_trust, &v_trust, seeded.actor, now)
+        .expect("complete T001");
+    assert_409_not_editable("T001").await; // done
 }

@@ -1147,14 +1147,8 @@ pub fn starter_prd_markdown(prd_id: &str, title: Option<&str>, summary: Option<&
     )
 }
 
-/// Reason reported when inline task revision is requested over API v2.
-pub const TASK_REVISION_UNSUPPORTED_REASON: &str =
-    "Inline task metadata revision requires a v2 TaskRevised event; revise via PRD and re-plan.";
-
-/// Compute whether a task is editable inline based on status, active claim, and bundle ownership.
-///
-/// Reports `editable: false` honestly because inline task metadata revision is not yet backed
-/// by a v2 `TaskRevised` event (revisions happen via PRD edit and re-plan).
+/// Compute whether a task is editable inline via v2 `TaskRevised` based on status,
+/// active claim, bundle ownership, and server write mode (`R007`).
 #[must_use]
 pub fn evaluate_task_editability(
     status: &str,
@@ -1192,8 +1186,8 @@ pub fn evaluate_task_editability(
         };
     }
     TaskEditabilityV2 {
-        editable: false,
-        reason: Some(TASK_REVISION_UNSUPPORTED_REASON.to_owned()),
+        editable: true,
+        reason: None,
     }
 }
 
@@ -1444,7 +1438,7 @@ pub async fn build_repository_snapshot_json_bytes(
     const ACT_CLOSE: &[u8] =
         br#"{"id":"close","label":"Close without completion","column":"closed","requires_reason":true}"#;
 
-    const EDIT_UNSUPPORTED: &[u8] = br#"{"editable":false,"reason":"Inline task metadata revision requires a v2 TaskRevised event; revise via PRD and re-plan."}"#;
+    const EDIT_ALLOWED: &[u8] = br#"{"editable":true,"reason":null}"#;
     const EDIT_LOCKED_STATUS: &[u8] = br#"{"editable":false,"reason":"Task cannot be edited while claimed, under review, or terminal."}"#;
     const EDIT_BUNDLE: &[u8] =
         br#"{"editable":false,"reason":"Task belongs to a non-terminal execution bundle."}"#;
@@ -1943,7 +1937,7 @@ pub async fn build_repository_snapshot_json_bytes(
             } else if !writable {
                 EDIT_READONLY
             } else {
-                EDIT_UNSUPPORTED
+                EDIT_ALLOWED
             };
             edit_buf.extend_from_slice(edit_json);
 
