@@ -12,7 +12,8 @@ use anvil_git::{
     MergeCheckStatus, OperatorForceConfirmation, OrphanWorktreeStatus, PreparedClaimWorktree,
     RemovalBlockReason, check_shared_tree_clean, format_agent_branch_name,
     format_worktree_dir_name, inspect_orphan_worktrees, merge_check, plan_claim_isolation,
-    prepare_claim_worktree, reconcile_orphan_worktrees, remove_orphan_worktree, slugify_title,
+    prepare_claim_worktree, reconcile_orphan_worktrees, remove_orphan_worktree,
+    rollback_created_claim_worktree, slugify_title,
 };
 
 fn git_fixture(dir: &Path, args: &[&str]) -> String {
@@ -1269,4 +1270,75 @@ fn worktree_scrubs_hostile_git_env_end_to_end() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
+}
+
+#[test]
+fn worktree_rollback_removes_newly_created_worktree_and_branch_even_from_non_head_base_ref() {
+    let root = tempfile::tempdir().unwrap();
+    let repo_dir = root.path().join("rollback-git-repo");
+    let _c1 = init_repo(&repo_dir);
+
+    // Create a divergent feature branch commit F1 that is NOT an ancestor of `main`.
+    git_fixture(&repo_dir, &["checkout", "-b", "feature/divergent"]);
+    fs::write(repo_dir.join("feat.txt"), "divergent\n").unwrap();
+    git_fixture(&repo_dir, &["add", "feat.txt"]);
+    git_fixture(&repo_dir, &["commit", "-m", "divergent commit"]);
+    let f1 = git_fixture(&repo_dir, &["rev-parse", "HEAD"]);
+    git_fixture(&repo_dir, &["checkout", "main"]);
+
+    let primary = GitRepo::discover(&repo_dir).unwrap();
+
+    // 1. No-op when `prepared.created == false` (shared tree is never touched).
+    let shared = prepare_claim_worktree(
+        &primary,
+        &ClaimWorktreeRequest::new(ClaimIsolationInput {
+            task_id: tid("T600"),
+            task_title: "Shared No-Op".to_owned(),
+            mode: ClaimIsolationMode::SharedTree,
+            active_claims_in_repo: 0,
+            custom_worktree_path: None,
+        }),
+    )
+    .unwrap();
+    assert!(!shared.created);
+    rollback_created_claim_worktree(&primary, &shared, &GitCommandConfig::default()).unwrap();
+    assert!(repo_dir.is_dir());
+
+    // 2. Roll back a freshly created worktree branched from non-HEAD `f1`: atomic
+    //    `git update-ref -d` cleans up BOTH the worktree AND `agent/t601-...` branch!
+    let mut req = ClaimWorktreeRequest::new(ClaimIsolationInput {
+        task_id: tid("T601"),
+        task_title: "Rollback Non Head Base".to_owned(),
+        mode: ClaimIsolationMode::Worktree,
+        active_claims_in_repo: 0,
+        custom_worktree_path: None,
+    });
+    req.base_ref = f1.clone();
+    let created = prepare_claim_worktree(&primary, &req).unwrap();
+    assert!(created.created);
+    assert_eq!(created.base_sha, f1);
+    let branch = created.branch.as_deref().unwrap();
+    assert!(primary.rev_parse(&format!("refs/heads/{branch}")).is_ok());
+
+    rollback_created_claim_worktree(&primary, &created, &GitCommandConfig::default()).unwrap();
+    assert!(!created.worktree_root.exists());
+    assert!(primary.list_linked_worktrees().unwrap().is_empty());
+    assert!(
+        GitRepo::discover(&repo_dir)
+            .unwrap()
+            .rev_parse(&format!("refs/heads/{branch}"))
+            .is_err(),
+        "rollback must delete newly created branch pointing at non-HEAD base_sha"
+    );
+
+    // 3. Safety guard: if commits were added on the worktree branch, rollback refuses
+    //    destructive removal (non-force) so unmerged work is never lost!
+    let created2 = prepare_claim_worktree(&primary, &req).unwrap();
+    fs::write(created2.worktree_root.join("extra.txt"), "work\n").unwrap();
+    git_fixture(&created2.worktree_root, &["add", "extra.txt"]);
+    git_fixture(&created2.worktree_root, &["commit", "-m", "agent commit"]);
+    let err = rollback_created_claim_worktree(&primary, &created2, &GitCommandConfig::default())
+        .expect_err("rollback must refuse to delete worktree with unmerged commits");
+    assert!(matches!(err, GitError::DestructiveRemovalRefused { .. }));
+    assert!(created2.worktree_root.is_dir());
 }

@@ -14,6 +14,7 @@ use anvil_core::{
     ActorId, AnvilConfig, ConfigLayer, ConfigLoadOptions, PrdId, StateLayout, TaskId, WorktreeKind,
     YamlLimits, load_config, redact_json_value, redact_text,
 };
+use anvil_git::GitError;
 use anvil_store::{
     ANVIL_STATE_DIRNAME, ClaimIdentity, ConflictHolderDiagnostics, EVENTS_LOG_FILENAME,
     MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME, Store, StoreError, canonicalize_repo_root,
@@ -96,6 +97,16 @@ pub enum CliError {
     #[error(transparent)]
     Store(#[from] StoreError),
 
+    #[error(transparent)]
+    Git(#[from] GitError),
+
+    #[error("{message} (worktree rollback also failed: {rollback_error})")]
+    ClaimRollbackFailed {
+        primary_code: &'static str,
+        message: String,
+        rollback_error: String,
+    },
+
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 
@@ -161,6 +172,20 @@ impl CliError {
             Self::Store(StoreError::MaxClaimAgeExceeded { .. }) => "max_claim_age_exceeded",
             Self::Store(StoreError::BundleInvariant { code, .. }) => code,
             Self::Store(_) => "store_error",
+            Self::Git(GitError::DirtySharedTree { .. }) => "dirty_shared_tree",
+            Self::Git(GitError::NotARepository { .. }) => "not_a_git_repository",
+            Self::Git(GitError::BareRepositoryUnsupported { .. }) => "bare_repository_unsupported",
+            Self::Git(GitError::UnbornHead { .. }) => "unborn_head",
+            Self::Git(GitError::InvalidRevision { .. }) => "invalid_git_revision",
+            Self::Git(GitError::NoMergeBase { .. }) => "no_merge_base",
+            Self::Git(GitError::WorktreeAlreadyExists { .. }) => "worktree_already_exists",
+            Self::Git(GitError::BranchAlreadyExists { .. }) => "branch_already_exists",
+            Self::Git(GitError::DestructiveRemovalRefused { .. }) => "destructive_removal_refused",
+            Self::Git(GitError::GitCommandTimedOut { .. }) => "git_command_timed_out",
+            Self::Git(GitError::GitCommandFailed { .. }) => "git_command_failed",
+            Self::Git(GitError::InvalidInput(_)) => "invalid_input",
+            Self::Git(_) => "git_error",
+            Self::ClaimRollbackFailed { .. } => "claim_rollback_failed",
             Self::Core(_) => "core_error",
             Self::Canonical(_) => "canonical_json_error",
             Self::Signing(_) => "signing_error",
@@ -232,6 +257,48 @@ impl CliError {
                 "message": message,
                 "task_id": holder.task_id,
                 "conflicts": serialize_conflicts(std::slice::from_ref(holder.as_ref())),
+            }),
+            Self::Git(GitError::DirtySharedTree {
+                repo_root,
+                dirty_paths,
+                truncated,
+            }) => json!({
+                "code": code,
+                "message": message,
+                "repo_root": repo_root.display().to_string(),
+                "dirty_paths": dirty_paths,
+                "truncated": truncated,
+            }),
+            Self::Git(GitError::WorktreeAlreadyExists { path }) => json!({
+                "code": code,
+                "message": message,
+                "path": path.display().to_string(),
+            }),
+            Self::Git(GitError::BranchAlreadyExists { branch }) => json!({
+                "code": code,
+                "message": message,
+                "branch": branch,
+            }),
+            Self::Git(GitError::DestructiveRemovalRefused {
+                name,
+                worktree_root,
+                reasons,
+            }) => json!({
+                "code": code,
+                "message": message,
+                "name": name,
+                "worktree_root": worktree_root.display().to_string(),
+                "reasons": reasons,
+            }),
+            Self::ClaimRollbackFailed {
+                primary_code,
+                rollback_error,
+                ..
+            } => json!({
+                "code": code,
+                "primary_code": primary_code,
+                "message": message,
+                "rollback_error": redact_text(rollback_error),
             }),
             _ => json!({
                 "code": code,

@@ -7,8 +7,8 @@
 //!   rewriting `.git/index`.
 //! - **Isolated `gix` MSRV boundary:** `gix` is strictly confined to `crates/anvil-git`
 //!   (`rust-version = "1.95"`) with `default-features = false` and zero network/HTTP/mutation
-//!   features, keeping `anvil-core`, `anvil-store`, and `anvil-cli` at MSRV `1.89` with zero
-//!   `serde_json/preserve_order` activation.
+//!   features, keeping `anvil-core`, `anvil-store`, `anvil-protocol`, and `anvil-mcp` at MSRV
+//!   `1.89` with zero `serde_json/preserve_order` activation.
 //! - **Accurate `WorktreeKind` classification (`OQ001`):** Classifies every checkout as
 //!   `primary`, `linked_harness`, or `anvil_managed` while sharing one deterministic canonical
 //!   repository identity (`canonical_repo_root`, `git_common_dir`, `repository_id`) across the
@@ -42,7 +42,8 @@ pub use worktree::{
     PreparedClaimWorktree, RemovalBlockReason, RemovedWorktree, WORKTREE_BRANCH_PREFIX,
     check_shared_tree_clean, format_agent_branch_name, format_worktree_dir_name,
     inspect_orphan_worktrees, merge_check, plan_claim_isolation, prepare_claim_worktree,
-    reconcile_orphan_worktrees, remove_orphan_worktree, slugify_title,
+    reconcile_orphan_worktrees, remove_orphan_worktree, rollback_created_claim_worktree,
+    slugify_title,
 };
 
 /// Domain prefix for deterministic canonical Git repository identifiers.
