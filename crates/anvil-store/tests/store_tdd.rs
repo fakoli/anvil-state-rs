@@ -6,17 +6,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anvil_core::{
-    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, ClaimStatus,
-    CommandProof, DiffProof, EvidenceBundle, EvidenceGatePolicy, LocalCommandRunner, PrdId,
-    PrdStatus, ProjectId, ProofId, SignerKey, TaskId, TaskStatus, Timestamp, TransitionError,
-    TrustList, VerificationContract, VerificationRequest, sha256_hex, sign_acceptance_proof,
+    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, BundleReviewPolicy, ClaimId,
+    ClaimStatus, ClosureResolution, CommandProof, DiffProof, EvidenceBundle, EvidenceGatePolicy,
+    LocalCommandRunner, PrdId, PrdStatus, ProjectId, ProofId, SignerKey, TaskId, TaskPriority,
+    TaskRevisedData, TaskStatus, Timestamp, TransitionError, TrustList, VerificationContract,
+    VerificationRequest, canonical_json_bytes, sha256_hex, sign_acceptance_proof,
     verify_task_commands,
 };
 use anvil_store::{
     AuditKind, BUSY_TIMEOUT_MS, BatchMutation, ClaimIdentity, ClaimTaskInput, ConflictKind,
-    CreateTaskInput, EVENTS_LOG_FILENAME, EventLogCorruptionKind, REQUIRED_TABLES,
-    RecordProgressInput, RenewClaimInput, RenewalOutcome, SCHEMA_VERSION, SNAPSHOT_COVERED_TABLES,
-    STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, StoreError, TransitionTaskInput,
+    CreateBundleInput, CreateTaskInput, EVENTS_LOG_FILENAME, EventLogCorruptionKind,
+    REQUIRED_TABLES, ReadOnlyStore, RecordProgressInput, RenewClaimInput, RenewalOutcome,
+    ReviseTaskInput, SCHEMA_VERSION, SNAPSHOT_COVERED_TABLES, STATE_DB_FILENAME,
+    STATE_LOCK_FILENAME, Store, StoreError, TransitionTaskInput, WithdrawBundleInput,
 };
 use rusqlite::Connection;
 
@@ -1491,7 +1493,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         ("bundle_members", 3),
         ("bundle_review_verdicts", 8),
         ("bundles", 10),
-        ("claims", 20),
+        ("claims", 21),
         ("conflict_locks", 4),
         ("events_index", 7),
         ("evidence_attempts", 12),
@@ -1501,7 +1503,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         ("prds", 13),
         ("progress_entries", 7),
         ("task_evidence", 7),
-        ("tasks", 13),
+        ("tasks", 17),
     ];
     for (table, expected_cols) in expected_col_counts {
         let mut col_stmt = conn
@@ -1552,11 +1554,11 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         ),
         (
             "tasks",
-            "UPDATE tasks SET block_reason = 'snapshot sensitivity check' WHERE task_id = 'T001';",
+            "UPDATE tasks SET description = 'updated desc', priority = 'high', revision = 2, block_reason = 'snapshot sensitivity check', closure_resolution = '{\"kind\":\"cancelled\"}' WHERE task_id = 'T001';",
         ),
         (
             "claims",
-            "UPDATE claims SET generation = 2, harness_name = 'codex', session_id = 'sess-1', session_tag = 'tag-a', worktree_kind = 'anvil_managed' WHERE claim_id = 'CLM-001';",
+            "UPDATE claims SET generation = 2, harness_name = 'codex', session_id = 'sess-1', session_tag = 'tag-a', worktree_kind = 'anvil_managed', branch = 'feat/snapshot-branch' WHERE claim_id = 'CLM-001';",
         ),
         (
             "conflict_locks",
@@ -2792,4 +2794,1318 @@ fn store_tdd_batched_submit_with_attempts_preserves_replay_parity_lossless_gate_
             .len(),
         4
     );
+}
+
+#[test]
+fn task_revised_optimistic_cas_persists_metadata_and_replays_identically() {
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = ts("2026-12-08T10:00:00Z");
+    let lead = actor("human:lead");
+    let worker = actor("agent:rust-builder-2");
+
+    let store = Store::init(
+        dir.path(),
+        ProjectId::new("anvil-v03-revise").unwrap(),
+        "Anvil v0.3 Revise",
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    let prd_id = PrdId::new("PRD-001").unwrap();
+    store
+        .create_prd(
+            prd_id.clone(),
+            "Web Port",
+            sha256_hex(b"prd-v03"),
+            lead.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&ApprovalAuthority::human_confirmed(lead.clone())),
+            lead.clone(),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+
+    // 1. Create T001 with explicit metadata & custom VerificationContract settings
+    let t1_id = TaskId::new("T001").unwrap();
+    let custom_contract = VerificationContract {
+        required_commands: vec!["cargo test --locked -p anvil-core".to_owned()],
+        require_independent_verification: true,
+        require_diff_proof: true,
+        max_command_timeout_secs: 120,
+        max_output_bytes: 2_097_152,
+    };
+    store
+        .create_task_with_metadata(
+            CreateTaskInput {
+                task_id: t1_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Initial Title".to_owned(),
+                acceptance_criteria: vec!["AC1".to_owned()],
+                conflict_files: vec!["crates/anvil-core/src/models.rs".to_owned()],
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: custom_contract.clone(),
+            },
+            "Initial description".to_owned(),
+            TaskPriority::Low,
+            lead.clone(),
+            t0.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+
+    let t1_initial = store.get_task(&t1_id).unwrap();
+    assert_eq!(t1_initial.description, "Initial description");
+    assert_eq!(t1_initial.priority, TaskPriority::Low);
+    assert_eq!(t1_initial.revision, 1);
+    assert_eq!(t1_initial.closure_resolution, None);
+
+    // 2. Revise drafted task with matching expected_revision / expected_status / expected_updated_at
+    let rev2_event = store
+        .revise_task(
+            ReviseTaskInput {
+                task_id: t1_id.clone(),
+                expected_revision: 1,
+                expected_status: Some(TaskStatus::Drafted),
+                expected_updated_at: Some(t1_initial.updated_at),
+                title: Some("  Revised Draft Title  ".to_owned()),
+                description: Some("Detailed multi-line\ndescription for v0.3".to_owned()),
+                priority: Some(TaskPriority::High),
+                acceptance_criteria: Some(vec!["AC1 updated".to_owned(), "AC2 added".to_owned()]),
+                verification_commands: Some(vec![
+                    "cargo test --locked -p anvil-core -p anvil-store".to_owned(),
+                ]),
+                likely_files: Some(vec![
+                    "./crates/anvil-store//src/store.rs".to_owned(),
+                    "crates/anvil-core/src/models.rs".to_owned(),
+                    "crates/anvil-core/src/models.rs".to_owned(),
+                ]),
+                note: Some("Tightened acceptance contract".to_owned()),
+            },
+            lead.clone(),
+            t0.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(rev2_event.payload.action_name(), "task_revised");
+
+    let t1_rev2 = store.get_task(&t1_id).unwrap();
+    assert_eq!(t1_rev2.revision, 2);
+    assert_eq!(t1_rev2.title, "Revised Draft Title");
+    assert_eq!(
+        t1_rev2.description,
+        "Detailed multi-line\ndescription for v0.3"
+    );
+    assert_eq!(t1_rev2.priority, TaskPriority::High);
+    assert_eq!(
+        t1_rev2.acceptance_criteria,
+        vec!["AC1 updated".to_owned(), "AC2 added".to_owned()]
+    );
+    assert_eq!(
+        t1_rev2.verification_contract.required_commands,
+        vec!["cargo test --locked -p anvil-core -p anvil-store".to_owned()]
+    );
+    // Non-command VerificationContract settings must remain untouched!
+    assert!(t1_rev2.verification_contract.require_diff_proof);
+    assert_eq!(t1_rev2.verification_contract.max_command_timeout_secs, 120);
+    assert_eq!(t1_rev2.verification_contract.max_output_bytes, 2_097_152);
+    assert_eq!(
+        t1_rev2.conflict_files,
+        vec![
+            "crates/anvil-core/src/models.rs".to_owned(),
+            "crates/anvil-store/src/store.rs".to_owned(),
+        ]
+    );
+
+    // 3. Promote to ready and revise again (`ready` is editable; revision bumps 2 -> 3)
+    store
+        .transition_task(
+            &t1_id,
+            TaskStatus::Reviewed,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(6).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &t1_id,
+            TaskStatus::Ready,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(7).unwrap(),
+        )
+        .unwrap();
+    let t1_ready = store.get_task(&t1_id).unwrap();
+    assert_eq!(t1_ready.revision, 2);
+
+    store
+        .revise_task(
+            ReviseTaskInput {
+                task_id: t1_id.clone(),
+                expected_revision: 2,
+                expected_status: Some(TaskStatus::Ready),
+                expected_updated_at: Some(t1_ready.updated_at),
+                title: None,
+                description: None,
+                priority: Some(TaskPriority::Critical),
+                acceptance_criteria: None,
+                verification_commands: Some(vec![
+                    "cargo test --locked -p anvil-core -p anvil-store".to_owned(),
+                    "cargo clippy --locked -p anvil-core -p anvil-store --all-targets -- -D warnings"
+                        .to_owned(),
+                ]),
+                likely_files: None,
+                note: None,
+            },
+            lead.clone(),
+            t0.checked_add_secs(8).unwrap(),
+        )
+        .unwrap();
+    let t1_rev3 = store.get_task(&t1_id).unwrap();
+    assert_eq!(t1_rev3.revision, 3);
+    assert_eq!(t1_rev3.priority, TaskPriority::Critical);
+    assert_eq!(t1_rev3.title, "Revised Draft Title");
+    assert_eq!(t1_rev3.verification_contract.required_commands.len(), 2);
+
+    // 4. Claim T001 with Git branch metadata
+    let claim_id = ClaimId::new("CLM-BRANCH-1").unwrap();
+    store
+        .claim_task_with_branch(
+            ClaimTaskInput {
+                task_id: t1_id.clone(),
+                claim_id: claim_id.clone(),
+                holder: worker.clone(),
+                lease_ttl_secs: 600,
+                max_claim_age_secs: 1800,
+                identity: ClaimIdentity::default(),
+                now: t0.checked_add_secs(9).unwrap(),
+            },
+            Some("feat/v03-t003-1-task-revised-store".to_owned()),
+        )
+        .unwrap();
+    let claim = store.get_claim(&claim_id).unwrap();
+    assert_eq!(
+        claim.branch.as_deref(),
+        Some("feat/v03-t003-1-task-revised-store")
+    );
+
+    // 5. Create T002 and close it with typed ClosureResolution::Duplicate
+    let t2_id = TaskId::new("T002").unwrap();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: t2_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Duplicate task".to_owned(),
+                acceptance_criteria: vec!["AC".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract::default(),
+            },
+            lead.clone(),
+            t0.checked_add_secs(10).unwrap(),
+        )
+        .unwrap();
+
+    // Closing as duplicate of self must fail closed
+    assert!(matches!(
+        store.close_task_with_resolution(
+            &t2_id,
+            ClosureResolution::Duplicate {
+                duplicate_of: t2_id.clone(),
+            },
+            "self dup".to_owned(),
+            lead.clone(),
+            t0.checked_add_secs(11).unwrap(),
+        ),
+        Err(StoreError::Transition(
+            TransitionError::ClosureValidationFailed { .. }
+        ))
+    ));
+
+    store
+        .close_task_with_resolution(
+            &t2_id,
+            ClosureResolution::Duplicate {
+                duplicate_of: t1_id.clone(),
+            },
+            "Superseded by T001".to_owned(),
+            lead.clone(),
+            t0.checked_add_secs(12).unwrap(),
+        )
+        .unwrap();
+    let t2_closed = store.get_task(&t2_id).unwrap();
+    assert_eq!(t2_closed.status, TaskStatus::Closed);
+    assert_eq!(
+        t2_closed.closure_resolution,
+        Some(ClosureResolution::Duplicate {
+            duplicate_of: t1_id.clone(),
+        })
+    );
+
+    // 6. Live canonical snapshot MUST match replay_from_empty() byte-for-byte
+    let live_snap = store.canonical_snapshot().unwrap();
+    let (replayed_store, report) = Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(report.state_sha256, live_snap.state_sha256);
+
+    let replayed_t1 = replayed_store.get_task(&t1_id).unwrap();
+    assert_eq!(replayed_t1.revision, 3);
+    assert_eq!(replayed_t1.priority, TaskPriority::Critical);
+    assert_eq!(
+        replayed_t1.description,
+        "Detailed multi-line\ndescription for v0.3"
+    );
+    assert_eq!(
+        replayed_store
+            .get_claim(&claim_id)
+            .unwrap()
+            .branch
+            .as_deref(),
+        Some("feat/v03-t003-1-task-revised-store")
+    );
+    assert_eq!(
+        replayed_store.get_task(&t2_id).unwrap().closure_resolution,
+        Some(ClosureResolution::Duplicate {
+            duplicate_of: t1_id,
+        })
+    );
+}
+
+#[test]
+fn task_revised_rejects_stale_cas_non_editable_statuses_bundles_and_invalid_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = ts("2026-12-08T10:00:00Z");
+    let lead = actor("human:lead");
+    let worker = actor("agent:worker");
+    let reviewer = actor("human:reviewer");
+
+    let store = Store::init(
+        dir.path(),
+        ProjectId::new("anvil-v03-guards").unwrap(),
+        "Anvil v0.3 Guards",
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy {
+            require_independent_verification: false,
+            ..EvidenceGatePolicy::default()
+        },
+    )
+    .unwrap();
+    let prd_id = PrdId::new("PRD-001").unwrap();
+    store
+        .create_prd(
+            prd_id.clone(),
+            "Guards PRD",
+            sha256_hex(b"guards"),
+            lead.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&ApprovalAuthority::human_confirmed(lead.clone())),
+            lead.clone(),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+
+    let make_task = |id: &str, secs: i64| {
+        let tid = TaskId::new(id).unwrap();
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: tid.clone(),
+                    prd_id: prd_id.clone(),
+                    title: format!("Task {id}"),
+                    acceptance_criteria: vec!["AC1".to_owned()],
+                    conflict_files: vec![format!("src/{id}.rs")],
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test".to_owned()],
+                        require_independent_verification: false,
+                        require_diff_proof: false,
+                        ..VerificationContract::default()
+                    },
+                },
+                lead.clone(),
+                t0.checked_add_secs(secs).unwrap(),
+            )
+            .unwrap();
+        tid
+    };
+
+    let t_cas = make_task("T001", 4);
+    let t_bundle = make_task("T002", 5);
+    let t_blocked = make_task("T003", 6);
+    let t_closed = make_task("T004", 7);
+
+    // Promote T001 to ready
+    store
+        .transition_task(
+            &t_cas,
+            TaskStatus::Reviewed,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(8).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &t_cas,
+            TaskStatus::Ready,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(9).unwrap(),
+        )
+        .unwrap();
+    let t_cas_view = store.get_task(&t_cas).unwrap();
+    let bytes_before = fs::read(store.events_log_path()).unwrap();
+
+    // 1. Stale expected_revision (0 and 2), wrong expected_status, wrong expected_updated_at
+    for bad_input in [
+        ReviseTaskInput {
+            task_id: t_cas.clone(),
+            expected_revision: 0,
+            expected_status: None,
+            expected_updated_at: None,
+            title: Some("Nope".to_owned()),
+            description: None,
+            priority: None,
+            acceptance_criteria: None,
+            verification_commands: None,
+            likely_files: None,
+            note: None,
+        },
+        ReviseTaskInput {
+            task_id: t_cas.clone(),
+            expected_revision: 2,
+            expected_status: None,
+            expected_updated_at: None,
+            title: Some("Nope".to_owned()),
+            description: None,
+            priority: None,
+            acceptance_criteria: None,
+            verification_commands: None,
+            likely_files: None,
+            note: None,
+        },
+        ReviseTaskInput {
+            task_id: t_cas.clone(),
+            expected_revision: 1,
+            expected_status: Some(TaskStatus::Drafted),
+            expected_updated_at: None,
+            title: Some("Nope".to_owned()),
+            description: None,
+            priority: None,
+            acceptance_criteria: None,
+            verification_commands: None,
+            likely_files: None,
+            note: None,
+        },
+        ReviseTaskInput {
+            task_id: t_cas.clone(),
+            expected_revision: 1,
+            expected_status: Some(TaskStatus::Ready),
+            expected_updated_at: Some(t0),
+            title: Some("Nope".to_owned()),
+            description: None,
+            priority: None,
+            acceptance_criteria: None,
+            verification_commands: None,
+            likely_files: None,
+            note: None,
+        },
+    ] {
+        let err = store
+            .revise_task(bad_input, lead.clone(), t0.checked_add_secs(10).unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::TaskRevisionConflict { .. }),
+            "expected TaskRevisionConflict, got {err:?}"
+        );
+    }
+
+    // 2. Validation failures: empty patch, note-only patch, blank title, secret literal, bidi char,
+    //    clearing readiness contract on Ready task
+    let invalid_inputs = [
+        ReviseTaskInput {
+            task_id: t_cas.clone(),
+            expected_revision: 1,
+            expected_status: None,
+            expected_updated_at: None,
+            title: None,
+            description: None,
+            priority: None,
+            acceptance_criteria: None,
+            verification_commands: None,
+            likely_files: None,
+            note: Some("note without editable fields".to_owned()),
+        },
+        ReviseTaskInput {
+            task_id: t_cas.clone(),
+            expected_revision: 1,
+            expected_status: None,
+            expected_updated_at: None,
+            title: Some("   ".to_owned()),
+            description: None,
+            priority: None,
+            acceptance_criteria: None,
+            verification_commands: None,
+            likely_files: None,
+            note: None,
+        },
+        ReviseTaskInput {
+            task_id: t_cas.clone(),
+            expected_revision: 1,
+            expected_status: None,
+            expected_updated_at: None,
+            title: None,
+            description: Some("token=ghp_1234567890abcdefghijklmnopqrstuvwxyz".to_owned()),
+            priority: None,
+            acceptance_criteria: None,
+            verification_commands: None,
+            likely_files: None,
+            note: None,
+        },
+        ReviseTaskInput {
+            task_id: t_cas.clone(),
+            expected_revision: 1,
+            expected_status: None,
+            expected_updated_at: None,
+            title: Some("Title with \u{202E}bidi".to_owned()),
+            description: None,
+            priority: None,
+            acceptance_criteria: None,
+            verification_commands: None,
+            likely_files: None,
+            note: None,
+        },
+        ReviseTaskInput {
+            task_id: t_cas.clone(),
+            expected_revision: 1,
+            expected_status: None,
+            expected_updated_at: None,
+            title: None,
+            description: None,
+            priority: None,
+            acceptance_criteria: Some(Vec::new()),
+            verification_commands: None,
+            likely_files: None,
+            note: None,
+        },
+        ReviseTaskInput {
+            task_id: t_cas.clone(),
+            expected_revision: 1,
+            expected_status: None,
+            expected_updated_at: None,
+            title: None,
+            description: None,
+            priority: None,
+            acceptance_criteria: None,
+            verification_commands: Some(Vec::new()),
+            likely_files: None,
+            note: None,
+        },
+    ];
+    for bad in invalid_inputs {
+        let err = store
+            .revise_task(bad, lead.clone(), t0.checked_add_secs(11).unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidTaskRevision { .. }),
+            "expected InvalidTaskRevision, got {err:?}"
+        );
+    }
+
+    // Path traversal in likely_files fails closed
+    assert!(
+        store
+            .revise_task(
+                ReviseTaskInput {
+                    task_id: t_cas.clone(),
+                    expected_revision: 1,
+                    expected_status: None,
+                    expected_updated_at: None,
+                    title: None,
+                    description: None,
+                    priority: None,
+                    acceptance_criteria: None,
+                    verification_commands: None,
+                    likely_files: Some(vec!["../escape.rs".to_owned()]),
+                    note: None,
+                },
+                lead.clone(),
+                t0.checked_add_secs(12).unwrap(),
+            )
+            .is_err()
+    );
+
+    // Zero bytes appended to events.jsonl across all rejections, and rejections audited
+    assert_eq!(fs::read(store.events_log_path()).unwrap(), bytes_before);
+    assert_eq!(store.get_task(&t_cas).unwrap(), t_cas_view);
+    assert!(
+        store
+            .read_audit_log()
+            .unwrap()
+            .iter()
+            .any(|a| a.kind == AuditKind::Rejection && a.action == "task_revised")
+    );
+
+    // Invalid branch names refused by claim_task_with_branch
+    assert!(matches!(
+        store.claim_task_with_branch(
+            ClaimTaskInput {
+                task_id: t_cas.clone(),
+                claim_id: ClaimId::new("CLM-BAD-BR").unwrap(),
+                holder: worker.clone(),
+                lease_ttl_secs: 300,
+                max_claim_age_secs: 600,
+                identity: ClaimIdentity::default(),
+                now: t0.checked_add_secs(13).unwrap(),
+            },
+            Some("-bad..branch".to_owned()),
+        ),
+        Err(StoreError::InvalidClaimMetadata(_))
+    ));
+
+    // 3. Non-editable statuses: blocked, closed, claimed, in_progress, needs_review, accepted, done
+    store
+        .transition_task(
+            &t_blocked,
+            TaskStatus::Reviewed,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(14).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &t_blocked,
+            TaskStatus::Ready,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(14).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &t_blocked,
+            TaskStatus::Blocked,
+            Some("waiting on upstream".to_owned()),
+            lead.clone(),
+            t0.checked_add_secs(14).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &t_closed,
+            TaskStatus::Closed,
+            Some("no longer needed".to_owned()),
+            lead.clone(),
+            t0.checked_add_secs(15).unwrap(),
+        )
+        .unwrap();
+    for tid in [&t_blocked, &t_closed] {
+        let err = store
+            .revise_task(
+                ReviseTaskInput {
+                    task_id: tid.clone(),
+                    expected_revision: 1,
+                    expected_status: None,
+                    expected_updated_at: None,
+                    title: Some("Blocked edit".to_owned()),
+                    description: None,
+                    priority: None,
+                    acceptance_criteria: None,
+                    verification_commands: None,
+                    likely_files: None,
+                    note: None,
+                },
+                lead.clone(),
+                t0.checked_add_secs(16).unwrap(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::TaskNotEditable { .. }));
+    }
+
+    let claim_id = ClaimId::new("CLM-LOCK").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: t_cas.clone(),
+            claim_id: claim_id.clone(),
+            holder: worker.clone(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 1800,
+            identity: ClaimIdentity::default(),
+            now: t0.checked_add_secs(17).unwrap(),
+        })
+        .unwrap();
+    let assert_not_editable = |tid: &TaskId, secs: i64| {
+        let err = store
+            .revise_task(
+                ReviseTaskInput {
+                    task_id: tid.clone(),
+                    expected_revision: 1,
+                    expected_status: None,
+                    expected_updated_at: None,
+                    title: Some("Should fail".to_owned()),
+                    description: None,
+                    priority: None,
+                    acceptance_criteria: None,
+                    verification_commands: None,
+                    likely_files: None,
+                    note: None,
+                },
+                lead.clone(),
+                t0.checked_add_secs(secs).unwrap(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::TaskNotEditable { .. }),
+            "expected TaskNotEditable for {tid} at +{secs}s, got {err:?}"
+        );
+    };
+    // Claimed
+    assert_not_editable(&t_cas, 18);
+
+    // InProgress
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: claim_id.clone(),
+            task_id: t_cas.clone(),
+            actor: worker.clone(),
+            expected_generation: Some(1),
+            session_id: None,
+            phase: "green".to_owned(),
+            summary: "implemented".to_owned(),
+            files_touched: vec!["src/T001.rs".to_owned()],
+            now: t0.checked_add_secs(19).unwrap(),
+        })
+        .unwrap();
+    assert_not_editable(&t_cas, 20);
+
+    // NeedsReview
+    let bundle = EvidenceBundle {
+        command_proofs: vec![CommandProof {
+            id: ProofId::new("PRF-CMD-1").unwrap(),
+            command: "cargo test".to_owned(),
+            exit_code: 0,
+            stdout_sha256: sha256_hex(b"ok"),
+            stderr_sha256: sha256_hex(b""),
+            duration_ms: 5,
+            recorded_at: t0.checked_add_secs(21).unwrap(),
+            working_dir_rel: None,
+        }],
+        diff_proofs: Vec::new(),
+        assertion_proofs: Vec::new(),
+    };
+    store
+        .submit_evidence(
+            &t_cas,
+            &claim_id,
+            bundle.clone(),
+            worker.clone(),
+            t0.checked_add_secs(22).unwrap(),
+        )
+        .unwrap();
+    assert_not_editable(&t_cas, 23);
+
+    // Accepted & Done (relax independent verification in policy for this status-lock test)
+    let signer = SignerKey::generate().unwrap();
+    let trust = TrustList::from_entries([signer.public_key_hex()]);
+    let mut proof = AcceptanceProof {
+        id: ProofId::new("PRF-ACC-1").unwrap(),
+        project_id: ProjectId::new("anvil-v03-guards").unwrap(),
+        prd_id: prd_id.clone(),
+        task_id: t_cas.clone(),
+        claim_id: claim_id.clone(),
+        decision: AcceptanceDecision::Approved,
+        reviewer_id: reviewer.clone(),
+        accepted_at: t0.checked_add_secs(24).unwrap(),
+        evidence_digest: bundle.digest().unwrap(),
+        verified_proof_id: None,
+        rationale: Some("lgtm".to_owned()),
+        algorithm: String::new(),
+        public_key: String::new(),
+        signer_id: String::new(),
+        signature: String::new(),
+    };
+    sign_acceptance_proof(&signer, &mut proof).unwrap();
+    let reviewer_auth = ApprovalAuthority::human_confirmed(reviewer.clone());
+    store
+        .apply_review(
+            proof,
+            &trust,
+            &trust,
+            Some(&reviewer_auth),
+            reviewer.clone(),
+            t0.checked_add_secs(25).unwrap(),
+        )
+        .unwrap();
+    assert_not_editable(&t_cas, 26);
+
+    store
+        .complete_task(
+            &t_cas,
+            &claim_id,
+            &trust,
+            &trust,
+            lead.clone(),
+            t0.checked_add_secs(27).unwrap(),
+        )
+        .unwrap();
+    assert_not_editable(&t_cas, 28);
+
+    // 4. Non-terminal bundle ownership blocks edits until withdrawn
+    store
+        .transition_task(
+            &t_bundle,
+            TaskStatus::Reviewed,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(29).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &t_bundle,
+            TaskStatus::Ready,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(30).unwrap(),
+        )
+        .unwrap();
+    store
+        .create_bundle(CreateBundleInput {
+            bundle_id: "BND-REV-1".to_owned(),
+            prd_id: prd_id.clone(),
+            coordinator: lead.clone(),
+            member_task_ids: vec![t_bundle.clone()],
+            review_policy: BundleReviewPolicy::default(),
+            replaces_bundle_id: None,
+            actor: lead.clone(),
+            now: t0.checked_add_secs(31).unwrap(),
+        })
+        .unwrap();
+    assert_not_editable(&t_bundle, 32);
+
+    store
+        .withdraw_bundle(WithdrawBundleInput {
+            bundle_id: "BND-REV-1".to_owned(),
+            reason: "unbundle to edit".to_owned(),
+            actor: lead.clone(),
+            now: t0.checked_add_secs(33).unwrap(),
+        })
+        .unwrap();
+    store
+        .revise_task(
+            ReviseTaskInput {
+                task_id: t_bundle.clone(),
+                expected_revision: 1,
+                expected_status: Some(TaskStatus::Ready),
+                expected_updated_at: None,
+                title: Some("Editable after withdraw".to_owned()),
+                description: None,
+                priority: None,
+                acceptance_criteria: None,
+                verification_commands: None,
+                likely_files: None,
+                note: None,
+            },
+            lead.clone(),
+            t0.checked_add_secs(34).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(store.get_task(&t_bundle).unwrap().revision, 2);
+
+    // 5. Tampered events.jsonl with illegal TaskRevised (revision gap) fails replay closed
+    let tamper_dir = tempfile::tempdir().unwrap();
+    let tamper_store = Store::init(
+        tamper_dir.path(),
+        ProjectId::new("anvil-v03-tamper").unwrap(),
+        "Tamper",
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    tamper_store
+        .create_prd(
+            prd_id.clone(),
+            "Tamper PRD",
+            sha256_hex(b"tamper"),
+            lead.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    let tid = TaskId::new("T001").unwrap();
+    let created_ev = tamper_store
+        .create_task(
+            CreateTaskInput {
+                task_id: tid.clone(),
+                prd_id: prd_id.clone(),
+                title: "Initial".to_owned(),
+                acceptance_criteria: vec!["AC1".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract::default(),
+            },
+            lead.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    let bad_rev_event = anvil_core::Event::new(
+        created_ev.seq + 1,
+        Some(created_ev.id),
+        t0.checked_add_secs(3).unwrap(),
+        lead,
+        anvil_core::EventPayload::TaskRevised(TaskRevisedData {
+            task_id: tid,
+            revision: 3, // Skipped revision 2!
+            title: Some("Forged gap".to_owned()),
+            description: None,
+            priority: None,
+            acceptance_criteria: None,
+            verification_commands: None,
+            conflict_files: None,
+            note: None,
+        }),
+    )
+    .unwrap();
+    let mut log_bytes = fs::read(tamper_store.events_log_path()).unwrap();
+    log_bytes.extend_from_slice(&canonical_json_bytes(&bad_rev_event).unwrap());
+    log_bytes.push(b'\n');
+    fs::write(tamper_store.events_log_path(), log_bytes).unwrap();
+    assert!(matches!(
+        Store::replay_from_empty(tamper_dir.path()),
+        Err(StoreError::CorruptEventLog {
+            line: 4,
+            kind: EventLogCorruptionKind::ProjectionInvariant,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn pre_v03_event_log_and_sqlite_projection_replay_and_upgrade_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = ts("2026-12-08T10:00:00Z");
+    let t1 = t0.checked_add_secs(1).unwrap();
+    let t2 = t0.checked_add_secs(2).unwrap();
+    let t3 = t0.checked_add_secs(3).unwrap();
+    let t4 = t0.checked_add_secs(4).unwrap();
+    let t5 = t0.checked_add_secs(5).unwrap();
+    let t6 = t0.checked_add_secs(6).unwrap();
+    let t_exp = t0.checked_add_secs(600).unwrap();
+    let t_max = t0.checked_add_secs(1800).unwrap();
+
+    // Build an authentic pre-v0.3 events.jsonl using raw pre-v0.3 JSON objects
+    // (no description, no priority, no closure_resolution, no branch, zero task_revised events).
+    let make_pre_v03_line = |seq: u64,
+                             parent_id: Option<&str>,
+                             timestamp: Timestamp,
+                             actor: &str,
+                             payload: serde_json::Value| {
+        let mut preimage = serde_json::Map::new();
+        preimage.insert("actor".to_owned(), serde_json::json!(actor));
+        if let Some(pid) = parent_id {
+            preimage.insert("parent_id".to_owned(), serde_json::json!(pid));
+        }
+        preimage.insert("payload".to_owned(), payload.clone());
+        preimage.insert("seq".to_owned(), serde_json::json!(seq));
+        preimage.insert(
+            "timestamp".to_owned(),
+            serde_json::json!(timestamp.to_rfc3339_z()),
+        );
+        let digest = anvil_core::domain_separated_sha256(
+            anvil_core::DOMAIN_EVENT_ID,
+            &serde_json::Value::Object(preimage),
+        )
+        .unwrap();
+        let event_id = format!("E-{}", &digest[..16]);
+
+        let mut ev = serde_json::Map::new();
+        ev.insert("actor".to_owned(), serde_json::json!(actor));
+        ev.insert("id".to_owned(), serde_json::json!(event_id));
+        if let Some(pid) = parent_id {
+            ev.insert("parent_id".to_owned(), serde_json::json!(pid));
+        }
+        ev.insert("payload".to_owned(), payload);
+        ev.insert("seq".to_owned(), serde_json::json!(seq));
+        ev.insert(
+            "timestamp".to_owned(),
+            serde_json::json!(timestamp.to_rfc3339_z()),
+        );
+        let line = canonical_json_bytes(&serde_json::Value::Object(ev)).unwrap();
+        (event_id, line)
+    };
+
+    let (e1, l1) = make_pre_v03_line(
+        1,
+        None,
+        t0,
+        "cli:init",
+        serde_json::json!({
+            "action": "project_initialized",
+            "data": {
+                "name": "Legacy Pre-v0.3 Project",
+                "policy": {
+                    "delegated_approval": {"enabled": false, "min_independent_reviews": 3},
+                    "forbid_self_review": true,
+                    "require_independent_verification": true,
+                    "strict_evidence_gate": true
+                },
+                "project_id": "legacy-v02"
+            }
+        }),
+    );
+    let prd_hash = sha256_hex(b"pre-v03-prd");
+    let (e2, l2) = make_pre_v03_line(
+        2,
+        Some(&e1),
+        t1,
+        "human:lead",
+        serde_json::json!({
+            "action": "prd_created",
+            "data": {
+                "content_sha256": prd_hash,
+                "prd_id": "PRD-001",
+                "title": "Pre-v0.3 PRD"
+            }
+        }),
+    );
+    let (e3, l3) = make_pre_v03_line(
+        3,
+        Some(&e2),
+        t2,
+        "human:lead",
+        serde_json::json!({
+            "action": "prd_status_changed",
+            "data": {
+                "from": "draft",
+                "prd_id": "PRD-001",
+                "to": "approved"
+            }
+        }),
+    );
+    let (e4, l4) = make_pre_v03_line(
+        4,
+        Some(&e3),
+        t3,
+        "human:lead",
+        serde_json::json!({
+            "action": "task_created",
+            "data": {
+                "acceptance_criteria": ["AC1"],
+                "conflict_files": ["src/lib.rs"],
+                "depends_on": [],
+                "prd_id": "PRD-001",
+                "task_id": "T001",
+                "title": "Legacy Task 1",
+                "verification_contract": {
+                    "max_command_timeout_secs": 60,
+                    "max_output_bytes": 1048576,
+                    "require_diff_proof": false,
+                    "require_independent_verification": true,
+                    "required_commands": ["cargo test"]
+                }
+            }
+        }),
+    );
+    let (e5, l5) = make_pre_v03_line(
+        5,
+        Some(&e4),
+        t4,
+        "human:lead",
+        serde_json::json!({
+            "action": "task_status_changed",
+            "data": {
+                "from": "drafted",
+                "task_id": "T001",
+                "to": "ready"
+            }
+        }),
+    );
+    let (e6, l6) = make_pre_v03_line(
+        6,
+        Some(&e5),
+        t5,
+        "agent:w1",
+        serde_json::json!({
+            "action": "task_claimed",
+            "data": {
+                "claim_id": "CLM-OLD-1",
+                "conflict_files": ["src/lib.rs"],
+                "generation": 1,
+                "holder": "agent:w1",
+                "lease_expires_at": t_exp.to_rfc3339_z(),
+                "max_expires_at": t_max.to_rfc3339_z(),
+                "prd_id": "PRD-001",
+                "task_id": "T001"
+            }
+        }),
+    );
+    let (_e7, l7) = make_pre_v03_line(
+        7,
+        Some(&e6),
+        t6,
+        "human:lead",
+        serde_json::json!({
+            "action": "task_created",
+            "data": {
+                "acceptance_criteria": ["AC2"],
+                "conflict_files": [],
+                "depends_on": [],
+                "prd_id": "PRD-001",
+                "task_id": "T002",
+                "title": "Legacy Draft Task 2",
+                "verification_contract": {
+                    "max_command_timeout_secs": 60,
+                    "max_output_bytes": 1048576,
+                    "require_diff_proof": false,
+                    "require_independent_verification": true,
+                    "required_commands": ["cargo test"]
+                }
+            }
+        }),
+    );
+
+    let mut raw_log = Vec::new();
+    for line in [&l1, &l2, &l3, &l4, &l5, &l6, &l7] {
+        raw_log.extend_from_slice(line);
+        raw_log.push(b'\n');
+    }
+    fs::write(dir.path().join(EVENTS_LOG_FILENAME), &raw_log).unwrap();
+
+    // 1. Replay pre-v0.3 events.jsonl from empty: zero schema errors, exact defaults preserved!
+    let (store, report) = Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(report.events_replayed, 7);
+
+    let t1_view = store.get_task(&TaskId::new("T001").unwrap()).unwrap();
+    assert_eq!(t1_view.description, "");
+    assert_eq!(t1_view.priority, TaskPriority::Medium);
+    assert_eq!(t1_view.revision, 1);
+    assert_eq!(t1_view.closure_resolution, None);
+    let claim_view = store
+        .get_claim(&ClaimId::new("CLM-OLD-1").unwrap())
+        .unwrap();
+    assert_eq!(claim_view.branch, None);
+
+    // 2. Also prove an un-upgraded pre-v0.3 SQLite projection (13-col tasks, 20-col claims)
+    //    can be read strictly read-only AND upgraded transparently on read-write open!
+    let pre_db_dir = tempfile::tempdir().unwrap();
+    fs::write(pre_db_dir.path().join(EVENTS_LOG_FILENAME), &raw_log).unwrap();
+    {
+        let replayed_conn = Connection::open(store.db_path()).unwrap();
+        let pre_conn = Connection::open(pre_db_dir.path().join(STATE_DB_FILENAME)).unwrap();
+        // Copy replayed state into an authentic 13-col tasks / 20-col claims DB
+        pre_conn
+            .execute_batch(
+                r#"
+                PRAGMA journal_mode = WAL;
+                PRAGMA foreign_keys = OFF;
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE prds (
+                    prd_id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL,
+                    content_sha256 TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+                    material_sha256 TEXT, approved_revision INTEGER, approved_content_sha256 TEXT,
+                    approved_material_sha256 TEXT, content_event_id TEXT,
+                    approved_content_event_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE prd_revisions (
+                    prd_id TEXT NOT NULL, revision INTEGER NOT NULL, title TEXT NOT NULL,
+                    source_sha256 TEXT NOT NULL, material_sha256 TEXT, content_event_id TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL, PRIMARY KEY (prd_id, revision)
+                );
+                CREATE TABLE prd_requirements (
+                    prd_id TEXT NOT NULL, requirement_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                    text TEXT NOT NULL, status TEXT NOT NULL, superseded_at_revision INTEGER,
+                    content_event_id TEXT NOT NULL, recorded_at TEXT NOT NULL,
+                    PRIMARY KEY (prd_id, requirement_id, revision)
+                );
+                CREATE TABLE tasks (
+                    task_id TEXT PRIMARY KEY, prd_id TEXT NOT NULL, title TEXT NOT NULL,
+                    status TEXT NOT NULL, acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+                    verification_contract_json TEXT NOT NULL, depends_on_json TEXT NOT NULL,
+                    conflict_files_json TEXT NOT NULL, conflict_groups_json TEXT NOT NULL DEFAULT '[]',
+                    active_claim_id TEXT, block_reason TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE bundles (
+                    bundle_id TEXT PRIMARY KEY, prd_id TEXT NOT NULL, coordinator TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'planned', superseded_by TEXT, active_claim_id TEXT,
+                    review_policy_json TEXT NOT NULL DEFAULT '{}', checkpoint_json TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE bundle_claims (
+                    bundle_claim_id TEXT PRIMARY KEY, bundle_id TEXT NOT NULL, holder TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active', claimed_at TEXT NOT NULL,
+                    lease_expires_at TEXT NOT NULL, max_expires_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE bundle_members (
+                    bundle_id TEXT NOT NULL, task_id TEXT NOT NULL, position INTEGER NOT NULL,
+                    PRIMARY KEY (bundle_id, task_id)
+                );
+                CREATE TABLE bundle_review_verdicts (
+                    verdict_id TEXT PRIMARY KEY, bundle_id TEXT NOT NULL, review_round INTEGER NOT NULL,
+                    angle TEXT NOT NULL, reviewer_id TEXT NOT NULL, decision TEXT NOT NULL,
+                    notes TEXT, recorded_at TEXT NOT NULL
+                );
+                CREATE TABLE claims (
+                    claim_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, prd_id TEXT NOT NULL,
+                    holder TEXT NOT NULL, status TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1,
+                    bundle_claim_id TEXT, harness_name TEXT, session_id TEXT, session_tag TEXT,
+                    worktree_kind TEXT, claimed_at TEXT NOT NULL, lease_expires_at TEXT NOT NULL,
+                    max_expires_at TEXT NOT NULL, last_progress_seq INTEGER NOT NULL,
+                    last_renewed_progress_seq INTEGER NOT NULL, renewed_count INTEGER NOT NULL,
+                    conflict_files_json TEXT NOT NULL, conflict_groups_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE conflict_locks (
+                    file_path TEXT PRIMARY KEY, claim_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL, prd_id TEXT NOT NULL
+                );
+                CREATE TABLE progress_entries (
+                    seq INTEGER PRIMARY KEY, claim_id TEXT NOT NULL, task_id TEXT NOT NULL,
+                    phase TEXT NOT NULL, summary TEXT NOT NULL, files_touched_json TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL
+                );
+                CREATE TABLE task_evidence (
+                    seq INTEGER NOT NULL, task_id TEXT NOT NULL, claim_id TEXT NOT NULL,
+                    kind TEXT NOT NULL, proof_id TEXT NOT NULL, payload_json TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL, PRIMARY KEY (seq, kind, proof_id)
+                );
+                CREATE TABLE evidence_attempts (
+                    seq INTEGER PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL,
+                    claim_id TEXT NOT NULL, command TEXT NOT NULL, exit_code INTEGER NOT NULL,
+                    passed INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
+                    stdout_sha256 TEXT NOT NULL, stderr_sha256 TEXT NOT NULL,
+                    working_dir_rel TEXT, recorded_at TEXT NOT NULL
+                );
+                CREATE TABLE events_index (
+                    seq INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE, parent_id TEXT,
+                    timestamp TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                PRAGMA user_version = 2;
+                "#,
+            )
+            .unwrap();
+        let src_path = store.db_path().to_str().unwrap().replace('\'', "''");
+        pre_conn
+            .execute_batch(&format!(
+                r#"
+                ATTACH DATABASE '{src_path}' AS src;
+                INSERT INTO meta SELECT * FROM src.meta;
+                INSERT INTO prds SELECT * FROM src.prds;
+                INSERT INTO prd_revisions SELECT * FROM src.prd_revisions;
+                INSERT INTO events_index SELECT * FROM src.events_index;
+                INSERT INTO tasks (
+                    task_id, prd_id, title, status, acceptance_criteria_json,
+                    verification_contract_json, depends_on_json, conflict_files_json,
+                    conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
+                )
+                SELECT task_id, prd_id, title, status, acceptance_criteria_json,
+                       verification_contract_json, depends_on_json, conflict_files_json,
+                       conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
+                FROM src.tasks;
+                INSERT INTO claims (
+                    claim_id, task_id, prd_id, holder, status, generation,
+                    bundle_claim_id, harness_name, session_id, session_tag, worktree_kind,
+                    claimed_at, lease_expires_at, max_expires_at, last_progress_seq,
+                    last_renewed_progress_seq, renewed_count, conflict_files_json,
+                    conflict_groups_json, updated_at
+                )
+                SELECT claim_id, task_id, prd_id, holder, status, generation,
+                       bundle_claim_id, harness_name, session_id, session_tag, worktree_kind,
+                       claimed_at, lease_expires_at, max_expires_at, last_progress_seq,
+                       last_renewed_progress_seq, renewed_count, conflict_files_json,
+                       conflict_groups_json, updated_at
+                FROM src.claims;
+                INSERT INTO conflict_locks SELECT * FROM src.conflict_locks;
+                DETACH DATABASE src;
+                "#
+            ))
+            .unwrap();
+        drop(replayed_conn);
+    }
+
+    // ReadOnlyStore reads pre-v0.3 state.db with exact defaults and matches replay_from_empty()
+    let mut ro = ReadOnlyStore::open(pre_db_dir.path()).unwrap();
+    let ro_t2 = ro.get_task(&TaskId::new("T002").unwrap()).unwrap();
+    assert_eq!(ro_t2.description, "");
+    assert_eq!(ro_t2.priority, TaskPriority::Medium);
+    assert_eq!(ro_t2.revision, 1);
+    assert_eq!(ro_t2.closure_resolution, None);
+    let ro_claim = ro.list_claims().unwrap();
+    assert_eq!(ro_claim.len(), 1);
+    assert_eq!(ro_claim[0].branch, None);
+    let eq_report = ro.verify_replay_equivalence_readonly().unwrap();
+    assert!(eq_report.matches);
+    assert_eq!(eq_report.live_state_sha256, report.state_sha256);
+    drop(ro);
+
+    // Opening read-write upgrades pre-v0.3 state.db additively and supports TaskRevised immediately
+    let upgraded_store = Store::open(pre_db_dir.path()).unwrap();
+    upgraded_store
+        .revise_task(
+            ReviseTaskInput {
+                task_id: TaskId::new("T002").unwrap(),
+                expected_revision: 1,
+                expected_status: Some(TaskStatus::Drafted),
+                expected_updated_at: None,
+                title: None,
+                description: Some("Upgraded task description".to_owned()),
+                priority: Some(TaskPriority::High),
+                acceptance_criteria: None,
+                verification_commands: None,
+                likely_files: None,
+                note: Some("First v0.3 revision after upgrade".to_owned()),
+            },
+            actor("human:lead"),
+            t0.checked_add_secs(20).unwrap(),
+        )
+        .unwrap();
+    let upgraded_t2 = upgraded_store
+        .get_task(&TaskId::new("T002").unwrap())
+        .unwrap();
+    assert_eq!(upgraded_t2.revision, 2);
+    assert_eq!(upgraded_t2.priority, TaskPriority::High);
+    assert_eq!(upgraded_t2.description, "Upgraded task description");
+
+    let live_after = upgraded_store.canonical_snapshot().unwrap();
+    let (_replayed_after, replay_after) = Store::replay_from_empty(pre_db_dir.path()).unwrap();
+    assert_eq!(replay_after.state_sha256, live_after.state_sha256);
 }

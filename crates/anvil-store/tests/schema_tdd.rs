@@ -641,3 +641,286 @@ fn schema_concurrent_fresh_open_initializes_v2_without_race() {
         handle.join().unwrap();
     }
 }
+
+#[test]
+fn schema_checks_task_priority_revision_and_upgrades_pre_v03_v2_db_additively() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Fresh DB enforces CHECK constraints on tasks.priority and tasks.revision >= 1
+    let fresh_path = dir.path().join("fresh.db");
+    let fresh = open_connection(&fresh_path, true).unwrap();
+    seed_full_graph(&fresh);
+
+    assert!(
+        fresh
+            .execute(
+                "UPDATE tasks SET priority = 'urgent' WHERE task_id = 'T002'",
+                [],
+            )
+            .is_err(),
+        "invalid priority must violate SQLite CHECK constraint"
+    );
+    assert!(
+        fresh
+            .execute("UPDATE tasks SET revision = 0 WHERE task_id = 'T002'", [])
+            .is_err(),
+        "revision = 0 must violate SQLite CHECK (revision >= 1)"
+    );
+    for valid_priority in ["low", "medium", "high", "critical"] {
+        fresh
+            .execute(
+                "UPDATE tasks SET priority = ?1, revision = 2, description = 'desc', closure_resolution = NULL WHERE task_id = 'T002'",
+                [valid_priority],
+            )
+            .unwrap();
+    }
+    fresh
+        .execute(
+            "UPDATE claims SET branch = 'feat/v03-branch' WHERE claim_id = 'CLM-0001'",
+            [],
+        )
+        .unwrap();
+    verify_foreign_keys(&fresh).unwrap();
+
+    // 2. Authentic pre-v0.3 user_version=2 DB (13-col tasks, 20-col claims) upgrades
+    //    additively and concurrency-safely without data loss.
+    let pre_v03_path = Arc::new(dir.path().join("pre_v03.db"));
+    {
+        let raw = Connection::open(pre_v03_path.as_ref()).unwrap();
+        raw.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE prds (
+                prd_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                material_sha256 TEXT,
+                approved_revision INTEGER,
+                approved_content_sha256 TEXT,
+                approved_material_sha256 TEXT,
+                content_event_id TEXT,
+                approved_content_event_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE prd_revisions (
+                prd_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                source_sha256 TEXT NOT NULL,
+                material_sha256 TEXT,
+                content_event_id TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                PRIMARY KEY (prd_id, revision)
+            );
+            CREATE TABLE prd_requirements (
+                prd_id TEXT NOT NULL,
+                requirement_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                status TEXT NOT NULL,
+                superseded_at_revision INTEGER,
+                content_event_id TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                PRIMARY KEY (prd_id, requirement_id, revision)
+            );
+            CREATE TABLE tasks (
+                task_id TEXT PRIMARY KEY,
+                prd_id TEXT NOT NULL REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+                verification_contract_json TEXT NOT NULL,
+                depends_on_json TEXT NOT NULL,
+                conflict_files_json TEXT NOT NULL,
+                conflict_groups_json TEXT NOT NULL DEFAULT '[]',
+                active_claim_id TEXT,
+                block_reason TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE bundles (
+                bundle_id TEXT PRIMARY KEY,
+                prd_id TEXT NOT NULL,
+                coordinator TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'planned',
+                superseded_by TEXT,
+                active_claim_id TEXT,
+                review_policy_json TEXT NOT NULL DEFAULT '{}',
+                checkpoint_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE bundle_claims (
+                bundle_claim_id TEXT PRIMARY KEY,
+                bundle_id TEXT NOT NULL,
+                holder TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                claimed_at TEXT NOT NULL,
+                lease_expires_at TEXT NOT NULL,
+                max_expires_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE bundle_members (
+                bundle_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                PRIMARY KEY (bundle_id, task_id)
+            );
+            CREATE TABLE bundle_review_verdicts (
+                verdict_id TEXT PRIMARY KEY,
+                bundle_id TEXT NOT NULL,
+                review_round INTEGER NOT NULL,
+                angle TEXT NOT NULL,
+                reviewer_id TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                notes TEXT,
+                recorded_at TEXT NOT NULL
+            );
+            CREATE TABLE claims (
+                claim_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                prd_id TEXT NOT NULL,
+                holder TEXT NOT NULL,
+                status TEXT NOT NULL,
+                generation INTEGER NOT NULL DEFAULT 1,
+                bundle_claim_id TEXT,
+                harness_name TEXT,
+                session_id TEXT,
+                session_tag TEXT,
+                worktree_kind TEXT,
+                claimed_at TEXT NOT NULL,
+                lease_expires_at TEXT NOT NULL,
+                max_expires_at TEXT NOT NULL,
+                last_progress_seq INTEGER NOT NULL,
+                last_renewed_progress_seq INTEGER NOT NULL,
+                renewed_count INTEGER NOT NULL,
+                conflict_files_json TEXT NOT NULL,
+                conflict_groups_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE conflict_locks (
+                file_path TEXT PRIMARY KEY,
+                claim_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                prd_id TEXT NOT NULL
+            );
+            CREATE TABLE progress_entries (
+                seq INTEGER PRIMARY KEY,
+                claim_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                files_touched_json TEXT NOT NULL,
+                recorded_at TEXT NOT NULL
+            );
+            CREATE TABLE task_evidence (
+                seq INTEGER NOT NULL,
+                task_id TEXT NOT NULL,
+                claim_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                proof_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                PRIMARY KEY (seq, kind, proof_id)
+            );
+            CREATE TABLE evidence_attempts (
+                seq INTEGER PRIMARY KEY,
+                attempt_id TEXT NOT NULL UNIQUE,
+                task_id TEXT NOT NULL,
+                claim_id TEXT NOT NULL,
+                command TEXT NOT NULL,
+                exit_code INTEGER NOT NULL,
+                passed INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                stdout_sha256 TEXT NOT NULL,
+                stderr_sha256 TEXT NOT NULL,
+                working_dir_rel TEXT,
+                recorded_at TEXT NOT NULL
+            );
+            CREATE TABLE events_index (
+                seq INTEGER PRIMARY KEY,
+                event_id TEXT NOT NULL UNIQUE,
+                parent_id TEXT,
+                timestamp TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            INSERT INTO prds (prd_id, title, status, content_sha256, created_at, updated_at)
+            VALUES ('PRD-OLD', 'Pre-v0.3 PRD', 'approved', 'deadbeef', '2026-12-08T10:00:00Z', '2026-12-08T10:00:00Z');
+            INSERT INTO tasks (
+                task_id, prd_id, title, status, acceptance_criteria_json,
+                verification_contract_json, depends_on_json, conflict_files_json,
+                active_claim_id, block_reason, created_at, updated_at
+            ) VALUES (
+                'T001', 'PRD-OLD', 'Pre-v0.3 Task', 'ready', '["AC1"]',
+                '{"required_commands":["cargo test"]}', '[]', '[]',
+                NULL, NULL, '2026-12-08T10:00:00Z', '2026-12-08T10:00:00Z'
+            );
+            PRAGMA user_version = 2;
+            "#,
+        )
+        .unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let path = Arc::clone(&pre_v03_path);
+        let gate = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            gate.wait();
+            let conn = open_connection(&path, false).unwrap();
+            let (desc, prio, rev, closure): (String, String, i64, Option<String>) = conn
+                .query_row(
+                    "SELECT description, priority, revision, closure_resolution FROM tasks WHERE task_id = 'T001'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(desc, "");
+            assert_eq!(prio, "medium");
+            assert_eq!(rev, 1);
+            assert_eq!(closure, None);
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    // Upgraded DB enforces CHECK constraints and has 17 task cols / 21 claim cols
+    let upgraded = open_connection(pre_v03_path.as_ref(), false).unwrap();
+    let task_cols: usize = upgraded
+        .prepare("PRAGMA table_info(tasks)")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .count();
+    let claim_cols: usize = upgraded
+        .prepare("PRAGMA table_info(claims)")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .count();
+    assert_eq!(task_cols, 17);
+    assert_eq!(claim_cols, 21);
+    assert!(
+        upgraded
+            .execute(
+                "UPDATE tasks SET priority = 'invalid' WHERE task_id = 'T001'",
+                []
+            )
+            .is_err()
+    );
+    assert!(
+        upgraded
+            .execute("UPDATE tasks SET revision = 0 WHERE task_id = 'T001'", [])
+            .is_err()
+    );
+    verify_foreign_keys(&upgraded).unwrap();
+}

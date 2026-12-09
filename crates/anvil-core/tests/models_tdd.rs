@@ -15,9 +15,9 @@ use anvil_core::{
     EvidenceSubmittedData, MIN_DELEGATED_REVIEW_RECEIPTS, PrdCreatedData, PrdId, PrdParsedData,
     PrdRequirementRecord, PrdRevisedData, PrdStatus, PrdStatusChangedData, ProgressAttestedData,
     ProjectId, ProjectInitializedData, ProofId, ProofKind, TaskClaimedData, TaskCompletedData,
-    TaskCreatedData, TaskId, TaskReviewedData, TaskStatus, TaskStatusChangedData, Timestamp,
-    VerificationContract, VerificationRecordedData, VerifiedCommandResult, VerifiedProof,
-    WorktreeKind, sha256_hex,
+    TaskCreatedData, TaskId, TaskPriority, TaskReviewedData, TaskRevisedData, TaskStatus,
+    TaskStatusChangedData, Timestamp, VerificationContract, VerificationRecordedData,
+    VerifiedCommandResult, VerifiedProof, WorktreeKind, canonical_json_bytes, sha256_hex,
 };
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use proptest::prelude::*;
@@ -271,11 +271,27 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 task_id: TaskId::new("T001.2").unwrap(),
                 prd_id: PrdId::new("PRD-001").unwrap(),
                 title: "Strict models".to_owned(),
+                description: "Add additive v2 metadata".to_owned(),
+                priority: Some(TaskPriority::High),
                 acceptance_criteria: vec!["Every domain model denies unknown fields".to_owned()],
                 conflict_files: vec!["crates/anvil-core/src/models.rs".to_owned()],
                 conflict_groups: vec!["CG-T006.2-T007".to_owned()],
                 depends_on: vec![TaskId::new("T001.1").unwrap()],
                 verification_contract: VerificationContract::default(),
+            }),
+        ),
+        (
+            "task_revised",
+            EventPayload::TaskRevised(TaskRevisedData {
+                task_id: TaskId::new("T001.2").unwrap(),
+                revision: 2,
+                title: Some("Strict models (revised)".to_owned()),
+                description: Some("Clarified schema requirements".to_owned()),
+                priority: Some(TaskPriority::Critical),
+                acceptance_criteria: Some(vec!["AC1 revised".to_owned()]),
+                verification_commands: Some(vec!["cargo test --locked -p anvil-core".to_owned()]),
+                conflict_files: Some(vec!["crates/anvil-core/src/models.rs".to_owned()]),
+                note: Some("Clarified acceptance contract".to_owned()),
             }),
         ),
         (
@@ -285,6 +301,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 from: TaskStatus::Drafted,
                 to: TaskStatus::Reviewed,
                 reason: None,
+                closure_resolution: None,
             }),
         ),
         (
@@ -299,6 +316,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 session_id: Some("sess-001".to_owned()),
                 session_tag: Some("prd-core".to_owned()),
                 worktree_kind: Some(WorktreeKind::AnvilManaged),
+                branch: Some("feat/t001-2".to_owned()),
                 lease_expires_at: t1,
                 max_expires_at: t2,
                 conflict_files: vec!["crates/anvil-core/src/models.rs".to_owned()],
@@ -428,6 +446,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                     session_id: Some("sess-1".to_owned()),
                     session_tag: None,
                     worktree_kind: Some(WorktreeKind::AnvilManaged),
+                    branch: Some("feat/bundle-001".to_owned()),
                 }],
             }),
         ),
@@ -755,6 +774,154 @@ fn models_timestamp_enforces_strict_rfc3339_z_and_rejects_malformed_inputs() {
             serde_err.is_err(),
             "Timestamp Deserialize must reject {raw:?}"
         );
+    }
+}
+
+#[test]
+fn models_task_priority_status_editability_and_task_revised_roundtrip() {
+    // 1. TaskPriority canonical string round-trip & Display parity
+    for (prio, expected) in [
+        (TaskPriority::Low, "low"),
+        (TaskPriority::Medium, "medium"),
+        (TaskPriority::High, "high"),
+        (TaskPriority::Critical, "critical"),
+    ] {
+        assert_eq!(prio.as_str(), expected);
+        assert_eq!(prio.to_string(), expected);
+        assert_eq!(TaskPriority::parse_str(expected), Some(prio));
+        assert_eq!(serde_json::to_value(prio).unwrap(), json!(expected));
+        assert_eq!(
+            serde_json::from_value::<TaskPriority>(json!(expected)).unwrap(),
+            prio
+        );
+    }
+    assert_eq!(TaskPriority::ALL.len(), 4);
+    assert_eq!(TaskPriority::parse_str("urgent"), None);
+    assert_eq!(TaskPriority::parse_str("HIGH"), None);
+
+    // 2. TaskStatus::is_editable covers all 12 statuses deterministically
+    for status in TaskStatus::ALL {
+        let expected_editable = matches!(
+            status,
+            TaskStatus::Proposed
+                | TaskStatus::Drafted
+                | TaskStatus::Reviewed
+                | TaskStatus::Ready
+                | TaskStatus::Rejected
+        );
+        assert_eq!(
+            status.is_editable(),
+            expected_editable,
+            "unexpected is_editable() for {status}"
+        );
+    }
+
+    // 3. Minimal TaskRevisedData omits None optional fields cleanly and denies unknown fields
+    let minimal = TaskRevisedData {
+        task_id: TaskId::new("T003.1").unwrap(),
+        revision: 2,
+        title: None,
+        description: Some("Updated description".to_owned()),
+        priority: None,
+        acceptance_criteria: None,
+        verification_commands: None,
+        conflict_files: None,
+        note: None,
+    };
+    let val = serde_json::to_value(&minimal).unwrap();
+    let obj = val.as_object().unwrap();
+    assert_eq!(obj.len(), 3);
+    assert_eq!(obj["task_id"], "T003.1");
+    assert_eq!(obj["revision"], 2);
+    assert_eq!(obj["description"], "Updated description");
+    let rt: TaskRevisedData = serde_json::from_value(val.clone()).unwrap();
+    assert_eq!(rt, minimal);
+
+    let mut bad = val;
+    bad.as_object_mut()
+        .unwrap()
+        .insert("status".to_owned(), json!("ready"));
+    assert!(serde_json::from_value::<TaskRevisedData>(bad).is_err());
+}
+
+#[test]
+fn models_pre_v03_event_payloads_preserve_byte_identical_canonical_json_and_event_ids() {
+    let t0 = ts("2026-12-08T12:00:00Z");
+    let t1 = ts("2026-12-08T12:30:00Z");
+    let t2 = ts("2026-12-08T14:00:00Z");
+    let parent = EventId::new("E-0123456789abcdef").unwrap();
+    let actor = ActorId::new("human:lead").unwrap();
+
+    // Hand-crafted pre-v0.3 payloads omitting description, priority, closure_resolution, branch
+    let pre_v03_payloads = [
+        json!({
+            "action": "task_created",
+            "data": {
+                "acceptance_criteria": ["AC1"],
+                "conflict_files": ["src/lib.rs"],
+                "depends_on": [],
+                "prd_id": "PRD-001",
+                "task_id": "T001",
+                "title": "Legacy task",
+                "verification_contract": {
+                    "max_command_timeout_secs": 60,
+                    "max_output_bytes": 1048576,
+                    "require_diff_proof": false,
+                    "require_independent_verification": true,
+                    "required_commands": ["cargo test"]
+                }
+            }
+        }),
+        json!({
+            "action": "task_status_changed",
+            "data": {
+                "from": "ready",
+                "reason": "duplicate work",
+                "task_id": "T001",
+                "to": "closed"
+            }
+        }),
+        json!({
+            "action": "task_claimed",
+            "data": {
+                "claim_id": "CLM-0001",
+                "conflict_files": ["src/lib.rs"],
+                "generation": 1,
+                "holder": "agent:w1",
+                "lease_expires_at": t1.to_rfc3339_z(),
+                "max_expires_at": t2.to_rfc3339_z(),
+                "prd_id": "PRD-001",
+                "task_id": "T001"
+            }
+        }),
+    ];
+
+    for (idx, raw_payload) in pre_v03_payloads.iter().enumerate() {
+        let pre_bytes = canonical_json_bytes(raw_payload).unwrap();
+        let parsed: EventPayload = serde_json::from_slice(&pre_bytes).unwrap();
+        let re_bytes = canonical_json_bytes(&parsed).unwrap();
+        assert_eq!(
+            re_bytes, pre_bytes,
+            "pre-v0.3 payload index {idx} must re-serialize byte-identically for hash-chain parity"
+        );
+
+        let ev = Event::new(
+            u64::try_from(idx + 2).unwrap(),
+            Some(parent.clone()),
+            t0,
+            actor.clone(),
+            parsed,
+        )
+        .unwrap();
+        let recomputed = Event::compute_id(
+            ev.seq,
+            ev.parent_id.as_ref(),
+            ev.timestamp,
+            &ev.actor,
+            &ev.payload,
+        )
+        .unwrap();
+        assert_eq!(ev.id, recomputed);
     }
 }
 
