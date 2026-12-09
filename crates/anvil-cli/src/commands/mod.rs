@@ -2,6 +2,7 @@
 //! `drift`, `keygen`, `proof`, `hook`).
 
 pub mod bundle;
+pub mod git;
 pub mod prd;
 pub mod tasks;
 
@@ -20,6 +21,7 @@ use clap::{Args, Command as ClapCommand, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::commands::bundle::{BundleArgs, handle_bundle};
+use crate::commands::git::{MergeCheckArgs, handle_merge_check};
 use crate::commands::prd::{
     NextArgs, PlanArgs, PrdArgs, ReviewArgs, ScoreArgs, handle_next, handle_plan, handle_prd,
     handle_review, handle_score,
@@ -158,6 +160,8 @@ pub enum Commands {
     Snapshot(SnapshotArgs),
     /// Read-only three-source local drift detection (`orphan_branch`, `orphan_packet`, `orphan_worktree`, `stale_claim`, `missing_expected_file`).
     Drift,
+    /// Non-mutating Git base-freshness and merge-tree conflict diagnostics for a task branch (`R006`).
+    MergeCheck(MergeCheckArgs),
     /// Generate or load a `0600` Ed25519 PKCS#8 PEM keypair and print its public key/fingerprint.
     Keygen(KeygenArgs),
     /// Inspect, list, or offline-verify portable Ed25519 `AcceptanceProof` and `VerifiedProof` files.
@@ -297,6 +301,7 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
         Commands::Replay => "replay",
         Commands::Snapshot(_) => "snapshot",
         Commands::Drift => "drift",
+        Commands::MergeCheck(_) => "merge-check",
         Commands::Keygen(_) => "keygen",
         Commands::Proof(_) => "proof",
         Commands::Hook(_) => "hook",
@@ -418,6 +423,7 @@ pub fn dispatch(
                 Commands::Replay => handle_replay(&ws)?,
                 Commands::Snapshot(args) => handle_snapshot(args, global, &ws, now)?,
                 Commands::Drift => handle_drift(&ws, now)?,
+                Commands::MergeCheck(args) => handle_merge_check(args, global, &ws)?,
                 Commands::Proof(args) => handle_proof(args, global, &ws)?,
                 Commands::Init(_)
                 | Commands::Keygen(_)
