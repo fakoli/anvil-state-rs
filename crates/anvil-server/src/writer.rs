@@ -1843,10 +1843,15 @@ fn exec_confirm_plan_prd(
     let existing_tasks = store
         .list_tasks()
         .map_err(|e| map_store_error(&e, &forbidden))?;
-    let mut known_ids: HashSet<String> = existing_tasks
-        .into_iter()
-        .map(|t| t.task_id.to_string())
-        .collect();
+    let mut known_ids: HashSet<String> = HashSet::with_capacity(existing_tasks.len());
+    let mut same_prd_known_ids: HashSet<String> = HashSet::new();
+    for t in existing_tasks {
+        let tid_str = t.task_id.to_string();
+        if t.prd_id == pid {
+            same_prd_known_ids.insert(tid_str.clone());
+        }
+        known_ids.insert(tid_str);
+    }
 
     let now = Timestamp::now();
     let mut created_ids = Vec::with_capacity(parsed.tasks.len() + extra_tasks.len());
@@ -1855,6 +1860,7 @@ fn exec_confirm_plan_prd(
         if !known_ids.insert(prep.task_id.to_string()) {
             continue;
         }
+        same_prd_known_ids.insert(prep.task_id.to_string());
         created_ids.push(prep.task_id.to_string());
         mutations.push(BatchMutation::CreateTask(CreateTaskInput {
             task_id: prep.task_id,
@@ -1876,11 +1882,17 @@ fn exec_confirm_plan_prd(
         if !known_ids.insert(extra.task_id.to_string()) {
             continue;
         }
+        let mut seen_deps: HashSet<String> = HashSet::new();
         let filtered_deps: Vec<TaskId> = extra
             .depends_on
             .into_iter()
-            .filter(|d| known_ids.contains(d.as_str()) && d != &extra.task_id)
+            .filter(|d| {
+                same_prd_known_ids.contains(d.as_str())
+                    && d != &extra.task_id
+                    && seen_deps.insert(d.to_string())
+            })
             .collect();
+        same_prd_known_ids.insert(extra.task_id.to_string());
         created_ids.push(extra.task_id.to_string());
         mutations.push(BatchMutation::CreateTask(CreateTaskInput {
             task_id: extra.task_id,
@@ -2353,6 +2365,7 @@ pub(crate) async fn run_background_score_job(
     host_logs: Arc<HostLogRing>,
     execution_runner: Arc<LocalExecutionRunner>,
     execution_path_override: Option<OsString>,
+    resolved_harness: Option<LocalHarnessCli>,
     settings_path: PathBuf,
     actor: Option<String>,
     frontier_tx: broadcast::Sender<FrontierNotification>,
@@ -2461,37 +2474,41 @@ pub(crate) async fn run_background_score_job(
     };
 
     if job.use_llm {
-        let settings_for_load = settings_path.clone();
-        let eff_path_for_resolve = execution_path_override
-            .clone()
-            .or_else(|| std::env::var_os("PATH"));
-        let job_provider = job.provider;
-        let harness = match tokio::task::spawn_blocking(move || {
-            let settings_provider = load_global_settings(&settings_for_load)
-                .ok()
-                .and_then(|(s, _)| s.llm_provider);
-            resolve_llm_provider_to_cli(
-                job_provider,
-                settings_provider,
-                eff_path_for_resolve.as_deref(),
-            )
-        })
-        .await
-        {
-            Ok(Ok(h)) => h,
-            Ok(Err(err)) => {
-                drop(permit);
-                fail_job(&mut job, &err.code, &err.message);
-                return;
-            }
-            Err(join_err) => {
-                drop(permit);
-                fail_job(
-                    &mut job,
-                    "score_failed",
-                    &format!("Background provider probe worker aborted: {join_err}"),
-                );
-                return;
+        let harness = if let Some(pinned) = resolved_harness {
+            pinned
+        } else {
+            let settings_for_load = settings_path.clone();
+            let eff_path_for_resolve = execution_path_override
+                .clone()
+                .or_else(|| std::env::var_os("PATH"));
+            let job_provider = job.provider;
+            match tokio::task::spawn_blocking(move || {
+                let settings_provider = load_global_settings(&settings_for_load)
+                    .ok()
+                    .and_then(|(s, _)| s.llm_provider);
+                resolve_llm_provider_to_cli(
+                    job_provider,
+                    settings_provider,
+                    eff_path_for_resolve.as_deref(),
+                )
+            })
+            .await
+            {
+                Ok(Ok(h)) => h,
+                Ok(Err(err)) => {
+                    drop(permit);
+                    fail_job(&mut job, &err.code, &err.message);
+                    return;
+                }
+                Err(join_err) => {
+                    drop(permit);
+                    fail_job(
+                        &mut job,
+                        "score_failed",
+                        &format!("Background provider probe worker aborted: {join_err}"),
+                    );
+                    return;
+                }
             }
         };
 
@@ -3082,12 +3099,24 @@ fn apply_llm_score_overrides(
                 by_tid.insert(tid.trim().to_owned(), item);
             }
         }
+        // Only allow bare-suffix fallback when the bare suffix uniquely identifies a single
+        // entry in `batch.entries`, preventing cross-PRD contamination on `all_prds: true` runs.
+        let mut bare_counts: HashMap<String, usize> = HashMap::with_capacity(batch.entries.len());
+        for entry in &batch.entries {
+            let bare = entry
+                .task_id
+                .split_once(':')
+                .map_or(entry.task_id.as_str(), |(_, b)| b);
+            *bare_counts.entry(bare.to_owned()).or_insert(0) += 1;
+        }
         for entry in &mut batch.entries {
             let matched = by_tid.get(&entry.task_id).or_else(|| {
-                entry
-                    .task_id
-                    .split_once(':')
-                    .and_then(|(_, bare)| by_tid.get(bare))
+                let (_, bare) = entry.task_id.split_once(':')?;
+                if bare_counts.get(bare).copied().unwrap_or(0) == 1 {
+                    by_tid.get(bare)
+                } else {
+                    None
+                }
             });
             if let Some(item) = matched {
                 if let Some(v) = clamp_score_dim(item.get("complexity")) {
@@ -3289,6 +3318,7 @@ pub(crate) fn parse_llm_proposed_plan_tasks(
             ));
         }
 
+        let mut seen_deps: HashSet<String> = HashSet::new();
         let depends_on: Vec<TaskId> = item
             .get("depends_on")
             .and_then(Value::as_array)
@@ -3299,11 +3329,23 @@ pub(crate) fn parse_llm_proposed_plan_tasks(
                     .map(str::trim)
                     .filter_map(|raw_d| {
                         let d = TaskId::new(raw_d.to_owned()).ok()?;
-                        if prd_id.as_str() != "PRD-default" && d.prd_prefix().is_none() {
-                            TaskId::qualify(slug, d.as_str()).ok()
+                        let canonical_d = if prd_id.as_str() != "PRD-default" {
+                            match d.prd_prefix() {
+                                None => TaskId::qualify(slug, d.as_str()).ok()?,
+                                Some(prefix) if prefix == slug => d,
+                                Some(_) => return None,
+                            }
+                        } else if d.prd_prefix().is_none() {
+                            d
                         } else {
-                            Some(d)
+                            return None;
+                        };
+                        if canonical_d == canonical_tid
+                            || !seen_deps.insert(canonical_d.to_string())
+                        {
+                            return None;
                         }
+                        Some(canonical_d)
                     })
                     .collect()
             })
@@ -3342,4 +3384,72 @@ fn exec_confirm_settings_update(
         updated_keys,
         settings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_entry(task_id: &str, prd_id: &str, complexity: u8) -> PersistedTaskScoreEntry {
+        PersistedTaskScoreEntry {
+            task_id: task_id.to_owned(),
+            prd_id: prd_id.to_owned(),
+            job_id: "job-1".to_owned(),
+            scored_at: "2026-12-09T00:00:00Z".to_owned(),
+            provider_used: "heuristic-deterministic".to_owned(),
+            complexity: Some(complexity),
+            parallelizability: Some(3),
+            context_load: Some(2),
+            blast_radius: Some(2),
+            review_risk: Some(2),
+            agent_suitability: Some(4),
+            explanation: "baseline".to_owned(),
+            blast_radius_confirmed: false,
+            review_risk_confirmed: false,
+        }
+    }
+
+    #[test]
+    fn apply_llm_score_overrides_prevents_cross_prd_bare_id_contamination() {
+        let mut batch = ComputedScoreBatch {
+            scored_at: "2026-12-09T00:00:00Z".to_owned(),
+            provider_used: "heuristic-deterministic".to_owned(),
+            scored_task_ids: vec![
+                "T001".to_owned(),
+                "auth:T001".to_owned(),
+                "billing:T002".to_owned(),
+                "auth:T003".to_owned(),
+                "billing:T003".to_owned(),
+            ],
+            expansion_queue: Vec::new(),
+            entries: vec![
+                mk_entry("T001", "PRD-default", 2),
+                mk_entry("auth:T001", "PRD-auth", 2),
+                mk_entry("billing:T002", "PRD-billing", 2),
+                mk_entry("auth:T003", "PRD-auth", 2),
+                mk_entry("billing:T003", "PRD-billing", 2),
+            ],
+        };
+
+        // Bare "T001" collides with `T001` + `auth:T001` -> only exact match `T001` updates.
+        // Bare "T002" uniquely identifies `billing:T002` -> allowed via unique bare fallback.
+        // Bare "T003" collides with `auth:T003` + `billing:T003` -> neither updates.
+        let stdout = r#"{"scores":[
+            {"task_id":"T001","complexity":5,"explanation":"default-only"},
+            {"task_id":"T002","complexity":4,"explanation":"unique-billing-t2"},
+            {"task_id":"T003","complexity":5,"explanation":"ambiguous-t3"}
+        ]}"#;
+        apply_llm_score_overrides(&mut batch, &[], stdout, "local-cli:claude", &[]);
+
+        assert_eq!(batch.entries[0].complexity, Some(5));
+        assert_eq!(batch.entries[0].explanation, "default-only");
+        assert_eq!(batch.entries[1].complexity, Some(2));
+        assert_eq!(batch.entries[1].explanation, "baseline");
+        assert_eq!(batch.entries[2].complexity, Some(4));
+        assert_eq!(batch.entries[2].explanation, "unique-billing-t2");
+        assert_eq!(batch.entries[3].complexity, Some(2));
+        assert_eq!(batch.entries[3].explanation, "baseline");
+        assert_eq!(batch.entries[4].complexity, Some(2));
+        assert_eq!(batch.entries[4].explanation, "baseline");
+    }
 }

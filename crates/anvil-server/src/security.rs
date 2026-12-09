@@ -23,6 +23,7 @@ use axum::response::{IntoResponse, Response};
 use tokio::sync::Semaphore;
 
 use crate::error::{ApiError, ServerError, apply_security_headers, sanitize_message};
+use crate::execution::LocalHarnessCli;
 use crate::settings::StoredGlobalSettings;
 
 const MAX_HOST_LOGS: usize = 256;
@@ -454,6 +455,7 @@ pub enum PreviewBinding {
         provider: Option<LlmProviderNameV2>,
         model: Option<String>,
         reasoning_effort: Option<LlmReasoningEffortV2>,
+        resolved_harness: Option<LocalHarnessCli>,
     },
     ReviewTasks {
         prd_id: Option<String>,
@@ -470,6 +472,7 @@ pub enum PreviewBinding {
         provider: Option<LlmProviderNameV2>,
         model: Option<String>,
         reasoning_effort: Option<LlmReasoningEffortV2>,
+        resolved_harness: Option<LocalHarnessCli>,
         scope_digest: String,
     },
     BundleCreate {
@@ -497,6 +500,7 @@ pub enum PreviewBinding {
         task_version: String,
         options: Option<ExecutionOptions>,
         wall_seconds: Option<u64>,
+        resolved_harness: LocalHarnessCli,
     },
     ExecutionMetadata {
         inspection_id: String,

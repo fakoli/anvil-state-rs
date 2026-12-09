@@ -1693,7 +1693,7 @@ async fn preview_plan_prd(
         reject_secret_or_control(m, "model")?;
     }
 
-    let llm_detail = if req.use_llm {
+    let (resolved_harness, llm_detail) = if req.use_llm {
         let settings_provider = state.configured_settings_provider().await;
         let eff_path = state.effective_execution_path();
         let req_provider = req.provider;
@@ -1709,17 +1709,20 @@ async fn preview_plan_prd(
         let _ = harness
             .build_args(req.model.as_deref(), thinking.as_deref())
             .map_err(|e| e.to_api_error())?;
-        Some(format!(
-            "Mode: bounded local CLI ({}, {})",
-            harness.binary_name(),
-            if available {
-                "available on PATH"
-            } else {
-                "missing on PATH"
-            }
-        ))
+        (
+            Some(harness),
+            Some(format!(
+                "Mode: bounded local CLI ({}, {})",
+                harness.binary_name(),
+                if available {
+                    "available on PATH"
+                } else {
+                    "missing on PATH"
+                }
+            )),
+        )
     } else {
-        None
+        (None, None)
     };
 
     let pid_c = canon_prd.to_string();
@@ -1783,6 +1786,7 @@ async fn preview_plan_prd(
             provider: req.provider,
             model: req.model,
             reasoning_effort: req.reasoning_effort,
+            resolved_harness,
         },
     )?;
 
@@ -1830,6 +1834,7 @@ async fn confirm_plan_prd(
         provider,
         model,
         reasoning_effort,
+        resolved_harness,
     } = binding
     else {
         return Err(ApiError::conflict(
@@ -1839,10 +1844,19 @@ async fn confirm_plan_prd(
     };
 
     let (extra_tasks, llm_provider_used, llm_warnings) = if use_llm {
-        let settings_provider = state.configured_settings_provider().await;
+        let settings_provider = if resolved_harness.is_some() {
+            None
+        } else {
+            state.configured_settings_provider().await
+        };
         let eff_path = state.effective_execution_path();
         let (harness, available) = tokio::task::spawn_blocking(move || {
-            let h = resolve_llm_provider_to_cli(provider, settings_provider, eff_path.as_deref())?;
+            let h = match resolved_harness {
+                Some(pinned) => pinned,
+                None => {
+                    resolve_llm_provider_to_cli(provider, settings_provider, eff_path.as_deref())?
+                }
+            };
             let avail = find_executable_in_path(h.binary_name(), eff_path.as_deref()).is_some();
             Ok::<_, ApiError>((h, avail))
         })
@@ -2133,7 +2147,7 @@ async fn preview_score_tasks(
         reject_secret_or_control(m, "model")?;
     }
 
-    let llm_detail = if req.use_llm {
+    let (resolved_harness, llm_detail) = if req.use_llm {
         let settings_provider = state.configured_settings_provider().await;
         let eff_path = state.effective_execution_path();
         let req_provider = req.provider;
@@ -2149,17 +2163,20 @@ async fn preview_score_tasks(
         let _ = harness
             .build_args(req.model.as_deref(), thinking.as_deref())
             .map_err(|e| e.to_api_error())?;
-        Some(format!(
-            "Mode: bounded local CLI ({}, {})",
-            harness.binary_name(),
-            if available {
-                "available on PATH"
-            } else {
-                "missing on PATH"
-            }
-        ))
+        (
+            Some(harness),
+            Some(format!(
+                "Mode: bounded local CLI ({}, {})",
+                harness.binary_name(),
+                if available {
+                    "available on PATH"
+                } else {
+                    "missing on PATH"
+                }
+            )),
+        )
     } else {
-        None
+        (None, None)
     };
 
     let prd_opt = req.prd_id.clone();
@@ -2222,6 +2239,7 @@ async fn preview_score_tasks(
             provider: req.provider,
             model: req.model,
             reasoning_effort: req.reasoning_effort,
+            resolved_harness,
             scope_digest,
         },
     )?;
@@ -2274,6 +2292,7 @@ async fn confirm_score_tasks(
         provider,
         model,
         reasoning_effort,
+        resolved_harness,
         scope_digest,
     } = binding
     else {
@@ -2285,11 +2304,20 @@ async fn confirm_score_tasks(
 
     // Fail closed with 503 BEFORE enqueueing any background score job when `use_llm: true`
     // targets a missing harness CLI binary on PATH.
-    if use_llm {
-        let settings_provider = state.configured_settings_provider().await;
+    let pinned_score_harness = if use_llm {
+        let settings_provider = if resolved_harness.is_some() {
+            None
+        } else {
+            state.configured_settings_provider().await
+        };
         let eff_path = state.effective_execution_path();
         let (harness, available) = tokio::task::spawn_blocking(move || {
-            let h = resolve_llm_provider_to_cli(provider, settings_provider, eff_path.as_deref())?;
+            let h = match resolved_harness {
+                Some(pinned) => pinned,
+                None => {
+                    resolve_llm_provider_to_cli(provider, settings_provider, eff_path.as_deref())?
+                }
+            };
             let avail = find_executable_in_path(h.binary_name(), eff_path.as_deref()).is_some();
             Ok::<_, ApiError>((h, avail))
         })
@@ -2318,7 +2346,10 @@ async fn confirm_score_tasks(
                 msg,
             ));
         }
-    }
+        Some(harness)
+    } else {
+        None
+    };
 
     let (enqueue_tx, enqueue_rx) =
         tokio::sync::oneshot::channel::<Result<ScoreJobStatusV2, ApiError>>();
@@ -2360,6 +2391,7 @@ async fn confirm_score_tasks(
                     bg_host_logs,
                     bg_execution_runner,
                     bg_execution_path,
+                    pinned_score_harness,
                     bg_settings_path,
                     bg_actor,
                     bg_frontier_tx,
@@ -3014,6 +3046,7 @@ async fn preview_execution(
             task_version: live_version,
             options: req.options.clone(),
             wall_seconds: req.wall_seconds,
+            resolved_harness: harness,
         },
     )?;
 
@@ -3067,6 +3100,7 @@ async fn confirm_execution(
         task_version,
         options,
         wall_seconds,
+        resolved_harness: harness,
         ..
     } = binding
     else {
@@ -3089,20 +3123,7 @@ async fn confirm_execution(
         })
         .await?;
 
-    // 2. Resolve allowlisted local CLI and dispatch bounded execution outside the writer thread.
-    let settings_provider = state.configured_settings_provider().await;
-    let eff_path = state.effective_execution_path();
-    let explicit_provider = options.as_ref().and_then(|o| o.provider.clone());
-    let harness = tokio::task::spawn_blocking(move || {
-        resolve_execution_provider_to_cli(
-            explicit_provider.as_deref(),
-            settings_provider,
-            eff_path.as_deref(),
-        )
-    })
-    .await
-    .map_err(|e| ApiError::bad_gateway("probe_worker_failed", e.to_string(), &[]))??;
-
+    // 2. Dispatch bounded execution outside the writer thread using the preview-bound harness.
     let prompt = build_execution_task_prompt(operation, &ctx);
     let mut exec_req = ExecutionRequest::new(harness, prompt);
     exec_req.model = options.as_ref().and_then(|o| o.model.clone());
