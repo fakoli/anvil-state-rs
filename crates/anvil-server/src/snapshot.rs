@@ -10,16 +10,20 @@ use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anvil_core::{
-    MAX_PRD_BYTES, PrdDecisionError, PrdId, TaskPriority, TaskStatus, Timestamp,
-    VerificationContract, parse_prd, sha256_hex,
+    ClosureResolution, MAX_PRD_BYTES, PrdDecisionError, PrdId, TaskPriority, TaskStatus, Timestamp,
+    VerificationContract, parse_prd, redact_text, sha256_hex,
 };
 use anvil_git::{GitRepo, merge_check};
 use anvil_protocol::v2::{
     API_V2_VERSION, ActiveClaimSummaryV2, BundlesResponseV2, ClaimTelemetryV2, ConflictGroupItemV2,
-    ConflictsResponseV2, FrontierEventV2, FrontierRepoStateV2, GitDiffSummaryV2,
+    ConflictsResponseV2, FrontierEventV2, FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2,
     InboxDecisionItemV2, InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2, InboxTaskItemV2,
     MachineIdentityV2, MergeCheckResponseV2, MergeCheckSiblingsV2, PrdDecisionItemV2,
     PrdDocumentResponseV2, RepositorySnapshotResponseV2, RepositorySourceV2, RepositorySummaryV2,
@@ -39,6 +43,11 @@ use crate::settings::ensure_no_symlink_under;
 const BUNDLES_PAGE_LIMIT: usize = 50;
 const FRONTIER_FULL_HASH_MAX_BYTES: u64 = 33_554_432;
 const FRONTIER_TAIL_HASH_BYTES: usize = 65_536;
+const MAX_GIT_DIFF_PATCH_BYTES: usize = 65_536;
+const GIT_DIFF_REDACT_LOOKAHEAD_BYTES: usize = 4_096;
+const MAX_GIT_DIFF_NUMSTAT_BYTES: usize = 262_144;
+const MAX_GIT_DIFF_FILES: usize = 200;
+const GIT_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Validate a 24-character lowercase hex `repository_id` (`^[0-9a-f]{24}$`).
 pub fn validate_repo_id(raw: &str) -> Result<&str, ApiError> {
@@ -299,20 +308,21 @@ fn normalize_closure_resolution(raw: &str) -> Option<&'static str> {
     }
 }
 
-struct ParsedClosure<'a> {
+struct ParsedClosure {
     resolution: &'static str,
     reason: String,
-    duplicate_of: Option<(&'a str, &'a str)>,
+    duplicate_of: Option<(String, String)>,
 }
 
-fn parse_task_closure<'a>(
-    raw_reason: Option<&'a str>,
-    owner_slug: &'a str,
-    task_ref_by_stored: &HashMap<&str, (&'a str, &'a str)>,
+fn parse_task_closure(
+    raw_reason: Option<&str>,
+    explicit_resolution: Option<&str>,
+    owner_slug: &str,
+    task_ref_by_stored: &HashMap<&str, (&str, &str)>,
     forbidden: &[&Path],
-) -> ParsedClosure<'a> {
+) -> ParsedClosure {
     let raw = raw_reason.unwrap_or("").trim();
-    let (resolution, duplicate_of, clean_reason) = if let Some(rest) = raw.strip_prefix('[')
+    let (parsed_res, parsed_dup, clean_reason) = if let Some(rest) = raw.strip_prefix('[')
         && let Some((tag, after)) = rest.split_once(']')
     {
         if let Some((kind, dup_raw)) = tag.split_once(':')
@@ -322,7 +332,8 @@ fn parse_task_closure<'a>(
             let dup_ref = if dup_trimmed.is_empty() {
                 None
             } else {
-                Some(resolve_dep_ref(dup_trimmed, owner_slug, task_ref_by_stored))
+                let (dp, dl) = resolve_dep_ref(dup_trimmed, owner_slug, task_ref_by_stored);
+                Some((dp.to_owned(), dl.to_owned()))
             };
             ("duplicate", dup_ref, after.trim())
         } else if let Some(norm) = normalize_closure_resolution(tag) {
@@ -333,6 +344,36 @@ fn parse_task_closure<'a>(
     } else {
         ("cancelled", None, raw)
     };
+
+    let (resolution, duplicate_of) = if let Some(explicit_raw) = explicit_resolution {
+        if let Ok(typed) = serde_json::from_str::<ClosureResolution>(explicit_raw) {
+            match typed {
+                ClosureResolution::Duplicate { duplicate_of } => {
+                    let (dp, dl) =
+                        resolve_dep_ref(duplicate_of.as_str(), owner_slug, task_ref_by_stored);
+                    ("duplicate", Some((dp.to_owned(), dl.to_owned())))
+                }
+                ClosureResolution::Cancelled => ("cancelled", None),
+                ClosureResolution::WontDo => ("wont_do", None),
+                ClosureResolution::Obsolete => ("obsolete", None),
+                ClosureResolution::CannotReproduce => ("cannot_reproduce", None),
+            }
+        } else if let Some(norm) = normalize_closure_resolution(explicit_raw) {
+            (
+                norm,
+                if norm == "duplicate" {
+                    parsed_dup
+                } else {
+                    None
+                },
+            )
+        } else {
+            (parsed_res, parsed_dup)
+        }
+    } else {
+        (parsed_res, parsed_dup)
+    };
+
     ParsedClosure {
         resolution,
         reason: sanitize_message(clean_reason, forbidden),
@@ -340,7 +381,7 @@ fn parse_task_closure<'a>(
     }
 }
 
-fn write_closure_json(out: &mut Vec<u8>, parsed: &ParsedClosure<'_>, closed_at: &str) {
+fn write_closure_json(out: &mut Vec<u8>, parsed: &ParsedClosure, closed_at: &str) {
     out.extend_from_slice(br#"{"resolution":"#);
     push_json_str(out, parsed.resolution);
     out.extend_from_slice(br#","reason":"#);
@@ -348,7 +389,7 @@ fn write_closure_json(out: &mut Vec<u8>, parsed: &ParsedClosure<'_>, closed_at: 
     out.extend_from_slice(br#","closed_at":"#);
     push_json_str(out, closed_at);
     out.extend_from_slice(br#","duplicate_of":"#);
-    match parsed.duplicate_of {
+    match parsed.duplicate_of.as_ref() {
         Some((dup_prd, dup_task)) => {
             out.extend_from_slice(br#"{"prd_id":"#);
             push_json_str(out, dup_prd);
@@ -367,6 +408,634 @@ fn task_priority_wire(priority: TaskPriority) -> &'static str {
         TaskPriority::Medium => "medium",
         TaskPriority::High => "high",
         TaskPriority::Critical => "critical",
+    }
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    let sql = match table {
+        "tasks" => "PRAGMA table_info(tasks)",
+        "claims" => "PRAGMA table_info(claims)",
+        _ => return false,
+    };
+    let Ok(mut stmt) = conn.prepare_cached(sql) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    rows.flatten().any(|name| name == column)
+}
+
+fn scrub_untruncated(raw: &str, forbidden_paths: &[&Path]) -> String {
+    let mut cleaned = redact_text(raw);
+    for path in forbidden_paths {
+        let text = path.to_string_lossy();
+        if !text.is_empty() {
+            cleaned = cleaned.replace(text.as_ref(), "[path]");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        cleaned = cleaned.replace(&home, "[home]");
+    }
+    cleaned
+}
+
+fn push_unique_str(out: &mut Vec<String>, seen: &mut HashSet<String>, value: String) {
+    if !value.is_empty() && seen.insert(value.clone()) {
+        out.push(value);
+    }
+}
+
+fn is_safe_git_ref(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 256 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        return false;
+    }
+    !raw.contains("..")
+        && !raw.contains("//")
+        && !raw.ends_with('/')
+        && !raw.ends_with('.')
+        && !raw.ends_with(".lock")
+}
+
+fn is_hex_commit_sha(raw: &str) -> bool {
+    (raw.len() == 40 || raw.len() == 64)
+        && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn truncate_utf8_clean(input: &str, max_bytes: usize) -> (String, bool) {
+    if input.len() <= max_bytes {
+        return (input.to_owned(), false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !input.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    // Search raw bytes for the last newline within 256 bytes so multi-byte UTF-8 sequences
+    // straddling `cut - 256` never trigger a char-boundary slice panic (`0x0A` is never a UTF-8 continuation byte).
+    let search_start = cut.saturating_sub(256);
+    if let Some(rel_nl) = input.as_bytes()[search_start..cut]
+        .iter()
+        .rposition(|&b| b == b'\n')
+    {
+        let nl_end = search_start + rel_nl + 1;
+        if nl_end > 0 {
+            cut = nl_end;
+        }
+    } else {
+        // Avoid slicing inside a `[REDACTED]` marker on an ultra-long single line.
+        const MARKER: &str = "[REDACTED]";
+        for prefix_len in (1..MARKER.len()).rev() {
+            if input[..cut].ends_with(&MARKER[..prefix_len]) {
+                cut -= prefix_len;
+                break;
+            }
+        }
+    }
+    (input[..cut].to_owned(), true)
+}
+
+#[cfg(unix)]
+fn resolve_kill_binary() -> &'static str {
+    if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else if Path::new("/usr/bin/kill").is_file() {
+        "/usr/bin/kill"
+    } else {
+        "kill"
+    }
+}
+
+fn terminate_git_process_group(pgid: u32) {
+    #[cfg(unix)]
+    {
+        if pgid <= 1 || i32::try_from(pgid).is_err() {
+            return;
+        }
+        let target = format!("-{pgid}");
+        let _ = Command::new(resolve_kill_binary())
+            .args(["-s", "KILL", "--", &target])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        if pgid != 0 {
+            let pid_str = pgid.to_string();
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid_str, "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pgid;
+    }
+}
+
+fn run_readonly_git_bounded(
+    repo_root: &Path,
+    args: &[&str],
+    max_bytes: usize,
+) -> Result<(i32, Vec<u8>, bool), &'static str> {
+    let Ok(meta) = std::fs::symlink_metadata(repo_root) else {
+        return Err("Repository root unavailable.");
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("Repository root is invalid or symlinked.");
+    }
+
+    let path_env =
+        std::env::var_os("PATH").unwrap_or_else(|| std::ffi::OsString::from("/usr/bin:/bin"));
+    let mut cmd = Command::new("git");
+    cmd.env_clear()
+        .env("PATH", path_env)
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ASKPASS", "")
+        .env("GIT_SSH_COMMAND", "/bin/false")
+        .env("GIT_PAGER", "cat")
+        .arg("--no-pager")
+        .arg("-C")
+        .arg(repo_root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "diff.external=",
+            "-c",
+            "protocol.ext.allow=never",
+        ])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(|_| "Git executable unavailable.")?;
+    let pgid = child.id();
+    let Some(mut stdout) = child.stdout.take() else {
+        terminate_git_process_group(pgid);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Unable to capture Git stdout.");
+    };
+
+    let limit = max_bytes.saturating_add(1);
+    let reader_truncated = Arc::new(AtomicBool::new(false));
+    let reader_truncated_flag = Arc::clone(&reader_truncated);
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(max_bytes.min(65_536));
+        let mut chunk = [0u8; 16_384];
+        let mut truncated = false;
+        while buf.len() < limit {
+            let remaining = limit - buf.len();
+            let to_read = remaining.min(chunk.len());
+            match stdout.read(&mut chunk[..to_read]) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if buf.len() > max_bytes {
+            buf.truncate(max_bytes);
+            truncated = true;
+            reader_truncated_flag.store(true, Ordering::Release);
+        }
+        drop(stdout);
+        (buf, truncated)
+    });
+
+    let deadline = Instant::now() + GIT_SUBPROCESS_TIMEOUT;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(1),
+            Ok(None) => {
+                let hit_trunc = reader_truncated.load(Ordering::Acquire);
+                let timed_out = Instant::now() >= deadline;
+                if hit_trunc || timed_out {
+                    // Terminate entire process group BEFORE reaping `child.wait()` so no grandchild
+                    // holds stdout open and no recycled PID is ever signaled.
+                    terminate_git_process_group(pgid);
+                    let _ = child.kill();
+                    let status = child.wait().ok();
+                    if timed_out && !hit_trunc {
+                        let _ = reader.join();
+                        return Err("Git diff timed out.");
+                    }
+                    break status.and_then(|s| s.code()).unwrap_or(1);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                terminate_git_process_group(pgid);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err("Failed waiting for Git process.");
+            }
+        }
+    };
+
+    let Ok((bytes, truncated)) = reader.join() else {
+        return Err("Git output reader interrupted.");
+    };
+    Ok((exit_code, bytes, truncated))
+}
+
+fn resolve_git_commit_sha(repo_root: &Path, ref_name: &str) -> Option<String> {
+    if !is_safe_git_ref(ref_name) {
+        return None;
+    }
+    let expr = format!("{ref_name}^{{commit}}");
+    let (rc, out, _) =
+        run_readonly_git_bounded(repo_root, &["rev-parse", "--verify", "--quiet", &expr], 128)
+            .ok()?;
+    if rc != 0 {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out).trim().to_owned();
+    if is_hex_commit_sha(&sha) {
+        Some(sha)
+    } else {
+        None
+    }
+}
+
+fn resolve_git_parent_sha(repo_root: &Path, commit_sha: &str) -> Option<String> {
+    if !is_hex_commit_sha(commit_sha) {
+        return None;
+    }
+    let expr = format!("{commit_sha}^1^{{commit}}");
+    let (rc, out, _) =
+        run_readonly_git_bounded(repo_root, &["rev-parse", "--verify", "--quiet", &expr], 128)
+            .ok()?;
+    if rc != 0 {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out).trim().to_owned();
+    if is_hex_commit_sha(&sha) {
+        Some(sha)
+    } else {
+        None
+    }
+}
+
+fn resolve_git_merge_base(repo_root: &Path, base_sha: &str, head_sha: &str) -> Option<String> {
+    if !is_hex_commit_sha(base_sha) || !is_hex_commit_sha(head_sha) {
+        return None;
+    }
+    let (rc, out, _) =
+        run_readonly_git_bounded(repo_root, &["merge-base", base_sha, head_sha], 128).ok()?;
+    if rc != 0 {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out).trim().to_owned();
+    if is_hex_commit_sha(&sha) {
+        Some(sha)
+    } else {
+        None
+    }
+}
+
+struct TaskDiffRangeHint {
+    diff_proof_base: Option<String>,
+    diff_proof_head: Option<String>,
+    claim_branch: Option<String>,
+    has_claim_or_evidence: bool,
+}
+
+fn unavailable_git_diff(
+    base_ref: Option<String>,
+    head_ref: Option<String>,
+    reason: impl Into<String>,
+) -> GitDiffSummaryV2 {
+    GitDiffSummaryV2 {
+        available: false,
+        base_ref,
+        head_ref,
+        files_changed_count: 0,
+        files: Vec::new(),
+        patch: String::new(),
+        truncated: false,
+        reason: Some(reason.into()),
+    }
+}
+
+fn build_bounded_git_diff(
+    repo_root: &Path,
+    state_dir: &Path,
+    hint: &TaskDiffRangeHint,
+) -> GitDiffSummaryV2 {
+    let forbidden = [repo_root, state_dir];
+    let Ok(_git_repo) = GitRepo::discover(repo_root) else {
+        return unavailable_git_diff(None, None, "Repository root is not a Git repository.");
+    };
+
+    // Fail closed immediately if a recorded DiffProof or claim branch carries an unsafe Git ref.
+    if let Some(ref b) = hint.diff_proof_base
+        && !is_safe_git_ref(b)
+    {
+        return unavailable_git_diff(
+            None,
+            None,
+            "Recorded diff proof contains an unsafe base Git reference.",
+        );
+    }
+    if let Some(ref h) = hint.diff_proof_head
+        && !is_safe_git_ref(h)
+    {
+        return unavailable_git_diff(
+            None,
+            None,
+            "Recorded diff proof contains an unsafe head Git reference.",
+        );
+    }
+    if let Some(ref br) = hint.claim_branch
+        && !is_safe_git_ref(br)
+    {
+        return unavailable_git_diff(
+            None,
+            None,
+            "Recorded claim branch contains an unsafe Git reference.",
+        );
+    }
+
+    let default_base = resolve_git_commit_sha(repo_root, "main")
+        .or_else(|| resolve_git_commit_sha(repo_root, "master"));
+
+    // Determine (resolved_base, resolved_head, diff_spec_arg).
+    let (resolved_base, resolved_head, diff_spec): (String, String, String) = match (
+        hint.diff_proof_base.as_deref(),
+        hint.diff_proof_head.as_deref(),
+    ) {
+        (Some(b), Some(h)) => {
+            let Some(rb) = resolve_git_commit_sha(repo_root, b) else {
+                return unavailable_git_diff(
+                    Some(b.to_owned()),
+                    None,
+                    "Recorded base commit is not present in this repository.",
+                );
+            };
+            let Some(rh) = resolve_git_commit_sha(repo_root, h) else {
+                return unavailable_git_diff(
+                    Some(rb),
+                    None,
+                    "Recorded head commit is not present in this repository.",
+                );
+            };
+            let spec = format!("{rb}..{rh}");
+            (rb, rh, spec)
+        }
+        (Some(b), None) => {
+            let Some(rb) = resolve_git_commit_sha(repo_root, b) else {
+                return unavailable_git_diff(
+                    Some(b.to_owned()),
+                    None,
+                    "Recorded base commit is not present in this repository.",
+                );
+            };
+            let head_target = hint.claim_branch.as_deref().unwrap_or("HEAD");
+            let Some(rh) = resolve_git_commit_sha(repo_root, head_target) else {
+                return unavailable_git_diff(
+                    Some(rb),
+                    None,
+                    "Recorded claim branch or HEAD is not present in this repository.",
+                );
+            };
+            let spec = format!("{rb}..{rh}");
+            (rb, rh, spec)
+        }
+        (None, Some(h)) => {
+            let Some(rh) = resolve_git_commit_sha(repo_root, h) else {
+                return unavailable_git_diff(
+                    None,
+                    None,
+                    "Recorded head commit is not present in this repository.",
+                );
+            };
+            let rb = default_base
+                .as_deref()
+                .filter(|db| *db != rh)
+                .and_then(|db| {
+                    resolve_git_merge_base(repo_root, db, &rh).or_else(|| Some(db.to_owned()))
+                })
+                .or_else(|| resolve_git_parent_sha(repo_root, &rh));
+            let Some(rb) = rb else {
+                return unavailable_git_diff(
+                    None,
+                    Some(rh),
+                    "Unable to determine a base commit for the recorded head commit.",
+                );
+            };
+            let spec = format!("{rb}..{rh}");
+            (rb, rh, spec)
+        }
+        (None, None) => {
+            if let Some(branch) = hint.claim_branch.as_deref() {
+                let Some(rh) = resolve_git_commit_sha(repo_root, branch) else {
+                    return unavailable_git_diff(
+                        default_base,
+                        None,
+                        "Recorded claim branch is not present in this repository.",
+                    );
+                };
+                let rb = default_base
+                    .as_deref()
+                    .filter(|db| *db != rh)
+                    .and_then(|db| {
+                        resolve_git_merge_base(repo_root, db, &rh).or_else(|| Some(db.to_owned()))
+                    })
+                    .or_else(|| resolve_git_parent_sha(repo_root, &rh));
+                let Some(rb) = rb else {
+                    return unavailable_git_diff(
+                        None,
+                        Some(rh),
+                        "No commit range recorded relative to base branch.",
+                    );
+                };
+                let spec = format!("{rb}..{rh}");
+                (rb, rh, spec)
+            } else if hint.has_claim_or_evidence {
+                let Some(head_sha) = resolve_git_commit_sha(repo_root, "HEAD") else {
+                    return unavailable_git_diff(
+                        None,
+                        None,
+                        "No commits found in this repository.",
+                    );
+                };
+                if let Some(ref db) = default_base
+                    && db != &head_sha
+                {
+                    let rb = resolve_git_merge_base(repo_root, db, &head_sha)
+                        .unwrap_or_else(|| db.clone());
+                    let spec = format!("{rb}..{head_sha}");
+                    (rb, head_sha, spec)
+                } else {
+                    // Fall back to tracked working-tree diff against HEAD only when non-empty.
+                    let wt_check = run_readonly_git_bounded(
+                        repo_root,
+                        &[
+                            "diff",
+                            "--numstat",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            &head_sha,
+                            "--",
+                        ],
+                        MAX_GIT_DIFF_NUMSTAT_BYTES,
+                    );
+                    if wt_check
+                        .as_ref()
+                        .is_ok_and(|(rc, out, trunc)| (*rc == 0 || *trunc) && !out.is_empty())
+                    {
+                        (head_sha.clone(), "WORKTREE".to_owned(), head_sha)
+                    } else {
+                        return unavailable_git_diff(
+                            None,
+                            Some(head_sha),
+                            "No diff proof range recorded for this task.",
+                        );
+                    }
+                }
+            } else {
+                let head_sha = resolve_git_commit_sha(repo_root, "HEAD");
+                return unavailable_git_diff(
+                    None,
+                    head_sha,
+                    "No diff proof range recorded for this task.",
+                );
+            }
+        }
+    };
+
+    let (stat_rc, stat_bytes, stat_truncated) = match run_readonly_git_bounded(
+        repo_root,
+        &[
+            "diff",
+            "--numstat",
+            "--no-ext-diff",
+            "--no-textconv",
+            &diff_spec,
+            "--",
+        ],
+        MAX_GIT_DIFF_NUMSTAT_BYTES,
+    ) {
+        Ok(res) => res,
+        Err(reason) => {
+            return unavailable_git_diff(Some(resolved_base), Some(resolved_head), reason);
+        }
+    };
+    if stat_rc != 0 && !stat_truncated {
+        return unavailable_git_diff(
+            Some(resolved_base),
+            Some(resolved_head),
+            "Unable to compute git diff numstat for the recorded range.",
+        );
+    }
+
+    let stat_text = String::from_utf8_lossy(&stat_bytes);
+    let mut all_files: Vec<GitDiffFileStatV2> = Vec::new();
+    for line in stat_text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(raw_add), Some(raw_del), Some(raw_path)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let is_binary = raw_add == "-" || raw_del == "-";
+        let (additions, deletions) = if is_binary {
+            (None, None)
+        } else {
+            let Ok(a) = raw_add.parse::<u64>() else {
+                continue;
+            };
+            let Ok(d) = raw_del.parse::<u64>() else {
+                continue;
+            };
+            (Some(a), Some(d))
+        };
+        let safe_path = scrub_untruncated(raw_path, &forbidden);
+        all_files.push(GitDiffFileStatV2 {
+            path: safe_path,
+            additions,
+            deletions,
+            binary: is_binary,
+        });
+    }
+
+    let files_changed_count = all_files.len() as u64;
+    let files_truncated = stat_truncated || all_files.len() > MAX_GIT_DIFF_FILES;
+    all_files.truncate(MAX_GIT_DIFF_FILES);
+
+    let read_limit = MAX_GIT_DIFF_PATCH_BYTES + GIT_DIFF_REDACT_LOOKAHEAD_BYTES;
+    let (patch_rc, patch_bytes, patch_truncated) = match run_readonly_git_bounded(
+        repo_root,
+        &[
+            "diff",
+            "--patch",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            &diff_spec,
+            "--",
+        ],
+        read_limit,
+    ) {
+        Ok(res) => res,
+        Err(reason) => {
+            return unavailable_git_diff(Some(resolved_base), Some(resolved_head), reason);
+        }
+    };
+    if patch_rc != 0 && !patch_truncated {
+        return unavailable_git_diff(
+            Some(resolved_base),
+            Some(resolved_head),
+            "Unable to compute git diff patch for the recorded range.",
+        );
+    }
+
+    let raw_patch = String::from_utf8_lossy(&patch_bytes);
+    let safe_patch = scrub_untruncated(&raw_patch, &forbidden);
+    let (clamped_patch, clamp_truncated) =
+        truncate_utf8_clean(&safe_patch, MAX_GIT_DIFF_PATCH_BYTES);
+
+    GitDiffSummaryV2 {
+        available: true,
+        base_ref: Some(resolved_base),
+        head_ref: Some(resolved_head),
+        files_changed_count,
+        files: all_files,
+        patch: clamped_patch,
+        truncated: patch_truncated || files_truncated || clamp_truncated,
+        reason: None,
     }
 }
 
@@ -654,6 +1323,9 @@ struct TaskBulkRow {
     task_id: String,
     prd_id: String,
     title: String,
+    description: String,
+    priority: String,
+    revision: u64,
     status: String,
     acceptance_criteria_json: String,
     verification_contract_json: String,
@@ -662,6 +1334,7 @@ struct TaskBulkRow {
     conflict_groups_json: String,
     active_claim_id: Option<String>,
     block_reason: Option<String>,
+    closure_resolution: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -932,8 +1605,48 @@ pub async fn build_repository_snapshot_json_bytes(
             }
         }
 
+        let tasks_has_v03 = table_has_column(conn, "tasks", "revision");
         let mut tasks = Vec::new();
-        {
+        if tasks_has_v03 {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT task_id, prd_id, title, description, priority, revision, status,
+                            acceptance_criteria_json, verification_contract_json, depends_on_json,
+                            conflict_files_json, conflict_groups_json, active_claim_id,
+                            block_reason, closure_resolution, created_at, updated_at
+                     FROM tasks ORDER BY prd_id, task_id",
+                )
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let rev: i64 = row.get(5)?;
+                    Ok(TaskBulkRow {
+                        task_id: row.get(0)?,
+                        prd_id: row.get(1)?,
+                        title: row.get(2)?,
+                        description: row.get(3)?,
+                        priority: row.get(4)?,
+                        revision: u64::try_from(rev).unwrap_or(1),
+                        status: row.get(6)?,
+                        acceptance_criteria_json: row.get(7)?,
+                        verification_contract_json: row.get(8)?,
+                        depends_on_json: row.get(9)?,
+                        conflict_files_json: row.get(10)?,
+                        conflict_groups_json: row.get(11)?,
+                        active_claim_id: row.get(12)?,
+                        block_reason: row.get(13)?,
+                        closure_resolution: row.get(14)?,
+                        created_at: row.get(15)?,
+                        updated_at: row.get(16)?,
+                    })
+                })
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+            for r in rows {
+                tasks.push(r.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                })?);
+            }
+        } else {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
@@ -948,6 +1661,9 @@ pub async fn build_repository_snapshot_json_bytes(
                         task_id: row.get(0)?,
                         prd_id: row.get(1)?,
                         title: row.get(2)?,
+                        description: String::new(),
+                        priority: "medium".to_owned(),
+                        revision: 1,
                         status: row.get(3)?,
                         acceptance_criteria_json: row.get(4)?,
                         verification_contract_json: row.get(5)?,
@@ -956,6 +1672,7 @@ pub async fn build_repository_snapshot_json_bytes(
                         conflict_groups_json: row.get(8)?,
                         active_claim_id: row.get(9)?,
                         block_reason: row.get(10)?,
+                        closure_resolution: None,
                         created_at: row.get(11)?,
                         updated_at: row.get(12)?,
                     })
@@ -1166,7 +1883,9 @@ pub async fn build_repository_snapshot_json_bytes(
             } else {
                 None
             };
-            let priority = if has_parsed_meta {
+            let priority: &str = if t.revision > 1 || t.priority != "medium" {
+                t.priority.as_str()
+            } else if has_parsed_meta {
                 task_priority_by_key
                     .get(&key_buf)
                     .copied()
@@ -1202,7 +1921,12 @@ pub async fn build_repository_snapshot_json_bytes(
 
             // task_revisions entry
             push_json_str(&mut rev_buf, &key_buf);
-            rev_buf.extend_from_slice(b":1");
+            if t.revision == 1 {
+                rev_buf.extend_from_slice(b":1");
+            } else {
+                rev_buf.push(b':');
+                rev_buf.extend_from_slice(t.revision.to_string().as_bytes());
+            }
 
             // task_editability entry
             push_json_str(&mut edit_buf, &key_buf);
@@ -1364,6 +2088,7 @@ pub async fn build_repository_snapshot_json_bytes(
             if t.status == "closed" {
                 let parsed_closure = parse_task_closure(
                     t.block_reason.as_deref(),
+                    t.closure_resolution.as_deref(),
                     slug,
                     &task_ref_by_stored,
                     &forbidden,
@@ -1865,7 +2590,10 @@ pub async fn build_inbox(
         let actor_clone = actor.clone();
         let res = pool
             .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-                let forbidden = [repo_clone.repo_root.as_path(), repo_clone.state_dir.as_path()];
+                let forbidden = [
+                    repo_clone.repo_root.as_path(),
+                    repo_clone.state_dir.as_path(),
+                ];
                 let mut prd_approved: HashMap<String, bool> = HashMap::new();
                 let mut prd_ids: Vec<String> = Vec::new();
                 {
@@ -1899,11 +2627,9 @@ pub async fn build_inbox(
                         .map_err(|e| {
                             ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
                         })?;
-                    let rows = stmt
-                        .query_map([], |r| r.get::<_, String>(0))
-                        .map_err(|e| {
-                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                        })?;
+                    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
                     for r in rows {
                         bundle_owned.insert(r.map_err(|e| {
                             ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
@@ -1912,35 +2638,47 @@ pub async fn build_inbox(
                 }
 
                 let mut repo_tasks = Vec::new();
+                let inbox_has_v03 = table_has_column(conn, "tasks", "revision");
                 {
-                    let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
-                                    EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id)
-                             FROM tasks t
-                             WHERE t.status = 'needs_review'
-                             ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC",
-                        )
-                        .map_err(|e| {
-                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                        })?;
+                    let sql = if inbox_has_v03 {
+                        "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
+                                EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
+                                t.priority, t.revision
+                         FROM tasks t
+                         WHERE t.status = 'needs_review'
+                         ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
+                    } else {
+                        "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
+                                EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
+                                'medium', 1
+                         FROM tasks t
+                         WHERE t.status = 'needs_review'
+                         ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
+                    };
+                    let mut stmt = conn.prepare_cached(sql).map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
                     let rows = stmt
                         .query_map([], |r| {
+                            let rev: i64 = r.get(6)?;
                             Ok((
                                 r.get::<_, String>(0)?,
                                 r.get::<_, String>(1)?,
                                 r.get::<_, String>(2)?,
                                 r.get::<_, String>(3)?,
                                 r.get::<_, bool>(4)?,
+                                r.get::<_, String>(5)?,
+                                u64::try_from(rev).unwrap_or(1),
                             ))
                         })
                         .map_err(|e| {
                             ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
                         })?;
                     for r in rows {
-                        let (stored_id, prd_id, title, updated_at, has_ev) = r.map_err(|e| {
-                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                        })?;
+                        let (stored_id, prd_id, title, updated_at, has_ev, priority, revision) = r
+                            .map_err(|e| {
+                                ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                            })?;
                         let approved = prd_approved.get(&prd_id).copied().unwrap_or(false);
                         let owned = bundle_owned.contains(&stored_id);
                         let actions = compute_task_actions(
@@ -1960,9 +2698,9 @@ pub async fn build_inbox(
                             task_id: local_task_id(&stored_id, &prd_id).to_owned(),
                             stored_task_id: stored_id,
                             title,
-                            priority: "medium".to_owned(),
+                            priority,
                             updated_at,
-                            revision: 1,
+                            revision,
                             has_evidence: has_ev,
                             actions,
                         });
@@ -2058,399 +2796,968 @@ pub async fn build_task_inspection(
     let prd_owned = prd_id.to_owned();
     let task_owned = task_id.to_owned();
     let repo_clone = repo.clone();
+    let diff_repo_root: PathBuf = repo.repo_root.clone();
+    let diff_state_dir: PathBuf = repo.state_dir.clone();
 
-    pool.with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-        let forbidden = [repo_clone.repo_root.as_path(), repo_clone.state_dir.as_path()];
-        let Some(stored_task_id) = resolve_stored_task_id_in_conn(conn, &prd_owned, &task_owned)?
-        else {
-            return Err(ApiError::not_found(
-                "task_not_found",
-                "Task does not exist in this campaign.",
-            ));
-        };
+    let (mut response, diff_hint) = pool
+        .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
+            let forbidden = [repo_clone.repo_root.as_path(), repo_clone.state_dir.as_path()];
+            let Some(stored_task_id) =
+                resolve_stored_task_id_in_conn(conn, &prd_owned, &task_owned)?
+            else {
+                return Err(ApiError::not_found(
+                    "task_not_found",
+                    "Task does not exist in this campaign.",
+                ));
+            };
 
-        let task_row: TaskBulkRow = conn
-            .query_row(
-                "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
-                        verification_contract_json, depends_on_json, conflict_files_json,
-                        conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
-                 FROM tasks WHERE task_id = ?1",
-                params![stored_task_id],
-                |row| {
-                    Ok(TaskBulkRow {
-                        task_id: row.get(0)?,
-                        prd_id: row.get(1)?,
-                        title: row.get(2)?,
-                        status: row.get(3)?,
-                        acceptance_criteria_json: row.get(4)?,
-                        verification_contract_json: row.get(5)?,
-                        depends_on_json: row.get(6)?,
-                        conflict_files_json: row.get(7)?,
-                        conflict_groups_json: row.get(8)?,
-                        active_claim_id: row.get(9)?,
-                        block_reason: row.get(10)?,
-                        created_at: row.get(11)?,
-                        updated_at: row.get(12)?,
-                    })
-                },
-            )
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-
-        let prd_approved: bool = conn
-            .query_row(
-                "SELECT status = 'approved' FROM prds WHERE prd_id = ?1",
-                params![task_row.prd_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-
-        let bundle_owned: bool = conn
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM bundle_members bm
-                    INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
-                    WHERE bm.task_id = ?1 AND b.status NOT IN ('completed', 'superseded', 'withdrawn')
-                )",
-                params![stored_task_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-
-        let active_claim: Option<ActiveClaimBulkRow> = conn
-            .query_row(
-                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                        p.phase
-                 FROM claims c
-                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                 WHERE c.task_id = ?1 AND c.status = 'active'
-                 LIMIT 1",
-                params![stored_task_id],
-                |row| {
-                    let renewed: i64 = row.get(8)?;
-                    Ok(ActiveClaimBulkRow {
-                        claim_id: row.get(0)?,
-                        task_id: row.get(1)?,
-                        prd_id: row.get(2)?,
-                        holder: row.get(3)?,
-                        session_id: row.get(4)?,
-                        claimed_at: row.get(5)?,
-                        lease_expires_at: row.get(6)?,
-                        updated_at: row.get(7)?,
-                        renewed_count: u64::try_from(renewed).unwrap_or(0),
-                        latest_progress_phase: row.get(9)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-
-        let mut evidence_records: Vec<Value> = Vec::new();
-        let mut reviews: Vec<Map<String, Value>> = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT seq, claim_id, kind, proof_id, payload_json, recorded_at
-                     FROM task_evidence WHERE task_id = ?1 ORDER BY seq ASC",
+            let tasks_has_v03 = table_has_column(conn, "tasks", "revision");
+            let task_row: TaskBulkRow = if tasks_has_v03 {
+                conn.query_row(
+                    "SELECT task_id, prd_id, title, description, priority, revision, status,
+                            acceptance_criteria_json, verification_contract_json, depends_on_json,
+                            conflict_files_json, conflict_groups_json, active_claim_id,
+                            block_reason, closure_resolution, created_at, updated_at
+                     FROM tasks WHERE task_id = ?1",
+                    params![stored_task_id],
+                    |row| {
+                        let rev: i64 = row.get(5)?;
+                        Ok(TaskBulkRow {
+                            task_id: row.get(0)?,
+                            prd_id: row.get(1)?,
+                            title: row.get(2)?,
+                            description: row.get(3)?,
+                            priority: row.get(4)?,
+                            revision: u64::try_from(rev).unwrap_or(1),
+                            status: row.get(6)?,
+                            acceptance_criteria_json: row.get(7)?,
+                            verification_contract_json: row.get(8)?,
+                            depends_on_json: row.get(9)?,
+                            conflict_files_json: row.get(10)?,
+                            conflict_groups_json: row.get(11)?,
+                            active_claim_id: row.get(12)?,
+                            block_reason: row.get(13)?,
+                            closure_resolution: row.get(14)?,
+                            created_at: row.get(15)?,
+                            updated_at: row.get(16)?,
+                        })
+                    },
                 )
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map(params![stored_task_id], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                    ))
-                })
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                let (seq, cid, kind, pid, payload_json, rec_at) = r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?;
-                let raw_payload: Value =
-                    serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
-                let payload = sanitize_json_value(&raw_payload, &forbidden);
-                let item = json!({
-                    "seq": seq,
-                    "claim_id": cid,
-                    "kind": kind,
-                    "proof_id": pid,
-                    "payload": payload,
-                    "recorded_at": rec_at,
-                });
-                if kind == "acceptance"
-                    && let Value::Object(obj) = item.clone()
-                {
-                    reviews.push(obj);
-                }
-                evidence_records.push(item);
+            } else {
+                conn.query_row(
+                    "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
+                            verification_contract_json, depends_on_json, conflict_files_json,
+                            conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
+                     FROM tasks WHERE task_id = ?1",
+                    params![stored_task_id],
+                    |row| {
+                        Ok(TaskBulkRow {
+                            task_id: row.get(0)?,
+                            prd_id: row.get(1)?,
+                            title: row.get(2)?,
+                            description: String::new(),
+                            priority: "medium".to_owned(),
+                            revision: 1,
+                            status: row.get(3)?,
+                            acceptance_criteria_json: row.get(4)?,
+                            verification_contract_json: row.get(5)?,
+                            depends_on_json: row.get(6)?,
+                            conflict_files_json: row.get(7)?,
+                            conflict_groups_json: row.get(8)?,
+                            active_claim_id: row.get(9)?,
+                            block_reason: row.get(10)?,
+                            closure_resolution: None,
+                            created_at: row.get(11)?,
+                            updated_at: row.get(12)?,
+                        })
+                    },
+                )
             }
-        }
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
 
-        let mut attempts: Vec<Value> = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT attempt_id, claim_id, command, exit_code, passed, duration_ms, recorded_at
-                     FROM evidence_attempts WHERE task_id = ?1 ORDER BY seq ASC",
+            let prd_approved: bool = conn
+                .query_row(
+                    "SELECT status = 'approved' FROM prds WHERE prd_id = ?1",
+                    params![task_row.prd_id],
+                    |r| r.get(0),
                 )
+                .unwrap_or(false);
+
+            let bundle_owned: bool = conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM bundle_members bm
+                        INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
+                        WHERE bm.task_id = ?1 AND b.status NOT IN ('completed', 'superseded', 'withdrawn')
+                    )",
+                    params![stored_task_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+
+            let active_claim: Option<ActiveClaimBulkRow> = conn
+                .query_row(
+                    "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
+                            c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
+                            p.phase
+                     FROM claims c
+                     LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
+                     WHERE c.task_id = ?1 AND c.status = 'active'
+                     LIMIT 1",
+                    params![stored_task_id],
+                    |row| {
+                        let renewed: i64 = row.get(8)?;
+                        Ok(ActiveClaimBulkRow {
+                            claim_id: row.get(0)?,
+                            task_id: row.get(1)?,
+                            prd_id: row.get(2)?,
+                            holder: row.get(3)?,
+                            session_id: row.get(4)?,
+                            claimed_at: row.get(5)?,
+                            lease_expires_at: row.get(6)?,
+                            updated_at: row.get(7)?,
+                            renewed_count: u64::try_from(renewed).unwrap_or(0),
+                            latest_progress_phase: row.get(9)?,
+                        })
+                    },
+                )
+                .optional()
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map(params![stored_task_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i32>(3)?,
-                        r.get::<_, i64>(4)? != 0,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, String>(6)?,
-                    ))
+
+            // Load claim metadata (holder, status, optional v0.3 branch) ordered newest generation first.
+            struct TaskClaimMeta {
+                claim_id: String,
+                holder: String,
+                status: String,
+                branch: Option<String>,
+            }
+            let claims_has_branch = table_has_column(conn, "claims", "branch");
+            let mut task_claims: Vec<TaskClaimMeta> = Vec::new();
+            let mut claim_holder_by_id: HashMap<String, String> = HashMap::new();
+            {
+                let sql = if claims_has_branch {
+                    "SELECT claim_id, holder, status, branch FROM claims
+                     WHERE task_id = ?1 ORDER BY generation DESC"
+                } else {
+                    "SELECT claim_id, holder, status, NULL FROM claims
+                     WHERE task_id = ?1 ORDER BY generation DESC"
+                };
+                let mut stmt = conn
+                    .prepare_cached(sql)
+                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+                let rows = stmt
+                    .query_map(params![stored_task_id], |r| {
+                        Ok(TaskClaimMeta {
+                            claim_id: r.get(0)?,
+                            holder: r.get(1)?,
+                            status: r.get(2)?,
+                            branch: r.get(3)?,
+                        })
+                    })
+                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+                for r in rows {
+                    let cm = r.map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                    claim_holder_by_id.insert(cm.claim_id.clone(), cm.holder.clone());
+                    task_claims.push(cm);
+                }
+            }
+
+            // Load all task_evidence rows for this task.
+            struct RawEvidenceRow {
+                seq: i64,
+                claim_id: String,
+                kind: String,
+                proof_id: String,
+                payload: Value,
+                recorded_at: String,
+            }
+            let mut raw_evidence_rows: Vec<RawEvidenceRow> = Vec::new();
+            let mut evidence_records: Vec<Value> = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT seq, claim_id, kind, proof_id, payload_json, recorded_at
+                         FROM task_evidence WHERE task_id = ?1 ORDER BY seq ASC",
+                    )
+                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+                let rows = stmt
+                    .query_map(params![stored_task_id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    })
+                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+                for r in rows {
+                    let (seq, cid, kind, pid, payload_json, rec_at) = r.map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                    let raw_payload: Value =
+                        serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
+                    let payload = sanitize_json_value(&raw_payload, &forbidden);
+                    evidence_records.push(json!({
+                        "seq": seq,
+                        "claim_id": cid,
+                        "kind": kind,
+                        "proof_id": pid,
+                        "payload": payload,
+                        "recorded_at": rec_at,
+                    }));
+                    raw_evidence_rows.push(RawEvidenceRow {
+                        seq,
+                        claim_id: cid,
+                        kind,
+                        proof_id: pid,
+                        payload,
+                        recorded_at: rec_at,
+                    });
+                }
+            }
+
+            // Determine current attempt claim_id (active claim first, else newest evidence claim, else newest claim).
+            let active_claim_id_ref = active_claim
+                .as_ref()
+                .map(|c| c.claim_id.as_str())
+                .or(task_row.active_claim_id.as_deref());
+            let target_claim_id: Option<String> = active_claim_id_ref
+                .map(ToOwned::to_owned)
+                .or_else(|| raw_evidence_rows.last().map(|r| r.claim_id.clone()))
+                .or_else(|| task_claims.first().map(|c| c.claim_id.clone()));
+
+            let latest_ev_claim_id: Option<String> = active_claim_id_ref
+                .filter(|cid| raw_evidence_rows.iter().any(|r| r.claim_id == *cid))
+                .map(ToOwned::to_owned)
+                .or_else(|| raw_evidence_rows.last().map(|r| r.claim_id.clone()));
+
+            // Load evidence attempts for this task (all + current attempt subset).
+            let mut attempts: Vec<Value> = Vec::new();
+            let mut current_attempts: Vec<Value> = Vec::new();
+            let mut passed_commands: HashSet<String> = HashSet::new();
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT attempt_id, claim_id, command, exit_code, passed, duration_ms, recorded_at
+                         FROM evidence_attempts WHERE task_id = ?1 ORDER BY seq ASC",
+                    )
+                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+                let rows = stmt
+                    .query_map(params![stored_task_id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i32>(3)?,
+                            r.get::<_, i64>(4)? != 0,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, String>(6)?,
+                        ))
+                    })
+                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+                for r in rows {
+                    let (aid, cid, cmd, exit_code, passed, dur, rec_at) = r.map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                    let is_current = target_claim_id.as_deref() == Some(cid.as_str());
+                    if is_current && passed {
+                        passed_commands.insert(cmd.clone());
+                    }
+                    let att_val = json!({
+                        "attempt_id": aid,
+                        "claim_id": cid,
+                        "command": sanitize_message(&cmd, &forbidden),
+                        "exit_code": exit_code,
+                        "passed": passed,
+                        "duration_ms": dur,
+                        "recorded_at": rec_at,
+                    });
+                    if is_current {
+                        current_attempts.push(att_val.clone());
+                    }
+                    attempts.push(att_val);
+                }
+            }
+
+            // Build top-level evidence summary (commands_run, files_changed, id, submitted_by, records)
+            // and collect diff range hint + passing command proofs for evidence_preflight.
+            let mut commands_run: Vec<String> = Vec::new();
+            let mut commands_seen: HashSet<String> = HashSet::new();
+            let mut files_changed: Vec<String> = Vec::new();
+            let mut files_seen: HashSet<String> = HashSet::new();
+            let mut has_submission_proof = false;
+            let mut has_verified_pass = false;
+            let mut latest_proof_id: Option<String> = None;
+            let mut latest_recorded_at: Option<String> = None;
+            let mut diff_proof_base: Option<String> = None;
+            let mut diff_proof_head: Option<String> = None;
+            let mut current_reviews: Vec<Map<String, Value>> = Vec::new();
+            let mut history_reviews: Vec<Map<String, Value>> = Vec::new();
+
+            for row in &raw_evidence_rows {
+                let in_latest_ev = latest_ev_claim_id.as_deref() == Some(row.claim_id.as_str());
+                let in_target_claim = target_claim_id.as_deref() == Some(row.claim_id.as_str());
+
+                match row.kind.as_str() {
+                    "command" => {
+                        if in_target_claim {
+                            has_submission_proof = true;
+                            if row.payload.get("exit_code").and_then(Value::as_i64) == Some(0)
+                                && let Some(cmd) =
+                                    row.payload.get("command").and_then(Value::as_str)
+                            {
+                                passed_commands.insert(cmd.to_owned());
+                            }
+                        }
+                        if in_latest_ev {
+                            latest_proof_id = Some(row.proof_id.clone());
+                            latest_recorded_at = Some(row.recorded_at.clone());
+                            if let Some(cmd) = row.payload.get("command").and_then(Value::as_str) {
+                                push_unique_str(
+                                    &mut commands_run,
+                                    &mut commands_seen,
+                                    cmd.to_owned(),
+                                );
+                            }
+                        }
+                    }
+                    "diff" => {
+                        if in_target_claim {
+                            has_submission_proof = true;
+                        }
+                        if in_latest_ev {
+                            if latest_proof_id.is_none() {
+                                latest_proof_id = Some(row.proof_id.clone());
+                                latest_recorded_at = Some(row.recorded_at.clone());
+                            }
+                            if let Some(arr) =
+                                row.payload.get("files_changed").and_then(Value::as_array)
+                            {
+                                for f in arr.iter().filter_map(Value::as_str) {
+                                    push_unique_str(
+                                        &mut files_changed,
+                                        &mut files_seen,
+                                        f.to_owned(),
+                                    );
+                                }
+                            }
+                            let b = row
+                                .payload
+                                .get("base_commit")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned);
+                            let h = row
+                                .payload
+                                .get("head_commit")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned);
+                            if b.is_some() || h.is_some() {
+                                diff_proof_base = b;
+                                diff_proof_head = h;
+                            }
+                        }
+                    }
+                    "assertion" => {
+                        if in_target_claim {
+                            has_submission_proof = true;
+                        }
+                        if in_latest_ev && latest_proof_id.is_none() {
+                            latest_proof_id = Some(row.proof_id.clone());
+                            latest_recorded_at = Some(row.recorded_at.clone());
+                        }
+                    }
+                    "verified" => {
+                        if in_target_claim {
+                            if row.payload.get("all_passed").and_then(Value::as_bool) == Some(true)
+                            {
+                                has_verified_pass = true;
+                            }
+                            if let Some(results) =
+                                row.payload.get("results").and_then(Value::as_array)
+                            {
+                                for res in results {
+                                    if res.get("passed").and_then(Value::as_bool) == Some(true)
+                                        && let Some(cmd) =
+                                            res.get("command").and_then(Value::as_str)
+                                    {
+                                        passed_commands.insert(cmd.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                        if in_latest_ev && latest_proof_id.is_none() {
+                            latest_proof_id = Some(row.proof_id.clone());
+                            latest_recorded_at = Some(row.recorded_at.clone());
+                        }
+                    }
+                    "acceptance" => {
+                        let reviewer = row
+                            .payload
+                            .get("reviewer_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("reviewer");
+                        let decision = row
+                            .payload
+                            .get("decision")
+                            .and_then(Value::as_str)
+                            .unwrap_or("recorded");
+                        let verdict = match decision {
+                            "approved" => "PASS",
+                            "rejected" => "FAIL",
+                            _ => "RECORDED",
+                        };
+                        let summary = row
+                            .payload
+                            .get("rationale")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let mut rev_obj = Map::new();
+                        rev_obj.insert("seq".to_owned(), json!(row.seq));
+                        rev_obj.insert("proof_id".to_owned(), Value::String(row.proof_id.clone()));
+                        rev_obj.insert("claim_id".to_owned(), Value::String(row.claim_id.clone()));
+                        rev_obj.insert("kind".to_owned(), Value::String("acceptance".to_owned()));
+                        rev_obj.insert(
+                            "reviewed_by".to_owned(),
+                            Value::String(sanitize_message(reviewer, &forbidden)),
+                        );
+                        rev_obj.insert("angle".to_owned(), Value::String("acceptance".to_owned()));
+                        rev_obj.insert("verdict".to_owned(), Value::String(verdict.to_owned()));
+                        rev_obj.insert("decision".to_owned(), Value::String(decision.to_owned()));
+                        rev_obj.insert(
+                            "summary".to_owned(),
+                            Value::String(sanitize_message(summary, &forbidden)),
+                        );
+                        rev_obj.insert(
+                            "recorded_at".to_owned(),
+                            Value::String(row.recorded_at.clone()),
+                        );
+                        if in_target_claim {
+                            current_reviews.push(rev_obj);
+                        } else {
+                            history_reviews.push(rev_obj);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Fallback: if no CommandProofs were present, surface verified command names in commands_run.
+            if commands_run.is_empty()
+                && let Some(ref ev_cid) = latest_ev_claim_id
+            {
+                for row in &raw_evidence_rows {
+                    if row.claim_id == *ev_cid
+                        && row.kind == "verified"
+                        && let Some(results) = row.payload.get("results").and_then(Value::as_array)
+                    {
+                        for res in results {
+                            if let Some(cmd) = res.get("command").and_then(Value::as_str) {
+                                push_unique_str(
+                                    &mut commands_run,
+                                    &mut commands_seen,
+                                    cmd.to_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fallback: if no DiffProof files_changed were recorded, hydrate from progress_entries.files_touched_json.
+            if files_changed.is_empty()
+                && let Some(ref ev_cid) = latest_ev_claim_id
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT files_touched_json FROM progress_entries
+                         WHERE task_id = ?1 AND claim_id = ?2 ORDER BY seq ASC",
+                    )
+                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+                let rows = stmt
+                    .query_map(params![stored_task_id, ev_cid], |r| r.get::<_, String>(0))
+                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+                for r in rows {
+                    let raw_json = r.map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                    if let Ok(paths) = serde_json::from_str::<Vec<String>>(&raw_json) {
+                        for p in paths {
+                            push_unique_str(
+                                &mut files_changed,
+                                &mut files_seen,
+                                scrub_untruncated(&p, &forbidden),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Load independent adversarial bundle review verdicts for bundles owning this task.
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT v.verdict_id, v.bundle_id, v.review_round, v.angle,
+                                v.reviewer_id, v.decision, v.notes, v.recorded_at, b.status
+                         FROM bundle_review_verdicts v
+                         INNER JOIN bundle_members bm ON bm.bundle_id = v.bundle_id
+                         INNER JOIN bundles b ON b.bundle_id = v.bundle_id
+                         WHERE bm.task_id = ?1
+                         ORDER BY v.recorded_at ASC, v.verdict_id ASC",
+                    )
+                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+                let rows = stmt
+                    .query_map(params![stored_task_id], |r| {
+                        let round: i64 = r.get(2)?;
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            u64::try_from(round).unwrap_or(1),
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, String>(7)?,
+                            r.get::<_, String>(8)?,
+                        ))
+                    })
+                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+                for r in rows {
+                    let (
+                        verdict_id,
+                        bundle_id,
+                        review_round,
+                        angle,
+                        reviewer_id,
+                        decision,
+                        notes,
+                        recorded_at,
+                        bundle_status,
+                    ) = r.map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                    let verdict = match decision.as_str() {
+                        "approved" => "PASS",
+                        "rejected" => "FAIL",
+                        _ => "RECORDED",
+                    };
+                    let mut rev_obj = Map::new();
+                    rev_obj.insert("verdict_id".to_owned(), Value::String(verdict_id));
+                    rev_obj.insert("bundle_id".to_owned(), Value::String(bundle_id));
+                    rev_obj.insert("review_round".to_owned(), json!(review_round));
+                    rev_obj.insert("kind".to_owned(), Value::String("bundle_review".to_owned()));
+                    rev_obj.insert(
+                        "reviewed_by".to_owned(),
+                        Value::String(sanitize_message(&reviewer_id, &forbidden)),
+                    );
+                    rev_obj.insert(
+                        "angle".to_owned(),
+                        Value::String(sanitize_message(&angle, &forbidden)),
+                    );
+                    rev_obj.insert("verdict".to_owned(), Value::String(verdict.to_owned()));
+                    rev_obj.insert("decision".to_owned(), Value::String(decision));
+                    rev_obj.insert(
+                        "summary".to_owned(),
+                        Value::String(
+                            notes
+                                .as_deref()
+                                .map(|n| sanitize_message(n, &forbidden))
+                                .unwrap_or_default(),
+                        ),
+                    );
+                    rev_obj.insert("recorded_at".to_owned(), Value::String(recorded_at));
+                    if matches!(bundle_status.as_str(), "superseded" | "withdrawn") {
+                        history_reviews.push(rev_obj);
+                    } else {
+                        current_reviews.push(rev_obj);
+                    }
+                }
+            }
+
+            let vc: VerificationContract =
+                serde_json::from_str(&task_row.verification_contract_json).unwrap_or_default();
+            let has_active_claim = active_claim.is_some() || task_row.active_claim_id.is_some();
+            let editability = evaluate_task_editability(
+                &task_row.status,
+                has_active_claim,
+                bundle_owned,
+                writable,
+            );
+            let actions = compute_task_actions(
+                &task_row.status,
+                prd_approved,
+                has_active_claim,
+                active_claim.as_ref().map(|c| c.holder.as_str()),
+                bundle_owned,
+                actor.as_deref(),
+                writable,
+            );
+
+            let claim_telemetry = active_claim.as_ref().map(|c| ClaimTelemetryV2 {
+                claim_id: c.claim_id.clone(),
+                claimed_by: sanitize_message(&c.holder, &forbidden),
+                session_id: c.session_id.as_deref().map(|s| sanitize_message(s, &forbidden)),
+                created_at: c.claimed_at.clone(),
+                lease_expires_at: c.lease_expires_at.clone(),
+                last_heartbeat_at: c.updated_at.clone(),
+                renewal_count: c.renewed_count,
+                last_renewed_at: if c.renewed_count > 0 {
+                    Some(c.updated_at.clone())
+                } else {
+                    None
+                },
+                latest_progress_phase: c
+                    .latest_progress_phase
+                    .as_deref()
+                    .map(|s| sanitize_message(s, &forbidden)),
+            });
+
+            let task_slug = prd_slug(&task_row.prd_id);
+            let task_local_id = local_task_id(&task_row.task_id, &task_row.prd_id);
+            let raw_deps: Vec<String> =
+                serde_json::from_str(&task_row.depends_on_json).unwrap_or_default();
+            let mut all_task_refs_owned: Vec<(String, String)> = Vec::new();
+            if !raw_deps.is_empty() || task_row.status == "closed" {
+                let mut stmt = conn
+                    .prepare_cached("SELECT task_id, prd_id FROM tasks")
+                    .map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                for r in rows {
+                    all_task_refs_owned.push(r.map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?);
+                }
+            }
+            let insp_ref_map: HashMap<&str, (&str, &str)> = all_task_refs_owned
+                .iter()
+                .map(|(tid, pid)| (tid.as_str(), (prd_slug(pid), local_task_id(tid, pid))))
+                .collect();
+            let dep_refs_val: Vec<Value> = raw_deps
+                .iter()
+                .map(|d| {
+                    let (dp, dl) = resolve_dep_ref(d, task_slug, &insp_ref_map);
+                    json!({"prd_id": dp, "task_id": dl})
                 })
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                let (aid, cid, cmd, exit_code, passed, dur, rec_at) = r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?;
-                attempts.push(json!({
-                    "attempt_id": aid,
-                    "claim_id": cid,
-                    "command": sanitize_message(&cmd, &forbidden),
-                    "exit_code": exit_code,
-                    "passed": passed,
-                    "duration_ms": dur,
-                    "recorded_at": rec_at,
+                .collect();
+            let closure_val = if task_row.status == "closed" {
+                let parsed_c = parse_task_closure(
+                    task_row.block_reason.as_deref(),
+                    task_row.closure_resolution.as_deref(),
+                    task_slug,
+                    &insp_ref_map,
+                    &forbidden,
+                );
+                json!({
+                    "resolution": parsed_c.resolution,
+                    "reason": parsed_c.reason,
+                    "closed_at": task_row.updated_at,
+                    "duplicate_of": parsed_c.duplicate_of.map(|(dp, dl)| json!({"prd_id": dp, "task_id": dl})),
+                })
+            } else {
+                Value::Null
+            };
+
+            let (insp_feature_id, parsed_priority, parsed_description) =
+                match read_managed_prd_markdown(&repo_clone.state_dir, &task_row.prd_id) {
+                    Ok(Some(md)) => {
+                        parse_prd(&md)
+                            .ok()
+                            .map_or((None, None, String::new()), |parsed| {
+                                parsed
+                                    .tasks
+                                    .into_iter()
+                                    .find(|pt| {
+                                        local_task_id(pt.id.as_str(), &task_row.prd_id)
+                                            == task_local_id
+                                    })
+                                    .map_or((None, None, String::new()), |pt| {
+                                        (
+                                            Some(pt.feature_id),
+                                            Some(task_priority_wire(pt.priority)),
+                                            pt.description,
+                                        )
+                                    })
+                            })
+                    }
+                    Ok(None) => (None, None, String::new()),
+                    Err(err) if err.code == "symlink_refused" => return Err(err),
+                    Err(_) => (None, None, String::new()),
+                };
+
+            let effective_priority = if task_row.revision > 1 || task_row.priority != "medium" {
+                task_row.priority.as_str()
+            } else {
+                parsed_priority.unwrap_or("medium")
+            };
+            let effective_description = if task_row.revision > 1 || !task_row.description.is_empty()
+            {
+                scrub_untruncated(&task_row.description, &forbidden)
+            } else {
+                scrub_untruncated(&parsed_description, &forbidden)
+            };
+            let conflict_files_val: Value =
+                serde_json::from_str(&task_row.conflict_files_json).unwrap_or_else(|_| json!([]));
+            let safe_required_commands: Vec<String> = vc
+                .required_commands
+                .iter()
+                .map(|c| sanitize_message(c, &forbidden))
+                .collect();
+
+            let mut task_map = Map::new();
+            task_map.insert("id".to_owned(), Value::String(task_row.task_id.clone()));
+            task_map.insert(
+                "local_id".to_owned(),
+                Value::String(task_local_id.to_owned()),
+            );
+            task_map.insert("prd_id".to_owned(), Value::String(task_slug.to_owned()));
+            task_map.insert(
+                "ref".to_owned(),
+                json!({"prd_id": task_slug, "task_id": task_local_id}),
+            );
+            task_map.insert("prd_ref".to_owned(), json!({"prd_id": task_slug}));
+            task_map.insert(
+                "feature_ref".to_owned(),
+                insp_feature_id.map_or(Value::Null, |fid| {
+                    json!({"prd_id": task_slug, "feature_id": fid})
+                }),
+            );
+            task_map.insert("title".to_owned(), Value::String(task_row.title.clone()));
+            task_map.insert(
+                "description".to_owned(),
+                Value::String(effective_description),
+            );
+            task_map.insert("status".to_owned(), Value::String(task_row.status.clone()));
+            task_map.insert(
+                "priority".to_owned(),
+                Value::String(effective_priority.to_owned()),
+            );
+            task_map.insert("revision".to_owned(), json!(task_row.revision));
+            task_map.insert("closure".to_owned(), closure_val);
+            task_map.insert("dependency_refs".to_owned(), Value::Array(dep_refs_val));
+            task_map.insert(
+                "acceptance_criteria".to_owned(),
+                serde_json::from_str(&task_row.acceptance_criteria_json)
+                    .unwrap_or_else(|_| json!([])),
+            );
+            task_map.insert(
+                "verification".to_owned(),
+                json!({
+                    "commands": safe_required_commands,
+                    "manual_steps": Vec::<String>::new(),
+                    "required_evidence": Vec::<String>::new(),
+                }),
+            );
+            task_map.insert(
+                "verification_commands".to_owned(),
+                json!(safe_required_commands),
+            );
+            task_map.insert(
+                "verification_contract".to_owned(),
+                serde_json::to_value(&vc).unwrap_or_else(|_| json!({})),
+            );
+            task_map.insert("depends_on".to_owned(), json!(raw_deps));
+            task_map.insert("likely_files".to_owned(), conflict_files_val.clone());
+            task_map.insert("conflict_files".to_owned(), conflict_files_val);
+            task_map.insert(
+                "conflict_groups".to_owned(),
+                serde_json::from_str(&task_row.conflict_groups_json).unwrap_or_else(|_| json!([])),
+            );
+            task_map.insert(
+                "active_claim_id".to_owned(),
+                json!(task_row.active_claim_id),
+            );
+            task_map.insert("block_reason".to_owned(), json!(task_row.block_reason));
+            task_map.insert("created_at".to_owned(), Value::String(task_row.created_at));
+            task_map.insert("updated_at".to_owned(), Value::String(task_row.updated_at));
+
+            let mut execution = Map::new();
+            execution.insert(
+                "run".to_owned(),
+                Value::Bool(writable && task_row.status == "ready"),
+            );
+
+            let evidence = if evidence_records.is_empty() {
+                None
+            } else {
+                let submitted_by = latest_ev_claim_id
+                    .as_deref()
+                    .and_then(|cid| claim_holder_by_id.get(cid))
+                    .map(|h| sanitize_message(h, &forbidden))
+                    .unwrap_or_else(|| "operator".to_owned());
+                let ev_id = latest_proof_id
+                    .clone()
+                    .or_else(|| latest_ev_claim_id.as_ref().map(|c| format!("EV-{c}")))
+                    .unwrap_or_else(|| "recorded".to_owned());
+                let mut ev_map = Map::new();
+                ev_map.insert("id".to_owned(), Value::String(ev_id.clone()));
+                ev_map.insert("evidence_id".to_owned(), Value::String(ev_id));
+                ev_map.insert("claim_id".to_owned(), json!(latest_ev_claim_id));
+                ev_map.insert("submitted_by".to_owned(), Value::String(submitted_by));
+                ev_map.insert("recorded_at".to_owned(), json!(latest_recorded_at));
+                ev_map.insert("commit_sha".to_owned(), json!(diff_proof_head));
+                ev_map.insert("base_commit".to_owned(), json!(diff_proof_base));
+                ev_map.insert("commands_run".to_owned(), json!(commands_run));
+                ev_map.insert("files_changed".to_owned(), json!(files_changed));
+                ev_map.insert("records".to_owned(), Value::Array(evidence_records));
+                Some(ev_map)
+            };
+
+            let current_claim_meta = target_claim_id
+                .as_deref()
+                .and_then(|cid| task_claims.iter().find(|c| c.claim_id == cid));
+            let current_reviews_vals: Vec<Value> = current_reviews
+                .iter()
+                .cloned()
+                .map(Value::Object)
+                .collect();
+            let history_reviews_vals: Vec<Value> = history_reviews
+                .iter()
+                .cloned()
+                .map(Value::Object)
+                .collect();
+            let mut attempt_view = Map::new();
+            attempt_view.insert(
+                "schema_id".to_owned(),
+                Value::String(anvil_core::ATTEMPT_VIEW_SCHEMA_ID.to_owned()),
+            );
+            attempt_view.insert("task_id".to_owned(), Value::String(stored_task_id.clone()));
+            attempt_view.insert("attempts".to_owned(), Value::Array(attempts.clone()));
+            attempt_view.insert(
+                "current".to_owned(),
+                json!({
+                    "claim_id": target_claim_id,
+                    "claim_status": current_claim_meta.map(|c| c.status.as_str()),
+                    "holder": current_claim_meta.map(|c| sanitize_message(&c.holder, &forbidden)),
+                    "attempts": current_attempts,
+                    "reviews": current_reviews_vals,
+                }),
+            );
+            attempt_view.insert(
+                "history".to_owned(),
+                json!({
+                    "reviews": history_reviews_vals,
+                }),
+            );
+
+            // Build evidence_preflight.{required_command_proofs, problems}.
+            let mut required_command_proofs: Vec<Value> =
+                Vec::with_capacity(vc.required_commands.len());
+            let mut problems: Vec<String> = Vec::new();
+            if task_row.status == "needs_review" && !has_submission_proof {
+                problems.push("evidence_missing".to_owned());
+            }
+            for cmd in &vc.required_commands {
+                let safe_cmd = sanitize_message(cmd, &forbidden);
+                let satisfied =
+                    passed_commands.contains(cmd) || passed_commands.contains(&safe_cmd);
+                if !satisfied {
+                    problems.push(format!("missing_command_proof: {safe_cmd}"));
+                }
+                required_command_proofs.push(json!({
+                    "kind": "command",
+                    "command": safe_cmd,
+                    "label": format!("`{safe_cmd}` exits 0"),
+                    "passing_exit_codes": [0],
+                    "satisfied": satisfied,
                 }));
             }
-        }
-
-        let vc: VerificationContract =
-            serde_json::from_str(&task_row.verification_contract_json).unwrap_or_default();
-        let has_active_claim = active_claim.is_some() || task_row.active_claim_id.is_some();
-        let editability =
-            evaluate_task_editability(&task_row.status, has_active_claim, bundle_owned, writable);
-        let actions = compute_task_actions(
-            &task_row.status,
-            prd_approved,
-            has_active_claim,
-            active_claim.as_ref().map(|c| c.holder.as_str()),
-            bundle_owned,
-            actor.as_deref(),
-            writable,
-        );
-
-        let claim_telemetry = active_claim.as_ref().map(|c| ClaimTelemetryV2 {
-            claim_id: c.claim_id.clone(),
-            claimed_by: sanitize_message(&c.holder, &forbidden),
-            session_id: c.session_id.as_deref().map(|s| sanitize_message(s, &forbidden)),
-            created_at: c.claimed_at.clone(),
-            lease_expires_at: c.lease_expires_at.clone(),
-            last_heartbeat_at: c.updated_at.clone(),
-            renewal_count: c.renewed_count,
-            last_renewed_at: if c.renewed_count > 0 {
-                Some(c.updated_at.clone())
-            } else {
-                None
-            },
-            latest_progress_phase: c
-                .latest_progress_phase
-                .as_deref()
-                .map(|s| sanitize_message(s, &forbidden)),
-        });
-
-        let task_slug = prd_slug(&task_row.prd_id);
-        let task_local_id = local_task_id(&task_row.task_id, &task_row.prd_id);
-        let raw_deps: Vec<String> =
-            serde_json::from_str(&task_row.depends_on_json).unwrap_or_default();
-        let mut all_task_refs_owned: Vec<(String, String)> = Vec::new();
-        if !raw_deps.is_empty() || task_row.status == "closed" {
-            let mut stmt = conn
-                .prepare_cached("SELECT task_id, prd_id FROM tasks")
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            for r in rows {
-                all_task_refs_owned.push(r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?);
+            if task_row.status == "needs_review"
+                && !vc.required_commands.is_empty()
+                && vc.require_independent_verification
+                && !has_verified_pass
+            {
+                problems.push("missing_verified_proof".to_owned());
             }
-        }
-        let insp_ref_map: HashMap<&str, (&str, &str)> = all_task_refs_owned
-            .iter()
-            .map(|(tid, pid)| (tid.as_str(), (prd_slug(pid), local_task_id(tid, pid))))
-            .collect();
-        let dep_refs_val: Vec<Value> = raw_deps
-            .iter()
-            .map(|d| {
-                let (dp, dl) = resolve_dep_ref(d, task_slug, &insp_ref_map);
-                json!({"prd_id": dp, "task_id": dl})
-            })
-            .collect();
-        let closure_val = if task_row.status == "closed" {
-            let parsed_c = parse_task_closure(
-                task_row.block_reason.as_deref(),
-                task_slug,
-                &insp_ref_map,
-                &forbidden,
+            if bundle_owned && task_row.status == "needs_review" {
+                problems.push("bundle_member_acceptance_blocked".to_owned());
+            }
+            if let Some(ref claim) = active_claim
+                && let Ok(exp) = Timestamp::parse_rfc3339_z(&claim.lease_expires_at)
+                && exp <= Timestamp::now()
+            {
+                problems.push("claim_lease_expired".to_owned());
+            }
+
+            let mut evidence_preflight = Map::new();
+            evidence_preflight.insert(
+                "schema_id".to_owned(),
+                Value::String(anvil_core::EVIDENCE_PREFLIGHT_SCHEMA_ID.to_owned()),
             );
-            json!({
-                "resolution": parsed_c.resolution,
-                "reason": parsed_c.reason,
-                "closed_at": task_row.updated_at,
-                "duplicate_of": parsed_c.duplicate_of.map(|(dp, dl)| json!({"prd_id": dp, "task_id": dl})),
-            })
-        } else {
-            Value::Null
-        };
+            evidence_preflight.insert(
+                "required_commands".to_owned(),
+                json!(safe_required_commands),
+            );
+            evidence_preflight.insert(
+                "required_command_proofs".to_owned(),
+                Value::Array(required_command_proofs),
+            );
+            evidence_preflight.insert("problems".to_owned(), json!(problems));
+            evidence_preflight.insert("captured_attempts".to_owned(), json!(attempts.len()));
+            evidence_preflight.insert("advisory_only".to_owned(), Value::Bool(true));
 
-        let (insp_feature_id, insp_priority) = match read_managed_prd_markdown(
-            &repo_clone.state_dir,
-            &task_row.prd_id,
-        ) {
-            Ok(Some(md)) => parse_prd(&md).ok().map_or((None, "medium"), |parsed| {
-                parsed
-                    .tasks
-                    .into_iter()
-                    .find(|pt| local_task_id(pt.id.as_str(), &task_row.prd_id) == task_local_id)
-                    .map_or((None, "medium"), |pt| {
-                        (Some(pt.feature_id), task_priority_wire(pt.priority))
-                    })
-            }),
-            Ok(None) => (None, "medium"),
-            Err(err) if err.code == "symlink_refused" => return Err(err),
-            Err(_) => (None, "medium"),
-        };
+            let mut all_reviews = current_reviews;
+            all_reviews.extend(history_reviews);
 
-        let mut task_map = Map::new();
-        task_map.insert("id".to_owned(), Value::String(task_row.task_id.clone()));
-        task_map.insert("local_id".to_owned(), Value::String(task_local_id.to_owned()));
-        task_map.insert("prd_id".to_owned(), Value::String(task_slug.to_owned()));
-        task_map.insert(
-            "ref".to_owned(),
-            json!({"prd_id": task_slug, "task_id": task_local_id}),
-        );
-        task_map.insert("prd_ref".to_owned(), json!({"prd_id": task_slug}));
-        task_map.insert(
-            "feature_ref".to_owned(),
-            insp_feature_id.map_or(Value::Null, |fid| {
-                json!({"prd_id": task_slug, "feature_id": fid})
-            }),
-        );
-        task_map.insert("title".to_owned(), Value::String(task_row.title.clone()));
-        task_map.insert("status".to_owned(), Value::String(task_row.status.clone()));
-        task_map.insert("priority".to_owned(), Value::String(insp_priority.to_owned()));
-        task_map.insert("closure".to_owned(), closure_val);
-        task_map.insert("dependency_refs".to_owned(), Value::Array(dep_refs_val));
-        task_map.insert(
-            "acceptance_criteria".to_owned(),
-            serde_json::from_str(&task_row.acceptance_criteria_json).unwrap_or_else(|_| json!([])),
-        );
-        task_map.insert(
-            "verification_contract".to_owned(),
-            serde_json::to_value(&vc).unwrap_or_else(|_| json!({})),
-        );
-        task_map.insert("depends_on".to_owned(), json!(raw_deps));
-        task_map.insert(
-            "conflict_files".to_owned(),
-            serde_json::from_str(&task_row.conflict_files_json).unwrap_or_else(|_| json!([])),
-        );
-        task_map.insert(
-            "conflict_groups".to_owned(),
-            serde_json::from_str(&task_row.conflict_groups_json).unwrap_or_else(|_| json!([])),
-        );
-        task_map.insert(
-            "active_claim_id".to_owned(),
-            json!(task_row.active_claim_id),
-        );
-        task_map.insert("block_reason".to_owned(), json!(task_row.block_reason));
-        task_map.insert("created_at".to_owned(), Value::String(task_row.created_at));
-        task_map.insert("updated_at".to_owned(), Value::String(task_row.updated_at));
+            let claim_branch = current_claim_meta
+                .and_then(|c| c.branch.clone())
+                .or_else(|| task_claims.iter().find_map(|c| c.branch.clone()));
+            let diff_hint = TaskDiffRangeHint {
+                diff_proof_base,
+                diff_proof_head,
+                claim_branch,
+                has_claim_or_evidence: target_claim_id.is_some()
+                    || !raw_evidence_rows.is_empty(),
+            };
 
-        let mut execution = Map::new();
-        execution.insert(
-            "run".to_owned(),
-            Value::Bool(writable && task_row.status == "ready"),
-        );
-
-        let evidence = if evidence_records.is_empty() {
-            None
-        } else {
-            let mut ev_map = Map::new();
-            ev_map.insert("records".to_owned(), Value::Array(evidence_records));
-            Some(ev_map)
-        };
-
-        let mut attempt_view = Map::new();
-        attempt_view.insert(
-            "schema_id".to_owned(),
-            Value::String(anvil_core::ATTEMPT_VIEW_SCHEMA_ID.to_owned()),
-        );
-        attempt_view.insert("task_id".to_owned(), Value::String(stored_task_id.clone()));
-        attempt_view.insert("attempts".to_owned(), Value::Array(attempts.clone()));
-
-        let mut evidence_preflight = Map::new();
-        evidence_preflight.insert(
-            "schema_id".to_owned(),
-            Value::String(anvil_core::EVIDENCE_PREFLIGHT_SCHEMA_ID.to_owned()),
-        );
-        evidence_preflight.insert(
-            "required_commands".to_owned(),
-            json!(vc.required_commands),
-        );
-        evidence_preflight.insert("captured_attempts".to_owned(), json!(attempts.len()));
-        evidence_preflight.insert("advisory_only".to_owned(), Value::Bool(true));
-
-        let git_diff = match GitRepo::discover(&repo_clone.repo_root) {
-            Ok(git_repo) => {
-                let head_ref = git_repo.head_info().ok().and_then(|h| h.commit_sha);
-                GitDiffSummaryV2 {
+            let resp = TaskInspectionResponseV2 {
+                api_version: API_V2_VERSION.to_owned(),
+                repository_id: repo_clone.id,
+                prd_id: prd_owned.clone(),
+                task_id: local_task_id(&stored_task_id, &prd_owned).to_owned(),
+                stored_task_id,
+                revision: task_row.revision,
+                editable: editability.editable,
+                editability_reason: editability.reason,
+                task: task_map,
+                actions,
+                execution,
+                evidence,
+                attempt_view,
+                evidence_preflight,
+                reviews: all_reviews,
+                git_diff: GitDiffSummaryV2 {
                     available: false,
                     base_ref: None,
-                    head_ref,
+                    head_ref: None,
                     files_changed_count: 0,
                     files: Vec::new(),
                     patch: String::new(),
                     truncated: false,
-                    reason: Some("No diff proof range recorded for this task.".to_owned()),
-                }
-            }
-            Err(_) => GitDiffSummaryV2 {
-                available: false,
-                base_ref: None,
-                head_ref: None,
-                files_changed_count: 0,
-                files: Vec::new(),
-                patch: String::new(),
-                truncated: false,
-                reason: Some("Repository root is not a Git repository.".to_owned()),
-            },
-        };
-
-        Ok(TaskInspectionResponseV2 {
-            api_version: API_V2_VERSION.to_owned(),
-            repository_id: repo_clone.id,
-            prd_id: prd_owned.clone(),
-            task_id: local_task_id(&stored_task_id, &prd_owned).to_owned(),
-            stored_task_id,
-            revision: 1,
-            editable: editability.editable,
-            editability_reason: editability.reason,
-            task: task_map,
-            actions,
-            execution,
-            evidence,
-            attempt_view,
-            evidence_preflight,
-            reviews,
-            git_diff,
-            claim_telemetry,
+                    reason: None,
+                },
+                claim_telemetry,
+            };
+            Ok((resp, diff_hint))
         })
+        .await?;
+
+    // Compute bounded read-only Git diff AFTER releasing the SQLite ReadOnlyPool connection.
+    let git_diff = tokio::task::spawn_blocking(move || {
+        build_bounded_git_diff(&diff_repo_root, &diff_state_dir, &diff_hint)
     })
     .await
+    .unwrap_or_else(|_| unavailable_git_diff(None, None, "Git diff task failed."));
+    response.git_diff = git_diff;
+    Ok(response)
 }
 
 /// Build [`MergeCheckResponseV2`] natively via `anvil_git::merge_check` (pure read-only `gix`).

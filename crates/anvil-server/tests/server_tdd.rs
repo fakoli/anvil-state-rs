@@ -14,21 +14,25 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, ClaimId, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, TaskId,
-    TaskStatus, Timestamp, VerificationContract, parse_prd,
+    AcceptanceDecision, ActorId, ApprovalAuthority, BundleReviewPolicy, ClaimId, ClosureResolution,
+    CommandProof, DiffProof, EvidenceBundle, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId,
+    ProofId, TaskId, TaskPriority, TaskStatus, Timestamp, TrustList, VerificationContract,
+    VerifiedCommandResult, VerifiedProof, load_or_create_signer, parse_prd, sha256_hex,
+    sign_verified_proof,
 };
 use anvil_protocol::v2::{
     ActionConfirmation, ApiV2ErrorEnvelope, CatalogResponseV2, ConfirmTaskActionOutcomeV2,
     FrontierEventV2, InboxResponseV2, PreviewResponseV2, RepositorySnapshotResponseV2,
-    TaskActionKind, TaskActionPreviewRequestV2,
+    TaskActionKind, TaskActionPreviewRequestV2, TaskInspectionResponseV2,
 };
 use anvil_server::{
     API_CSP_HEADER, AnvilServer, EnrolledRepository, FrontierNotification, ServerConfig,
     ServerError, WEB_UI_CSP_HEADER, embedded_asset_paths,
 };
 use anvil_store::{
-    ClaimIdentity, ClaimTaskInput, CreateTaskInput, EVENTS_LOG_FILENAME, ParsedPrdSyncMetadata,
-    RecordProgressInput, Store,
+    ClaimBundleInput, ClaimIdentity, ClaimTaskInput, CompleteBundleInput, CreateBundleInput,
+    CreateTaskInput, EVENTS_LOG_FILENAME, ParsedPrdSyncMetadata, RecordBundleReviewInput,
+    RecordProgressInput, ReviseTaskInput, Store,
 };
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
@@ -1121,4 +1125,1282 @@ fn server_tdd_server_config_validates_watcher_rescan_and_debounce_bounds() {
             Err(ServerError::InvalidConfig(_))
         ));
     }
+}
+
+fn run_git_test(repo_root: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Anvil Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.test")
+        .env("GIT_COMMITTER_NAME", "Anvil Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.test")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("spawn git in test");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[tokio::test]
+async fn server_tdd_task_inspection_aligns_review_cockpit_task_editor_and_real_bounded_git_diff() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo_root = tmp.path().join("cockpit-repo");
+    let state_dir = tmp.path().join("cockpit-repo.anvil");
+    std::fs::create_dir_all(repo_root.join("src")).expect("mkdir src");
+    std::fs::create_dir_all(repo_root.join("assets")).expect("mkdir assets");
+
+    // Initialize a real Git repo with a base commit on `main` and a feature branch with text + binary diffs.
+    run_git_test(&repo_root, &["init", "-b", "main"]);
+    std::fs::write(
+        repo_root.join("src/lib.rs"),
+        "pub fn greet() -> &'static str {\n    \"hello\"\n}\n",
+    )
+    .expect("write base lib.rs");
+    run_git_test(&repo_root, &["add", "."]);
+    run_git_test(&repo_root, &["commit", "-m", "initial base commit"]);
+    let base_sha = run_git_test(&repo_root, &["rev-parse", "HEAD"]);
+
+    run_git_test(&repo_root, &["checkout", "-b", "feat/t002-2-cockpit"]);
+    std::fs::write(
+        repo_root.join("src/lib.rs"),
+        "pub mod feature;\npub fn greet() -> &'static str {\n    \"hello workbench\"\n}\n",
+    )
+    .expect("update lib.rs");
+    std::fs::write(
+        repo_root.join("src/feature.rs"),
+        "pub fn answer() -> u32 {\n    42\n}\n",
+    )
+    .expect("write feature.rs");
+    std::fs::write(
+        repo_root.join("assets/icon.bin"),
+        [0u8, 159, 146, 150, 0, 1, 2, 3, 255],
+    )
+    .expect("write binary asset");
+    run_git_test(&repo_root, &["add", "."]);
+    run_git_test(&repo_root, &["commit", "-m", "implement workbench feature"]);
+    let head_sha = run_git_test(&repo_root, &["rev-parse", "HEAD"]);
+
+    // Seed Anvil State-RS store with v0.3 task metadata, revised version, bundle review receipts, and diff proof.
+    let actor = ActorId::new("human:operator").expect("actor");
+    let now = Timestamp::now();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("cockpit-proj").expect("proj"),
+        "Cockpit Parity Repo",
+        actor.clone(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .expect("init store");
+
+    let prd_id = PrdId::new("PRD-default").expect("prd");
+    let md = sample_prd_markdown("Cockpit");
+    let parsed = parse_prd(&md).expect("parse prd");
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            actor.clone(),
+            now,
+        )
+        .expect("sync prd");
+    store
+        .transition_prd(&prd_id, PrdStatus::Reviewed, None, None, actor.clone(), now)
+        .expect("review prd");
+    let auth = ApprovalAuthority::human_confirmed(actor.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&auth),
+            actor.clone(),
+            now,
+        )
+        .expect("approve prd");
+
+    let tid = TaskId::new("T001").expect("T001");
+    store
+        .create_task_with_metadata(
+            CreateTaskInput {
+                task_id: tid.clone(),
+                prd_id: prd_id.clone(),
+                title: "Align cockpit detail payload".to_owned(),
+                acceptance_criteria: vec![
+                    "ReviewCockpit renders proofs, reviews, and real git_diff".to_owned(),
+                ],
+                conflict_files: vec!["src/lib.rs".to_owned(), "src/feature.rs".to_owned()],
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec![
+                        "cargo test -p anvil-server".to_owned(),
+                        "cargo clippy -p anvil-server".to_owned(),
+                    ],
+                    ..VerificationContract::default()
+                },
+            },
+            "Initial task specification.".to_owned(),
+            TaskPriority::High,
+            actor.clone(),
+            now,
+        )
+        .expect("create task with metadata");
+
+    // Optimistic revision 1 -> 2 updating description and priority.
+    store
+        .revise_task(
+            ReviseTaskInput {
+                task_id: tid.clone(),
+                expected_revision: 1,
+                expected_status: Some(TaskStatus::Drafted),
+                expected_updated_at: None,
+                title: None,
+                description: Some("Revised cockpit specification with bounded diff.".to_owned()),
+                priority: Some(TaskPriority::Critical),
+                acceptance_criteria: None,
+                verification_commands: None,
+                likely_files: None,
+                note: Some("Clarified diff bounds".to_owned()),
+            },
+            actor.clone(),
+            now,
+        )
+        .expect("revise task");
+
+    store
+        .transition_task(&tid, TaskStatus::Reviewed, None, actor.clone(), now)
+        .expect("review task");
+    store
+        .transition_task(&tid, TaskStatus::Ready, None, actor.clone(), now)
+        .expect("ready task");
+
+    // Create & claim execution bundle so we can record 3 independent adversarial reviewer receipts while needs_review.
+    store
+        .create_bundle(CreateBundleInput {
+            bundle_id: "B-COCKPIT-1".to_owned(),
+            prd_id: prd_id.clone(),
+            coordinator: actor.clone(),
+            member_task_ids: vec![tid.clone()],
+            review_policy: BundleReviewPolicy {
+                required_angles: vec![
+                    "correctness".to_owned(),
+                    "security".to_owned(),
+                    "architecture".to_owned(),
+                ],
+                min_independent_reviewers: 3,
+                max_review_rounds: 3,
+                max_tasks: 12,
+                max_serial_stages: 6,
+            },
+            replaces_bundle_id: None,
+            actor: actor.clone(),
+            now,
+        })
+        .expect("create bundle");
+    store
+        .claim_bundle(ClaimBundleInput {
+            bundle_id: "B-COCKPIT-1".to_owned(),
+            bundle_claim_id: "BCLM-COCKPIT-1".to_owned(),
+            actor: actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 14_400,
+            identity: ClaimIdentity::default(),
+            now,
+        })
+        .expect("claim bundle");
+
+    let active_cid = store
+        .get_task(&tid)
+        .expect("task")
+        .active_claim_id
+        .expect("active claim");
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: active_cid.clone(),
+            task_id: tid.clone(),
+            actor: actor.clone(),
+            expected_generation: None,
+            session_id: None,
+            phase: "implementation".to_owned(),
+            summary: "Implemented cockpit detail alignment".to_owned(),
+            files_touched: vec!["src/lib.rs".to_owned(), "src/feature.rs".to_owned()],
+            now,
+        })
+        .expect("record progress");
+
+    store
+        .submit_evidence(
+            &tid,
+            &active_cid,
+            EvidenceBundle {
+                command_proofs: vec![
+                    CommandProof {
+                        id: ProofId::new("PRF-CMD-C1").expect("prf"),
+                        command: "cargo test -p anvil-server".to_owned(),
+                        exit_code: 0,
+                        stdout_sha256: sha256_hex(b"ok"),
+                        stderr_sha256: sha256_hex(b""),
+                        duration_ms: 12,
+                        recorded_at: now,
+                        working_dir_rel: None,
+                    },
+                    CommandProof {
+                        id: ProofId::new("PRF-CMD-C2").expect("prf2"),
+                        command: "cargo clippy -p anvil-server".to_owned(),
+                        exit_code: 0,
+                        stdout_sha256: sha256_hex(b"ok"),
+                        stderr_sha256: sha256_hex(b""),
+                        duration_ms: 9,
+                        recorded_at: now,
+                        working_dir_rel: None,
+                    },
+                ],
+                diff_proofs: vec![DiffProof {
+                    id: ProofId::new("PRF-DIFF-C1").expect("dprf"),
+                    base_commit: Some(base_sha.clone()),
+                    head_commit: Some(head_sha.clone()),
+                    files_changed: vec![
+                        "src/lib.rs".to_owned(),
+                        "src/feature.rs".to_owned(),
+                        "assets/icon.bin".to_owned(),
+                    ],
+                    diff_sha256: sha256_hex(b"diff"),
+                    recorded_at: now,
+                }],
+                assertion_proofs: Vec::new(),
+            },
+            actor.clone(),
+            now,
+        )
+        .expect("submit evidence");
+
+    // Also seed a second in-progress task T002 lacking one required command proof so we test
+    // `evidencePreflight.required_command_proofs` satisfied=false + `problems` warning too!
+    let tid2 = TaskId::new("T002").expect("T002");
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: tid2.clone(),
+                prd_id: prd_id.clone(),
+                title: "Preflight missing proof task".to_owned(),
+                acceptance_criteria: vec!["Preflight flags missing proof".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec![
+                        "cargo test -p anvil-server".to_owned(),
+                        "cargo clippy -p anvil-server".to_owned(),
+                    ],
+                    ..VerificationContract::default()
+                },
+            },
+            actor.clone(),
+            now,
+        )
+        .expect("create T002");
+    store
+        .transition_task(&tid2, TaskStatus::Reviewed, None, actor.clone(), now)
+        .expect("review T002");
+    store
+        .transition_task(&tid2, TaskStatus::Ready, None, actor.clone(), now)
+        .expect("ready T002");
+    let cid2 = ClaimId::new("CLM-PREFLIGHT-2").expect("cid2");
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: tid2.clone(),
+            claim_id: cid2.clone(),
+            holder: actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 14_400,
+            identity: ClaimIdentity::default(),
+            now,
+        })
+        .expect("claim T002");
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: cid2.clone(),
+            task_id: tid2.clone(),
+            actor: actor.clone(),
+            expected_generation: None,
+            session_id: None,
+            phase: "implementation".to_owned(),
+            summary: "Ran partial verification".to_owned(),
+            files_touched: Vec::new(),
+            now,
+        })
+        .expect("progress T002");
+    store
+        .record_evidence_attempt(anvil_store::RecordEvidenceAttemptInput {
+            attempt_id: ProofId::new("PRF-ATT-1").expect("att"),
+            task_id: tid2,
+            claim_id: cid2,
+            command: "cargo test -p anvil-server".to_owned(),
+            exit_code: 0,
+            passed: true,
+            duration_ms: 8,
+            stdout_sha256: sha256_hex(b"ok"),
+            stderr_sha256: sha256_hex(b""),
+            working_dir_rel: None,
+            actor: actor.clone(),
+            now,
+        })
+        .expect("record attempt T002");
+
+    let signer = load_or_create_signer(&tmp.path().join("verifier_keys")).expect("signer");
+    let trust = TrustList::from_entries([signer.public_key_hex()]);
+    let v_actor = ActorId::new("agent:verifier").expect("v actor");
+    let mut vp = VerifiedProof {
+        id: ProofId::new("PRF-VER-C1").expect("vprf"),
+        task_id: tid.clone(),
+        claim_id: active_cid,
+        verifier_id: v_actor.clone(),
+        verified_at: now,
+        results: vec![VerifiedCommandResult {
+            command: "cargo test -p anvil-server".to_owned(),
+            expected_exit_code: 0,
+            actual_exit_code: 0,
+            stdout_sha256: sha256_hex(b"ok"),
+            stderr_sha256: sha256_hex(b""),
+            output_sha256: sha256_hex(b"ok"),
+            duration_ms: 12,
+            timed_out: false,
+            truncated: false,
+            passed: true,
+        }],
+        all_passed: true,
+        algorithm: String::new(),
+        public_key: String::new(),
+        signer_id: String::new(),
+        signature: String::new(),
+    };
+    sign_verified_proof(&signer, &mut vp).expect("sign vp");
+    store
+        .record_verification(vp, &trust, v_actor, now)
+        .expect("record vp");
+
+    store
+        .complete_bundle(CompleteBundleInput {
+            bundle_id: "B-COCKPIT-1".to_owned(),
+            actor: actor.clone(),
+            now,
+        })
+        .expect("complete bundle");
+
+    for (angle, reviewer, decision, notes) in [
+        (
+            "correctness",
+            "agent:rev-correctness",
+            AcceptanceDecision::Approved,
+            "All assertions verified cleanly.",
+        ),
+        (
+            "security",
+            "agent:rev-security",
+            AcceptanceDecision::Approved,
+            "Bounded diff and redaction verified.",
+        ),
+        (
+            "architecture",
+            "agent:rev-arch",
+            AcceptanceDecision::Rejected,
+            "Follow up on clippy proof.",
+        ),
+    ] {
+        store
+            .record_bundle_review(RecordBundleReviewInput {
+                bundle_id: "B-COCKPIT-1".to_owned(),
+                review_round: 1,
+                angle: angle.to_owned(),
+                decision,
+                notes: Some(notes.to_owned()),
+                reviewer: ActorId::new(reviewer).expect("reviewer"),
+                now,
+            })
+            .expect("record bundle review");
+    }
+
+    let enrolled = EnrolledRepository::new(
+        "cockpit-repo",
+        repo_root.clone(),
+        state_dir.clone(),
+        "cockpit-proj",
+    );
+    let repo_id = enrolled.id.clone();
+    let mut cfg = ServerConfig::loopback(tmp.path().join("settings.yaml"));
+    cfg.allow_writes = true;
+    cfg.actor = Some(actor);
+    cfg.repositories = vec![enrolled];
+    let server = AnvilServer::new(cfg).expect("server");
+    let router = server.router();
+
+    // 1. Inspect task detail via GET /api/v2/repositories/{id}/tasks/default/T001/inspection.
+    let (status, insp): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T001/inspection"
+            )))
+            .await
+            .expect("inspection"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 1a. TaskEditor metadata fields: revision, description, priority, likely_files, verification.commands.
+    assert_eq!(insp.revision, 2);
+    assert_eq!(insp.task["revision"].as_u64(), Some(2));
+    assert_eq!(
+        insp.task["description"].as_str(),
+        Some("Revised cockpit specification with bounded diff.")
+    );
+    assert_eq!(insp.task["priority"].as_str(), Some("critical"));
+    assert_eq!(
+        insp.task["likely_files"],
+        serde_json::json!(["src/feature.rs", "src/lib.rs"])
+    );
+    assert_eq!(
+        insp.task["verification"]["commands"],
+        serde_json::json!(["cargo test -p anvil-server", "cargo clippy -p anvil-server"])
+    );
+
+    // 1b. ReviewCockpit evidence.{id, submitted_by, commands_run, files_changed, records}.
+    let ev = insp.evidence.as_ref().expect("evidence must be present");
+    assert_eq!(
+        ev.get("commands_run"),
+        Some(&serde_json::json!([
+            "cargo test -p anvil-server",
+            "cargo clippy -p anvil-server"
+        ]))
+    );
+    assert_eq!(
+        ev.get("files_changed"),
+        Some(&serde_json::json!([
+            "src/lib.rs",
+            "src/feature.rs",
+            "assets/icon.bin"
+        ]))
+    );
+    assert_eq!(
+        ev.get("submitted_by").and_then(serde_json::Value::as_str),
+        Some("human:operator")
+    );
+    assert!(
+        ev.get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        ev.get("records")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|r| !r.is_empty())
+    );
+
+    // 1c. ReviewCockpit evidence_preflight.{required_command_proofs, problems} for T001 (satisfied) & T002 (partial).
+    let req_proofs = insp.evidence_preflight["required_command_proofs"]
+        .as_array()
+        .expect("evidencePreflight.required_command_proofs");
+    assert_eq!(req_proofs.len(), 2);
+    assert_eq!(
+        req_proofs[0]["command"].as_str(),
+        Some("cargo test -p anvil-server")
+    );
+    assert_eq!(req_proofs[0]["satisfied"].as_bool(), Some(true));
+    assert_eq!(
+        req_proofs[1]["command"].as_str(),
+        Some("cargo clippy -p anvil-server")
+    );
+    assert_eq!(req_proofs[1]["satisfied"].as_bool(), Some(true));
+    let problems = insp.evidence_preflight["problems"]
+        .as_array()
+        .expect("evidencePreflight.problems");
+    assert!(
+        problems
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(|p| p.contains("bundle_member_acceptance_blocked")),
+        "expected bundle acceptance blocker in T001 problems: {problems:?}"
+    );
+
+    let (st_t2, insp_t2): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T002/inspection"
+            )))
+            .await
+            .expect("inspection T002"),
+    )
+    .await;
+    assert_eq!(st_t2, StatusCode::OK);
+    let req_proofs_t2 = insp_t2.evidence_preflight["required_command_proofs"]
+        .as_array()
+        .expect("T002 required_command_proofs");
+    assert_eq!(req_proofs_t2.len(), 2);
+    assert_eq!(req_proofs_t2[0]["satisfied"].as_bool(), Some(true));
+    assert_eq!(req_proofs_t2[1]["satisfied"].as_bool(), Some(false));
+    let problems_t2 = insp_t2.evidence_preflight["problems"]
+        .as_array()
+        .expect("T002 problems");
+    assert!(
+        problems_t2
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(|p| p.contains("cargo clippy -p anvil-server")),
+        "expected missing clippy command in T002 problems: {problems_t2:?}"
+    );
+
+    // 1d. Flat attempt_view.current.reviews + top-level reviews with reviewed_by/angle/verdict/summary.
+    let current_reviews = insp.attempt_view["current"]["reviews"]
+        .as_array()
+        .expect("attemptView.current.reviews");
+    assert_eq!(current_reviews.len(), 3);
+    assert_eq!(insp.reviews.len(), 3);
+    assert!(current_reviews.iter().any(|r| {
+        r["reviewed_by"].as_str() == Some("agent:rev-correctness")
+            && r["angle"].as_str() == Some("correctness")
+            && r["verdict"].as_str() == Some("PASS")
+            && r["summary"].as_str() == Some("All assertions verified cleanly.")
+    }));
+    assert!(current_reviews.iter().any(|r| {
+        r["reviewed_by"].as_str() == Some("agent:rev-security")
+            && r["angle"].as_str() == Some("security")
+            && r["verdict"].as_str() == Some("PASS")
+    }));
+    assert!(current_reviews.iter().any(|r| {
+        r["reviewed_by"].as_str() == Some("agent:rev-arch")
+            && r["angle"].as_str() == Some("architecture")
+            && r["verdict"].as_str() == Some("FAIL")
+            && r["summary"].as_str() == Some("Follow up on clippy proof.")
+    }));
+
+    // 1e. Real bounded git_diff (numstat + unified patch <= 64 KiB + binary file handling).
+    assert!(
+        insp.git_diff.available,
+        "git_diff must be available; reason={:?}",
+        insp.git_diff.reason
+    );
+    assert_eq!(insp.git_diff.base_ref.as_deref(), Some(base_sha.as_str()));
+    assert_eq!(insp.git_diff.head_ref.as_deref(), Some(head_sha.as_str()));
+    assert_eq!(insp.git_diff.files_changed_count, 3);
+    assert_eq!(insp.git_diff.files.len(), 3);
+    let lib_stat = insp
+        .git_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/lib.rs")
+        .expect("src/lib.rs stat");
+    assert!(!lib_stat.binary);
+    assert_eq!(lib_stat.additions, Some(2));
+    assert_eq!(lib_stat.deletions, Some(1));
+    let bin_stat = insp
+        .git_diff
+        .files
+        .iter()
+        .find(|f| f.path == "assets/icon.bin")
+        .expect("assets/icon.bin stat");
+    assert!(bin_stat.binary);
+    assert_eq!(bin_stat.additions, None);
+    assert_eq!(bin_stat.deletions, None);
+    assert!(!insp.git_diff.truncated);
+    assert!(insp.git_diff.patch.len() <= 65_536);
+    assert!(
+        insp.git_diff
+            .patch
+            .contains("diff --git a/src/lib.rs b/src/lib.rs")
+    );
+    assert!(insp.git_diff.patch.contains("+    \"hello workbench\""));
+    assert!(insp.git_diff.patch.contains("pub fn answer() -> u32"));
+
+    // 2. Verify snapshot and inbox also reflect live v0.3 revision & priority.
+    let (st_snap, snap): (_, RepositorySnapshotResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!("/api/v2/repositories/{repo_id}/snapshot")))
+            .await
+            .expect("snapshot"),
+    )
+    .await;
+    assert_eq!(st_snap, StatusCode::OK);
+    assert_eq!(snap.task_revisions.get("default:T001"), Some(&2));
+    let snap_tasks = snap.snapshot["payload"]["tasks"].as_array().expect("tasks");
+    assert_eq!(snap_tasks[0]["priority"].as_str(), Some("critical"));
+
+    let (st_inbox, inbox): (_, InboxResponseV2) = read_json(
+        router
+            .oneshot(get_req("/api/v2/inbox"))
+            .await
+            .expect("inbox"),
+    )
+    .await;
+    assert_eq!(st_inbox, StatusCode::OK);
+    assert_eq!(inbox.tasks.len(), 1);
+    assert_eq!(inbox.tasks[0].revision, 2);
+    assert_eq!(inbox.tasks[0].priority, "critical");
+}
+
+#[tokio::test]
+async fn server_tdd_git_diff_truncates_over_64kib_and_redacts_secrets_and_paths_without_failing() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo_root = tmp.path().join("huge-diff-repo");
+    let state_dir = tmp.path().join("huge-diff-repo.anvil");
+    std::fs::create_dir_all(repo_root.join("src")).expect("mkdir src");
+
+    run_git_test(&repo_root, &["init", "-b", "main"]);
+    std::fs::write(repo_root.join("src/base.rs"), "pub const BASE: u32 = 1;\n")
+        .expect("write base");
+    run_git_test(&repo_root, &["add", "."]);
+    run_git_test(&repo_root, &["commit", "-m", "base commit"]);
+
+    run_git_test(&repo_root, &["checkout", "-b", "feat/large-secret-diff"]);
+    let raw_api_key = ["sk-proj-", "99887766554433221100aabbccddeeff"].concat();
+    let raw_gh_tok = ["ghp_", "1234567890abcdefghijklmnopqrstuvwxyz1234"].concat();
+    let raw_pem = format!(
+        "{}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCtestbody\n{}",
+        "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"
+    );
+    let boundary_secret = ["sk-proj-", "boundary00112233445566778899aabb"].concat();
+
+    // Build a >100 KiB file placing secrets at the start, repo_root path in a comment,
+    // and another secret right across the 64 KiB boundary.
+    let mut huge_content = String::with_capacity(110_000);
+    huge_content.push_str(&format!("// path leak check: {}\n", repo_root.display()));
+    huge_content.push_str(&format!("const API_KEY: &str = \"{raw_api_key}\";\n"));
+    huge_content.push_str(&format!("const AUTH: &str = \"Bearer {raw_gh_tok}\";\n"));
+    huge_content.push_str(&format!("const KEY: &str = \"{raw_pem}\";\n"));
+    let mut line_no = 0usize;
+    while huge_content.len() < 65_100 {
+        huge_content.push_str(&format!(
+            "pub const LINE_{line_no:04}: &str = \"padding payload line for bounded diff truncation verification\";\n"
+        ));
+        line_no += 1;
+    }
+    huge_content.push_str(&format!("const BOUNDARY: &str = \"{boundary_secret}\";\n"));
+    while huge_content.len() < 105_000 {
+        huge_content.push_str(&format!(
+            "pub const TAIL_{line_no:04}: &str = \"trailing payload past 64 KiB truncation ceiling\";\n"
+        ));
+        line_no += 1;
+    }
+    std::fs::write(repo_root.join("src/large_fixture.rs"), &huge_content).expect("write huge file");
+    run_git_test(&repo_root, &["add", "."]);
+    run_git_test(
+        &repo_root,
+        &["commit", "-m", "add large fixture with secrets"],
+    );
+
+    // Seed store and claim T001 with `claim_task_with_branch` (no DiffProof needed -> tests branch range!).
+    let actor = ActorId::new("human:operator").expect("actor");
+    let now = Timestamp::now();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("huge-proj").expect("proj"),
+        "Huge Diff Repo",
+        actor.clone(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .expect("init store");
+    let prd_id = PrdId::new("PRD-default").expect("prd");
+    let md = sample_prd_markdown("HugeDiff");
+    let parsed = parse_prd(&md).expect("parse prd");
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            actor.clone(),
+            now,
+        )
+        .expect("sync prd");
+    store
+        .transition_prd(&prd_id, PrdStatus::Reviewed, None, None, actor.clone(), now)
+        .expect("review prd");
+    let auth = ApprovalAuthority::human_confirmed(actor.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&auth),
+            actor.clone(),
+            now,
+        )
+        .expect("approve prd");
+
+    let vc = VerificationContract {
+        required_commands: vec!["cargo test".to_owned()],
+        ..VerificationContract::default()
+    };
+    let tid = TaskId::new("T001").expect("T001");
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: tid.clone(),
+                prd_id: prd_id.clone(),
+                title: "Verify bounded truncated redacted diff".to_owned(),
+                acceptance_criteria: vec!["Diff <= 64 KiB and redacted".to_owned()],
+                conflict_files: vec!["src/large_fixture.rs".to_owned()],
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: vc.clone(),
+            },
+            actor.clone(),
+            now,
+        )
+        .expect("create T001");
+    store
+        .transition_task(&tid, TaskStatus::Reviewed, None, actor.clone(), now)
+        .expect("review T001");
+    store
+        .transition_task(&tid, TaskStatus::Ready, None, actor.clone(), now)
+        .expect("ready T001");
+    let cid = ClaimId::new("CLM-HUGE-1").expect("cid");
+    store
+        .claim_task_with_branch(
+            ClaimTaskInput {
+                task_id: tid.clone(),
+                claim_id: cid.clone(),
+                holder: actor.clone(),
+                lease_ttl_secs: 3600,
+                max_claim_age_secs: 14_400,
+                identity: ClaimIdentity::default(),
+                now,
+            },
+            Some("feat/large-secret-diff".to_owned()),
+        )
+        .expect("claim with branch");
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: cid.clone(),
+            task_id: tid.clone(),
+            actor: actor.clone(),
+            expected_generation: None,
+            session_id: None,
+            phase: "implementation".to_owned(),
+            summary: "Added large fixture".to_owned(),
+            files_touched: vec!["src/large_fixture.rs".to_owned()],
+            now,
+        })
+        .expect("progress");
+    store
+        .submit_evidence(
+            &tid,
+            &cid,
+            EvidenceBundle {
+                command_proofs: vec![CommandProof {
+                    id: ProofId::new("PRF-HUGE-1").expect("prf"),
+                    command: "cargo test".to_owned(),
+                    exit_code: 0,
+                    stdout_sha256: sha256_hex(b"ok"),
+                    stderr_sha256: sha256_hex(b""),
+                    duration_ms: 2,
+                    recorded_at: now,
+                    working_dir_rel: None,
+                }],
+                diff_proofs: Vec::new(),
+                assertion_proofs: Vec::new(),
+            },
+            actor.clone(),
+            now,
+        )
+        .expect("submit");
+
+    // Also create T002 with a malicious git option-like ref in DiffProof to assert fail-closed handling.
+    let tid2 = TaskId::new("T002").expect("T002");
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: tid2.clone(),
+                prd_id,
+                title: "Verify unsafe ref rejection".to_owned(),
+                acceptance_criteria: vec!["Rejects leading dash git refs".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: vc,
+            },
+            actor.clone(),
+            now,
+        )
+        .expect("create T002");
+    store
+        .transition_task(&tid2, TaskStatus::Reviewed, None, actor.clone(), now)
+        .expect("review T002");
+    store
+        .transition_task(&tid2, TaskStatus::Ready, None, actor.clone(), now)
+        .expect("ready T002");
+    let cid2 = ClaimId::new("CLM-EVIL-2").expect("cid2");
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: tid2.clone(),
+            claim_id: cid2.clone(),
+            holder: actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 14_400,
+            identity: ClaimIdentity::default(),
+            now,
+        })
+        .expect("claim T002");
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: cid2.clone(),
+            task_id: tid2.clone(),
+            actor: actor.clone(),
+            expected_generation: None,
+            session_id: None,
+            phase: "implementation".to_owned(),
+            summary: "Test unsafe ref".to_owned(),
+            files_touched: Vec::new(),
+            now,
+        })
+        .expect("progress T002");
+    let sentinel_file = tmp.path().join("must_not_exist.txt");
+    store
+        .submit_evidence(
+            &tid2,
+            &cid2,
+            EvidenceBundle {
+                command_proofs: vec![CommandProof {
+                    id: ProofId::new("PRF-CMD-EVIL-2").expect("cmd evil 2"),
+                    command: "cargo test".to_owned(),
+                    exit_code: 0,
+                    stdout_sha256: sha256_hex(b"ok"),
+                    stderr_sha256: sha256_hex(b""),
+                    duration_ms: 2,
+                    recorded_at: now,
+                    working_dir_rel: None,
+                }],
+                diff_proofs: vec![DiffProof {
+                    id: ProofId::new("PRF-EVIL-2").expect("prf2"),
+                    base_commit: Some(format!("--output={}", sentinel_file.display())),
+                    head_commit: Some("--ext-diff".to_owned()),
+                    files_changed: vec!["src/base.rs".to_owned()],
+                    diff_sha256: sha256_hex(b"evil"),
+                    recorded_at: now,
+                }],
+                assertion_proofs: Vec::new(),
+            },
+            actor.clone(),
+            now,
+        )
+        .expect("submit T002");
+
+    let enrolled =
+        EnrolledRepository::new("huge-diff-repo", repo_root.clone(), state_dir, "huge-proj");
+    let repo_id = enrolled.id.clone();
+    let mut cfg = ServerConfig::loopback(tmp.path().join("settings.yaml"));
+    cfg.allow_writes = true;
+    cfg.actor = Some(actor);
+    cfg.repositories = vec![enrolled];
+    let server = AnvilServer::new(cfg).expect("server");
+    let router = server.router();
+
+    // 1. T001: truncated <= 64 KiB, redacted secrets & host path, HTTP 200.
+    let (st1, insp1): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T001/inspection"
+            )))
+            .await
+            .expect("insp1"),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert!(insp1.git_diff.available);
+    assert!(insp1.git_diff.truncated);
+    assert!(
+        insp1.git_diff.patch.len() <= 65_536,
+        "patch exceeded 64 KiB cap: {} bytes",
+        insp1.git_diff.patch.len()
+    );
+    assert!(insp1.git_diff.patch.contains("[REDACTED]"));
+    assert!(insp1.git_diff.patch.contains("[path]"));
+    assert!(!insp1.git_diff.patch.contains(&raw_api_key));
+    assert!(!insp1.git_diff.patch.contains(&raw_gh_tok));
+    assert!(!insp1.git_diff.patch.contains(&boundary_secret));
+    assert!(
+        !insp1
+            .git_diff
+            .patch
+            .contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCtestbody")
+    );
+    assert!(
+        !insp1
+            .git_diff
+            .patch
+            .contains(repo_root.to_string_lossy().as_ref())
+    );
+    // Also verify progress fallback populated evidence.files_changed when no DiffProof was attached.
+    assert_eq!(
+        insp1.evidence.as_ref().and_then(|e| e.get("files_changed")),
+        Some(&serde_json::json!(["src/large_fixture.rs"]))
+    );
+
+    // 2. T002: unsafe leading-dash refs fail closed (available=false) and never create files.
+    let (st2, insp2): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T002/inspection"
+            )))
+            .await
+            .expect("insp2"),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert!(!insp2.git_diff.available);
+    assert!(!sentinel_file.exists());
+}
+
+#[tokio::test]
+async fn server_tdd_multibyte_utf8_diff_boundary_typed_closure_and_cleared_description() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo_root = tmp.path().join("utf8-closure-repo");
+    let state_dir = tmp.path().join("utf8-closure-repo.anvil");
+    std::fs::create_dir_all(repo_root.join("src")).expect("mkdir src");
+
+    // 1. Real Git repo with a >70 KiB single-line & multi-line multi-byte UTF-8 diff where 4-byte
+    //    characters straddle BOTH `65_536 - 256` and `65_536` (must never panic on char boundary).
+    run_git_test(&repo_root, &["init", "-b", "main"]);
+    std::fs::write(repo_root.join("src/utf8.txt"), "base\n").expect("write base");
+    run_git_test(&repo_root, &["add", "."]);
+    run_git_test(&repo_root, &["commit", "-m", "base"]);
+    let base_sha = run_git_test(&repo_root, &["rev-parse", "HEAD"]);
+
+    run_git_test(&repo_root, &["checkout", "-b", "feat/utf8-boundary"]);
+    // Repeat 4-byte UTF-8 sequence ("🦀") continuously without newlines across 64 KiB + 256 B window.
+    let mut utf8_payload = String::with_capacity(72_000);
+    utf8_payload.push_str("prefix-");
+    while utf8_payload.len() < 70_000 {
+        utf8_payload.push('🦀');
+    }
+    utf8_payload.push('\n');
+    std::fs::write(repo_root.join("src/utf8.txt"), &utf8_payload).expect("write utf8 payload");
+    run_git_test(&repo_root, &["add", "."]);
+    run_git_test(&repo_root, &["commit", "-m", "add multibyte utf8 payload"]);
+    let head_sha = run_git_test(&repo_root, &["rev-parse", "HEAD"]);
+
+    // 2. Seed store with managed PRD containing a non-empty task description for T001.
+    let prd_md = r#"# Project: UTF8 & Closure Regression
+
+## Summary
+
+Verify multi-byte UTF-8 diff truncation, typed ClosureResolution JSON, and cleared descriptions.
+
+## Goals
+
+- Never panic on multi-byte UTF-8 truncation boundaries.
+
+## Requirements
+
+- R001: Preserve exact closure resolution and cleared task descriptions.
+
+## Features
+
+### F001: Regression Coverage
+
+Regression suite.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Multi-byte diff and cleared description
+
+**Feature:** F001
+**Priority:** medium
+**Type:** feature
+**Likely files:** src/utf8.txt
+
+Stale PRD markdown description that must NOT resurrect after revise_task clears it.
+
+**Acceptance criteria:**
+
+- Description stays empty once cleared.
+
+**Verification:**
+
+- `cargo test`
+
+### T002: Duplicate task closed with typed ClosureResolution
+
+**Feature:** F001
+**Priority:** low
+**Type:** feature
+**Likely files:** src/utf8.txt
+
+Duplicate of T001.
+
+**Acceptance criteria:**
+
+- Closure emits duplicate_of T001.
+
+**Verification:**
+
+- `cargo test`
+"#;
+
+    let actor = ActorId::new("human:operator").expect("actor");
+    let now = Timestamp::now();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("utf8-proj").expect("proj"),
+        "UTF8 Closure Repo",
+        actor.clone(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .expect("init store");
+    let prds_dir = state_dir.join("prds");
+    std::fs::create_dir_all(&prds_dir).expect("mkdir prds");
+    std::fs::write(prds_dir.join("PRD-default.md"), prd_md).expect("write managed prd");
+
+    let prd_id = PrdId::new("PRD-default").expect("prd");
+    let parsed = parse_prd(prd_md).expect("parse prd");
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            prd_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            actor.clone(),
+            now,
+        )
+        .expect("sync prd");
+    store
+        .transition_prd(&prd_id, PrdStatus::Reviewed, None, None, actor.clone(), now)
+        .expect("review prd");
+    let auth = ApprovalAuthority::human_confirmed(actor.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&auth),
+            actor.clone(),
+            now,
+        )
+        .expect("approve prd");
+
+    let vc = VerificationContract {
+        required_commands: vec!["cargo test".to_owned()],
+        ..VerificationContract::default()
+    };
+    let t1 = TaskId::new("T001").expect("T001");
+    let t2 = TaskId::new("T002").expect("T002");
+    store
+        .create_task_with_metadata(
+            CreateTaskInput {
+                task_id: t1.clone(),
+                prd_id: prd_id.clone(),
+                title: "Multi-byte diff and cleared description".to_owned(),
+                acceptance_criteria: vec!["Description stays empty once cleared.".to_owned()],
+                conflict_files: vec!["src/utf8.txt".to_owned()],
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: vc.clone(),
+            },
+            "Initial persisted description.".to_owned(),
+            TaskPriority::Medium,
+            actor.clone(),
+            now,
+        )
+        .expect("create T001");
+
+    // Explicitly clear T001 description to "" via Store::revise_task (revision 1 -> 2).
+    store
+        .revise_task(
+            ReviseTaskInput {
+                task_id: t1.clone(),
+                expected_revision: 1,
+                expected_status: Some(TaskStatus::Drafted),
+                expected_updated_at: None,
+                title: None,
+                description: Some(String::new()),
+                priority: None,
+                acceptance_criteria: None,
+                verification_commands: None,
+                likely_files: None,
+                note: Some("Intentionally cleared description".to_owned()),
+            },
+            actor.clone(),
+            now,
+        )
+        .expect("clear T001 description");
+
+    store
+        .transition_task(&t1, TaskStatus::Reviewed, None, actor.clone(), now)
+        .expect("review T001");
+    store
+        .transition_task(&t1, TaskStatus::Ready, None, actor.clone(), now)
+        .expect("ready T001");
+    let cid1 = ClaimId::new("CLM-UTF8-1").expect("cid1");
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: t1.clone(),
+            claim_id: cid1.clone(),
+            holder: actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 14_400,
+            identity: ClaimIdentity::default(),
+            now,
+        })
+        .expect("claim T001");
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: cid1.clone(),
+            task_id: t1.clone(),
+            actor: actor.clone(),
+            expected_generation: None,
+            session_id: None,
+            phase: "implementation".to_owned(),
+            summary: "Added multi-byte UTF-8 file".to_owned(),
+            files_touched: vec!["src/utf8.txt".to_owned()],
+            now,
+        })
+        .expect("progress T001");
+    store
+        .submit_evidence(
+            &t1,
+            &cid1,
+            EvidenceBundle {
+                command_proofs: vec![CommandProof {
+                    id: ProofId::new("PRF-UTF8-CMD").expect("prf"),
+                    command: "cargo test".to_owned(),
+                    exit_code: 0,
+                    stdout_sha256: sha256_hex(b"ok"),
+                    stderr_sha256: sha256_hex(b""),
+                    duration_ms: 2,
+                    recorded_at: now,
+                    working_dir_rel: None,
+                }],
+                diff_proofs: vec![DiffProof {
+                    id: ProofId::new("PRF-UTF8-DIFF").expect("dprf"),
+                    base_commit: Some(base_sha),
+                    head_commit: Some(head_sha),
+                    files_changed: vec!["src/utf8.txt".to_owned()],
+                    diff_sha256: sha256_hex(b"utf8"),
+                    recorded_at: now,
+                }],
+                assertion_proofs: Vec::new(),
+            },
+            actor.clone(),
+            now,
+        )
+        .expect("submit T001");
+
+    // Create & close T002 via typed `Store::close_task_with_resolution` (`ClosureResolution::Duplicate`)
+    // with an unprefixed plain reason string (no `[duplicate:...]` tag in block_reason!).
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: t2.clone(),
+                prd_id,
+                title: "Duplicate task".to_owned(),
+                acceptance_criteria: vec!["Closure emits duplicate_of T001.".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: vc,
+            },
+            actor.clone(),
+            now,
+        )
+        .expect("create T002");
+    store
+        .close_task_with_resolution(
+            &t2,
+            ClosureResolution::Duplicate {
+                duplicate_of: t1.clone(),
+            },
+            "Plain unprefixed duplicate reason".to_owned(),
+            actor.clone(),
+            now,
+        )
+        .expect("close T002 with typed resolution");
+
+    let enrolled = EnrolledRepository::new("utf8-closure-repo", repo_root, state_dir, "utf8-proj");
+    let repo_id = enrolled.id.clone();
+    let mut cfg = ServerConfig::loopback(tmp.path().join("settings.yaml"));
+    cfg.allow_writes = true;
+    cfg.actor = Some(actor);
+    cfg.repositories = vec![enrolled];
+    let server = AnvilServer::new(cfg).expect("server");
+    let router = server.router();
+
+    // A. Inspect T001: multi-byte UTF-8 truncation succeeds <= 64 KiB without panic,
+    //    AND cleared description stays "" (does NOT resurrect stale PRD markdown!).
+    let (st1, insp1): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T001/inspection"
+            )))
+            .await
+            .expect("insp T001"),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(insp1.revision, 2);
+    assert_eq!(
+        insp1.task["description"].as_str(),
+        Some(""),
+        "cleared task description must NOT resurrect stale PRD markdown"
+    );
+    assert!(insp1.git_diff.available);
+    assert!(insp1.git_diff.truncated);
+    assert!(insp1.git_diff.patch.len() <= 65_536);
+    assert!(insp1.git_diff.patch.contains('🦀'));
+
+    // B. Inspect T002 & snapshot: typed ClosureResolution::Duplicate JSON parses accurately!
+    let (st2, insp2): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T002/inspection"
+            )))
+            .await
+            .expect("insp T002"),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(
+        insp2.task["closure"]["resolution"].as_str(),
+        Some("duplicate")
+    );
+    assert_eq!(
+        insp2.task["closure"]["reason"].as_str(),
+        Some("Plain unprefixed duplicate reason")
+    );
+    assert_eq!(
+        insp2.task["closure"]["duplicate_of"],
+        serde_json::json!({"prd_id": "default", "task_id": "T001"})
+    );
+
+    let (st_snap, snap): (_, RepositorySnapshotResponseV2) = read_json(
+        router
+            .oneshot(get_req(&format!("/api/v2/repositories/{repo_id}/snapshot")))
+            .await
+            .expect("snap"),
+    )
+    .await;
+    assert_eq!(st_snap, StatusCode::OK);
+    assert_eq!(
+        snap.workflow["closures"]["default:T002"]["resolution"].as_str(),
+        Some("duplicate")
+    );
+    assert_eq!(
+        snap.workflow["closures"]["default:T002"]["duplicate_of"],
+        serde_json::json!({"prd_id": "default", "task_id": "T001"})
+    );
 }
