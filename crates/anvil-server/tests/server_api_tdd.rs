@@ -26,16 +26,17 @@ use anvil_protocol::v2::{
     ConfirmTaskActionOutcomeV2, ConflictsResponseV2, DispatchState, ExecutionConfirmation,
     ExecutionOperation, ExecutionPreviewOperation, ExecutionPreviewRequest,
     ExecutionPreviewResponseV2, ExecutionStatusResponseV2, FrontierEventV2,
-    GlobalSettingsResponseV2, HarnessesResponseV2, HostDiagnosticsResponseV2,
-    HostDirectoryResponseV2, InboxResponseV2, LlmProviderNameV2, MergeCheckResponseV2,
-    MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
-    PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2,
-    PrdCreatePreviewRequestV2, PrdDocumentResponseV2, PrdReviseRequestV2, PreviewResponseV2,
-    RepositorySnapshotResponseV2, ReviewTasksConfirmRequestV2, ReviewTasksOutcomeV2,
-    ReviewTasksPreviewRequestV2, ScoreConfirmRequestV2, ScoreJobListResponseV2, ScoreJobStatusV2,
-    ScorePreviewRequestV2, SettingsConfirmRequestV2, SettingsPreviewResponseV2,
-    SettingsUpdateOutcomeV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
-    TaskActionPreviewRequestV2, TaskInspectionResponseV2, TaskLockActionKind, TaskReviseRequestV2,
+    GlobalSettingsResponseV2, HarnessIdV2, HarnessesResponseV2, HostDiagnosticsResponseV2,
+    HostDirectoryResponseV2, HostLogSourceV2, InboxResponseV2, LlmProviderNameV2,
+    MergeCheckResponseV2, MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2,
+    PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
+    PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDocumentResponseV2,
+    PrdReviseRequestV2, PreviewResponseV2, RepositorySnapshotResponseV2,
+    ReviewTasksConfirmRequestV2, ReviewTasksOutcomeV2, ReviewTasksPreviewRequestV2,
+    ScoreConfirmRequestV2, ScoreJobListResponseV2, ScoreJobStatusV2, ScorePreviewRequestV2,
+    SettingsConfirmRequestV2, SettingsPreviewResponseV2, SettingsUpdateOutcomeV2,
+    SettingsUpdatePreviewRequestV2, TaskActionKind, TaskActionPreviewRequestV2,
+    TaskInspectionResponseV2, TaskLockActionKind, TaskReviseRequestV2,
 };
 use anvil_server::{AnvilServer, EnrolledRepository, ServerConfig, ServerError};
 use anvil_store::{
@@ -5419,5 +5420,669 @@ async fn kanban_six_column_moves_preview_and_confirm_cleanly_without_column_mism
     assert_eq!(
         store.get_task(&kt2).expect("kt2").status,
         TaskStatus::Accepted
+    );
+}
+
+fn run_git_cmd(repo_root: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .env("GIT_AUTHOR_NAME", "Anvil Test")
+        .env("GIT_AUTHOR_EMAIL", "anvil-test@example.test")
+        .env("GIT_COMMITTER_NAME", "Anvil Test")
+        .env("GIT_COMMITTER_EMAIL", "anvil-test@example.test")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[tokio::test]
+async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfaces_without_mutating_tree()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo_root = tmp.path().join("merge-repo");
+    let state_dir = tmp.path().join("merge-repo.anvil");
+    let settings_path = tmp.path().join("settings.yaml");
+    std::fs::create_dir_all(repo_root.join("src")).expect("mkdir src");
+    std::fs::create_dir_all(repo_root.join("db/migrations")).expect("mkdir migrations");
+
+    // 1. Real Git repo on `main` with diverging conflicting branch (`feat/task-1`),
+    //    conflicting + shared-surface sibling (`feat/task-2`), and clean diverging branch (`feat/task-4`).
+    run_git_cmd(&repo_root, &["init", "-b", "main"]);
+    std::fs::write(repo_root.join("src/shared.rs"), "pub const V: u32 = 1;\n").expect("shared.rs");
+    std::fs::write(
+        repo_root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("Cargo.toml");
+    std::fs::write(
+        repo_root.join("db/migrations/001_init.sql"),
+        "CREATE TABLE init(id INT);\n",
+    )
+    .expect("001_init.sql");
+    run_git_cmd(&repo_root, &["add", "."]);
+    run_git_cmd(&repo_root, &["commit", "-m", "initial base"]);
+
+    // Branch feat/task-1: edits src/shared.rs, adds db/migrations/002_t1.sql, edits Cargo.toml.
+    run_git_cmd(&repo_root, &["checkout", "-b", "feat/task-1"]);
+    std::fs::write(repo_root.join("src/shared.rs"), "pub const V: u32 = 101;\n")
+        .expect("t1 shared");
+    std::fs::write(
+        repo_root.join("db/migrations/002_t1.sql"),
+        "CREATE TABLE t1(id INT);\n",
+    )
+    .expect("002_t1.sql");
+    std::fs::write(
+        repo_root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.1\"\n# t1\n",
+    )
+    .expect("t1 Cargo.toml");
+    run_git_cmd(&repo_root, &["add", "."]);
+    run_git_cmd(&repo_root, &["commit", "-m", "task 1 changes"]);
+
+    // Branch feat/task-2 off main: edits src/shared.rs (conflicts with t1!), adds db/migrations/003_t2.sql,
+    // and edits Cargo.toml at a non-conflicting or shared-surface line!
+    run_git_cmd(&repo_root, &["checkout", "main"]);
+    run_git_cmd(&repo_root, &["checkout", "-b", "feat/task-2"]);
+    std::fs::write(repo_root.join("src/shared.rs"), "pub const V: u32 = 202;\n")
+        .expect("t2 shared");
+    std::fs::write(
+        repo_root.join("db/migrations/003_t2.sql"),
+        "CREATE TABLE t2(id INT);\n",
+    )
+    .expect("003_t2.sql");
+    run_git_cmd(&repo_root, &["add", "."]);
+    run_git_cmd(&repo_root, &["commit", "-m", "task 2 sibling changes"]);
+
+    // Branch feat/task-4 off main: clean independent file (no conflict with main!).
+    run_git_cmd(&repo_root, &["checkout", "main"]);
+    run_git_cmd(&repo_root, &["checkout", "-b", "feat/task-4"]);
+    std::fs::write(repo_root.join("src/independent.rs"), "pub fn ok() {}\n").expect("independent");
+    run_git_cmd(&repo_root, &["add", "."]);
+    run_git_cmd(&repo_root, &["commit", "-m", "task 4 clean change"]);
+
+    // Advance `main` with a conflicting edit to src/shared.rs so feat/task-1 is behind AND conflicted,
+    // while feat/task-4 is behind AND conflict-free! Also create a fallback ref `agent/T006-fallback`
+    // off current `main` (behind=0, clean) for testing `for-each-ref` discovery when claims.branch is NULL.
+    run_git_cmd(&repo_root, &["checkout", "main"]);
+    std::fs::write(repo_root.join("src/shared.rs"), "pub const V: u32 = 999;\n")
+        .expect("main shared");
+    run_git_cmd(&repo_root, &["add", "."]);
+    run_git_cmd(&repo_root, &["commit", "-m", "main diverging commit"]);
+
+    run_git_cmd(
+        &repo_root,
+        &["checkout", "-b", "agent/T006-fallback", "main"],
+    );
+    std::fs::write(repo_root.join("src/fallback.rs"), "pub const F: u32 = 6;\n").expect("t6 file");
+    run_git_cmd(&repo_root, &["add", "."]);
+    run_git_cmd(&repo_root, &["commit", "-m", "task 6 fallback branch"]);
+    run_git_cmd(&repo_root, &["checkout", "main"]);
+
+    // Leave an untracked working-tree file to prove merge-check never mutates worktree or index.
+    std::fs::write(repo_root.join("dirty.tmp"), "untracked-sentinel\n").expect("dirty.tmp");
+    let head_before = run_git_cmd(&repo_root, &["rev-parse", "HEAD"]);
+    let status_before = run_git_cmd(&repo_root, &["status", "--porcelain"]);
+    let index_bytes_before =
+        std::fs::read(repo_root.join(".git/index")).expect("read index before");
+
+    // 2. Seed Anvil store with T001 (feat/task-1), T002 (sibling feat/task-2), T003 (unbranched sibling),
+    //    T004 (clean feat/task-4), and T005 (unsafe branch name).
+    let actor = ActorId::new("human:operator").expect("actor");
+    let now = Timestamp::parse_rfc3339_z("2026-12-08T12:00:00Z").expect("ts");
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("merge-proj").expect("proj"),
+        "Merge Check Repo".to_owned(),
+        actor.clone(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .expect("init store");
+    let prd_id = PrdId::new("PRD-default").expect("prd");
+    let prd_md = "# Project: Merge Check\n\n## Summary\n\nTest real merge-tree.\n\n## Goals\n\n- Check conflicts.\n\n## Requirements\n\n- R001: Real merge-check.\n";
+    let parsed = parse_prd(prd_md).expect("parse prd");
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            prd_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            actor.clone(),
+            now,
+        )
+        .expect("sync prd");
+    store
+        .transition_prd(&prd_id, PrdStatus::Reviewed, None, None, actor.clone(), now)
+        .expect("review prd");
+    let auth = anvil_core::ApprovalAuthority::human_confirmed(actor.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&auth),
+            actor.clone(),
+            now,
+        )
+        .expect("approve prd");
+
+    for (tid, branch, claim_id) in [
+        ("T001", Some("feat/task-1"), "CLM-MC-1"),
+        ("T002", Some("feat/task-2"), "CLM-MC-2"),
+        ("T003", None, "CLM-MC-3"),
+        ("T004", Some("feat/task-4"), "CLM-MC-4"),
+        ("T005", None, "CLM-MC-5"),
+        ("T006", None, "CLM-MC-6"),
+    ] {
+        let task_id = TaskId::new(tid).expect("tid");
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: task_id.clone(),
+                    prd_id: prd_id.clone(),
+                    title: format!("Task {tid}"),
+                    acceptance_criteria: vec!["Merge check works.".to_owned()],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test".to_owned()],
+                        ..VerificationContract::default()
+                    },
+                },
+                actor.clone(),
+                now,
+            )
+            .expect("create task");
+        store
+            .transition_task(&task_id, TaskStatus::Reviewed, None, actor.clone(), now)
+            .expect("review");
+        store
+            .transition_task(&task_id, TaskStatus::Ready, None, actor.clone(), now)
+            .expect("ready");
+        store
+            .claim_task_with_branch(
+                ClaimTaskInput {
+                    claim_id: anvil_core::ClaimId::new(claim_id).expect("cid"),
+                    task_id,
+                    holder: ActorId::new(format!("agent:{tid}")).expect("agent"),
+                    lease_ttl_secs: 3600,
+                    max_claim_age_secs: 14_400,
+                    identity: ClaimIdentity::default(),
+                    now,
+                },
+                branch.map(ToOwned::to_owned),
+            )
+            .expect("claim");
+    }
+
+    // Inject an adversarial option-like ref directly into SQLite for T005 to verify defense-in-depth.
+    {
+        let conn = rusqlite::Connection::open(state_dir.join("state.db")).expect("open db");
+        conn.execute(
+            "UPDATE claims SET branch = '--upload-pack=evil' WHERE claim_id = 'CLM-MC-5'",
+            [],
+        )
+        .expect("inject unsafe branch");
+    }
+
+    let enrolled = EnrolledRepository::new(
+        "Merge Check Repo",
+        repo_root.clone(),
+        state_dir,
+        "merge-proj",
+    );
+    let repo_id = enrolled.id.clone();
+    let mut cfg = ServerConfig::loopback(settings_path);
+    cfg.repositories = vec![enrolled];
+    let server = AnvilServer::new(cfg).expect("server");
+    let router = server.router();
+
+    // 3. Query T001: behind=1, has_conflicts=true vs main, sibling conflict + shared surface vs T002,
+    //    and unbranched sibling T003 recorded under siblings.skipped!
+    let (st1, mc1): (_, MergeCheckResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T001/merge-check"
+            )))
+            .await
+            .expect("mc1"),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert!(mc1.available);
+    assert!(!mc1.ok);
+    assert_eq!(mc1.branch.as_deref(), Some("feat/task-1"));
+    assert_eq!(mc1.base_ref.as_deref(), Some("main"));
+    assert_eq!(mc1.behind_count, Some(1));
+    assert_eq!(mc1.has_conflicts, Some(true));
+    assert_eq!(mc1.conflict_probe.as_deref(), Some("merge-tree"));
+    assert!(mc1.siblings.probed >= 2, "expected T002 and T004 probed");
+    let sib_conflict = mc1
+        .siblings
+        .conflicts
+        .iter()
+        .find(|c| c.branch == "feat/task-2")
+        .expect("sibling conflict against feat/task-2");
+    assert!(sib_conflict.files.contains(&"src/shared.rs".to_owned()));
+    assert!(sib_conflict.tasks.iter().any(|t| t.task_id == "T002"));
+
+    let sib_surface = mc1
+        .siblings
+        .shared_surfaces
+        .iter()
+        .find(|s| s.branch == "feat/task-2")
+        .expect("shared surface against feat/task-2");
+    let mig_hit = sib_surface
+        .surfaces
+        .iter()
+        .find(|hit| hit.surface == "db/migrations")
+        .expect("db/migrations shared surface hit");
+    assert_eq!(mig_hit.files, vec!["db/migrations/002_t1.sql".to_owned()]);
+    assert_eq!(
+        mig_hit.sibling_files,
+        vec!["db/migrations/003_t2.sql".to_owned()]
+    );
+
+    assert!(
+        mc1.siblings
+            .skipped
+            .iter()
+            .any(|s| s.branch.is_none() && s.tasks.iter().any(|t| t.task_id == "T003")),
+        "unbranched sibling T003 must appear in siblings.skipped: {:?}",
+        mc1.siblings.skipped
+    );
+    assert!(
+        mc1.siblings.skipped.iter().any(|s| {
+            s.tasks.iter().any(|t| t.task_id == "T005")
+                && s.reason.to_ascii_lowercase().contains("invalid")
+        }),
+        "unsafe sibling branch T005 must be skipped safely without executing git: {:?}",
+        mc1.siblings.skipped
+    );
+
+    // 4. Query T004 (clean diverging branch): behind=1, has_conflicts=false, ok=false (stale).
+    let (st4, mc4): (_, MergeCheckResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T004/merge-check"
+            )))
+            .await
+            .expect("mc4"),
+    )
+    .await;
+    assert_eq!(st4, StatusCode::OK);
+    assert!(mc4.available);
+    assert!(!mc4.ok);
+    assert_eq!(mc4.behind_count, Some(1));
+    assert_eq!(mc4.has_conflicts, Some(false));
+    assert_eq!(mc4.conflict_probe.as_deref(), Some("merge-tree"));
+
+    // 5. Query T005 (unsafe branch ref): fails closed gracefully with available=false, ok=false!
+    let (st5, mc5): (_, MergeCheckResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T005/merge-check"
+            )))
+            .await
+            .expect("mc5"),
+    )
+    .await;
+    assert_eq!(st5, StatusCode::OK);
+    assert!(!mc5.available);
+    assert!(!mc5.ok);
+    assert_eq!(mc5.has_conflicts, None);
+
+    // 6. Query T006 (unrecorded branch in DB, discovered via `git for-each-ref` fallback): behind=0, clean, ok=true!
+    let (st6, mc6): (_, MergeCheckResponseV2) = read_json(
+        router
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T006/merge-check"
+            )))
+            .await
+            .expect("mc6"),
+    )
+    .await;
+    assert_eq!(st6, StatusCode::OK);
+    assert!(mc6.available);
+    assert!(mc6.ok);
+    assert_eq!(mc6.branch.as_deref(), Some("agent/T006-fallback"));
+    assert_eq!(mc6.behind_count, Some(0));
+    assert_eq!(mc6.has_conflicts, Some(false));
+    assert_eq!(mc6.conflict_probe.as_deref(), Some("merge-tree"));
+
+    // 7. Prove zero mutation to working tree, HEAD, or .git/index!
+    assert_eq!(run_git_cmd(&repo_root, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(
+        run_git_cmd(&repo_root, &["status", "--porcelain"]),
+        status_before
+    );
+    assert_eq!(
+        std::fs::read(repo_root.join(".git/index")).expect("read index after"),
+        index_bytes_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_root.join("dirty.tmp")).expect("dirty sentinel"),
+        "untracked-sentinel\n"
+    );
+}
+
+#[tokio::test]
+async fn harnesses_probe_real_path_executables_and_env_readiness_without_leaking_secrets() {
+    use anvil_server::security::{
+        find_executable_in_path, probe_harnesses_with_env, probe_local_cli_binaries,
+    };
+    use anvil_server::settings::StoredGlobalSettings;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bin_dir = tmp.path().join("fake-bin");
+    std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+
+    #[cfg(unix)]
+    let make_bin = |name: &str, executable: bool| {
+        use std::os::unix::fs::PermissionsExt;
+        let p = bin_dir.join(name);
+        std::fs::write(&p, "#!/bin/sh\nexit 0\n").expect("write bin");
+        let mode = if executable { 0o755 } else { 0o644 };
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    #[cfg(windows)]
+    let make_bin = |name: &str, executable: bool| {
+        if executable {
+            std::fs::write(bin_dir.join(format!("{name}.cmd")), "@echo off\r\n")
+                .expect("write cmd");
+        }
+    };
+
+    // 1. Empty PATH + llm_allow_api=false -> every harness unavailable!
+    let empty_settings = StoredGlobalSettings::default();
+    let empty_probe = probe_local_cli_binaries(Some(std::ffi::OsStr::new("")));
+    assert!(!empty_probe.claude && !empty_probe.codex && !empty_probe.agy && !empty_probe.pi);
+    let empty_resp =
+        probe_harnesses_with_env(&empty_settings, Some(std::ffi::OsStr::new("")), |_| None);
+    assert!(
+        empty_resp
+            .harnesses
+            .iter()
+            .all(|h| !h.available && !h.configured),
+        "empty PATH + llm_allow_api=false must report all harnesses unavailable: {:?}",
+        empty_resp.harnesses
+    );
+
+    // 2. Populated PATH (`claude`, `codex`, `pi` executable; `agy` non-executable on Unix;
+    //    and a directory named `fake-dir-bin` must never be treated as an executable!) + API keys.
+    make_bin("claude", true);
+    make_bin("codex", true);
+    make_bin("pi", true);
+    make_bin("agy", false);
+    std::fs::create_dir_all(bin_dir.join("dir-not-exec")).expect("mkdir dir-not-exec");
+
+    let path_os = bin_dir.as_os_str();
+    assert!(
+        find_executable_in_path("dir-not-exec", Some(path_os)).is_none(),
+        "directory on PATH must never match as executable"
+    );
+    assert!(
+        find_executable_in_path("../claude", Some(path_os)).is_none(),
+        "path-separator binary name must be rejected"
+    );
+    let populated_probe = probe_local_cli_binaries(Some(path_os));
+    assert!(populated_probe.claude);
+    assert!(populated_probe.codex);
+    assert!(populated_probe.pi);
+    assert!(
+        !populated_probe.agy,
+        "non-executable file must not count as available"
+    );
+
+    let secret_val = "sk-ant-api03-supersecretvalue1234567890abcdef";
+    let settings = StoredGlobalSettings {
+        llm_provider: Some(LlmProviderNameV2::Codex),
+        llm_allow_api: true,
+        bedrock_region: Some("us-east-1".to_owned()),
+        custom_base_url: Some("https://llm.example.test/v1".to_owned()),
+        custom_api_key_env: Some("MY_CORP_API_KEY".to_owned()),
+        ..StoredGlobalSettings::default()
+    };
+
+    let env_resp = probe_harnesses_with_env(&settings, Some(path_os), |k| match k {
+        "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "MY_CORP_API_KEY" => Some(secret_val.to_owned()),
+        _ => None,
+    });
+    let by_id = |id: HarnessIdV2| {
+        env_resp
+            .harnesses
+            .iter()
+            .find(|h| h.id == id)
+            .expect("harness id")
+            .clone()
+    };
+    assert!(by_id(HarnessIdV2::AgentSdk).available);
+    assert!(!by_id(HarnessIdV2::AgentSdk).configured);
+    assert!(by_id(HarnessIdV2::Codex).available);
+    assert!(by_id(HarnessIdV2::Codex).configured);
+    assert!(!by_id(HarnessIdV2::Agy).available);
+    assert!(by_id(HarnessIdV2::Anthropic).available);
+    assert!(by_id(HarnessIdV2::Openai).available);
+    assert!(by_id(HarnessIdV2::Bedrock).available);
+    assert!(by_id(HarnessIdV2::Custom).available);
+
+    let serialized = serde_json::to_string(&env_resp).expect("serialize harnesses");
+    assert!(
+        !serialized.contains(secret_val),
+        "secret env values must NEVER leak into /api/v2/harnesses"
+    );
+
+    // 3. Live GET /api/v2/harnesses matches live PATH executable probing!
+    let h = TestHarness::new();
+    let server = h.build_server(false);
+    let (status, live): (_, HarnessesResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req("/api/v2/harnesses"))
+            .await
+            .expect("live harnesses"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let live_path = std::env::var_os("PATH");
+    let expected_claude = find_executable_in_path("claude", live_path.as_deref()).is_some();
+    let expected_codex = find_executable_in_path("codex", live_path.as_deref()).is_some();
+    let expected_agy = find_executable_in_path("agy", live_path.as_deref()).is_some();
+    assert_eq!(
+        live.harnesses
+            .iter()
+            .find(|c| c.id == HarnessIdV2::AgentSdk)
+            .expect("agent-sdk")
+            .available,
+        expected_claude
+    );
+    assert_eq!(
+        live.harnesses
+            .iter()
+            .find(|c| c.id == HarnessIdV2::Codex)
+            .expect("codex")
+            .available,
+        expected_codex
+    );
+    assert_eq!(
+        live.harnesses
+            .iter()
+            .find(|c| c.id == HarnessIdV2::Agy)
+            .expect("agy")
+            .available,
+        expected_agy
+    );
+}
+
+#[tokio::test]
+async fn host_diagnostics_merges_redacted_events_jsonl_tails_score_jobs_and_controller_logs() {
+    let h = TestHarness::new();
+    let secret_lit = "ghp_123456789012345678901234567890123456";
+
+    // Append an event carrying both raw repo_root/state_dir paths and a secret literal in its reason!
+    let store = Store::open(&h.state_dir).expect("open store");
+    let actor = ActorId::new("human:operator").expect("actor");
+    let now = Timestamp::parse_rfc3339_z("2026-12-08T12:20:00Z").expect("ts");
+    let t1 = TaskId::new("T001").expect("T001");
+    store
+        .transition_task(
+            &t1,
+            TaskStatus::Reviewed,
+            Some(format!(
+                "checked at {} and {} and /var/private/op-secret/data.txt and C:\\Users\\op\\secret.pem with token {secret_lit}",
+                h.repo_root.display(),
+                h.state_dir.display()
+            )),
+            actor,
+            now,
+        )
+        .expect("transition T001");
+
+    // Create a second enrolled repo with a symlinked `events.jsonl` to prove graceful warn degradation.
+    let bad_repo_root = h._tmp.path().join("bad-repo");
+    let bad_state_dir = h._tmp.path().join("bad-repo.anvil");
+    std::fs::create_dir_all(&bad_repo_root).expect("mkdir bad repo");
+    std::fs::create_dir_all(&bad_state_dir).expect("mkdir bad state");
+    let decoy = h._tmp.path().join("decoy.jsonl");
+    std::fs::write(&decoy, "{}\n").expect("write decoy");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&decoy, bad_state_dir.join("events.jsonl")).expect("symlink events");
+
+    let mut cfg = ServerConfig::loopback(h.settings_path.clone());
+    cfg.allow_writes = true;
+    cfg.actor = Some(ActorId::new("human:operator").expect("actor"));
+    cfg.repositories = vec![
+        EnrolledRepository::new(
+            "Test Repo",
+            h.repo_root.clone(),
+            h.state_dir.clone(),
+            "demo-proj",
+        ),
+        EnrolledRepository::new("Bad Repo", bad_repo_root, bad_state_dir, "bad-proj"),
+    ];
+    let server = AnvilServer::new(cfg).expect("server");
+    let csrf = server.csrf_token().expect("csrf").to_owned();
+    let router = server.router();
+
+    // Trigger a real score job so `HostLogSourceV2::ScoreJob` AND `HostLogSourceV2::Controller` populate!
+    let (st_sp, sp): (_, PreviewResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!("/api/v2/repositories/{}/score/preview", h.repo_id),
+                &csrf,
+                &ScorePreviewRequestV2 {
+                    prd_id: Some("default".to_owned()),
+                    all_prds: false,
+                    task_id: None,
+                    rescore: true,
+                    use_llm: false,
+                    provider: None,
+                    model: None,
+                    reasoning_effort: None,
+                },
+            ))
+            .await
+            .expect("score preview"),
+    )
+    .await;
+    assert_eq!(st_sp, StatusCode::OK);
+    let (st_sc, _job): (_, ScoreJobStatusV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!("/api/v2/repositories/{}/score/confirm", h.repo_id),
+                &csrf,
+                &ScoreConfirmRequestV2 {
+                    preview_id: sp.preview_id,
+                    confirmed: true,
+                },
+            ))
+            .await
+            .expect("score confirm"),
+    )
+    .await;
+    assert_eq!(st_sc, StatusCode::ACCEPTED);
+
+    // Query GET /api/v2/host and verify all 3 sources merged, sorted descending, and strictly redacted!
+    let (st_host, diag): (_, HostDiagnosticsResponseV2) = read_json(
+        router
+            .oneshot(get_req("/api/v2/host"))
+            .await
+            .expect("get host"),
+    )
+    .await;
+    assert_eq!(st_host, StatusCode::OK);
+    assert_eq!(diag.enrolled_repositories, 2);
+    assert!(
+        diag.logs
+            .iter()
+            .any(|l| l.source == HostLogSourceV2::Frontier
+                && l.repository_id.as_deref() == Some(h.repo_id.as_str())),
+        "expected frontier events.jsonl tail entries in GET /api/v2/host: {:?}",
+        diag.logs
+    );
+    assert!(
+        diag.logs
+            .iter()
+            .any(|l| l.source == HostLogSourceV2::ScoreJob
+                && l.repository_id.as_deref() == Some(h.repo_id.as_str())),
+        "expected score_job entries in GET /api/v2/host"
+    );
+    assert!(
+        diag.logs
+            .iter()
+            .any(|l| l.source == HostLogSourceV2::Controller),
+        "expected controller entries in GET /api/v2/host"
+    );
+    assert!(
+        diag.logs
+            .iter()
+            .any(|l| l.source == HostLogSourceV2::Frontier && l.action == "frontier.unavailable"),
+        "expected graceful frontier.unavailable warn entry for symlinked/unavailable repo"
+    );
+    // Verify descending timestamp order.
+    for pair in diag.logs.windows(2) {
+        assert!(
+            pair[0].timestamp >= pair[1].timestamp,
+            "host logs must be sorted newest-first: {} < {}",
+            pair[0].timestamp,
+            pair[1].timestamp
+        );
+    }
+    // Verify zero secrets or raw local repository/state paths leaked anywhere!
+    let diag_json = serde_json::to_string(&diag).expect("serialize diag");
+    assert!(
+        !diag_json.contains(secret_lit),
+        "secret literal leaked into /api/v2/host"
+    );
+    assert!(
+        !diag_json.contains(&h.repo_root.to_string_lossy().to_string()),
+        "raw repo_root leaked into /api/v2/host"
+    );
+    assert!(
+        !diag_json.contains(&h.state_dir.to_string_lossy().to_string()),
+        "raw state_dir leaked into /api/v2/host"
+    );
+    assert!(
+        !diag_json.contains("/var/private/op-secret"),
+        "generic absolute filesystem path leaked into /api/v2/host"
+    );
+    assert!(
+        !diag_json.contains("Users\\\\op\\\\secret.pem") && !diag_json.contains("secret.pem"),
+        "Windows absolute filesystem path leaked into /api/v2/host"
     );
 }

@@ -2,13 +2,16 @@
 //! single-use preview/confirm token store, bounded host log ring, and bounded score job tracker.
 
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anvil_core::Timestamp;
 use anvil_protocol::v2::{
-    BundleCreatePreviewRequestV2, ExecutionOperation, ExecutionOptions, HostLogEntryV2,
+    API_V2_VERSION, BundleCreatePreviewRequestV2, ExecutionOperation, ExecutionOptions,
+    HarnessBillingModeV2, HarnessCapabilityV2, HarnessIdV2, HarnessesResponseV2, HostLogEntryV2,
     HostLogLevelV2, HostLogSourceV2, LlmProviderNameV2, LlmReasoningEffortV2, PrdActionKind,
     ScoreJobStatusV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
 };
@@ -19,6 +22,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::error::{ApiError, ServerError, apply_security_headers, sanitize_message};
+use crate::settings::StoredGlobalSettings;
 
 const MAX_HOST_LOGS: usize = 256;
 const MAX_SCORE_JOBS_PER_REPO: usize = 128;
@@ -703,4 +707,335 @@ impl ScoreJobRegistry {
             .get(repository_id)
             .and_then(|q| q.iter().find(|j| j.job_id == job_id).cloned())
     }
+
+    /// List up to `limit` most recent tracked score jobs across all repositories, newest first.
+    ///
+    /// Returns `(jobs, truncated)`.
+    #[must_use]
+    pub fn list_all(&self, limit: usize) -> (Vec<ScoreJobStatusV2>, bool) {
+        let guard = self
+            .jobs_by_repo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut all: Vec<ScoreJobStatusV2> =
+            guard.values().flat_map(|q| q.iter().cloned()).collect();
+        all.sort_by(|a, b| {
+            let a_ts = a
+                .finished_at
+                .as_deref()
+                .or(a.started_at.as_deref())
+                .unwrap_or(&a.queued_at);
+            let b_ts = b
+                .finished_at
+                .as_deref()
+                .or(b.started_at.as_deref())
+                .unwrap_or(&b.queued_at);
+            b_ts.cmp(a_ts).then_with(|| b.job_id.cmp(&a.job_id))
+        });
+        let truncated = all.len() > limit;
+        all.truncate(limit);
+        (all, truncated)
+    }
+}
+
+/// Availability of supported local subscription CLI executables on `PATH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LocalCliProbe {
+    /// Whether `claude` is executable on `PATH`.
+    pub claude: bool,
+    /// Whether `codex` is executable on `PATH`.
+    pub codex: bool,
+    /// Whether `agy` is executable on `PATH`.
+    pub agy: bool,
+    /// Whether `pi` is executable on `PATH`.
+    pub pi: bool,
+}
+
+fn is_safe_binary_name(binary: &str) -> bool {
+    !binary.is_empty()
+        && binary.len() <= 128
+        && binary != "."
+        && binary != ".."
+        && !binary.contains('/')
+        && !binary.contains('\\')
+        && !binary.contains('\0')
+        && !binary.chars().any(char::is_control)
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Locate an executable binary on a provided `PATH` value without executing it.
+#[must_use]
+pub fn find_executable_in_path(binary: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    if !is_safe_binary_name(binary) {
+        return None;
+    }
+    let path_os = path_var?;
+    if path_os.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    let pathext: Vec<String> = {
+        let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+        raw.split(';')
+            .filter_map(|ext| {
+                let trimmed = ext.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.starts_with('.') {
+                    Some(trimmed.to_owned())
+                } else {
+                    Some(format!(".{trimmed}"))
+                }
+            })
+            .collect()
+    };
+
+    for dir in std::env::split_paths(path_os) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let direct = dir.join(binary);
+        if is_executable_file(&direct) {
+            return Some(direct);
+        }
+        #[cfg(windows)]
+        {
+            for ext in &pathext {
+                let candidate = dir.join(format!("{binary}{ext}"));
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Probe `claude`, `codex`, `agy`, and `pi` executable availability on `PATH`.
+#[must_use]
+pub fn probe_local_cli_binaries(path_var: Option<&OsStr>) -> LocalCliProbe {
+    LocalCliProbe {
+        claude: find_executable_in_path("claude", path_var).is_some(),
+        codex: find_executable_in_path("codex", path_var).is_some(),
+        agy: find_executable_in_path("agy", path_var).is_some(),
+        pi: find_executable_in_path("pi", path_var).is_some(),
+    }
+}
+
+fn is_safe_env_var_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && !bytes[0].is_ascii_digit()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+/// Build [`HarnessesResponseV2`] using explicit `PATH` and environment lookup closures.
+///
+/// Environment values are inspected solely for non-empty presence and are never echoed
+/// into `status_detail` or any response field.
+#[must_use]
+pub fn probe_harnesses_with_env<F>(
+    settings: &StoredGlobalSettings,
+    path_var: Option<&OsStr>,
+    mut env_get: F,
+) -> HarnessesResponseV2
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let active_provider = match settings.llm_provider {
+        Some(LlmProviderNameV2::AgentSdk) | None => "agent-sdk",
+        Some(LlmProviderNameV2::Codex) => "codex",
+        Some(LlmProviderNameV2::Agy) => "agy",
+        Some(LlmProviderNameV2::Harness) => "harness",
+        Some(LlmProviderNameV2::Openai) => "openai",
+        Some(LlmProviderNameV2::Anthropic) => "anthropic",
+        Some(LlmProviderNameV2::Bedrock) => "bedrock",
+        Some(LlmProviderNameV2::Custom) => "custom",
+    }
+    .to_owned();
+    let allow_api = settings.llm_allow_api;
+    let cli = probe_local_cli_binaries(path_var);
+
+    let mut has_env = |name: &str| -> bool { env_get(name).is_some_and(|v| !v.trim().is_empty()) };
+
+    let has_anthropic_key = has_env("ANTHROPIC_API_KEY");
+    let has_openai_key = has_env("OPENAI_API_KEY");
+    let has_aws_region = settings
+        .bedrock_region
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+        || has_env("AWS_REGION")
+        || has_env("AWS_DEFAULT_REGION");
+    let has_custom_url = settings
+        .custom_base_url
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+        || has_env("CUSTOM_LLM_BASE_URL");
+    let has_named_custom_key = settings
+        .custom_api_key_env
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|var_name| is_safe_env_var_name(var_name) && has_env(var_name));
+    let has_custom_key = has_named_custom_key || has_env("CUSTOM_LLM_API_KEY") || has_openai_key;
+
+    let cli_entry = |id: HarnessIdV2,
+                     id_str: &str,
+                     binary: &str,
+                     label: &str,
+                     found: bool,
+                     effort: bool,
+                     tiers: bool| HarnessCapabilityV2 {
+        id,
+        label: label.to_owned(),
+        billing_mode: HarnessBillingModeV2::Subscription,
+        recommended: true,
+        available: found,
+        configured: found && active_provider == id_str,
+        status_detail: if found {
+            format!("{binary} CLI found on PATH (subscription)")
+        } else {
+            format!("Install {binary} CLI and sign in to subscription")
+        },
+        supports_reasoning_effort: effort,
+        supports_tiers: tiers,
+    };
+
+    let anthropic_avail = allow_api && has_anthropic_key;
+    let openai_avail = allow_api && has_openai_key;
+    let bedrock_avail = allow_api && has_aws_region;
+    let custom_avail = allow_api && has_custom_url && has_custom_key;
+
+    let harnesses = vec![
+        cli_entry(
+            HarnessIdV2::AgentSdk,
+            "agent-sdk",
+            "claude",
+            "Claude Code (Subscription)",
+            cli.claude,
+            false,
+            true,
+        ),
+        cli_entry(
+            HarnessIdV2::Codex,
+            "codex",
+            "codex",
+            "Codex CLI (Subscription)",
+            cli.codex,
+            true,
+            false,
+        ),
+        cli_entry(
+            HarnessIdV2::Agy,
+            "agy",
+            "agy",
+            "Antigravity CLI (Subscription)",
+            cli.agy,
+            true,
+            false,
+        ),
+        HarnessCapabilityV2 {
+            id: HarnessIdV2::Anthropic,
+            label: "Anthropic API (Token)".to_owned(),
+            billing_mode: HarnessBillingModeV2::ApiToken,
+            recommended: false,
+            available: anthropic_avail,
+            configured: anthropic_avail && active_provider == "anthropic",
+            status_detail: if !allow_api {
+                "Requires llm_allow_api=true".to_owned()
+            } else if has_anthropic_key {
+                "ANTHROPIC_API_KEY present in env".to_owned()
+            } else {
+                "ANTHROPIC_API_KEY not set".to_owned()
+            },
+            supports_reasoning_effort: false,
+            supports_tiers: true,
+        },
+        HarnessCapabilityV2 {
+            id: HarnessIdV2::Openai,
+            label: "OpenAI API (Token)".to_owned(),
+            billing_mode: HarnessBillingModeV2::ApiToken,
+            recommended: false,
+            available: openai_avail,
+            configured: openai_avail && active_provider == "openai",
+            status_detail: if !allow_api {
+                "Requires llm_allow_api=true".to_owned()
+            } else if has_openai_key {
+                "OPENAI_API_KEY present in env".to_owned()
+            } else {
+                "OPENAI_API_KEY not set".to_owned()
+            },
+            supports_reasoning_effort: true,
+            supports_tiers: false,
+        },
+        HarnessCapabilityV2 {
+            id: HarnessIdV2::Bedrock,
+            label: "AWS Bedrock (Token)".to_owned(),
+            billing_mode: HarnessBillingModeV2::ApiToken,
+            recommended: false,
+            available: bedrock_avail,
+            configured: bedrock_avail && active_provider == "bedrock",
+            status_detail: if !allow_api {
+                "Requires llm_allow_api=true".to_owned()
+            } else if has_aws_region {
+                "Bedrock region configured".to_owned()
+            } else {
+                "Set bedrock_region or AWS_REGION".to_owned()
+            },
+            supports_reasoning_effort: false,
+            supports_tiers: true,
+        },
+        HarnessCapabilityV2 {
+            id: HarnessIdV2::Custom,
+            label: "Custom OpenAI-Compatible Endpoint (Token)".to_owned(),
+            billing_mode: HarnessBillingModeV2::ApiToken,
+            recommended: false,
+            available: custom_avail,
+            configured: custom_avail && active_provider == "custom",
+            status_detail: if !allow_api {
+                "Requires llm_allow_api=true".to_owned()
+            } else if has_custom_url && has_custom_key {
+                "Custom base URL and env key configured".to_owned()
+            } else {
+                "Configure custom_base_url and API key env var".to_owned()
+            },
+            supports_reasoning_effort: false,
+            supports_tiers: false,
+        },
+    ];
+
+    HarnessesResponseV2 {
+        api_version: API_V2_VERSION.to_owned(),
+        active_provider,
+        llm_allow_api: allow_api,
+        harnesses,
+    }
+}
+
+/// Probe live system `PATH` and process environment to build [`HarnessesResponseV2`].
+#[must_use]
+pub fn probe_harnesses_from_system(settings: &StoredGlobalSettings) -> HarnessesResponseV2 {
+    let path_var = std::env::var_os("PATH");
+    probe_harnesses_with_env(settings, path_var.as_deref(), |name| {
+        std::env::var(name).ok()
+    })
 }

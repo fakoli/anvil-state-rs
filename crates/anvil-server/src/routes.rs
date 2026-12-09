@@ -17,19 +17,17 @@ use anvil_protocol::v2::{
     ConfirmTaskActionOutcomeV2, ConflictsResponseV2, ExecutionConfirmation, ExecutionOperation,
     ExecutionPreviewOperation, ExecutionPreviewRequest, ExecutionPreviewResponseV2,
     ExecutionStatusResponseV2, FilesystemBrowseResponseV2, GlobalSettingsResponseV2,
-    HarnessBillingModeV2, HarnessCapabilityV2, HarnessIdV2, HarnessesResponseV2,
-    HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogLevelV2, HostLogSourceV2,
-    HostWriteModeV2, HostWritePolicyV2, InboxResponseV2, LlmProviderNameV2, MachineIdentityV2,
-    MergeCheckResponseV2, MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2,
-    PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
-    PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDocumentResponseV2,
-    PrdReviseRequestV2, PreviewResolutionV2, PreviewResponseV2, RemoteHostSummaryV2,
-    RepositoryCloseResponseV2, RepositoryOpenActionV2, RepositoryOpenRequestV2,
-    RepositoryOpenResponseV2, ReviewTasksConfirmRequestV2, ReviewTasksOutcomeV2,
-    ReviewTasksPreviewRequestV2, ScoreConfirmRequestV2, ScoreJobListResponseV2, ScoreJobStatusV2,
-    ScorePreviewRequestV2, SettingsConfirmRequestV2, SettingsPreviewResponseV2,
-    SettingsUpdateOutcomeV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
-    TaskActionPreviewRequestV2, TaskInspectionResponseV2, TaskReviseRequestV2,
+    HarnessesResponseV2, HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogLevelV2,
+    HostLogSourceV2, InboxResponseV2, MachineIdentityV2, MergeCheckResponseV2,
+    MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
+    PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2,
+    PrdCreatePreviewRequestV2, PrdDocumentResponseV2, PrdReviseRequestV2, PreviewResolutionV2,
+    PreviewResponseV2, RemoteHostSummaryV2, RepositoryCloseResponseV2, RepositoryOpenActionV2,
+    RepositoryOpenRequestV2, RepositoryOpenResponseV2, ReviewTasksConfirmRequestV2,
+    ReviewTasksOutcomeV2, ReviewTasksPreviewRequestV2, ScoreConfirmRequestV2,
+    ScoreJobListResponseV2, ScoreJobStatusV2, ScorePreviewRequestV2, SettingsConfirmRequestV2,
+    SettingsPreviewResponseV2, SettingsUpdateOutcomeV2, SettingsUpdatePreviewRequestV2,
+    TaskActionKind, TaskActionPreviewRequestV2, TaskInspectionResponseV2, TaskReviseRequestV2,
 };
 use anvil_store::{TaskView, analyze_bundle_graph};
 use axum::body::Bytes;
@@ -47,15 +45,15 @@ use crate::error::{ApiError, map_store_error};
 use crate::read_pool::ReadOnlyPool;
 use crate::security::{
     HostLogRing, PreviewBinding, PreviewKind, PreviewStore, ScoreJobRegistry, SecurityPolicy,
-    generate_hex_token, security_middleware,
+    generate_hex_token, probe_harnesses_from_system, security_middleware,
 };
 use crate::settings::{
     load_global_settings, reject_secret_or_control, reject_secret_or_control_multiline,
     validate_and_apply_settings_patch,
 };
 use crate::snapshot::{
-    build_bundles, build_conflicts, build_inbox, build_merge_check, build_prd_document,
-    build_repository_snapshot_json_bytes_with_source, build_task_inspection,
+    build_bundles, build_conflicts, build_host_diagnostics, build_inbox, build_merge_check,
+    build_prd_document, build_repository_snapshot_json_bytes_with_source, build_task_inspection,
     compute_selection_digest, compute_snapshot_digest_in_conn, compute_task_version,
     extract_prd_decisions, normalize_prd_id, read_managed_prd_markdown,
     resolve_stored_task_id_in_conn, starter_prd_markdown, task_id_matches, validate_bundle_id,
@@ -619,6 +617,8 @@ async fn list_hosts(
     }))
 }
 
+const MAX_HOST_DIAGNOSTIC_SCORE_JOBS: usize = 32;
+
 async fn get_host_diagnostics(
     State(state): State<Arc<AppState>>,
     uri: Uri,
@@ -626,40 +626,19 @@ async fn get_host_diagnostics(
     reject_any_query(&uri)?;
     let allow_writes = state.security.allow_writes();
     let repos = state.workspaces.enrolled_repositories();
-    let writable_count = repos
-        .iter()
-        .filter(|r| allow_writes && r.native_writer)
-        .count();
-    let read_only_count = repos.len().saturating_sub(writable_count);
-    let (logs, logs_truncated) = state.host_logs.snapshot();
-
-    Ok(Json(HostDiagnosticsResponseV2 {
-        api_version: API_V2_VERSION.to_owned(),
-        observed_at: Timestamp::now().to_rfc3339_z(),
-        machine: state.machine.clone(),
-        host_label: state.machine.label.clone(),
-        anvil_version: env!("CARGO_PKG_VERSION").to_owned(),
-        schema_version: u64::from(anvil_store::SCHEMA_VERSION),
-        enrolled_repositories: u64::try_from(repos.len()).unwrap_or(u64::MAX),
-        write_policy: HostWritePolicyV2 {
-            allow_writes,
-            actor: if allow_writes {
-                state.actor.as_ref().map(ToString::to_string)
-            } else {
-                None
-            },
-            mode: if allow_writes {
-                HostWriteModeV2::ReadWrite
-            } else {
-                HostWriteModeV2::ReadOnly
-            },
-            writable_repositories: u64::try_from(writable_count).unwrap_or(u64::MAX),
-            read_only_repositories: u64::try_from(read_only_count).unwrap_or(u64::MAX),
-            allowed_origins_count: state.security.allowed_origins_count(),
-        },
-        logs,
-        logs_truncated,
-    }))
+    let controller_logs = state.host_logs.snapshot();
+    let score_jobs = state.score_jobs.list_all(MAX_HOST_DIAGNOSTIC_SCORE_JOBS);
+    let diag = build_host_diagnostics(
+        state.machine.clone(),
+        allow_writes,
+        state.actor.as_ref().map(ToString::to_string),
+        state.security.allowed_origins_count(),
+        repos,
+        controller_logs,
+        score_jobs,
+    )
+    .await;
+    Ok(Json(diag))
 }
 
 async fn list_harnesses(
@@ -668,115 +647,13 @@ async fn list_harnesses(
 ) -> Result<Json<HarnessesResponseV2>, ApiError> {
     reject_any_query(&uri)?;
     let settings_path = state.settings_path.clone();
-    let (settings, _) = tokio::task::spawn_blocking(move || load_global_settings(&settings_path))
-        .await
-        .map_err(|e| ApiError::bad_gateway("settings_worker_failed", e.to_string(), &[]))??;
-    let active_provider = match settings.llm_provider {
-        Some(LlmProviderNameV2::AgentSdk) | None => "agent-sdk",
-        Some(LlmProviderNameV2::Codex) => "codex",
-        Some(LlmProviderNameV2::Agy) => "agy",
-        Some(LlmProviderNameV2::Harness) => "harness",
-        Some(LlmProviderNameV2::Openai) => "openai",
-        Some(LlmProviderNameV2::Anthropic) => "anthropic",
-        Some(LlmProviderNameV2::Bedrock) => "bedrock",
-        Some(LlmProviderNameV2::Custom) => "custom",
-    }
-    .to_owned();
-
-    let harnesses = vec![
-        HarnessCapabilityV2 {
-            id: HarnessIdV2::AgentSdk,
-            label: "Claude Agent SDK".to_owned(),
-            billing_mode: HarnessBillingModeV2::Subscription,
-            recommended: true,
-            available: true,
-            configured: active_provider == "agent-sdk",
-            status_detail: "Native subscription harness".to_owned(),
-            supports_reasoning_effort: true,
-            supports_tiers: true,
-        },
-        HarnessCapabilityV2 {
-            id: HarnessIdV2::Codex,
-            label: "Codex CLI".to_owned(),
-            billing_mode: HarnessBillingModeV2::Subscription,
-            recommended: true,
-            available: true,
-            configured: active_provider == "codex",
-            status_detail: "Subscription coding harness".to_owned(),
-            supports_reasoning_effort: true,
-            supports_tiers: false,
-        },
-        HarnessCapabilityV2 {
-            id: HarnessIdV2::Agy,
-            label: "Antigravity CLI".to_owned(),
-            billing_mode: HarnessBillingModeV2::Subscription,
-            recommended: false,
-            available: true,
-            configured: active_provider == "agy",
-            status_detail: "Subscription coding harness".to_owned(),
-            supports_reasoning_effort: true,
-            supports_tiers: false,
-        },
-        HarnessCapabilityV2 {
-            id: HarnessIdV2::Anthropic,
-            label: "Anthropic API".to_owned(),
-            billing_mode: HarnessBillingModeV2::ApiToken,
-            recommended: false,
-            available: settings.llm_allow_api,
-            configured: active_provider == "anthropic",
-            status_detail: if settings.llm_allow_api {
-                "API mode enabled".to_owned()
-            } else {
-                "Disabled until llm_allow_api=true".to_owned()
-            },
-            supports_reasoning_effort: true,
-            supports_tiers: true,
-        },
-        HarnessCapabilityV2 {
-            id: HarnessIdV2::Openai,
-            label: "OpenAI API".to_owned(),
-            billing_mode: HarnessBillingModeV2::ApiToken,
-            recommended: false,
-            available: settings.llm_allow_api,
-            configured: active_provider == "openai",
-            status_detail: if settings.llm_allow_api {
-                "API mode enabled".to_owned()
-            } else {
-                "Disabled until llm_allow_api=true".to_owned()
-            },
-            supports_reasoning_effort: true,
-            supports_tiers: false,
-        },
-        HarnessCapabilityV2 {
-            id: HarnessIdV2::Bedrock,
-            label: "AWS Bedrock".to_owned(),
-            billing_mode: HarnessBillingModeV2::ApiToken,
-            recommended: false,
-            available: settings.llm_allow_api && settings.bedrock_region.is_some(),
-            configured: active_provider == "bedrock",
-            status_detail: "Configured via AWS profile/region".to_owned(),
-            supports_reasoning_effort: false,
-            supports_tiers: true,
-        },
-        HarnessCapabilityV2 {
-            id: HarnessIdV2::Custom,
-            label: "Custom OpenAI-Compatible".to_owned(),
-            billing_mode: HarnessBillingModeV2::ApiToken,
-            recommended: false,
-            available: settings.custom_base_url.is_some(),
-            configured: active_provider == "custom",
-            status_detail: "Configured via custom_base_url and env reference".to_owned(),
-            supports_reasoning_effort: false,
-            supports_tiers: false,
-        },
-    ];
-
-    Ok(Json(HarnessesResponseV2 {
-        api_version: API_V2_VERSION.to_owned(),
-        active_provider,
-        llm_allow_api: settings.llm_allow_api,
-        harnesses,
-    }))
+    let resp = tokio::task::spawn_blocking(move || -> Result<HarnessesResponseV2, ApiError> {
+        let (settings, _) = load_global_settings(&settings_path)?;
+        Ok(probe_harnesses_from_system(&settings))
+    })
+    .await
+    .map_err(|e| ApiError::bad_gateway("settings_worker_failed", e.to_string(), &[]))??;
+    Ok(Json(resp))
 }
 
 async fn get_inbox(
