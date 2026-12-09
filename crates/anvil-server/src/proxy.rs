@@ -621,7 +621,7 @@ impl ProxyClient {
         target: &ParsedUpstreamOrigin,
         req: Request<Full<Bytes>>,
         head_timeout: Duration,
-    ) -> Result<(hyper::Response<Incoming>, JoinHandle<()>), ProxyTransportError> {
+    ) -> Result<(hyper::Response<Incoming>, ConnTaskGuard), ProxyTransportError> {
         match target.scheme {
             UpstreamScheme::HttpLoopback => {
                 let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, target.connect_port));
@@ -641,22 +641,18 @@ impl ProxyClient {
                 .map_err(|_| ProxyTransportError::Timeout)?
                 .map_err(|_| ProxyTransportError::Unreachable)?;
 
-                let conn_task = tokio::spawn(async move {
-                    let _ = conn.await;
-                });
+                let conn_guard = ConnTaskGuard {
+                    handle: tokio::spawn(async move {
+                        let _ = conn.await;
+                    }),
+                };
 
                 let resp = tokio::time::timeout(head_timeout, sender.send_request(req))
                     .await
-                    .map_err(|_| {
-                        conn_task.abort();
-                        ProxyTransportError::Timeout
-                    })?
-                    .map_err(|_| {
-                        conn_task.abort();
-                        ProxyTransportError::Unreachable
-                    })?;
+                    .map_err(|_| ProxyTransportError::Timeout)?
+                    .map_err(|_| ProxyTransportError::Unreachable)?;
 
-                Ok((resp, conn_task))
+                Ok((resp, conn_guard))
             }
             UpstreamScheme::Https => {
                 let connector = self
@@ -726,22 +722,18 @@ impl ProxyClient {
                 .map_err(|_| ProxyTransportError::Timeout)?
                 .map_err(|_| ProxyTransportError::Unreachable)?;
 
-                let conn_task = tokio::spawn(async move {
-                    let _ = conn.await;
-                });
+                let conn_guard = ConnTaskGuard {
+                    handle: tokio::spawn(async move {
+                        let _ = conn.await;
+                    }),
+                };
 
                 let resp = tokio::time::timeout(head_timeout, sender.send_request(req))
                     .await
-                    .map_err(|_| {
-                        conn_task.abort();
-                        ProxyTransportError::Timeout
-                    })?
-                    .map_err(|_| {
-                        conn_task.abort();
-                        ProxyTransportError::Unreachable
-                    })?;
+                    .map_err(|_| ProxyTransportError::Timeout)?
+                    .map_err(|_| ProxyTransportError::Unreachable)?;
 
-                Ok((resp, conn_task))
+                Ok((resp, conn_guard))
             }
         }
     }
@@ -974,11 +966,10 @@ async fn forward_json_request(
     origin: &ParsedUpstreamOrigin,
     req: Request<Full<Bytes>>,
 ) -> Result<Response, ApiError> {
-    let (resp, conn_task) = client
+    let (resp, _conn_guard) = client
         .send_request(origin, req, client.json_timeout)
         .await
         .map_err(|e| e.into_api_error(&remote.label, false))?;
-    let _conn_guard = ConnTaskGuard { handle: conn_task };
 
     let status = resp.status();
     if status.is_redirection() {
@@ -1101,7 +1092,7 @@ async fn stream_proxied_sse(
             .proxy_client
             .send_request(&origin, req, state.proxy_client.sse_head_timeout);
 
-    let (resp, conn_task) = tokio::select! {
+    let (resp, conn_guard) = tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown_rx) => {
             return Err(ApiError::busy("server_shutting_down", "Server is shutting down."));
@@ -1111,16 +1102,22 @@ async fn stream_proxied_sse(
 
     let status = resp.status();
     if status.is_redirection() {
-        conn_task.abort();
         return Err(ApiError::bad_gateway(
             "remote_redirect_refused",
             "Remote host returned an unexpected HTTP redirect.",
             &[],
         ));
     }
+    if status.is_informational() {
+        return Err(ApiError::bad_gateway(
+            "remote_invalid_response",
+            "Remote host returned an invalid informational HTTP status.",
+            &[],
+        ));
+    }
 
     if status != StatusCode::OK {
-        let _conn_guard = ConnTaskGuard { handle: conn_task };
+        let _conn_guard = conn_guard;
         let is_json = media_type_is(resp.headers(), "application/json");
         let err_body = match read_bounded_body(
             resp.into_body(),
@@ -1166,7 +1163,6 @@ async fn stream_proxied_sse(
     }
 
     if !media_type_is(resp.headers(), "text/event-stream") {
-        conn_task.abort();
         return Err(ApiError::bad_gateway(
             "remote_invalid_response",
             "Remote host returned non-SSE content type.",
@@ -1180,25 +1176,29 @@ async fn stream_proxied_sse(
 
     tokio::spawn(async move {
         let _permit = permit;
-        let _conn_guard = ConnTaskGuard { handle: conn_task };
+        let _conn_guard = conn_guard;
         loop {
-            tokio::select! {
+            let data = tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut shutdown_rx) => break,
                 () = tx.closed() => break,
                 frame_res = tokio::time::timeout(idle_timeout, upstream_body.frame()) => {
                     match frame_res {
-                        Ok(Some(Ok(frame))) => {
-                            if let Ok(data) = frame.into_data()
-                                && !data.is_empty()
-                                && tx.send(Ok(data)).await.is_err()
-                            {
-                                break;
-                            }
-                        }
+                        Ok(Some(Ok(frame))) => match frame.into_data() {
+                            Ok(bytes) if !bytes.is_empty() => bytes,
+                            _ => continue,
+                        },
                         Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
                     }
                 }
+            };
+            let send_ok = tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut shutdown_rx) => false,
+                res = tokio::time::timeout(idle_timeout, tx.send(Ok(data))) => matches!(res, Ok(Ok(()))),
+            };
+            if !send_ok {
+                break;
             }
         }
     });

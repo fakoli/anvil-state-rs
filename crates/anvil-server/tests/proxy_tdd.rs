@@ -1021,3 +1021,78 @@ async fn proxy_tdd_enforces_read_only_gateway_and_sse_permit_saturation_and_rele
     let _ = remote_stop.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), remote_task).await;
 }
+
+#[tokio::test]
+async fn proxy_tdd_slow_sse_consumer_does_not_block_graceful_shutdown() {
+    let tmp = TempDir::new().expect("tmp");
+
+    // Raw upstream SSE flood server that overflows the proxy's bounded mpsc(16) channel.
+    let flood_listener = TcpListener::bind("127.0.0.1:0").await.expect("flood bind");
+    let flood_port = flood_listener.local_addr().expect("flood addr").port();
+    let flood_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = flood_listener.accept().await {
+            let mut req_buf = [0u8; 2048];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await;
+            let chunk_payload = format!("data: {}\n\n", "x".repeat(4096));
+            let chunk_frame = format!("{:x}\r\n{}\r\n", chunk_payload.len(), chunk_payload);
+            for _ in 0..64 {
+                if sock.write_all(chunk_frame.as_bytes()).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    let mut gw_cfg = ServerConfig::loopback(tmp.path().join("slow-gw.yaml"));
+    gw_cfg.enable_fs_watcher = false;
+    gw_cfg.proxy_hosts = vec![CatalogRemoteHostEntry {
+        id: "flood-node".to_owned(),
+        label: "Flood Node".to_owned(),
+        url: format!("http://127.0.0.1:{flood_port}"),
+    }];
+    let (gw_addr, _, gw_stop, gw_task) = spawn_live_server(gw_cfg).await;
+
+    // Connect a slow consumer that reads only headers and never drains the body.
+    let s = TcpStream::connect(gw_addr).await.expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(s))
+        .await
+        .expect("handshake");
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let resp = sender
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/hosts/flood-node/api/v2/events")
+                .header(header::HOST, format!("127.0.0.1:{}", gw_addr.port()))
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Full::new(Bytes::new()))
+                .expect("req"),
+        )
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Let upstream fill the bounded proxy channel while consumer stays stalled.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Graceful shutdown must complete promptly despite the stalled SSE consumer.
+    let _ = gw_stop.send(());
+    tokio::time::timeout(Duration::from_secs(3), gw_task)
+        .await
+        .expect("graceful shutdown must not block on slow SSE consumer")
+        .expect("gw join");
+
+    drop(resp);
+    drop(sender);
+    conn_task.abort();
+    flood_task.abort();
+}
