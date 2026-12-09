@@ -9,12 +9,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anvil_core::{
     ClosureResolution, MAX_PRD_BYTES, PrdDecisionError, PrdId, TaskPriority, TaskStatus, Timestamp,
@@ -29,7 +29,7 @@ use anvil_protocol::v2::{
     PrdDocumentResponseV2, RepositorySnapshotResponseV2, RepositorySourceV2, RepositorySummaryV2,
     TaskEditabilityV2, TaskInspectionResponseV2,
 };
-use anvil_store::{EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME};
+use anvil_store::{EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -1073,9 +1073,13 @@ pub fn resolve_stored_task_id_in_conn(
     Ok(found)
 }
 
-/// Build [`RepositorySummaryV2`] from an [`EnrolledRepository`].
+/// Build [`RepositorySummaryV2`] from an [`EnrolledRepository`] with explicit provenance source.
 #[must_use]
-pub fn repository_summary(repo: &EnrolledRepository, allow_writes: bool) -> RepositorySummaryV2 {
+pub fn repository_summary_with_source(
+    repo: &EnrolledRepository,
+    allow_writes: bool,
+    source: RepositorySourceV2,
+) -> RepositorySummaryV2 {
     RepositorySummaryV2 {
         id: repo.id.clone(),
         label: repo.label.clone(),
@@ -1083,9 +1087,15 @@ pub fn repository_summary(repo: &EnrolledRepository, allow_writes: bool) -> Repo
         expected_schema_version: repo.expected_schema_version,
         writable: allow_writes && repo.native_writer,
         native_writer: repo.native_writer,
-        source: RepositorySourceV2::Config,
-        removable: false,
+        source,
+        removable: !matches!(source, RepositorySourceV2::Config),
     }
+}
+
+/// Build [`RepositorySummaryV2`] from an [`EnrolledRepository`] (defaults to `source: "config"`).
+#[must_use]
+pub fn repository_summary(repo: &EnrolledRepository, allow_writes: bool) -> RepositorySummaryV2 {
+    repository_summary_with_source(repo, allow_writes, RepositorySourceV2::Config)
 }
 
 /// Compute a deterministic 64-hex SHA-256 CAS version digest for a task row.
@@ -1411,6 +1421,26 @@ fn push_validated_json_column<'a>(
 pub async fn build_repository_snapshot_json_bytes(
     pool: &ReadOnlyPool,
     repo: &EnrolledRepository,
+    machine: &MachineIdentityV2,
+    allow_writes: bool,
+    actor: Option<String>,
+) -> Result<Vec<u8>, ApiError> {
+    build_repository_snapshot_json_bytes_with_source(
+        pool,
+        repo,
+        RepositorySourceV2::Config,
+        machine,
+        allow_writes,
+        actor,
+    )
+    .await
+}
+
+/// [`build_repository_snapshot_json_bytes`] carrying explicit [`RepositorySourceV2`] provenance.
+pub async fn build_repository_snapshot_json_bytes_with_source(
+    pool: &ReadOnlyPool,
+    repo: &EnrolledRepository,
+    source: RepositorySourceV2,
     machine: &MachineIdentityV2,
     allow_writes: bool,
     actor: Option<String>,
@@ -2298,8 +2328,11 @@ pub async fn build_repository_snapshot_json_bytes(
         serde_json::to_writer(&mut out, &machine_clone)
             .map_err(|e| ApiError::bad_gateway("serialize_failed", e.to_string(), &forbidden))?;
         out.extend_from_slice(br#","repository":"#);
-        serde_json::to_writer(&mut out, &repository_summary(&repo_clone, allow_writes))
-            .map_err(|e| ApiError::bad_gateway("serialize_failed", e.to_string(), &forbidden))?;
+        serde_json::to_writer(
+            &mut out,
+            &repository_summary_with_source(&repo_clone, allow_writes, source),
+        )
+        .map_err(|e| ApiError::bad_gateway("serialize_failed", e.to_string(), &forbidden))?;
         out.extend_from_slice(
             br#","snapshot":{"operation_id":"state.project.snapshot","operation_version":1,"output_schema_id":"anvil.state.project-snapshot.v1","api_version":"2.0","schema_version":"#,
         );
@@ -4385,6 +4418,57 @@ pub async fn scan_frontier(
     })
 }
 
+fn optional_regular_stat_sig(path: &Path) -> Option<(u64, u64, u64, u32)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let ino = meta.ino();
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    let (mtime_secs, mtime_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+    Some((ino, meta.len(), mtime_secs, mtime_nanos))
+}
+
+/// Normalize missing or 0-byte `state.db-wal` files to `None` so transient WAL files
+/// created by read-only SQLite opens never trigger spurious SSE invalidations.
+fn normalized_wal_stat_sig(path: &Path) -> Option<(u64, u64, u64, u32)> {
+    let sig = optional_regular_stat_sig(path)?;
+    if sig.1 == 0 { None } else { Some(sig) }
+}
+
+pub(crate) fn compute_state_revision_tag(state_dir: &Path) -> Option<String> {
+    let events_sig = optional_regular_stat_sig(&state_dir.join(EVENTS_LOG_FILENAME));
+    let db_sig = optional_regular_stat_sig(&state_dir.join(STATE_DB_FILENAME));
+    if events_sig.is_none() && db_sig.is_none() {
+        return None;
+    }
+    let wal_sig = normalized_wal_stat_sig(&state_dir.join("state.db-wal"));
+    let mut hasher = Sha256::new();
+    hasher.update(b"anvil.v2.state_rev\0");
+    for part in [events_sig, db_sig, wal_sig] {
+        match part {
+            Some((ino, len, secs, nanos)) => {
+                hasher.update([1u8]);
+                hasher.update(ino.to_be_bytes());
+                hasher.update(len.to_be_bytes());
+                hasher.update(secs.to_be_bytes());
+                hasher.update(nanos.to_be_bytes());
+            }
+            None => {
+                hasher.update([0u8]);
+            }
+        }
+    }
+    let hex_digest = hex::encode(hasher.finalize());
+    Some(hex_digest.chars().take(16).collect())
+}
+
 pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> FrontierRepoStateV2 {
     let unavailable = |size_bytes: Option<u64>| FrontierRepoStateV2 {
         repository_id: repo_id.to_owned(),
@@ -4440,7 +4524,7 @@ pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> Fron
             event_count: None,
             frontier_sha256: Some(hex::encode(hasher.finalize())),
             size_bytes: Some(size),
-            state_revision_tag: None,
+            state_revision_tag: compute_state_revision_tag(state_dir),
         };
     }
 
@@ -4478,7 +4562,7 @@ pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> Fron
         event_count: Some(lines),
         frontier_sha256: Some(hex::encode(hasher.finalize())),
         size_bytes: Some(total_read),
-        state_revision_tag: None,
+        state_revision_tag: compute_state_revision_tag(state_dir),
     }
 }
 

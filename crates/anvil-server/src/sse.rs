@@ -1,7 +1,8 @@
 //! Live `/api/v2/events` SSE streaming backed by `notify 9.0` parent-directory watching
-//! (surviving atomic `events.jsonl` renames) plus periodic rescan fallback (`R022`, `T017.3`).
+//! (surviving atomic `events.jsonl` renames), hot workspace watch reloading (`T004.1`),
+//! normalized zero-byte WAL `state_revision_tag` tracking, and periodic rescan fallback (`R022`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -22,8 +23,9 @@ use tokio::sync::{OwnedSemaphorePermit, broadcast, watch};
 
 use crate::error::{ApiError, ServerError, sanitize_message};
 use crate::security::HostLogRing;
-use crate::settings::ensure_no_symlink_under;
+use crate::settings::{ensure_no_symlink_target, ensure_no_symlink_under};
 use crate::snapshot::{scan_frontier, scan_single_repo_frontier};
+use crate::workspaces::WorkspaceRegistry;
 use crate::{EnrolledRepository, FrontierNotification};
 
 /// Default periodic rescan fallback interval (`2` seconds).
@@ -48,6 +50,7 @@ struct FrontierSignature {
     event_count: Option<u64>,
     frontier_sha256: Option<String>,
     size_bytes: Option<u64>,
+    state_revision_tag: Option<String>,
 }
 
 impl FrontierSignature {
@@ -57,6 +60,7 @@ impl FrontierSignature {
             event_count: state.event_count,
             frontier_sha256: state.frontier_sha256.clone(),
             size_bytes: state.size_bytes,
+            state_revision_tag: state.state_revision_tag.clone(),
         }
     }
 }
@@ -67,17 +71,26 @@ enum WatcherSignal {
         affected_paths: Vec<PathBuf>,
         rescan_all: bool,
     },
+    ReloadWorkspaces,
     Shutdown,
 }
 
-/// Background parent-directory `notify 9.0` watcher with periodic rescan fallback.
+#[derive(Debug, Clone)]
+struct WatchedDirEntry {
+    raw_dir: PathBuf,
+    canonical_dir: Option<PathBuf>,
+}
+
+/// Background parent-directory `notify 9.0` watcher with hot workspace watch reload
+/// and periodic rescan fallback.
 ///
-/// Watches each enrolled repository's `.anvil/` parent directory non-recursively so atomic
-/// `events.jsonl` renames and WAL writes are detected immediately without losing the watch
-/// descriptor, and falls back to periodic frontier rescans if OS watches are unavailable or
-/// drop events. Shuts down deterministically on [`Drop`].
+/// Watches each enrolled repository's `.anvil/` parent directory (plus the optional
+/// `serve-catalog.json` parent directory) non-recursively so atomic `events.jsonl`
+/// renames, non-zero WAL writes, and dynamic workspace open/close mutations are detected
+/// immediately without losing watch descriptors. Shuts down deterministically on [`Drop`].
 pub struct FrontierWatcher {
     shutdown: Arc<AtomicBool>,
+    reload_pending: Arc<AtomicBool>,
     signal_tx: std_mpsc::SyncSender<WatcherSignal>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -104,7 +117,7 @@ impl Drop for FrontierWatcher {
 impl FrontierWatcher {
     /// Spawn the background parent-directory `notify` watcher + periodic rescan fallback thread.
     pub fn spawn(
-        repositories: Vec<EnrolledRepository>,
+        workspaces: Arc<WorkspaceRegistry>,
         frontier_tx: broadcast::Sender<FrontierNotification>,
         host_logs: Arc<HostLogRing>,
         rescan_interval: Duration,
@@ -112,7 +125,9 @@ impl FrontierWatcher {
         enable_fs_watcher: bool,
     ) -> Result<Self, ServerError> {
         let shutdown = Arc::new(AtomicBool::new(false));
+        let reload_pending = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
+        let thread_reload = Arc::clone(&reload_pending);
         let (signal_tx, signal_rx) =
             std_mpsc::sync_channel::<WatcherSignal>(WATCHER_SIGNAL_CAPACITY);
         let notify_tx = signal_tx.clone();
@@ -121,13 +136,14 @@ impl FrontierWatcher {
             .name("anvil-frontier-watcher".to_owned())
             .spawn(move || {
                 run_watcher_loop(
-                    repositories,
+                    workspaces,
                     frontier_tx,
                     host_logs,
                     rescan_interval,
                     debounce,
                     enable_fs_watcher,
                     thread_shutdown,
+                    thread_reload,
                     notify_tx,
                     signal_rx,
                 );
@@ -138,29 +154,47 @@ impl FrontierWatcher {
 
         Ok(Self {
             shutdown,
+            reload_pending,
             signal_tx,
             join_handle: Mutex::new(Some(join_handle)),
         })
+    }
+
+    /// Hot-reload watched `.anvil/` directories immediately after a workspace open or close.
+    pub fn reload_workspaces(&self) {
+        // Set durable flag first so channel saturation never drops a watch reload.
+        self.reload_pending.store(true, Ordering::Release);
+        let _ = self.signal_tx.try_send(WatcherSignal::ReloadWorkspaces);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_watcher_loop(
-    repositories: Vec<EnrolledRepository>,
+    workspaces: Arc<WorkspaceRegistry>,
     frontier_tx: broadcast::Sender<FrontierNotification>,
     host_logs: Arc<HostLogRing>,
     rescan_interval: Duration,
     debounce: Duration,
     enable_fs_watcher: bool,
     shutdown: Arc<AtomicBool>,
+    reload_pending: Arc<AtomicBool>,
     notify_tx: std_mpsc::SyncSender<WatcherSignal>,
     signal_rx: std_mpsc::Receiver<WatcherSignal>,
 ) {
-    let mut watcher: Option<RecommendedWatcher> = if enable_fs_watcher && !repositories.is_empty() {
+    let catalog_filename = workspaces
+        .catalog_path()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(ToOwned::to_owned);
+    let catalog_filename_cb = catalog_filename.clone();
+
+    // Always instantiate the OS watcher when enabled, even if 0 repositories are open at boot,
+    // so dynamically opened workspaces receive live `notify` watches without restarting.
+    let mut watcher: Option<RecommendedWatcher> = if enable_fs_watcher {
         match notify::recommended_watcher(move |res: notify::Result<NotifyEvent>| {
             let signal = match res {
                 Ok(event) => {
-                    if !is_relevant_fs_event(&event) {
+                    if !is_relevant_fs_event(&event, catalog_filename_cb.as_deref()) {
                         return;
                     }
                     let rescan_all = event.need_rescan()
@@ -204,14 +238,27 @@ fn run_watcher_loop(
         None
     };
 
-    let mut watched_repos: HashMap<String, Option<PathBuf>> =
+    let mut repositories = workspaces.enrolled_repositories();
+    let mut watched_repos: HashMap<String, WatchedDirEntry> =
         HashMap::with_capacity(repositories.len());
+    let mut watched_catalog_parent: Option<WatchedDirEntry> = None;
     let mut last_seen: HashMap<String, FrontierSignature> =
         HashMap::with_capacity(repositories.len());
 
     // Seed initial watches (symlink-checked!) and baseline frontier signatures so startup
     // doesn't emit spurious change notifications before any mutation occurs.
-    refresh_watches(&mut watcher, &repositories, &mut watched_repos, &host_logs);
+    refresh_catalog_watch(
+        &mut watcher,
+        workspaces.catalog_path(),
+        &mut watched_catalog_parent,
+    );
+    refresh_watches(
+        &mut watcher,
+        &repositories,
+        &mut watched_repos,
+        watched_catalog_parent.as_ref(),
+        &host_logs,
+    );
     for repo in &repositories {
         if shutdown.load(Ordering::Acquire) {
             return;
@@ -228,14 +275,42 @@ fn run_watcher_loop(
         if shutdown.load(Ordering::Acquire) {
             break;
         }
+        if reload_pending.swap(false, Ordering::AcqRel) {
+            reconcile_workspaces(
+                &workspaces,
+                &mut watcher,
+                &mut repositories,
+                &mut watched_repos,
+                &mut watched_catalog_parent,
+                &mut last_seen,
+                &frontier_tx,
+                &host_logs,
+                &shutdown,
+            );
+        }
         let now = Instant::now();
         let wait_dur = next_periodic.saturating_duration_since(now);
         match signal_rx.recv_timeout(wait_dur) {
             Ok(WatcherSignal::Shutdown) | Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(WatcherSignal::ReloadWorkspaces) => {
+                reload_pending.store(false, Ordering::Release);
+                reconcile_workspaces(
+                    &workspaces,
+                    &mut watcher,
+                    &mut repositories,
+                    &mut watched_repos,
+                    &mut watched_catalog_parent,
+                    &mut last_seen,
+                    &frontier_tx,
+                    &host_logs,
+                    &shutdown,
+                );
+            }
             Ok(WatcherSignal::FsEvent {
                 mut affected_paths,
                 mut rescan_all,
             }) => {
+                let mut saw_explicit_reload = reload_pending.swap(false, Ordering::AcqRel);
                 // Coalesce burst fs notifications across `debounce` window.
                 let deadline = Instant::now()
                     .checked_add(debounce)
@@ -251,6 +326,9 @@ fn run_watcher_loop(
                     match signal_rx.recv_timeout(rem) {
                         Ok(WatcherSignal::Shutdown)
                         | Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
+                        Ok(WatcherSignal::ReloadWorkspaces) => {
+                            saw_explicit_reload = true;
+                        }
                         Ok(WatcherSignal::FsEvent {
                             affected_paths: more_paths,
                             rescan_all: more_all,
@@ -273,8 +351,37 @@ fn run_watcher_loop(
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                if rescan_all {
-                    refresh_watches(&mut watcher, &repositories, &mut watched_repos, &host_logs);
+                let catalog_touched = rescan_all
+                    || saw_explicit_reload
+                    || watched_catalog_parent.as_ref().is_some_and(|cat_dir| {
+                        affected_paths.iter().any(|p| {
+                            path_matches_state_dir(
+                                p,
+                                &cat_dir.raw_dir,
+                                cat_dir.canonical_dir.as_deref(),
+                            )
+                        })
+                    });
+                if catalog_touched {
+                    reconcile_workspaces(
+                        &workspaces,
+                        &mut watcher,
+                        &mut repositories,
+                        &mut watched_repos,
+                        &mut watched_catalog_parent,
+                        &mut last_seen,
+                        &frontier_tx,
+                        &host_logs,
+                        &shutdown,
+                    );
+                } else if rescan_all {
+                    refresh_watches(
+                        &mut watcher,
+                        &repositories,
+                        &mut watched_repos,
+                        watched_catalog_parent.as_ref(),
+                        &host_logs,
+                    );
                 }
                 scan_and_broadcast_changes(
                     &repositories,
@@ -294,8 +401,26 @@ fn run_watcher_loop(
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
+                let _ = reload_pending.swap(false, Ordering::AcqRel);
+                reconcile_workspaces(
+                    &workspaces,
+                    &mut watcher,
+                    &mut repositories,
+                    &mut watched_repos,
+                    &mut watched_catalog_parent,
+                    &mut last_seen,
+                    &frontier_tx,
+                    &host_logs,
+                    &shutdown,
+                );
                 // Periodic rescan fallback: also self-heal any missing directory watches.
-                refresh_watches(&mut watcher, &repositories, &mut watched_repos, &host_logs);
+                refresh_watches(
+                    &mut watcher,
+                    &repositories,
+                    &mut watched_repos,
+                    watched_catalog_parent.as_ref(),
+                    &host_logs,
+                );
                 scan_and_broadcast_changes(
                     &repositories,
                     &watched_repos,
@@ -313,7 +438,73 @@ fn run_watcher_loop(
     }
 }
 
-fn is_relevant_fs_event(event: &NotifyEvent) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn reconcile_workspaces(
+    workspaces: &WorkspaceRegistry,
+    watcher: &mut Option<RecommendedWatcher>,
+    repositories: &mut Vec<EnrolledRepository>,
+    watched_repos: &mut HashMap<String, WatchedDirEntry>,
+    watched_catalog_parent: &mut Option<WatchedDirEntry>,
+    last_seen: &mut HashMap<String, FrontierSignature>,
+    frontier_tx: &broadcast::Sender<FrontierNotification>,
+    host_logs: &HostLogRing,
+    shutdown: &AtomicBool,
+) {
+    refresh_catalog_watch(watcher, workspaces.catalog_path(), watched_catalog_parent);
+    let next_repos = workspaces.enrolled_repositories();
+    if &next_repos == repositories {
+        return;
+    }
+
+    let next_ids: HashSet<&str> = next_repos.iter().map(|r| r.id.as_str()).collect();
+    let remaining_dirs: HashSet<&Path> = next_repos
+        .iter()
+        .map(|r| r.state_dir.as_path())
+        .chain(watched_catalog_parent.as_ref().map(|c| c.raw_dir.as_path()))
+        .collect();
+
+    let removed_ids: Vec<String> = watched_repos
+        .keys()
+        .filter(|id| !next_ids.contains(id.as_str()))
+        .cloned()
+        .collect();
+    for id in removed_ids {
+        if let Some(entry) = watched_repos.remove(&id)
+            && !remaining_dirs.contains(entry.raw_dir.as_path())
+            && let Some(w) = watcher.as_mut()
+        {
+            let _ = w.unwatch(&entry.raw_dir);
+        }
+        last_seen.remove(&id);
+    }
+    last_seen.retain(|id, _| next_ids.contains(id.as_str()));
+
+    *repositories = next_repos;
+    refresh_watches(
+        watcher,
+        repositories,
+        watched_repos,
+        watched_catalog_parent.as_ref(),
+        host_logs,
+    );
+    for repo in repositories.iter() {
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        if !last_seen.contains_key(&repo.id) {
+            let state = scan_single_repo_frontier(&repo.id, &repo.state_dir);
+            last_seen.insert(repo.id.clone(), FrontierSignature::from_state(&state));
+        }
+    }
+    // Always notify subscribers (which deduplicate by FrontierSignature) so no mutation
+    // occurring between `open_workspace` and watch attachment can ever be missed.
+    let _ = frontier_tx.send(FrontierNotification {
+        repository_id: None,
+        reason: "catalog_reload".to_owned(),
+    });
+}
+
+fn is_relevant_fs_event(event: &NotifyEvent, catalog_filename: Option<&str>) -> bool {
     if event.need_rescan() || matches!(event.kind, EventKind::Any | EventKind::Other) {
         return true;
     }
@@ -327,6 +518,9 @@ fn is_relevant_fs_event(event: &NotifyEvent) -> bool {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             return true;
         };
+        if catalog_filename.is_some_and(|cf| name == cf) {
+            return true;
+        }
         name == EVENTS_LOG_FILENAME
             || name == STATE_DB_FILENAME
             || name == "state.db-wal"
@@ -369,27 +563,78 @@ fn path_matches_state_dir(
     canonical_state_dir.is_some_and(|canon| path_matches_dir(event_path, canon))
 }
 
+fn refresh_catalog_watch(
+    watcher: &mut Option<RecommendedWatcher>,
+    catalog_path: Option<&Path>,
+    watched_catalog_parent: &mut Option<WatchedDirEntry>,
+) {
+    let Some(w) = watcher.as_mut() else {
+        return;
+    };
+    let Some(cat_path) = catalog_path else {
+        return;
+    };
+    let Some(parent) = cat_path.parent() else {
+        return;
+    };
+    if let Some(existing) = watched_catalog_parent.as_ref() {
+        let invalid = ensure_no_symlink_target(parent).is_err()
+            || std::fs::symlink_metadata(&existing.raw_dir)
+                .map_or(true, |m| m.file_type().is_symlink() || !m.is_dir());
+        if invalid {
+            let _ = w.unwatch(&existing.raw_dir);
+            *watched_catalog_parent = None;
+        }
+        return;
+    }
+    if ensure_no_symlink_target(parent).is_err() {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(parent) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let canonical = std::fs::canonicalize(parent).ok();
+    if w.watch(parent, RecursiveMode::NonRecursive).is_ok() {
+        *watched_catalog_parent = Some(WatchedDirEntry {
+            raw_dir: parent.to_path_buf(),
+            canonical_dir: canonical,
+        });
+    }
+}
+
 fn refresh_watches(
     watcher: &mut Option<RecommendedWatcher>,
     repositories: &[EnrolledRepository],
-    watched_repos: &mut HashMap<String, Option<PathBuf>>,
+    watched_repos: &mut HashMap<String, WatchedDirEntry>,
+    watched_catalog_parent: Option<&WatchedDirEntry>,
     host_logs: &HostLogRing,
 ) {
     let Some(w) = watcher.as_mut() else {
         return;
     };
     for repo in repositories {
-        if watched_repos.contains_key(&repo.id) {
-            // If state_dir disappeared or became a symlink, unwatch and mark unwatched.
-            let invalid = ensure_no_symlink_under(&repo.state_dir, Path::new(EVENTS_LOG_FILENAME))
-                .is_err()
+        if let Some(existing) = watched_repos.get(&repo.id) {
+            // If state_dir changed, disappeared, or became a symlink, unwatch and mark unwatched.
+            let path_changed = existing.raw_dir != repo.state_dir;
+            let invalid = path_changed
+                || ensure_no_symlink_under(&repo.state_dir, Path::new(EVENTS_LOG_FILENAME))
+                    .is_err()
                 || std::fs::symlink_metadata(&repo.state_dir)
                     .map_or(true, |m| m.file_type().is_symlink() || !m.is_dir());
             if invalid {
-                let _ = w.unwatch(&repo.state_dir);
+                let old_dir = existing.raw_dir.clone();
+                let shared_with_catalog = watched_catalog_parent
+                    .is_some_and(|c| c.raw_dir.as_path() == old_dir.as_path());
+                if !shared_with_catalog {
+                    let _ = w.unwatch(&old_dir);
+                }
                 watched_repos.remove(&repo.id);
+            } else {
+                continue;
             }
-            continue;
         }
         // Strictly refuse watching symlinked state directories (fail closed).
         if ensure_no_symlink_under(&repo.state_dir, Path::new(EVENTS_LOG_FILENAME)).is_err() {
@@ -404,7 +649,13 @@ fn refresh_watches(
         let canonical = std::fs::canonicalize(&repo.state_dir).ok();
         match w.watch(&repo.state_dir, RecursiveMode::NonRecursive) {
             Ok(()) => {
-                watched_repos.insert(repo.id.clone(), canonical);
+                watched_repos.insert(
+                    repo.id.clone(),
+                    WatchedDirEntry {
+                        raw_dir: repo.state_dir.clone(),
+                        canonical_dir: canonical,
+                    },
+                );
             }
             Err(err) => {
                 let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
@@ -432,7 +683,7 @@ fn refresh_watches(
 #[allow(clippy::too_many_arguments)]
 fn scan_and_broadcast_changes(
     repositories: &[EnrolledRepository],
-    watched_repos: &HashMap<String, Option<PathBuf>>,
+    watched_repos: &HashMap<String, WatchedDirEntry>,
     last_seen: &mut HashMap<String, FrontierSignature>,
     frontier_tx: &broadcast::Sender<FrontierNotification>,
     affected_paths: Option<&[PathBuf]>,
@@ -444,7 +695,9 @@ fn scan_and_broadcast_changes(
             return;
         }
         if let Some(paths) = affected_paths {
-            let canonical = watched_repos.get(&repo.id).and_then(Option::as_deref);
+            let canonical = watched_repos
+                .get(&repo.id)
+                .and_then(|e| e.canonical_dir.as_deref());
             let repo_matches = paths
                 .iter()
                 .any(|p| path_matches_state_dir(p, &repo.state_dir, canonical));
@@ -478,18 +731,20 @@ fn frontier_states_signature(states: &[FrontierRepoStateV2]) -> Vec<(String, Fro
 /// Build an owned, deduplicated SSE `/api/v2/events` HTTP response.
 ///
 /// Subscribes to `frontier_tx` BEFORE performing the initial `hello` scan so no updates
-/// occurring between subscription and initial response can be lost, and deduplicates
-/// consecutive identical frontier snapshots per stream.
+/// occurring between subscription and initial response can be lost, queries the live
+/// [`WorkspaceRegistry`] on every notification so dynamically opened/closed workspaces stream
+/// immediately without reconnecting, and deduplicates consecutive identical frontier snapshots.
 pub async fn build_sse_response(
     permit: OwnedSemaphorePermit,
     frontier_tx: &broadcast::Sender<FrontierNotification>,
     shutdown_rx: watch::Receiver<bool>,
-    repos: Vec<EnrolledRepository>,
+    workspaces: Arc<WorkspaceRegistry>,
     filter_repo_id: Option<String>,
     keepalive: Duration,
 ) -> Result<Response, ApiError> {
     let rx = frontier_tx.subscribe();
-    let initial = scan_frontier(repos.clone(), filter_repo_id.clone()).await;
+    let initial_repos = workspaces.enrolled_repositories();
+    let initial = scan_frontier(initial_repos, filter_repo_id.clone()).await;
     let initial_sig = frontier_states_signature(&initial.repositories);
     let initial_json = serde_json::to_string(&initial)
         .map_err(|e| ApiError::bad_gateway("sse_serialize_failed", e.to_string(), &[]))?;
@@ -505,7 +760,7 @@ pub async fn build_sse_response(
         initial_sig,
         rx,
         shutdown_rx,
-        repos,
+        workspaces,
         filter_repo_id,
     );
     let sse = Sse::new(stream).keep_alive(KeepAlive::new().interval(keepalive).text("keepalive"));
@@ -525,14 +780,14 @@ fn make_sse_stream(
     initial_sig: Vec<(String, FrontierSignature)>,
     rx: broadcast::Receiver<FrontierNotification>,
     shutdown_rx: watch::Receiver<bool>,
-    repos: Vec<EnrolledRepository>,
+    workspaces: Arc<WorkspaceRegistry>,
     filter_repo_id: Option<String>,
 ) -> Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible>> + Send>> {
     struct InnerState {
         _permit: OwnedSemaphorePermit,
         rx: broadcast::Receiver<FrontierNotification>,
         shutdown_rx: watch::Receiver<bool>,
-        repos: Vec<EnrolledRepository>,
+        workspaces: Arc<WorkspaceRegistry>,
         filter_repo_id: Option<String>,
         last_sent: Vec<(String, FrontierSignature)>,
     }
@@ -564,7 +819,8 @@ fn make_sse_stream(
                     if !matches {
                         continue;
                     }
-                    let ev = scan_frontier(state.repos.clone(), state.filter_repo_id.clone()).await;
+                    let repos = state.workspaces.enrolled_repositories();
+                    let ev = scan_frontier(repos, state.filter_repo_id.clone()).await;
                     let sig = frontier_states_signature(&ev.repositories);
                     if sig == state.last_sent {
                         continue;
@@ -579,7 +835,8 @@ fn make_sse_stream(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let ev = scan_frontier(state.repos.clone(), state.filter_repo_id.clone()).await;
+                    let repos = state.workspaces.enrolled_repositories();
+                    let ev = scan_frontier(repos, state.filter_repo_id.clone()).await;
                     let sig = frontier_states_signature(&ev.repositories);
                     if sig == state.last_sent {
                         continue;
@@ -654,7 +911,7 @@ fn make_sse_stream(
                 _permit: permit,
                 rx,
                 shutdown_rx,
-                repos,
+                workspaces,
                 filter_repo_id,
                 last_sent: initial_sig,
             }),

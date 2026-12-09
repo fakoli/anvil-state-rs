@@ -1,4 +1,4 @@
-//! Complete Axum 0.8 router implementing all 43 frozen API v2 HTTP/SSE endpoints (`R022`, `T017.2`).
+//! Complete Axum 0.8 router implementing all 46 frozen API v2 HTTP/SSE endpoints (`R022`, `T004.1`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -16,18 +16,20 @@ use anvil_protocol::v2::{
     CatalogWorkflowV2, ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2,
     ConfirmTaskActionOutcomeV2, ConflictsResponseV2, ExecutionConfirmation, ExecutionOperation,
     ExecutionPreviewOperation, ExecutionPreviewRequest, ExecutionPreviewResponseV2,
-    ExecutionStatusResponseV2, GlobalSettingsResponseV2, HarnessBillingModeV2, HarnessCapabilityV2,
-    HarnessIdV2, HarnessesResponseV2, HostDiagnosticsResponseV2, HostDirectoryResponseV2,
+    ExecutionStatusResponseV2, FilesystemBrowseResponseV2, GlobalSettingsResponseV2,
+    HarnessBillingModeV2, HarnessCapabilityV2, HarnessIdV2, HarnessesResponseV2,
+    HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogLevelV2, HostLogSourceV2,
     HostWriteModeV2, HostWritePolicyV2, InboxResponseV2, LlmProviderNameV2, MachineIdentityV2,
     MergeCheckResponseV2, MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2,
     PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
     PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDocumentResponseV2,
     PrdReviseRequestV2, PreviewResolutionV2, PreviewResponseV2, RemoteHostSummaryV2,
-    ReviewTasksConfirmRequestV2, ReviewTasksOutcomeV2, ReviewTasksPreviewRequestV2,
-    ScoreConfirmRequestV2, ScoreJobListResponseV2, ScoreJobStatusV2, ScorePreviewRequestV2,
-    SettingsConfirmRequestV2, SettingsPreviewResponseV2, SettingsUpdateOutcomeV2,
-    SettingsUpdatePreviewRequestV2, TaskActionKind, TaskActionPreviewRequestV2,
-    TaskInspectionResponseV2, TaskReviseRequestV2,
+    RepositoryCloseResponseV2, RepositoryOpenActionV2, RepositoryOpenRequestV2,
+    RepositoryOpenResponseV2, ReviewTasksConfirmRequestV2, ReviewTasksOutcomeV2,
+    ReviewTasksPreviewRequestV2, ScoreConfirmRequestV2, ScoreJobListResponseV2, ScoreJobStatusV2,
+    ScorePreviewRequestV2, SettingsConfirmRequestV2, SettingsPreviewResponseV2,
+    SettingsUpdateOutcomeV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
+    TaskActionPreviewRequestV2, TaskInspectionResponseV2, TaskReviseRequestV2,
 };
 use anvil_store::{TaskView, analyze_bundle_graph};
 use axum::body::Bytes;
@@ -53,23 +55,25 @@ use crate::settings::{
 };
 use crate::snapshot::{
     build_bundles, build_conflicts, build_inbox, build_merge_check, build_prd_document,
-    build_repository_snapshot_json_bytes, build_task_inspection, compute_selection_digest,
-    compute_snapshot_digest_in_conn, compute_task_version, extract_prd_decisions, normalize_prd_id,
-    read_managed_prd_markdown, repository_summary, resolve_stored_task_id_in_conn,
-    starter_prd_markdown, task_id_matches, validate_bundle_id, validate_entity_id, validate_job_id,
-    validate_repo_id, validate_sha256_hex, validate_task_id_param,
+    build_repository_snapshot_json_bytes_with_source, build_task_inspection,
+    compute_selection_digest, compute_snapshot_digest_in_conn, compute_task_version,
+    extract_prd_decisions, normalize_prd_id, read_managed_prd_markdown,
+    resolve_stored_task_id_in_conn, starter_prd_markdown, task_id_matches, validate_bundle_id,
+    validate_entity_id, validate_job_id, validate_repo_id, validate_sha256_hex,
+    validate_task_id_param,
 };
 use crate::sse::{FrontierWatcher, build_sse_response};
+use crate::workspaces::{ManagedRepository, WorkspaceRegistry};
 use crate::writer::{
     WriteActorHandle, WriteCommand, prepare_validated_plan_tasks, validate_bundle_create_policy,
 };
 use crate::{EnrolledRepository, FrontierNotification};
 
-/// Shared application state held inside `Arc<AppState>` across all 43 Axum handlers.
+/// Shared application state held inside `Arc<AppState>` across all 46 Axum handlers.
 #[derive(Debug)]
 pub struct AppState {
     pub machine: MachineIdentityV2,
-    pub repositories: Vec<EnrolledRepository>,
+    pub workspaces: Arc<WorkspaceRegistry>,
     pub remote_hosts: Vec<RemoteHostSummaryV2>,
     pub actor: Option<ActorId>,
     pub settings_path: std::path::PathBuf,
@@ -79,7 +83,7 @@ pub struct AppState {
     pub previews: Arc<PreviewStore>,
     pub read_pool: Arc<ReadOnlyPool>,
     pub writer: WriteActorHandle,
-    pub _watcher: Arc<FrontierWatcher>,
+    pub watcher: Arc<FrontierWatcher>,
     pub frontier_tx: broadcast::Sender<FrontierNotification>,
     pub shutdown_tx: watch::Sender<bool>,
     pub sse_permits: Arc<Semaphore>,
@@ -88,20 +92,18 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn lookup_repo(&self, raw_id: &str) -> Result<&EnrolledRepository, ApiError> {
-        let valid_id = validate_repo_id(raw_id)?;
-        self.repositories
-            .iter()
-            .find(|r| r.id == valid_id)
-            .ok_or_else(|| {
-                ApiError::not_found("repository_not_found", "Repository is not enrolled.")
-            })
+    fn lookup_managed_repo(&self, raw_id: &str) -> Result<ManagedRepository, ApiError> {
+        self.workspaces.lookup_managed(raw_id)
+    }
+
+    fn lookup_repo(&self, raw_id: &str) -> Result<EnrolledRepository, ApiError> {
+        Ok(self.workspaces.lookup_managed(raw_id)?.repo)
     }
 
     fn lookup_writable_repo(
         &self,
         raw_id: &str,
-    ) -> Result<(&EnrolledRepository, ActorId), ApiError> {
+    ) -> Result<(EnrolledRepository, ActorId), ApiError> {
         let repo = self.lookup_repo(raw_id)?;
         if !self.security.allow_writes() {
             return Err(ApiError::forbidden(
@@ -173,14 +175,70 @@ fn reject_any_query(uri: &Uri) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn parse_allowed_query(uri: &Uri, allowed: &[&str]) -> Result<HashMap<String, String>, ApiError> {
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_query_value(raw: &str) -> Result<String, ApiError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(ApiError::bad_request(
+                        "invalid_request",
+                        "Malformed percent-encoding in query parameter.",
+                    ));
+                }
+                let Some(hi) = hex_nibble(bytes[i + 1]) else {
+                    return Err(ApiError::bad_request(
+                        "invalid_request",
+                        "Malformed percent-encoding in query parameter.",
+                    ));
+                };
+                let Some(lo) = hex_nibble(bytes[i + 2]) else {
+                    return Err(ApiError::bad_request(
+                        "invalid_request",
+                        "Malformed percent-encoding in query parameter.",
+                    ));
+                };
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| {
+        ApiError::bad_request("invalid_request", "Query parameter is not valid UTF-8.")
+    })
+}
+
+fn parse_allowed_query_with_limit(
+    uri: &Uri,
+    allowed: &[&str],
+    max_raw_len: usize,
+) -> Result<HashMap<String, String>, ApiError> {
     let Some(query) = uri.query() else {
         return Ok(HashMap::new());
     };
     if query.is_empty() {
         return Ok(HashMap::new());
     }
-    if query.len() > 1024 {
+    if query.len() > max_raw_len {
         return Err(ApiError::bad_request(
             "invalid_request",
             "Query string exceeds length limit.",
@@ -201,24 +259,34 @@ fn parse_allowed_query(uri: &Uri, allowed: &[&str]) -> Result<HashMap<String, St
                 "Unexpected or duplicate query parameter.",
             ));
         }
-        map.insert(k.to_owned(), v.to_owned());
+        map.insert(k.to_owned(), percent_decode_query_value(v)?);
     }
     Ok(map)
 }
 
-/// Build the complete Axum router mounting all **43** frozen API v2 routes.
+fn parse_allowed_query(uri: &Uri, allowed: &[&str]) -> Result<HashMap<String, String>, ApiError> {
+    parse_allowed_query_with_limit(uri, allowed, 1024)
+}
+
+/// Build the complete Axum router mounting all **46** frozen API v2 routes.
 pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
     let security = Arc::clone(&state.security);
     let max_body = state.max_body_bytes;
 
     Router::new()
-        // 1-6: Global & SSE endpoints
+        // 1-9: Global, SSE, and dynamic workspace lifecycle endpoints
         .route("/api/v2/catalog", get(get_catalog))
         .route("/api/v2/events", get(stream_events))
+        .route("/api/v2/filesystem/browse", get(browse_filesystem))
         .route("/api/v2/harnesses", get(list_harnesses))
         .route("/api/v2/host", get(get_host_diagnostics))
         .route("/api/v2/hosts", get(list_hosts))
         .route("/api/v2/inbox", get(get_inbox))
+        .route("/api/v2/repositories/open", post(open_repository))
+        .route(
+            "/api/v2/repositories/{repository_id}/close",
+            post(close_repository),
+        )
         // 7-13: Repository bundles
         .route(
             "/api/v2/repositories/{repository_id}/bundles",
@@ -390,9 +458,10 @@ async fn get_catalog(
     reject_any_query(&uri)?;
     let allow_writes = state.security.allow_writes();
     let repositories = state
-        .repositories
-        .iter()
-        .map(|r| repository_summary(r, allow_writes))
+        .workspaces
+        .managed_repositories()
+        .into_iter()
+        .map(|m| m.to_summary(allow_writes))
         .collect();
     Ok(Json(CatalogResponseV2 {
         api_version: API_V2_VERSION.to_owned(),
@@ -415,6 +484,128 @@ async fn get_catalog(
     }))
 }
 
+async fn browse_filesystem(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+) -> Result<Json<FilesystemBrowseResponseV2>, ApiError> {
+    if !state.security.allow_writes() {
+        return Err(ApiError::forbidden(
+            "writes_disabled",
+            "Directory browsing requires a writable controller session (--allow-writes).",
+        ));
+    }
+    let params = parse_allowed_query_with_limit(&uri, &["path"], 6_144)?;
+    let raw_path = params.get("path").cloned();
+    let workspaces = Arc::clone(&state.workspaces);
+    let resp =
+        tokio::task::spawn_blocking(move || workspaces.browse_filesystem(raw_path.as_deref()))
+            .await
+            .map_err(|e| ApiError::bad_gateway("browse_worker_failed", e.to_string(), &[]))??;
+    Ok(Json(resp))
+}
+
+async fn open_repository(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+    StrictJson(req): StrictJson<RepositoryOpenRequestV2>,
+) -> Result<Json<RepositoryOpenResponseV2>, ApiError> {
+    reject_any_query(&uri)?;
+    let actor = state.require_write_actor()?;
+    let workspaces = Arc::clone(&state.workspaces);
+    let root = req.root;
+    let label = req.label;
+    let (managed, action) =
+        tokio::task::spawn_blocking(move || workspaces.open_workspace(&root, label.as_deref()))
+            .await
+            .map_err(|e| ApiError::bad_gateway("workspace_worker_failed", e.to_string(), &[]))??;
+
+    if action == RepositoryOpenActionV2::Opened {
+        state.watcher.reload_workspaces();
+        let _ = state.frontier_tx.send(FrontierNotification {
+            repository_id: None,
+            reason: "workspace_opened".to_owned(),
+        });
+        state.host_logs.record(
+            HostLogSourceV2::Controller,
+            HostLogLevelV2::Info,
+            "workspace.opened",
+            Some(managed.repo.id.clone()),
+            Some(managed.repo.label.clone()),
+            Some(actor.to_string()),
+            None,
+            "Opened workspace from web UI.",
+        );
+    }
+
+    Ok(Json(RepositoryOpenResponseV2 {
+        api_version: API_V2_VERSION.to_owned(),
+        action,
+        repository: managed.to_summary(state.security.allow_writes()),
+    }))
+}
+
+async fn close_repository(
+    State(state): State<Arc<AppState>>,
+    AxumPath(repository_id): AxumPath<String>,
+    uri: Uri,
+    body: Bytes,
+) -> Result<Json<RepositoryCloseResponseV2>, ApiError> {
+    reject_any_query(&uri)?;
+    let actor = state.require_write_actor()?;
+    let valid_id = validate_repo_id(&repository_id)?.to_owned();
+
+    // Accept empty body or `{}`; reject unexpected payload fields fail-closed.
+    if !body.is_empty() {
+        let trimmed = std::str::from_utf8(&body)
+            .map_err(|_| ApiError::bad_request("invalid_request", "Body must be valid UTF-8."))?
+            .trim();
+        if !trimmed.is_empty() {
+            let parsed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(trimmed)
+                .map_err(|_| {
+                    ApiError::bad_request(
+                        "invalid_request",
+                        "Repository close endpoint accepts only an empty JSON object.",
+                    )
+                })?;
+            if !parsed.is_empty() {
+                return Err(ApiError::bad_request(
+                    "invalid_request",
+                    "Repository close endpoint does not accept payload fields.",
+                ));
+            }
+        }
+    }
+
+    let workspaces = Arc::clone(&state.workspaces);
+    let close_id = valid_id.clone();
+    let removed = tokio::task::spawn_blocking(move || workspaces.close_workspace(&close_id))
+        .await
+        .map_err(|e| ApiError::bad_gateway("workspace_worker_failed", e.to_string(), &[]))??;
+
+    state.read_pool.evict_repo(&valid_id);
+    state.watcher.reload_workspaces();
+    let _ = state.frontier_tx.send(FrontierNotification {
+        repository_id: None,
+        reason: "workspace_closed".to_owned(),
+    });
+    state.host_logs.record(
+        HostLogSourceV2::Controller,
+        HostLogLevelV2::Info,
+        "workspace.closed",
+        Some(removed.repo.id.clone()),
+        Some(removed.repo.label.clone()),
+        Some(actor.to_string()),
+        None,
+        "Closed workspace catalog entry; canonical state preserved on disk.",
+    );
+
+    Ok(Json(RepositoryCloseResponseV2 {
+        api_version: API_V2_VERSION.to_owned(),
+        action: "closed".to_owned(),
+        repository_id: valid_id,
+    }))
+}
+
 async fn list_hosts(
     State(state): State<Arc<AppState>>,
     uri: Uri,
@@ -434,12 +625,12 @@ async fn get_host_diagnostics(
 ) -> Result<Json<HostDiagnosticsResponseV2>, ApiError> {
     reject_any_query(&uri)?;
     let allow_writes = state.security.allow_writes();
-    let writable_count = state
-        .repositories
+    let repos = state.workspaces.enrolled_repositories();
+    let writable_count = repos
         .iter()
         .filter(|r| allow_writes && r.native_writer)
         .count();
-    let read_only_count = state.repositories.len().saturating_sub(writable_count);
+    let read_only_count = repos.len().saturating_sub(writable_count);
     let (logs, logs_truncated) = state.host_logs.snapshot();
 
     Ok(Json(HostDiagnosticsResponseV2 {
@@ -449,7 +640,7 @@ async fn get_host_diagnostics(
         host_label: state.machine.label.clone(),
         anvil_version: env!("CARGO_PKG_VERSION").to_owned(),
         schema_version: u64::from(anvil_store::SCHEMA_VERSION),
-        enrolled_repositories: u64::try_from(state.repositories.len()).unwrap_or(u64::MAX),
+        enrolled_repositories: u64::try_from(repos.len()).unwrap_or(u64::MAX),
         write_policy: HostWritePolicyV2 {
             allow_writes,
             actor: if allow_writes {
@@ -595,7 +786,8 @@ async fn get_inbox(
     reject_any_query(&uri)?;
     let allow_writes = state.security.allow_writes();
     let actor = state.actor.as_ref().map(ToString::to_string);
-    let inbox = build_inbox(&state.read_pool, &state.repositories, allow_writes, actor).await;
+    let repos = state.workspaces.enrolled_repositories();
+    let inbox = build_inbox(&state.read_pool, &repos, allow_writes, actor).await;
     Ok(Json(inbox))
 }
 
@@ -604,7 +796,7 @@ async fn stream_events(State(state): State<Arc<AppState>>, uri: Uri) -> Result<R
     let filter_repo_id = match params.get("repository_id") {
         Some(raw) => {
             let repo = state.lookup_repo(raw)?;
-            Some(repo.id.clone())
+            Some(repo.id)
         }
         None => None,
     };
@@ -621,7 +813,7 @@ async fn stream_events(State(state): State<Arc<AppState>>, uri: Uri) -> Result<R
         permit,
         &state.frontier_tx,
         state.shutdown_tx.subscribe(),
-        state.repositories.clone(),
+        Arc::clone(&state.workspaces),
         filter_repo_id,
         state.sse_keepalive_interval,
     )
@@ -638,10 +830,11 @@ async fn get_repository_snapshot(
     uri: Uri,
 ) -> Result<Response, ApiError> {
     reject_any_query(&uri)?;
-    let repo = state.lookup_repo(&repository_id)?;
-    let bytes = build_repository_snapshot_json_bytes(
+    let managed = state.lookup_managed_repo(&repository_id)?;
+    let bytes = build_repository_snapshot_json_bytes_with_source(
         &state.read_pool,
-        repo,
+        &managed.repo,
+        managed.source,
         &state.machine,
         state.security.allow_writes(),
         state.actor.as_ref().map(ToString::to_string),
@@ -667,7 +860,7 @@ async fn get_task_inspection(
     let repo = state.lookup_repo(&repository_id)?;
     let resp = build_task_inspection(
         &state.read_pool,
-        repo,
+        &repo,
         &prd_id,
         &task_id,
         state.security.allow_writes(),
@@ -684,7 +877,7 @@ async fn get_task_merge_check(
 ) -> Result<Json<MergeCheckResponseV2>, ApiError> {
     reject_any_query(&uri)?;
     let repo = state.lookup_repo(&repository_id)?;
-    let resp = build_merge_check(&state.read_pool, repo, &prd_id, &task_id).await?;
+    let resp = build_merge_check(&state.read_pool, &repo, &prd_id, &task_id).await?;
     Ok(Json(resp))
 }
 
@@ -697,7 +890,7 @@ async fn list_conflicts(
     let repo = state.lookup_repo(&repository_id)?;
     let resp = build_conflicts(
         &state.read_pool,
-        repo,
+        &repo,
         params.get("prd_id").map(String::as_str),
     )
     .await?;
@@ -711,7 +904,7 @@ async fn get_prd_document(
 ) -> Result<Json<PrdDocumentResponseV2>, ApiError> {
     reject_any_query(&uri)?;
     let repo = state.lookup_repo(&repository_id)?;
-    let resp = build_prd_document(&state.read_pool, repo, &prd_id).await?;
+    let resp = build_prd_document(&state.read_pool, &repo, &prd_id).await?;
     Ok(Json(resp))
 }
 
@@ -724,7 +917,7 @@ async fn list_bundles(
     let repo = state.lookup_repo(&repository_id)?;
     let resp = build_bundles(
         &state.read_pool,
-        repo,
+        &repo,
         params.get("prd_id").map(String::as_str),
         params.get("after_bundle_id").map(String::as_str),
     )
@@ -1237,7 +1430,7 @@ async fn revise_task(
         .await?;
     let inspection = build_task_inspection(
         &state.read_pool,
-        repo,
+        &repo,
         &prd_id,
         &task_id,
         state.security.allow_writes(),

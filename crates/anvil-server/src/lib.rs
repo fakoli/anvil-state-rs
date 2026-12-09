@@ -10,6 +10,7 @@ pub mod security;
 pub mod settings;
 pub mod snapshot;
 pub mod sse;
+pub mod workspaces;
 pub mod writer;
 
 use std::collections::HashSet;
@@ -35,6 +36,11 @@ pub use sse::{
     DEFAULT_FRONTIER_RESCAN_MS, DEFAULT_WATCHER_DEBOUNCE_MS, FrontierWatcher,
     MAX_FRONTIER_RESCAN_MS, MAX_WATCHER_DEBOUNCE_MS, MIN_FRONTIER_RESCAN_MS,
     MIN_WATCHER_DEBOUNCE_MS,
+};
+pub use workspaces::{
+    CatalogRemoteHostEntry, CatalogWorkspaceEntry, MAX_MERGED_WORKSPACES, ManagedRepository,
+    SERVE_CATALOG_FILENAME, SERVE_CATALOG_SCHEMA_V1, SERVE_CATALOG_SCHEMA_V2, ServeCatalogFile,
+    WorkspaceRegistry,
 };
 use writer::WriteActorHandle;
 
@@ -161,6 +167,10 @@ pub struct ServerConfig {
     pub allowed_https_origins: Vec<String>,
     /// Global settings YAML file path read/written by `/api/v2/settings*`.
     pub settings_path: PathBuf,
+    /// Optional persistent clean-slate `~/.anvil/serve-catalog.json` v2 workspace catalog path.
+    pub catalog_path: Option<PathBuf>,
+    /// Optional explicit home directory override for deterministic `~` and `~/.anvil/workspaces` resolution.
+    pub home_dir: Option<PathBuf>,
     /// Maximum allowed HTTP request body size in bytes (`413` when exceeded).
     pub max_body_bytes: usize,
     /// Maximum concurrent `/api/v2/events` SSE streams (`503` when exceeded).
@@ -198,6 +208,8 @@ impl ServerConfig {
             actor: None,
             allowed_https_origins: Vec::new(),
             settings_path,
+            catalog_path: None,
+            home_dir: None,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_sse_connections: DEFAULT_MAX_SSE_CONNECTIONS,
             max_pending_previews: DEFAULT_MAX_PENDING_PREVIEWS,
@@ -271,6 +283,15 @@ impl ServerConfig {
                 "watcher_debounce must be between {MIN_WATCHER_DEBOUNCE_MS}ms and {MAX_WATCHER_DEBOUNCE_MS}ms"
             )));
         }
+        if self.repositories.len() > MAX_MERGED_WORKSPACES {
+            return Err(ServerError::InvalidConfig(format!(
+                "enrolled repositories cannot exceed {MAX_MERGED_WORKSPACES}"
+            )));
+        }
+        if let Some(ref catalog_path) = self.catalog_path {
+            settings::ensure_no_symlink_target(catalog_path)
+                .map_err(|e| ServerError::InvalidConfig(e.message))?;
+        }
         let mut seen_ids = HashSet::with_capacity(self.repositories.len());
         for repo in &self.repositories {
             validate_repo_id(&repo.id).map_err(|_| {
@@ -315,8 +336,13 @@ impl AnvilServer {
             Arc::clone(&host_logs),
             Arc::clone(&score_jobs),
         )?;
+        let workspaces = Arc::new(WorkspaceRegistry::new(
+            config.repositories,
+            config.catalog_path,
+            config.home_dir,
+        )?);
         let watcher = Arc::new(FrontierWatcher::spawn(
-            config.repositories.clone(),
+            Arc::clone(&workspaces),
             frontier_tx.clone(),
             Arc::clone(&host_logs),
             config.frontier_rescan_interval,
@@ -332,7 +358,7 @@ impl AnvilServer {
 
         let state = Arc::new(AppState {
             machine: config.machine,
-            repositories: config.repositories,
+            workspaces,
             remote_hosts: config.remote_hosts,
             actor: config.actor,
             settings_path: config.settings_path,
@@ -342,7 +368,7 @@ impl AnvilServer {
             previews,
             read_pool,
             writer,
-            _watcher: watcher,
+            watcher,
             frontier_tx,
             shutdown_tx,
             sse_permits,
@@ -356,7 +382,7 @@ impl AnvilServer {
         })
     }
 
-    /// Build the Axum [`Router`] serving all 43 API v2 endpoints.
+    /// Build the Axum [`Router`] serving all 46 API v2 endpoints.
     pub fn router(&self) -> Router {
         build_api_v2_router(Arc::clone(&self.state))
     }

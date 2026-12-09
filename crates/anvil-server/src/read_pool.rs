@@ -107,6 +107,24 @@ impl ReadOnlyPool {
         slot
     }
 
+    /// Evict cached read-only connections and pool slot for a closed repository.
+    pub fn evict_repo(&self, repo_id: &str) {
+        let removed = {
+            let mut map = self
+                .repos
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(repo_id)
+        };
+        if let Some(slot) = removed {
+            let mut conns = slot
+                .conns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            conns.clear();
+        }
+    }
+
     /// Execute a read-only bulk SQL query closure inside one consistent `BEGIN` WAL snapshot
     /// on a dedicated blocking thread, without ever acquiring `state.lock`.
     pub async fn with_read_tx<F, T>(
