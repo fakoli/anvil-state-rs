@@ -64,9 +64,12 @@ export function PrdEditor({
     if (!canEdit || !dirty || saving || !markdown.trim()) {
       return;
     }
+    const expectedRevision = staleAgainstRevision ?? prd.revision;
     const request: PrdReviseRequestV2 = {
-      expected_revision: prd.revision,
-      ...(prd.source_digest ? { expected_source_digest: prd.source_digest } : {}),
+      expected_revision: expectedRevision,
+      ...(staleAgainstRevision === null && prd.source_digest
+        ? { expected_source_digest: prd.source_digest }
+        : {}),
       markdown,
     };
     onSavePrd(
@@ -76,7 +79,7 @@ export function PrdEditor({
       },
       markdown,
     );
-  }, [canEdit, dirty, saving, markdown, prd, onSavePrd, markSavedRevision]);
+  }, [canEdit, dirty, saving, markdown, prd, staleAgainstRevision, onSavePrd, markSavedRevision]);
 
   useEffect(() => {
     onRegisterCasHandlers({

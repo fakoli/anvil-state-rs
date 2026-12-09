@@ -1796,10 +1796,28 @@ pub fn handle_submit(
         let diff_seed = format!("{task_id}:{claim_id}:diff:{}:{digest}", now.to_rfc3339_z());
         let diff_hash = sha256_hex(diff_seed.as_bytes());
         let diff_suffix = diff_hash.get(..12).unwrap_or("000000000000");
+        let (base_commit, head_commit) = GitRepo::discover(&ws.working_dir)
+            .ok()
+            .and_then(|repo| {
+                let head = repo.rev_parse_commit("HEAD").ok()?;
+                let base = repo
+                    .rev_parse_commit("main")
+                    .or_else(|_| repo.rev_parse_commit("master"))
+                    .ok()
+                    .filter(|default_sha| default_sha != &head)
+                    .and_then(|default_sha| {
+                        repo.merge_base(&default_sha, &head)
+                            .ok()
+                            .or(Some(default_sha))
+                    })
+                    .or_else(|| repo.rev_parse_commit("HEAD~1").ok());
+                Some((base, Some(head)))
+            })
+            .unwrap_or((None, None));
         diff_proofs.push(DiffProof {
             id: ProofId::new(format!("PRF-diff-{diff_suffix}"))?,
-            base_commit: None,
-            head_commit: None,
+            base_commit,
+            head_commit,
             files_changed: normalized_files.clone(),
             diff_sha256: digest,
             recorded_at: now,

@@ -3939,3 +3939,34 @@ async fn server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with
     assert_eq!(st_conf2, StatusCode::OK);
     assert!(outcome2.promoted_to_drafted.is_empty());
 }
+
+#[tokio::test]
+async fn server_tdd_read_pool_drains_ui_burst_without_spurious_503() {
+    let seeded = SeededRepo::new("BurstRepo", "burst-repo");
+    let settings_dir = TempDir::new().expect("settings dir");
+    let mut cfg = ServerConfig::loopback(settings_dir.path().join("settings.yaml"));
+    cfg.repositories = vec![seeded.enrolled.clone()];
+    cfg.read_pool_size = 2;
+    let server = AnvilServer::new(cfg).expect("server");
+    let router = server.router();
+
+    // 8 parallel GET requests against a 2-connection pool emulate a multi-panel browser SSE
+    // refresh burst (`inbox` + `snapshot` + `prd` + `conflicts` + `score-jobs`); bounded acquire
+    // wait must drain all 8 cleanly with HTTP 200 and zero spurious 503 storms.
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let r = router.clone();
+        let path = format!("/api/v2/repositories/{}/snapshot", seeded.enrolled.id);
+        handles.push(tokio::spawn(async move {
+            r.oneshot(get_req(&path)).await.expect("snapshot response")
+        }));
+    }
+    for handle in handles {
+        let resp = handle.await.expect("join burst request");
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "UI refresh burst should drain cleanly without spurious 503"
+        );
+    }
+}
