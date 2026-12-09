@@ -15,6 +15,7 @@ use anvil_core::{
     YamlLimits, load_config, redact_json_value, redact_text,
 };
 use anvil_git::GitError;
+use anvil_server::ServerError;
 use anvil_store::{
     ANVIL_STATE_DIRNAME, ClaimIdentity, ConflictHolderDiagnostics, EVENTS_LOG_FILENAME,
     MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME, Store, StoreError, canonicalize_repo_root,
@@ -99,6 +100,9 @@ pub enum CliError {
 
     #[error(transparent)]
     Git(#[from] GitError),
+
+    #[error(transparent)]
+    Server(#[from] ServerError),
 
     #[error("{message} (worktree rollback also failed: {rollback_error})")]
     ClaimRollbackFailed {
@@ -189,6 +193,12 @@ impl CliError {
             Self::Git(GitError::GitCommandFailed { .. }) => "git_command_failed",
             Self::Git(GitError::InvalidInput(_)) => "invalid_input",
             Self::Git(_) => "git_error",
+            Self::Server(ServerError::NonLoopbackBind(_) | ServerError::NonLoopbackHost(_)) => {
+                "non_loopback_bind"
+            }
+            Self::Server(ServerError::InvalidConfig(_)) => "invalid_server_config",
+            Self::Server(ServerError::Io(_)) => "server_io_error",
+            Self::Server(ServerError::Runtime(_)) => "server_runtime_error",
             Self::ClaimRollbackFailed { .. } => "claim_rollback_failed",
             Self::Core(_) => "core_error",
             Self::Canonical(_) => "canonical_json_error",
@@ -360,7 +370,7 @@ pub(crate) fn is_initialized_state_dir(dir: &Path) -> bool {
     dir.join(EVENTS_LOG_FILENAME).is_file() || dir.join(STATE_DB_FILENAME).is_file()
 }
 
-fn env_home_dir() -> Result<PathBuf, CliError> {
+pub(crate) fn env_home_dir() -> Result<PathBuf, CliError> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)

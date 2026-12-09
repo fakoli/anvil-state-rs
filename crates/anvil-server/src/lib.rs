@@ -38,6 +38,10 @@ pub use sse::{
 };
 use writer::WriteActorHandle;
 
+/// Default strict IPv4 loopback bind host (`127.0.0.1`, never `localhost`).
+pub const DEFAULT_LOOPBACK_HOST: &str = "127.0.0.1";
+/// Default loopback TCP port for `anvil-rs serve` / `anvil-rs web`.
+pub const DEFAULT_LOOPBACK_PORT: u16 = 8741;
 /// Default maximum HTTP request body size (`1 MiB`).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1_048_576;
 /// Default maximum concurrent SSE connections.
@@ -58,6 +62,26 @@ pub const DEFAULT_SSE_KEEPALIVE_SECS: u64 = 15;
 pub const MIN_SSE_KEEPALIVE_SECS: u64 = 1;
 /// Maximum permitted SSE keepalive interval (`1` hour).
 pub const MAX_SSE_KEEPALIVE_SECS: u64 = 3_600;
+
+/// Strictly parse and validate a loopback bind host and port, permitting ONLY `127.0.0.1`.
+///
+/// Rejects `0.0.0.0`, `localhost`, IPv6 `::` / `::1`, non-`127.0.0.1` loopback variants
+/// (for example `127.0.0.2`), LAN addresses, empty strings, and control characters fail-closed.
+pub fn parse_loopback_bind_addr(host: &str, port: u16) -> Result<SocketAddr, ServerError> {
+    if host.chars().any(|c| c.is_control()) {
+        return Err(ServerError::NonLoopbackHost(anvil_core::redact_text(host)));
+    }
+    let trimmed = host.trim();
+    if trimmed == DEFAULT_LOOPBACK_HOST {
+        return Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Err(ServerError::NonLoopbackBind(SocketAddr::new(ip, port)));
+    }
+    Err(ServerError::NonLoopbackHost(anvil_core::redact_text(
+        trimmed,
+    )))
+}
 
 /// Notification broadcast when a repository's event frontier or score job changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,7 +210,8 @@ impl ServerConfig {
         }
     }
 
-    fn validate(&self) -> Result<(), ServerError> {
+    /// Validate bind address, write-actor, origin, timeout, pool, and repository-ID invariants.
+    pub fn validate(&self) -> Result<(), ServerError> {
         if self.bind_addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
             return Err(ServerError::NonLoopbackBind(self.bind_addr));
         }
@@ -194,6 +219,9 @@ impl ServerConfig {
             return Err(ServerError::InvalidConfig(
                 "actor is required when allow_writes is enabled".to_owned(),
             ));
+        }
+        for origin in &self.allowed_https_origins {
+            let _ = security::validate_https_origin(origin)?;
         }
         if self.max_body_bytes == 0 {
             return Err(ServerError::InvalidConfig(
@@ -426,5 +454,47 @@ impl BoundServer {
             })
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_loopback_bind_addr_accepts_only_ipv4_127_0_0_1() {
+        assert_eq!(
+            parse_loopback_bind_addr("127.0.0.1", 0).ok(),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        );
+        assert_eq!(
+            parse_loopback_bind_addr("  127.0.0.1  ", 8741).ok(),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 8741)))
+        );
+
+        for bad_ip in ["0.0.0.0", "127.0.0.2", "192.168.1.5", "::1", "::"] {
+            assert!(
+                matches!(
+                    parse_loopback_bind_addr(bad_ip, 8741),
+                    Err(ServerError::NonLoopbackBind(_))
+                ),
+                "expected NonLoopbackBind for {bad_ip:?}"
+            );
+        }
+        for bad_host in [
+            "localhost",
+            "example.test",
+            "",
+            "127.0.0.1\n",
+            "127.0.0.1\0",
+        ] {
+            assert!(
+                matches!(
+                    parse_loopback_bind_addr(bad_host, 8741),
+                    Err(ServerError::NonLoopbackHost(_))
+                ),
+                "expected NonLoopbackHost for {bad_host:?}"
+            );
+        }
     }
 }
