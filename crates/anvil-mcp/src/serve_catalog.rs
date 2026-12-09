@@ -1123,10 +1123,7 @@ mod tests {
         assert!(is_under_temp_roots(Path::new("/tmp/anvil-test"), &roots));
         assert!(is_under_temp_roots(Path::new("/var/tmp/repo"), &roots));
         assert!(!is_under_temp_roots(Path::new("/tmp_real/repo"), &roots));
-        assert!(!is_under_temp_roots(
-            Path::new("/data/workspaces/app"),
-            &roots
-        ));
+        assert!(!is_under_temp_roots(Path::new("/srv/projects/app"), &roots));
     }
 
     #[test]
@@ -1266,7 +1263,13 @@ mod tests {
 
         // 5. Existing `web_ui` entry is preserved untouched, and 65th auto-enroll hits capacity cap cleanly.
         let mut full_cat = loaded;
-        full_cat.repositories[1].source = CatalogWorkspaceSource::WebUi;
+        let id_b_target = repository_id_for_root(&repo_b);
+        full_cat
+            .repositories
+            .iter_mut()
+            .find(|r| r.id == id_b_target)
+            .expect("repo_b must exist in catalog")
+            .source = CatalogWorkspaceSource::WebUi;
         save_serve_catalog(&catalog_path, &full_cat).unwrap();
         let res_web = auto_enroll_prd_workspace(
             &repo_b,
@@ -1282,7 +1285,7 @@ mod tests {
             res_web,
             AutoEnrollOutcome::PreservedExisting {
                 catalog_path: catalog_path.clone(),
-                repository_id: repository_id_for_root(&repo_b),
+                repository_id: id_b_target,
                 source: CatalogWorkspaceSource::WebUi,
             }
         );
