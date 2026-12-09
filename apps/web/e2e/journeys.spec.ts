@@ -1,0 +1,854 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+import { expect, test } from "@playwright/test";
+import type { ConsoleMessage, Page, Response } from "@playwright/test";
+
+const SPEC_DIR = path.dirname(fileURLToPath(import.meta.url));
+const FIXTURE_SERVER_SCRIPT = path.join(SPEC_DIR, "fixture-server.mjs");
+
+interface FixtureMeta {
+  variant: string;
+  actor: string;
+  base_url: string;
+  port: number;
+  server_pid: number;
+  wrapper_pid: number;
+  tmp_root: string;
+  browse_root: string;
+  openable_repo_path: string | null;
+  catalog_path: string;
+  settings_path: string;
+  repositories: Array<{ id: string; label: string }>;
+  remote_hosts: Array<{ id: string; label: string; proxy_path: string }>;
+  alpha?: {
+    t1_claim_id: string;
+    t2_claim_id: string;
+  };
+}
+
+interface StrictGuards {
+  consoleErrors: string[];
+  pageErrors: string[];
+  apiErrors: string[];
+  allowExpected409: boolean;
+  observedExpected409: number;
+  assertClean: () => void;
+}
+
+function readPrimaryFixtureMeta(): FixtureMeta {
+  const metaFile = process.env.ANVIL_E2E_META_FILE;
+  if (!metaFile || !fs.existsSync(metaFile)) {
+    throw new Error(`Expected ANVIL_E2E_META_FILE to exist, got: ${String(metaFile)}`);
+  }
+  return JSON.parse(fs.readFileSync(metaFile, "utf8")) as FixtureMeta;
+}
+
+function attachStrictGuards(page: Page): StrictGuards {
+  const guards: StrictGuards = {
+    consoleErrors: [],
+    pageErrors: [],
+    apiErrors: [],
+    allowExpected409: false,
+    observedExpected409: 0,
+    assertClean() {
+      expect(guards.pageErrors, "Uncaught page errors").toEqual([]);
+      expect(guards.apiErrors, "Unexpected 4xx/5xx API responses").toEqual([]);
+      expect(guards.consoleErrors, "Browser console errors").toEqual([]);
+    },
+  };
+
+  page.on("console", (msg: ConsoleMessage) => {
+    if (msg.type() !== "error") return;
+    const text = msg.text();
+    if (guards.allowExpected409 && text.includes("status of 409")) {
+      return;
+    }
+    guards.consoleErrors.push(text);
+  });
+
+  page.on("pageerror", (err: Error) => {
+    guards.pageErrors.push(err.stack || err.message || String(err));
+  });
+
+  page.on("response", (res: Response) => {
+    const status = res.status();
+    if (status < 400) return;
+    const url = res.url();
+    if (guards.allowExpected409 && status === 409 && url.includes("/prds/") && url.includes("/revise")) {
+      guards.observedExpected409 += 1;
+      return;
+    }
+    guards.apiErrors.push(`${status} ${res.request().method()} ${url}`);
+  });
+
+  return guards;
+}
+
+async function waitForConnectedWorkbench(page: Page, url = "/") {
+  await page.goto(url);
+  await expect(page.getByLabel("Primary navigation")).toBeVisible();
+  await expect(page.getByText("Frontier: connected", { exact: true })).toBeVisible({
+    timeout: 15_000,
+  });
+}
+
+async function selectRepository(page: Page, label: string) {
+  const selector = page.locator("#repo-selector");
+  await expect(selector).toBeVisible();
+  await selector.selectOption({ label });
+}
+
+async function confirmActionModal(page: Page, options?: { reason?: string }) {
+  const dialog = page.locator('[role="dialog"]').last();
+  await expect(dialog).toBeVisible();
+  if (options?.reason) {
+    const reasonField = dialog.locator("textarea, input[type='text']").first();
+    await expect(reasonField).toBeVisible();
+    await reasonField.fill(options.reason);
+  }
+  await dialog.getByRole("button", { name: /^Confirm$/ }).click();
+  await expect(dialog).toBeHidden({ timeout: 15_000 });
+}
+
+interface SpawnedFixture {
+  meta: FixtureMeta;
+  stop: () => Promise<void>;
+}
+
+async function spawnFixtureServer(extraArgs: string[]): Promise<SpawnedFixture> {
+  const child = spawn(process.execPath, [FIXTURE_SERVER_SCRIPT, ...extraArgs], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString("utf8");
+  });
+
+  const rl = readline.createInterface({ input: child.stdout });
+  const meta = await new Promise<FixtureMeta>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      rl.close();
+      reject(new Error(`Timed out waiting for fixture-server (${extraArgs.join(" ")}). stderr:\n${stderr}`));
+    }, 30_000);
+
+    child.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      rl.close();
+      reject(
+        new Error(
+          `fixture-server exited prematurely (code=${code}, signal=${signal}). stderr:\n${stderr}`,
+        ),
+      );
+    });
+
+    rl.on("line", (line) => {
+      if (line.startsWith("ANVIL_E2E_READY ")) {
+        clearTimeout(timer);
+        rl.close();
+        resolve(JSON.parse(line.slice("ANVIL_E2E_READY ".length)) as FixtureMeta);
+      }
+    });
+  });
+
+  let stopped = false;
+  const stop = async () => {
+    if (stopped) return;
+    stopped = true;
+    if (child.exitCode === null && child.signalCode === null) {
+      const waitExit = new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+      });
+      child.kill("SIGTERM");
+      const killTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      }, 5_000);
+      await waitExit;
+      clearTimeout(killTimer);
+    }
+  };
+
+  return { meta, stop };
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J12)", () => {
+  test("J01: List + Task Cockpit (SSE connected, repo switch, rail bounds, Task Word Processor v2, Execution Capabilities)", async ({
+    page,
+  }) => {
+    const guards = attachStrictGuards(page);
+    await waitForConnectedWorkbench(page);
+
+    // Zero horizontal clipping in the navigation rail.
+    const railOverflow = await page.getByLabel("Primary navigation").evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }));
+    expect(railOverflow.scrollWidth).toBeLessThanOrEqual(railOverflow.clientWidth + 1);
+
+    // Switch between Beta Service and Alpha App.
+    await selectRepository(page, "Beta Service");
+    await expect(page.getByText("Implement health check handler")).toBeVisible();
+    await selectRepository(page, "Alpha App");
+    await expect(page.getByText("Implement subtract helper")).toBeVisible();
+
+    // T001 (needs_review) is locked read-only in the inline Task Word Processor.
+    await page.getByText("Implement subtract helper").first().click();
+    await expect(page.getByRole("tablist", { name: "Task inspection tabs" })).toBeVisible();
+    await expect(page.getByText(/read-only|locked/i).first()).toBeVisible();
+
+    // T004 (ready) is editable -> inspect execution capabilities (Preview -> Confirm) and Preview Run (Cancel).
+    await page.getByText("Add configuration schema validation").first().click();
+    const agenticStrip = page.getByLabel("Agentic Execution Strip");
+    await expect(agenticStrip).toBeVisible();
+    await agenticStrip.getByRole("button", { name: "Inspect Capabilities" }).click();
+    await confirmActionModal(page);
+    await expect(agenticStrip.getByText(/Capabilities:/i)).toBeVisible({ timeout: 15_000 });
+
+    // Edit T004 title and save v2 revision directly via CAS, then verify persistence across reload.
+    const titleInput = page.getByRole("textbox", { name: "Title", exact: true });
+    await expect(titleInput).toBeVisible();
+    await titleInput.fill("Add strict configuration schema validation");
+    await page.getByRole("button", { name: /Save New Version \(v2\)/ }).click();
+    await expect(page.getByText("default:T004")).toBeVisible();
+    await expect(page.getByRole("button", { name: /Save New Version \(v3\)/ })).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByText("Add strict configuration schema validation").first()).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByText("Frontier: connected", { exact: true })).toBeVisible();
+    await selectRepository(page, "Alpha App");
+    await expect(page.getByText("Add strict configuration schema validation").first()).toBeVisible();
+
+    guards.assertClean();
+  });
+
+  test("J02: 6-column Kanban + Expand Board + Escape + confirmed Board Move (no optimistic move)", async ({
+    page,
+  }) => {
+    const guards = attachStrictGuards(page);
+    await waitForConnectedWorkbench(page);
+    await selectRepository(page, "Alpha App");
+
+    // Switch to Board (Columns) view.
+    await page.getByRole("tab", { name: /Board|Columns/i }).click();
+    const board = page.getByRole("region", { name: "Kanban columns" });
+    await expect(board).toBeVisible();
+
+    // Verify all 6 Kanban columns render with >= 200px width and zero horizontal card overflow.
+    const columnLabels = [
+      "Backlog",
+      "Ready",
+      "In Progress",
+      "Needs Review",
+      "Blocked",
+      "Done / Closed",
+    ];
+    for (const label of columnLabels) {
+      const col = board.locator(`[aria-label="${label} column"]`);
+      await expect(col).toBeVisible();
+      const box = await col.boundingBox();
+      expect(box, `Column ${label} bounding box`).not.toBeNull();
+      expect(box!.width).toBeGreaterThanOrEqual(200);
+    }
+
+    // Expand Board -> verify collapse toggle -> press Escape to collapse.
+    await page.getByRole("button", { name: "Expand Board" }).click();
+    await expect(page.getByRole("button", { name: "Collapse Board" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("button", { name: "Expand Board" })).toBeVisible();
+
+    // Move T003 from Ready -> Blocked via dropdown: verify NO optimistic move before Confirm.
+    const readyCol = board.locator('[aria-label="Ready column"]');
+    const blockedCol = board.locator('[aria-label="Blocked column"]');
+    await expect(readyCol.getByText("Wire telemetry exporter")).toBeVisible();
+
+    const moveSelect = readyCol.locator('select[aria-label="Move T003"]');
+    await expect(moveSelect).toBeVisible();
+    await moveSelect.selectOption({ label: "Mark blocked" });
+
+    // Dialog open -> T003 must STILL be in Ready column before confirming (no optimistic move).
+    const dialog = page.locator('[role="dialog"]').last();
+    await expect(dialog).toBeVisible();
+    await expect(readyCol.getByText("Wire telemetry exporter")).toBeVisible();
+
+    const reasonField = dialog.locator("textarea, input[type='text']").first();
+    if (await reasonField.isVisible()) {
+      await reasonField.fill("Waiting for T001 review completion");
+    }
+    await dialog.getByRole("button", { name: /^Confirm$/ }).click();
+    await expect(dialog).toBeHidden({ timeout: 15_000 });
+
+    // After confirm, T003 resides in Blocked column.
+    await expect(blockedCol.getByText("Wire telemetry exporter")).toBeVisible({ timeout: 15_000 });
+
+    guards.assertClean();
+  });
+
+  test("J03: Dependencies DAG multi-layer rendering (T003 -> T001) & node selection", async ({
+    page,
+  }) => {
+    const guards = attachStrictGuards(page);
+    await waitForConnectedWorkbench(page);
+    await selectRepository(page, "Alpha App");
+
+    await page.getByRole("tab", { name: /Dependencies|Graph/i }).click();
+    const dagRegion = page.getByRole("region", { name: "Task dependency graph" });
+    await expect(dagRegion).toBeVisible();
+
+    // Verify SVG renders nodes and at least one dependency edge path.
+    const edgeCount = await dagRegion.locator("svg path").count();
+    expect(edgeCount).toBeGreaterThanOrEqual(1);
+
+    // Click T003 node and confirm inspector opens T003.
+    const t3Node = dagRegion.getByText("T003").first();
+    await expect(t3Node).toBeVisible();
+    await t3Node.click();
+    await expect(page.getByRole("tablist", { name: "Task inspection tabs" })).toBeVisible();
+    await expect(page.getByText("Wire telemetry exporter").first()).toBeVisible();
+
+    guards.assertClean();
+  });
+
+  test("J04: Edit PRD markdown + CAS 409 conflict recovery + Decision Resolution (OQ001) + Create PRD", async ({
+    page,
+    baseURL,
+  }) => {
+    const guards = attachStrictGuards(page);
+    await waitForConnectedWorkbench(page);
+    await selectRepository(page, "Alpha App");
+
+    // Open Edit PRD for default PRD and create a dirty local draft pinned to v1.
+    await page.getByRole("button", { name: "Edit PRD" }).click();
+    const prdTextarea = page.getByLabel("PRD markdown document");
+    await expect(prdTextarea).toBeVisible();
+    const originalMarkdown = await prdTextarea.inputValue();
+    await prdTextarea.fill(`${originalMarkdown.trimEnd()}\n\n<!-- Browser stale edit -->\n`);
+
+    // Simulate a concurrent external edit via API v2 so the dirty browser draft is now stale against v2.
+    const catalogRes = await page.request.get("/api/v2/catalog");
+    expect(catalogRes.status()).toBe(200);
+    const catalogJson = (await catalogRes.json()) as {
+      csrf_token?: string;
+      repositories: Array<{ id: string; label: string }>;
+    };
+    const alphaRepo = catalogJson.repositories.find((r) => r.label === "Alpha App");
+    expect(alphaRepo).toBeDefined();
+    expect(catalogJson.csrf_token).toBeTruthy();
+
+    const prdRes = await page.request.get(
+      `/api/v2/repositories/${alphaRepo!.id}/prds/default`,
+    );
+    expect(prdRes.status()).toBe(200);
+    const prdDoc = (await prdRes.json()) as {
+      revision: number;
+      source_digest?: string;
+      markdown: string;
+    };
+    const bumpedMarkdown = `${prdDoc.markdown.trimEnd()}\n\n<!-- Concurrent CAS edit -->\n`;
+
+    const reviseRes = await page.request.post(
+      `/api/v2/repositories/${alphaRepo!.id}/prds/default/revise`,
+      {
+        headers: {
+          "Content-Type": "application/json",
+          "X-Anvil-CSRF": catalogJson.csrf_token!,
+          Origin: baseURL!,
+        },
+        data: {
+          expected_revision: prdDoc.revision,
+          ...(prdDoc.source_digest ? { expected_source_digest: prdDoc.source_digest } : {}),
+          markdown: bumpedMarkdown,
+        },
+      },
+    );
+    expect(reviseRes.status()).toBe(200);
+
+    // Attempt to save stale local draft -> triggers real 409 CAS conflict modal!
+    guards.allowExpected409 = true;
+    await page.getByRole("button", { name: /Save New Version/ }).click();
+    await expect(page.getByRole("button", { name: "Reload Latest Server Version" })).toBeVisible({
+      timeout: 15_000,
+    });
+    guards.allowExpected409 = false;
+    expect(guards.observedExpected409).toBeGreaterThanOrEqual(1);
+
+    // Recover cleanly via "Reload Latest Server Version" -> "Discard Draft & Use Server", then save v3 cleanly.
+    await page.getByRole("button", { name: "Reload Latest Server Version" }).click();
+    await expect(page.getByRole("button", { name: "Discard Draft & Use Server" })).toBeVisible({
+      timeout: 15_000,
+    });
+    await page.getByRole("button", { name: "Discard Draft & Use Server" }).click();
+    await expect(prdTextarea).toHaveValue(/Concurrent CAS edit/);
+    const reloadedMarkdown = await prdTextarea.inputValue();
+    await prdTextarea.fill(
+      `${reloadedMarkdown.trimEnd()}\n\n<!-- Post-CAS browser edit verified -->\n`,
+    );
+    await page.getByRole("button", { name: /Save New Version/ }).click();
+    await expect(page.getByRole("button", { name: /Save New Version \(v4\)/ })).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(prdTextarea).toHaveValue(/Post-CAS browser edit verified/);
+
+    // Re-approve default PRD after material edit (draft -> reviewed -> approved) so downstream Bundle/Plan workflows succeed.
+    const markReviewedBtn = page.getByRole("button", { name: "Mark Reviewed" });
+    if (await markReviewedBtn.isVisible()) {
+      await markReviewedBtn.click();
+      await confirmActionModal(page);
+    }
+    const approvePrdBtn = page.getByRole("button", { name: "Approve PRD" });
+    await expect(approvePrdBtn).toBeVisible({ timeout: 15_000 });
+    await approvePrdBtn.click();
+    await confirmActionModal(page);
+    await expect(approvePrdBtn).toBeHidden({ timeout: 15_000 });
+
+    // Switch to mobile-companion PRD and resolve OQ001.
+    const prdSelect = page.locator("#prd-selector, select[aria-label*='PRD']").first();
+    await expect(prdSelect).toBeVisible();
+    await prdSelect.selectOption({ value: "mobile-companion" });
+    await page.getByRole("button", { name: "Edit PRD" }).click();
+
+    const decisionsSection = page.getByLabel("Unresolved PRD Decisions");
+    await expect(decisionsSection).toBeVisible();
+    const resInput = decisionsSection.getByLabel("Resolution for OQ001");
+    await expect(resInput).toBeVisible();
+    await resInput.fill("Use embedded SQLite WAL queue for offline mobile sync");
+    await decisionsSection.getByRole("button", { name: "Resolve" }).click();
+    await confirmActionModal(page);
+    await expect(decisionsSection.getByLabel("Resolution for OQ001")).toHaveCount(0);
+
+    // Create a new PRD via modal.
+    await page.getByRole("button", { name: "Create PRD" }).click();
+    const createDialog = page.getByRole("dialog", { name: "Create New PRD" });
+    await expect(createDialog).toBeVisible();
+    await createDialog.locator("input").nth(0).fill("qa-smoke");
+    await createDialog.locator("input").nth(1).fill("QA Smoke Verification PRD");
+    await createDialog.getByRole("button", { name: "Preview Create PRD" }).click();
+    await confirmActionModal(page);
+    await expect(prdSelect.locator('option[value="qa-smoke"]')).toHaveCount(1);
+
+    guards.assertClean();
+  });
+
+  test("J05: Review Cockpit + Merge Check (verification proofs, real unified git_diff, Request changes confirm, Score SSE, Promote Ready)", async ({
+    page,
+  }) => {
+    const guards = attachStrictGuards(page);
+    await waitForConnectedWorkbench(page);
+    await selectRepository(page, "Alpha App");
+
+    // Open T001 (needs_review) and switch to Review & Evidence tab.
+    await page.getByText("Implement subtract helper").first().click();
+    await page.getByRole("tab", { name: /Review & Evidence/i }).click();
+
+    // Verify Verification Proofs and Unified Git Diff render real worktree evidence.
+    const proofsSection = page.getByLabel("Verification Proofs");
+    await expect(proofsSection).toBeVisible();
+    await expect(
+      proofsSection.getByText(/node --test tests\/math\.test\.mjs/).first(),
+    ).toBeVisible();
+
+    const diffSection = page.getByLabel("Unified Git Diff");
+    await expect(diffSection).toBeVisible();
+    const diffViewer = diffSection.getByLabel("Unified diff hunks");
+    await expect(diffViewer).toBeVisible();
+    await expect(diffViewer).toContainText("subtract");
+
+    // Run Merge Check inside Review Cockpit.
+    const mergeSection = page.getByLabel("Merge Check");
+    await expect(mergeSection).toBeVisible();
+    await mergeSection.getByRole("button", { name: "Check Merge" }).click();
+    await expect(mergeSection.getByRole("button", { name: "Re-check Merge" })).toBeVisible({
+      timeout: 15_000,
+    });
+
+    // Click Request changes -> enter reason -> confirm -> T001 returns to drafted.
+    await page.getByRole("button", { name: /Request changes/i }).click();
+    await confirmActionModal(page, { reason: "Add edge-case coverage for negative operands" });
+
+    // Score Tasks -> confirm -> verify SSE score_job succeeds cleanly.
+    await page.getByRole("button", { name: "Score", exact: true }).click();
+    const scoreDialog = page.getByRole("dialog", { name: "Score Tasks" });
+    await expect(scoreDialog).toBeVisible();
+    await scoreDialog.getByRole("button", { name: "Preview Score" }).click();
+    await confirmActionModal(page);
+    await expect(page.getByText(/Score: succeeded/i)).toBeVisible({ timeout: 20_000 });
+
+    // Promote Ready brings drafted tasks cleanly back to ready.
+    await page.getByRole("button", { name: "Promote Ready" }).click();
+    await confirmActionModal(page);
+
+    guards.assertClean();
+  });
+
+  test("J06: Review Inbox (cross-repository pending review items & open decisions)", async ({
+    page,
+  }) => {
+    const guards = attachStrictGuards(page);
+    await waitForConnectedWorkbench(page);
+
+    await page.getByRole("button", { name: /Review Inbox/i }).click();
+    const inbox = page.getByRole("region", { name: "Cross-repository Review Inbox" });
+    await expect(inbox).toBeVisible();
+
+    // Default PRD still has OQ001 open (mobile-companion OQ001 was resolved in J04).
+    await expect(inbox.getByText(/OQ001|sliding windows/i).first()).toBeVisible();
+
+    guards.assertClean();
+  });
+
+  test("J07: Claims & Conflicts (T002 active claim + Renew claim lease confirm + Check Merge)", async ({
+    page,
+  }) => {
+    const guards = attachStrictGuards(page);
+    await waitForConnectedWorkbench(page);
+    await selectRepository(page, "Alpha App");
+
+    await page.getByRole("button", { name: "Claims & Conflicts" }).click();
+    const claimsRegion = page.getByRole("region", { name: "Active Claims and Conflicts" });
+    await expect(claimsRegion).toBeVisible();
+
+    const activeClaims = claimsRegion.getByLabel("Active claims");
+    const t2Card = activeClaims.locator(".bundle-card", { hasText: "T002" });
+    await expect(t2Card).toBeVisible();
+
+    // Renew T002's active claim lease via Preview -> Confirm.
+    await expect(t2Card.getByText(/0x renewed/i)).toBeVisible();
+    await t2Card.getByRole("button", { name: "Renew claim lease" }).click();
+    await confirmActionModal(page);
+    await expect(t2Card.getByText(/1x renewed/i)).toBeVisible({
+      timeout: 15_000,
+    });
+
+    // Run Merge Check directly on T002's active claim card.
+    const mergeBtn = t2Card.getByRole("button", { name: "Check Merge" });
+    if (await mergeBtn.isVisible()) {
+      await mergeBtn.click();
+      await expect(t2Card.getByRole("button", { name: "Re-check Merge" })).toBeVisible({
+        timeout: 15_000,
+      });
+    } else {
+      await page.getByRole("button", { name: "Workspace" }).click();
+      await page.getByText("Build request middleware").first().click();
+      await page.getByRole("tab", { name: /Review & Evidence/i }).click();
+      await page.getByLabel("Merge Check").getByRole("button", { name: "Check Merge" }).click();
+      await expect(
+        page.getByLabel("Merge Check").getByRole("button", { name: "Re-check Merge" }),
+      ).toBeVisible({ timeout: 15_000 });
+    }
+
+    guards.assertClean();
+  });
+
+  test("J08: Execution Bundles (Create Bundle -> Claim Bundle -> Checkpoint Bundle confirm)", async ({
+    page,
+  }) => {
+    const guards = attachStrictGuards(page);
+    await waitForConnectedWorkbench(page);
+    await selectRepository(page, "Alpha App");
+
+    await page.getByRole("button", { name: "Bundles" }).click();
+    const bundlesRegion = page.getByRole("region", { name: "Execution Bundles" });
+    await expect(bundlesRegion).toBeVisible();
+
+    // Create Bundle B001 containing ready task T004.
+    await bundlesRegion.getByRole("button", { name: "Create Bundle" }).click();
+    const createForm = bundlesRegion.locator('form[aria-label="Create execution bundle form"]');
+    await expect(createForm).toBeVisible();
+    await createForm.locator("#bundle-create-id-input").fill("B001");
+    await createForm.getByRole("button", { name: /T004/ }).click();
+    await createForm.getByRole("button", { name: "Preview Create Bundle" }).click();
+    await confirmActionModal(page);
+
+    await expect(bundlesRegion.getByText("B001").first()).toBeVisible({ timeout: 15_000 });
+
+    // Claim Bundle B001.
+    await bundlesRegion.getByRole("button", { name: /Claim Bundle/i }).first().click();
+    await confirmActionModal(page);
+    await expect(bundlesRegion.getByText(/active|claimed/i).first()).toBeVisible({
+      timeout: 15_000,
+    });
+
+    // Checkpoint completed Bundle B000 with synthetic PR URL.
+    await expect(bundlesRegion.getByText("B000").first()).toBeVisible();
+    await bundlesRegion.getByRole("button", { name: "Checkpoint B000" }).click();
+    const prInput = bundlesRegion
+      .locator('input[type="url"], input[placeholder*="https://"]')
+      .first();
+    await expect(prInput).toBeVisible();
+    await prInput.fill("https://example.test/org/alpha-app/pull/42");
+    await bundlesRegion.getByRole("button", { name: "Preview Checkpoint" }).click();
+    await confirmActionModal(page);
+    await expect(page.getByText(/Checkpointed bundle B000/i)).toBeVisible({ timeout: 15_000 });
+
+    guards.assertClean();
+  });
+
+  test("J09: Event Frontier live SSE multi-client sync without manual page reload", async ({
+    browser,
+    baseURL,
+  }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page1 = await context.newPage();
+    const page2 = await context.newPage();
+    const guards1 = attachStrictGuards(page1);
+    const guards2 = attachStrictGuards(page2);
+
+    try {
+      await waitForConnectedWorkbench(page1, baseURL!);
+      await waitForConnectedWorkbench(page2, baseURL!);
+
+      await selectRepository(page1, "Beta Service");
+      await selectRepository(page2, "Beta Service");
+      await expect(page2.getByText("Implement health check handler")).toBeVisible();
+
+      // Open Event Frontier on page2 briefly to verify SSE frontier lens renders live state.
+      await page2.getByRole("button", { name: "Event Frontier" }).click();
+      await expect(page2.getByRole("region", { name: "Event Frontier" })).toBeVisible();
+      await page2.getByRole("button", { name: "Workspace" }).click();
+
+      // Mutate Beta Service T001 on page1; page2 MUST update automatically via SSE without reload.
+      await page1.getByText("Implement health check handler").first().click();
+      const titleInput = page1.getByRole("textbox", { name: "Title", exact: true });
+      await expect(titleInput).toBeVisible();
+      await titleInput.fill("Implement live SSE verified health check handler");
+      await page1.getByRole("button", { name: /Save New Version \(v2\)/ }).click();
+      await expect(page1.getByRole("button", { name: /Save New Version \(v3\)/ })).toBeVisible({
+        timeout: 15_000,
+      });
+
+      await expect(
+        page2.getByText("Implement live SSE verified health check handler").first(),
+      ).toBeVisible({ timeout: 15_000 });
+
+      guards1.assertClean();
+      guards2.assertClean();
+    } finally {
+      await context.close();
+    }
+  });
+
+  test("J10: Open/Close workspace browser (OpenRepositoryModal browse -> open -> live refresh -> close)", async ({
+    page,
+  }) => {
+    const guards = attachStrictGuards(page);
+    const meta = readPrimaryFixtureMeta();
+    expect(meta.browse_root).toBeTruthy();
+
+    await waitForConnectedWorkbench(page);
+
+    // Open the repository browser modal and navigate to the ephemeral browse_root.
+    await page.getByRole("button", { name: "Open repository directory" }).click();
+    const pathInput = page.getByLabel("Workspace path");
+    await expect(pathInput).toBeVisible();
+    await pathInput.fill(meta.browse_root);
+    await page.getByRole("button", { name: "Browse", exact: true }).click();
+
+    // Locate delta-openable entry with Anvil badge and click Open.
+    const deltaRow = page.locator(".browse-entry", { hasText: "delta-openable/" });
+    await expect(deltaRow).toBeVisible({ timeout: 15_000 });
+    await expect(deltaRow.getByText(/Anvil/i)).toBeVisible();
+    await deltaRow.getByRole("button", { name: "Open", exact: true }).click();
+
+    // Modal closes, Delta Openable is selected automatically, and its task is visible without reload.
+    await expect(pathInput).toBeHidden({ timeout: 15_000 });
+    await expect(page.getByText("Implement delta sync handler").first()).toBeVisible({
+      timeout: 15_000,
+    });
+
+    // Because Delta Openable was opened dynamically (`source: web_ui`), Close button is enabled.
+    const closeBtn = page.getByRole("button", { name: "Close Delta Openable" });
+    await expect(closeBtn).toBeVisible();
+    await closeBtn.click();
+
+    await expect(page.getByText(/Closed workspace "Delta Openable"/i)).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.locator('#repo-selector option', { hasText: "Delta Openable" })).toHaveCount(0);
+
+    guards.assertClean();
+  });
+
+  test("J11: Multi-Host gateway switcher + Host Config & Logs + remote CAS mutation (strict CSP, zero bypassCSP)", async ({
+    browser,
+  }) => {
+    // Spawn isolated Host B + Host A gateway with `--remote-host host-b=Host B Gateway=<hostB.baseUrl>`.
+    const hostB = await spawnFixtureServer(["--port", "0", "--variant", "host-b"]);
+    let hostA: SpawnedFixture | null = null;
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      // Strict CSP enforced — NEVER enable bypassCSP.
+    });
+    const page = await context.newPage();
+    const guards = attachStrictGuards(page);
+
+    try {
+      hostA = await spawnFixtureServer([
+        "--port",
+        "0",
+        "--variant",
+        "default",
+        "--remote-host",
+        `host-b=Host B Gateway=${hostB.meta.base_url}`,
+      ]);
+
+      await waitForConnectedWorkbench(page, hostA.meta.base_url);
+
+      // 1. Inspect Host A Config & Logs diagnostics modal.
+      await page.getByRole("button", { name: "Inspect host config and logs" }).click();
+      const diagDialog = page.getByRole("dialog", { name: "Host Config and Logs" });
+      await expect(diagDialog).toBeVisible();
+      await expect(diagDialog.getByLabel("Host Configuration")).toBeVisible();
+      await diagDialog.getByRole("button", { name: "Close host diagnostics" }).click();
+      await expect(diagDialog).toBeHidden();
+
+      // 2. Switch to Host B Gateway via `#host-selector` (same-origin `/hosts/host-b/api/v2/*`).
+      const hostSelector = page.locator("#host-selector");
+      await expect(hostSelector).toBeVisible();
+      await expect(hostSelector.locator('option', { hasText: "Host B Gateway" })).toHaveCount(1, {
+        timeout: 15_000,
+      });
+      await hostSelector.selectOption({ label: "Host B Gateway" });
+
+      // 3. Verify Host B's Gamma Worker workspace loaded over same-origin gateway proxy.
+      await expect(page.getByText("Implement Host B telemetry pipeline").first()).toBeVisible({
+        timeout: 15_000,
+      });
+
+      // 4. Verify Host B's global settings reflect Host B's isolated config (`gpt-5.4-mini`, `host-b-operator`).
+      await page.getByRole("button", { name: "Open global settings" }).click();
+      const settingsDialog = page.getByRole("dialog", { name: "Global Settings and Harnesses" });
+      await expect(settingsDialog).toBeVisible();
+      await expect(settingsDialog.locator('input[value="gpt-5.4-mini"]')).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(settingsDialog.locator('input[value="host-b-operator"]')).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(settingsDialog).toBeHidden();
+
+      // 5. Inspect Host B Config & Logs diagnostics + search filter.
+      await page.getByRole("button", { name: "Inspect host config and logs" }).click();
+      await expect(diagDialog).toBeVisible();
+      await expect(diagDialog.getByLabel("Host Activity Logs")).toBeVisible();
+      await diagDialog.getByLabel("Search redacted logs").fill("host");
+      await diagDialog.getByRole("button", { name: "Close host diagnostics" }).click();
+
+      // 6. Execute a remote CAS task write mutation through `/hosts/host-b/api/v2/...` and verify persistence.
+      await page.getByText("Implement Host B telemetry pipeline").first().click();
+      const titleInput = page.getByRole("textbox", { name: "Title", exact: true });
+      await expect(titleInput).toBeVisible();
+      await titleInput.fill("Implement Host B gateway-proxied telemetry pipeline");
+      await page.getByRole("button", { name: /Save New Version \(v2\)/ }).click();
+      await expect(page.getByRole("button", { name: /Save New Version \(v3\)/ })).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(
+        page.getByText("Implement Host B gateway-proxied telemetry pipeline").first(),
+      ).toBeVisible();
+
+      // Reload while on Host B -> persisted remote mutation remains visible.
+      await page.reload();
+      await expect(page.getByText("Frontier: connected", { exact: true })).toBeVisible();
+      await expect(
+        page.getByText("Implement Host B gateway-proxied telemetry pipeline").first(),
+      ).toBeVisible({ timeout: 15_000 });
+
+      // 7. Switch back to Local Controller -> verify zero Host B workspace leakage.
+      await hostSelector.selectOption({ value: "local-controller" });
+      await expect(page.locator('#repo-selector option', { hasText: "Alpha App" })).toHaveCount(1, {
+        timeout: 15_000,
+      });
+      await expect(page.locator('#repo-selector option', { hasText: "Gamma Worker" })).toHaveCount(
+        0,
+      );
+      await selectRepository(page, "Alpha App");
+      await expect(page.getByText("Implement subtract helper").first()).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(page.getByText("Gamma Worker")).toHaveCount(0);
+
+      guards.assertClean();
+    } finally {
+      await context.close();
+      if (hostA) {
+        await hostA.stop();
+        expect(isPidAlive(hostA.meta.server_pid)).toBe(false);
+        expect(fs.existsSync(hostA.meta.tmp_root)).toBe(false);
+      }
+      await hostB.stop();
+      expect(isPidAlive(hostB.meta.server_pid)).toBe(false);
+      expect(fs.existsSync(hostB.meta.tmp_root)).toBe(false);
+    }
+  });
+
+  test("J12: Settings + Themes + Command Palette (Forge Dark <-> Drafting Table & Global Settings persistence)", async ({
+    page,
+  }) => {
+    const guards = attachStrictGuards(page);
+    await waitForConnectedWorkbench(page);
+
+    // Command palette open & Escape close.
+    await page.keyboard.press("Control+k");
+    const palette = page.getByRole("dialog", { name: "Command palette" });
+    await expect(palette).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(palette).toBeHidden();
+
+    // Theme switch Forge Dark <-> Drafting Table persists across page reload.
+    const initialTheme = await page.locator("html").getAttribute("data-theme");
+    expect(["forge_dark", "drafting_table"]).toContain(initialTheme);
+    const toggledTheme = initialTheme === "forge_dark" ? "drafting_table" : "forge_dark";
+
+    await page.getByRole("button", { name: /Switch theme/i }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", toggledTheme);
+    await page.reload();
+    await expect(page.getByText("Frontier: connected", { exact: true })).toBeVisible();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", toggledTheme);
+
+    // Toggle back to original theme.
+    await page.getByRole("button", { name: /Switch theme/i }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", initialTheme!);
+
+    // Open Global Settings modal, verify initial values, update default_actor, confirm & persist across reload.
+    await page.getByRole("button", { name: "Open global settings" }).click();
+    const settingsDialog = page.getByRole("dialog", { name: "Global Settings and Harnesses" });
+    await expect(settingsDialog).toBeVisible();
+
+    const actorInput = settingsDialog.locator('input[value="e2e-operator"]').first();
+    await expect(actorInput).toBeVisible({ timeout: 15_000 });
+    await actorInput.fill("e2e-operator-updated");
+    await settingsDialog.getByRole("button", { name: "Preview Changes" }).click();
+    await expect(settingsDialog.getByRole("button", { name: "Confirm Save" })).toBeVisible({
+      timeout: 15_000,
+    });
+    await settingsDialog.getByRole("button", { name: "Confirm Save" }).click();
+    await expect(settingsDialog.getByRole("button", { name: "Confirm Save" })).toBeHidden({
+      timeout: 15_000,
+    });
+    await settingsDialog.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(settingsDialog).toBeHidden();
+
+    await page.reload();
+    await expect(page.getByText("Frontier: connected", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Open global settings" }).click();
+    await expect(settingsDialog.locator('input[value="e2e-operator-updated"]')).toBeVisible({
+      timeout: 15_000,
+    });
+
+    guards.assertClean();
+  });
+});

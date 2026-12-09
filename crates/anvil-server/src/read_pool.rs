@@ -12,6 +12,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anvil_store::{STATE_DB_FILENAME, open_readonly_connection};
 use rusqlite::Connection;
@@ -19,6 +20,11 @@ use tokio::sync::Semaphore;
 
 use crate::error::ApiError;
 use crate::settings::ensure_no_symlink_under;
+
+/// Bounded wait before shedding excess concurrent repository reads with `503`.
+/// Allows normal multi-request UI refresh bursts (`inbox` + `snapshot` + `prd` + `conflicts`)
+/// to drain cleanly while still enforcing fail-closed backpressure under sustained saturation.
+const READ_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
@@ -139,12 +145,18 @@ impl ReadOnlyPool {
         T: Send + 'static,
     {
         let slot = self.slot_for(repo_id, repo_root, state_dir);
-        let permit = slot.permits.clone().try_acquire_owned().map_err(|_| {
+        let permit = tokio::time::timeout(
+            READ_POOL_ACQUIRE_TIMEOUT,
+            slot.permits.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
             ApiError::busy(
                 "busy",
                 "Too many concurrent repository reads. Retry shortly.",
             )
-        })?;
+        })?
+        .map_err(|_| ApiError::busy("busy", "Repository read pool is closed. Retry shortly."))?;
 
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -204,5 +216,32 @@ impl ReadOnlyPool {
         })
         .await
         .map_err(|e| ApiError::bad_gateway("read_worker_failed", e.to_string(), &[]))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    #[tokio::test]
+    async fn read_pool_sheds_sustained_saturation_with_503() {
+        let pool = Arc::new(ReadOnlyPool::new(1));
+        let repo_root = PathBuf::from(".");
+        let state_dir = PathBuf::from(".");
+        let slot = pool.slot_for("sat-repo", &repo_root, &state_dir);
+        let held_permit = slot.permits.clone().try_acquire_owned();
+        assert!(held_permit.is_ok());
+
+        let result = pool
+            .with_read_tx("sat-repo", &repo_root, &state_dir, |_conn| Ok(()))
+            .await;
+        drop(held_permit);
+
+        assert!(result.is_err());
+        if let Err(err) = result {
+            assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(err.code, "busy");
+        }
     }
 }

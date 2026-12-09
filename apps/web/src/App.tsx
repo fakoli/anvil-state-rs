@@ -120,6 +120,10 @@ interface PendingJump {
   taskId?: string;
 }
 
+function normalizePrdTargetKey(prdId: string): string {
+  return prdId.replace(/^PRD-/, "");
+}
+
 function formatError(err: unknown, fallback: string): string {
   if (err instanceof ApiV2ClientError) {
     return `${err.code}: ${err.message}`;
@@ -486,8 +490,8 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     }
     const targetKey =
       rightMode.kind === "task"
-        ? `${selectedRepoId}:task:${rightMode.prdId}:${rightMode.taskId}`
-        : `${selectedRepoId}:prd:${rightMode.prdId}`;
+        ? `${selectedRepoId}:task:${normalizePrdTargetKey(rightMode.prdId)}:${rightMode.taskId}`
+        : `${selectedRepoId}:prd:${normalizePrdTargetKey(rightMode.prdId)}`;
     const isSameTargetRefresh = loadedRightKeyRef.current === targetKey;
 
     const seq = ++rightSeqRef.current;
@@ -1962,7 +1966,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         return;
       }
       const { prd_id: prdId, task_id: taskId } = taskInspection;
-      const targetKey = `${repoId}:task:${prdId}:${taskId}`;
+      const targetKey = `${repoId}:task:${normalizePrdTargetKey(prdId)}:${taskId}`;
       const saveSeq = ++saveSeqRef.current;
       savingRevisionRef.current = true;
       setSavingRevision(true);
@@ -1972,9 +1976,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         if (saveSeq !== saveSeqRef.current || loadedRightKeyRef.current !== targetKey) {
           return;
         }
-        savingRevisionRef.current = false;
         setTaskInspection(updated);
-        setSavingRevision(false);
         setCasConflict(null);
         casLatestTaskRef.current = null;
         onSaved(updated);
@@ -1983,8 +1985,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         if (saveSeq !== saveSeqRef.current || loadedRightKeyRef.current !== targetKey) {
           return;
         }
-        savingRevisionRef.current = false;
-        setSavingRevision(false);
         if (err instanceof ApiV2ClientError && err.status === 409) {
           casLatestTaskRef.current = null;
           casEpochRef.current += 1;
@@ -1999,6 +1999,11 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           });
         } else {
           setNoticeBanner(formatError(err, "Failed to save task revision."));
+        }
+      } finally {
+        if (saveSeq === saveSeqRef.current) {
+          savingRevisionRef.current = false;
+          setSavingRevision(false);
         }
       }
     },
@@ -2016,7 +2021,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         return;
       }
       const prdId = prdDocument.prd_id;
-      const targetKey = `${repoId}:prd:${prdId}`;
+      const targetKey = `${repoId}:prd:${normalizePrdTargetKey(prdId)}`;
       const saveSeq = ++saveSeqRef.current;
       savingRevisionRef.current = true;
       setSavingRevision(true);
@@ -2026,9 +2031,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         if (saveSeq !== saveSeqRef.current || loadedRightKeyRef.current !== targetKey) {
           return;
         }
-        savingRevisionRef.current = false;
         setPrdDocument(updated);
-        setSavingRevision(false);
         setCasConflict(null);
         casLatestPrdRef.current = null;
         onSaved(updated);
@@ -2037,8 +2040,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         if (saveSeq !== saveSeqRef.current || loadedRightKeyRef.current !== targetKey) {
           return;
         }
-        savingRevisionRef.current = false;
-        setSavingRevision(false);
         if (err instanceof ApiV2ClientError && err.status === 409) {
           casLatestPrdRef.current = null;
           casEpochRef.current += 1;
@@ -2054,6 +2055,11 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         } else {
           setNoticeBanner(formatError(err, "Failed to save PRD revision."));
         }
+      } finally {
+        if (saveSeq === saveSeqRef.current) {
+          savingRevisionRef.current = false;
+          setSavingRevision(false);
+        }
       }
     },
     [client, selectedRepoId, prdDocument],
@@ -2068,7 +2074,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     setCasLoading(true);
     try {
       if (casConflict.targetKind === "task" && taskInspection) {
-        const targetKey = `${repoId}:task:${taskInspection.prd_id}:${taskInspection.task_id}`;
+        const targetKey = `${repoId}:task:${normalizePrdTargetKey(taskInspection.prd_id)}:${taskInspection.task_id}`;
         const latest = await client.getTaskInspection(
           repoId,
           taskInspection.prd_id,
@@ -2112,7 +2118,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
             : null,
         );
       } else if (casConflict.targetKind === "prd" && prdDocument) {
-        const targetKey = `${repoId}:prd:${prdDocument.prd_id}`;
+        const targetKey = `${repoId}:prd:${normalizePrdTargetKey(prdDocument.prd_id)}`;
         const latest = await client.getPrdDocument(repoId, prdDocument.prd_id);
         if (casEpochRef.current !== reloadEpoch || loadedRightKeyRef.current !== targetKey) {
           return;

@@ -437,4 +437,126 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       expect(screen.getByText("v3")).toBeTruthy();
     });
   });
+
+  it("saves PRD revisions cleanly when server returns canonical PRD-default id for slug default", async () => {
+    let prdRevision = 1;
+    let prdMarkdown = "# Spec\nInitial body.\n";
+    const reviseBodies: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/api/v2/catalog")) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-09T07:00:00Z",
+          machine: { machine_id: "m1", label: "M1" },
+          csrf_token: "csrf-prd-canonical",
+          workflow: { enabled: true, actor: "e2e-operator" },
+          repositories: [
+            {
+              id: REPO_ID,
+              label: "Alpha",
+              project_id: "alpha",
+              writable: true,
+              native_writer: true,
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/v2/inbox")) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-09T07:00:00Z",
+          tasks: [],
+          decisions: [],
+          repository_errors: [],
+          summary: {
+            repositories_total: 1,
+            repositories_ok: 1,
+            repositories_failed: 0,
+            needs_review_count: 0,
+            decision_count: 0,
+          },
+        });
+      }
+      if (url.endsWith(`/api/v2/repositories/${REPO_ID}/snapshot`)) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-09T07:00:00Z",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repository: {
+            id: REPO_ID,
+            label: "Alpha",
+            project_id: "alpha",
+            expected_schema_version: 2,
+            native_writer: true,
+            writable: true,
+          },
+          snapshot: {
+            payload: {
+              prds: [{ ref: { prd_id: "default" }, title: "Alpha Spec", status: "approved" }],
+              features: [],
+              tasks: [],
+            },
+          },
+          task_revisions: {},
+          task_editability: {},
+          workflow: { enabled: true, versions: {}, actions: {} },
+        });
+      }
+      if (url.endsWith(`/api/v2/repositories/${REPO_ID}/prds/default`) && method === "GET") {
+        return jsonResponse({
+          api_version: "2.0",
+          repository_id: REPO_ID,
+          prd_id: "PRD-default",
+          title: "Alpha Spec",
+          status: "approved",
+          revision: prdRevision,
+          source_digest: `sha256:rev-${prdRevision}`,
+          content_available: true,
+          markdown: prdMarkdown,
+          decisions: [],
+        });
+      }
+      if (
+        (url.endsWith(`/api/v2/repositories/${REPO_ID}/prds/PRD-default/revise`) ||
+          url.endsWith(`/api/v2/repositories/${REPO_ID}/prds/default/revise`)) &&
+        method === "POST"
+      ) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        reviseBodies.push(body);
+        prdRevision += 1;
+        prdMarkdown = String(body.markdown ?? prdMarkdown);
+        return jsonResponse({
+          api_version: "2.0",
+          repository_id: REPO_ID,
+          prd_id: "PRD-default",
+          title: "Alpha Spec",
+          status: "draft",
+          revision: prdRevision,
+          source_digest: `sha256:rev-${prdRevision}`,
+          content_available: true,
+          markdown: prdMarkdown,
+          decisions: [],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const client = new AnvilApiClient({ fetchImpl: fetchMock });
+    render(<App client={client} createEventSource={passiveSource} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Edit PRD" }));
+    const textarea = await screen.findByLabelText("PRD markdown document");
+    fireEvent.change(textarea, { target: { value: "# Spec\nUpdated body.\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save New Version (v2)" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("v2")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Save New Version (v3)" })).toBeTruthy();
+    });
+    expect(reviseBodies).toHaveLength(1);
+    expect(reviseBodies[0]?.expected_revision).toBe(1);
+  });
 });
