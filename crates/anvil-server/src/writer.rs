@@ -2195,6 +2195,13 @@ fn exec_persist_score_metadata(
     let mut tmp_file = opts
         .open(&tmp_path)
         .map_err(|e| ApiError::bad_gateway("scores_write_failed", e.to_string(), &forbidden))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp_file
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| ApiError::bad_gateway("scores_write_failed", e.to_string(), &forbidden))?;
+    }
     tmp_file
         .write_all(&encoded)
         .and_then(|()| tmp_file.sync_all())
@@ -2206,6 +2213,9 @@ fn exec_persist_score_metadata(
     fs::rename(&tmp_path, &target)
         .map_err(|e| ApiError::bad_gateway("scores_write_failed", e.to_string(), &forbidden))?;
     guard.disarm();
+    if let Ok(dir) = fs::File::open(&repo.state_dir) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
