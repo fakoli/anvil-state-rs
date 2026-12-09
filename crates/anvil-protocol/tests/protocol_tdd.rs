@@ -6,35 +6,37 @@ use std::path::PathBuf;
 
 use anvil_protocol::{
     API_V2_ACCEPTANCE_NOT_GRANTED, API_V2_DTO_COUNT, API_V2_DTO_NAMES, API_V2_ENDPOINT_COUNT,
-    API_V2_HOSTS_SCHEMA_ID, API_V2_VERSION, AcceptanceDecision, ActionConfirmation,
-    ActionOutcomeV2, ActiveClaimSummaryV2, ApiV2ErrorDetail, ApiV2ErrorEnvelope,
-    BundleCheckpointConfirmRequestV2, BundleCheckpointOutcomeV2, BundleCheckpointPreviewRequestV2,
-    BundleClaimConfirmRequestV2, BundleClaimOutcomeV2, BundleClaimPreviewRequestV2,
-    BundleCreateConfirmRequestV2, BundleCreateOutcomeV2, BundleCreatePreviewRequestV2,
-    BundlesResponseV2, CanonicalJsonError, CanonicalLimits, CatalogResponseV2, CatalogWorkflowV2,
-    ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2, ClaimStatus,
-    ClaimTelemetryV2, ClearableSettingFieldV2, CloseResolution, ClosureResolution,
-    ConfirmTaskActionOutcomeV2, ConflictGroupItemV2, ConflictsResponseV2, ContinuationState,
-    DOMAIN_EVENT_ID, DOMAIN_STATE_SNAPSHOT, DispatchState, ExecutionConfirmation,
-    ExecutionContinuation, ExecutionOperation, ExecutionOptions, ExecutionPreviewOperation,
-    ExecutionPreviewRequest, ExecutionPreviewResponseV2, ExecutionRunState,
-    ExecutionStatusResponseV2, FrontierEventV2, FrontierRepoStateV2, GitDiffFileStatV2,
-    GitDiffSummaryV2, GlobalSettingsResponseV2, HarnessBillingModeV2, HarnessCapabilityV2,
-    HarnessIdV2, HarnessesResponseV2, HostDiagnosticsResponseV2, HostDirectoryResponseV2,
-    HostLogEntryV2, HostLogLevelV2, HostLogSourceV2, HostWriteModeV2, HostWritePolicyV2,
-    InboxDecisionItemV2, InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2, InboxTaskItemV2,
-    LlmProviderNameV2, LlmReasoningEffortV2, LlmTierNameV2, MachineIdentityV2,
-    MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2, MergeCheckSiblingConflictV2,
-    MergeCheckSiblingHolderV2, MergeCheckSiblingSkippedV2, MergeCheckSiblingSurfaceV2,
-    MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2, MetadataPreviewRequest, PlanConfirmRequestV2,
-    PlanOutcomeV2, PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind,
-    PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2,
-    PrdDecisionItemV2, PrdDocumentResponseV2, PrdReviseRequestV2, PrdStatus, PrdStatusFilter,
-    PreviewResolutionV2, PreviewResponseV2, ProofKind, RemoteHostSummaryV2,
-    RepositorySnapshotResponseV2, RepositorySummaryV2, ReviewTaskBlockedItemV2,
-    ReviewTasksConfirmRequestV2, ReviewTasksOutcomeV2, ReviewTasksPreviewRequestV2, ReviewTier,
-    ScoreConfirmRequestV2, ScoreExpansionCandidateV2, ScoreJobListResponseV2, ScoreJobStateV2,
-    ScoreJobStatusV2, ScorePreviewRequestV2, SettingsConfirmRequestV2, SettingsPreviewResponseV2,
+    API_V2_HOSTS_SCHEMA_ID, API_V2_REPOSITORY_CLOSED_ACTION, API_V2_VERSION, AcceptanceDecision,
+    ActionConfirmation, ActionOutcomeV2, ActiveClaimSummaryV2, ApiV2ErrorDetail,
+    ApiV2ErrorEnvelope, BundleCheckpointConfirmRequestV2, BundleCheckpointOutcomeV2,
+    BundleCheckpointPreviewRequestV2, BundleClaimConfirmRequestV2, BundleClaimOutcomeV2,
+    BundleClaimPreviewRequestV2, BundleCreateConfirmRequestV2, BundleCreateOutcomeV2,
+    BundleCreatePreviewRequestV2, BundlesResponseV2, CanonicalJsonError, CanonicalLimits,
+    CatalogResponseV2, CatalogWorkflowV2, ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2,
+    ClaimRenewPreviewRequestV2, ClaimStatus, ClaimTelemetryV2, ClearableSettingFieldV2,
+    CloseResolution, ClosureResolution, ConfirmTaskActionOutcomeV2, ConflictGroupItemV2,
+    ConflictsResponseV2, ContinuationState, DOMAIN_EVENT_ID, DOMAIN_STATE_SNAPSHOT, DispatchState,
+    ExecutionConfirmation, ExecutionContinuation, ExecutionOperation, ExecutionOptions,
+    ExecutionPreviewOperation, ExecutionPreviewRequest, ExecutionPreviewResponseV2,
+    ExecutionRunState, ExecutionStatusResponseV2, FilesystemBrowseResponseV2, FilesystemEntryV2,
+    FilesystemRootV2, FrontierEventV2, FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2,
+    GlobalSettingsResponseV2, HarnessBillingModeV2, HarnessCapabilityV2, HarnessIdV2,
+    HarnessesResponseV2, HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogEntryV2,
+    HostLogLevelV2, HostLogSourceV2, HostWriteModeV2, HostWritePolicyV2, InboxDecisionItemV2,
+    InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2, InboxTaskItemV2, LlmProviderNameV2,
+    LlmReasoningEffortV2, LlmTierNameV2, MachineIdentityV2, MergeCheckResponseV2,
+    MergeCheckSharedSurfaceHitV2, MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2,
+    MergeCheckSiblingSkippedV2, MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2,
+    MergeCheckSurfaceSkippedV2, MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2,
+    PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
+    PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDecisionItemV2, PrdDocumentResponseV2,
+    PrdReviseRequestV2, PrdStatus, PrdStatusFilter, PreviewResolutionV2, PreviewResponseV2,
+    ProofKind, RemoteHostSummaryV2, RepositoryCloseResponseV2, RepositoryOpenActionV2,
+    RepositoryOpenRequestV2, RepositoryOpenResponseV2, RepositorySnapshotResponseV2,
+    RepositorySourceV2, RepositorySummaryV2, ReviewTaskBlockedItemV2, ReviewTasksConfirmRequestV2,
+    ReviewTasksOutcomeV2, ReviewTasksPreviewRequestV2, ReviewTier, ScoreConfirmRequestV2,
+    ScoreExpansionCandidateV2, ScoreJobListResponseV2, ScoreJobStateV2, ScoreJobStatusV2,
+    ScorePreviewRequestV2, SettingsConfirmRequestV2, SettingsPreviewResponseV2,
     SettingsUpdateOutcomeV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
     TaskActionPreviewRequestV2, TaskEditabilityV2, TaskInspectionResponseV2, TaskLockActionKind,
     TaskLockOutcomeV2, TaskPriority, TaskReviseRequestV2, TaskStatus, TaskType,
@@ -166,10 +168,20 @@ fn assert_dto_contract<T>(
 }
 
 #[test]
-fn openapi_contract_matches_88_dtos_and_43_paths() {
+fn openapi_contract_matches_94_dtos_and_46_paths() {
     let doc = load_openapi_doc();
     let paths = doc["paths"].as_object().expect("paths object");
     assert_eq!(paths.len(), API_V2_ENDPOINT_COUNT);
+    for required_path in [
+        "/api/v2/filesystem/browse",
+        "/api/v2/repositories/open",
+        "/api/v2/repositories/{repository_id}/close",
+    ] {
+        assert!(
+            paths.contains_key(required_path),
+            "OpenAPI contract missing required v0.3 route `{required_path}`"
+        );
+    }
 
     let schemas = doc["components"]["schemas"]
         .as_object()
@@ -198,7 +210,7 @@ fn openapi_contract_matches_88_dtos_and_43_paths() {
 }
 
 #[test]
-fn all_88_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_openapi() {
+fn all_94_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_openapi() {
     let doc = load_openapi_doc();
     let schemas = doc["components"]["schemas"]
         .as_object()
@@ -221,7 +233,22 @@ fn all_88_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_op
         "project_id": "anvil-state-rs",
         "expected_schema_version": 28,
         "writable": true,
-        "native_writer": true
+        "native_writer": true,
+        "source": "web_ui",
+        "removable": true
+    });
+    let fs_root = json!({
+        "label": "Workspaces",
+        "path": "/srv/workspaces"
+    });
+    let fs_entry = json!({
+        "name": "anvil-state-rs",
+        "path": "/srv/workspaces/anvil-state-rs",
+        "is_git_repo": true,
+        "has_anvil_state": true,
+        "already_open": false,
+        "project_id": "anvil-state-rs",
+        "project_name": "Anvil State-RS"
     });
     let remote_host = json!({
         "id": "companion-node",
@@ -278,7 +305,8 @@ fn all_88_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_op
         "available": true,
         "event_count": 42,
         "frontier_sha256": DIGEST_A,
-        "size_bytes": 4096
+        "size_bytes": 4096,
+        "state_revision_tag": "rev-42-abcd1234"
     });
     let preview_resolution = json!({
         "id": "duplicate",
@@ -764,6 +792,25 @@ fn all_88_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_op
         schemas,
         &mut seen,
     );
+    assert_dto_contract::<FilesystemBrowseResponseV2>(
+        "FilesystemBrowseResponseV2",
+        json!({
+            "api_version": "2.0",
+            "current_path": "/srv/workspaces",
+            "parent_path": "/srv",
+            "current_has_anvil_state": false,
+            "current_already_open": false,
+            "current_project_id": null,
+            "current_project_name": null,
+            "roots": [fs_root.clone()],
+            "entries": [fs_entry.clone()],
+            "entries_truncated": false
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<FilesystemEntryV2>("FilesystemEntryV2", fs_entry, schemas, &mut seen);
+    assert_dto_contract::<FilesystemRootV2>("FilesystemRootV2", fs_root, schemas, &mut seen);
     assert_dto_contract::<FrontierEventV2>(
         "FrontierEventV2",
         json!({
@@ -1111,13 +1158,42 @@ fn all_88_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_op
         schemas,
         &mut seen,
     );
+    assert_dto_contract::<RepositoryCloseResponseV2>(
+        "RepositoryCloseResponseV2",
+        json!({
+            "api_version": "2.0",
+            "action": "closed",
+            "repository_id": REPO_ID
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<RepositoryOpenRequestV2>(
+        "RepositoryOpenRequestV2",
+        json!({
+            "root": "/srv/workspaces/anvil-state-rs",
+            "label": "Anvil State-RS"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<RepositoryOpenResponseV2>(
+        "RepositoryOpenResponseV2",
+        json!({
+            "api_version": "2.0",
+            "action": "opened",
+            "repository": repo_summary.clone()
+        }),
+        schemas,
+        &mut seen,
+    );
     assert_dto_contract::<RepositorySnapshotResponseV2>(
         "RepositorySnapshotResponseV2",
         json!({
             "api_version": "2.0",
             "observed_at": "2026-12-07T15:00:00Z",
             "machine": machine,
-            "repository": repo_summary,
+            "repository": repo_summary.clone(),
             "snapshot": { "tasks": [] },
             "task_revisions": { "T017.1": 3 },
             "task_editability": { "T017.1": task_editability },
@@ -1423,6 +1499,69 @@ fn minimal_payloads_apply_openapi_defaults() {
     let action_out: ActionOutcomeV2 =
         serde_json::from_value(json!({})).expect("minimal action outcome");
     assert!(action_out.ok);
+
+    // Minimal v0.3 repository/frontier/filesystem DTOs apply exact OpenAPI v2 defaults.
+    let minimal_repo: RepositorySummaryV2 = serde_json::from_value(json!({
+        "id": REPO_ID,
+        "label": "demo",
+        "project_id": "demo",
+        "expected_schema_version": 2,
+        "writable": false,
+        "native_writer": true
+    }))
+    .expect("minimal repository summary");
+    assert_eq!(minimal_repo.source, RepositorySourceV2::Config);
+    assert!(!minimal_repo.removable);
+    let minimal_repo_val = serde_json::to_value(&minimal_repo).expect("serialize repo summary");
+    assert_eq!(minimal_repo_val["source"], "config");
+    assert_eq!(minimal_repo_val["removable"], false);
+
+    let minimal_frontier: FrontierRepoStateV2 = serde_json::from_value(json!({
+        "repository_id": REPO_ID,
+        "available": true
+    }))
+    .expect("minimal frontier repo state");
+    assert!(minimal_frontier.event_count.is_none());
+    assert!(minimal_frontier.frontier_sha256.is_none());
+    assert!(minimal_frontier.size_bytes.is_none());
+    assert!(minimal_frontier.state_revision_tag.is_none());
+    let minimal_frontier_val =
+        serde_json::to_value(&minimal_frontier).expect("serialize frontier repo state");
+    assert!(minimal_frontier_val.get("state_revision_tag").is_some());
+    assert!(minimal_frontier_val["state_revision_tag"].is_null());
+
+    let minimal_browse: FilesystemBrowseResponseV2 = serde_json::from_value(json!({
+        "current_path": "/srv/workspaces"
+    }))
+    .expect("minimal filesystem browse");
+    assert_eq!(minimal_browse.api_version, API_V2_VERSION);
+    assert!(!minimal_browse.current_has_anvil_state);
+    assert!(!minimal_browse.current_already_open);
+    assert!(minimal_browse.roots.is_empty());
+    assert!(minimal_browse.entries.is_empty());
+    assert!(!minimal_browse.entries_truncated);
+
+    let minimal_entry: FilesystemEntryV2 = serde_json::from_value(json!({
+        "name": "demo",
+        "path": "/srv/workspaces/demo"
+    }))
+    .expect("minimal filesystem entry");
+    assert!(!minimal_entry.is_git_repo);
+    assert!(!minimal_entry.has_anvil_state);
+    assert!(!minimal_entry.already_open);
+
+    let minimal_open: RepositoryOpenRequestV2 = serde_json::from_value(json!({
+        "root": "/srv/workspaces/demo"
+    }))
+    .expect("minimal open request");
+    assert!(minimal_open.label.is_none());
+
+    let minimal_close: RepositoryCloseResponseV2 = serde_json::from_value(json!({
+        "repository_id": REPO_ID
+    }))
+    .expect("minimal close response");
+    assert_eq!(minimal_close.api_version, API_V2_VERSION);
+    assert_eq!(minimal_close.action, API_V2_REPOSITORY_CLOSED_ACTION);
 }
 
 #[test]
@@ -1586,10 +1725,48 @@ fn const_fields_lease_bounds_and_csrf_debug_redaction_fail_closed() {
     let max_lease: ClaimRenewPreviewRequestV2 =
         serde_json::from_value(json!({ "lease_minutes": 1440.0 })).expect("1440.0 allowed");
     assert_eq!(max_lease.lease_minutes, Some(1440.0));
+
+    // RepositoryCloseResponseV2.action const ("closed") and api_version ("2.0") fail closed.
+    assert!(
+        serde_json::from_value::<RepositoryCloseResponseV2>(json!({
+            "action": "opened",
+            "repository_id": REPO_ID
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<RepositoryCloseResponseV2>(json!({
+            "api_version": "1.0",
+            "repository_id": REPO_ID
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<RepositoryOpenResponseV2>(json!({
+            "api_version": "1.0",
+            "action": "opened",
+            "repository": {
+                "id": REPO_ID,
+                "label": "demo",
+                "project_id": "demo",
+                "expected_schema_version": 2,
+                "writable": false,
+                "native_writer": true
+            }
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<FilesystemBrowseResponseV2>(json!({
+            "api_version": "1.0",
+            "current_path": "/srv/workspaces"
+        }))
+        .is_err()
+    );
 }
 
 #[test]
-fn all_22_api_v2_enums_and_core_domain_enums_roundtrip_and_reject_unknown() {
+fn all_24_api_v2_enums_and_core_domain_enums_roundtrip_and_reject_unknown() {
     fn assert_enum_wire<E>(pairs: &[(E, &str)])
     where
         E: Serialize + DeserializeOwned + PartialEq + Debug,
@@ -1612,6 +1789,15 @@ fn all_22_api_v2_enums_and_core_domain_enums_roundtrip_and_reject_unknown() {
         (TaskPriority::High, "high"),
         (TaskPriority::Medium, "medium"),
         (TaskPriority::Low, "low"),
+    ]);
+    assert_enum_wire(&[
+        (RepositorySourceV2::Config, "config"),
+        (RepositorySourceV2::WebUi, "web_ui"),
+        (RepositorySourceV2::AutoPrd, "auto_prd"),
+    ]);
+    assert_enum_wire(&[
+        (RepositoryOpenActionV2::Opened, "opened"),
+        (RepositoryOpenActionV2::AlreadyOpen, "already_open"),
     ]);
     assert_enum_wire(&[
         (TaskActionKind::Ready, "ready"),
@@ -1922,5 +2108,78 @@ fn core_workspace_excludes_desktop_and_forbids_preserve_order() {
     assert!(
         exclude.iter().any(|e| e == "apps/desktop"),
         "root Cargo.toml exclude must include apps/desktop: {exclude:?}"
+    );
+}
+
+#[test]
+fn design_tokens_contract_defines_valid_forge_dark_and_drafting_table_themes() {
+    let path = repo_root().join("contracts/design-tokens.json");
+    let raw = std::fs::read_to_string(&path).expect("read contracts/design-tokens.json");
+    let doc: Value = serde_json::from_str(&raw).expect("parse contracts/design-tokens.json");
+
+    assert_eq!(doc["schema_version"], "1.0");
+    assert_eq!(doc["default_dark_theme"], "forge_dark");
+    assert_eq!(doc["default_light_theme"], "drafting_table");
+
+    for section in ["layout_px", "spacing_px", "typography_px"] {
+        let obj = doc[section]
+            .as_object()
+            .unwrap_or_else(|| panic!("design-tokens.json missing `{section}` object"));
+        assert!(!obj.is_empty(), "`{section}` must not be empty");
+        for (k, v) in obj {
+            assert!(
+                v.as_u64().is_some_and(|n| n > 0),
+                "`{section}.{k}` must be a positive integer, got {v}"
+            );
+        }
+    }
+
+    let themes = doc["themes"].as_object().expect("themes object");
+    assert_eq!(themes.len(), 2);
+    let mut color_key_sets: Vec<BTreeSet<&str>> = Vec::new();
+    for (theme_id, expected_appearance) in [("forge_dark", "dark"), ("drafting_table", "light")] {
+        let theme = themes
+            .get(theme_id)
+            .unwrap_or_else(|| panic!("missing theme `{theme_id}`"));
+        assert_eq!(theme["id"], theme_id);
+        assert_eq!(theme["appearance"], expected_appearance);
+        assert!(theme["radius_px"].as_u64().is_some_and(|r| r > 0));
+        for font_slot in ["sans", "heading", "mono"] {
+            assert!(
+                theme["fonts"][font_slot]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "theme `{theme_id}` missing font `{font_slot}`"
+            );
+        }
+        let colors = theme["colors"].as_object().expect("colors object");
+        assert!(colors.len() >= 25, "expected full semantic color palette");
+        let mut keys = BTreeSet::new();
+        for (cname, token) in colors {
+            keys.insert(cname.as_str());
+            let hex = token["hex"].as_str().expect("color hex");
+            assert!(
+                hex.len() == 7
+                    && hex.starts_with('#')
+                    && hex[1..].bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid hex color `{hex}` on {theme_id}.{cname}"
+            );
+            let rgba = token["rgba_u32"].as_str().expect("color rgba_u32");
+            assert!(
+                rgba.len() == 10
+                    && rgba.starts_with("0x")
+                    && rgba[2..].bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid rgba_u32 `{rgba}` on {theme_id}.{cname}"
+            );
+            assert!(
+                token["css"].as_str().is_some_and(|s| !s.trim().is_empty()),
+                "missing css string on {theme_id}.{cname}"
+            );
+        }
+        color_key_sets.push(keys);
+    }
+    assert_eq!(
+        color_key_sets[0], color_key_sets[1],
+        "forge_dark and drafting_table must define identical semantic color token keys"
     );
 }

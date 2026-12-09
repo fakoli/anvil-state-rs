@@ -1,6 +1,6 @@
 //! Frozen API v2 wire DTOs and enums matching `contracts/api-v2.openapi.json`.
 //!
-//! Every one of the `88` DTO structs enforces `#[serde(deny_unknown_fields)]`
+//! Every one of the `94` DTO structs enforces `#[serde(deny_unknown_fields)]`
 //! and fails closed on OpenAPI `const` invariants during deserialization while
 //! preserving source and wire compatibility with `apps/desktop`.
 
@@ -24,16 +24,19 @@ pub const API_V2_MACHINE_KIND_LOCAL: &str = "local";
 /// Frozen execution acceptance sentinel (`const: "not_granted"`).
 pub const API_V2_ACCEPTANCE_NOT_GRANTED: &str = "not_granted";
 
+/// Frozen repository close response action sentinel (`const: "closed"`).
+pub const API_V2_REPOSITORY_CLOSED_ACTION: &str = "closed";
+
 /// Frozen count of API v2 DTO structs in `contracts/api-v2.openapi.json`.
-pub const API_V2_DTO_COUNT: usize = 88;
+pub const API_V2_DTO_COUNT: usize = 94;
 
 /// Frozen count of API v2 HTTP/SSE endpoint paths in `contracts/api-v2.openapi.json`.
-pub const API_V2_ENDPOINT_COUNT: usize = 43;
+pub const API_V2_ENDPOINT_COUNT: usize = 46;
 
 /// Maximum permitted claim renewal lease duration in minutes (`(0, 1440]`).
 pub const MAX_CLAIM_RENEW_LEASE_MINUTES: f64 = 1440.0;
 
-/// Sorted manifest of all `88` frozen API v2 DTO schema names.
+/// Sorted manifest of all `94` frozen API v2 DTO schema names.
 pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "ActionConfirmation",
     "ActionOutcomeV2",
@@ -64,6 +67,9 @@ pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "ExecutionPreviewRequest",
     "ExecutionPreviewResponseV2",
     "ExecutionStatusResponseV2",
+    "FilesystemBrowseResponseV2",
+    "FilesystemEntryV2",
+    "FilesystemRootV2",
     "FrontierEventV2",
     "FrontierRepoStateV2",
     "GitDiffFileStatV2",
@@ -103,6 +109,9 @@ pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "PreviewResolutionV2",
     "PreviewResponseV2",
     "RemoteHostSummaryV2",
+    "RepositoryCloseResponseV2",
+    "RepositoryOpenRequestV2",
+    "RepositoryOpenResponseV2",
     "RepositorySnapshotResponseV2",
     "RepositorySummaryV2",
     "ReviewTaskBlockedItemV2",
@@ -139,6 +148,10 @@ fn default_hosts_schema_id() -> String {
 
 fn default_acceptance() -> String {
     API_V2_ACCEPTANCE_NOT_GRANTED.to_string()
+}
+
+fn default_repository_closed_action() -> String {
+    API_V2_REPOSITORY_CLOSED_ACTION.to_string()
 }
 
 fn default_true() -> bool {
@@ -227,6 +240,13 @@ where
     deserialize_const_str(deserializer, API_V2_ACCEPTANCE_NOT_GRANTED)
 }
 
+fn deserialize_repository_closed_action<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_const_str(deserializer, API_V2_REPOSITORY_CLOSED_ACTION)
+}
+
 fn deserialize_true_const<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
@@ -300,6 +320,22 @@ pub struct MachineIdentityV2 {
     pub kind: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepositorySourceV2 {
+    #[default]
+    Config,
+    WebUi,
+    AutoPrd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepositoryOpenActionV2 {
+    Opened,
+    AlreadyOpen,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepositorySummaryV2 {
@@ -309,6 +345,97 @@ pub struct RepositorySummaryV2 {
     pub expected_schema_version: u64,
     pub writable: bool,
     pub native_writer: bool,
+    #[serde(default)]
+    pub source: RepositorySourceV2,
+    #[serde(default)]
+    pub removable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesystemRootV2 {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesystemEntryV2 {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub is_git_repo: bool,
+    #[serde(default)]
+    pub has_anvil_state: bool,
+    #[serde(default)]
+    pub already_open: bool,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub project_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesystemBrowseResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    pub current_path: String,
+    #[serde(default)]
+    pub parent_path: Option<String>,
+    #[serde(default)]
+    pub current_has_anvil_state: bool,
+    #[serde(default)]
+    pub current_already_open: bool,
+    #[serde(default)]
+    pub current_project_id: Option<String>,
+    #[serde(default)]
+    pub current_project_name: Option<String>,
+    #[serde(default)]
+    pub roots: Vec<FilesystemRootV2>,
+    #[serde(default)]
+    pub entries: Vec<FilesystemEntryV2>,
+    #[serde(default)]
+    pub entries_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryOpenRequestV2 {
+    pub root: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryOpenResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    pub action: RepositoryOpenActionV2,
+    pub repository: RepositorySummaryV2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryCloseResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    #[serde(
+        default = "default_repository_closed_action",
+        deserialize_with = "deserialize_repository_closed_action"
+    )]
+    pub action: String,
+    pub repository_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,9 +724,14 @@ pub struct BundlesResponseV2 {
 pub struct FrontierRepoStateV2 {
     pub repository_id: String,
     pub available: bool,
+    #[serde(default)]
     pub event_count: Option<u64>,
+    #[serde(default)]
     pub frontier_sha256: Option<String>,
+    #[serde(default)]
     pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub state_revision_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

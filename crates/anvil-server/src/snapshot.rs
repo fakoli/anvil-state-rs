@@ -21,8 +21,8 @@ use anvil_protocol::v2::{
     ConflictsResponseV2, FrontierEventV2, FrontierRepoStateV2, GitDiffSummaryV2,
     InboxDecisionItemV2, InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2, InboxTaskItemV2,
     MachineIdentityV2, MergeCheckResponseV2, MergeCheckSiblingsV2, PrdDecisionItemV2,
-    PrdDocumentResponseV2, RepositorySnapshotResponseV2, RepositorySummaryV2, TaskEditabilityV2,
-    TaskInspectionResponseV2,
+    PrdDocumentResponseV2, RepositorySnapshotResponseV2, RepositorySourceV2, RepositorySummaryV2,
+    TaskEditabilityV2, TaskInspectionResponseV2,
 };
 use anvil_store::{EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -310,6 +310,8 @@ pub fn repository_summary(repo: &EnrolledRepository, allow_writes: bool) -> Repo
         expected_schema_version: repo.expected_schema_version,
         writable: allow_writes && repo.native_writer,
         native_writer: repo.native_writer,
+        source: RepositorySourceV2::Config,
+        removable: false,
     }
 }
 
@@ -2413,6 +2415,7 @@ pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> Fron
         event_count: None,
         frontier_sha256: None,
         size_bytes,
+        state_revision_tag: None,
     };
 
     if ensure_no_symlink_under(state_dir, Path::new(EVENTS_LOG_FILENAME)).is_err() {
@@ -2460,6 +2463,7 @@ pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> Fron
             event_count: None,
             frontier_sha256: Some(hex::encode(hasher.finalize())),
             size_bytes: Some(size),
+            state_revision_tag: None,
         };
     }
 
@@ -2497,6 +2501,7 @@ pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> Fron
         event_count: Some(lines),
         frontier_sha256: Some(hex::encode(hasher.finalize())),
         size_bytes: Some(total_read),
+        state_revision_tag: None,
     }
 }
 
