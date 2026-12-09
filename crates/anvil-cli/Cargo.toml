@@ -14,13 +14,14 @@ path = "src/main.rs"
 anvil-core.workspace = true
 anvil-git.workspace = true
 anvil-mcp.workspace = true
+anvil-server.workspace = true
 anvil-store.workspace = true
 chrono.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -6,6 +6,7 @@ mod doctor;
 mod hooks;
 mod install;
 mod mcp;
+mod serve;
 mod workspace;
 
 use std::process::ExitCode;

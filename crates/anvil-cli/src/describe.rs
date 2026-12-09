@@ -125,7 +125,7 @@ fn collect_leaf_commands(cmd: &Command, prefix: &mut Vec<String>, out: &mut Vec<
         .filter(|sub| sub.get_name() != "help" && !sub.is_hide_set())
         .collect();
 
-    if subcommands.is_empty() {
+    if subcommands.is_empty() || (!prefix.is_empty() && !cmd.is_subcommand_required_set()) {
         if !prefix.is_empty() {
             let mut positionals = Vec::new();
             let mut flags = Vec::new();
@@ -146,7 +146,9 @@ fn collect_leaf_commands(cmd: &Command, prefix: &mut Vec<String>, out: &mut Vec<
                 flags,
             });
         }
-        return;
+        if subcommands.is_empty() {
+            return;
+        }
     }
 
     for sub in subcommands {

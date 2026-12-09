@@ -22,6 +22,9 @@ pub enum ServerError {
     /// Server bind address was not strictly `127.0.0.1`.
     #[error("refused non-loopback bind address {0}: anvil-server must bind strictly to 127.0.0.1")]
     NonLoopbackBind(SocketAddr),
+    /// Server host string was not strictly `127.0.0.1`.
+    #[error("refused non-loopback host {0:?}: anvil-server must bind strictly to 127.0.0.1")]
+    NonLoopbackHost(String),
     /// Invalid configuration or startup parameter.
     #[error("invalid server configuration: {0}")]
     InvalidConfig(String),

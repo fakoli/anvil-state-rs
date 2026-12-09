@@ -85,6 +85,7 @@ dependencies = [
  "anvil-core",
  "anvil-git",
  "anvil-mcp",
+ "anvil-server",
  "anvil-store",
  "chrono",
  "clap",

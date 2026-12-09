@@ -35,6 +35,7 @@ use crate::doctor::{DoctorArgs, handle_doctor};
 use crate::hooks::{GateCheckArgs, HookArgs, handle_gate_check, handle_hook};
 use crate::install::{InstallArgs, McpConfigArgs, handle_install, handle_mcp_config};
 use crate::mcp::{McpArgs, handle_mcp};
+use crate::serve::{ServeArgs, handle_serve};
 use crate::workspace::{
     CliError, GlobalOpts, ResolvedWorkspace, count_tasks_by_status, normalize_prd_input,
     read_bounded_json_file, resolve_actor, resolve_task_id, resolve_workspace, safe_task_filename,
@@ -175,6 +176,9 @@ pub enum Commands {
     McpConfig(McpConfigArgs),
     /// Crash-safe multi-harness installer & rollback (`pi`, `claude-code`, `codex`, `antigravity`; dry-run unless `--write`).
     Install(InstallArgs),
+    /// Serve the loopback Axum API v2 HTTP/SSE server and embedded Web UI (`127.0.0.1` only), or manage catalog enrollment (`enroll`, `list`, `unenroll`).
+    #[command(visible_alias = "web")]
+    Serve(ServeArgs),
 }
 
 #[derive(Debug, Args)]
@@ -302,6 +306,7 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
         Commands::Mcp(_) => "mcp",
         Commands::McpConfig(_) => "mcp-config",
         Commands::Install(_) => "install",
+        Commands::Serve(_) => "serve",
     }
 }
 
@@ -331,6 +336,7 @@ pub fn dispatch(
         Commands::Mcp(args) => Ok(handle_mcp(args, global)),
         Commands::McpConfig(args) => handle_mcp_config(args, global),
         Commands::Install(args) => handle_install(args, global, now),
+        Commands::Serve(args) => handle_serve(args, global),
         Commands::Init(args) => {
             let layout_override = args.layout.map(StateLayout::from);
             let ws = resolve_workspace(global, layout_override)?;
@@ -421,7 +427,8 @@ pub fn dispatch(
                 | Commands::Doctor(_)
                 | Commands::Mcp(_)
                 | Commands::McpConfig(_)
-                | Commands::Install(_) => {
+                | Commands::Install(_)
+                | Commands::Serve(_) => {
                     return Err(CliError::InvalidInput(
                         "unexpected command dispatch".to_owned(),
                     ));
