@@ -687,8 +687,18 @@ async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_an
 {
     let assets = embedded_asset_paths();
     assert!(assets.contains(&"index.html".to_owned()));
-    assert!(assets.contains(&"assets/app.js".to_owned()));
-    assert!(assets.contains(&"assets/app.css".to_owned()));
+    let js_rel = assets
+        .iter()
+        .find(|p| p.starts_with("assets/") && p.ends_with(".js"))
+        .expect("embedded Vite JS bundle")
+        .clone();
+    let css_rel = assets
+        .iter()
+        .find(|p| p.starts_with("assets/") && p.ends_with(".css"))
+        .expect("embedded Vite CSS bundle")
+        .clone();
+    let js_url = format!("/{js_rel}");
+    let css_url = format!("/{css_rel}");
 
     let seeded = SeededRepo::new("ui-repo", "ui-proj");
     let settings_dir = TempDir::new().expect("settings tmp");
@@ -732,7 +742,9 @@ async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_an
             .contains("x-content-type-options: nosniff")
     );
     assert!(body.contains("Anvil State"));
-    assert!(body.contains("/assets/app.js"));
+    assert!(body.contains(&js_url));
+    assert!(body.contains(&css_url));
+    assert!(!body.contains("http://") && !body.contains("https://"));
 
     let etag_line = head
         .lines()
@@ -747,7 +759,7 @@ async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_an
     );
     assert!(body_304.is_empty());
 
-    let (js_head, js_body) = send_raw_http_get(addr, "/assets/app.js", "").await;
+    let (js_head, js_body) = send_raw_http_get(addr, &js_url, "").await;
     assert!(js_head.starts_with("HTTP/1.1 200 OK"));
     assert!(
         js_head
@@ -760,15 +772,15 @@ async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_an
         let needle = format!("\"{status}\"");
         assert!(
             js_body.contains(&needle),
-            "embedded app.js Kanban columns must include canonical status {status}"
+            "embedded React bundle must include canonical status {status}"
         );
     }
 
     // 2. Router-level checks: CSS, HEAD, SPA client routes, missing asset 404,
-    //    `/api/*` non-shadowing, path traversal refusal, and 405 on POST to static asset.
+    //    `/api/*` & `/hosts/*` non-shadowing, path traversal refusal, and 405 on POST to static asset.
     let css_resp = router
         .clone()
-        .oneshot(get_req_port("/assets/app.css", port))
+        .oneshot(get_req_port(&css_url, port))
         .await
         .expect("css");
     assert_eq!(css_resp.status(), StatusCode::OK);
@@ -782,7 +794,7 @@ async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_an
 
     let head_req = Request::builder()
         .method(Method::HEAD)
-        .uri("/assets/app.js")
+        .uri(&js_url)
         .header(header::HOST, format!("127.0.0.1:{port}"))
         .body(Body::empty())
         .expect("head req");
@@ -827,8 +839,14 @@ async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_an
     assert_eq!(st_missing, StatusCode::NOT_FOUND);
     assert_eq!(err_missing.error.code, "asset_not_found");
 
-    // Unknown `/api/*` paths MUST NOT be shadowed by SPA index.html and MUST keep API CSP!
-    for unknown_api in ["/api", "/api/v2/does-not-exist", "/api/v1/legacy"] {
+    // Unknown `/api/*` and `/hosts/*` paths MUST NOT be shadowed by SPA index.html and MUST keep API CSP!
+    for unknown_api in [
+        "/api",
+        "/api/v2/does-not-exist",
+        "/api/v1/legacy",
+        "/hosts",
+        "/hosts/missing/not-api",
+    ] {
         let resp = router
             .clone()
             .oneshot(get_req_port(unknown_api, port))
@@ -871,7 +889,7 @@ async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_an
 
     // Mutating methods on root `/` and embedded static assets MUST return 405 JSON
     // `method_not_allowed` with `Allow: GET, HEAD`.
-    for target in ["/", "/assets/app.js"] {
+    for target in ["/", js_url.as_str(), css_url.as_str()] {
         let post_resp = router
             .clone()
             .oneshot(post_json_req_port(
@@ -1000,9 +1018,13 @@ async fn server_tdd_multi_repo_kanban_boards_and_embedded_ui_are_cwd_independent
         .to_bytes();
     assert!(String::from_utf8_lossy(&ui_bytes).contains("Anvil State"));
 
+    let embedded_js = embedded_asset_paths()
+        .into_iter()
+        .find(|p| p.starts_with("assets/") && p.ends_with(".js"))
+        .expect("embedded Vite JS bundle");
     let js_resp = router
         .clone()
-        .oneshot(get_req("/assets/app.js"))
+        .oneshot(get_req(&format!("/{embedded_js}")))
         .await
         .expect("ui js");
     assert_eq!(js_resp.status(), StatusCode::OK);
