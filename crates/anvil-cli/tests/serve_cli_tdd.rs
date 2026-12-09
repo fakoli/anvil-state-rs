@@ -28,6 +28,10 @@ const HARNESS_ENV_KEYS: &[&str] = &[
     "ANVIL_HARNESS",
     "ANVIL_SESSION_ID",
     "ANVIL_SESSION_TAG",
+    "ANVIL_WEB_AUTO_ENROLL",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
 ];
 
 fn anvil_bin() -> &'static str {
@@ -417,7 +421,7 @@ fn serve_cli_tdd_web_alias_and_catalog_enroll_list_unenroll_lifecycle() {
     let neutral_cwd = tmp.path().join("neutral-dir");
     let uninit_dir = tmp.path().join("uninit-dir");
     fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&neutral_cwd).unwrap();
+    fs::create_dir_all(neutral_cwd.join(".git")).unwrap();
     fs::create_dir_all(&uninit_dir).unwrap();
     bootstrap_demo_repo(&repo, &home);
 
@@ -875,4 +879,624 @@ fn serve_cli_tdd_security_guards_symlink_rejection_origin_validation_and_write_r
         "readiness JSON must never leak CSRF token: {ready_str}"
     );
     let _ = server.terminate_gracefully();
+}
+
+fn non_temp_test_scratch() -> tempfile::TempDir {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("anvil-t004-2-cli-scratch");
+    fs::create_dir_all(&base).unwrap();
+    let canonical_base = fs::canonicalize(&base).unwrap();
+    tempfile::Builder::new()
+        .prefix("t004-2-")
+        .tempdir_in(&canonical_base)
+        .unwrap()
+}
+
+fn http_post_json(port: u16, path: &str, csrf: &str, body: &str) -> HttpResp {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect 127.0.0.1");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-Anvil-CSRF: {csrf}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header separator");
+    let header_text = String::from_utf8_lossy(&raw[..sep]).into_owned();
+    let status = header_text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("HTTP status code");
+    let decoded = decode_http_body(&header_text, &raw[sep + 4..]);
+    HttpResp {
+        status,
+        headers: header_text,
+        body: decoded,
+    }
+}
+
+#[test]
+fn serve_cli_tdd_v2_catalog_compat_preserves_additive_fields_and_live_workspace_sources() {
+    let scratch = non_temp_test_scratch();
+    let home = scratch.path().join("home");
+    let neutral_cwd = scratch.path().join("neutral");
+    let repo_cfg = scratch.path().join("repo-config");
+    let repo_web = scratch.path().join("repo-web");
+    let repo_auto = scratch.path().join("repo-auto");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(neutral_cwd.join(".git")).unwrap();
+    // Create independent `.git` boundary directories so workspace discovery stays inside each fixture repo.
+    fs::create_dir_all(repo_cfg.join(".git")).unwrap();
+    fs::create_dir_all(repo_web.join(".git")).unwrap();
+    fs::create_dir_all(repo_auto.join(".git")).unwrap();
+    bootstrap_demo_repo(&repo_cfg, &home);
+    bootstrap_demo_repo(&repo_web, &home);
+    bootstrap_demo_repo(&repo_auto, &home);
+
+    let cfg_path = scratch.path().join("custom-v2-catalog.json");
+    let cfg_s = cfg_path.to_str().unwrap();
+
+    // 1. Seed a schema v1 catalog (no `source` / `opened_at`) -> `serve list` reads it as `config`, `removable: false`.
+    let canon_web = fs::canonicalize(&repo_web).unwrap();
+    let state_web = fs::canonicalize(
+        home.join(".anvil")
+            .join("workspaces")
+            .join(anvil_store::workspace_key_for_root(&canon_web))
+            .join(".anvil"),
+    )
+    .unwrap();
+    let web_id = anvil_server::EnrolledRepository::repository_id_for_root(&canon_web);
+
+    let v1_json = serde_json::json!({
+        "schema_version": 1,
+        "repositories": [
+            {
+                "id": web_id,
+                "label": "Legacy V1 Repo",
+                "project_id": "serve-demo",
+                "repo_root": canon_web,
+                "state_dir": state_web,
+                "native_writer": true
+            }
+        ]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&v1_json).unwrap()).unwrap();
+
+    let (ok_v1_list, v1_list, _, err_v1) = run_cli(
+        &neutral_cwd,
+        &home,
+        &[],
+        &["--json", "serve", "--config", cfg_s, "list"],
+    );
+    assert!(ok_v1_list, "v1 catalog list failed: {v1_list} / {err_v1}");
+    assert_eq!(v1_list["data"]["schema_version"], 1);
+    assert_eq!(v1_list["data"]["count"], 1);
+    assert_eq!(v1_list["data"]["repositories"][0]["source"], "config");
+    assert_eq!(v1_list["data"]["repositories"][0]["removable"], false);
+
+    // 2. Write a v2 catalog with `web_ui`, `auto_prd`, and additive `port`/`allowed_https_origins`/`remote_hosts`.
+    let canon_auto = fs::canonicalize(&repo_auto).unwrap();
+    let state_auto = fs::canonicalize(
+        home.join(".anvil")
+            .join("workspaces")
+            .join(anvil_store::workspace_key_for_root(&canon_auto))
+            .join(".anvil"),
+    )
+    .unwrap();
+    let auto_id = anvil_server::EnrolledRepository::repository_id_for_root(&canon_auto);
+
+    let v2_seed = serde_json::json!({
+        "schema_version": 2,
+        "repositories": [
+            {
+                "id": web_id,
+                "label": "Web Opened Repo",
+                "project_id": "serve-demo",
+                "repo_root": canon_web,
+                "state_dir": state_web,
+                "native_writer": true,
+                "source": "web_ui",
+                "opened_at": "2026-12-08T10:00:00Z"
+            },
+            {
+                "id": auto_id,
+                "label": "Auto PRD Repo",
+                "project_id": "serve-demo",
+                "repo_root": canon_auto,
+                "state_dir": state_auto,
+                "native_writer": true,
+                "source": "auto_prd",
+                "opened_at": "2026-12-08T10:05:00Z"
+            }
+        ],
+        "port": 9442,
+        "allowed_https_origins": ["https://anvil.example.test"],
+        "remote_hosts": [
+            {
+                "id": "peer-node",
+                "label": "Peer Node",
+                "url": "https://peer.example.test"
+            }
+        ]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&v2_seed).unwrap()).unwrap();
+
+    // 3. `serve enroll` writes schema v2 `source: "config"` (`removable: false`) and preserves additive fields & dynamic entries!
+    let (ok_enr, enr_j, _, err_enr) = run_cli(
+        &neutral_cwd,
+        &home,
+        &[],
+        &[
+            "--json",
+            "serve",
+            "--config",
+            cfg_s,
+            "enroll",
+            repo_cfg.to_str().unwrap(),
+            "--label",
+            "Config Enrolled Repo",
+        ],
+    );
+    assert!(ok_enr, "v2 enroll failed: {enr_j} / {err_enr}");
+    assert_eq!(enr_j["data"]["schema_version"], 2);
+    assert_eq!(enr_j["data"]["enrolled_count"], 3);
+    assert_eq!(enr_j["data"]["repository"]["source"], "config");
+    assert_eq!(enr_j["data"]["repository"]["removable"], false);
+    let cfg_id = enr_j["data"]["repository"]["id"]
+        .as_str()
+        .expect("cfg_id")
+        .to_owned();
+
+    // Verify exact wire-schema round-trip through `anvil_server::workspaces::load_serve_catalog`!
+    let server_loaded = anvil_server::workspaces::load_serve_catalog(&cfg_path)
+        .expect("anvil-server must parse CLI-written v2 serve-catalog.json cleanly");
+    assert_eq!(server_loaded.schema_version, 2);
+    assert_eq!(server_loaded.port, Some(9442));
+    assert_eq!(
+        server_loaded.allowed_https_origins,
+        vec!["https://anvil.example.test"]
+    );
+    assert_eq!(server_loaded.remote_hosts.len(), 1);
+    assert_eq!(server_loaded.remote_hosts[0].id, "peer-node");
+    assert_eq!(server_loaded.repositories.len(), 3);
+
+    // 4. `serve list` reports true `source` & `removable` for all three origins.
+    let (ok_ls, ls_j, _, err_ls) = run_cli(
+        &neutral_cwd,
+        &home,
+        &[],
+        &["--json", "serve", "--config", cfg_s, "list"],
+    );
+    assert!(ok_ls, "v2 list failed: {ls_j} / {err_ls}");
+    let listed = ls_j["data"]["repositories"].as_array().unwrap();
+    assert_eq!(listed.len(), 3);
+    let by_id = |target: &str| {
+        listed
+            .iter()
+            .find(|r| r["id"].as_str() == Some(target))
+            .unwrap_or_else(|| panic!("missing repo {target} in {ls_j}"))
+    };
+    assert_eq!(by_id(&cfg_id)["source"], "config");
+    assert_eq!(by_id(&cfg_id)["removable"], false);
+    assert_eq!(by_id(&web_id)["source"], "web_ui");
+    assert_eq!(by_id(&web_id)["removable"], true);
+    assert_eq!(by_id(&auto_id)["source"], "auto_prd");
+    assert_eq!(by_id(&auto_id)["removable"], true);
+
+    // 5. Launch live `anvil-rs serve --config <cfg> --allow-writes` -> WorkspaceRegistry preserves
+    //    true persisted `source`/`removable`, allows closing `auto_prd`, and blocks closing `config` (409)!
+    let (server, ready, _) = ServerGuard::spawn(
+        &neutral_cwd,
+        &home,
+        &[
+            "--json",
+            "--actor",
+            "operator",
+            "serve",
+            "--config",
+            cfg_s,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--allow-writes",
+        ],
+    );
+    let port = u16::try_from(ready["data"]["port"].as_u64().unwrap()).unwrap();
+    let cat = http_get(port, "/api/v2/catalog");
+    assert_eq!(cat.status, 200);
+    let cat_j: Value = serde_json::from_slice(&cat.body).unwrap();
+    let live_repos = cat_j["repositories"].as_array().unwrap();
+    assert_eq!(live_repos.len(), 3);
+    let live_by_id = |target: &str| {
+        live_repos
+            .iter()
+            .find(|r| r["id"].as_str() == Some(target))
+            .unwrap()
+    };
+    assert_eq!(live_by_id(&cfg_id)["source"], "config");
+    assert_eq!(live_by_id(&cfg_id)["removable"], false);
+    assert_eq!(live_by_id(&web_id)["source"], "web_ui");
+    assert_eq!(live_by_id(&web_id)["removable"], true);
+    assert_eq!(live_by_id(&auto_id)["source"], "auto_prd");
+    assert_eq!(live_by_id(&auto_id)["removable"], true);
+
+    let csrf = cat_j["csrf_token"].as_str().expect("csrf token");
+
+    let close_cfg = http_post_json(
+        port,
+        &format!("/api/v2/repositories/{cfg_id}/close"),
+        csrf,
+        "{}",
+    );
+    assert_eq!(
+        close_cfg.status,
+        409,
+        "closing config-managed repo must return 409: {}",
+        String::from_utf8_lossy(&close_cfg.body)
+    );
+
+    let close_auto = http_post_json(
+        port,
+        &format!("/api/v2/repositories/{auto_id}/close"),
+        csrf,
+        "{}",
+    );
+    assert_eq!(
+        close_auto.status,
+        200,
+        "closing auto_prd repo must succeed: {}",
+        String::from_utf8_lossy(&close_auto.body)
+    );
+    let _ = server.terminate_gracefully();
+
+    // 6. `serve unenroll` removes `web_ui` while preserving additive v2 fields cleanly.
+    let (ok_un, un_j, _, err_un) = run_cli(
+        &neutral_cwd,
+        &home,
+        &[],
+        &["--json", "serve", "--config", cfg_s, "unenroll", &web_id],
+    );
+    assert!(ok_un, "unenroll failed: {un_j} / {err_un}");
+    assert_eq!(un_j["data"]["removed"], true);
+    assert_eq!(un_j["data"]["source"], "web_ui");
+    assert_eq!(un_j["data"]["remaining_count"], 1);
+
+    let after_un = anvil_server::workspaces::load_serve_catalog(&cfg_path).unwrap();
+    assert_eq!(after_un.schema_version, 2);
+    assert_eq!(after_un.port, Some(9442));
+    assert_eq!(
+        after_un.allowed_https_origins,
+        vec!["https://anvil.example.test"]
+    );
+    assert_eq!(after_un.remote_hosts.len(), 1);
+    assert_eq!(after_un.repositories.len(), 1);
+    assert_eq!(after_un.repositories[0].id, cfg_id);
+    assert!(!home.join(".anvil").join("web").exists());
+
+    // 7. Enforce the 64-workspace cap on `serve enroll` fail-closed.
+    let full_cfg_path = scratch.path().join("full-64-catalog.json");
+    let mut full_repos = Vec::with_capacity(64);
+    for idx in 0..64usize {
+        let fake_root = scratch.path().join(format!("slot-{idx:02}"));
+        let fake_state = fake_root.join(".anvil");
+        full_repos.push(serde_json::json!({
+            "id": format!("{idx:024x}"),
+            "label": format!("Slot {idx}"),
+            "project_id": format!("slot-{idx}"),
+            "repo_root": fake_root,
+            "state_dir": fake_state,
+            "native_writer": true,
+            "source": "config"
+        }));
+    }
+    fs::write(
+        &full_cfg_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 2,
+            "repositories": full_repos
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (ok_cap, cap_j, _, _) = run_cli(
+        &neutral_cwd,
+        &home,
+        &[],
+        &[
+            "--json",
+            "serve",
+            "--config",
+            full_cfg_path.to_str().unwrap(),
+            "enroll",
+            repo_cfg.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !ok_cap,
+        "enrolling 65th repository must fail closed: {cap_j}"
+    );
+    assert_eq!(cap_j["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_precedence() {
+    let scratch = non_temp_test_scratch();
+
+    // --- AC1: Non-temporary repo auto-enrolls as `source: "auto_prd"` (`removable: true`) ---
+    let home_ac1 = scratch.path().join("home-ac1");
+    let repo_real = scratch.path().join("real-workspace");
+    let repo_hot = scratch.path().join("hot-reload-workspace");
+    let neutral_cwd = scratch.path().join("neutral-ac1");
+    fs::create_dir_all(&home_ac1).unwrap();
+    fs::create_dir_all(repo_real.join(".git")).unwrap();
+    fs::create_dir_all(repo_hot.join(".git")).unwrap();
+    fs::create_dir_all(neutral_cwd.join(".git")).unwrap();
+
+    let (ok_init, init_j, _, err_init) = run_cli(
+        &repo_real,
+        &home_ac1,
+        &[],
+        &["--json", "init", "--name", "Auto Enroll Demo"],
+    );
+    assert!(ok_init, "init failed: {init_j} / {err_init}");
+    let prd_path = init_j["data"]["prd_path"].as_str().expect("prd_path");
+    fs::write(
+        prd_path,
+        "# PRD: Auto Enroll Demo\n\n## Summary\nAuto enroll test.\n\n## Goals\n- Auto enroll non-temp repo.\n\n## Requirements\n- R001: Auto-enroll on prd parse.\n",
+    )
+    .unwrap();
+
+    let catalog_path = home_ac1.join(".anvil").join("serve-catalog.json");
+    assert!(
+        !catalog_path.exists(),
+        "init alone must not create serve-catalog.json"
+    );
+
+    let (ok_parse, parse_j, _, err_parse) =
+        run_cli(&repo_real, &home_ac1, &[], &["--json", "prd", "parse"]);
+    assert!(ok_parse, "prd parse failed: {parse_j} / {err_parse}");
+    assert!(
+        catalog_path.is_file(),
+        "prd parse in real non-temp repo must create ~/.anvil/serve-catalog.json"
+    );
+    assert!(
+        !home_ac1.join(".anvil").join("web").exists(),
+        "must never create or couple to legacy Python ~/.anvil/web/"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&catalog_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "auto-enrolled serve-catalog.json must be 0600");
+    }
+
+    let disk_cat = anvil_server::workspaces::load_serve_catalog(&catalog_path)
+        .expect("anvil-server must parse auto-enrolled serve-catalog.json cleanly");
+    assert_eq!(disk_cat.schema_version, 2);
+    assert_eq!(disk_cat.repositories.len(), 1);
+    let expected_id = anvil_server::EnrolledRepository::repository_id_for_root(&repo_real);
+    assert_eq!(disk_cat.repositories[0].id, expected_id);
+    assert_eq!(disk_cat.repositories[0].label, "Auto Enroll Demo");
+    assert!(disk_cat.repositories[0].opened_at.is_some());
+
+    let (ok_list, list_j, _, _) =
+        run_cli(&neutral_cwd, &home_ac1, &[], &["--json", "serve", "list"]);
+    assert!(ok_list);
+    assert_eq!(list_j["data"]["count"], 1);
+    assert_eq!(list_j["data"]["repositories"][0]["id"], expected_id);
+    assert_eq!(list_j["data"]["repositories"][0]["source"], "auto_prd");
+    assert_eq!(list_j["data"]["repositories"][0]["removable"], true);
+
+    // Promote to `source: "config"` via explicit `serve enroll`, then re-run `prd parse`:
+    // `prd parse` MUST NOT overwrite the existing `source: "config"` entry or its custom label!
+    let (ok_pin, pin_j, _, err_pin) = run_cli(
+        &neutral_cwd,
+        &home_ac1,
+        &[],
+        &[
+            "--json",
+            "serve",
+            "enroll",
+            repo_real.to_str().unwrap(),
+            "--label",
+            "Pinned Config Label",
+            "--read-only",
+        ],
+    );
+    assert!(ok_pin, "serve enroll failed: {pin_j} / {err_pin}");
+    assert_eq!(pin_j["data"]["repository"]["source"], "config");
+    assert_eq!(pin_j["data"]["repository"]["removable"], false);
+
+    let (ok_reparse, reparse_j, _, err_reparse) =
+        run_cli(&repo_real, &home_ac1, &[], &["--json", "prd", "parse"]);
+    assert!(ok_reparse, "reparse failed: {reparse_j} / {err_reparse}");
+
+    let (ok_list2, list_j2, _, _) =
+        run_cli(&neutral_cwd, &home_ac1, &[], &["--json", "serve", "list"]);
+    assert!(ok_list2);
+    assert_eq!(list_j2["data"]["count"], 1);
+    assert_eq!(list_j2["data"]["repositories"][0]["source"], "config");
+    assert_eq!(list_j2["data"]["repositories"][0]["removable"], false);
+    assert_eq!(
+        list_j2["data"]["repositories"][0]["label"],
+        "Pinned Config Label"
+    );
+    assert_eq!(list_j2["data"]["repositories"][0]["native_writer"], false);
+
+    // Live hot-reload verification: launch `anvil-rs serve` from neutral dir, then run `prd parse`
+    // in a brand-new non-temp repo (`repo_hot`) and confirm `GET /api/v2/catalog` picks it up
+    // live as `source: "auto_prd"`, `removable: true` with zero server restart!
+    let (server, ready, _) = ServerGuard::spawn(
+        &neutral_cwd,
+        &home_ac1,
+        &[
+            "--json",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--frontier-rescan-ms",
+            "100",
+        ],
+    );
+    let port = u16::try_from(ready["data"]["port"].as_u64().unwrap()).unwrap();
+    let (ok_init_hot, init_hot, _, err_init_hot) = run_cli(
+        &repo_hot,
+        &home_ac1,
+        &[],
+        &["--json", "init", "--name", "Hot Reload Demo"],
+    );
+    assert!(ok_init_hot, "init hot failed: {init_hot} / {err_init_hot}");
+    fs::write(
+        init_hot["data"]["prd_path"].as_str().unwrap(),
+        "# PRD: Hot Reload Demo\n\n## Summary\nHot reload test.\n\n## Goals\n- Live catalog reload.\n\n## Requirements\n- R001: Live reload on prd parse.\n",
+    )
+    .unwrap();
+    let (ok_parse_hot, parse_hot, _, err_parse_hot) =
+        run_cli(&repo_hot, &home_ac1, &[], &["--json", "prd", "parse"]);
+    assert!(
+        ok_parse_hot,
+        "prd parse hot failed: {parse_hot} / {err_parse_hot}"
+    );
+
+    let hot_id = anvil_server::EnrolledRepository::repository_id_for_root(&repo_hot);
+    let live_cat = http_get(port, "/api/v2/catalog");
+    assert_eq!(live_cat.status, 200);
+    let live_cat_j: Value = serde_json::from_slice(&live_cat.body).unwrap();
+    let live_repos = live_cat_j["repositories"].as_array().unwrap();
+    let hot_entry = live_repos
+        .iter()
+        .find(|r| r["id"].as_str() == Some(hot_id.as_str()))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected live server catalog to hot-reload auto_prd repo {hot_id}: {live_cat_j}"
+            )
+        });
+    assert_eq!(hot_entry["source"], "auto_prd");
+    assert_eq!(hot_entry["removable"], true);
+    let _ = server.terminate_gracefully();
+
+    // --- AC2a: `ANVIL_WEB_AUTO_ENROLL=0` skips enrollment and exits 0 ---
+    let home_opt_out = scratch.path().join("home-opt-out");
+    let repo_opt_out = scratch.path().join("repo-opt-out");
+    fs::create_dir_all(&home_opt_out).unwrap();
+    fs::create_dir_all(repo_opt_out.join(".git")).unwrap();
+    let (ok_init2, init_j2, _, _) = run_cli(
+        &repo_opt_out,
+        &home_opt_out,
+        &[],
+        &["--json", "init", "--name", "Opt Out Demo"],
+    );
+    assert!(ok_init2);
+    fs::write(
+        init_j2["data"]["prd_path"].as_str().unwrap(),
+        "# PRD: Opt Out Demo\n\n## Summary\nOpt out test.\n\n## Goals\n- Skip auto enroll.\n\n## Requirements\n- R001: Respect ANVIL_WEB_AUTO_ENROLL=0.\n",
+    )
+    .unwrap();
+
+    let (ok_off, off_j, _, err_off) = run_cli(
+        &repo_opt_out,
+        &home_opt_out,
+        &[("ANVIL_WEB_AUTO_ENROLL", "0")],
+        &["--json", "prd", "parse"],
+    );
+    assert!(
+        ok_off,
+        "prd parse with ANVIL_WEB_AUTO_ENROLL=0 must exit 0: {off_j} / {err_off}"
+    );
+    assert!(
+        !home_opt_out
+            .join(".anvil")
+            .join("serve-catalog.json")
+            .exists(),
+        "ANVIL_WEB_AUTO_ENROLL=0 must write zero entries to ~/.anvil/serve-catalog.json"
+    );
+    assert!(!home_opt_out.join(".anvil").join("web").exists());
+
+    // --- AC2b: System temp path skips enrollment and exits 0 ---
+    let sys_tmp = tempfile::tempdir().unwrap();
+    let home_tmp = scratch.path().join("home-tmp-skip");
+    let repo_tmp = sys_tmp.path().join("temp-repo");
+    fs::create_dir_all(&home_tmp).unwrap();
+    fs::create_dir_all(&repo_tmp).unwrap();
+    let (ok_init3, init_j3, _, _) = run_cli(
+        &repo_tmp,
+        &home_tmp,
+        &[],
+        &["--json", "init", "--name", "Temp Repo Demo"],
+    );
+    assert!(ok_init3);
+    fs::write(
+        init_j3["data"]["prd_path"].as_str().unwrap(),
+        "# PRD: Temp Repo Demo\n\n## Summary\nTemp repo test.\n\n## Goals\n- Skip temp dirs.\n\n## Requirements\n- R001: Do not enroll temp directories.\n",
+    )
+    .unwrap();
+
+    let (ok_tmp_parse, tmp_j, _, err_tmp) =
+        run_cli(&repo_tmp, &home_tmp, &[], &["--json", "prd", "parse"]);
+    assert!(
+        ok_tmp_parse,
+        "prd parse in temp dir must exit 0: {tmp_j} / {err_tmp}"
+    );
+    assert!(
+        !home_tmp.join(".anvil").join("serve-catalog.json").exists(),
+        "system temp directory must write zero entries to ~/.anvil/serve-catalog.json"
+    );
+    assert!(!home_tmp.join(".anvil").join("web").exists());
+
+    // --- Security resilience: symlinked ~/.anvil/serve-catalog.json never breaks `prd parse` or writes decoy ---
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let home_sym = scratch.path().join("home-symlink");
+        let repo_sym = scratch.path().join("repo-symlink-test");
+        let decoy = scratch.path().join("decoy-target.json");
+        fs::create_dir_all(home_sym.join(".anvil")).unwrap();
+        fs::create_dir_all(repo_sym.join(".git")).unwrap();
+        fs::write(&decoy, "{\"sentinel\":true}\n").unwrap();
+        symlink(&decoy, home_sym.join(".anvil").join("serve-catalog.json")).unwrap();
+
+        let (ok_init4, init_j4, _, _) = run_cli(
+            &repo_sym,
+            &home_sym,
+            &[],
+            &["--json", "init", "--name", "Symlink Guard Demo"],
+        );
+        assert!(ok_init4);
+        fs::write(
+            init_j4["data"]["prd_path"].as_str().unwrap(),
+            "# PRD: Symlink Guard Demo\n\n## Summary\nSymlink guard.\n\n## Goals\n- Never follow symlink.\n\n## Requirements\n- R001: Fail closed on symlink catalog without breaking prd parse.\n",
+        )
+        .unwrap();
+
+        let (ok_sym_parse, sym_j, _, err_sym) =
+            run_cli(&repo_sym, &home_sym, &[], &["--json", "prd", "parse"]);
+        assert!(
+            ok_sym_parse,
+            "prd parse must still exit 0 when ~/.anvil/serve-catalog.json is a symlink: {sym_j} / {err_sym}"
+        );
+        assert_eq!(
+            fs::read_to_string(&decoy).unwrap(),
+            "{\"sentinel\":true}\n",
+            "auto-enroll must never follow symlink or overwrite target"
+        );
+    }
 }

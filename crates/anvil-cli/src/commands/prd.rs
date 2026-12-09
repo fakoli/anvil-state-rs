@@ -379,6 +379,21 @@ pub fn handle_prd(
             let outcome =
                 store.sync_prd_bytes(prd_id.clone(), raw_text.as_bytes(), metadata, actor, now)?;
 
+            // Best-effort clean-slate `serve-catalog.json` v2 auto-enrollment (`R004`, `T004.2`):
+            // skips system temp paths and `ANVIL_WEB_AUTO_ENROLL=0`, never overwrites `config`/`web_ui`,
+            // and never fails `prd parse`.
+            if let Ok(status) = store.status() {
+                let _ = anvil_mcp::serve_catalog::auto_enroll_prd_workspace(
+                    &ws.repo_root,
+                    &ws.checkout_root,
+                    &ws.state_dir,
+                    &status.project_id,
+                    &status.name,
+                    now,
+                    &|key| std::env::var(key).ok(),
+                );
+            }
+
             let (outcome_label, event_id, managed_path, prd_view) = match &outcome {
                 PrdSyncOutcome::Created {
                     event,

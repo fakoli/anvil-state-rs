@@ -2701,3 +2701,199 @@ async fn security_regressions_managed_prd_fail_closed_harness_override_and_symli
 
     client.shutdown().await;
 }
+
+fn non_temp_mcp_scratch() -> TempDir {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("anvil-t004-2-mcp-scratch");
+    fs::create_dir_all(&base).expect("create non-temp scratch base");
+    let canonical_base = fs::canonicalize(&base).expect("canonicalize non-temp scratch base");
+    tempfile::Builder::new()
+        .prefix("mcp-t004-2-")
+        .tempdir_in(&canonical_base)
+        .expect("create non-temp scratch dir")
+}
+
+#[tokio::test]
+async fn mcp_tdd_parse_prd_auto_enroll_non_temp_preserves_config_and_skips_opt_out_and_temp() {
+    use anvil_mcp::serve_catalog::{
+        CatalogWorkspaceEntry, CatalogWorkspaceSource, SERVE_CATALOG_FILENAME,
+        SERVE_CATALOG_SCHEMA_V2, ServeCatalogFile, WEB_AUTO_ENROLL_ENV_VAR, load_serve_catalog,
+        repository_id_for_root, save_serve_catalog,
+    };
+
+    let scratch = non_temp_mcp_scratch();
+
+    // 1. AC1: MCP `parse_prd` in a real non-temporary repository auto-enrolls `source: "auto_prd"`
+    //    into `~/.anvil/serve-catalog.json` v2 without touching legacy `~/.anvil/web/`.
+    let home_ac1 = scratch.path().join("home-ac1");
+    let repo_real = scratch.path().join("mcp-real-repo");
+    fs::create_dir_all(&home_ac1).expect("create home_ac1");
+    fs::create_dir_all(repo_real.join(".git")).expect("create repo_real .git");
+
+    let mut env_ac1 = BTreeMap::new();
+    env_ac1.insert("HOME".to_owned(), home_ac1.display().to_string());
+    env_ac1.insert("ANVIL_ACTOR".to_owned(), "mcp-auto-enroll".to_owned());
+
+    let cfg_ac1 = McpServerConfig {
+        planning_override: Some(true),
+        project_root: Some(repo_real.clone()),
+        ..McpServerConfig::default()
+    };
+    let mut client = LiveMcpClient::spawn(cfg_ac1, env_ac1).await;
+    let init_data = client
+        .call_ok("init_project", json!({ "name": "MCP Real Project" }))
+        .await;
+    let prd_path = PathBuf::from(init_data["prd_path"].as_str().expect("prd_path"));
+    fs::write(&prd_path, SAMPLE_PRD_V1).expect("write SAMPLE_PRD_V1");
+
+    let catalog_path = home_ac1.join(".anvil").join(SERVE_CATALOG_FILENAME);
+    assert!(
+        !catalog_path.exists(),
+        "init_project alone must not write serve-catalog.json"
+    );
+
+    let parse_data = client.call_ok("parse_prd", json!({})).await;
+    assert_eq!(parse_data["action"], "parsed");
+    assert!(
+        catalog_path.is_file(),
+        "MCP parse_prd in non-temp repo must write ~/.anvil/serve-catalog.json"
+    );
+    assert!(
+        !home_ac1.join(".anvil").join("web").exists(),
+        "MCP parse_prd must never couple to Python ~/.anvil/web/"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&catalog_path)
+            .expect("catalog meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "serve-catalog.json must be owner-private 0600");
+    }
+
+    let loaded = load_serve_catalog(&catalog_path).expect("load v2 serve-catalog.json");
+    assert_eq!(loaded.schema_version, SERVE_CATALOG_SCHEMA_V2);
+    assert_eq!(loaded.repositories.len(), 1);
+    let expected_id = repository_id_for_root(&repo_real);
+    assert_eq!(loaded.repositories[0].id, expected_id);
+    assert_eq!(loaded.repositories[0].label, "MCP Real Project");
+    assert_eq!(
+        loaded.repositories[0].source,
+        CatalogWorkspaceSource::AutoPrd
+    );
+    assert!(loaded.repositories[0].is_removable());
+    assert!(loaded.repositories[0].opened_at.is_some());
+
+    // 2. Existing `source: "config"` entry MUST NOT be overwritten when MCP `parse_prd` succeeds again.
+    let pinned_catalog = ServeCatalogFile {
+        schema_version: SERVE_CATALOG_SCHEMA_V2,
+        repositories: vec![CatalogWorkspaceEntry {
+            id: expected_id.clone(),
+            label: "Operator Pinned Config".to_owned(),
+            project_id: loaded.repositories[0].project_id.clone(),
+            repo_root: loaded.repositories[0].repo_root.clone(),
+            state_dir: loaded.repositories[0].state_dir.clone(),
+            native_writer: false,
+            source: CatalogWorkspaceSource::Config,
+            opened_at: Some("2026-12-08T00:00:00Z".to_owned()),
+        }],
+        port: Some(9443),
+        allowed_https_origins: vec!["https://mcp.example.test".to_owned()],
+        remote_hosts: Vec::new(),
+    };
+    save_serve_catalog(&catalog_path, &pinned_catalog).expect("save pinned config catalog");
+
+    let reparse_data = client.call_ok("parse_prd", json!({})).await;
+    assert_eq!(reparse_data["action"], "unchanged");
+
+    let after_reparse = load_serve_catalog(&catalog_path).expect("reload catalog");
+    assert_eq!(after_reparse.repositories.len(), 1);
+    assert_eq!(
+        after_reparse.repositories[0].source,
+        CatalogWorkspaceSource::Config
+    );
+    assert!(!after_reparse.repositories[0].is_removable());
+    assert_eq!(
+        after_reparse.repositories[0].label,
+        "Operator Pinned Config"
+    );
+    assert!(!after_reparse.repositories[0].native_writer);
+    assert_eq!(after_reparse.port, Some(9443));
+    assert_eq!(
+        after_reparse.allowed_https_origins,
+        vec!["https://mcp.example.test"]
+    );
+    client.shutdown().await;
+
+    // 3. AC2a: `ANVIL_WEB_AUTO_ENROLL=0` skips enrollment cleanly while MCP `parse_prd` succeeds.
+    let home_off = scratch.path().join("home-opt-out");
+    let repo_off = scratch.path().join("mcp-opt-out-repo");
+    fs::create_dir_all(&home_off).expect("create home_off");
+    fs::create_dir_all(repo_off.join(".git")).expect("create repo_off .git");
+
+    let mut env_off = BTreeMap::new();
+    env_off.insert("HOME".to_owned(), home_off.display().to_string());
+    env_off.insert(WEB_AUTO_ENROLL_ENV_VAR.to_owned(), "0".to_owned());
+    env_off.insert("ANVIL_ACTOR".to_owned(), "mcp-opt-out".to_owned());
+
+    let cfg_off = McpServerConfig {
+        planning_override: Some(true),
+        project_root: Some(repo_off),
+        ..McpServerConfig::default()
+    };
+    let mut client_off = LiveMcpClient::spawn(cfg_off, env_off).await;
+    let init_off = client_off
+        .call_ok("init_project", json!({ "name": "MCP Opt Out" }))
+        .await;
+    fs::write(init_off["prd_path"].as_str().unwrap(), SAMPLE_PRD_V1).expect("write prd");
+    let parse_off = client_off.call_ok("parse_prd", json!({})).await;
+    assert_eq!(parse_off["action"], "parsed");
+    assert!(
+        !home_off
+            .join(".anvil")
+            .join(SERVE_CATALOG_FILENAME)
+            .exists(),
+        "ANVIL_WEB_AUTO_ENROLL=0 must write zero entries to ~/.anvil/serve-catalog.json"
+    );
+    assert!(!home_off.join(".anvil").join("web").exists());
+    client_off.shutdown().await;
+
+    // 4. AC2b: Repository inside system temp path skips enrollment cleanly while MCP `parse_prd` succeeds.
+    let sys_tmp = TempDir::new().expect("create system temp dir");
+    let home_tmp = scratch.path().join("home-sys-tmp");
+    let repo_tmp = sys_tmp.path().join("mcp-temp-repo");
+    fs::create_dir_all(&home_tmp).expect("create home_tmp");
+    fs::create_dir_all(&repo_tmp).expect("create repo_tmp");
+
+    let mut env_tmp = BTreeMap::new();
+    env_tmp.insert("HOME".to_owned(), home_tmp.display().to_string());
+    env_tmp.insert("ANVIL_ACTOR".to_owned(), "mcp-temp-skip".to_owned());
+
+    let cfg_tmp = McpServerConfig {
+        planning_override: Some(true),
+        project_root: Some(repo_tmp),
+        ..McpServerConfig::default()
+    };
+    let mut client_tmp = LiveMcpClient::spawn(cfg_tmp, env_tmp).await;
+    let init_tmp = client_tmp
+        .call_ok("init_project", json!({ "name": "MCP Temp Repo" }))
+        .await;
+    fs::write(init_tmp["prd_path"].as_str().unwrap(), SAMPLE_PRD_V1).expect("write prd");
+    let parse_tmp = client_tmp.call_ok("parse_prd", json!({})).await;
+    assert_eq!(parse_tmp["action"], "parsed");
+    assert!(
+        !home_tmp
+            .join(".anvil")
+            .join(SERVE_CATALOG_FILENAME)
+            .exists(),
+        "temp directory repo must write zero entries to ~/.anvil/serve-catalog.json"
+    );
+    assert!(!home_tmp.join(".anvil").join("web").exists());
+    client_tmp.shutdown().await;
+}

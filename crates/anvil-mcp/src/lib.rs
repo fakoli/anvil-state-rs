@@ -20,6 +20,7 @@
 //!      `antigravity`) -> `39` tools; non-deferred or unknown harnesses (`codex`,
 //!      `pi`, unset) default to the lean `27`-tool execution surface.
 
+pub mod serve_catalog;
 pub mod tools;
 
 use std::collections::BTreeMap;
@@ -84,6 +85,7 @@ const SNAPSHOT_ENV_KEYS: &[&str] = &[
     "ANVIL_STATE_LAYOUT",
     "ANVIL_SESSION_ID",
     "ANVIL_SESSION_TAG",
+    "ANVIL_WEB_AUTO_ENROLL",
     "CLAUDE_CODE",
     "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
@@ -98,6 +100,9 @@ const SNAPSHOT_ENV_KEYS: &[&str] = &[
     "HOME",
     "USERPROFILE",
     "USER",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
 ];
 
 /// Sorted manifest of the `27` steady-state execution MCP tools.
