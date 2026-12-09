@@ -1737,6 +1737,7 @@ pub fn handle_submit(
         .timeout_secs
         .unwrap_or(ws.config.max_command_timeout_secs)
         .max(1);
+    let mut attempt_inputs = Vec::with_capacity(args.cmds.len());
     let mut command_proofs = Vec::with_capacity(args.cmds.len());
     for (idx, cmd) in args.cmds.iter().enumerate() {
         let exec = runner.run(&CommandSpec {
@@ -1757,8 +1758,8 @@ pub fn handle_submit(
         let stdout_sha256 = sha256_hex(&exec.stdout);
         let stderr_sha256 = sha256_hex(&exec.stderr);
 
-        // Losslessly persist every passing and failing attempt with exact duration_ms (`R007`).
-        let _attempt_ev = store.record_evidence_attempt(RecordEvidenceAttemptInput {
+        // Collect every passing and failing attempt with exact duration_ms (`R007`) for atomic batch persistence.
+        attempt_inputs.push(RecordEvidenceAttemptInput {
             attempt_id,
             task_id: task_id.clone(),
             claim_id: claim_id.clone(),
@@ -1771,7 +1772,7 @@ pub fn handle_submit(
             stderr_sha256: stderr_sha256.clone(),
             working_dir_rel: None,
             now,
-        })?;
+        });
 
         command_proofs.push(CommandProof {
             id: proof_id,
@@ -1822,11 +1823,12 @@ pub fn handle_submit(
 
     // Non-completion evidence categories (`diagnostic`, `blocked`, `advisory`) NEVER satisfy
     // completion claims or transition the task to `needs_review` (`R006`, voice-incident rule).
-    // Command attempts above are already persisted losslessly in `evidence_attempts`.
+    // Persist all captured command attempts atomically in one batch before rejecting.
     if !matches!(
         category,
         EvidenceCategory::Completion | EvidenceCategory::PromotionQuality
     ) {
+        let _ = store.record_evidence_attempts_batch(attempt_inputs)?;
         let gate_preview = preview_evidence_gate(
             &contract,
             Some(&EvidenceGateSubmission {
@@ -1853,7 +1855,14 @@ pub fn handle_submit(
         });
     }
 
-    let ev = store.submit_evidence(&task_id, &claim_id, bundle.clone(), actor.clone(), now)?;
+    let ev = store.submit_evidence_with_attempts(
+        &task_id,
+        &claim_id,
+        attempt_inputs,
+        bundle.clone(),
+        actor.clone(),
+        now,
+    )?;
 
     let gate_preview = preview_evidence_gate(
         &contract,

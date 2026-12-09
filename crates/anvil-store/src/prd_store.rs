@@ -16,7 +16,7 @@
 //! - **Lossless evidence attempts (`R007`):** every passing and failing evidence capture
 //!   attempt is retained with exact `duration_ms` and zero truncation cap.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -30,7 +30,7 @@ use anvil_core::{
     PrdRequirementRecord, PrdRevisedData, PrdStatus, ProofId, StateLayout, TaskId, Timestamp,
     TransitionError, normalize_conflict_path, redact_text, revise_prd, sha256_hex,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
@@ -730,7 +730,8 @@ impl Store {
         &self,
         input: RecordEvidenceAttemptInput,
     ) -> Result<Event, StoreError> {
-        let actor_ref = input.actor.clone();
+        let actor = input.actor.clone();
+        let actor_ref = actor.clone();
         let target_id = input.task_id.as_str().to_owned();
         let now = input.now;
 
@@ -740,87 +741,60 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
-                validate_evidence_attempt_input(&input)?;
-                let _ = projection::load_task(conn, &input.task_id)?;
-                let claim = projection::load_claim(conn, &input.claim_id)?;
-                if claim.task_id != input.task_id {
-                    return Err(StoreError::Transition(
-                        TransitionError::ClaimInvariantFailed {
-                            reason: format!(
-                                "claim {} belongs to task {}, not {}",
-                                claim.claim_id, claim.task_id, input.task_id
-                            ),
-                        },
-                    ));
-                }
-                if claim.status != ClaimStatus::Active {
-                    return Err(StoreError::Transition(
-                        TransitionError::ClaimInvariantFailed {
-                            reason: format!(
-                                "claim {} is {}, not active",
-                                claim.claim_id, claim.status
-                            ),
-                        },
-                    ));
-                }
-                crate::bundles::verify_member_claim_coordinator_guard(
-                    conn,
-                    &claim,
-                    &input.actor,
-                    input.now,
-                    false,
-                )?;
-                if input.now >= claim.lease_expires_at || input.now >= claim.max_expires_at {
-                    return Err(StoreError::ClaimExpired {
-                        claim_id: claim.claim_id.to_string(),
-                        expired_at: claim.lease_expires_at.to_rfc3339_z(),
-                    });
-                }
-                if claim.holder != input.actor {
-                    return Err(StoreError::Transition(
-                        TransitionError::ClaimInvariantFailed {
-                            reason: format!(
-                                "actor {} cannot record evidence attempt for claim {} held by {}",
-                                input.actor, claim.claim_id, claim.holder
-                            ),
-                        },
-                    ));
-                }
-                let duplicate: Option<i64> = conn
-                    .query_row(
-                        "SELECT 1 FROM evidence_attempts WHERE attempt_id = ?1",
-                        params![input.attempt_id.as_str()],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if duplicate.is_some() {
-                    return Err(StoreError::AlreadyExists {
-                        kind: "EvidenceAttempt",
-                        id: input.attempt_id.to_string(),
-                    });
-                }
+                let mut payloads = validate_and_build_attempt_payloads_locked(conn, vec![input])?;
+                let payload = payloads.pop().ok_or_else(|| {
+                    StoreError::Io(std::io::Error::other(
+                        "record_evidence_attempt produced zero payloads",
+                    ))
+                })?;
+                self.append_and_project_locked(lock, conn, actor, now, payload)
+            },
+        )
+    }
 
-                let normalized_working_dir = match input.working_dir_rel.as_deref() {
-                    None | Some(".") | Some("./") => None,
-                    Some(raw) => {
-                        let candidate = raw.strip_suffix('/').unwrap_or(raw);
-                        Some(normalize_conflict_path(candidate)?)
-                    }
-                };
+    /// Losslessly record one or more evidence capture attempts in a single locked, fsynced batch (`R003`, `R007`).
+    ///
+    /// All attempts in a batch must share the same `actor` and `now` timestamp. Fails closed with
+    /// zero partial writes if any attempt violates custody, validation, or uniqueness invariants.
+    pub fn record_evidence_attempts_batch(
+        &self,
+        attempts: Vec<RecordEvidenceAttemptInput>,
+    ) -> Result<Vec<Event>, StoreError> {
+        let Some(first) = attempts.first() else {
+            return Ok(Vec::new());
+        };
+        let batch_actor = first.actor.clone();
+        let batch_now = first.now;
+        let target_id = first.task_id.as_str().to_owned();
+        for item in &attempts {
+            if item.actor != batch_actor {
+                return Err(StoreError::Transition(
+                    TransitionError::ClaimInvariantFailed {
+                        reason: format!(
+                            "batched evidence attempts must share one actor (expected {batch_actor}, got {})",
+                            item.actor
+                        ),
+                    },
+                ));
+            }
+            if item.now != batch_now {
+                return Err(StoreError::Transition(
+                    TransitionError::ClaimInvariantFailed {
+                        reason: "batched evidence attempts must share one timestamp".to_owned(),
+                    },
+                ));
+            }
+        }
+        let actor_ref = batch_actor.clone();
 
-                let payload = EventPayload::EvidenceAttemptRecorded(EvidenceAttemptRecordedData {
-                    attempt_id: input.attempt_id,
-                    task_id: input.task_id,
-                    claim_id: input.claim_id,
-                    command: input.command,
-                    exit_code: input.exit_code,
-                    passed: input.passed,
-                    duration_ms: input.duration_ms,
-                    stdout_sha256: input.stdout_sha256,
-                    stderr_sha256: input.stderr_sha256,
-                    working_dir_rel: normalized_working_dir,
-                });
-                self.append_and_project_locked(lock, conn, input.actor, input.now, payload)
+        self.run_locked_mutation(
+            &actor_ref,
+            "evidence_attempt_recorded",
+            &target_id,
+            batch_now,
+            |lock, conn| {
+                let payloads = validate_and_build_attempt_payloads_locked(conn, attempts)?;
+                self.append_and_project_batch_locked(lock, conn, batch_actor, batch_now, payloads)
             },
         )
     }
@@ -841,6 +815,104 @@ impl Store {
         let conn = open_store_db(&self.db_path(), false)?;
         projection::list_evidence_attempts(&conn, None, None)
     }
+}
+
+/// Validate a batch of evidence capture attempts against live SQLite state (including intra-batch
+/// `attempt_id` uniqueness) and build their canonical `EvidenceAttemptRecorded` event payloads.
+pub(crate) fn validate_and_build_attempt_payloads_locked(
+    conn: &Connection,
+    attempts: Vec<RecordEvidenceAttemptInput>,
+) -> Result<Vec<EventPayload>, StoreError> {
+    let mut payloads = Vec::with_capacity(attempts.len());
+    let mut seen_attempt_ids: BTreeSet<ProofId> = BTreeSet::new();
+    let mut dup_stmt =
+        conn.prepare_cached("SELECT 1 FROM evidence_attempts WHERE attempt_id = ?1")?;
+
+    for input in attempts {
+        validate_evidence_attempt_input(&input)?;
+        if !seen_attempt_ids.insert(input.attempt_id.clone()) {
+            return Err(StoreError::AlreadyExists {
+                kind: "EvidenceAttempt",
+                id: input.attempt_id.to_string(),
+            });
+        }
+        let _ = projection::load_task(conn, &input.task_id)?;
+        let claim = projection::load_claim(conn, &input.claim_id)?;
+        if claim.task_id != input.task_id {
+            return Err(StoreError::Transition(
+                TransitionError::ClaimInvariantFailed {
+                    reason: format!(
+                        "claim {} belongs to task {}, not {}",
+                        claim.claim_id, claim.task_id, input.task_id
+                    ),
+                },
+            ));
+        }
+        if claim.status != ClaimStatus::Active {
+            return Err(StoreError::Transition(
+                TransitionError::ClaimInvariantFailed {
+                    reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
+                },
+            ));
+        }
+        crate::bundles::verify_member_claim_coordinator_guard(
+            conn,
+            &claim,
+            &input.actor,
+            input.now,
+            false,
+        )?;
+        if input.now >= claim.lease_expires_at || input.now >= claim.max_expires_at {
+            return Err(StoreError::ClaimExpired {
+                claim_id: claim.claim_id.to_string(),
+                expired_at: claim.lease_expires_at.to_rfc3339_z(),
+            });
+        }
+        if claim.holder != input.actor {
+            return Err(StoreError::Transition(
+                TransitionError::ClaimInvariantFailed {
+                    reason: format!(
+                        "actor {} cannot record evidence attempt for claim {} held by {}",
+                        input.actor, claim.claim_id, claim.holder
+                    ),
+                },
+            ));
+        }
+        let duplicate: Option<i64> = dup_stmt
+            .query_row(params![input.attempt_id.as_str()], |r| r.get(0))
+            .optional()?;
+        if duplicate.is_some() {
+            return Err(StoreError::AlreadyExists {
+                kind: "EvidenceAttempt",
+                id: input.attempt_id.to_string(),
+            });
+        }
+
+        let normalized_working_dir = match input.working_dir_rel.as_deref() {
+            None | Some(".") | Some("./") => None,
+            Some(raw) => {
+                let candidate = raw.strip_suffix('/').unwrap_or(raw);
+                Some(normalize_conflict_path(candidate)?)
+            }
+        };
+
+        payloads.push(EventPayload::EvidenceAttemptRecorded(
+            EvidenceAttemptRecordedData {
+                attempt_id: input.attempt_id,
+                task_id: input.task_id,
+                claim_id: input.claim_id,
+                command: input.command,
+                exit_code: input.exit_code,
+                passed: input.passed,
+                duration_ms: input.duration_ms,
+                stdout_sha256: input.stdout_sha256,
+                stderr_sha256: input.stderr_sha256,
+                working_dir_rel: normalized_working_dir,
+            },
+        ));
+    }
+
+    Ok(payloads)
 }
 
 struct StagedTempFile {
