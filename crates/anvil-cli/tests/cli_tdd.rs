@@ -5963,3 +5963,674 @@ fn cli_tdd_conflicts_active_locks_planned_cross_prd_overlaps_and_readonly_lock_f
         "alpha:T001"
     );
 }
+
+#[test]
+fn cli_tdd_v02_parity_describe_cold_start_and_all_eight_capabilities_end_to_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let home_dir = temp.path().join("home");
+    let repo_dir = temp.path().join("v02-parity-repo");
+    let uninit_dir = temp.path().join("uninit-cold-start");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&uninit_dir).unwrap();
+
+    let home = home_dir.to_str().unwrap();
+    let repo_s = repo_dir.to_str().unwrap();
+
+    // 0. `describe --json` must publish every newly wired v0.2 parity command, alias, and flag.
+    let (ok_desc, desc_json, _, err_desc) =
+        run_cli_with_env(None, &[("HOME", home)], &["describe", "--json"]);
+    assert!(ok_desc, "describe failed: {desc_json} / {err_desc}");
+    let commands = desc_json["data"]["commands"].as_array().unwrap();
+
+    let find_cmd = |path: &str| -> &Value {
+        commands
+            .iter()
+            .find(|c| c["path"].as_str() == Some(path))
+            .unwrap_or_else(|| panic!("describe missing required v0.2 command `{path}`"))
+    };
+    let assert_has_flag = |cmd: &Value, flag_long: &str| {
+        assert!(
+            cmd["flags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["long"].as_str() == Some(flag_long)),
+            "command {} must expose --{flag_long}: {cmd}",
+            cmd["path"]
+        );
+    };
+
+    // T008: serve / web alias + catalog commands
+    let serve_cmd = find_cmd("serve");
+    assert!(
+        serve_cmd["aliases"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("web"))),
+        "serve command must expose `web` alias: {serve_cmd}"
+    );
+    assert_has_flag(serve_cmd, "host");
+    assert_has_flag(serve_cmd, "port");
+    assert_has_flag(serve_cmd, "allow-writes");
+    let _ = find_cmd("serve enroll");
+    let _ = find_cmd("serve list");
+    let _ = find_cmd("serve unenroll");
+
+    // T005: merge-check
+    let mc_cmd = find_cmd("merge-check");
+    assert_has_flag(mc_cmd, "base");
+    assert_has_flag(mc_cmd, "branch");
+
+    // T004: claim --worktree / --shared-tree / --worktree-path / --base-ref
+    let claim_cmd = find_cmd("claim");
+    for f in ["worktree", "shared-tree", "worktree-path", "base-ref"] {
+        assert_has_flag(claim_cmd, f);
+    }
+
+    // T006: prd find-decisions & resolve-decision
+    let _ = find_cmd("prd find-decisions");
+    let resolve_cmd = find_cmd("prd resolve-decision");
+    assert_has_flag(resolve_cmd, "resolution");
+
+    // T007: graph & conflicts
+    let graph_cmd = find_cmd("graph");
+    assert_has_flag(graph_cmd, "format");
+    let conflicts_cmd = find_cmd("conflicts");
+    assert_has_flag(conflicts_cmd, "format");
+    assert_has_flag(conflicts_cmd, "task");
+
+    // T003: proof export
+    let proof_exp_cmd = find_cmd("proof export");
+    assert_has_flag(proof_exp_cmd, "all");
+    assert_has_flag(proof_exp_cmd, "out-dir");
+
+    // Verify `anvil-rs web --help` alias runs cleanly.
+    let web_help = anvil_bin().args(["web", "--help"]).output().unwrap();
+    assert!(
+        web_help.status.success(),
+        "web --help failed: {}",
+        String::from_utf8_lossy(&web_help.stderr)
+    );
+
+    // 1. Cold-start latency verification for non-server CLI (`--version`) and silent `hook post-edit`.
+    // Enforce strict `<10 ms` median on release builds and a generous debug-build ceiling so noisy
+    // shared CI debug runners stay deterministic while proving zero async runtime initialization.
+    let measure_median_ms = |cwd: &Path, args: &[&str]| -> Duration {
+        let warm = anvil_bin()
+            .current_dir(cwd)
+            .env("HOME", home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(warm.status.success(), "warmup {args:?} failed");
+        let mut samples = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let out = anvil_bin()
+                .current_dir(cwd)
+                .env("HOME", home)
+                .args(args)
+                .output()
+                .unwrap();
+            let dt = t0.elapsed();
+            assert!(out.status.success(), "timed {args:?} failed");
+            samples.push(dt);
+        }
+        samples.sort();
+        samples[samples.len() / 2]
+    };
+    let ver_median = measure_median_ms(&uninit_dir, &["--version"]);
+    let hook_median = measure_median_ms(&uninit_dir, &["hook", "post-edit"]);
+    let budget = if cfg!(debug_assertions) {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_millis(10)
+    };
+    assert!(
+        ver_median < budget && hook_median < budget,
+        "cold-start latency exceeded budget ({budget:?}): --version={ver_median:?}, hook={hook_median:?}"
+    );
+
+    // 2. Initialize a real Git repository and Anvil State-RS workspace.
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Anvil Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.test")
+            .env("GIT_COMMITTER_NAME", "Anvil Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.test")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::create_dir_all(repo_dir.join("src")).unwrap();
+    fs::write(repo_dir.join("src/app.py"), "VALUE = 1\n").unwrap();
+    fs::write(repo_dir.join("src/shared.py"), "SHARED = 1\n").unwrap();
+    run_git(&repo_dir, &["add", "."]);
+    run_git(
+        &repo_dir,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "init"],
+    );
+
+    let (ok_init, init_json, _, err_init) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "init",
+            "--name",
+            "V02 Parity Suite",
+        ],
+    );
+    assert!(ok_init, "init failed: {init_json} / {err_init}");
+    let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
+
+    let verify_cmd = if cfg!(unix) {
+        "sh -c 'test -z \"${PYTEST_ADDOPTS:-}\" && echo ok'"
+    } else {
+        "echo ok"
+    };
+
+    // 3. Author default PRD (with an open question for T006) + named PRD `v2` (cross-PRD dep & file overlap).
+    let default_prd_md = format!(
+        r#"# Project: V02 Parity Default
+
+## Summary
+
+End-to-end v0.2 parity verification.
+
+## Goals
+
+- Verify all eight v0.2 parity fixes together.
+
+## Non-Goals
+
+- No external network calls.
+
+## Requirements
+
+- R001: Deliver core module cleanly.
+
+## Open Questions
+
+- Should default cache mode remain read-only?
+
+## Features
+
+### F001: Core Module
+
+Core implementation.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Update shared app module
+
+**Feature:** F001
+**Priority:** high
+**Type:** feature
+**Likely files:** src/app.py, src/shared.py
+
+Update application module cleanly.
+
+**Acceptance criteria:**
+
+- Module compiles and passes verification.
+
+**Verification:**
+
+- `{verify_cmd}`
+
+### T002: Verify downstream task
+
+**Feature:** F001
+**Priority:** medium
+**Type:** feature
+**Dependencies:** T001
+**Likely files:** src/downstream.py
+
+Downstream verification task depending on T001.
+
+**Acceptance criteria:**
+
+- Downstream check passes after T001 completes.
+
+**Verification:**
+
+- `echo ok`
+"#
+    );
+
+    let v2_prd_md = r#"# Project: V02 Parity Followup
+
+## Summary
+
+Cross-PRD follow-up verifying graph dependencies and conflict overlaps.
+
+## Goals
+
+- Verify cross-PRD dependency satisfaction and planned overlaps.
+
+## Non-Goals
+
+- No external network calls.
+
+## Requirements
+
+- R001: Extend shared module.
+
+## Features
+
+### F001: Extension
+
+Follow-up work.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Extend shared module
+
+**Feature:** F001
+**Priority:** medium
+**Type:** feature
+**Likely files:** src/shared.py
+
+Extend shared module alongside default PRD.
+
+**Acceptance criteria:**
+
+- Extension lands cleanly.
+
+**Verification:**
+
+- `echo ok`
+"#;
+
+    let prds_dir = state_dir.join("prds");
+    fs::create_dir_all(&prds_dir).unwrap();
+    fs::write(prds_dir.join("PRD-default.md"), &default_prd_md).unwrap();
+    fs::write(prds_dir.join("PRD-v2.md"), v2_prd_md).unwrap();
+
+    // T006: `prd find-decisions` and `prd resolve-decision`
+    let (ok_fd, fd_json, _, e) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--prd",
+            "default",
+            "--json",
+            "prd",
+            "find-decisions",
+        ],
+    );
+    assert!(ok_fd, "prd find-decisions failed: {fd_json} / {e}");
+    let first_decision_id = fd_json["data"]["decisions"][0]["id"]
+        .as_str()
+        .expect("expected open decision ID")
+        .to_owned();
+    let (ok_rd, rd_json, _, e) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--prd",
+            "default",
+            "--json",
+            "--actor",
+            "lead",
+            "prd",
+            "resolve-decision",
+            &first_decision_id,
+            "--resolution",
+            "Keep read-only cache mode by default.",
+        ],
+    );
+    assert!(ok_rd, "prd resolve-decision failed: {rd_json} / {e}");
+    let (ok_fd2, fd2_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--prd",
+            "default",
+            "--json",
+            "prd",
+            "find-decisions",
+        ],
+    );
+    assert!(ok_fd2);
+    assert_eq!(fd2_json["data"]["count"], 0);
+
+    // T002: batched `prd parse`, `review`, `plan`, `score`, `review tasks` across `default` & `v2`.
+    for prd_name in ["default", "v2"] {
+        for sub in [
+            vec!["prd", "parse"],
+            vec!["prd", "review"],
+            vec!["prd", "review", "--approve"],
+            vec!["plan"],
+            vec!["score"],
+            vec!["review", "tasks", "--ready"],
+        ] {
+            let mut argv = vec![
+                "--cwd", repo_s, "--prd", prd_name, "--json", "--actor", "lead",
+            ];
+            argv.extend(sub);
+            let (ok, j, _, e) = run_cli_with_env(None, &[("HOME", home)], &argv);
+            assert!(ok, "command {argv:?} failed: {j} / {e}");
+        }
+    }
+
+    // Also add a cross-PRD task `v2:T002` depending on `T001` to exercise cross-PRD `Done` resolution.
+    let (ok_x, j_x, _, e_x) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--prd",
+            "v2",
+            "--json",
+            "--actor",
+            "lead",
+            "task",
+            "create",
+            "--id",
+            "v2:T002",
+            "--title",
+            "Cross-PRD dependent follow-up",
+            "--acceptance-criterion",
+            "Waits for default T001",
+            "--verify-cmd",
+            "echo ok",
+            "--depends-on",
+            "T001",
+        ],
+    );
+    assert!(ok_x, "create cross-PRD v2:T002 failed: {j_x} / {e_x}");
+    for step in ["review", "ready"] {
+        let (ok, j, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd", repo_s, "--prd", "v2", "--json", "--actor", "lead", "task", step,
+                "v2:T002",
+            ],
+        );
+        assert!(ok, "task {step} v2:T002 failed: {j}");
+    }
+
+    // T007: `graph` & `conflicts` strictly read-only before claim.
+    let (ok_g, g_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "graph", "--format", "json"],
+    );
+    assert!(ok_g && g_json["data"]["node_count"] == 4);
+    assert_eq!(g_json["data"]["edge_count"], 2);
+    let (ok_gm, _, gm_out, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "graph", "--format", "mermaid"],
+    );
+    assert!(ok_gm && gm_out.starts_with("graph LR\n") && gm_out.contains(" --> "));
+    let (ok_c, c_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "conflicts"],
+    );
+    assert!(ok_c && c_json["data"]["planned_file_overlap_count"] == 1);
+    assert_eq!(
+        c_json["data"]["planned_file_overlaps"][0]["file_path"],
+        "src/shared.py"
+    );
+
+    // T004: `claim --worktree` isolates the task into a linked Git worktree + `agent/` branch.
+    let (ok_clm, clm_json, _, e) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--prd",
+            "default",
+            "--json",
+            "--actor",
+            "worker",
+            "claim",
+            "T001",
+            "--worktree",
+        ],
+    );
+    assert!(ok_clm, "claim --worktree failed: {clm_json} / {e}");
+    let wt_path = Path::new(
+        clm_json["data"]["worktree_path"]
+            .as_str()
+            .expect("claim --worktree must return worktree_path"),
+    )
+    .to_path_buf();
+    assert!(wt_path.is_dir(), "linked worktree dir must exist");
+    let wt_s = wt_path.to_str().unwrap();
+
+    // Make a clean commit inside the linked worktree and run T005 `merge-check`.
+    fs::write(wt_path.join("src/app.py"), "VALUE = 2\n").unwrap();
+    run_git(&wt_path, &["add", "src/app.py"]);
+    run_git(
+        &wt_path,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "feat: update app",
+        ],
+    );
+    let (ok_mc, mc_json, _, e) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            wt_s,
+            "--prd",
+            "default",
+            "--json",
+            "merge-check",
+            "T001",
+            "--base",
+            "main",
+        ],
+    );
+    assert!(ok_mc, "merge-check failed: {mc_json} / {e}");
+    assert_eq!(mc_json["data"]["fresh"], true);
+    assert_eq!(mc_json["data"]["has_conflicts"], false);
+
+    // T001: progress + submit under poisoned `PYTEST_ADDOPTS=--co` succeeds with scrubbed env.
+    let (ok_p, p_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            wt_s,
+            "--prd",
+            "default",
+            "--json",
+            "--actor",
+            "worker",
+            "progress",
+            "T001",
+            "--phase",
+            "impl",
+            "--summary",
+            "updated app",
+            "--file",
+            "src/app.py",
+        ],
+    );
+    assert!(ok_p, "progress failed: {p_json}");
+
+    let (ok_sub, sub_json, _, e) = run_cli_with_env(
+        None,
+        &[("HOME", home), ("PYTEST_ADDOPTS", "--co")],
+        &[
+            "--cwd", wt_s, "--prd", "default", "--json", "--actor", "worker", "submit", "T001",
+            "--cmd", verify_cmd,
+        ],
+    );
+    assert!(ok_sub, "submit failed: {sub_json} / {e}");
+
+    // T003: keygen + verify + apply auto-exports `0600` proofs + `proof export --all` & `proof verify`.
+    let keys_dir = temp.path().join("keys");
+    let (ok_kg, kg_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "keygen",
+            "--keys-dir",
+            keys_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_kg);
+    let trust_path = temp.path().join("trust.txt");
+    fs::write(
+        &trust_path,
+        format!("{}\n", kg_json["data"]["public_key"].as_str().unwrap()),
+    )
+    .unwrap();
+
+    let (ok_v, v_json, _, e) = run_cli_with_env(
+        None,
+        &[("HOME", home), ("PYTEST_ADDOPTS", "--co")],
+        &[
+            "--cwd",
+            wt_s,
+            "--prd",
+            "default",
+            "--json",
+            "verify",
+            "T001",
+            "--verifier",
+            "agent:verifier",
+            "--keys-dir",
+            keys_dir.to_str().unwrap(),
+            "--trust-list",
+            trust_path.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_v, "verify failed: {v_json} / {e}");
+    let (ok_a, a_json, _, e) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--prd",
+            "default",
+            "--json",
+            "apply",
+            "T001",
+            "--decision",
+            "approved",
+            "--reviewer",
+            "human:reviewer",
+            "--keys-dir",
+            keys_dir.to_str().unwrap(),
+            "--trust-list",
+            trust_path.to_str().unwrap(),
+            "--verifier-trust-list",
+            trust_path.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_a, "apply failed: {a_json} / {e}");
+    let exported_acc_path = a_json["data"]["proof_path"]
+        .as_str()
+        .expect("apply must auto-export proof_path");
+    assert!(Path::new(exported_acc_path).is_file());
+
+    let (ok_exp, exp_json, _, e) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "proof", "export", "--all"],
+    );
+    assert!(ok_exp, "proof export --all failed: {exp_json} / {e}");
+    assert!(exp_json["data"]["exported_count"].as_u64().unwrap_or(0) >= 2);
+    let (ok_pv, pv_json, _, e) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--json",
+            "proof",
+            "verify",
+            exported_acc_path,
+            "--trust-list",
+            trust_path.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_pv, "offline proof verify failed: {pv_json} / {e}");
+
+    // T007: cross-PRD `Done` resolution now marks `v2:T002` dependencies satisfied.
+    let (ok_g2, g2_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--prd", "v2", "--json", "graph"],
+    );
+    assert!(ok_g2);
+    let v2_t2 = g2_json["data"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["task_id"].as_str() == Some("v2:T002"))
+        .expect("v2:T002 node must exist");
+    assert_eq!(v2_t2["dependencies_satisfied"], true);
+
+    // T008: `serve enroll` / `serve list` / `serve unenroll` catalog lifecycle.
+    let catalog_path = temp.path().join("serve-catalog.json");
+    let cat_s = catalog_path.to_str().unwrap();
+    let (ok_en, en_json, _, e) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "serve",
+            "--config",
+            cat_s,
+            "enroll",
+            "--label",
+            "V02 Parity",
+        ],
+    );
+    assert!(ok_en, "serve enroll failed: {en_json} / {e}");
+    let repo_id = en_json["data"]["repository"]["id"]
+        .as_str()
+        .expect("enrolled repository id")
+        .to_owned();
+    let (ok_ls, ls_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--json", "serve", "--config", cat_s, "list"],
+    );
+    assert!(ok_ls && ls_json["data"]["count"] == 1);
+    let (ok_un, un_json, _, e) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--json", "serve", "--config", cat_s, "unenroll", &repo_id],
+    );
+    assert!(ok_un, "serve unenroll failed: {un_json} / {e}");
+}
