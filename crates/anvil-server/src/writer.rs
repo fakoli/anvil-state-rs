@@ -21,7 +21,7 @@ use anvil_core::{
     ClosureResolution, ConfigError, ConfigLayer, DependencyEdit, DependencyGraph, EventPayload,
     MIN_DELEGATED_REVIEW_RECEIPTS, ParsedPrd, PrdId, PrdStatus, ProofId, ScoringInput, TaskId,
     TaskStatus, Timestamp, TrustList, VerificationContract, YamlLimits, apply_dependency_edits,
-    contains_secret_literal, load_config_layer_from_path, load_or_create_signer, parse_prd,
+    load_config_layer_from_path, load_or_create_signer, normalize_conflict_path, parse_prd,
     score_task, sha256_hex, sign_acceptance_proof,
 };
 use anvil_protocol::v2::{
@@ -84,6 +84,9 @@ pub struct PreparedExecutionContext {
 }
 
 /// Strictly validated task proposal returned by a bounded local CLI during `plan` with `use_llm: true`.
+///
+/// LLM-proposed shell `verification_commands` are NEVER stored automatically; operators must
+/// author trusted verification commands explicitly before promoting tasks to `ready`.
 #[derive(Debug, Clone)]
 pub struct LlmProposedPlanTask {
     pub task_id: TaskId,
@@ -91,7 +94,6 @@ pub struct LlmProposedPlanTask {
     pub acceptance_criteria: Vec<String>,
     pub conflict_files: Vec<String>,
     pub depends_on: Vec<TaskId>,
-    pub required_commands: Vec<String>,
 }
 
 /// Prepared background scoring plan returned synchronously after CAS verification and queueing.
@@ -1888,10 +1890,7 @@ fn exec_confirm_plan_prd(
             conflict_files: extra.conflict_files,
             conflict_groups: Vec::new(),
             depends_on: filtered_deps,
-            verification_contract: VerificationContract {
-                required_commands: extra.required_commands,
-                ..VerificationContract::default()
-            },
+            verification_contract: VerificationContract::default(),
         }));
         llm_generated = llm_generated.saturating_add(1);
     }
@@ -2982,8 +2981,9 @@ pub(crate) fn build_plan_llm_prompt(
     let prd_excerpt = &markdown[..cut];
     let mut prompt = format!(
         "Anvil bounded read-only PRD planning pass for PRD {prd_id}.\n\
-         Return a JSON object `{{\"tasks\":[{{\"id\":\"T901\",\"title\":\"...\",\"acceptance_criteria\":[\"...\"],\"verification_commands\":[\"...\"],\"likely_files\":[\"...\"],\"depends_on\":[]}}],\"warnings\":[]}}`.\n\
-         Only include strictly missing tasks beyond the parsed tasks below (or return `{{\"tasks\":[],\"warnings\":[]}}`).\n\n\
+         Return a JSON object `{{\"tasks\":[{{\"id\":\"T901\",\"title\":\"...\",\"acceptance_criteria\":[\"...\"],\"likely_files\":[\"...\"],\"depends_on\":[]}}],\"warnings\":[]}}`.\n\
+         Only include strictly missing tasks beyond the parsed tasks below (or return `{{\"tasks\":[],\"warnings\":[]}}`).\n\
+         Do not propose shell verification commands; operators author trusted verification commands separately.\n\n\
          Already parsed tasks:\n"
     );
     for (tid, title) in parsed_tasks_summary.iter().take(128) {
@@ -3145,8 +3145,7 @@ fn sanitize_proposed_rel_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 256
-        || trimmed.chars().any(char::is_control)
-        || contains_secret_literal(trimmed)
+        || reject_secret_or_control(trimmed, "likely_files").is_err()
     {
         return None;
     }
@@ -3157,10 +3156,17 @@ fn sanitize_proposed_rel_path(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(trimmed.to_owned())
+    normalize_conflict_path(trimmed).ok()
 }
 
 /// Parse and strictly validate bounded LLM-proposed additional tasks for `POST /plan/confirm`.
+///
+/// Security invariants:
+/// - Rejects cross-PRD task IDs, secret literals, control characters, and Unicode bidi controls in
+///   titles, acceptance criteria, and file paths so a malformed LLM item can never fail the batch
+///   or smuggle hidden control characters.
+/// - Drops ALL LLM-proposed `verification_commands` fail-closed (never persisting untrusted LLM
+///   output as executable `/bin/sh -c` commands) and emits an operator warning instead.
 pub(crate) fn parse_llm_proposed_plan_tasks(
     raw_stdout: &str,
     prd_id: &PrdId,
@@ -3224,17 +3230,14 @@ pub(crate) fn parse_llm_proposed_plan_tasks(
         let Some(raw_title) = item.get("title").and_then(Value::as_str).map(str::trim) else {
             continue;
         };
-        if raw_title.is_empty()
-            || raw_title.chars().any(char::is_control)
-            || contains_secret_literal(raw_title)
-        {
+        if raw_title.is_empty() || reject_secret_or_control(raw_title, "title").is_err() {
             continue;
         }
         let title: String = sanitize_message(raw_title, forbidden)
             .chars()
             .take(200)
             .collect();
-        if title.is_empty() {
+        if title.is_empty() || reject_secret_or_control(&title, "title").is_err() {
             continue;
         }
 
@@ -3246,7 +3249,9 @@ pub(crate) fn parse_llm_proposed_plan_tasks(
                     .take(16)
                     .filter_map(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty() && !contains_secret_literal(s))
+                    .filter(|s| {
+                        !s.is_empty() && reject_secret_or_control(s, "acceptance_criteria").is_ok()
+                    })
                     .map(|s| sanitize_message(s, forbidden))
                     .collect()
             })
@@ -3268,24 +3273,21 @@ pub(crate) fn parse_llm_proposed_plan_tasks(
             })
             .unwrap_or_default();
 
-        let required_commands: Vec<String> = item
+        // Fail closed: NEVER persist untrusted LLM-proposed shell commands into
+        // `VerificationContract::required_commands`. Warn the operator to author them explicitly.
+        let proposed_cmds_non_empty = item
             .get("verification_commands")
             .and_then(Value::as_array)
-            .map(|arr| {
+            .is_some_and(|arr| {
                 arr.iter()
-                    .take(8)
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| {
-                        !s.is_empty()
-                            && s.len() <= 256
-                            && !s.chars().any(char::is_control)
-                            && !contains_secret_literal(s)
-                    })
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+            });
+        if proposed_cmds_non_empty && warnings.len() < 32 {
+            warnings.push(format!(
+                "Dropped untrusted LLM-proposed verification_commands for task {}; author trusted verification commands explicitly before promoting to ready.",
+                canonical_tid
+            ));
+        }
 
         let depends_on: Vec<TaskId> = item
             .get("depends_on")
@@ -3313,7 +3315,6 @@ pub(crate) fn parse_llm_proposed_plan_tasks(
             acceptance_criteria,
             conflict_files,
             depends_on,
-            required_commands,
         });
     }
 
