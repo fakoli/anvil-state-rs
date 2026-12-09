@@ -2264,3 +2264,229 @@ fn serve_cli_tdd_live_two_instance_gateway_proxy_json_csrf_write_and_sse() {
     assert!(!home_gw.join(".anvil").join("web").exists());
     assert!(!home_remote.join(".anvil").join("web").exists());
 }
+
+#[test]
+fn serve_cli_tdd_t009_deploy_templates_and_web_setup_docs_hygiene_and_cli_parity() {
+    use std::collections::BTreeSet;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+
+    let systemd_path = repo_root.join("deploy/systemd/anvil-web.service");
+    let launchd_path = repo_root.join("deploy/launchd/dev.anvil.web.plist");
+    let windows_path = repo_root.join("deploy/windows/anvil-web-task.xml");
+    let doc_path = repo_root.join("docs/web-setup.md");
+
+    let systemd = fs::read_to_string(&systemd_path).expect("read systemd template");
+    let launchd = fs::read_to_string(&launchd_path).expect("read launchd plist template");
+    let windows = fs::read_to_string(&windows_path).expect("read windows task XML template");
+    let doc = fs::read_to_string(&doc_path).expect("read docs/web-setup.md");
+
+    // 1. Strict public-safe hygiene across all four T009 artifacts.
+    let forbidden_markers = [
+        "/home/",
+        "/Users/",
+        "C:\\Users\\",
+        "localhost",
+        "0.0.0.0",
+        "ts.net",
+        "100.64.",
+        "ghp_",
+        "pypi-Ag",
+        "-----BEGIN ",
+        "sk-ant-",
+        "AKIA",
+        ".anvil/web",
+        "anvil-web ",
+        "/tmp/",
+    ];
+    for (name, content) in [
+        ("deploy/systemd/anvil-web.service", systemd.as_str()),
+        ("deploy/launchd/dev.anvil.web.plist", launchd.as_str()),
+        ("deploy/windows/anvil-web-task.xml", windows.as_str()),
+        ("docs/web-setup.md", doc.as_str()),
+    ] {
+        for bad in forbidden_markers {
+            assert!(
+                !content.contains(bad),
+                "{name} must not contain forbidden marker {bad:?}"
+            );
+        }
+    }
+
+    // 2. Service template hardening & direct `anvil-rs web` invocation checks.
+    for required in [
+        "WorkingDirectory=/",
+        "UMask=0077",
+        "NoNewPrivileges=yes",
+        "MemoryMax=512M",
+        "TasksMax=64",
+        "KillSignal=SIGTERM",
+        "anvil-rs web --host 127.0.0.1 --port 8780",
+    ] {
+        assert!(
+            systemd.contains(required),
+            "systemd template missing required directive {required:?}"
+        );
+    }
+
+    for required in [
+        "<string>dev.anvil.web</string>",
+        "<string>web</string>",
+        "<string>--host</string>",
+        "<string>127.0.0.1</string>",
+        "<string>--port</string>",
+        "<string>8780</string>",
+        "<key>WorkingDirectory</key>",
+        "<string>/</string>",
+        "<key>Umask</key>",
+        "<integer>63</integer>",
+    ] {
+        assert!(
+            launchd.contains(required),
+            "launchd plist missing required element {required:?}"
+        );
+    }
+
+    for required in [
+        "xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"",
+        "anvil-rs.exe",
+        "<Arguments>web --host 127.0.0.1 --port 8780</Arguments>",
+        "<WorkingDirectory>%SystemDrive%\\</WorkingDirectory>",
+        "<RunLevel>LeastPrivilege</RunLevel>",
+        "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+    ] {
+        assert!(
+            windows.contains(required),
+            "windows task XML missing required element {required:?}"
+        );
+    }
+
+    // 3. Verify every documented `anvil-rs web` / `serve` CLI flag in `docs/web-setup.md`
+    //    exists in live `anvil-rs describe --json` output.
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&work).unwrap();
+
+    let (ok_desc, desc_j, _, err_desc) = run_cli(&work, &home, &[], &["describe", "--json"]);
+    assert!(ok_desc, "describe --json failed: {desc_j} / {err_desc}");
+
+    let mut known_flags: BTreeSet<String> = BTreeSet::new();
+    if let Some(globals) = desc_j["data"]["global_flags"].as_array() {
+        for flag in globals {
+            if let Some(long) = flag["long"].as_str() {
+                known_flags.insert(format!("--{long}"));
+            }
+        }
+    }
+    for cmd in desc_j["data"]["commands"].as_array().unwrap() {
+        if cmd["path"]
+            .as_str()
+            .is_some_and(|p| p == "serve" || p.starts_with("serve "))
+            && let Some(flags) = cmd["flags"].as_array()
+        {
+            for flag in flags {
+                if let Some(long) = flag["long"].as_str() {
+                    known_flags.insert(format!("--{long}"));
+                }
+            }
+        }
+    }
+    known_flags.insert("--help".to_owned());
+    known_flags.insert("--version".to_owned());
+
+    // Extract every `--flag` token from `anvil-rs` command lines and backticked `anvil-rs ...` spans.
+    let mut in_bash_fence = false;
+    for (lineno, line) in doc.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_bash_fence = !in_bash_fence && trimmed.starts_with("```bash");
+            continue;
+        }
+        let mut fragments: Vec<&str> = Vec::new();
+        if in_bash_fence {
+            if !trimmed.starts_with('#')
+                && (trimmed.starts_with("anvil-rs ")
+                    || trimmed.starts_with("./target/release/anvil-rs ")
+                    || trimmed.contains(" anvil-rs "))
+            {
+                fragments.push(trimmed);
+            }
+        } else if trimmed.starts_with("| `anvil-rs ") {
+            fragments.push(trimmed);
+        } else {
+            let mut rest = trimmed;
+            while let Some(start) = rest.find('`') {
+                rest = &rest[start + 1..];
+                let Some(end) = rest.find('`') else {
+                    break;
+                };
+                let span = &rest[..end];
+                if span.starts_with("anvil-rs ") {
+                    fragments.push(span);
+                }
+                rest = &rest[end + 1..];
+            }
+        }
+        for frag in fragments {
+            for raw_tok in frag.split(|c: char| {
+                c.is_whitespace() || matches!(c, '`' | ',' | ')' | '(' | ';' | '"' | '\'')
+            }) {
+                if raw_tok.starts_with("--")
+                    && raw_tok.len() > 2
+                    && raw_tok[2..]
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b == b'-')
+                {
+                    assert!(
+                        known_flags.contains(raw_tok),
+                        "docs/web-setup.md line {} references undocumented CLI flag {raw_tok:?} not present in `anvil-rs describe --json` (known: {known_flags:?})",
+                        lineno + 1
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. Execute documented configuration commands end-to-end against `anvil-rs` and assert exit 0.
+    for cmd_args in [
+        &["--json", "web", "config"][..],
+        &[
+            "--json",
+            "web",
+            "config",
+            "--port",
+            "8785",
+            "--add-origin",
+            "https://anvil.example.test",
+        ][..],
+        &[
+            "--json",
+            "web",
+            "host-add",
+            "peer-east",
+            "https://peer.example.test:8443",
+            "--label",
+            "East Build Node",
+        ][..],
+        &["--json", "web", "host-list"][..],
+        &["--json", "web", "host-remove", "peer-east"][..],
+        &[
+            "--json",
+            "web",
+            "config",
+            "--remove-origin",
+            "https://anvil.example.test",
+            "--clear-port",
+        ][..],
+    ] {
+        let (ok, j, _, err) = run_cli(&work, &home, &[], cmd_args);
+        assert!(ok, "documented command {cmd_args:?} failed: {j} / {err}");
+    }
+    assert!(home.join(".anvil").join("serve-catalog.json").is_file());
+    assert!(!home.join(".anvil").join("web").exists());
+}
