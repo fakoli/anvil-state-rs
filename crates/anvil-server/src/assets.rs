@@ -220,3 +220,109 @@ fn mime_type_for_path(path: &str) -> &'static str {
         _ => "application/octet-stream",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_web_assets_are_self_contained_csp_safe_and_cdn_free() {
+        let paths = embedded_asset_paths();
+        assert!(
+            paths.iter().any(|p| p == "index.html"),
+            "embedded WebAssets must contain index.html; got {paths:?}"
+        );
+        let js_paths: Vec<&String> = paths
+            .iter()
+            .filter(|p| p.starts_with("assets/") && p.ends_with(".js"))
+            .collect();
+        let css_paths: Vec<&String> = paths
+            .iter()
+            .filter(|p| p.starts_with("assets/") && p.ends_with(".css"))
+            .collect();
+        assert!(
+            !js_paths.is_empty(),
+            "embedded WebAssets must contain a built JS bundle; got {paths:?}"
+        );
+        assert!(
+            !css_paths.is_empty(),
+            "embedded WebAssets must contain a built CSS bundle; got {paths:?}"
+        );
+
+        let html_asset = WebAssets::get("index.html");
+        assert!(html_asset.is_some());
+        if let Some(asset) = html_asset {
+            let html = String::from_utf8_lossy(&asset.data);
+            assert!(html.contains("Anvil State"));
+            assert!(html.contains("<div id=\"root\"></div>"));
+            assert!(
+                !html.contains("http://") && !html.contains("https://"),
+                "embedded index.html must contain zero external CDN URLs: {html}"
+            );
+            assert!(
+                !html.to_ascii_lowercase().contains("<style"),
+                "embedded index.html must contain zero inline <style> tags"
+            );
+            for js in &js_paths {
+                let needle = format!("src=\"/{js}\"");
+                assert!(
+                    html.contains(&needle),
+                    "index.html must reference built JS bundle {needle}"
+                );
+            }
+            for css in &css_paths {
+                let needle = format!("href=\"/{css}\"");
+                assert!(
+                    html.contains(&needle),
+                    "index.html must reference built CSS bundle {needle}"
+                );
+            }
+            // Every <script> element must load an external local /assets/* module (no inline script bodies).
+            let mut rest = html.as_ref();
+            while let Some(idx) = rest.find("<script") {
+                let after = &rest[idx..];
+                let end_tag = after.find("</script>");
+                assert!(end_tag.is_some(), "unclosed <script> tag in index.html");
+                if let Some(end) = end_tag {
+                    let snippet = &after[..end];
+                    assert!(
+                        snippet.contains("src=\"/assets/"),
+                        "inline script forbidden under self-only CSP: {snippet}"
+                    );
+                    if let Some(open_end) = snippet.find('>') {
+                        let inner = snippet[open_end + 1..].trim();
+                        assert!(
+                            inner.is_empty(),
+                            "inline script body forbidden under self-only CSP: {inner:?}"
+                        );
+                    }
+                    rest = &after[end + "</script>".len()..];
+                }
+            }
+        }
+
+        for css in &css_paths {
+            if let Some(asset) = WebAssets::get(css) {
+                let text = String::from_utf8_lossy(&asset.data);
+                assert!(
+                    !text.contains("http://") && !text.contains("https://"),
+                    "embedded CSS {css} must contain zero external CDN URLs"
+                );
+                assert!(
+                    !text.contains("@import"),
+                    "embedded CSS {css} must not use external @import rules"
+                );
+            }
+        }
+
+        // Strict self-only CSP contract: no unsafe-inline / unsafe-eval / wildcards.
+        assert!(WEB_UI_CSP_HEADER.contains("default-src 'self'"));
+        assert!(WEB_UI_CSP_HEADER.contains("script-src 'self'"));
+        assert!(WEB_UI_CSP_HEADER.contains("style-src 'self'"));
+        assert!(WEB_UI_CSP_HEADER.contains("connect-src 'self'"));
+        assert!(WEB_UI_CSP_HEADER.contains("object-src 'none'"));
+        assert!(WEB_UI_CSP_HEADER.contains("frame-ancestors 'none'"));
+        assert!(!WEB_UI_CSP_HEADER.contains("unsafe-inline"));
+        assert!(!WEB_UI_CSP_HEADER.contains("unsafe-eval"));
+    }
+}
