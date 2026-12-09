@@ -1322,6 +1322,43 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
+        self.submit_evidence_with_attempts(task_id, claim_id, Vec::new(), evidence, actor, now)
+    }
+
+    /// Losslessly record all command capture attempts and submit completion evidence
+    /// (`in_progress -> needs_review`) in a single locked, fsynced batch (`R003`, `R007`).
+    ///
+    /// When claim custody and attempt records are valid, a passing submission writes all
+    /// `EvidenceAttemptRecorded` events plus the trailing `EvidenceSubmitted` event in one
+    /// buffered `events.jsonl` write + single `sync_all()` + single SQLite `BEGIN IMMEDIATE`
+    /// transaction. If `validate_evidence_submission` rejects with `EvidenceGateFailed`, the
+    /// valid command capture attempts are still persisted atomically in one batch before
+    /// returning the gate error so lossless attempt history (`R007`) is never lost.
+    pub fn submit_evidence_with_attempts(
+        &self,
+        task_id: &TaskId,
+        claim_id: &ClaimId,
+        attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
+        evidence: EvidenceBundle,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        for item in &attempts {
+            if item.task_id != *task_id
+                || item.claim_id != *claim_id
+                || item.actor != actor
+                || item.now != now
+            {
+                return Err(StoreError::Transition(
+                    TransitionError::ClaimInvariantFailed {
+                        reason: format!(
+                            "batched evidence attempt {} does not match submit target ({task_id}/{claim_id}/{actor})",
+                            item.attempt_id
+                        ),
+                    },
+                ));
+            }
+        }
         let actor_ref = actor.clone();
         self.run_locked_mutation(
             &actor_ref,
@@ -1331,6 +1368,16 @@ impl Store {
             |lock, conn| {
                 let policy = projection::load_policy(conn)?;
                 let claim = projection::load_claim(conn, claim_id)?;
+                if claim.task_id != *task_id {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "claim {} belongs to task {}, not {}",
+                                claim.claim_id, claim.task_id, task_id
+                            ),
+                        },
+                    ));
+                }
                 if claim.status != ClaimStatus::Active {
                     return Err(StoreError::Transition(
                         TransitionError::ClaimInvariantFailed {
@@ -1351,14 +1398,35 @@ impl Store {
                     conn, &claim, &actor, now, false,
                 )?;
                 let ctx = projection::load_task_transition_context(conn, task_id)?;
-                validate_evidence_submission(&ctx, claim_id, &actor, &evidence, policy)?;
+                let mut payloads =
+                    crate::prd_store::validate_and_build_attempt_payloads_locked(conn, attempts)?;
 
-                let payload = EventPayload::EvidenceSubmitted(EvidenceSubmittedData {
-                    task_id: task_id.clone(),
-                    claim_id: claim_id.clone(),
-                    evidence,
-                });
-                self.append_and_project_locked(lock, conn, actor, now, payload)
+                match validate_evidence_submission(&ctx, claim_id, &actor, &evidence, policy) {
+                    Ok(()) => {
+                        payloads.push(EventPayload::EvidenceSubmitted(EvidenceSubmittedData {
+                            task_id: task_id.clone(),
+                            claim_id: claim_id.clone(),
+                            evidence,
+                        }));
+                        let mut events =
+                            self.append_and_project_batch_locked(lock, conn, actor, now, payloads)?;
+                        events.pop().ok_or_else(|| {
+                            StoreError::Io(std::io::Error::other(
+                                "submit_evidence_with_attempts returned zero events",
+                            ))
+                        })
+                    }
+                    Err(transition_err) => {
+                        if matches!(transition_err, TransitionError::EvidenceGateFailed { .. })
+                            && !payloads.is_empty()
+                        {
+                            let _ = self.append_and_project_batch_locked(
+                                lock, conn, actor, now, payloads,
+                            )?;
+                        }
+                        Err(StoreError::Transition(transition_err))
+                    }
+                }
             },
         )
     }

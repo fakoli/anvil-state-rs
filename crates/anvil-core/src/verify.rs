@@ -147,6 +147,7 @@ where
         .collect()
 }
 
+const INITIAL_POLL_INTERVAL: Duration = Duration::from_micros(200);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const READER_DRAIN_GRACE: Duration = Duration::from_millis(250);
 #[cfg(unix)]
@@ -402,6 +403,7 @@ impl CommandRunner for LocalCommandRunner {
             .map(|reader| spawn_bounded_reader(reader, max_bytes));
 
         let mut timed_out = false;
+        let mut poll_interval = INITIAL_POLL_INTERVAL;
         let exit_status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
@@ -412,7 +414,8 @@ impl CommandRunner for LocalCommandRunner {
                         break child.wait().ok();
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    thread::sleep(remaining.min(POLL_INTERVAL));
+                    thread::sleep(remaining.min(poll_interval));
+                    poll_interval = poll_interval.saturating_mul(2).min(POLL_INTERVAL);
                 }
                 Err(source) => {
                     terminate_process_tree(&mut child, pgid);

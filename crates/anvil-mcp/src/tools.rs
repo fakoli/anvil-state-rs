@@ -3374,6 +3374,7 @@ pub(crate) fn handle_submit_completion_evidence(
     drop(ro);
     let store = Store::open(&ws.state_dir)?;
     let runner = LocalCommandRunner;
+    let mut attempt_inputs = Vec::with_capacity(params.commands.len());
     let mut command_proofs = Vec::with_capacity(params.commands.len());
     let mut command_results = Vec::with_capacity(params.commands.len());
 
@@ -3396,7 +3397,7 @@ pub(crate) fn handle_submit_completion_evidence(
         let stdout_sha256 = sha256_hex(&exec.stdout);
         let stderr_sha256 = sha256_hex(&exec.stderr);
 
-        let _attempt_ev = store.record_evidence_attempt(RecordEvidenceAttemptInput {
+        attempt_inputs.push(RecordEvidenceAttemptInput {
             attempt_id,
             task_id: task_id.clone(),
             claim_id: claim_id.clone(),
@@ -3409,7 +3410,7 @@ pub(crate) fn handle_submit_completion_evidence(
             stderr_sha256: stderr_sha256.clone(),
             working_dir_rel: None,
             now,
-        })?;
+        });
 
         command_results.push(json!({
             "command": cmd,
@@ -3461,10 +3462,12 @@ pub(crate) fn handle_submit_completion_evidence(
 
     // Non-completion categories (`diagnostic`, `blocked`, `advisory`) NEVER satisfy
     // completion claims or transition the task to `needs_review` (`R006`).
+    // Persist all captured command attempts atomically in one batch before rejecting.
     if !matches!(
         category,
         EvidenceCategory::Completion | EvidenceCategory::PromotionQuality
     ) {
+        let _ = store.record_evidence_attempts_batch(attempt_inputs)?;
         let gate_preview = preview_evidence_gate(
             &contract,
             Some(&EvidenceGateSubmission {
@@ -3499,7 +3502,14 @@ pub(crate) fn handle_submit_completion_evidence(
         });
     }
 
-    match store.submit_evidence(&task_id, &claim_id, bundle.clone(), actor.clone(), now) {
+    match store.submit_evidence_with_attempts(
+        &task_id,
+        &claim_id,
+        attempt_inputs,
+        bundle.clone(),
+        actor.clone(),
+        now,
+    ) {
         Ok(ev) => {
             let gate_preview = preview_evidence_gate(
                 &contract,

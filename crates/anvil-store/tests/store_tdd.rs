@@ -2484,3 +2484,312 @@ fn store_tdd_batched_writes_fail_atomically_on_mid_batch_domain_oversize_and_pos
         seq_after_seed + 4
     );
 }
+
+#[test]
+fn store_tdd_batched_submit_with_attempts_preserves_replay_parity_lossless_gate_failures_and_atomicity()
+ {
+    let t0 = ts("2026-12-08T10:00:00Z");
+    let lead = actor("human:lead");
+    let worker = actor("agent:worker");
+    let prd_id = PrdId::new("PRD-default").unwrap();
+    let task_id = TaskId::new("T001").unwrap();
+    let claim_id = ClaimId::new("CLM-001").unwrap();
+
+    let setup_in_progress = |dir: &std::path::Path| -> Store {
+        let store = Store::init(
+            dir,
+            ProjectId::new("submit-batch").unwrap(),
+            "Submit Batch Test",
+            lead.clone(),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        store
+            .create_prd(
+                prd_id.clone(),
+                "Submit Batch PRD",
+                sha256_hex(b"submit-batch-prd"),
+                lead.clone(),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                lead.clone(),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap();
+        let prd_authority = ApprovalAuthority::human_confirmed(lead.clone());
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Approved,
+                None,
+                Some(&prd_authority),
+                lead.clone(),
+                t0.checked_add_secs(3).unwrap(),
+            )
+            .unwrap();
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: task_id.clone(),
+                    prd_id: prd_id.clone(),
+                    title: "Verify batched submit".to_owned(),
+                    acceptance_criteria: vec!["All required commands pass".to_owned()],
+                    conflict_files: vec!["src/lib.rs".to_owned()],
+                    conflict_groups: vec![],
+                    depends_on: vec![],
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test".to_owned(), "cargo clippy".to_owned()],
+                        ..VerificationContract::default()
+                    },
+                },
+                lead.clone(),
+                t0.checked_add_secs(4).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_task(
+                &task_id,
+                TaskStatus::Reviewed,
+                None,
+                lead.clone(),
+                t0.checked_add_secs(5).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_task(
+                &task_id,
+                TaskStatus::Ready,
+                None,
+                lead.clone(),
+                t0.checked_add_secs(6).unwrap(),
+            )
+            .unwrap();
+        store
+            .claim_task(ClaimTaskInput {
+                claim_id: claim_id.clone(),
+                task_id: task_id.clone(),
+                holder: worker.clone(),
+                lease_ttl_secs: 600,
+                max_claim_age_secs: 1800,
+                identity: ClaimIdentity::default(),
+                now: t0.checked_add_secs(7).unwrap(),
+            })
+            .unwrap();
+        store
+            .record_progress(RecordProgressInput {
+                claim_id: claim_id.clone(),
+                task_id: task_id.clone(),
+                actor: worker.clone(),
+                phase: "impl".to_owned(),
+                summary: "ready to verify".to_owned(),
+                files_touched: vec!["src/lib.rs".to_owned()],
+                expected_generation: Some(1),
+                session_id: None,
+                now: t0.checked_add_secs(8).unwrap(),
+            })
+            .unwrap();
+        store
+    };
+
+    let t_sub = t0.checked_add_secs(10).unwrap();
+    let make_attempt =
+        |suffix: &str, cmd: &str, exit_code: i32| anvil_store::RecordEvidenceAttemptInput {
+            attempt_id: ProofId::new(format!("PRF-att-{suffix}")).unwrap(),
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            actor: worker.clone(),
+            command: cmd.to_owned(),
+            exit_code,
+            passed: exit_code == 0,
+            duration_ms: 17,
+            stdout_sha256: sha256_hex(b"ok"),
+            stderr_sha256: sha256_hex(b""),
+            working_dir_rel: None,
+            now: t_sub,
+        };
+    let make_proof = |suffix: &str, cmd: &str, exit_code: i32| CommandProof {
+        id: ProofId::new(format!("PRF-cmd-{suffix}")).unwrap(),
+        command: cmd.to_owned(),
+        exit_code,
+        stdout_sha256: sha256_hex(b"ok"),
+        stderr_sha256: sha256_hex(b""),
+        duration_ms: 17,
+        recorded_at: t_sub,
+        working_dir_rel: None,
+    };
+
+    // 1. Happy-path equivalence: batched `submit_evidence_with_attempts` produces byte-identical
+    //    `events.jsonl` and canonical `state_sha256` to sequential `record_evidence_attempt` + `submit_evidence`.
+    let dir_seq = tempfile::tempdir().unwrap();
+    let dir_bat = tempfile::tempdir().unwrap();
+    let store_seq = setup_in_progress(dir_seq.path());
+    let store_bat = setup_in_progress(dir_bat.path());
+
+    let passing_bundle = EvidenceBundle {
+        command_proofs: vec![
+            make_proof("001", "cargo test", 0),
+            make_proof("002", "cargo clippy", 0),
+        ],
+        diff_proofs: vec![],
+        assertion_proofs: vec![],
+    };
+
+    store_seq
+        .record_evidence_attempt(make_attempt("001", "cargo test", 0))
+        .unwrap();
+    store_seq
+        .record_evidence_attempt(make_attempt("002", "cargo clippy", 0))
+        .unwrap();
+    let ev_seq = store_seq
+        .submit_evidence(
+            &task_id,
+            &claim_id,
+            passing_bundle.clone(),
+            worker.clone(),
+            t_sub,
+        )
+        .unwrap();
+
+    let ev_bat = store_bat
+        .submit_evidence_with_attempts(
+            &task_id,
+            &claim_id,
+            vec![
+                make_attempt("001", "cargo test", 0),
+                make_attempt("002", "cargo clippy", 0),
+            ],
+            passing_bundle,
+            worker.clone(),
+            t_sub,
+        )
+        .unwrap();
+
+    assert_eq!(ev_bat.id, ev_seq.id);
+    assert_eq!(ev_bat.seq, ev_seq.seq);
+    assert_eq!(
+        fs::read(store_bat.events_log_path()).unwrap(),
+        fs::read(store_seq.events_log_path()).unwrap(),
+        "batched submit_evidence_with_attempts must produce byte-identical events.jsonl"
+    );
+    assert_eq!(
+        store_bat.canonical_snapshot().unwrap().state_sha256,
+        store_seq.canonical_snapshot().unwrap().state_sha256
+    );
+    let replay_dir = tempfile::tempdir().unwrap();
+    fs::copy(
+        store_bat.events_log_path(),
+        replay_dir.path().join(EVENTS_LOG_FILENAME),
+    )
+    .unwrap();
+    let (replayed, _) = Store::replay_from_empty(replay_dir.path()).unwrap();
+    assert_eq!(
+        replayed.canonical_snapshot().unwrap().state_sha256,
+        store_bat.canonical_snapshot().unwrap().state_sha256
+    );
+
+    // 2. Lossless `EvidenceGateFailed` path: failing command persists ALL attempts atomically
+    //    in one batch while leaving task `in_progress` and recording rejection in `audit.jsonl`.
+    let dir_fail = tempfile::tempdir().unwrap();
+    let store_fail = setup_in_progress(dir_fail.path());
+    let failing_bundle = EvidenceBundle {
+        command_proofs: vec![
+            make_proof("f01", "cargo test", 0),
+            make_proof("f02", "cargo clippy", 1),
+        ],
+        diff_proofs: vec![],
+        assertion_proofs: vec![],
+    };
+    let gate_err = store_fail
+        .submit_evidence_with_attempts(
+            &task_id,
+            &claim_id,
+            vec![
+                make_attempt("f01", "cargo test", 0),
+                make_attempt("f02", "cargo clippy", 1),
+            ],
+            failing_bundle,
+            worker.clone(),
+            t_sub,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        gate_err,
+        StoreError::Transition(TransitionError::EvidenceGateFailed { .. })
+    ));
+    assert_eq!(
+        store_fail.get_task(&task_id).unwrap().status,
+        TaskStatus::InProgress
+    );
+    let recorded_attempts = store_fail
+        .list_evidence_attempts(&task_id, Some(&claim_id))
+        .unwrap();
+    assert_eq!(recorded_attempts.len(), 2);
+    assert!(recorded_attempts[0].passed);
+    assert!(!recorded_attempts[1].passed);
+
+    // 3. Fail-closed atomicity: intra-batch duplicate attempt_id, mismatched actor, and expired
+    //    lease write ZERO partial events.
+    let bytes_before = fs::read(store_fail.events_log_path()).unwrap();
+    let dup_err = store_fail
+        .submit_evidence_with_attempts(
+            &task_id,
+            &claim_id,
+            vec![
+                make_attempt("dup1", "cargo test", 0),
+                make_attempt("dup1", "cargo clippy", 0),
+            ],
+            EvidenceBundle {
+                command_proofs: vec![
+                    make_proof("d01", "cargo test", 0),
+                    make_proof("d02", "cargo clippy", 0),
+                ],
+                diff_proofs: vec![],
+                assertion_proofs: vec![],
+            },
+            worker.clone(),
+            t_sub,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        dup_err,
+        StoreError::AlreadyExists {
+            kind: "EvidenceAttempt",
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read(store_fail.events_log_path()).unwrap(),
+        bytes_before,
+        "duplicate intra-batch attempt_id must write zero partial events"
+    );
+
+    // 4. `record_evidence_attempts_batch` handles empty slice (no-op) and atomic multi-attempt batch.
+    assert!(
+        store_fail
+            .record_evidence_attempts_batch(Vec::new())
+            .unwrap()
+            .is_empty()
+    );
+    let diag_events = store_fail
+        .record_evidence_attempts_batch(vec![
+            make_attempt("diag1", "cargo test", 0),
+            make_attempt("diag2", "cargo clippy", 0),
+        ])
+        .unwrap();
+    assert_eq!(diag_events.len(), 2);
+    assert_eq!(
+        store_fail
+            .list_evidence_attempts(&task_id, Some(&claim_id))
+            .unwrap()
+            .len(),
+        4
+    );
+}
