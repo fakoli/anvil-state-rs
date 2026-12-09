@@ -3,22 +3,22 @@
 //! and redacted structured error envelopes.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Read;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anvil_core::{
-    ActorId, AnvilConfig, ConfigLayer, ConfigLoadOptions, PrdId, StateLayout, TaskId, WorktreeKind,
-    YamlLimits, load_config, redact_json_value, redact_text,
+    ActorId, AnvilConfig, ConfigLayer, ConfigLoadOptions, EventId, PrdId, StateLayout, TaskId,
+    WorktreeKind, YamlLimits, canonical_json_bytes, load_config, redact_json_value, redact_text,
 };
 use anvil_git::GitError;
 use anvil_server::ServerError;
 use anvil_store::{
     ANVIL_STATE_DIRNAME, ClaimIdentity, ConflictHolderDiagnostics, EVENTS_LOG_FILENAME,
-    MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME, Store, StoreError, canonicalize_repo_root,
+    MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME, Store, StoreError, TaskView, canonicalize_repo_root,
     resolve_workspace_paths, workspace_key_for_root,
 };
 use clap::Args;
@@ -28,6 +28,8 @@ use thiserror::Error;
 
 const MAX_GITDIR_POINTER_BYTES: usize = 4 * 1024;
 const MAX_LOCAL_JSON_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Subdirectory under `<state_dir>` storing auto-exported `0600` portable Ed25519 proof files (`R004`).
+pub const PROOFS_DIRNAME: &str = "proofs";
 static TEMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Uniform global options accepted by EVERY read and mutation subcommand (`R015`).
@@ -1190,10 +1192,286 @@ pub fn resolve_task_id(
     }
 }
 
+/// Resolve a user-supplied task ID against an already-loaded read-only [`TaskView`] slice
+/// using the exact same `--prd` qualification and ambiguity rules as [`resolve_task_id`].
+pub fn resolve_task_id_from_views(
+    tasks: &[TaskView],
+    raw_task_id: &str,
+    explicit_prd: Option<&str>,
+) -> Result<TaskId, CliError> {
+    let trimmed = raw_task_id.trim();
+    let parsed = TaskId::new(trimmed)?;
+    let prd_filter = match explicit_prd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_prd) => Some(normalize_prd_input(raw_prd)?),
+        None => None,
+    };
+    let find_exact = |tid: &TaskId| tasks.iter().find(|t| t.task_id == *tid);
+
+    if let Some(prefix) = parsed.prd_prefix() {
+        let bare = parsed.bare_part();
+        let target_prd_from_prefix = normalize_prd_input(prefix)?;
+        if let Some(ref explicit) = prd_filter
+            && *explicit != target_prd_from_prefix
+        {
+            return Err(CliError::InvalidInput(format!(
+                "task ID '{parsed}' targets PRD '{target_prd_from_prefix}', conflicting with --prd '{explicit}'"
+            )));
+        }
+
+        if let Some(task) = find_exact(&parsed) {
+            if let Some(ref explicit) = prd_filter
+                && task.prd_id != *explicit
+            {
+                return Err(CliError::NotFound(format!(
+                    "task '{parsed}' belongs to PRD '{}', not '{explicit}'",
+                    task.prd_id
+                )));
+            }
+            return Ok(task.task_id.clone());
+        }
+
+        let slug = prd_slug(&target_prd_from_prefix);
+        let alt_slug = TaskId::qualify(slug, bare)?;
+        if alt_slug != parsed
+            && let Some(task) = find_exact(&alt_slug)
+            && task.prd_id == target_prd_from_prefix
+        {
+            return Ok(task.task_id.clone());
+        }
+        let alt_full = TaskId::qualify(target_prd_from_prefix.as_str(), bare)?;
+        if alt_full != parsed
+            && let Some(task) = find_exact(&alt_full)
+            && task.prd_id == target_prd_from_prefix
+        {
+            return Ok(task.task_id.clone());
+        }
+        let bare_tid = TaskId::new(bare)?;
+        if let Some(task) = find_exact(&bare_tid)
+            && task.prd_id == target_prd_from_prefix
+        {
+            return Ok(task.task_id.clone());
+        }
+
+        return Err(CliError::NotFound(format!(
+            "task '{parsed}' not found in PRD '{target_prd_from_prefix}'"
+        )));
+    }
+
+    if let Some(target_prd) = prd_filter {
+        let slug = prd_slug(&target_prd);
+        let slug_qualified = TaskId::qualify(slug, parsed.as_str())?;
+        if let Some(task) = find_exact(&slug_qualified)
+            && task.prd_id == target_prd
+        {
+            return Ok(task.task_id.clone());
+        }
+        let full_qualified = TaskId::qualify(target_prd.as_str(), parsed.as_str())?;
+        if let Some(task) = find_exact(&full_qualified)
+            && task.prd_id == target_prd
+        {
+            return Ok(task.task_id.clone());
+        }
+        if let Some(task) = find_exact(&parsed)
+            && task.prd_id == target_prd
+        {
+            return Ok(task.task_id.clone());
+        }
+        return Err(CliError::NotFound(format!(
+            "task '{parsed}' not found in PRD '{target_prd}'"
+        )));
+    }
+
+    let matches: Vec<&TaskView> = tasks
+        .iter()
+        .filter(|t| t.task_id == parsed || t.task_id.bare_part() == parsed.as_str())
+        .collect();
+    match matches.len() {
+        0 => Err(CliError::NotFound(format!("task '{parsed}' not found"))),
+        1 => Ok(matches[0].task_id.clone()),
+        _ => {
+            let candidates = matches.into_iter().map(|t| t.task_id.to_string()).collect();
+            Err(CliError::AmbiguousTaskId {
+                bare_id: parsed.to_string(),
+                candidates,
+            })
+        }
+    }
+}
+
 /// Map a [`TaskId`] to a filesystem/git-safe component (`:` -> `-`) to avoid NTFS ADS issues.
 #[must_use]
 pub fn safe_task_filename(task_id: &TaskId) -> String {
     task_id.as_str().replace(':', "-")
+}
+
+/// Deterministic portable proof filename (`<safe_task_id>-<event_id>.json`, `R004`).
+#[must_use]
+pub fn proof_export_filename(task_id: &TaskId, event_id: &EventId) -> String {
+    format!("{}-{}.json", safe_task_filename(task_id), event_id.as_str())
+}
+
+/// Encode a signed proof (`AcceptanceProof` or `VerifiedProof`) into deterministic canonical
+/// UTF-8 JSON ending with a newline (`R004`, `A004`).
+pub fn encode_canonical_proof_json<T: Serialize>(proof: &T) -> Result<String, CliError> {
+    let mut bytes = canonical_json_bytes(proof)?;
+    bytes.push(b'\n');
+    String::from_utf8(bytes)
+        .map_err(|e| CliError::InvalidInput(format!("canonical proof JSON is not UTF-8: {e}")))
+}
+
+/// Verify `<state_dir>` and (if present) `<state_dir>/proofs` are real directories (never symlinks)
+/// before mutating or exporting proof artifacts (`R004`).
+pub fn validate_proofs_dir_under(state_dir: &Path) -> Result<PathBuf, CliError> {
+    let base_meta = fs::symlink_metadata(state_dir)?;
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return Err(CliError::InvalidInput(format!(
+            "refusing to export proofs under symlink or non-directory state root {}",
+            state_dir.display()
+        )));
+    }
+    let proofs_dir = state_dir.join(PROOFS_DIRNAME);
+    match fs::symlink_metadata(&proofs_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CliError::InvalidInput(format!(
+                    "refusing to traverse symlink or non-directory proofs path at {}",
+                    proofs_dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(CliError::Io(err)),
+    }
+    Ok(proofs_dir)
+}
+
+/// Validate an explicit export `--out-dir` path component-by-component, refusing control chars,
+/// parent traversal (`..`), and any symlink or non-directory ancestor/target (`R004`).
+///
+/// Returns `(nearest_existing_dir, missing_subdirs_to_create, resolved_out_dir)`.
+pub fn validate_symlink_safe_out_dir(
+    out_dir: &Path,
+    working_dir: &Path,
+) -> Result<(PathBuf, Vec<String>, PathBuf), CliError> {
+    let raw = out_dir.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err(CliError::InvalidInput(
+            "--out-dir cannot be empty".to_owned(),
+        ));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(CliError::InvalidInput(
+            "--out-dir cannot contain control characters".to_owned(),
+        ));
+    }
+    for comp in out_dir.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(CliError::InvalidInput(format!(
+                "refusing parent-directory traversal ('..') in --out-dir: {}",
+                out_dir.display()
+            )));
+        }
+    }
+
+    let abs_raw = if out_dir.is_absolute() {
+        out_dir.to_path_buf()
+    } else {
+        working_dir.join(out_dir)
+    };
+
+    #[cfg(target_os = "macos")]
+    let abs_dir = {
+        let mut normalized = abs_raw.clone();
+        for sys_alias in ["/var", "/tmp", "/etc"] {
+            let alias_path = Path::new(sys_alias);
+            if let Ok(rest) = abs_raw.strip_prefix(alias_path) {
+                normalized = Path::new("/private")
+                    .join(sys_alias.trim_start_matches('/'))
+                    .join(rest);
+                break;
+            }
+        }
+        normalized
+    };
+    #[cfg(not(target_os = "macos"))]
+    let abs_dir = abs_raw;
+
+    let mut cur = PathBuf::new();
+    let mut nearest_existing: Option<PathBuf> = None;
+    let mut missing_subdirs: Vec<String> = Vec::new();
+    let mut saw_missing = false;
+
+    for comp in abs_dir.components() {
+        match comp {
+            Component::Prefix(prefix) => {
+                cur.push(prefix.as_os_str());
+            }
+            Component::RootDir => {
+                cur.push(Component::RootDir.as_os_str());
+                if !saw_missing {
+                    nearest_existing = Some(cur.clone());
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(CliError::InvalidInput(format!(
+                    "refusing parent-directory traversal ('..') in --out-dir: {}",
+                    abs_dir.display()
+                )));
+            }
+            Component::Normal(seg) => {
+                let seg_str = seg.to_str().ok_or_else(|| {
+                    CliError::InvalidInput(format!(
+                        "non-UTF-8 path component in --out-dir: {}",
+                        abs_dir.display()
+                    ))
+                })?;
+                cur.push(seg);
+                if !saw_missing {
+                    match fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() || !meta.is_dir() {
+                                return Err(CliError::InvalidInput(format!(
+                                    "refusing symlink or non-directory component in --out-dir at {}",
+                                    cur.display()
+                                )));
+                            }
+                            nearest_existing = Some(cur.clone());
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            saw_missing = true;
+                            missing_subdirs.push(seg_str.to_owned());
+                        }
+                        Err(err) => return Err(CliError::Io(err)),
+                    }
+                } else {
+                    missing_subdirs.push(seg_str.to_owned());
+                }
+            }
+        }
+    }
+
+    let base_dir = nearest_existing.ok_or_else(|| {
+        CliError::InvalidInput(format!(
+            "--out-dir has no existing ancestor directory: {}",
+            abs_dir.display()
+        ))
+    })?;
+    Ok((base_dir, missing_subdirs, cur))
+}
+
+/// Atomically export a canonical signed proof JSON artifact (`0600`) to
+/// `<state_dir>/proofs/<safe_task_id>-<event_id>.json` with symlink-safe directory traversal (`R004`).
+pub fn export_proof_to_state_dir<T: Serialize>(
+    state_dir: &Path,
+    task_id: &TaskId,
+    event_id: &EventId,
+    proof: &T,
+) -> Result<PathBuf, CliError> {
+    let _ = validate_proofs_dir_under(state_dir)?;
+    let content = encode_canonical_proof_json(proof)?;
+    let filename = proof_export_filename(task_id, event_id);
+    write_symlink_safe_file_under(state_dir, &[PROOFS_DIRNAME], &filename, &content)
 }
 
 struct TempFileCleanupGuard {
@@ -1257,7 +1535,10 @@ pub fn write_symlink_safe_file_under(
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&cur)?;
+                let mut builder = DirBuilder::new();
+                #[cfg(unix)]
+                builder.mode(0o700);
+                builder.create(&cur)?;
                 let created_meta = fs::symlink_metadata(&cur)?;
                 if created_meta.file_type().is_symlink() || !created_meta.is_dir() {
                     return Err(CliError::InvalidInput(format!(
@@ -1290,13 +1571,26 @@ pub fn write_symlink_safe_file(path: &Path, content: &str) -> Result<(), CliErro
     let parent = path.parent().ok_or_else(|| {
         CliError::InvalidInput(format!("invalid output path: {}", path.display()))
     })?;
-    if let Ok(pmeta) = fs::symlink_metadata(parent)
-        && (pmeta.file_type().is_symlink() || !pmeta.is_dir())
-    {
-        return Err(CliError::InvalidInput(format!(
-            "refusing to write through symlink or non-directory parent at {}",
-            parent.display()
-        )));
+    match fs::symlink_metadata(parent) {
+        Ok(pmeta) => {
+            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                return Err(CliError::InvalidInput(format!(
+                    "refusing to write through symlink or non-directory parent at {}",
+                    parent.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent)?;
+            let pmeta = fs::symlink_metadata(parent)?;
+            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                return Err(CliError::InvalidInput(format!(
+                    "refusing to write through symlink or non-directory parent at {}",
+                    parent.display()
+                )));
+            }
+        }
+        Err(err) => return Err(CliError::Io(err)),
     }
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.is_file())
@@ -1304,14 +1598,6 @@ pub fn write_symlink_safe_file(path: &Path, content: &str) -> Result<(), CliErro
         return Err(CliError::InvalidInput(format!(
             "refusing to overwrite symlink or non-regular file at {}",
             path.display()
-        )));
-    }
-    fs::create_dir_all(parent)?;
-    let pmeta = fs::symlink_metadata(parent)?;
-    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
-        return Err(CliError::InvalidInput(format!(
-            "refusing to write through symlink or non-directory parent at {}",
-            parent.display()
         )));
     }
     let file_name = path
@@ -1326,12 +1612,31 @@ pub fn write_symlink_safe_file(path: &Path, content: &str) -> Result<(), CliErro
     opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     let mut tmp = opts.open(&tmp_path)?;
     let mut cleanup_guard = TempFileCleanupGuard::new(tmp_path.clone());
+    #[cfg(unix)]
+    tmp.set_permissions(fs::Permissions::from_mode(0o600))?;
     tmp.write_all(content.as_bytes())?;
     tmp.sync_all()?;
     drop(tmp);
     fs::rename(&tmp_path, path)?;
     cleanup_guard.disarm();
+    sync_parent_dir_best_effort(parent);
     Ok(())
+}
+
+fn sync_parent_dir_best_effort(dir: &Path) {
+    #[cfg(unix)]
+    {
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+        if let Ok(handle) = opts.open(dir) {
+            let _ = handle.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
 }
 
 /// Canonical JSON success envelope (`{"ok": true, "command": "...", "data": ...}`).

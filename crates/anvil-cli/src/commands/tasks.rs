@@ -36,9 +36,10 @@ use serde_json::{Value, json};
 
 use crate::commands::prd::{NextArgs, handle_next, score_store_task, try_load_parsed_prd};
 use crate::workspace::{
-    CliError, GlobalOpts, ResolvedWorkspace, build_claim_identity, is_default_prd,
-    normalize_prd_input, prd_slug, read_bounded_json_file, resolve_actor, resolve_target_prd,
-    resolve_task_id, safe_task_filename, write_symlink_safe_file,
+    CliError, GlobalOpts, ResolvedWorkspace, build_claim_identity, export_proof_to_state_dir,
+    is_default_prd, normalize_prd_input, prd_slug, read_bounded_json_file, resolve_actor,
+    resolve_target_prd, resolve_task_id, safe_task_filename, validate_proofs_dir_under,
+    write_symlink_safe_file,
 };
 
 const DEFAULT_LIST_LIMIT: usize = 50;
@@ -1900,16 +1901,22 @@ pub fn handle_verify(
         VerificationOutcome::Passed {
             proof: verified_proof,
         } => {
+            let _ = validate_proofs_dir_under(&ws.state_dir)?;
             let ev = store.record_verification(verified_proof.clone(), &trust, verifier, now)?;
+            let proof_path =
+                export_proof_to_state_dir(&ws.state_dir, &task_id, &ev.id, &verified_proof)?;
             let text = format!(
-                "Verified {task_id}/{claim_id}: all_passed={} (proof={})",
-                verified_proof.all_passed, verified_proof.id
+                "Verified {task_id}/{claim_id}: all_passed={} (proof={}, path={})",
+                verified_proof.all_passed,
+                verified_proof.id,
+                proof_path.display()
             );
             Ok((
                 text,
                 json!({
                     "event_id": ev.id,
                     "proof_id": verified_proof.id,
+                    "proof_path": proof_path.display().to_string(),
                     "all_passed": verified_proof.all_passed,
                     "results": verified_proof.results,
                     "signer_id": verified_proof.signer_id,
@@ -2047,6 +2054,11 @@ pub fn handle_apply(
         }
     }
 
+    let proof_paths: Vec<String> = applied
+        .iter()
+        .filter_map(|v| v["proof_path"].as_str().map(ToOwned::to_owned))
+        .collect();
+
     if !failed.is_empty() {
         return Err(CliError::BatchPartialFailure {
             message: format!(
@@ -2057,6 +2069,7 @@ pub fn handle_apply(
             details: json!({
                 "applied": applied,
                 "failed": failed,
+                "proof_paths": proof_paths,
             }),
         });
     }
@@ -2067,6 +2080,7 @@ pub fn handle_apply(
         json!({
             "applied": applied,
             "failed": failed,
+            "proof_paths": proof_paths,
         }),
     ))
 }
@@ -2218,6 +2232,7 @@ fn apply_single_task(
     };
     sign_acceptance_proof(signer, &mut acceptance)?;
 
+    let _ = validate_proofs_dir_under(&ws.state_dir)?;
     let review_ev = store.apply_review(
         acceptance.clone(),
         reviewer_trust,
@@ -2226,6 +2241,8 @@ fn apply_single_task(
         reviewer.clone(),
         now,
     )?;
+    let proof_path =
+        export_proof_to_state_dir(&ws.state_dir, &task_id, &review_ev.id, &acceptance)?;
 
     let mut final_status = match decision {
         AcceptanceDecision::Approved => TaskStatus::Accepted,
@@ -2252,6 +2269,7 @@ fn apply_single_task(
         "review_event_id": review_ev.id,
         "completion_event_id": completion_event_id,
         "acceptance_proof_id": acceptance.id,
+        "proof_path": proof_path.display().to_string(),
         "task_status": final_status,
     }))
 }
