@@ -2392,9 +2392,9 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
     )
     .await;
 
-    // 1. Truthful task_editability (`editable: false` everywhere) & merge-check (`has_conflicts: None`).
-    assert!(!snap.task_editability["default:T001"].editable);
-    assert!(snap.task_editability["default:T001"].reason.is_some());
+    // 1. Truthful task_editability (`editable: true` for editable drafted tasks) & merge-check (`has_conflicts: None`).
+    assert!(snap.task_editability["default:T001"].editable);
+    assert!(snap.task_editability["default:T001"].reason.is_none());
     let (_, insp): (_, TaskInspectionResponseV2) = read_json(
         router
             .clone()
@@ -2406,7 +2406,8 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
             .expect("insp"),
     )
     .await;
-    assert!(!insp.editable);
+    assert!(insp.editable);
+    assert_eq!(insp.revision, 1);
     let (_, mc): (_, MergeCheckResponseV2) = read_json(
         router
             .clone()
@@ -2420,13 +2421,14 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
     .await;
     assert_eq!(mc.has_conflicts, None);
 
-    // POST /revise returns 409 task_revision_unsupported honestly matching `editable: false`.
+    // POST /revise commits v2 TaskRevised atomically and increments revision 1 -> 2,
+    // and repeating with stale expected_revision=1 returns 409 stale_state.
     let t1_updated = store
         .get_task(&TaskId::new("T001").expect("T001"))
         .expect("t1")
         .updated_at
         .to_rfc3339_z();
-    let (st, rev_err): (_, ApiV2ErrorEnvelope) = read_json(
+    let (st, rev_ok): (_, TaskInspectionResponseV2) = read_json(
         router
             .clone()
             .oneshot(post_json_req(
@@ -2438,7 +2440,7 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
                 &TaskReviseRequestV2 {
                     expected_revision: 1,
                     expected_status: "drafted".to_owned(),
-                    expected_updated_at: t1_updated,
+                    expected_updated_at: t1_updated.clone(),
                     title: Some("Renamed title".to_owned()),
                     description: None,
                     priority: None,
@@ -2452,8 +2454,51 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
             .expect("revise task"),
     )
     .await;
-    assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(rev_err.error.code, "task_revision_unsupported");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rev_ok.revision, 2);
+    assert_eq!(rev_ok.task["title"].as_str(), Some("Renamed title"));
+
+    let (st_stale, rev_err): (_, ApiV2ErrorEnvelope) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!(
+                    "/api/v2/repositories/{}/tasks/default/T001/revise",
+                    h.repo_id
+                ),
+                &csrf,
+                &TaskReviseRequestV2 {
+                    expected_revision: 1,
+                    expected_status: "drafted".to_owned(),
+                    expected_updated_at: t1_updated,
+                    title: Some("Stale write".to_owned()),
+                    description: None,
+                    priority: None,
+                    acceptance_criteria: None,
+                    verification_commands: None,
+                    likely_files: None,
+                    note: None,
+                },
+            ))
+            .await
+            .expect("stale revise task"),
+    )
+    .await;
+    assert_eq!(st_stale, StatusCode::CONFLICT);
+    assert_eq!(rev_err.error.code, "stale_state");
+
+    // Refresh snapshot after revising T001 so step 3's task_version & snapshot_digest match current state.
+    let (_, snap): (_, RepositorySnapshotResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{}/snapshot",
+                h.repo_id
+            )))
+            .await
+            .expect("snap refreshed"),
+    )
+    .await;
 
     // 2. Atomic Ready on unapproved PRD must fail 409 and NOT partially mutate Drafted -> Reviewed.
     let unapp_ver = snap.workflow["versions"]["unapproved:T001"]

@@ -12,10 +12,11 @@ use std::thread;
 
 use anvil_core::{
     AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, BundleReviewPolicy, ClaimId,
-    ConfigError, ConfigLayer, DependencyEdit, DependencyGraph, MIN_DELEGATED_REVIEW_RECEIPTS,
-    ParsedPrd, PrdId, PrdStatus, ProofId, ScoringInput, TaskId, TaskStatus, Timestamp, TrustList,
-    VerificationContract, YamlLimits, apply_dependency_edits, load_config_layer_from_path,
-    load_or_create_signer, parse_prd, score_task, sha256_hex, sign_acceptance_proof,
+    ClosureResolution, ConfigError, ConfigLayer, DependencyEdit, DependencyGraph, EventPayload,
+    MIN_DELEGATED_REVIEW_RECEIPTS, ParsedPrd, PrdId, PrdStatus, ProofId, ScoringInput, TaskId,
+    TaskStatus, Timestamp, TrustList, VerificationContract, YamlLimits, apply_dependency_edits,
+    load_config_layer_from_path, load_or_create_signer, parse_prd, score_task, sha256_hex,
+    sign_acceptance_proof,
 };
 use anvil_protocol::v2::{
     API_V2_ACCEPTANCE_NOT_GRANTED, API_V2_VERSION, ActionOutcomeV2, BundleCheckpointOutcomeV2,
@@ -25,14 +26,14 @@ use anvil_protocol::v2::{
     HostLogLevelV2, HostLogSourceV2, LlmProviderNameV2, LlmReasoningEffortV2, PlanOutcomeV2,
     PrdActionKind, PrdDocumentResponseV2, ReviewTaskBlockedItemV2, ReviewTasksOutcomeV2,
     ScoreExpansionCandidateV2, ScoreJobStateV2, ScoreJobStatusV2, SettingsUpdateOutcomeV2,
-    SettingsUpdatePreviewRequestV2, TaskActionKind, TaskInspectionResponseV2, TaskLockActionKind,
-    TaskLockOutcomeV2, TaskReviseRequestV2,
+    SettingsUpdatePreviewRequestV2, TaskActionKind, TaskLockActionKind, TaskLockOutcomeV2,
+    TaskReviseRequestV2,
 };
 use anvil_store::{
     BundleCheckpointInput, ClaimBundleInput, ClaimIdentity, ClaimTaskInput, CreateBundleInput,
     CreateTaskInput, MAX_BUNDLE_REVIEW_ROUNDS, MAX_BUNDLE_SERIAL_STAGES, MAX_BUNDLE_TASKS,
-    ParsedPrdSyncMetadata, RecordProgressInput, RenewClaimInput, Store, StoreError,
-    analyze_bundle_graph, open_readonly_connection,
+    ParsedPrdSyncMetadata, RecordProgressInput, RenewClaimInput, ReviseTaskInput, Store,
+    StoreError, analyze_bundle_graph, open_readonly_connection,
 };
 use axum::http::StatusCode;
 use serde_json::{Map, Value, json};
@@ -45,9 +46,9 @@ use crate::settings::{
     reject_secret_or_control, save_global_settings, validate_and_apply_settings_patch,
 };
 use crate::snapshot::{
-    TASK_REVISION_UNSUPPORTED_REASON, apply_prd_decision_resolution, compute_selection_digest,
-    compute_snapshot_digest_in_conn, compute_task_version, extract_prd_decisions, normalize_prd_id,
-    read_managed_prd_markdown, task_id_matches, validate_task_id_param,
+    apply_prd_decision_resolution, compute_selection_digest, compute_snapshot_digest_in_conn,
+    compute_task_version, extract_prd_decisions, normalize_prd_id, read_managed_prd_markdown,
+    task_id_matches, validate_task_id_param,
 };
 use crate::{EnrolledRepository, FrontierNotification};
 
@@ -82,10 +83,13 @@ pub enum WriteCommand {
     },
     ReviseTask {
         repo: EnrolledRepository,
+        actor: ActorId,
         prd_id: String,
         stored_task_id: String,
+        expected_status: TaskStatus,
+        expected_updated_at: Timestamp,
         request: TaskReviseRequestV2,
-        reply: oneshot::Sender<Result<TaskInspectionResponseV2, ApiError>>,
+        reply: oneshot::Sender<Result<u64, ApiError>>,
     },
     ConfirmPrdCreate {
         repo: EnrolledRepository,
@@ -365,12 +369,36 @@ fn handle_command(
         }
         WriteCommand::ReviseTask {
             repo,
+            actor,
             prd_id,
             stored_task_id,
+            expected_status,
+            expected_updated_at,
             request,
             reply,
         } => {
-            let res = exec_revise_task(&repo, &prd_id, &stored_task_id, &request);
+            let res = exec_revise_task(
+                &repo,
+                actor.clone(),
+                &prd_id,
+                &stored_task_id,
+                expected_status,
+                expected_updated_at,
+                &request,
+            );
+            if let Ok(new_revision) = res {
+                host_logs.record(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    "task.revise",
+                    Some(repo.id.clone()),
+                    Some(repo.label.clone()),
+                    Some(actor.to_string()),
+                    Some(stored_task_id),
+                    &format!("Task revised to revision {new_revision}."),
+                );
+                emit_frontier(frontier_tx, Some(&repo.id), "task_revise");
+            }
             let _ = reply.send(res);
         }
         WriteCommand::ConfirmPrdCreate {
@@ -1146,21 +1174,67 @@ fn exec_confirm_task_action(
                     "Closing a task requires a non-empty reason.",
                 ));
             };
-            let res_tag = resolution.map(|res| match res {
-                CloseResolution::Duplicate => "duplicate",
-                CloseResolution::Cancelled => "cancelled",
-                CloseResolution::WontDo => "wont_do",
-                CloseResolution::Obsolete => "obsolete",
-                CloseResolution::CannotReproduce => "cannot_reproduce",
-            });
-            let annotated = match (res_tag, duplicate_of.as_deref()) {
-                (Some("duplicate"), Some(dup)) => format!("[duplicate:{dup}] {close_reason}"),
-                (Some(tag), _) => format!("[{tag}] {close_reason}"),
-                (None, _) => close_reason,
-            };
-            store
-                .transition_task(&tid, TaskStatus::Closed, Some(annotated), actor, now)
-                .map_err(|e| map_store_error(&e, &forbidden))?;
+            let trimmed_dup = duplicate_of
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match resolution {
+                Some(CloseResolution::Duplicate) => {
+                    let Some(raw_dup) = trimmed_dup else {
+                        return Err(ApiError::bad_request(
+                            "invalid_request",
+                            "Closing a task with resolution 'duplicate' requires duplicate_of.",
+                        ));
+                    };
+                    let dup_tid = resolve_duplicate_target_task_id(&store, &task.prd_id, raw_dup)?;
+                    store
+                        .close_task_with_resolution(
+                            &tid,
+                            ClosureResolution::Duplicate {
+                                duplicate_of: dup_tid,
+                            },
+                            close_reason,
+                            actor,
+                            now,
+                        )
+                        .map_err(|e| map_store_error(&e, &forbidden))?;
+                }
+                Some(
+                    other_res @ (CloseResolution::Cancelled
+                    | CloseResolution::WontDo
+                    | CloseResolution::Obsolete
+                    | CloseResolution::CannotReproduce),
+                ) => {
+                    if trimmed_dup.is_some() {
+                        return Err(ApiError::bad_request(
+                            "invalid_request",
+                            "duplicate_of is only valid when resolution is 'duplicate'.",
+                        ));
+                    }
+                    let core_res = match other_res {
+                        CloseResolution::Cancelled => ClosureResolution::Cancelled,
+                        CloseResolution::WontDo => ClosureResolution::WontDo,
+                        CloseResolution::Obsolete => ClosureResolution::Obsolete,
+                        CloseResolution::CannotReproduce | CloseResolution::Duplicate => {
+                            ClosureResolution::CannotReproduce
+                        }
+                    };
+                    store
+                        .close_task_with_resolution(&tid, core_res, close_reason, actor, now)
+                        .map_err(|e| map_store_error(&e, &forbidden))?;
+                }
+                None => {
+                    if trimmed_dup.is_some() {
+                        return Err(ApiError::bad_request(
+                            "invalid_request",
+                            "duplicate_of requires resolution 'duplicate'.",
+                        ));
+                    }
+                    store
+                        .transition_task(&tid, TaskStatus::Closed, Some(close_reason), actor, now)
+                        .map_err(|e| map_store_error(&e, &forbidden))?;
+                }
+            }
             Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
                 ok: true,
             }))
@@ -1352,12 +1426,35 @@ fn exec_confirm_claim_renew(
     })
 }
 
+fn resolve_duplicate_target_task_id(
+    store: &Store,
+    owning_prd_id: &PrdId,
+    raw_dup: &str,
+) -> Result<TaskId, ApiError> {
+    if !raw_dup.contains(':')
+        && owning_prd_id.as_str() != "PRD-default"
+        && owning_prd_id.as_str() != "default"
+    {
+        let qualified = format!("{}:{raw_dup}", owning_prd_id.as_str());
+        if let Ok(qtid) = TaskId::new(qualified)
+            && store.get_task(&qtid).is_ok()
+        {
+            return Ok(qtid);
+        }
+    }
+    TaskId::new(raw_dup.to_owned())
+        .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))
+}
+
 fn exec_revise_task(
     repo: &EnrolledRepository,
+    actor: ActorId,
     prd_id: &str,
     stored_task_id: &str,
+    expected_status: TaskStatus,
+    expected_updated_at: Timestamp,
     req: &TaskReviseRequestV2,
-) -> Result<TaskInspectionResponseV2, ApiError> {
+) -> Result<u64, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
     let tid = TaskId::new(stored_task_id.to_owned())
@@ -1372,60 +1469,36 @@ fn exec_revise_task(
             "Task does not exist in this campaign.",
         ));
     }
-    if matches!(
-        task.status,
-        TaskStatus::Claimed
-            | TaskStatus::InProgress
-            | TaskStatus::Blocked
-            | TaskStatus::NeedsReview
-            | TaskStatus::Accepted
-            | TaskStatus::Done
-            | TaskStatus::Closed
-    ) {
-        return Err(ApiError::conflict(
-            "task_not_editable",
-            "Task cannot be edited while claimed, under review, or terminal.",
-        ));
-    }
-    let bundle_owned = open_readonly_connection(&store.db_path())
-        .map_err(|e| ApiError::bad_gateway("repository_unavailable", e.to_string(), &forbidden))?
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM bundle_members bm
-                 INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
-                 WHERE bm.task_id = ?1
-                   AND b.status NOT IN ('completed', 'superseded', 'withdrawn')
-             )",
-            rusqlite::params![task.task_id.as_str()],
-            |r| r.get::<_, bool>(0),
+
+    let now = Timestamp::now();
+    let event = store
+        .revise_task(
+            ReviseTaskInput {
+                task_id: tid,
+                expected_revision: req.expected_revision,
+                expected_status: Some(expected_status),
+                expected_updated_at: Some(expected_updated_at),
+                title: req.title.clone(),
+                description: req.description.clone(),
+                priority: req.priority,
+                acceptance_criteria: req.acceptance_criteria.clone(),
+                verification_commands: req.verification_commands.clone(),
+                likely_files: req.likely_files.clone(),
+                note: req.note.clone(),
+            },
+            actor,
+            now,
         )
-        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-    if bundle_owned {
-        return Err(ApiError::conflict(
-            "task_not_editable",
-            "Task belongs to a non-terminal execution bundle.",
-        ));
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+
+    match event.payload {
+        EventPayload::TaskRevised(data) => Ok(data.revision),
+        _ => Err(ApiError::bad_gateway(
+            "unexpected_event",
+            "Task revision did not emit a TaskRevised event.",
+            &forbidden,
+        )),
     }
-    if task.active_claim_id.is_some() {
-        return Err(ApiError::conflict(
-            "task_not_editable",
-            "Release the active claim before revising task specification.",
-        ));
-    }
-    if req.expected_revision != 1
-        || req.expected_status != task.status.to_string()
-        || req.expected_updated_at != task.updated_at.to_rfc3339_z()
-    {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "Task state drifted from expected revision/status/timestamp.",
-        ));
-    }
-    // Fail closed without ever mutating state.db out of band of events.jsonl.
-    Err(ApiError::conflict(
-        "task_revision_unsupported",
-        TASK_REVISION_UNSUPPORTED_REASON,
-    ))
 }
 
 fn build_prd_response_from_store(

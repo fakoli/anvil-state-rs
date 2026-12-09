@@ -48,7 +48,8 @@ use crate::security::{
     generate_hex_token, security_middleware,
 };
 use crate::settings::{
-    load_global_settings, reject_secret_or_control, validate_and_apply_settings_patch,
+    load_global_settings, reject_secret_or_control, reject_secret_or_control_multiline,
+    validate_and_apply_settings_patch,
 };
 use crate::snapshot::{
     build_bundles, build_conflicts, build_inbox, build_merge_check, build_prd_document,
@@ -1134,6 +1135,27 @@ async fn confirm_claim_renew(
     Ok(Json(outcome))
 }
 
+fn parse_task_status_strict(raw: &str) -> Result<TaskStatus, ApiError> {
+    match raw {
+        "proposed" => Ok(TaskStatus::Proposed),
+        "drafted" => Ok(TaskStatus::Drafted),
+        "reviewed" => Ok(TaskStatus::Reviewed),
+        "ready" => Ok(TaskStatus::Ready),
+        "claimed" => Ok(TaskStatus::Claimed),
+        "in_progress" => Ok(TaskStatus::InProgress),
+        "blocked" => Ok(TaskStatus::Blocked),
+        "needs_review" => Ok(TaskStatus::NeedsReview),
+        "accepted" => Ok(TaskStatus::Accepted),
+        "done" => Ok(TaskStatus::Done),
+        "rejected" => Ok(TaskStatus::Rejected),
+        "closed" => Ok(TaskStatus::Closed),
+        _ => Err(ApiError::bad_request(
+            "invalid_request",
+            "expected_status must be a valid canonical task status.",
+        )),
+    }
+}
+
 async fn revise_task(
     State(state): State<Arc<AppState>>,
     AxumPath((repository_id, prd_id, task_id)): AxumPath<(String, String, String)>,
@@ -1141,9 +1163,17 @@ async fn revise_task(
     StrictJson(req): StrictJson<TaskReviseRequestV2>,
 ) -> Result<Json<TaskInspectionResponseV2>, ApiError> {
     reject_any_query(&uri)?;
-    let (repo, _) = state.lookup_writable_repo(&repository_id)?;
+    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
     validate_entity_id(&prd_id, "prd_id")?;
     validate_task_id_param(&task_id, "task_id")?;
+    let expected_status = parse_task_status_strict(&req.expected_status)?;
+    let expected_updated_at =
+        Timestamp::parse_rfc3339_z(&req.expected_updated_at).map_err(|_| {
+            ApiError::bad_request(
+                "invalid_request",
+                "expected_updated_at must be a canonical RFC 3339 Z timestamp.",
+            )
+        })?;
     if req.title.is_none()
         && req.description.is_none()
         && req.priority.is_none()
@@ -1160,7 +1190,25 @@ async fn revise_task(
         reject_secret_or_control(t, "title")?;
     }
     if let Some(ref d) = req.description {
-        reject_secret_or_control(d, "description")?;
+        reject_secret_or_control_multiline(d, "description")?;
+    }
+    if let Some(ref items) = req.acceptance_criteria {
+        for item in items {
+            reject_secret_or_control(item, "acceptance_criteria")?;
+        }
+    }
+    if let Some(ref cmds) = req.verification_commands {
+        for cmd in cmds {
+            reject_secret_or_control(cmd, "verification_commands")?;
+        }
+    }
+    if let Some(ref files) = req.likely_files {
+        for file in files {
+            reject_secret_or_control(file, "likely_files")?;
+        }
+    }
+    if let Some(ref note) = req.note {
+        reject_secret_or_control_multiline(note, "note")?;
     }
     let prd_c = prd_id.clone();
     let task_c = task_id.clone();
@@ -1173,17 +1221,30 @@ async fn revise_task(
         })
         .await?;
     let repo_owned = repo.clone();
-    let res = state
+    let prd_for_writer = prd_id.clone();
+    let _new_revision = state
         .writer
         .execute(|reply| WriteCommand::ReviseTask {
             repo: repo_owned,
-            prd_id,
+            actor,
+            prd_id: prd_for_writer,
             stored_task_id,
+            expected_status,
+            expected_updated_at,
             request: req,
             reply,
         })
         .await?;
-    Ok(Json(res))
+    let inspection = build_task_inspection(
+        &state.read_pool,
+        repo,
+        &prd_id,
+        &task_id,
+        state.security.allow_writes(),
+        state.actor.as_ref().map(ToString::to_string),
+    )
+    .await?;
+    Ok(Json(inspection))
 }
 
 // ---------------------------------------------------------------------------

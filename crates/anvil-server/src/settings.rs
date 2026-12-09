@@ -419,8 +419,41 @@ pub fn save_global_settings(path: &Path, settings: &StoredGlobalSettings) -> Res
 }
 
 /// Reject any string value carrying control chars, PEM blocks, AWS key IDs, or secret literals.
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Reject secret literals, AWS key IDs, PEM markers, and any control/bidi characters on single-line fields.
 pub fn reject_secret_or_control(value: &str, field: &str) -> Result<(), ApiError> {
-    if value.chars().any(|c| c.is_control()) {
+    if value.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            format!("{field} cannot contain control characters."),
+        ));
+    }
+    if contains_secret_literal(value)
+        || redact_text(value) != value
+        || value.contains("PRIVATE KEY-----")
+        || contains_aws_key_id(value)
+    {
+        return Err(ApiError::bad_request(
+            "secret_literal_forbidden",
+            format!("{field} cannot contain a secret or credential value."),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject secret literals, AWS key IDs, PEM markers, bidi overrides, and non-whitespace control
+/// characters on multi-line fields (`description`, `note`), permitting `\n`, `\r`, and `\t`.
+pub fn reject_secret_or_control_multiline(value: &str, field: &str) -> Result<(), ApiError> {
+    if value
+        .chars()
+        .any(|c| is_bidi_control(c) || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+    {
         return Err(ApiError::bad_request(
             "invalid_request",
             format!("{field} cannot contain control characters."),
