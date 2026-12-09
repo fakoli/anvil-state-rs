@@ -8,6 +8,7 @@
 //!   ever minting a passing `VerifiedProof`.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -42,6 +43,109 @@ pub const MAX_VERIFICATION_COMMANDS: usize = 256;
 pub const MAX_DIAGNOSTIC_DETAIL_BYTES: usize = 512;
 /// Canonical additive event action name driven by a [`VerificationFailureReport`].
 pub const VERIFICATION_FAILED_EVENT_ACTION: &str = "task.verification_failed";
+
+/// Exact uppercase environment variable names scrubbed case-insensitively from
+/// verification child processes spawned by [`LocalCommandRunner`].
+///
+/// Removing inherited test-runner, interpreter, shell-startup, dynamic-linker, and
+/// unsafe git overrides prevents ambient environment injection (such as
+/// `PYTEST_ADDOPTS=--co`) from neutralizing verification commands while preserving
+/// normal toolchain variables (`PATH`, `HOME`, `TMPDIR`, `VIRTUAL_ENV`, `CARGO_HOME`,
+/// `RUSTUP_HOME`, etc.).
+pub const SCRUBBED_VERIFICATION_ENV_VARS: &[&str] = &[
+    // Python / pytest test-runner and interpreter startup injection
+    "PYTEST_ADDOPTS",
+    "PYTEST_PLUGINS",
+    "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONINSPECT",
+    // Node / Ruby / Perl interpreter option and library injection
+    "NODE_OPTIONS",
+    "RUBYOPT",
+    "PERL5OPT",
+    "PERL5LIB",
+    // Shell startup and path hijacking
+    "BASH_ENV",
+    "ENV",
+    "CDPATH",
+    "SHELLOPTS",
+    // Dynamic linker preload / library hijacking (Linux + macOS)
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FORCE_FLAT_NAMESPACE",
+    "DYLD_FRAMEWORK_PATH",
+    // Unsafe git repository / config / diff override injection
+    "GIT_CONFIG",
+    "GIT_EXEC_PATH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+/// Uppercase environment variable prefixes scrubbed case-insensitively from
+/// verification child processes spawned by [`LocalCommandRunner`].
+pub const SCRUBBED_VERIFICATION_ENV_PREFIXES: &[&str] = &[
+    // Git config override variables (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_PARAMETERS`,
+    // `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*`, etc.)
+    "GIT_CONFIG_",
+    // Exported bash function definitions (`BASH_FUNC_<cmd>%%`) that can shadow
+    // verification commands when `/bin/sh` is backed by bash
+    "BASH_FUNC_",
+];
+
+/// Return `true` iff `key` matches an inherited test-runner, interpreter, shell-startup,
+/// dynamic-linker, or unsafe git override variable that [`LocalCommandRunner`] must
+/// scrub from verification child environments.
+///
+/// Matching is ASCII case-insensitive so mixed-case variants (for example `Pytest_Addopts`
+/// or `git_config_global`) are also rejected.
+#[must_use]
+pub fn is_scrubbed_verification_env_key(key: &OsStr) -> bool {
+    let upper = key.to_string_lossy().to_ascii_uppercase();
+    if SCRUBBED_VERIFICATION_ENV_VARS
+        .iter()
+        .any(|blocked| upper == *blocked)
+    {
+        return true;
+    }
+    SCRUBBED_VERIFICATION_ENV_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+}
+
+/// Filter an iterator of environment `(key, value)` pairs for verification subprocess
+/// execution, removing every key matched by [`is_scrubbed_verification_env_key`].
+///
+/// Original `OsString` keys and values are preserved in order without case-folding
+/// deduplication so case-distinct non-scrubbed Unix variables (such as `foo` and `FOO`)
+/// and normal toolchain variables (`PATH`, `HOME`, `TMPDIR`, `VIRTUAL_ENV`, `CARGO_HOME`,
+/// `RUSTUP_HOME`) pass through intact.
+#[must_use]
+pub fn sanitize_verification_env<I, K, V>(vars: I) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<OsString>,
+    V: Into<OsString>,
+{
+    vars.into_iter()
+        .filter_map(|(k, v)| {
+            let key = k.into();
+            if is_scrubbed_verification_env_key(&key) {
+                None
+            } else {
+                Some((key, v.into()))
+            }
+        })
+        .collect()
+}
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const READER_DRAIN_GRACE: Duration = Duration::from_millis(250);
@@ -246,8 +350,10 @@ pub trait CommandRunner {
 }
 
 /// Bounded local OS subprocess runner using `/bin/sh -c` (Unix) / `cmd /C` (Windows)
-/// with isolated process groups (`process_group(0)` on Unix), hard wall-clock timeouts,
-/// bounded output capture, and leak-free process-tree termination.
+/// with scrubbed child environments (removing inherited test-runner, interpreter,
+/// shell-startup, dynamic-linker, and unsafe git overrides), isolated process groups
+/// (`process_group(0)` on Unix), hard wall-clock timeouts, bounded output capture, and
+/// leak-free process-tree termination.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalCommandRunner;
 
@@ -264,8 +370,11 @@ impl CommandRunner for LocalCommandRunner {
             });
         };
 
+        let sanitized_env = sanitize_verification_env(std::env::vars_os());
         let mut cmd = build_shell_command(&spec.command);
-        cmd.current_dir(&spec.cwd)
+        cmd.env_clear()
+            .envs(sanitized_env)
+            .current_dir(&spec.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

@@ -306,3 +306,79 @@ async fn critic_false_pass_benchmark_scores_rule_baseline_and_recorded_llm_criti
     }];
     assert!(validate_critic_corpus(&no_good).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn proof_gaming_inherited_pytest_addopts_parent_env_is_scrubbed_by_local_command_runner() {
+    use anvil_core::{
+        ActorId, LocalCommandRunner, ProofId, SignerKey, TaskId, Timestamp, VerificationContract,
+        VerificationRequest, verify_task_commands_outcome,
+    };
+    use std::process::Command;
+
+    const CHILD_SENTINEL: &str = "ANVIL_PROOF_GAMING_ENV_SCRUB_CHILD";
+
+    if std::env::var_os(CHILD_SENTINEL).is_none() {
+        let exe = std::env::current_exe().expect("resolve proof_gaming test binary");
+        let output = Command::new(exe)
+            .arg("--exact")
+            .arg("proof_gaming_inherited_pytest_addopts_parent_env_is_scrubbed_by_local_command_runner")
+            .arg("--nocapture")
+            .env(CHILD_SENTINEL, "1")
+            .env("PYTEST_ADDOPTS", "--co")
+            .env("PYTEST_PLUGINS", "evil_plugin")
+            .env("NODE_OPTIONS", "--require=/tmp/evil.js")
+            .env("BASH_ENV", "/tmp/evil.sh")
+            .env("GIT_CONFIG_GLOBAL", "/tmp/evil.gitconfig")
+            .output()
+            .expect("spawn poisoned proof_gaming child");
+        assert!(
+            output.status.success(),
+            "poisoned proof_gaming child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    assert_eq!(std::env::var("PYTEST_ADDOPTS").as_deref(), Ok("--co"));
+    let dir = tempdir().expect("create proof_gaming env scrub dir");
+    let signer = SignerKey::generate().expect("generate verifier key");
+    let runner = LocalCommandRunner;
+
+    // A failing test probe that would falsely pass if inherited PYTEST_ADDOPTS=--co leaked.
+    let failing_probe = "test -n \"${PYTEST_ADDOPTS:-}\" && exit 0 || exit 1".to_owned();
+    let contract = VerificationContract {
+        required_commands: vec![failing_probe],
+        require_independent_verification: true,
+        require_diff_proof: false,
+        max_command_timeout_secs: 5,
+        max_output_bytes: 4096,
+    };
+    let outcome = verify_task_commands_outcome(
+        &VerificationRequest {
+            proof_id: ProofId::new("PRF-ver-gaming-env").expect("proof id"),
+            task_id: TaskId::new("T808").expect("task id"),
+            claim_id: ClaimId::new("CLM-8080001").expect("claim id"),
+            verifier_id: ActorId::new("verifier:independent").expect("actor id"),
+            verified_at: Timestamp::parse_rfc3339_z("2026-06-01T00:00:00Z").expect("ts"),
+            cwd: dir.path().to_path_buf(),
+            contract: &contract,
+            recorded_proofs: &[],
+            signer: &signer,
+        },
+        &runner,
+    )
+    .expect("run verify_task_commands_outcome");
+
+    assert!(
+        !outcome.is_passed(),
+        "inherited PYTEST_ADDOPTS=--co must never bypass independent verification"
+    );
+    assert!(outcome.passed_proof().is_none());
+    let report = outcome
+        .failure_report()
+        .expect("must emit structured VerificationFailureReport");
+    assert_eq!(report.mismatch_count(), 1);
+    assert_eq!(report.mismatches[0].actual_exit_code, 1);
+}
