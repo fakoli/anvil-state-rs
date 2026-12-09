@@ -20,15 +20,17 @@ use std::path::{Path, PathBuf};
 
 use anvil_core::{
     AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, ClaimProgressRecordedData,
-    ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus, CommandProof, Event,
-    EventId, EventPayload, EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData,
+    ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus, ClosureResolution,
+    CommandProof, Event, EventId, EventPayload, EvidenceBundle, EvidenceGatePolicy,
+    EvidenceSubmittedData, MAX_COMMAND_BYTES, MAX_TITLE_BYTES, MAX_VERIFICATION_COMMANDS,
     PrdApprovalLineage, PrdCreatedData, PrdId, PrdStatus, PrdStatusChangedData,
-    ProgressAttestedData, ProjectId, ProjectInitializedData, TaskClaimedData, TaskCompletedData,
-    TaskCompletionInput, TaskCreatedData, TaskId, TaskReviewInput, TaskReviewedData, TaskStatus,
-    TaskStatusChangedData, TaskTransitionContext, Timestamp, TransitionError, TrustList,
-    VerificationContract, VerificationRecordedData, VerifiedProof, canonical_json_bytes,
-    redact_text, validate_evidence_submission, validate_prd_transition, validate_task_claim,
-    validate_task_completion, validate_task_progress, validate_task_review,
+    ProgressAttestedData, ProjectId, ProjectInitializedData, TaskClaimedData, TaskClosure,
+    TaskCompletedData, TaskCompletionInput, TaskCreatedData, TaskId, TaskPriority, TaskReviewInput,
+    TaskReviewedData, TaskRevisedData, TaskStatus, TaskStatusChangedData, TaskTransitionContext,
+    Timestamp, TransitionError, TrustList, VerificationContract, VerificationRecordedData,
+    VerifiedProof, canonical_json_bytes, contains_secret_literal, redact_text,
+    validate_evidence_submission, validate_prd_transition, validate_task_claim,
+    validate_task_closure, validate_task_completion, validate_task_progress, validate_task_review,
     validate_task_status_transition, verify_verified_proof,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -66,6 +68,16 @@ const MAX_AUDIT_ACTION_BYTES: usize = 128;
 const MAX_AUDIT_TARGET_ID_BYTES: usize = 256;
 /// Maximum UTF-8 byte length stored in an `AuditRecord::reason` field.
 const MAX_AUDIT_REASON_BYTES: usize = 2_048;
+/// Maximum UTF-8 byte length of a task description (`R007`).
+pub const MAX_TASK_DESCRIPTION_BYTES: usize = 32 * 1024;
+/// Maximum UTF-8 byte length of a task revision audit note (`R007`).
+pub const MAX_TASK_REVISION_NOTE_BYTES: usize = 1_024;
+/// Maximum number of acceptance criteria entries permitted on a task revision (`R007`).
+pub const MAX_TASK_ACCEPTANCE_CRITERIA: usize = 128;
+/// Maximum UTF-8 byte length of a single acceptance criterion entry (`R007`).
+pub const MAX_TASK_CRITERION_BYTES: usize = 2_048;
+/// Maximum number of likely/conflict file paths permitted on a task revision (`R007`).
+pub const MAX_TASK_CONFLICT_FILES: usize = 256;
 
 /// Category of sibling `audit.jsonl` diagnostic entry (never replayed into `state.db`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -133,6 +145,33 @@ pub struct TransitionTaskInput {
     pub to: TaskStatus,
     /// Optional rationale (required for `blocked` and `closed` transitions).
     pub reason: Option<String>,
+}
+
+/// Input parameters for optimistically revising editable task metadata via [`Store::revise_task`] (`R007`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviseTaskInput {
+    /// Target task identifier.
+    pub task_id: TaskId,
+    /// Required optimistic-concurrency revision precondition (`>= 1`, must match current `task.revision`).
+    pub expected_revision: u64,
+    /// Optional optimistic-concurrency status precondition (when `Some`, must match `task.status`).
+    pub expected_status: Option<TaskStatus>,
+    /// Optional optimistic-concurrency timestamp precondition (when `Some`, must match `task.updated_at`).
+    pub expected_updated_at: Option<Timestamp>,
+    /// Optional updated task title (trimmed, non-empty, `<= MAX_TITLE_BYTES`).
+    pub title: Option<String>,
+    /// Optional updated task description (`<= MAX_TASK_DESCRIPTION_BYTES`).
+    pub description: Option<String>,
+    /// Optional updated task priority.
+    pub priority: Option<TaskPriority>,
+    /// Optional replacement acceptance criteria list.
+    pub acceptance_criteria: Option<Vec<String>>,
+    /// Optional replacement literal verification commands (`verification_contract.required_commands`).
+    pub verification_commands: Option<Vec<String>>,
+    /// Optional replacement likely/conflict file paths (normalized via `normalize_conflict_path`).
+    pub likely_files: Option<Vec<String>>,
+    /// Optional concise audit note persisted on the `TaskRevised` event.
+    pub note: Option<String>,
 }
 
 /// Validated domain mutation eligible for atomic batched execution via [`Store::append_events_batch`].
@@ -461,6 +500,29 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
+        self.create_task_inner(input, String::new(), None, actor, now)
+    }
+
+    /// Create a new task in `drafted` state with explicit description and priority metadata (`R007`).
+    pub fn create_task_with_metadata(
+        &self,
+        input: CreateTaskInput,
+        description: String,
+        priority: TaskPriority,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.create_task_inner(input, description, Some(priority), actor, now)
+    }
+
+    fn create_task_inner(
+        &self,
+        input: CreateTaskInput,
+        description: String,
+        priority: Option<TaskPriority>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
         let target_id = input.task_id.as_str().to_owned();
         let actor_ref = actor.clone();
         self.run_locked_mutation(&actor_ref, "task_created", &target_id, now, |lock, conn| {
@@ -471,6 +533,14 @@ impl Store {
                     id: input.task_id.to_string(),
                 });
             }
+            if !description.is_empty() {
+                validate_multiline_task_text(
+                    &input.task_id,
+                    "description",
+                    &description,
+                    MAX_TASK_DESCRIPTION_BYTES,
+                )?;
+            }
 
             let conflict_files = projection::normalize_unique_paths(&input.conflict_files)?;
             let conflict_groups = claims::normalize_unique_conflict_groups(&input.conflict_groups)?;
@@ -478,11 +548,290 @@ impl Store {
                 task_id: input.task_id,
                 prd_id: input.prd_id,
                 title: input.title,
+                description,
+                priority,
                 acceptance_criteria: input.acceptance_criteria,
                 conflict_files,
                 conflict_groups,
                 depends_on: input.depends_on,
                 verification_contract: input.verification_contract,
+            });
+            self.append_and_project_locked(lock, conn, actor, now, payload)
+        })
+    }
+
+    /// Optimistically revise editable task metadata by appending a v2 `TaskRevised` event (`R007`).
+    ///
+    /// Enforces:
+    /// - editable task status (`proposed`, `drafted`, `reviewed`, `ready`, `rejected`) with zero
+    ///   active claim and zero non-terminal execution bundle membership,
+    /// - exact optimistic CAS preconditions (`expected_revision`, optional `expected_status`, and
+    ///   optional `expected_updated_at`),
+    /// - non-empty field patch with bounded, control/bidi/secret-free text and canonicalized
+    ///   `likely_files`,
+    /// - readiness-contract preservation when revising a `reviewed` or `ready` task (cannot empty
+    ///   `acceptance_criteria` or `verification_commands`),
+    /// - atomic `events.jsonl` fsync + `BEGIN IMMEDIATE` SQLite projection advancing `revision`.
+    pub fn revise_task(
+        &self,
+        input: ReviseTaskInput,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        let target_id = input.task_id.as_str().to_owned();
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(&actor_ref, "task_revised", &target_id, now, |lock, conn| {
+            let task = projection::load_task(conn, &input.task_id)?;
+
+            if !task.status.is_editable() {
+                return Err(StoreError::TaskNotEditable {
+                    task_id: task.task_id.to_string(),
+                    status: task.status.to_string(),
+                    reason: "task cannot be edited while claimed, in progress, blocked, under review, accepted, or terminal".to_owned(),
+                });
+            }
+            if let Some(ref cid) = task.active_claim_id {
+                return Err(StoreError::TaskNotEditable {
+                    task_id: task.task_id.to_string(),
+                    status: task.status.to_string(),
+                    reason: format!("release active claim {cid} before revising task specification"),
+                });
+            }
+            if let Some((bundle_id, bundle_status)) =
+                projection::list_non_terminal_bundles_for_task(conn, &input.task_id)?
+                    .into_iter()
+                    .next()
+            {
+                return Err(StoreError::TaskNotEditable {
+                    task_id: task.task_id.to_string(),
+                    status: task.status.to_string(),
+                    reason: format!(
+                        "task belongs to non-terminal execution bundle {bundle_id} (status={bundle_status})"
+                    ),
+                });
+            }
+
+            if task.revision != input.expected_revision {
+                return Err(StoreError::TaskRevisionConflict {
+                    task_id: task.task_id.to_string(),
+                    expected_revision: input.expected_revision,
+                    actual_revision: task.revision,
+                    reason: format!(
+                        "expected revision {}, found {}",
+                        input.expected_revision, task.revision
+                    ),
+                });
+            }
+            if let Some(expected_status) = input.expected_status
+                && expected_status != task.status
+            {
+                return Err(StoreError::TaskRevisionConflict {
+                    task_id: task.task_id.to_string(),
+                    expected_revision: input.expected_revision,
+                    actual_revision: task.revision,
+                    reason: format!(
+                        "expected status {expected_status}, found {}",
+                        task.status
+                    ),
+                });
+            }
+            if let Some(expected_updated_at) = input.expected_updated_at
+                && expected_updated_at != task.updated_at
+            {
+                return Err(StoreError::TaskRevisionConflict {
+                    task_id: task.task_id.to_string(),
+                    expected_revision: input.expected_revision,
+                    actual_revision: task.revision,
+                    reason: format!(
+                        "expected updated_at {}, found {}",
+                        expected_updated_at.to_rfc3339_z(),
+                        task.updated_at.to_rfc3339_z()
+                    ),
+                });
+            }
+
+            if input.title.is_none()
+                && input.description.is_none()
+                && input.priority.is_none()
+                && input.acceptance_criteria.is_none()
+                && input.verification_commands.is_none()
+                && input.likely_files.is_none()
+            {
+                return Err(StoreError::InvalidTaskRevision {
+                    task_id: task.task_id.to_string(),
+                    reason: "revision must specify at least one editable field".to_owned(),
+                });
+            }
+
+            let title = match input.title {
+                Some(raw) => Some(validate_single_line_task_text(
+                    &task.task_id,
+                    "title",
+                    &raw,
+                    MAX_TITLE_BYTES,
+                )?),
+                None => None,
+            };
+
+            let description = match input.description {
+                Some(raw) => {
+                    validate_multiline_task_text(
+                        &task.task_id,
+                        "description",
+                        &raw,
+                        MAX_TASK_DESCRIPTION_BYTES,
+                    )?;
+                    Some(raw)
+                }
+                None => None,
+            };
+
+            let acceptance_criteria = match input.acceptance_criteria {
+                Some(items) => {
+                    if items.len() > MAX_TASK_ACCEPTANCE_CRITERIA {
+                        return Err(StoreError::InvalidTaskRevision {
+                            task_id: task.task_id.to_string(),
+                            reason: format!(
+                                "acceptance_criteria count {} exceeds maximum {}",
+                                items.len(),
+                                MAX_TASK_ACCEPTANCE_CRITERIA
+                            ),
+                        });
+                    }
+                    let mut clean = Vec::with_capacity(items.len());
+                    for item in items {
+                        clean.push(validate_single_line_task_text(
+                            &task.task_id,
+                            "acceptance_criteria item",
+                            &item,
+                            MAX_TASK_CRITERION_BYTES,
+                        )?);
+                    }
+                    Some(clean)
+                }
+                None => None,
+            };
+
+            let verification_commands = match input.verification_commands {
+                Some(cmds) => {
+                    if cmds.len() > MAX_VERIFICATION_COMMANDS {
+                        return Err(StoreError::InvalidTaskRevision {
+                            task_id: task.task_id.to_string(),
+                            reason: format!(
+                                "verification_commands count {} exceeds maximum {}",
+                                cmds.len(),
+                                MAX_VERIFICATION_COMMANDS
+                            ),
+                        });
+                    }
+                    let mut clean = Vec::with_capacity(cmds.len());
+                    for cmd in cmds {
+                        clean.push(validate_single_line_task_text(
+                            &task.task_id,
+                            "verification_commands item",
+                            &cmd,
+                            MAX_COMMAND_BYTES,
+                        )?);
+                    }
+                    Some(clean)
+                }
+                None => None,
+            };
+
+            let conflict_files = match input.likely_files {
+                Some(files) => {
+                    if files.len() > MAX_TASK_CONFLICT_FILES {
+                        return Err(StoreError::InvalidTaskRevision {
+                            task_id: task.task_id.to_string(),
+                            reason: format!(
+                                "likely_files count {} exceeds maximum {}",
+                                files.len(),
+                                MAX_TASK_CONFLICT_FILES
+                            ),
+                        });
+                    }
+                    let normalized = projection::normalize_unique_paths(&files)?;
+                    for path in &normalized {
+                        if contains_secret_literal(path) {
+                            return Err(StoreError::InvalidTaskRevision {
+                                task_id: task.task_id.to_string(),
+                                reason: "likely_files cannot contain secret literals".to_owned(),
+                            });
+                        }
+                    }
+                    Some(normalized)
+                }
+                None => None,
+            };
+
+            let note = match input.note {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        validate_multiline_task_text(
+                            &task.task_id,
+                            "note",
+                            trimmed,
+                            MAX_TASK_REVISION_NOTE_BYTES,
+                        )?;
+                        Some(trimmed.to_owned())
+                    }
+                }
+                None => None,
+            };
+
+            if matches!(task.status, TaskStatus::Reviewed | TaskStatus::Ready) {
+                let effective_criteria = acceptance_criteria
+                    .as_deref()
+                    .unwrap_or(&task.acceptance_criteria);
+                let effective_commands = verification_commands
+                    .as_deref()
+                    .unwrap_or(&task.verification_contract.required_commands);
+                if effective_criteria.is_empty()
+                    || effective_criteria.iter().any(|c| c.trim().is_empty())
+                {
+                    return Err(StoreError::InvalidTaskRevision {
+                        task_id: task.task_id.to_string(),
+                        reason: format!(
+                            "cannot clear acceptance_criteria while task is in {} status",
+                            task.status
+                        ),
+                    });
+                }
+                if effective_commands.is_empty()
+                    || effective_commands.iter().any(|c| c.trim().is_empty())
+                {
+                    return Err(StoreError::InvalidTaskRevision {
+                        task_id: task.task_id.to_string(),
+                        reason: format!(
+                            "cannot clear verification_commands while task is in {} status",
+                            task.status
+                        ),
+                    });
+                }
+            }
+
+            let next_revision = task
+                .revision
+                .checked_add(1)
+                .filter(|&rev| i64::try_from(rev).is_ok())
+                .ok_or_else(|| StoreError::InvalidTaskRevision {
+                    task_id: task.task_id.to_string(),
+                    reason: "task revision counter overflow".to_owned(),
+                })?;
+
+            let payload = EventPayload::TaskRevised(TaskRevisedData {
+                task_id: task.task_id,
+                revision: next_revision,
+                title,
+                description,
+                priority: input.priority,
+                acceptance_criteria,
+                verification_commands,
+                conflict_files,
+                note,
             });
             self.append_and_project_locked(lock, conn, actor, now, payload)
         })
@@ -602,6 +951,8 @@ impl Store {
                             task_id: input.task_id,
                             prd_id: input.prd_id,
                             title: input.title,
+                            description: String::new(),
+                            priority: None,
                             acceptance_criteria: input.acceptance_criteria,
                             conflict_files,
                             conflict_groups,
@@ -727,6 +1078,7 @@ impl Store {
                             from: from_status,
                             to: input.to,
                             reason: input.reason,
+                            closure_resolution: None,
                         }));
                     }
                 }
@@ -742,6 +1094,38 @@ impl Store {
         task_id: &TaskId,
         to: TaskStatus,
         reason: Option<String>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.transition_task_inner(task_id, to, reason, None, actor, now)
+    }
+
+    /// Close a task into terminal `closed` status with an audited [`ClosureResolution`]
+    /// disposition and mandatory non-empty rationale (`R002`, `R007`).
+    pub fn close_task_with_resolution(
+        &self,
+        task_id: &TaskId,
+        resolution: ClosureResolution,
+        reason: String,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.transition_task_inner(
+            task_id,
+            TaskStatus::Closed,
+            Some(reason),
+            Some(resolution),
+            actor,
+            now,
+        )
+    }
+
+    fn transition_task_inner(
+        &self,
+        task_id: &TaskId,
+        to: TaskStatus,
+        reason: Option<String>,
+        closure_resolution: Option<ClosureResolution>,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
@@ -768,12 +1152,22 @@ impl Store {
                 let policy = projection::load_policy(conn)?;
                 let ctx = projection::load_task_transition_context(conn, task_id)?;
                 validate_task_status_transition(&ctx, to, reason.as_deref(), policy)?;
+                if let Some(ref resolution) = closure_resolution {
+                    let closure = TaskClosure {
+                        resolution: resolution.clone(),
+                        reason: reason.clone().unwrap_or_default(),
+                        closed_by: actor.clone(),
+                        closed_at: now,
+                    };
+                    validate_task_closure(&ctx, &closure)?;
+                }
 
                 let payload = EventPayload::TaskStatusChanged(TaskStatusChangedData {
                     task_id: task_id.clone(),
                     from: ctx.status,
                     to,
                     reason,
+                    closure_resolution,
                 });
                 self.append_and_project_locked(lock, conn, actor, now, payload)
             },
@@ -787,12 +1181,22 @@ impl Store {
     /// `(task_id, generation)`, persists harness/session/worktree identity metadata, and
     /// returns rich structured conflict diagnostics on any contention refusal.
     pub fn claim_task(&self, input: ClaimTaskInput) -> Result<Event, StoreError> {
+        self.claim_task_with_branch(input, None)
+    }
+
+    /// Atomically claim a ready task, optionally recording the Git branch name on the claim (`R007`).
+    pub fn claim_task_with_branch(
+        &self,
+        input: ClaimTaskInput,
+        branch: Option<String>,
+    ) -> Result<Event, StoreError> {
         let actor_ref = input.holder.clone();
         let target_id = input.task_id.as_str().to_owned();
         let now = input.now;
         self.run_locked_mutation(&actor_ref, "task_claimed", &target_id, now, |lock, conn| {
             claims::validate_lease_window(input.lease_ttl_secs, input.max_claim_age_secs)?;
             let identity = input.identity.validate_and_normalize()?;
+            let normalized_branch = claims::normalize_optional_branch(branch.as_deref())?;
 
             let existing_claim: Option<i64> = conn
                 .query_row(
@@ -902,6 +1306,7 @@ impl Store {
                 session_id: identity.session_id,
                 session_tag: identity.session_tag,
                 worktree_kind: identity.worktree_kind,
+                branch: normalized_branch,
                 lease_expires_at,
                 max_expires_at,
                 conflict_files,
@@ -2256,6 +2661,7 @@ fn payload_target_id(payload: &EventPayload) -> String {
         EventPayload::PrdRevised(d) => d.prd_id.to_string(),
         EventPayload::PrdStatusChanged(d) => d.prd_id.to_string(),
         EventPayload::TaskCreated(d) => d.task_id.to_string(),
+        EventPayload::TaskRevised(d) => d.task_id.to_string(),
         EventPayload::TaskStatusChanged(d) => d.task_id.to_string(),
         EventPayload::TaskClaimed(d) => d.task_id.to_string(),
         EventPayload::ClaimProgressRecorded(d) => d.claim_id.to_string(),
@@ -2297,6 +2703,77 @@ fn sanitize_audit_text(raw: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     cleaned[..end].to_owned()
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn validate_single_line_task_text(
+    task_id: &TaskId,
+    field: &'static str,
+    raw: &str,
+    max_bytes: usize,
+) -> Result<String, StoreError> {
+    if raw.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: task_id.to_string(),
+            reason: format!("{field} cannot contain control or bidi characters"),
+        });
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: task_id.to_string(),
+            reason: format!("{field} cannot be empty or whitespace-only"),
+        });
+    }
+    if trimmed.len() > max_bytes {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: task_id.to_string(),
+            reason: format!("{field} exceeds maximum length ({max_bytes} bytes)"),
+        });
+    }
+    if contains_secret_literal(trimmed) {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: task_id.to_string(),
+            reason: format!("{field} cannot contain secret literals"),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_multiline_task_text(
+    task_id: &TaskId,
+    field: &'static str,
+    raw: &str,
+    max_bytes: usize,
+) -> Result<(), StoreError> {
+    if raw
+        .chars()
+        .any(|c| is_bidi_control(c) || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+    {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: task_id.to_string(),
+            reason: format!("{field} cannot contain control or bidi characters"),
+        });
+    }
+    if raw.len() > max_bytes {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: task_id.to_string(),
+            reason: format!("{field} exceeds maximum length ({max_bytes} bytes)"),
+        });
+    }
+    if contains_secret_literal(raw) {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: task_id.to_string(),
+            reason: format!("{field} cannot contain secret literals"),
+        });
+    }
+    Ok(())
 }
 
 fn verify_db_and_log_head(

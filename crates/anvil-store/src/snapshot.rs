@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 
 use anvil_core::{
-    ActorId, ClaimId, ClaimStatus, EventId, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId,
-    ProofId, TaskId, TaskStatus, Timestamp, VerificationContract, WorktreeKind,
+    ActorId, ClaimId, ClaimStatus, ClosureResolution, EventId, EvidenceGatePolicy, PrdId,
+    PrdStatus, ProjectId, ProofId, TaskId, TaskPriority, TaskStatus, Timestamp,
+    VerificationContract, WorktreeKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -148,6 +149,15 @@ pub struct TaskView {
     pub prd_id: PrdId,
     /// Task title.
     pub title: String,
+    /// Task description (defaults to `""`).
+    #[serde(default)]
+    pub description: String,
+    /// Task priority level (defaults to [`TaskPriority::Medium`]).
+    #[serde(default)]
+    pub priority: TaskPriority,
+    /// Monotonic 1-based task specification revision (`>= 1`).
+    #[serde(default = "default_task_revision")]
+    pub revision: u64,
     /// Current lifecycle status.
     pub status: TaskStatus,
     /// Explicit acceptance criteria.
@@ -168,10 +178,17 @@ pub struct TaskView {
     /// Optional block/close reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_reason: Option<String>,
+    /// Optional audited non-success closure disposition when `status == TaskStatus::Closed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_resolution: Option<ClosureResolution>,
     /// Creation timestamp.
     pub created_at: Timestamp,
     /// Last update timestamp.
     pub updated_at: Timestamp,
+}
+
+const fn default_task_revision() -> u64 {
+    1
 }
 
 /// Materialized Claim lease row covering every column of `claims`.
@@ -205,6 +222,9 @@ pub struct ClaimView {
     /// Optional worktree kind (`primary`, `linked_harness`, or `anvil_managed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_kind: Option<WorktreeKind>,
+    /// Optional Git branch name captured at claim time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// Acquisition timestamp.
     pub claimed_at: Timestamp,
     /// Current lease expiration timestamp.

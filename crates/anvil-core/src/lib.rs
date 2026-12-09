@@ -86,7 +86,7 @@ pub use models::{
     EvidenceSubmittedData, MIN_DELEGATED_REVIEW_RECEIPTS, PrdCreatedData, PrdParsedData,
     PrdRequirementRecord, PrdRevisedData, PrdStatus, PrdStatusChangedData, ProgressAttestedData,
     ProjectInitializedData, ProofKind, TaskClaimedData, TaskCompletedData, TaskCreatedData,
-    TaskReviewedData, TaskStatus, TaskStatusChangedData, VerificationContract,
+    TaskReviewedData, TaskRevisedData, TaskStatus, TaskStatusChangedData, VerificationContract,
     VerificationRecordedData, VerifiedCommandResult, VerifiedProof, WorktreeKind,
 };
 pub use packets::{

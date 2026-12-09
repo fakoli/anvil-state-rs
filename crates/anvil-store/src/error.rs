@@ -272,6 +272,41 @@ pub enum StoreError {
         /// Actionable diagnostic detail.
         reason: String,
     },
+
+    /// Optimistic-concurrency precondition failed when revising a task (`R007`).
+    #[error(
+        "task {task_id} revision conflict (expected revision={expected_revision}, actual revision={actual_revision}): {reason}"
+    )]
+    TaskRevisionConflict {
+        /// Target task identifier.
+        task_id: String,
+        /// Caller-supplied expected revision.
+        expected_revision: u64,
+        /// Authoritative current revision persisted in `state.db`.
+        actual_revision: u64,
+        /// Specific CAS mismatch detail (revision, status, or updated_at drift).
+        reason: String,
+    },
+
+    /// Inline task specification edit refused because the task is not currently editable (`R007`).
+    #[error("task {task_id} is not editable in status {status}: {reason}")]
+    TaskNotEditable {
+        /// Target task identifier.
+        task_id: String,
+        /// Current task status.
+        status: String,
+        /// Actionable reason why inline revision is refused.
+        reason: String,
+    },
+
+    /// Inline task revision or metadata input failed validation (`R007`).
+    #[error("invalid task revision for {task_id}: {reason}")]
+    InvalidTaskRevision {
+        /// Target task identifier.
+        task_id: String,
+        /// Actionable validation error detail.
+        reason: String,
+    },
 }
 
 impl StoreError {

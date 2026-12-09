@@ -13,7 +13,9 @@ use crate::canonical::{
 };
 use crate::error::{CanonicalJsonError, CoreError};
 use crate::ids::{ActorId, ClaimId, EventId, PrdId, ProjectId, ProofId, TaskId};
+use crate::prd_parser::TaskPriority;
 use crate::time::Timestamp;
+use crate::transitions::ClosureResolution;
 
 /// Lifecycle status of a PRD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -116,6 +118,18 @@ impl TaskStatus {
     #[must_use]
     pub const fn is_accepted(self) -> bool {
         matches!(self, Self::Accepted)
+    }
+
+    /// Whether this status permits inline task metadata revisions (`TaskRevised`).
+    ///
+    /// Refuses active (`claimed`, `in_progress`, `blocked`), review (`needs_review`,
+    /// `accepted`), and terminal (`done`, `closed`) statuses.
+    #[must_use]
+    pub const fn is_editable(self) -> bool {
+        matches!(
+            self,
+            Self::Proposed | Self::Drafted | Self::Reviewed | Self::Ready | Self::Rejected
+        )
     }
 }
 
@@ -762,6 +776,8 @@ pub enum EventPayload {
     PrdStatusChanged(PrdStatusChangedData),
     /// Task drafted under an owning PRD.
     TaskCreated(TaskCreatedData),
+    /// Editable task metadata revised optimistically (`R007`).
+    TaskRevised(TaskRevisedData),
     /// Task status transitioned.
     TaskStatusChanged(TaskStatusChangedData),
     /// Exclusive task lease claimed with conflict-group file locks.
@@ -823,6 +839,7 @@ impl EventPayload {
             Self::PrdRevised(_) => "prd_revised",
             Self::PrdStatusChanged(_) => "prd_status_changed",
             Self::TaskCreated(_) => "task_created",
+            Self::TaskRevised(_) => "task_revised",
             Self::TaskStatusChanged(_) => "task_status_changed",
             Self::TaskClaimed(_) => "task_claimed",
             Self::ClaimProgressRecorded(_) => "claim_progress_recorded",
@@ -974,6 +991,13 @@ pub struct TaskCreatedData {
     pub prd_id: PrdId,
     /// Concise task title.
     pub title: String,
+    /// Optional task description (defaults to `""` when omitted by pre-v0.3 logs).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Optional task priority (`None` projects as [`TaskPriority::Medium`]; omitted
+    /// when `None` to preserve pre-v0.3 canonical `EventId` byte parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<TaskPriority>,
     /// Explicit acceptance criteria required for the `drafted -> reviewed` readiness gate.
     #[serde(default)]
     pub acceptance_criteria: Vec<String>,
@@ -986,6 +1010,37 @@ pub struct TaskCreatedData {
     pub depends_on: Vec<TaskId>,
     /// Declarative verification contract.
     pub verification_contract: VerificationContract,
+}
+
+/// Payload for `task_revised` (optimistically revisioned inline task metadata edit; `R007`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRevisedData {
+    /// Target task identifier.
+    pub task_id: TaskId,
+    /// Monotonic 1-based task revision number (`previous_revision + 1`, `>= 2`).
+    pub revision: u64,
+    /// Updated task title, if changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Updated task description, if changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Updated task priority, if changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<TaskPriority>,
+    /// Updated acceptance criteria list, if changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_criteria: Option<Vec<String>>,
+    /// Updated literal verification commands (`verification_contract.required_commands`), if changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_commands: Option<Vec<String>>,
+    /// Updated normalized repository-relative likely/conflict file paths, if changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_files: Option<Vec<String>>,
+    /// Optional concise revision note recorded in the event log for auditability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Payload for `task_status_changed`.
@@ -1001,6 +1056,9 @@ pub struct TaskStatusChangedData {
     /// Optional explicit reason (required for `blocked`/`closed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Optional audited non-success closure disposition when `to == TaskStatus::Closed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_resolution: Option<ClosureResolution>,
 }
 
 const fn default_claim_generation() -> u64 {
@@ -1034,6 +1092,9 @@ pub struct TaskClaimedData {
     /// Worktree classification captured at claim time, if provided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_kind: Option<WorktreeKind>,
+    /// Optional Git branch name captured at claim time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// Initial lease expiration timestamp.
     pub lease_expires_at: Timestamp,
     /// Hard upper cutoff timestamp beyond which renewal is forbidden.
@@ -1351,6 +1412,9 @@ pub struct BundleMemberClaimSpec {
     /// Optional worktree kind captured at bundle claim time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_kind: Option<WorktreeKind>,
+    /// Optional Git branch name captured at bundle claim time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// Payload for `bundle_created`.

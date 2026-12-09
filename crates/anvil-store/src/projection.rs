@@ -6,10 +6,10 @@ use std::path::Path;
 
 use anvil_core::{
     AcceptanceProof, ActorId, BundleCheckpointState, BundleDeliveryStage, BundleReviewPolicy,
-    BundleStatus, ClaimId, ClaimStatus, DOMAIN_STATE_SNAPSHOT, Event, EventId, EventPayload,
-    EvidenceGatePolicy, PrdApprovalLineage, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
-    TaskStatus, TaskTransitionContext, Timestamp, VerificationContract, VerifiedProof,
-    WorktreeKind, canonical_json_bytes, domain_separated_sha256,
+    BundleStatus, ClaimId, ClaimStatus, ClosureResolution, DOMAIN_STATE_SNAPSHOT, Event, EventId,
+    EventPayload, EvidenceGatePolicy, PrdApprovalLineage, PrdId, PrdStatus, ProjectId, ProofId,
+    TaskId, TaskPriority, TaskStatus, TaskTransitionContext, Timestamp, VerificationContract,
+    VerifiedProof, WorktreeKind, canonical_json_bytes, domain_separated_sha256,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
@@ -28,9 +28,72 @@ const PRD_SELECT_COLUMNS: &str = "prd_id, title, status, content_sha256, revisio
      content_event_id, approved_content_event_id, created_at, updated_at";
 
 const CLAIM_SELECT_COLUMNS: &str = "claim_id, task_id, prd_id, holder, status, generation, \
-     bundle_claim_id, harness_name, session_id, session_tag, worktree_kind, \
+     bundle_claim_id, harness_name, session_id, session_tag, worktree_kind, branch, \
      claimed_at, lease_expires_at, max_expires_at, last_progress_seq, \
      last_renewed_progress_seq, renewed_count, conflict_files_json, conflict_groups_json, updated_at";
+
+fn task_select_columns(conn: &Connection) -> Result<String, StoreError> {
+    let cols = schema::table_column_names(conn, "tasks")?;
+    let desc_expr = if cols.contains("description") {
+        "description"
+    } else {
+        "''"
+    };
+    let prio_expr = if cols.contains("priority") {
+        "priority"
+    } else {
+        "'medium'"
+    };
+    let rev_expr = if cols.contains("revision") {
+        "revision"
+    } else {
+        "1"
+    };
+    let closure_expr = if cols.contains("closure_resolution") {
+        "closure_resolution"
+    } else {
+        "NULL"
+    };
+    Ok(format!(
+        "task_id, prd_id, title, {desc_expr}, {prio_expr}, {rev_expr}, status, \
+         acceptance_criteria_json, verification_contract_json, depends_on_json, \
+         conflict_files_json, conflict_groups_json, active_claim_id, block_reason, \
+         {closure_expr}, created_at, updated_at"
+    ))
+}
+
+fn claim_select_columns(conn: &Connection) -> Result<&'static str, StoreError> {
+    let cols = schema::table_column_names(conn, "claims")?;
+    if cols.contains("branch") {
+        Ok(CLAIM_SELECT_COLUMNS)
+    } else {
+        Ok("claim_id, task_id, prd_id, holder, status, generation, \
+            bundle_claim_id, harness_name, session_id, session_tag, worktree_kind, NULL, \
+            claimed_at, lease_expires_at, max_expires_at, last_progress_seq, \
+            last_renewed_progress_seq, renewed_count, conflict_files_json, conflict_groups_json, updated_at")
+    }
+}
+
+fn claim_select_columns_aliased_c(conn: &Connection) -> Result<&'static str, StoreError> {
+    let cols = schema::table_column_names(conn, "claims")?;
+    if cols.contains("branch") {
+        Ok(
+            "c.claim_id, c.task_id, c.prd_id, c.holder, c.status, c.generation, \
+            c.bundle_claim_id, c.harness_name, c.session_id, c.session_tag, c.worktree_kind, c.branch, \
+            c.claimed_at, c.lease_expires_at, c.max_expires_at, c.last_progress_seq, \
+            c.last_renewed_progress_seq, c.renewed_count, c.conflict_files_json, \
+            c.conflict_groups_json, c.updated_at",
+        )
+    } else {
+        Ok(
+            "c.claim_id, c.task_id, c.prd_id, c.holder, c.status, c.generation, \
+            c.bundle_claim_id, c.harness_name, c.session_id, c.session_tag, c.worktree_kind, NULL, \
+            c.claimed_at, c.lease_expires_at, c.max_expires_at, c.last_progress_seq, \
+            c.last_renewed_progress_seq, c.renewed_count, c.conflict_files_json, \
+            c.conflict_groups_json, c.updated_at",
+        )
+    }
+}
 
 /// Open and configure a v2 SQLite projection connection (WAL, `foreign_keys = ON`, `busy_timeout`).
 pub(crate) fn open_connection(
@@ -356,17 +419,20 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             let depends_json = canonical_json_string(&data.depends_on)?;
             let conflict_json = canonical_json_string(&data.conflict_files)?;
             let groups_json = canonical_json_string(&data.conflict_groups)?;
+            let priority = data.priority.unwrap_or_default().as_str();
             tx.execute(
                 "INSERT INTO tasks (
-                    task_id, prd_id, title, status,
+                    task_id, prd_id, title, description, priority, revision, status,
                     acceptance_criteria_json, verification_contract_json,
                     depends_on_json, conflict_files_json, conflict_groups_json,
-                    active_claim_id, block_reason, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10, ?11)",
+                    active_claim_id, block_reason, closure_resolution, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL, ?12, ?13)",
                 params![
                     data.task_id.as_str(),
                     data.prd_id.as_str(),
                     &data.title,
+                    &data.description,
+                    priority,
                     TaskStatus::Drafted.to_string(),
                     &criteria_json,
                     &contract_json,
@@ -378,12 +444,269 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 ],
             )?;
         }
+        EventPayload::TaskRevised(data) => {
+            let rev_i64 = i64::try_from(data.revision).map_err(|_| {
+                projection_invariant(
+                    event.seq,
+                    format!("task_revised revision {} exceeds i64::MAX", data.revision),
+                )
+            })?;
+            let expected_prev_rev = data
+                .revision
+                .checked_sub(1)
+                .filter(|&prev| prev >= 1)
+                .ok_or_else(|| {
+                    projection_invariant(
+                        event.seq,
+                        format!("task_revised requires revision >= 2, got {}", data.revision),
+                    )
+                })?;
+            let prev_rev_i64 = i64::try_from(expected_prev_rev).map_err(|_| {
+                projection_invariant(event.seq, "task_revised previous revision exceeds i64::MAX")
+            })?;
+
+            if data.title.is_none()
+                && data.description.is_none()
+                && data.priority.is_none()
+                && data.acceptance_criteria.is_none()
+                && data.verification_commands.is_none()
+                && data.conflict_files.is_none()
+            {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "task_revised for {} has no editable fields set",
+                        data.task_id
+                    ),
+                ));
+            }
+
+            if let Some(ref files) = data.conflict_files {
+                let mut seen_files = BTreeSet::new();
+                for file_path in files {
+                    if file_path.starts_with('/')
+                        || anvil_core::normalize_conflict_path(file_path)
+                            .ok()
+                            .as_deref()
+                            != Some(file_path.as_str())
+                        || !seen_files.insert(file_path.as_str())
+                    {
+                        return Err(projection_invariant(
+                            event.seq,
+                            format!(
+                                "task_revised for {} has non-canonical or duplicate conflict_file {file_path:?}",
+                                data.task_id
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            let (
+                cur_title,
+                cur_description,
+                cur_priority,
+                cur_revision,
+                cur_status_str,
+                cur_criteria_json,
+                cur_contract_json,
+                cur_conflict_json,
+                cur_active_claim_id,
+            ) = tx
+                .query_row(
+                    "SELECT title, description, priority, revision, status,
+                            acceptance_criteria_json, verification_contract_json,
+                            conflict_files_json, active_claim_id
+                     FROM tasks WHERE task_id = ?1",
+                    params![data.task_id.as_str()],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, String>(7)?,
+                            r.get::<_, Option<String>>(8)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    projection_invariant(
+                        event.seq,
+                        format!("task_revised target task {} does not exist", data.task_id),
+                    )
+                })?;
+
+            let cur_status = parse_task_status(&cur_status_str)?;
+            if !cur_status.is_editable() || cur_active_claim_id.is_some() {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "task_revised refused on non-editable task {} (status={}, active_claim_id={:?})",
+                        data.task_id, cur_status, cur_active_claim_id
+                    ),
+                ));
+            }
+            if let Some((bundle_id, bundle_status)) =
+                list_non_terminal_bundles_for_task(tx, &data.task_id)?
+                    .into_iter()
+                    .next()
+            {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "task_revised refused on task {} owned by non-terminal bundle {bundle_id} (status={bundle_status})",
+                        data.task_id
+                    ),
+                ));
+            }
+            if cur_revision != prev_rev_i64 {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "task_revised revision mismatch on {}: expected current revision {}, found {}",
+                        data.task_id, prev_rev_i64, cur_revision
+                    ),
+                ));
+            }
+
+            let new_title = data.title.as_deref().unwrap_or(&cur_title);
+            if new_title.trim().is_empty() {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!("task_revised for {} has blank title", data.task_id),
+                ));
+            }
+            let new_description = data.description.as_deref().unwrap_or(&cur_description);
+            let new_priority: &str = match data.priority {
+                Some(p) => p.as_str(),
+                None => cur_priority.as_str(),
+            };
+
+            let (effective_criteria, new_criteria_json) = match &data.acceptance_criteria {
+                Some(items) => {
+                    if items.iter().any(|c| c.trim().is_empty()) {
+                        return Err(projection_invariant(
+                            event.seq,
+                            format!(
+                                "task_revised for {} has blank acceptance criterion",
+                                data.task_id
+                            ),
+                        ));
+                    }
+                    (items.clone(), canonical_json_string(items)?)
+                }
+                None => {
+                    let existing: Vec<String> = serde_json::from_str(&cur_criteria_json)?;
+                    (existing, cur_criteria_json)
+                }
+            };
+
+            let (effective_contract, new_contract_json) = match &data.verification_commands {
+                Some(cmds) => {
+                    if cmds.iter().any(|c| c.trim().is_empty()) {
+                        return Err(projection_invariant(
+                            event.seq,
+                            format!(
+                                "task_revised for {} has blank verification command",
+                                data.task_id
+                            ),
+                        ));
+                    }
+                    let mut contract: VerificationContract =
+                        serde_json::from_str(&cur_contract_json)?;
+                    contract.required_commands = cmds.clone();
+                    let json = canonical_json_string(&contract)?;
+                    (contract, json)
+                }
+                None => {
+                    let existing: VerificationContract = serde_json::from_str(&cur_contract_json)?;
+                    (existing, cur_contract_json)
+                }
+            };
+
+            if matches!(cur_status, TaskStatus::Reviewed | TaskStatus::Ready)
+                && (effective_criteria.is_empty()
+                    || effective_contract.required_commands.is_empty())
+            {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "task_revised for {} cannot clear readiness contract in status {}",
+                        data.task_id, cur_status
+                    ),
+                ));
+            }
+
+            let new_conflict_json = match &data.conflict_files {
+                Some(files) => canonical_json_string(files)?,
+                None => cur_conflict_json,
+            };
+
+            let rows = tx.execute(
+                "UPDATE tasks
+                 SET title = ?1,
+                     description = ?2,
+                     priority = ?3,
+                     revision = ?4,
+                     acceptance_criteria_json = ?5,
+                     verification_contract_json = ?6,
+                     conflict_files_json = ?7,
+                     updated_at = ?8
+                 WHERE task_id = ?9
+                   AND revision = ?10
+                   AND active_claim_id IS NULL
+                   AND status IN ('proposed', 'drafted', 'reviewed', 'ready', 'rejected')",
+                params![
+                    new_title,
+                    new_description,
+                    new_priority,
+                    rev_i64,
+                    &new_criteria_json,
+                    &new_contract_json,
+                    &new_conflict_json,
+                    &ts_str,
+                    data.task_id.as_str(),
+                    prev_rev_i64,
+                ],
+            )?;
+            expect_one_row(rows, event.seq, "task_revised")?;
+        }
         EventPayload::TaskStatusChanged(data) => {
+            if data.to != TaskStatus::Closed && data.closure_resolution.is_some() {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "task_status_changed closure_resolution is only valid when to == closed (got {})",
+                        data.to
+                    ),
+                ));
+            }
+            if let Some(ClosureResolution::Duplicate { duplicate_of }) = &data.closure_resolution
+                && *duplicate_of == data.task_id
+            {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "task_status_changed task {} cannot close as duplicate of itself",
+                        data.task_id
+                    ),
+                ));
+            }
             let block_reason: Option<&str> = match data.to {
                 TaskStatus::Blocked | TaskStatus::Closed => data.reason.as_deref(),
                 _ => None,
             };
             if data.to == TaskStatus::Closed {
+                let closure_resolution_json = data
+                    .closure_resolution
+                    .as_ref()
+                    .map(canonical_json_string)
+                    .transpose()?;
                 // Release any active claim and conflict locks when closing a task.
                 let active_claim: Option<String> = tx
                     .query_row(
@@ -413,11 +736,13 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 }
                 let rows = tx.execute(
                     "UPDATE tasks
-                     SET status = ?1, block_reason = ?2, active_claim_id = NULL, updated_at = ?3
-                     WHERE task_id = ?4 AND status = ?5",
+                     SET status = ?1, block_reason = ?2, closure_resolution = ?3,
+                         active_claim_id = NULL, updated_at = ?4
+                     WHERE task_id = ?5 AND status = ?6",
                     params![
                         data.to.to_string(),
                         block_reason,
+                        closure_resolution_json.as_deref(),
                         &ts_str,
                         data.task_id.as_str(),
                         data.from.to_string(),
@@ -486,6 +811,17 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     });
                 }
             }
+            if let Some(ref branch) = data.branch
+                && claims::normalize_branch_name(branch).ok().as_deref() != Some(branch.as_str())
+            {
+                return Err(projection_invariant(
+                    event.seq,
+                    format!(
+                        "task_claimed for {} has non-canonical branch {branch:?}",
+                        data.task_id
+                    ),
+                ));
+            }
             let conflict_json = canonical_json_string(&data.conflict_files)?;
             let groups_json = canonical_json_string(&data.conflict_groups)?;
             let gen_i64 =
@@ -497,11 +833,11 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             tx.execute(
                 "INSERT INTO claims (
                     claim_id, task_id, prd_id, holder, status, generation,
-                    harness_name, session_id, session_tag, worktree_kind,
+                    harness_name, session_id, session_tag, worktree_kind, branch,
                     claimed_at, lease_expires_at, max_expires_at,
                     last_progress_seq, last_renewed_progress_seq, renewed_count,
                     conflict_files_json, conflict_groups_json, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, 0, ?14, ?15, ?16)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, 0, 0, ?15, ?16, ?17)",
                 params![
                     data.claim_id.as_str(),
                     data.task_id.as_str(),
@@ -513,6 +849,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     data.session_id.as_deref(),
                     data.session_tag.as_deref(),
                     data.worktree_kind.map(|w| w.as_str()),
+                    data.branch.as_deref(),
                     &ts_str,
                     data.lease_expires_at.to_rfc3339_z(),
                     data.max_expires_at.to_rfc3339_z(),
@@ -1092,6 +1429,18 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         ));
                     }
                 }
+                if let Some(ref branch) = spec.branch
+                    && claims::normalize_branch_name(branch).ok().as_deref()
+                        != Some(branch.as_str())
+                {
+                    return Err(projection_invariant(
+                        event.seq,
+                        format!(
+                            "bundle_claimed member {} has non-canonical branch {branch:?}",
+                            spec.task_id
+                        ),
+                    ));
+                }
                 let conflict_json = canonical_json_string(&spec.conflict_files)?;
                 let groups_json = canonical_json_string(&spec.conflict_groups)?;
                 let gen_i64 = i64::try_from(spec.generation).map_err(|_| {
@@ -1103,11 +1452,11 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 tx.execute(
                     "INSERT INTO claims (
                         claim_id, task_id, prd_id, holder, status, generation,
-                        bundle_claim_id, harness_name, session_id, session_tag, worktree_kind,
+                        bundle_claim_id, harness_name, session_id, session_tag, worktree_kind, branch,
                         claimed_at, lease_expires_at, max_expires_at,
                         last_progress_seq, last_renewed_progress_seq, renewed_count,
                         conflict_files_json, conflict_groups_json, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 0, 0, ?14, ?15, ?16)",
+                     ) VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, 0, 0, ?15, ?16, ?17)",
                     params![
                         spec.claim_id.as_str(),
                         spec.task_id.as_str(),
@@ -1119,6 +1468,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         spec.session_id.as_deref(),
                         spec.session_tag.as_deref(),
                         spec.worktree_kind.map(|w| w.as_str()),
+                        spec.branch.as_deref(),
                         &ts_str,
                         data.lease_expires_at.to_rfc3339_z(),
                         data.max_expires_at.to_rfc3339_z(),
@@ -2300,6 +2650,9 @@ struct RawTaskRow {
     task_id: String,
     prd_id: String,
     title: String,
+    description: String,
+    priority: String,
+    revision: i64,
     status: String,
     acceptance_criteria_json: String,
     verification_contract_json: String,
@@ -2308,6 +2661,7 @@ struct RawTaskRow {
     conflict_groups_json: String,
     active_claim_id: Option<String>,
     block_reason: Option<String>,
+    closure_resolution: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -2317,16 +2671,20 @@ fn read_raw_task_row(r: &Row<'_>) -> rusqlite::Result<RawTaskRow> {
         task_id: r.get(0)?,
         prd_id: r.get(1)?,
         title: r.get(2)?,
-        status: r.get(3)?,
-        acceptance_criteria_json: r.get(4)?,
-        verification_contract_json: r.get(5)?,
-        depends_on_json: r.get(6)?,
-        conflict_files_json: r.get(7)?,
-        conflict_groups_json: r.get(8)?,
-        active_claim_id: r.get(9)?,
-        block_reason: r.get(10)?,
-        created_at: r.get(11)?,
-        updated_at: r.get(12)?,
+        description: r.get(3)?,
+        priority: r.get(4)?,
+        revision: r.get(5)?,
+        status: r.get(6)?,
+        acceptance_criteria_json: r.get(7)?,
+        verification_contract_json: r.get(8)?,
+        depends_on_json: r.get(9)?,
+        conflict_files_json: r.get(10)?,
+        conflict_groups_json: r.get(11)?,
+        active_claim_id: r.get(12)?,
+        block_reason: r.get(13)?,
+        closure_resolution: r.get(14)?,
+        created_at: r.get(15)?,
+        updated_at: r.get(16)?,
     })
 }
 
@@ -2334,12 +2692,9 @@ pub(crate) fn list_tasks_for_prd(
     conn: &Connection,
     prd_id: &PrdId,
 ) -> Result<Vec<TaskView>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
-                verification_contract_json, depends_on_json, conflict_files_json,
-                conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
-         FROM tasks WHERE prd_id = ?1 ORDER BY task_id ASC",
-    )?;
+    let cols = task_select_columns(conn)?;
+    let sql = format!("SELECT {cols} FROM tasks WHERE prd_id = ?1 ORDER BY task_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![prd_id.as_str()], read_raw_task_row)?;
     let mut out = Vec::new();
     for row in rows {
@@ -2348,15 +2703,10 @@ pub(crate) fn list_tasks_for_prd(
     Ok(out)
 }
 pub(crate) fn load_task(conn: &Connection, task_id: &TaskId) -> Result<TaskView, StoreError> {
+    let cols = task_select_columns(conn)?;
+    let sql = format!("SELECT {cols} FROM tasks WHERE task_id = ?1");
     let row = conn
-        .query_row(
-            "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
-                    verification_contract_json, depends_on_json, conflict_files_json,
-                    conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
-             FROM tasks WHERE task_id = ?1",
-            params![task_id.as_str()],
-            read_raw_task_row,
-        )
+        .query_row(&sql, params![task_id.as_str()], read_raw_task_row)
         .optional()?
         .ok_or_else(|| StoreError::NotFound {
             kind: "Task",
@@ -2366,12 +2716,9 @@ pub(crate) fn load_task(conn: &Connection, task_id: &TaskId) -> Result<TaskView,
 }
 
 pub(crate) fn list_tasks(conn: &Connection) -> Result<Vec<TaskView>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
-                verification_contract_json, depends_on_json, conflict_files_json,
-                conflict_groups_json, active_claim_id, block_reason, created_at, updated_at
-         FROM tasks ORDER BY task_id ASC",
-    )?;
+    let cols = task_select_columns(conn)?;
+    let sql = format!("SELECT {cols} FROM tasks ORDER BY task_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], read_raw_task_row)?;
     let mut out = Vec::new();
     for row in rows {
@@ -2381,6 +2728,18 @@ pub(crate) fn list_tasks(conn: &Connection) -> Result<Vec<TaskView>, StoreError>
 }
 
 fn decode_task_row(row: RawTaskRow) -> Result<TaskView, StoreError> {
+    let priority = TaskPriority::parse_str(&row.priority).ok_or_else(|| {
+        StoreError::InvalidSchema(format!(
+            "unknown task priority in SQLite projection: {:?}",
+            row.priority
+        ))
+    })?;
+    let revision = decode_non_negative_u64(row.revision, "tasks.revision")?;
+    if revision == 0 {
+        return Err(StoreError::InvalidSchema(
+            "tasks.revision must be >= 1".to_owned(),
+        ));
+    }
     let acceptance_criteria: Vec<String> = serde_json::from_str(&row.acceptance_criteria_json)?;
     let verification_contract: VerificationContract =
         serde_json::from_str(&row.verification_contract_json)?;
@@ -2391,10 +2750,17 @@ fn decode_task_row(row: RawTaskRow) -> Result<TaskView, StoreError> {
         Some(c) => Some(ClaimId::new(c)?),
         None => None,
     };
+    let closure_resolution = match row.closure_resolution {
+        Some(raw) => Some(serde_json::from_str::<ClosureResolution>(&raw)?),
+        None => None,
+    };
     Ok(TaskView {
         task_id: TaskId::new(row.task_id)?,
         prd_id: PrdId::new(row.prd_id)?,
         title: row.title,
+        description: row.description,
+        priority,
+        revision,
         status: parse_task_status(&row.status)?,
         acceptance_criteria,
         verification_contract,
@@ -2403,6 +2769,7 @@ fn decode_task_row(row: RawTaskRow) -> Result<TaskView, StoreError> {
         conflict_groups,
         active_claim_id,
         block_reason: row.block_reason,
+        closure_resolution,
         created_at: Timestamp::parse_rfc3339_z(&row.created_at)?,
         updated_at: Timestamp::parse_rfc3339_z(&row.updated_at)?,
     })
@@ -2420,6 +2787,7 @@ struct RawClaimRow {
     session_id: Option<String>,
     session_tag: Option<String>,
     worktree_kind: Option<String>,
+    branch: Option<String>,
     claimed_at: String,
     lease_expires_at: String,
     max_expires_at: String,
@@ -2444,15 +2812,16 @@ fn read_raw_claim_row(r: &Row<'_>) -> rusqlite::Result<RawClaimRow> {
         session_id: r.get(8)?,
         session_tag: r.get(9)?,
         worktree_kind: r.get(10)?,
-        claimed_at: r.get(11)?,
-        lease_expires_at: r.get(12)?,
-        max_expires_at: r.get(13)?,
-        last_progress_seq: r.get(14)?,
-        last_renewed_progress_seq: r.get(15)?,
-        renewed_count: r.get(16)?,
-        conflict_files_json: r.get(17)?,
-        conflict_groups_json: r.get(18)?,
-        updated_at: r.get(19)?,
+        branch: r.get(11)?,
+        claimed_at: r.get(12)?,
+        lease_expires_at: r.get(13)?,
+        max_expires_at: r.get(14)?,
+        last_progress_seq: r.get(15)?,
+        last_renewed_progress_seq: r.get(16)?,
+        renewed_count: r.get(17)?,
+        conflict_files_json: r.get(18)?,
+        conflict_groups_json: r.get(19)?,
+        updated_at: r.get(20)?,
     })
 }
 
@@ -2477,6 +2846,7 @@ fn decode_claim_row(row: RawClaimRow) -> Result<ClaimView, StoreError> {
         session_id: row.session_id,
         session_tag: row.session_tag,
         worktree_kind,
+        branch: row.branch,
         claimed_at: Timestamp::parse_rfc3339_z(&row.claimed_at)?,
         lease_expires_at: Timestamp::parse_rfc3339_z(&row.lease_expires_at)?,
         max_expires_at: Timestamp::parse_rfc3339_z(&row.max_expires_at)?,
@@ -2496,7 +2866,8 @@ fn decode_claim_row(row: RawClaimRow) -> Result<ClaimView, StoreError> {
 }
 
 pub(crate) fn load_claim(conn: &Connection, claim_id: &ClaimId) -> Result<ClaimView, StoreError> {
-    let sql = format!("SELECT {CLAIM_SELECT_COLUMNS} FROM claims WHERE claim_id = ?1");
+    let cols = claim_select_columns(conn)?;
+    let sql = format!("SELECT {cols} FROM claims WHERE claim_id = ?1");
     let row = conn
         .query_row(&sql, params![claim_id.as_str()], read_raw_claim_row)
         .optional()?
@@ -2508,7 +2879,8 @@ pub(crate) fn load_claim(conn: &Connection, claim_id: &ClaimId) -> Result<ClaimV
 }
 
 pub(crate) fn list_claims(conn: &Connection) -> Result<Vec<ClaimView>, StoreError> {
-    let sql = format!("SELECT {CLAIM_SELECT_COLUMNS} FROM claims ORDER BY claim_id ASC");
+    let cols = claim_select_columns(conn)?;
+    let sql = format!("SELECT {cols} FROM claims ORDER BY claim_id ASC");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], read_raw_claim_row)?;
     let mut out = Vec::new();
@@ -3079,12 +3451,35 @@ pub(crate) fn is_bundle_superseded_target(
     Ok(count > 0)
 }
 
+pub(crate) fn list_non_terminal_bundles_for_task(
+    conn: &Connection,
+    task_id: &TaskId,
+) -> Result<Vec<(String, String)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT b.bundle_id, b.status
+         FROM bundle_members bm
+         INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
+         WHERE bm.task_id = ?1
+           AND b.status NOT IN ('completed', 'superseded', 'withdrawn')
+         ORDER BY b.bundle_id ASC",
+    )?;
+    let rows = stmt.query_map(params![task_id.as_str()], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 pub(crate) fn list_active_claims_for_bundle_claim(
     conn: &Connection,
     bundle_claim_id: &str,
 ) -> Result<Vec<ClaimView>, StoreError> {
+    let cols = claim_select_columns(conn)?;
     let sql = format!(
-        "SELECT {CLAIM_SELECT_COLUMNS}
+        "SELECT {cols}
          FROM claims
          WHERE bundle_claim_id = ?1 AND status = 'active'
          ORDER BY claim_id ASC"
@@ -3102,8 +3497,9 @@ pub(crate) fn list_active_claims_for_bundle(
     conn: &Connection,
     bundle_id: &str,
 ) -> Result<Vec<ClaimView>, StoreError> {
+    let cols = claim_select_columns(conn)?;
     let sql = format!(
-        "SELECT {CLAIM_SELECT_COLUMNS}
+        "SELECT {cols}
          FROM claims
          WHERE status = 'active'
            AND bundle_claim_id IN (
@@ -3474,19 +3870,17 @@ pub(crate) fn find_stale_active_claims(
     conn: &Connection,
     now: Timestamp,
 ) -> Result<Vec<ClaimView>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.status, c.generation,
-                c.bundle_claim_id, c.harness_name, c.session_id, c.session_tag, c.worktree_kind,
-                c.claimed_at, c.lease_expires_at, c.max_expires_at, c.last_progress_seq,
-                c.last_renewed_progress_seq, c.renewed_count, c.conflict_files_json,
-                c.conflict_groups_json, c.updated_at
+    let cols = claim_select_columns_aliased_c(conn)?;
+    let sql = format!(
+        "SELECT {cols}
          FROM claims c
          INNER JOIN tasks t ON t.task_id = c.task_id
          WHERE c.status = 'active'
            AND c.bundle_claim_id IS NULL
            AND t.status NOT IN ('accepted', 'done', 'closed')
-         ORDER BY c.claim_id ASC",
-    )?;
+         ORDER BY c.claim_id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], read_raw_claim_row)?;
     let mut out = Vec::new();
     for row in rows {

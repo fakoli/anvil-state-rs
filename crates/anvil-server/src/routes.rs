@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anvil_core::{
-    ActorId, ClaimId, MAX_PRD_BYTES, PrdId, TaskId, TaskStatus, Timestamp, VerificationContract,
-    parse_prd, sha256_hex,
+    ActorId, ClaimId, MAX_PRD_BYTES, PrdId, TaskId, TaskPriority, TaskStatus, Timestamp,
+    VerificationContract, parse_prd, sha256_hex,
 };
 use anvil_protocol::v2::{
     API_V2_HOSTS_SCHEMA_ID, API_V2_VERSION, ActionConfirmation, BundleCheckpointConfirmRequestV2,
@@ -2112,6 +2112,9 @@ async fn preview_bundle_create(
                     task_id,
                     prd_id: prd_id_v,
                     title,
+                    description: String::new(),
+                    priority: TaskPriority::Medium,
+                    revision: 1,
                     status,
                     acceptance_criteria,
                     verification_contract,
@@ -2120,6 +2123,7 @@ async fn preview_bundle_create(
                     conflict_groups,
                     active_claim_id,
                     block_reason,
+                    closure_resolution: None,
                     created_at,
                     updated_at,
                 });

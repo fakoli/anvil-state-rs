@@ -607,6 +607,38 @@ pub(crate) fn inspect_task_conflicts(
     Ok(conflicts)
 }
 
+/// Validate and normalize an optional Git branch name recorded on a claim (`R007`).
+pub fn normalize_branch_name(raw: &str) -> Result<String, StoreError> {
+    let normalized = normalize_identity_field("branch", Some(raw))?.ok_or_else(|| {
+        StoreError::InvalidClaimMetadata("branch cannot be empty or whitespace-only".to_owned())
+    })?;
+    if normalized.chars().any(char::is_whitespace) {
+        return Err(StoreError::InvalidClaimMetadata(
+            "branch cannot contain whitespace".to_owned(),
+        ));
+    }
+    if normalized.starts_with('-')
+        || normalized.starts_with('/')
+        || normalized.ends_with('/')
+        || normalized.ends_with('.')
+        || normalized.contains("..")
+        || normalized.contains("@{")
+        || normalized.contains('\\')
+    {
+        return Err(StoreError::InvalidClaimMetadata(format!(
+            "invalid Git branch name {normalized:?}"
+        )));
+    }
+    Ok(normalized)
+}
+
+pub(crate) fn normalize_optional_branch(raw: Option<&str>) -> Result<Option<String>, StoreError> {
+    match raw {
+        Some(value) => Ok(Some(normalize_branch_name(value)?)),
+        None => Ok(None),
+    }
+}
+
 fn normalize_identity_field(
     field: &'static str,
     raw: Option<&str>,

@@ -1536,6 +1536,7 @@ impl Store {
                         session_id: identity.session_id.clone(),
                         session_tag: identity.session_tag.clone(),
                         worktree_kind: identity.worktree_kind,
+                        branch: None,
                     });
                 }
                 tx.finish()?;

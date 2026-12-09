@@ -22,6 +22,28 @@ pub const SCHEMA_VERSION: u32 = 2;
 /// Default SQLite busy timeout in milliseconds (`R008`).
 pub const BUSY_TIMEOUT_MS: u32 = 5_000;
 
+const TASKS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
+    (
+        "description",
+        "ALTER TABLE tasks ADD COLUMN description TEXT NOT NULL DEFAULT '';",
+    ),
+    (
+        "priority",
+        "ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium' CHECK (priority IN ('critical', 'high', 'medium', 'low'));",
+    ),
+    (
+        "revision",
+        "ALTER TABLE tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1);",
+    ),
+    (
+        "closure_resolution",
+        "ALTER TABLE tasks ADD COLUMN closure_resolution TEXT;",
+    ),
+];
+
+const CLAIMS_ADDITIVE_COLUMNS: &[(&str, &str)] =
+    &[("branch", "ALTER TABLE claims ADD COLUMN branch TEXT;")];
+
 /// Authoritative sorted list of all tables required in a valid v2 projection database.
 pub const REQUIRED_TABLES: &[&str] = &[
     "bundle_claims",
@@ -130,6 +152,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     prd_id                     TEXT NOT NULL
                                REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     title                      TEXT NOT NULL,
+    description                TEXT NOT NULL DEFAULT '',
+    priority                   TEXT NOT NULL DEFAULT 'medium'
+                               CHECK (priority IN ('critical', 'high', 'medium', 'low')),
+    revision                   INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
     status                     TEXT NOT NULL
                                CHECK (status IN (
                                    'proposed', 'drafted', 'reviewed', 'ready',
@@ -144,6 +170,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     active_claim_id            TEXT
                                REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     block_reason               TEXT,
+    closure_resolution         TEXT,
     created_at                 TEXT NOT NULL,
     updated_at                 TEXT NOT NULL,
     UNIQUE (task_id, prd_id),
@@ -244,6 +271,7 @@ CREATE TABLE IF NOT EXISTS claims (
                               CHECK (worktree_kind IS NULL OR worktree_kind IN (
                                   'primary', 'linked_harness', 'anvil_managed'
                               )),
+    branch                    TEXT,
     claimed_at                TEXT NOT NULL,
     lease_expires_at          TEXT NOT NULL,
     max_expires_at            TEXT NOT NULL,
@@ -486,6 +514,7 @@ fn init_or_verify_connection(
                     verify_required_tables(conn)?;
                     ensure_wal_mode(conn)?;
                     conn.pragma_update(None, "synchronous", "NORMAL")?;
+                    ensure_v2_additive_columns(conn)?;
                     return Ok(());
                 }
                 ensure_empty_user_schema(conn)?;
@@ -521,6 +550,7 @@ fn init_or_verify_connection(
             verify_required_tables(conn)?;
             ensure_wal_mode(conn)?;
             conn.pragma_update(None, "synchronous", "NORMAL")?;
+            ensure_v2_additive_columns(conn)?;
         }
         other => {
             return Err(StoreError::UnsupportedSchemaVersion {
@@ -681,5 +711,54 @@ fn verify_required_tables(conn: &Connection) -> Result<(), StoreError> {
             missing.join(", ")
         )));
     }
+    Ok(())
+}
+
+pub(crate) fn table_column_names(
+    conn: &Connection,
+    table: &str,
+) -> Result<BTreeSet<String>, StoreError> {
+    if !REQUIRED_TABLES.contains(&table) {
+        return Err(StoreError::InvalidSchema(format!(
+            "unexpected table lookup {table:?}"
+        )));
+    }
+    let sql = format!("PRAGMA table_info({table});");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut cols = BTreeSet::new();
+    for row in rows {
+        cols.insert(row?);
+    }
+    Ok(cols)
+}
+
+fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
+    let task_cols = table_column_names(conn, "tasks")?;
+    let claim_cols = table_column_names(conn, "claims")?;
+    let needs_tasks_upgrade = TASKS_ADDITIVE_COLUMNS
+        .iter()
+        .any(|(col, _)| !task_cols.contains(*col));
+    let needs_claims_upgrade = CLAIMS_ADDITIVE_COLUMNS
+        .iter()
+        .any(|(col, _)| !claim_cols.contains(*col));
+    if !needs_tasks_upgrade && !needs_claims_upgrade {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx_task_cols = table_column_names(&tx, "tasks")?;
+    for (col, ddl) in TASKS_ADDITIVE_COLUMNS {
+        if !tx_task_cols.contains(*col) {
+            tx.execute_batch(ddl)?;
+        }
+    }
+    let tx_claim_cols = table_column_names(&tx, "claims")?;
+    for (col, ddl) in CLAIMS_ADDITIVE_COLUMNS {
+        if !tx_claim_cols.contains(*col) {
+            tx.execute_batch(ddl)?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
