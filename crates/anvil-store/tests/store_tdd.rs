@@ -3,6 +3,7 @@
 use std::fs;
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anvil_core::{
     AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, ClaimStatus,
@@ -12,10 +13,10 @@ use anvil_core::{
     verify_task_commands,
 };
 use anvil_store::{
-    BUSY_TIMEOUT_MS, ClaimIdentity, ClaimTaskInput, ConflictKind, CreateTaskInput,
-    EVENTS_LOG_FILENAME, EventLogCorruptionKind, REQUIRED_TABLES, RecordProgressInput,
-    RenewClaimInput, RenewalOutcome, SCHEMA_VERSION, SNAPSHOT_COVERED_TABLES, STATE_DB_FILENAME,
-    STATE_LOCK_FILENAME, Store, StoreError,
+    AuditKind, BUSY_TIMEOUT_MS, BatchMutation, ClaimIdentity, ClaimTaskInput, ConflictKind,
+    CreateTaskInput, EVENTS_LOG_FILENAME, EventLogCorruptionKind, REQUIRED_TABLES,
+    RecordProgressInput, RenewClaimInput, RenewalOutcome, SCHEMA_VERSION, SNAPSHOT_COVERED_TABLES,
+    STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, StoreError, TransitionTaskInput,
 };
 use rusqlite::Connection;
 
@@ -1981,4 +1982,505 @@ fn replay_and_snapshot_never_open_raw_os_fd_on_active_state_db() {
             "{file} must never open/read/copy raw OS fds against an active state.db"
         );
     }
+}
+
+fn make_task_input(prd_id: &PrdId, num: usize) -> CreateTaskInput {
+    CreateTaskInput {
+        task_id: TaskId::new(format!("T{num:04}")).unwrap(),
+        prd_id: prd_id.clone(),
+        title: format!("Batched task {num:04}"),
+        acceptance_criteria: vec![format!("Task {num:04} satisfies verification")],
+        conflict_files: vec![format!("src/mod_{num:04}.rs")],
+        conflict_groups: Vec::new(),
+        depends_on: if num > 1 {
+            vec![TaskId::new(format!("T{:04}", num - 1)).unwrap()]
+        } else {
+            Vec::new()
+        },
+        verification_contract: VerificationContract {
+            required_commands: vec!["printf 'ok'".to_owned()],
+            ..VerificationContract::default()
+        },
+    }
+}
+
+#[test]
+fn store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks()
+ {
+    let t0 = ts("2026-12-08T14:00:00Z");
+    let lead = actor("human:lead");
+    let prd_id = PrdId::new("PRD-001").unwrap();
+
+    // 1. Prove byte-identical `events.jsonl` and `state_sha256` between N single writes
+    //    and batched writes using identical timestamps/actors (`A003`).
+    let single_dir = tempfile::tempdir().unwrap();
+    let batch_dir = tempfile::tempdir().unwrap();
+    let init_approved = |dir: &std::path::Path| -> Store {
+        let store = Store::init(
+            dir,
+            ProjectId::new("batch-parity").unwrap(),
+            "Batch Parity",
+            lead.clone(),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        store
+            .create_prd(
+                prd_id.clone(),
+                "Parity PRD",
+                sha256_hex(b"parity-prd"),
+                lead.clone(),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                lead.clone(),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap();
+        let auth = ApprovalAuthority::human_confirmed(lead.clone());
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Approved,
+                None,
+                Some(&auth),
+                lead.clone(),
+                t0.checked_add_secs(3).unwrap(),
+            )
+            .unwrap();
+        store
+    };
+
+    let single_store = init_approved(single_dir.path());
+    let batch_store = init_approved(batch_dir.path());
+
+    let t_create = t0.checked_add_secs(10).unwrap();
+    let t_review = t0.checked_add_secs(20).unwrap();
+    let sample_inputs: Vec<CreateTaskInput> =
+        (1..=5).map(|i| make_task_input(&prd_id, i)).collect();
+
+    for input in sample_inputs.clone() {
+        single_store
+            .create_task(input, lead.clone(), t_create)
+            .unwrap();
+    }
+    let batch_created = batch_store
+        .create_tasks_batch(sample_inputs, lead.clone(), t_create)
+        .unwrap();
+    assert_eq!(batch_created.len(), 5);
+
+    let mut transitions = Vec::new();
+    for i in 1..=5 {
+        let tid = TaskId::new(format!("T{i:04}")).unwrap();
+        single_store
+            .transition_task(&tid, TaskStatus::Reviewed, None, lead.clone(), t_review)
+            .unwrap();
+        single_store
+            .transition_task(&tid, TaskStatus::Ready, None, lead.clone(), t_review)
+            .unwrap();
+        transitions.push(TransitionTaskInput {
+            task_id: tid.clone(),
+            to: TaskStatus::Reviewed,
+            reason: None,
+        });
+        transitions.push(TransitionTaskInput {
+            task_id: tid,
+            to: TaskStatus::Ready,
+            reason: None,
+        });
+    }
+    let batch_trans = batch_store
+        .transition_tasks_batch(transitions, lead.clone(), t_review)
+        .unwrap();
+    assert_eq!(batch_trans.len(), 10);
+
+    assert_eq!(
+        fs::read(single_store.events_log_path()).unwrap(),
+        fs::read(batch_store.events_log_path()).unwrap(),
+        "batched writes MUST produce byte-identical events.jsonl hash chains"
+    );
+    assert_eq!(
+        single_store.canonical_snapshot().unwrap().state_sha256,
+        batch_store.canonical_snapshot().unwrap().state_sha256
+    );
+
+    // Empty batches are zero-I/O no-ops.
+    let bytes_before_empty = fs::read(batch_store.events_log_path()).unwrap();
+    assert!(
+        batch_store
+            .append_events_batch(Vec::new(), lead.clone(), t_review)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        batch_store
+            .create_tasks_batch(Vec::new(), lead.clone(), t_review)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        batch_store
+            .transition_tasks_batch(Vec::new(), lead.clone(), t_review)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read(batch_store.events_log_path()).unwrap(),
+        bytes_before_empty
+    );
+
+    // Mixed `append_events_batch` (CreateTask + Drafted->Reviewed + Reviewed->Ready in one batch).
+    let t6 = TaskId::new("T0006").unwrap();
+    let mixed_events = batch_store
+        .append_events_batch(
+            vec![
+                BatchMutation::CreateTask(make_task_input(&prd_id, 6)),
+                BatchMutation::TransitionTask(TransitionTaskInput {
+                    task_id: t6.clone(),
+                    to: TaskStatus::Reviewed,
+                    reason: None,
+                }),
+                BatchMutation::TransitionTask(TransitionTaskInput {
+                    task_id: t6.clone(),
+                    to: TaskStatus::Ready,
+                    reason: None,
+                }),
+            ],
+            lead.clone(),
+            t0.checked_add_secs(30).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(mixed_events.len(), 3);
+    assert_eq!(batch_store.get_task(&t6).unwrap().status, TaskStatus::Ready);
+
+    // 2. 1,000-task scale regression: create 1,000 tasks + transition all 1,000 to Ready,
+    //    asserting `< 1,000 ms` create latency and byte-identical `replay_from_empty()` digest.
+    let scale_dir = tempfile::tempdir().unwrap();
+    let scale_store = init_approved(scale_dir.path());
+    let bulk_inputs: Vec<CreateTaskInput> =
+        (1..=1_000).map(|i| make_task_input(&prd_id, i)).collect();
+
+    let create_start = Instant::now();
+    let created_events = scale_store
+        .create_tasks_batch(bulk_inputs, lead.clone(), t_create)
+        .unwrap();
+    let create_elapsed = create_start.elapsed();
+    assert_eq!(created_events.len(), 1_000);
+    assert!(
+        create_elapsed < Duration::from_millis(1_000),
+        "1,000-task create_tasks_batch took {:?}, exceeding 1,000 ms SLO",
+        create_elapsed
+    );
+
+    let mut bulk_transitions = Vec::with_capacity(2_000);
+    for i in 1..=1_000 {
+        let tid = TaskId::new(format!("T{i:04}")).unwrap();
+        bulk_transitions.push(TransitionTaskInput {
+            task_id: tid.clone(),
+            to: TaskStatus::Reviewed,
+            reason: None,
+        });
+        bulk_transitions.push(TransitionTaskInput {
+            task_id: tid,
+            to: TaskStatus::Ready,
+            reason: None,
+        });
+    }
+    let review_start = Instant::now();
+    let reviewed_events = scale_store
+        .transition_tasks_batch(bulk_transitions, lead.clone(), t_review)
+        .unwrap();
+    let review_elapsed = review_start.elapsed();
+    assert_eq!(reviewed_events.len(), 2_000);
+    assert!(
+        review_elapsed < Duration::from_millis(1_000),
+        "1,000-task (2,000-event) transition_tasks_batch took {:?}, exceeding 1,000 ms SLO",
+        review_elapsed
+    );
+
+    let live_snap = scale_store.canonical_snapshot().unwrap();
+    assert_eq!(live_snap.document.tasks.len(), 1_000);
+    assert!(
+        live_snap
+            .document
+            .tasks
+            .iter()
+            .all(|t| t.status == TaskStatus::Ready)
+    );
+    assert_eq!(live_snap.document.status.last_event_seq, 3_004);
+
+    for suffix in ["", "-wal", "-shm"] {
+        let p = scale_dir
+            .path()
+            .join(format!("{STATE_DB_FILENAME}{suffix}"));
+        if p.exists() {
+            fs::remove_file(p).unwrap();
+        }
+    }
+    let (replayed_store, report) = Store::replay_from_empty(scale_dir.path()).unwrap();
+    assert_eq!(report.events_replayed, 3_004);
+    assert_eq!(report.state_sha256, live_snap.state_sha256);
+    assert_eq!(
+        replayed_store.canonical_snapshot().unwrap().canonical_json,
+        live_snap.canonical_json
+    );
+}
+
+#[test]
+fn store_tdd_batched_writes_fail_atomically_on_mid_batch_domain_oversize_and_post_fsync_sqlite_errors()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = ts("2026-12-08T15:00:00Z");
+    let lead = actor("human:lead");
+    let prd_id = PrdId::new("PRD-001").unwrap();
+    let unapproved_prd = PrdId::new("PRD-DRAFT").unwrap();
+
+    let store = Store::init(
+        dir.path(),
+        ProjectId::new("batch-atomicity").unwrap(),
+        "Batch Atomicity",
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    store
+        .create_prd(
+            prd_id.clone(),
+            "Approved PRD",
+            sha256_hex(b"approved"),
+            lead.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    let auth = ApprovalAuthority::human_confirmed(lead.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&auth),
+            lead.clone(),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+    store
+        .create_prd(
+            unapproved_prd.clone(),
+            "Draft PRD",
+            sha256_hex(b"draft"),
+            lead.clone(),
+            t0.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+
+    let baseline_log = fs::read(store.events_log_path()).unwrap();
+    let (baseline_seq, _) = store.verify_head_parity().unwrap();
+
+    // (a) Mid-batch intra-batch duplicate task ID rejects with zero partial rows or log lines.
+    let mut dup_batch = vec![
+        make_task_input(&prd_id, 1),
+        make_task_input(&prd_id, 2),
+        make_task_input(&prd_id, 2),
+        make_task_input(&prd_id, 3),
+    ];
+    let dup_err = store
+        .create_tasks_batch(
+            dup_batch.clone(),
+            lead.clone(),
+            t0.checked_add_secs(10).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        dup_err,
+        StoreError::AlreadyExists { kind: "Task", .. }
+    ));
+    assert!(store.list_tasks().unwrap().is_empty());
+    assert_eq!(fs::read(store.events_log_path()).unwrap(), baseline_log);
+    assert_eq!(store.verify_head_parity().unwrap().0, baseline_seq);
+
+    // (b) Mid-batch missing PRD or unsafe path rejects with zero partial rows or log lines.
+    dup_batch[2] = make_task_input(&PrdId::new("PRD-MISSING").unwrap(), 4);
+    let missing_err = store
+        .create_tasks_batch(dup_batch, lead.clone(), t0.checked_add_secs(11).unwrap())
+        .unwrap_err();
+    assert!(matches!(
+        missing_err,
+        StoreError::NotFound { kind: "PRD", .. }
+    ));
+    assert!(store.list_tasks().unwrap().is_empty());
+    assert_eq!(fs::read(store.events_log_path()).unwrap(), baseline_log);
+
+    // (c) Mid-batch oversized event line (> 4 MiB) rejected BEFORE writing any bytes to events.jsonl.
+    let mut oversize_task = make_task_input(&prd_id, 3);
+    oversize_task.title = "x".repeat(4 * 1024 * 1024 + 128);
+    let oversize_err = store
+        .create_tasks_batch(
+            vec![
+                make_task_input(&prd_id, 1),
+                make_task_input(&prd_id, 2),
+                oversize_task,
+            ],
+            lead.clone(),
+            t0.checked_add_secs(12).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(oversize_err, StoreError::Io(_)));
+    assert!(store.list_tasks().unwrap().is_empty());
+    assert_eq!(fs::read(store.events_log_path()).unwrap(), baseline_log);
+    assert_eq!(store.verify_head_parity().unwrap().0, baseline_seq);
+
+    // Seed 3 valid tasks under approved PRD and 1 task under unapproved PRD, then test
+    // mid-batch transition failure atomicity (`transition_tasks_batch`).
+    let mut seed_inputs = vec![
+        make_task_input(&prd_id, 10),
+        make_task_input(&prd_id, 11),
+        make_task_input(&unapproved_prd, 12),
+    ];
+    seed_inputs[1].depends_on.clear();
+    seed_inputs[2].depends_on.clear();
+    store
+        .create_tasks_batch(seed_inputs, lead.clone(), t0.checked_add_secs(15).unwrap())
+        .unwrap();
+    let log_after_seed = fs::read(store.events_log_path()).unwrap();
+    let (seq_after_seed, _) = store.verify_head_parity().unwrap();
+
+    // T0012 belongs to unapproved PRD: `Reviewed -> Ready` fails mid-batch; T0010 & T0011 MUST stay Drafted!
+    let mut bad_transitions = Vec::new();
+    for num in [10, 11, 12] {
+        let tid = TaskId::new(format!("T{num:04}")).unwrap();
+        bad_transitions.push(TransitionTaskInput {
+            task_id: tid.clone(),
+            to: TaskStatus::Reviewed,
+            reason: None,
+        });
+        bad_transitions.push(TransitionTaskInput {
+            task_id: tid,
+            to: TaskStatus::Ready,
+            reason: None,
+        });
+    }
+    let trans_err = store
+        .transition_tasks_batch(
+            bad_transitions,
+            lead.clone(),
+            t0.checked_add_secs(20).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        trans_err,
+        StoreError::Transition(TransitionError::OwningPrdNotApproved { .. })
+    ));
+    for num in [10, 11, 12] {
+        let tid = TaskId::new(format!("T{num:04}")).unwrap();
+        assert_eq!(
+            store.get_task(&tid).unwrap().status,
+            TaskStatus::Drafted,
+            "failed transition batch must leave zero partial status changes"
+        );
+    }
+    assert_eq!(fs::read(store.events_log_path()).unwrap(), log_after_seed);
+    assert_eq!(store.verify_head_parity().unwrap().0, seq_after_seed);
+
+    // (d) Post-fsync mid-batch SQLite failure rolls back the entire BEGIN IMMEDIATE transaction
+    //     (zero partial task rows in state.db), logs `WriteFailedAfterLog` to audit.jsonl,
+    //     and recovers cleanly via `Store::replay_from_empty`.
+    let fault_conn = Connection::open(store.db_path()).unwrap();
+    fault_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_mid_batch_t0022
+             BEFORE INSERT ON tasks
+             WHEN NEW.task_id = 'T0022'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected mid-batch sqlite fault');
+             END;",
+        )
+        .unwrap();
+    drop(fault_conn);
+
+    let mut post_fsync_batch = vec![
+        make_task_input(&prd_id, 20),
+        make_task_input(&prd_id, 21),
+        make_task_input(&prd_id, 22),
+        make_task_input(&prd_id, 23),
+    ];
+    for item in &mut post_fsync_batch {
+        item.depends_on.clear();
+    }
+    let post_err = store
+        .create_tasks_batch(
+            post_fsync_batch,
+            lead.clone(),
+            t0.checked_add_secs(30).unwrap(),
+        )
+        .unwrap_err();
+    let failed_event_id = match post_err {
+        StoreError::ProjectionFailedAfterLog {
+            seq,
+            event_id,
+            reason,
+        } => {
+            assert_eq!(seq, seq_after_seed + 3);
+            assert!(
+                reason.contains("injected mid-batch sqlite fault"),
+                "unexpected reason: {reason}"
+            );
+            event_id
+        }
+        other => panic!("expected ProjectionFailedAfterLog, got {other:?}"),
+    };
+
+    // ZERO partial rows from T0020..T0023 may appear in state.db!
+    assert_eq!(
+        store.list_tasks().unwrap().len(),
+        3,
+        "SQLite transaction must roll back T0020 & T0021 completely when T0022 fails"
+    );
+
+    // Sibling audit.jsonl MUST contain WriteFailedAfterLog bound to the exact failing event_id.
+    let audits = store.read_audit_log().unwrap();
+    assert!(
+        audits.iter().any(|rec| {
+            rec.kind == AuditKind::WriteFailedAfterLog
+                && rec.event_id.as_ref().map(ToString::to_string).as_deref()
+                    == Some(failed_event_id.as_str())
+        }),
+        "audit.jsonl must record WriteFailedAfterLog for mid-batch SQLite failure"
+    );
+
+    // Subsequent writes fail closed on LogDbDivergence until replay recovers state.db.
+    assert!(matches!(
+        store.create_task(
+            make_task_input(&prd_id, 99),
+            lead,
+            t0.checked_add_secs(31).unwrap(),
+        ),
+        Err(StoreError::LogDbDivergence { .. })
+    ));
+
+    // Replay recovers all 4 durable batched log events cleanly with exact parity!
+    let (recovered, report) = Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(report.events_replayed, seq_after_seed + 4);
+    assert_eq!(recovered.list_tasks().unwrap().len(), 7);
+    assert_eq!(
+        recovered.verify_head_parity().unwrap().0,
+        seq_after_seed + 4
+    );
 }

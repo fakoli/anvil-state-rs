@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -3692,4 +3693,379 @@ Keep tasks pristine.
             "symlink-parent failure must not have created a PRD in the store"
         );
     }
+}
+
+fn generate_scale_prd_markdown(task_count: usize) -> String {
+    let mut out = String::with_capacity(task_count * 260);
+    out.push_str(
+        "# Project: Scale Benchmark PRD\n\n\
+         ## Summary\n\n\
+         Deterministic 1,000-task scale regression PRD for batched storage.\n\n\
+         ## Goals\n\n\
+         - Plan 1,000 tasks in under 1,000 ms with replay equivalence.\n\n\
+         ## Non-Goals\n\n\
+         - No network calls.\n\n\
+         ## Assumptions\n\n\
+         ### A001: Batched writes preserve canonical hash chaining.\n\n\
+         **Rationale:** Single buffered append and SQLite commit.\n\n\
+         **Requirements:** R001\n\n\
+         ## Requirements\n\n\
+         - R001: Plan, score, review, and replay 1,000 tasks deterministically.\n\n\
+         ## Acceptance Criteria\n\n\
+         - All 1,000 tasks plan in under 1,000 ms.\n\n\
+         ## Features\n\n\
+         ### F001: Scale Planning\n\n\
+         Bulk planning and scoring feature.\n\n\
+         **Requirements:** R001\n\n\
+         ## Tasks\n\n",
+    );
+    for idx in 1..=task_count {
+        out.push_str(&format!("### T{idx:04}: Scale task {idx:04}\n\n"));
+        out.push_str("**Feature:** F001\n");
+        out.push_str("**Priority:** medium\n");
+        out.push_str(&format!("**Likely files:** src/mod_{idx:04}.rs\n"));
+        if idx > 1 {
+            out.push_str(&format!("**Dependencies:** T{:04}\n", idx - 1));
+        }
+        out.push_str(&format!(
+            "\nImplement deterministic unit {idx:04}.\n\n\
+             **Acceptance criteria:**\n\n\
+             - Unit {idx:04} passes verification cleanly.\n\n\
+             **Verification:**\n\n\
+             - `printf 'ok-{idx:04}'`\n\n"
+        ));
+    }
+    out
+}
+
+#[test]
+fn cli_tdd_batched_plan_score_review_tasks_1000_tasks_under_1000ms_and_replay_identical() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake_home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let home = fake_home.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+
+    let (ok, init_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "init",
+            "--name",
+            "Scale 1000",
+        ],
+    );
+    assert!(ok, "init failed: {init_json} / {err}");
+    let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
+
+    let prd_file = repo.join("prd.md");
+    fs::write(&prd_file, generate_scale_prd_markdown(1_000)).unwrap();
+
+    let (ok, parse_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "prd",
+            "parse",
+            "--file",
+            prd_file.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "prd parse 1000 failed: {parse_json} / {err}");
+
+    let (ok, rev_prd, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd", repo_s, "--json", "--actor", "lead", "prd", "review",
+        ],
+    );
+    assert!(ok, "prd review failed: {rev_prd} / {err}");
+
+    let (ok, app_prd, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "prd",
+            "review",
+            "--approve",
+        ],
+    );
+    assert!(ok, "prd approve failed: {app_prd} / {err}");
+
+    // 1. Timed 1,000-task `anvil-rs plan` MUST exit 0 in < 1,000 ms!
+    let plan_start = Instant::now();
+    let (ok, plan_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "--actor", "lead", "plan"],
+    );
+    let plan_elapsed = plan_start.elapsed();
+    assert!(ok, "1000-task plan failed: {plan_json} / {err}");
+    assert_eq!(plan_json["data"]["created_count"], 1_000);
+    assert_eq!(plan_json["data"]["existing_count"], 0);
+    assert!(
+        plan_elapsed < Duration::from_millis(1_000),
+        "1,000-task `anvil-rs plan` took {:?}, exceeding 1,000 ms SLO",
+        plan_elapsed
+    );
+
+    // 2. Idempotent re-plan creates 0 new tasks and reports 1,000 existing.
+    let (ok, replan_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "--actor", "lead", "plan"],
+    );
+    assert!(ok, "idempotent plan failed: {replan_json} / {err}");
+    assert_eq!(replan_json["data"]["created_count"], 0);
+    assert_eq!(replan_json["data"]["existing_count"], 1_000);
+
+    // 3. `anvil-rs score` scores all 1,000 tasks in O(N log N).
+    let (ok, score_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "score"],
+    );
+    assert!(ok, "1000-task score failed: {score_json} / {err}");
+    assert_eq!(score_json["data"]["count"], 1_000);
+
+    // 4. Batched `anvil-rs review tasks --ready` promotes all 1,000 tasks atomically.
+    let (ok, review_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd", repo_s, "--json", "--actor", "lead", "review", "tasks", "--ready",
+        ],
+    );
+    assert!(
+        ok,
+        "1000-task review tasks --ready failed: {review_json} / {err}"
+    );
+    assert_eq!(review_json["data"]["reviewed_count"], 1_000);
+    assert_eq!(review_json["data"]["ready_count"], 1_000);
+
+    // 5. Verify live canonical state_sha256 matches `anvil-rs replay --json` byte-for-byte.
+    let store_before = anvil_store::Store::open(&state_dir).unwrap();
+    let live_sha = store_before.canonical_snapshot().unwrap().state_sha256;
+    drop(store_before);
+
+    for suffix in ["", "-wal", "-shm"] {
+        let p = state_dir.join(format!("state.db{suffix}"));
+        if p.exists() {
+            fs::remove_file(p).unwrap();
+        }
+    }
+    let (ok, replay_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "replay"],
+    );
+    assert!(ok, "1000-task replay failed: {replay_json} / {err}");
+    assert_eq!(replay_json["data"]["state_sha256"], live_sha);
+    assert_eq!(replay_json["data"]["events_replayed"], 3_004);
+}
+
+#[test]
+fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake_home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let home = fake_home.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+
+    let (ok, init_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "init",
+            "--name",
+            "Atomic CLI",
+        ],
+    );
+    assert!(ok, "init failed: {init_json} / {err}");
+    let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
+
+    // 1. Parse valid 2-task PRD (still unapproved), plan cleanly, then verify `review tasks --ready`
+    //    fails atomically on unapproved PRD leaving BOTH T001 and T002 in `drafted` (zero partial `reviewed`)!
+    let ok_file = repo.join("ok.md");
+    fs::write(&ok_file, sample_prd_markdown("Valid PRD")).unwrap();
+    let (ok, parse_ok_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "prd",
+            "parse",
+            "--file",
+            ok_file.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "prd parse ok failed: {parse_ok_json} / {err}");
+    let (ok, plan_ok_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "--actor", "lead", "plan"],
+    );
+    assert!(ok, "plan ok failed: {plan_ok_json} / {err}");
+
+    let store = anvil_store::Store::open(&state_dir).unwrap();
+    let (ok_rev_unapproved, rev_unapproved_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd", repo_s, "--json", "--actor", "lead", "review", "tasks", "--ready",
+        ],
+    );
+    assert!(
+        !ok_rev_unapproved,
+        "review tasks --ready on unapproved PRD must fail atomically: {rev_unapproved_json}"
+    );
+    for tid in ["T001", "T002"] {
+        assert_eq!(
+            store
+                .get_task(&anvil_core::TaskId::new(tid).unwrap())
+                .unwrap()
+                .status,
+            anvil_core::TaskStatus::Drafted,
+            "failed review tasks --ready batch must leave {tid} in drafted"
+        );
+    }
+    assert!(store.verify_head_parity().is_ok());
+
+    // 2. Batch supersede with one nonexistent task ID fails atomically leaving T001 untouched.
+    let (ok_bad_sup, bad_sup_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "task",
+            "supersede",
+            "T001",
+            "T999",
+            "--reason",
+            "Partial missing target",
+        ],
+    );
+    assert!(
+        !ok_bad_sup,
+        "supersede with nonexistent task must fail: {bad_sup_json}"
+    );
+    assert_eq!(
+        store
+            .get_task(&anvil_core::TaskId::new("T001").unwrap())
+            .unwrap()
+            .status,
+        anvil_core::TaskStatus::Drafted,
+        "failed batch supersede must leave T001 untouched"
+    );
+
+    // 3. Mid-batch `plan` failure on a second named PRD: inject a SQLite fault on `wave2:T002`
+    //    and verify `anvil-rs plan` fails non-zero, writes ZERO partial rows (`wave2:T001` rolled back),
+    //    records `WriteFailedAfterLog`, and `anvil-rs replay` recovers cleanly.
+    let wave2_file = repo.join("wave2.md");
+    fs::write(&wave2_file, sample_prd_markdown("Wave 2 PRD")).unwrap();
+    let (ok_w2_parse, w2_parse_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "--prd",
+            "wave2",
+            "prd",
+            "parse",
+            "--file",
+            wave2_file.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_w2_parse, "wave2 parse failed: {w2_parse_json} / {err}");
+
+    let fault_conn = anvil_store::open_connection(&store.db_path(), false).unwrap();
+    fault_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_cli_plan_wave2_t002
+             BEFORE INSERT ON tasks
+             WHEN NEW.task_id = 'wave2:T002'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected cli plan mid-batch fault');
+             END;",
+        )
+        .unwrap();
+    drop(fault_conn);
+
+    let (ok_w2_plan, w2_plan_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd", repo_s, "--json", "--actor", "lead", "--prd", "wave2", "plan",
+        ],
+    );
+    assert!(
+        !ok_w2_plan,
+        "mid-batch SQLite failure during plan must exit non-zero: {w2_plan_json}"
+    );
+    assert!(
+        store
+            .list_tasks_for_prd(&anvil_core::PrdId::new("PRD-wave2").unwrap())
+            .unwrap()
+            .is_empty(),
+        "failed plan batch must roll back wave2:T001 leaving zero partial rows in state.db"
+    );
+    assert!(
+        store
+            .read_audit_log()
+            .unwrap()
+            .iter()
+            .any(|rec| rec.kind == anvil_store::AuditKind::WriteFailedAfterLog),
+        "post-fsync plan failure must record WriteFailedAfterLog in audit.jsonl"
+    );
+
+    let (ok_replay, replay_json, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "replay"],
+    );
+    assert!(ok_replay, "replay recovery failed: {replay_json} / {err}");
+    assert_eq!(
+        store
+            .list_tasks_for_prd(&anvil_core::PrdId::new("PRD-wave2").unwrap())
+            .unwrap()
+            .len(),
+        2
+    );
 }

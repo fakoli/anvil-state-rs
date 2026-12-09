@@ -16,6 +16,7 @@ use anvil_core::{
 };
 use anvil_store::{
     CreateTaskInput, ParsedPrdSyncMetadata, PrdSyncOutcome, Store, StoreError, TaskView,
+    TransitionTaskInput,
 };
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -882,6 +883,7 @@ pub fn handle_plan(
     let existing_ids: BTreeSet<TaskId> =
         store.list_tasks()?.into_iter().map(|t| t.task_id).collect();
 
+    let mut inputs = Vec::new();
     let mut created = Vec::new();
     let mut existing = Vec::new();
 
@@ -910,26 +912,26 @@ pub fn handle_plan(
             })
             .collect();
 
-        let _ev = store.create_task(
-            CreateTaskInput {
-                task_id: task_id.clone(),
-                prd_id: prd_id.clone(),
-                title: pt.title.clone(),
-                acceptance_criteria: pt.acceptance_criteria.clone(),
-                conflict_files,
-                conflict_groups: Vec::new(),
-                depends_on: deps,
-                verification_contract: VerificationContract {
-                    required_commands: pt.verification_commands.clone(),
-                    require_independent_verification: true,
-                    require_diff_proof: false,
-                    ..VerificationContract::default()
-                },
-            },
-            actor.clone(),
-            now,
-        )?;
         created.push(task_id.to_string());
+        inputs.push(CreateTaskInput {
+            task_id,
+            prd_id: prd_id.clone(),
+            title: pt.title.clone(),
+            acceptance_criteria: pt.acceptance_criteria.clone(),
+            conflict_files,
+            conflict_groups: Vec::new(),
+            depends_on: deps,
+            verification_contract: VerificationContract {
+                required_commands: pt.verification_commands.clone(),
+                require_independent_verification: true,
+                require_diff_proof: false,
+                ..VerificationContract::default()
+            },
+        });
+    }
+
+    if !inputs.is_empty() {
+        let _events = store.create_tasks_batch(inputs, actor, now)?;
     }
 
     let managed_path = ws.managed_prd_path(&prd_id);
@@ -951,22 +953,48 @@ pub fn handle_plan(
     ))
 }
 
-pub fn score_store_task(task: &TaskView, parsed_prd: Option<&ParsedPrd>) -> anvil_core::TaskScore {
-    let bare = task.task_id.bare_part();
-    let description = parsed_prd
-        .and_then(|p| p.tasks.iter().find(|t| t.id.as_str() == bare))
-        .map(|t| t.description.clone())
-        .unwrap_or_default();
+struct IndexedParsedPrd {
+    parsed: ParsedPrd,
+    by_bare_id: BTreeMap<String, usize>,
+}
 
+impl IndexedParsedPrd {
+    fn from_parsed(parsed: ParsedPrd) -> Self {
+        let mut by_bare_id = BTreeMap::new();
+        for (idx, task) in parsed.tasks.iter().enumerate() {
+            by_bare_id.entry(task.id.as_str().to_owned()).or_insert(idx);
+        }
+        Self { parsed, by_bare_id }
+    }
+
+    fn get_task(&self, bare_id: &str) -> Option<&anvil_core::ParsedTask> {
+        self.by_bare_id
+            .get(bare_id)
+            .and_then(|&idx| self.parsed.tasks.get(idx))
+    }
+}
+
+fn score_store_task_with_description(
+    task: &TaskView,
+    description: Option<&str>,
+) -> anvil_core::TaskScore {
     let input = ScoringInput {
         title: task.title.clone(),
-        description,
+        description: description.unwrap_or_default().to_owned(),
         likely_files: task.conflict_files.clone(),
         dependencies: task.depends_on.clone(),
         conflict_groups: task.conflict_groups.clone(),
         acceptance_criteria: task.acceptance_criteria.clone(),
     };
     score_task(&input)
+}
+
+pub fn score_store_task(task: &TaskView, parsed_prd: Option<&ParsedPrd>) -> anvil_core::TaskScore {
+    let bare = task.task_id.bare_part();
+    let description = parsed_prd
+        .and_then(|p| p.tasks.iter().find(|t| t.id.as_str() == bare))
+        .map(|t| t.description.as_str());
+    score_store_task_with_description(task, description)
 }
 
 pub fn handle_score(
@@ -996,15 +1024,20 @@ pub fn handle_score(
         store.list_tasks()?
     };
 
-    let mut prd_cache: BTreeMap<PrdId, Option<ParsedPrd>> = BTreeMap::new();
+    let mut prd_cache: BTreeMap<PrdId, Option<IndexedParsedPrd>> = BTreeMap::new();
     let mut rows = Vec::with_capacity(tasks.len());
 
     for task in &tasks {
-        let parsed = prd_cache
+        let indexed = prd_cache
             .entry(task.prd_id.clone())
-            .or_insert_with(|| try_load_parsed_prd(ws, &task.prd_id))
+            .or_insert_with(|| {
+                try_load_parsed_prd(ws, &task.prd_id).map(IndexedParsedPrd::from_parsed)
+            })
             .as_ref();
-        let score = score_store_task(task, parsed);
+        let description = indexed
+            .and_then(|idx| idx.get_task(task.task_id.bare_part()))
+            .map(|t| t.description.as_str());
+        let score = score_store_task_with_description(task, description);
         let tier = derive_review_tier(&score, &thresholds);
         let within_ceiling = within_risk_ceiling(&score, &ceiling);
         rows.push(json!({
@@ -1037,18 +1070,22 @@ pub fn handle_review(
     let store = Store::open(&ws.state_dir)?;
     let actor = resolve_actor(global.actor.as_deref(), "cli:review")?;
 
-    let (task_ids, promote_ready) = match args.action {
+    let (target_tasks, promote_ready): (Vec<TaskView>, bool) = match args.action {
         ReviewCommand::Task { task_id, ready } => {
             let resolved = resolve_task_id(&store, &task_id, global.prd.as_deref())?;
-            (vec![resolved], ready)
+            (vec![store.get_task(&resolved)?], ready)
         }
         ReviewCommand::Tasks { task_ids, ready } => {
             if !task_ids.is_empty() {
-                let mut resolved = Vec::with_capacity(task_ids.len());
+                let mut seen = BTreeSet::new();
+                let mut tasks = Vec::with_capacity(task_ids.len());
                 for raw in task_ids {
-                    resolved.push(resolve_task_id(&store, &raw, global.prd.as_deref())?);
+                    let resolved = resolve_task_id(&store, &raw, global.prd.as_deref())?;
+                    if seen.insert(resolved.clone()) {
+                        tasks.push(store.get_task(&resolved)?);
+                    }
                 }
-                (resolved, ready)
+                (tasks, ready)
             } else {
                 let all = if let Some(ref raw_prd) = global.prd {
                     let pid = normalize_prd_input(raw_prd)?;
@@ -1062,7 +1099,6 @@ pub fn handle_review(
                         t.status == TaskStatus::Drafted
                             || (ready && t.status == TaskStatus::Reviewed)
                     })
-                    .map(|t| t.task_id)
                     .collect();
                 (eligible, ready)
             }
@@ -1071,55 +1107,31 @@ pub fn handle_review(
 
     let mut reviewed = Vec::new();
     let mut ready_list = Vec::new();
-    let mut failed = Vec::new();
+    let mut transitions = Vec::with_capacity(target_tasks.len().saturating_mul(2));
 
-    for tid in task_ids {
-        let task = match store.get_task(&tid) {
-            Ok(t) => t,
-            Err(err) => {
-                failed.push(json!({ "task_id": tid, "error": redact_text(&err.to_string()) }));
-                continue;
-            }
-        };
-
+    for task in target_tasks {
         let mut current_status = task.status;
         if current_status == TaskStatus::Drafted {
-            match store.transition_task(&tid, TaskStatus::Reviewed, None, actor.clone(), now) {
-                Ok(_) => {
-                    current_status = TaskStatus::Reviewed;
-                    reviewed.push(tid.to_string());
-                }
-                Err(err) => {
-                    failed.push(json!({ "task_id": tid, "error": redact_text(&err.to_string()) }));
-                    continue;
-                }
-            }
+            transitions.push(TransitionTaskInput {
+                task_id: task.task_id.clone(),
+                to: TaskStatus::Reviewed,
+                reason: None,
+            });
+            reviewed.push(task.task_id.to_string());
+            current_status = TaskStatus::Reviewed;
         }
-
         if promote_ready && current_status == TaskStatus::Reviewed {
-            match store.transition_task(&tid, TaskStatus::Ready, None, actor.clone(), now) {
-                Ok(_) => ready_list.push(tid.to_string()),
-                Err(err) => {
-                    failed.push(json!({ "task_id": tid, "error": redact_text(&err.to_string()) }))
-                }
-            }
+            transitions.push(TransitionTaskInput {
+                task_id: task.task_id.clone(),
+                to: TaskStatus::Ready,
+                reason: None,
+            });
+            ready_list.push(task.task_id.to_string());
         }
     }
 
-    if !failed.is_empty() {
-        return Err(CliError::BatchPartialFailure {
-            message: format!(
-                "review completed with {} reviewed, {} ready, {} failed",
-                reviewed.len(),
-                ready_list.len(),
-                failed.len()
-            ),
-            details: json!({
-                "reviewed": reviewed,
-                "ready": ready_list,
-                "failed": failed,
-            }),
-        });
+    if !transitions.is_empty() {
+        let _events = store.transition_tasks_batch(transitions, actor, now)?;
     }
 
     let text = format!(
@@ -1152,22 +1164,21 @@ pub fn handle_next(
     };
 
     let snap = store.canonical_snapshot()?;
-    let mut prd_cache: BTreeMap<PrdId, Option<ParsedPrd>> = BTreeMap::new();
+    let mut prd_cache: BTreeMap<PrdId, Option<IndexedParsedPrd>> = BTreeMap::new();
     let mut candidates = Vec::with_capacity(snap.document.tasks.len());
 
     for task in &snap.document.tasks {
-        let parsed_prd = prd_cache
+        let indexed = prd_cache
             .entry(task.prd_id.clone())
-            .or_insert_with(|| try_load_parsed_prd(ws, &task.prd_id))
+            .or_insert_with(|| {
+                try_load_parsed_prd(ws, &task.prd_id).map(IndexedParsedPrd::from_parsed)
+            })
             .as_ref();
-        let parsed_task = parsed_prd.and_then(|p| {
-            p.tasks
-                .iter()
-                .find(|t| t.id.as_str() == task.task_id.bare_part())
-        });
+        let parsed_task = indexed.and_then(|idx| idx.get_task(task.task_id.bare_part()));
         let priority = parsed_task.map_or(TaskPriority::Medium, |t| t.priority);
         let task_type = parsed_task.map_or(TaskType::Feature, |t| t.task_type);
-        let scores = score_store_task(task, parsed_prd);
+        let scores =
+            score_store_task_with_description(task, parsed_task.map(|t| t.description.as_str()));
 
         // Include both conflict_groups and conflict_files so overlapping files exclude cleanly.
         let mut groups = task.conflict_groups.clone();

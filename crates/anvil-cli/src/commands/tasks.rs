@@ -29,7 +29,7 @@ use anvil_git::{
 use anvil_store::{
     AttestProgressInput, ClaimTaskInput, CreateTaskInput, ReadOnlyStore,
     RecordEvidenceAttemptInput, RecordProgressInput, RenewClaimInput, RenewalOutcome, Store,
-    TaskView, validate_lease_window,
+    TaskView, TransitionTaskInput, validate_lease_window,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -628,54 +628,58 @@ fn handle_batch_close(
     ws: &ResolvedWorkspace,
     now: Timestamp,
 ) -> Result<(String, Value), CliError> {
-    if reason.trim().is_empty() {
+    let trimmed_reason = reason.trim();
+    if trimmed_reason.is_empty() {
         return Err(CliError::InvalidInput(
             "closing or superseding tasks requires a non-empty --reason".to_owned(),
         ));
     }
     let store = Store::open(&ws.state_dir)?;
     let actor = resolve_actor(global.actor.as_deref(), "cli:closeout")?;
-    let mut closed = Vec::new();
+    let mut resolved_ids = Vec::with_capacity(raw_task_ids.len());
     let mut failed = Vec::new();
 
     for raw in raw_task_ids {
-        let tid = match resolve_task_id(&store, raw, global.prd.as_deref()) {
-            Ok(t) => t,
+        match resolve_task_id(&store, raw, global.prd.as_deref()) {
+            Ok(tid) => resolved_ids.push(tid),
             Err(err) => {
                 failed.push(json!({ "task_id": raw, "error": redact_text(&err.to_string()) }));
-                continue;
             }
-        };
-        match store.transition_task(
-            &tid,
-            TaskStatus::Closed,
-            Some(reason.trim().to_owned()),
-            actor.clone(),
-            now,
-        ) {
-            Ok(ev) => closed.push(json!({
-                "task_id": tid,
-                "event_id": ev.id,
-                "status": TaskStatus::Closed,
-                "reason": reason.trim(),
-            })),
-            Err(err) => failed.push(json!({
-                "task_id": tid,
-                "error": redact_text(&err.to_string()),
-            })),
         }
     }
 
     if !failed.is_empty() {
         return Err(CliError::BatchPartialFailure {
             message: format!(
-                "batch closeout finished with {} closed and {} failed",
-                closed.len(),
+                "batch closeout rejected before mutation: {} task(s) failed resolution",
                 failed.len()
             ),
-            details: json!({ "closed": closed, "failed": failed }),
+            details: json!({ "closed": Vec::<Value>::new(), "failed": failed }),
         });
     }
+
+    let transitions: Vec<TransitionTaskInput> = resolved_ids
+        .iter()
+        .map(|tid| TransitionTaskInput {
+            task_id: tid.clone(),
+            to: TaskStatus::Closed,
+            reason: Some(trimmed_reason.to_owned()),
+        })
+        .collect();
+
+    let events = store.transition_tasks_batch(transitions, actor, now)?;
+    let closed: Vec<Value> = resolved_ids
+        .into_iter()
+        .zip(events)
+        .map(|(tid, ev)| {
+            json!({
+                "task_id": tid,
+                "event_id": ev.id,
+                "status": TaskStatus::Closed,
+                "reason": trimmed_reason,
+            })
+        })
+        .collect();
 
     let text = format!("Closed {} task(s)", closed.len());
     Ok((
