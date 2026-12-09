@@ -42,6 +42,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
 use crate::assets::serve_embedded_web;
 use crate::error::{ApiError, map_store_error};
+use crate::proxy::{
+    ProxyClient, list_merged_remote_host_summaries, proxy_api_v2_get, proxy_api_v2_post,
+};
 use crate::read_pool::ReadOnlyPool;
 use crate::security::{
     HostLogRing, PreviewBinding, PreviewKind, PreviewStore, ScoreJobRegistry, SecurityPolicy,
@@ -61,7 +64,7 @@ use crate::snapshot::{
     validate_task_id_param,
 };
 use crate::sse::{FrontierWatcher, build_sse_response};
-use crate::workspaces::{ManagedRepository, WorkspaceRegistry};
+use crate::workspaces::{CatalogRemoteHostEntry, ManagedRepository, WorkspaceRegistry};
 use crate::writer::{
     WriteActorHandle, WriteCommand, prepare_validated_plan_tasks, validate_bundle_create_policy,
 };
@@ -73,6 +76,8 @@ pub struct AppState {
     pub machine: MachineIdentityV2,
     pub workspaces: Arc<WorkspaceRegistry>,
     pub remote_hosts: Vec<RemoteHostSummaryV2>,
+    pub proxy_hosts: Vec<CatalogRemoteHostEntry>,
+    pub proxy_client: Arc<ProxyClient>,
     pub actor: Option<ActorId>,
     pub settings_path: std::path::PathBuf,
     pub max_body_bytes: usize,
@@ -434,7 +439,12 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
         .route("/api/v2/settings", get(get_settings))
         .route("/api/v2/settings/preview", post(preview_settings_update))
         .route("/api/v2/settings/confirm", post(confirm_settings_update))
-        // Embedded pre-built `apps/web/dist` UI & SPA fallback (never shadows `/api/*`).
+        // Multi-host gateway reverse proxy (`/hosts/{host_id}/api/v2/*` JSON + SSE)
+        .route(
+            "/hosts/{host_id}/api/v2/{*subpath}",
+            get(proxy_api_v2_get).post(proxy_api_v2_post),
+        )
+        // Embedded pre-built `apps/web/dist` UI & SPA fallback (never shadows `/api/*` or `/hosts/*`).
         .route("/", any(serve_embedded_web))
         .fallback(serve_embedded_web)
         .with_state(state)
@@ -609,11 +619,12 @@ async fn list_hosts(
     uri: Uri,
 ) -> Result<Json<HostDirectoryResponseV2>, ApiError> {
     reject_any_query(&uri)?;
+    let remote_hosts = list_merged_remote_host_summaries(&state).await?;
     Ok(Json(HostDirectoryResponseV2 {
         api_version: API_V2_VERSION.to_owned(),
         schema_id: API_V2_HOSTS_SCHEMA_ID.to_owned(),
         local: state.machine.clone(),
-        remote_hosts: state.remote_hosts.clone(),
+        remote_hosts,
     }))
 }
 
