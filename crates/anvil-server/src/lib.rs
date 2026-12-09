@@ -4,6 +4,7 @@
 
 pub mod assets;
 pub mod error;
+pub mod execution;
 pub mod proxy;
 pub mod read_pool;
 pub mod routes;
@@ -29,6 +30,10 @@ use tokio::sync::{Semaphore, broadcast, watch};
 
 pub use assets::{WEB_UI_CSP_HEADER, WebAssets, embedded_asset_paths};
 pub use error::{API_CSP_HEADER, ApiError, ServerError};
+pub use execution::{
+    ExecutionError, ExecutionOutcomeState, ExecutionRequest, ExecutionRunRecord,
+    ExecutionRunResult, LocalExecutionRunner, LocalHarnessCapability, LocalHarnessCli,
+};
 pub use proxy::{
     MAX_PROXY_RESPONSE_BYTES, ParsedUpstreamOrigin, ProxyClient, UpstreamScheme,
     validate_remote_host_id, validate_remote_host_url,
@@ -444,6 +449,12 @@ impl AnvilServer {
         self.state.frontier_tx.clone()
     }
 
+    /// Return a shared handle to the bounded redacted host diagnostic log ring.
+    #[must_use]
+    pub fn host_logs(&self) -> Arc<HostLogRing> {
+        Arc::clone(&self.state.host_logs)
+    }
+
     /// Bind a loopback TCP listener strictly on `127.0.0.1` and lock the live port into the origin policy.
     pub async fn bind_loopback(self) -> Result<BoundServer, ServerError> {
         if self.bind_addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
@@ -493,6 +504,12 @@ impl BoundServer {
     #[must_use]
     pub fn frontier_sender(&self) -> broadcast::Sender<FrontierNotification> {
         self.state.frontier_tx.clone()
+    }
+
+    /// Return a shared handle to the bounded redacted host diagnostic log ring.
+    #[must_use]
+    pub fn host_logs(&self) -> Arc<HostLogRing> {
+        Arc::clone(&self.state.host_logs)
     }
 
     /// Serve HTTP/SSE requests until stopped.

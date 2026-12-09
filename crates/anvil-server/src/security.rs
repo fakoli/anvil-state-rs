@@ -655,16 +655,50 @@ impl HostLogRing {
         target: Option<String>,
         message: &str,
     ) {
-        let entry = HostLogEntryV2 {
-            timestamp: Timestamp::now().to_rfc3339_z(),
+        self.record_with_forbidden_paths(
             source,
             level,
-            action: action.into(),
+            action,
             repository_id,
             repository_label,
             actor,
             target,
-            message: sanitize_message(message, &[]),
+            message,
+            &[],
+        );
+    }
+
+    /// Record a diagnostic log entry while scrubbing `forbidden_paths`, `$HOME`, and secrets
+    /// from all user-facing string fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_forbidden_paths(
+        &self,
+        source: HostLogSourceV2,
+        level: HostLogLevelV2,
+        action: impl Into<String>,
+        repository_id: Option<String>,
+        repository_label: Option<String>,
+        actor: Option<String>,
+        target: Option<String>,
+        message: &str,
+        forbidden_paths: &[&std::path::Path],
+    ) {
+        let entry = HostLogEntryV2 {
+            timestamp: Timestamp::now().to_rfc3339_z(),
+            source,
+            level,
+            action: sanitize_message(&action.into(), forbidden_paths),
+            repository_id,
+            repository_label: repository_label
+                .as_deref()
+                .map(|s| sanitize_message(s, forbidden_paths)),
+            actor: actor
+                .as_deref()
+                .map(|s| sanitize_message(s, forbidden_paths)),
+            target: target
+                .as_deref()
+                .map(|s| sanitize_message(s, forbidden_paths)),
+            message: sanitize_message(message, forbidden_paths),
         };
         let mut guard = self
             .state
