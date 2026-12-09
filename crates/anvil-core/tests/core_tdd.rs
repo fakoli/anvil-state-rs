@@ -3914,3 +3914,321 @@ fn verify_working_dir_rel_execution_symlink_escape_refusal_and_input_bounds() {
     assert!(!secret_report.summary.contains("ghp_0123456789"));
     assert!(!secret_report.summary.contains("hunter2secret"));
 }
+
+#[test]
+fn verify_sanitize_verification_env_scrubs_overrides_and_preserves_toolchains_and_case_distinct_keys()
+ {
+    use anvil_core::verify::{
+        SCRUBBED_VERIFICATION_ENV_PREFIXES, SCRUBBED_VERIFICATION_ENV_VARS,
+        is_scrubbed_verification_env_key, sanitize_verification_env,
+    };
+    use std::ffi::{OsStr, OsString};
+
+    // Every exact override variable is matched across uppercase, lowercase, and mixed case.
+    let must_scrub = [
+        "PYTEST_ADDOPTS",
+        "pytest_addopts",
+        "Pytest_Addopts",
+        "PYTEST_PLUGINS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PYTHONINSPECT",
+        "NODE_OPTIONS",
+        "node_options",
+        "RUBYOPT",
+        "PERL5OPT",
+        "PERL5LIB",
+        "BASH_ENV",
+        "ENV",
+        "env",
+        "CDPATH",
+        "SHELLOPTS",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FORCE_FLAT_NAMESPACE",
+        "DYLD_FRAMEWORK_PATH",
+        "GIT_CONFIG",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "git_config_global",
+        "Git_Config_Parameters",
+        "GIT_EXEC_PATH",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "BASH_FUNC_pytest%%",
+        "bash_func_cargo%%",
+    ];
+    for key in must_scrub {
+        assert!(
+            is_scrubbed_verification_env_key(OsStr::new(key)),
+            "expected override env key {key:?} to be scrubbed"
+        );
+    }
+    assert!(SCRUBBED_VERIFICATION_ENV_VARS.contains(&"PYTEST_ADDOPTS"));
+    assert!(SCRUBBED_VERIFICATION_ENV_PREFIXES.contains(&"GIT_CONFIG_"));
+
+    // Toolchain variables and non-matching neighbors (e.g., VIRTUAL_ENV vs exact ENV) are preserved.
+    let must_preserve = [
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/tmp/home"),
+        ("TMPDIR", "/tmp"),
+        ("VIRTUAL_ENV", "/tmp/venv"),
+        ("CARGO_HOME", "/tmp/cargo"),
+        ("RUSTUP_HOME", "/tmp/rustup"),
+        ("ENV_CUSTOM", "keep-me"),
+        ("ANVIL_CASE_KEY", "upper-val"),
+        ("anvil_case_key", "lower-val"),
+    ];
+    for (key, _) in must_preserve {
+        assert!(
+            !is_scrubbed_verification_env_key(OsStr::new(key)),
+            "expected toolchain/benign env key {key:?} to be preserved"
+        );
+    }
+
+    let mut raw_env: Vec<(OsString, OsString)> = must_scrub
+        .iter()
+        .map(|k| (OsString::from(k), OsString::from("poisoned")))
+        .collect();
+    for (k, v) in must_preserve {
+        raw_env.push((OsString::from(k), OsString::from(v)));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        // Prefixed key with trailing non-UTF-8 byte is scrubbed; benign non-UTF-8 key/value survives.
+        raw_env.push((
+            OsString::from_vec(b"GIT_CONFIG_\xff".to_vec()),
+            OsString::from("poisoned"),
+        ));
+        raw_env.push((
+            OsString::from_vec(b"SAFE_NONUTF8_\xfe".to_vec()),
+            OsString::from_vec(b"val_\xff".to_vec()),
+        ));
+    }
+
+    let sanitized = sanitize_verification_env(raw_env);
+    for key in must_scrub {
+        assert!(
+            !sanitized.iter().any(|(k, _)| k == OsStr::new(key)),
+            "scrubbed key {key:?} leaked into sanitized child env"
+        );
+    }
+    for (k, v) in must_preserve {
+        assert!(
+            sanitized
+                .iter()
+                .any(|(ek, ev)| ek == OsStr::new(k) && ev == OsStr::new(v)),
+            "expected preserved pair ({k:?}, {v:?}) in sanitized env"
+        );
+    }
+    // Case-distinct non-scrubbed Unix keys both survive without case-folding collision.
+    assert!(
+        sanitized
+            .iter()
+            .any(|(k, v)| k == OsStr::new("ANVIL_CASE_KEY") && v == OsStr::new("upper-val"))
+    );
+    assert!(
+        sanitized
+            .iter()
+            .any(|(k, v)| k == OsStr::new("anvil_case_key") && v == OsStr::new("lower-val"))
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        assert!(
+            !sanitized
+                .iter()
+                .any(|(k, _)| *k == OsString::from_vec(b"GIT_CONFIG_\xff".to_vec()))
+        );
+        assert!(sanitized.iter().any(|(k, v)| {
+            *k == OsString::from_vec(b"SAFE_NONUTF8_\xfe".to_vec())
+                && *v == OsString::from_vec(b"val_\xff".to_vec())
+        }));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess() {
+    const CHILD_SENTINEL: &str = "ANVIL_CORE_VERIFY_ENV_SCRUB_CHILD";
+    let poisoned_pairs = [
+        ("PYTEST_ADDOPTS", "--co"),
+        ("pytest_addopts", "--collect-only"),
+        ("PYTEST_PLUGINS", "evil_plugin"),
+        ("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1"),
+        ("PYTHONSTARTUP", "/tmp/anvil-evil-startup.py"),
+        ("PYTHONPATH", "/tmp/anvil-evil-pypath"),
+        ("PYTHONINSPECT", "1"),
+        ("NODE_OPTIONS", "--require=/tmp/anvil-evil.js"),
+        ("RUBYOPT", "-r/tmp/anvil-evil"),
+        ("PERL5OPT", "-Mstrict"),
+        ("PERL5LIB", "/tmp/anvil-evil-perl"),
+        ("BASH_ENV", "/tmp/anvil-evil-bashenv.sh"),
+        ("ENV", "/tmp/anvil-evil-env.sh"),
+        ("CDPATH", "/tmp"),
+        ("SHELLOPTS", "xtrace"),
+        ("LD_LIBRARY_PATH", "/tmp/anvil-nonexistent-ld-lib"),
+        ("DYLD_INSERT_LIBRARIES", "/tmp/anvil-nonexistent.dylib"),
+        ("DYLD_LIBRARY_PATH", "/tmp/anvil-nonexistent-dyld"),
+        ("GIT_CONFIG", "/tmp/anvil-evil-gitconfig"),
+        ("GIT_CONFIG_GLOBAL", "/tmp/anvil-evil-gitconfig-global"),
+        ("git_config_count", "1"),
+        ("GIT_EXEC_PATH", "/tmp/anvil-evil-git-exec"),
+        ("GIT_EXTERNAL_DIFF", "/tmp/anvil-evil-diff"),
+        ("GIT_DIR", "/tmp/anvil-evil.git"),
+        ("GIT_WORK_TREE", "/tmp/anvil-evil-wt"),
+        ("GIT_INDEX_FILE", "/tmp/anvil-evil-index"),
+        ("GIT_COMMON_DIR", "/tmp/anvil-evil-common"),
+    ];
+    let preserved_pairs = [
+        ("VIRTUAL_ENV", "/tmp/anvil-test-venv"),
+        ("CARGO_HOME", "/tmp/anvil-test-cargo-home"),
+        ("RUSTUP_HOME", "/tmp/anvil-test-rustup-home"),
+        ("TMPDIR", "/tmp"),
+        ("ANVIL_CASE_DISTINCT_TEST", "UPPER_VALUE"),
+        ("anvil_case_distinct_test", "lower_value"),
+    ];
+
+    if std::env::var_os(CHILD_SENTINEL).is_none() {
+        let exe = std::env::current_exe().expect("resolve current test binary");
+        let mut child_cmd = std::process::Command::new(exe);
+        child_cmd
+            .arg("--exact")
+            .arg("verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess")
+            .arg("--nocapture")
+            .env(CHILD_SENTINEL, "1");
+        for (k, v) in poisoned_pairs {
+            child_cmd.env(k, v);
+        }
+        for (k, v) in preserved_pairs {
+            child_cmd.env(k, v);
+        }
+        let output = child_cmd
+            .output()
+            .expect("spawn poisoned-parent subprocess test");
+        assert!(
+            output.status.success(),
+            "poisoned-parent subprocess test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    // Inside the poisoned-parent child process: confirm parent actually has the poisoned env.
+    assert_eq!(
+        std::env::var("PYTEST_ADDOPTS").as_deref(),
+        Ok("--co"),
+        "expected poisoned PYTEST_ADDOPTS in parent process"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let runner = LocalCommandRunner;
+
+    // 1. Inspect child environment via `env`: every override variable is absent, while
+    //    PATH, HOME, TMPDIR, VIRTUAL_ENV, CARGO_HOME, RUSTUP_HOME, and case-distinct keys remain.
+    let env_exec = runner
+        .run(&CommandSpec {
+            command: "env".to_owned(),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 64 * 1024,
+        })
+        .unwrap();
+    assert_eq!(env_exec.exit_code, 0);
+    let env_stdout = String::from_utf8_lossy(&env_exec.stdout);
+    let child_keys: Vec<String> = env_stdout
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(k, _)| k.to_owned()))
+        .collect();
+    for (blocked_key, _) in poisoned_pairs {
+        assert!(
+            !child_keys
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(blocked_key)),
+            "poisoned override {blocked_key:?} leaked into child env:\n{env_stdout}"
+        );
+    }
+    assert!(
+        child_keys.iter().any(|k| k == "PATH"),
+        "PATH must be preserved in child env"
+    );
+    for (kept_key, kept_val) in preserved_pairs {
+        let needle = format!("{kept_key}={kept_val}");
+        assert!(
+            env_stdout.lines().any(|line| line == needle),
+            "expected preserved env line {needle:?} in child env:\n{env_stdout}"
+        );
+    }
+
+    // 2. Normal `cargo --version` still exits 0 under scrubbed child env.
+    let cargo_exec = runner
+        .run(&CommandSpec {
+            command: "cargo --version".to_owned(),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(10),
+            max_output_bytes: 8 * 1024,
+        })
+        .unwrap();
+    assert_eq!(
+        cargo_exec.exit_code,
+        0,
+        "cargo --version must succeed under scrubbed child env: {}",
+        String::from_utf8_lossy(&cargo_exec.stderr)
+    );
+
+    // 3. Independent verification under poisoned `PYTEST_ADDOPTS=--co` MUST fail closed
+    //    when the test command fails (and cannot be neutralized by inherited `PYTEST_ADDOPTS`).
+    let signer = SignerKey::generate().unwrap();
+    let probe_cmd = "if [ -n \"${PYTEST_ADDOPTS:-}\" ]; then exit 0; else exit 1; fi".to_owned();
+    let contract = VerificationContract {
+        required_commands: vec![probe_cmd],
+        require_independent_verification: true,
+        require_diff_proof: false,
+        max_command_timeout_secs: 5,
+        max_output_bytes: 4096,
+    };
+    let outcome = verify_task_commands_outcome(
+        &VerificationRequest {
+            proof_id: ProofId::new("PRF-ver-env-scrub").unwrap(),
+            task_id: TaskId::new("T001").unwrap(),
+            claim_id: ClaimId::new("CLM-0001").unwrap(),
+            verifier_id: ActorId::new("verifier:independent").unwrap(),
+            verified_at: sample_ts(),
+            cwd: dir.path().to_path_buf(),
+            contract: &contract,
+            recorded_proofs: &[],
+            signer: &signer,
+        },
+        &runner,
+    )
+    .unwrap();
+    assert!(
+        !outcome.is_passed(),
+        "poisoned PYTEST_ADDOPTS must never allow a failing command to pass verification"
+    );
+    assert!(outcome.passed_proof().is_none());
+
+    // 4. Parent process environment itself remains completely unchanged.
+    assert_eq!(
+        std::env::var("PYTEST_ADDOPTS").as_deref(),
+        Ok("--co"),
+        "LocalCommandRunner must never mutate parent process environment"
+    );
+}
