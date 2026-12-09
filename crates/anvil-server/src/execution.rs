@@ -11,13 +11,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anvil_core::{Timestamp, redact_text};
+use anvil_core::{Timestamp, contains_secret_literal, redact_text};
 use anvil_protocol::v2::{HostLogLevelV2, HostLogSourceV2};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,7 @@ use tokio::sync::{Semaphore, watch};
 
 use crate::error::{ApiError, sanitize_message};
 use crate::security::{HostLogRing, find_executable_in_path, generate_hex_token};
+use crate::settings::ensure_no_symlink_target;
 
 /// Maximum concurrently running local harness CLI subprocesses.
 pub const MAX_CONCURRENT_EXECUTIONS: usize = 2;
@@ -157,9 +158,18 @@ pub const SCRUBBED_EXECUTION_ENV_VARS: &[&str] = &[
     "IFS",
     "PROMPT_COMMAND",
     "ZDOTDIR",
+    "SHELL",
+    "COMSPEC",
     "SHELLOPTS",
     "BASHOPTS",
     "PS4",
+    "GLIBC_TUNABLES",
+    "GCONV_PATH",
+    "HOSTALIASES",
+    "LOCALDOMAIN",
+    "RES_OPTIONS",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
@@ -189,20 +199,30 @@ pub const SCRUBBED_EXECUTION_ENV_PREFIXES: &[&str] = &[
     "ANTHROPIC_",
     "OPENAI_",
     "GEMINI_",
-    "CODEX_API_",
-    "CLAUDE_API_",
-    "CLAUDE_CODE_USE_",
+    "CLAUDE_",
+    "CODEX_",
+    "AGY_",
+    "PI_",
     "CUSTOM_LLM_",
     "OPENROUTER_",
     "AZURE_",
     "AWS_",
     "GOOGLE_",
-    "AGY_LLM_GATEWAY_",
     "VERTEX_",
     "PYTEST_",
     "NEXTEST_",
     "LD_",
     "DYLD_",
+    "OPENSSL_",
+    "SSL_",
+    "CURL_",
+    "REQUESTS_",
+    "PERL",
+    "RUBY",
+    "JAVA_",
+    "_JAVA_",
+    "BASH_",
+    "ZSH_",
     "GIT_",
     "SSH_",
     "CARGO_",
@@ -219,6 +239,24 @@ pub const SCRUBBED_EXECUTION_ENV_SUFFIXES: &[&str] = &[
     "_API_BASE",
     "_SECRET_KEY",
     "_ACCESS_TOKEN",
+];
+
+/// Host-owned path, home, and runtime variables that may be inherited from the trusted parent process
+/// but must NEVER be overridden by caller-supplied `extra_env`.
+const FORBIDDEN_EXTRA_ENV_OVERRIDES: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SYSTEMROOT",
+    "WINDIR",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "USER",
+    "LOGNAME",
 ];
 
 const FORBIDDEN_MODEL_PREFIXES: &[&str] = &[
@@ -255,11 +293,39 @@ fn is_allowed_inherited_env_var(name: &str) -> bool {
     ALLOWED_INHERITED_ENV_VARS.contains(&upper.as_str())
 }
 
+fn is_valid_posix_env_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let first_ok = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_';
+    first_ok
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn is_forbidden_extra_env_var(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    is_scrubbed_execution_env_var(&upper)
+        || FORBIDDEN_EXTRA_ENV_OVERRIDES.contains(&upper.as_str())
+        || upper.starts_with("XDG_")
+}
+
+fn is_valid_extra_env_entry(key: &str, val: &str) -> bool {
+    is_valid_posix_env_key(key)
+        && !is_forbidden_extra_env_var(key)
+        && !val.chars().any(char::is_control)
+        && !contains_secret_literal(val)
+}
+
 /// Build a strict allowlisted & scrubbed child environment without mutating the parent process.
 ///
 /// Only variables in [`ALLOWED_INHERITED_ENV_VARS`] (and never matching
-/// [`is_scrubbed_execution_env_var`]) are inherited from `parent_env`. When `path_override` is
-/// supplied, `PATH` is explicitly pinned to that value.
+/// [`is_scrubbed_execution_env_var`]) are inherited from `parent_env`. Caller-supplied
+/// `extra_env` entries are filtered to strict POSIX keys (`[A-Za-z_][A-Za-z0-9_]*`) excluding all
+/// scrubbed and host-override keys, control characters, and secret literals. When `path_override`
+/// is supplied, `PATH` is explicitly pinned to that value.
 #[must_use]
 pub fn build_scrubbed_execution_env(
     parent_env: &[(OsString, OsString)],
@@ -283,7 +349,7 @@ pub fn build_scrubbed_execution_env(
     }
 
     for (key, val) in extra_env {
-        if key.eq_ignore_ascii_case("PATH") || is_scrubbed_execution_env_var(key) {
+        if !is_valid_extra_env_entry(key, val) {
             continue;
         }
         #[cfg(windows)]
@@ -390,6 +456,10 @@ impl LocalHarnessCli {
                 args.push("text".to_owned());
                 args.push("--setting-sources".to_owned());
                 args.push(String::new());
+                args.push("--no-session-persistence".to_owned());
+                args.push("--permission-mode".to_owned());
+                args.push("plan".to_owned());
+                args.push("--disable-slash-commands".to_owned());
                 if let Some(m) = validated_model {
                     args.push("--model".to_owned());
                     args.push(m);
@@ -410,16 +480,30 @@ impl LocalHarnessCli {
                 args.push("-".to_owned());
             }
             Self::Agy => {
-                args.push("chat".to_owned());
-                args.push("--no-tools".to_owned());
+                args.push("--print".to_owned());
+                args.push("--output-format".to_owned());
+                args.push("text".to_owned());
+                args.push("--mode".to_owned());
+                args.push("plan".to_owned());
+                args.push("--sandbox".to_owned());
+                args.push("--disable-slash-commands".to_owned());
                 if let Some(m) = validated_model {
                     args.push("--model".to_owned());
                     args.push(m);
+                }
+                if let Some(effort) = validated_thinking
+                    && matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh")
+                {
+                    args.push("--effort".to_owned());
+                    args.push(effort);
                 }
             }
             Self::Pi => {
                 args.push("--print".to_owned());
                 args.push("--no-session".to_owned());
+                args.push("--no-tools".to_owned());
+                args.push("--no-extensions".to_owned());
+                args.push("--no-skills".to_owned());
                 if let Some(m) = validated_model {
                     args.push("--model".to_owned());
                     args.push(m);
@@ -572,36 +656,41 @@ impl ExecutionRequest {
             });
         }
         for (key, val) in &self.extra_env {
-            let valid_key = !key.is_empty()
-                && key.len() <= 128
-                && !key.contains('\0')
-                && !key.contains('=')
-                && !key.chars().any(char::is_control);
-            if !valid_key || val.contains('\0') {
-                return Err(ExecutionError::InvalidRequest {
-                    reason: format!("invalid extra_env key '{}'", sanitize_message(key, &[])),
-                });
-            }
-            if key.eq_ignore_ascii_case("PATH") || is_scrubbed_execution_env_var(key) {
+            if !is_valid_posix_env_key(key) {
                 return Err(ExecutionError::InvalidRequest {
                     reason: format!(
-                        "extra_env must not supply scrubbed variable '{}'",
+                        "extra_env key '{}' must match [A-Za-z_][A-Za-z0-9_]* (<= 128 chars)",
+                        sanitize_message(key, &[])
+                    ),
+                });
+            }
+            if is_forbidden_extra_env_var(key) {
+                return Err(ExecutionError::InvalidRequest {
+                    reason: format!(
+                        "extra_env must not supply scrubbed or host-override variable '{}'",
+                        sanitize_message(key, &[])
+                    ),
+                });
+            }
+            if val.chars().any(char::is_control) {
+                return Err(ExecutionError::InvalidRequest {
+                    reason: format!(
+                        "extra_env value for '{}' must not contain control characters",
+                        sanitize_message(key, &[])
+                    ),
+                });
+            }
+            if contains_secret_literal(val) {
+                return Err(ExecutionError::InvalidRequest {
+                    reason: format!(
+                        "extra_env value for '{}' must not contain secret literals",
                         sanitize_message(key, &[])
                     ),
                 });
             }
         }
         if let Some(ref dir) = self.cwd {
-            let Ok(meta) = std::fs::symlink_metadata(dir) else {
-                return Err(ExecutionError::InvalidWorkingDirectory {
-                    reason: "working directory does not exist or is unreadable".to_owned(),
-                });
-            };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(ExecutionError::InvalidWorkingDirectory {
-                    reason: "working directory must be a non-symlink directory".to_owned(),
-                });
-            }
+            validate_working_directory(dir)?;
         }
 
         self.harness
@@ -822,8 +911,15 @@ impl LocalExecutionRunner {
                     "Install '{binary_name}' on PATH before dispatching local execution."
                 ),
             };
-            let mut forbidden_owned: Vec<PathBuf> = request.forbidden_paths.clone();
-            if let Some(ref cwd) = request.cwd {
+            let mut forbidden_owned: Vec<PathBuf> = request
+                .forbidden_paths
+                .iter()
+                .filter(|p| p.parent().is_some())
+                .cloned()
+                .collect();
+            if let Some(ref cwd) = request.cwd
+                && cwd.parent().is_some()
+            {
                 forbidden_owned.push(cwd.clone());
             }
             let forbidden_refs: Vec<&Path> = forbidden_owned.iter().map(PathBuf::as_path).collect();
@@ -1031,12 +1127,22 @@ fn execute_cli_blocking(
     host_logs: Arc<HostLogRing>,
 ) -> Result<ExecutionRunResult, ExecutionError> {
     let binary_name = request.harness.binary_name();
-    let mut forbidden_owned: Vec<PathBuf> = request.forbidden_paths.clone();
-    forbidden_owned.push(resolved_binary.clone());
+    let mut forbidden_owned: Vec<PathBuf> = request
+        .forbidden_paths
+        .iter()
+        .filter(|p| p.parent().is_some())
+        .cloned()
+        .collect();
+    if resolved_binary.parent().is_some() {
+        forbidden_owned.push(resolved_binary.clone());
+    }
     if let Some(ref cwd) = request.cwd {
-        forbidden_owned.push(cwd.clone());
+        if cwd.parent().is_some() {
+            forbidden_owned.push(cwd.clone());
+        }
         if let Ok(canon) = std::fs::canonicalize(cwd)
             && canon != *cwd
+            && canon.parent().is_some()
         {
             forbidden_owned.push(canon);
         }
@@ -1393,6 +1499,52 @@ fn read_bounded_pipe<R: Read>(
     (buf, truncated)
 }
 
+fn validate_working_directory(dir: &Path) -> Result<(), ExecutionError> {
+    if !dir.is_absolute() {
+        return Err(ExecutionError::InvalidWorkingDirectory {
+            reason: "working directory must be an absolute path".to_owned(),
+        });
+    }
+    if dir.to_string_lossy().chars().any(char::is_control) {
+        return Err(ExecutionError::InvalidWorkingDirectory {
+            reason: "working directory must not contain control characters".to_owned(),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if dir
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|&b| b < 0x20 || b == 0x7f)
+        {
+            return Err(ExecutionError::InvalidWorkingDirectory {
+                reason: "working directory must not contain control characters".to_owned(),
+            });
+        }
+    }
+    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ExecutionError::InvalidWorkingDirectory {
+            reason: "working directory must not contain '..' parent traversal".to_owned(),
+        });
+    }
+    ensure_no_symlink_target(dir).map_err(|_| ExecutionError::InvalidWorkingDirectory {
+        reason: "working directory or an ancestor directory must not be a symlink".to_owned(),
+    })?;
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return Err(ExecutionError::InvalidWorkingDirectory {
+            reason: "working directory does not exist or is unreadable".to_owned(),
+        });
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(ExecutionError::InvalidWorkingDirectory {
+            reason: "working directory must be a non-symlink directory".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn redact_and_cap_output(
     raw: &[u8],
     max_bytes: usize,
@@ -1402,20 +1554,21 @@ fn redact_and_cap_output(
     let mut cleaned = redact_text(&lossy);
     let mut sorted_paths: Vec<String> = forbidden_paths
         .iter()
+        .filter(|p| p.parent().is_some())
         .map(|p| p.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
+        .filter(|s| s.len() > 1)
         .collect();
     sorted_paths.sort_by_key(|s| std::cmp::Reverse(s.len()));
     for path_text in &sorted_paths {
         cleaned = cleaned.replace(path_text.as_str(), "[path]");
     }
     if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
+        && home.len() > 1
     {
         cleaned = cleaned.replace(&home, "[home]");
     }
     if let Ok(userprofile) = std::env::var("USERPROFILE")
-        && !userprofile.is_empty()
+        && userprofile.len() > 1
     {
         cleaned = cleaned.replace(&userprofile, "[home]");
     }

@@ -108,7 +108,11 @@ done
         "agy",
         r#"cat >/dev/null; printf "agy-ok:%s" "$*""#,
     );
-    write_mock_script(&bin_dir, "pi", r#"cat >/dev/null; printf "pi-ok:%s" "$*""#);
+    write_mock_script(
+        &bin_dir,
+        "pi",
+        r#"cat >/dev/null; printf "pi-ok/path:%s" "$*""#,
+    );
 
     // Pure env scrubber verification across all poisoned categories.
     let poisoned_parent = vec![
@@ -174,6 +178,63 @@ done
     assert!(is_scrubbed_execution_env_var("PYTEST_ADDOPTS"));
     assert!(is_scrubbed_execution_env_var("LD_PRELOAD"));
     assert!(is_scrubbed_execution_env_var("CUSTOM_PROVIDER_API_KEY"));
+    assert!(is_scrubbed_execution_env_var("OPENSSL_CONF"));
+    assert!(is_scrubbed_execution_env_var("GLIBC_TUNABLES"));
+    assert!(is_scrubbed_execution_env_var("CLAUDE_CONFIG_DIR"));
+    assert!(is_scrubbed_execution_env_var("CODEX_HOME"));
+    assert!(is_scrubbed_execution_env_var("AGY_HOME"));
+    assert!(is_scrubbed_execution_env_var("PI_CONFIG"));
+
+    // Defense-in-depth: `build_scrubbed_execution_env` directly drops unsafe `extra_env` entries
+    // while retaining strictly valid non-secret custom vars.
+    let mut mixed_extra = BTreeMap::new();
+    mixed_extra.insert("BASH_FUNC_foo%%".to_owned(), "() { id; }".to_owned());
+    mixed_extra.insert("HOME".to_owned(), "/tmp/hijack-home".to_owned());
+    mixed_extra.insert("XDG_CONFIG_HOME".to_owned(), "/tmp/hijack-xdg".to_owned());
+    mixed_extra.insert("OPENSSL_CONF".to_owned(), "/tmp/evil.cnf".to_owned());
+    mixed_extra.insert(
+        "GLIBC_TUNABLES".to_owned(),
+        "glibc.malloc.check=1".to_owned(),
+    );
+    mixed_extra.insert("CLAUDE_HOME".to_owned(), "/tmp/evil-claude".to_owned());
+    mixed_extra.insert("SAFE_CTRL".to_owned(), "line1\nline2".to_owned());
+    mixed_extra.insert("SAFE_SECRET".to_owned(), secret_lit.to_owned());
+    mixed_extra.insert("CUSTOM_SAFE_FLAG".to_owned(), "enabled".to_owned());
+    let scrubbed_extra = build_scrubbed_execution_env(&poisoned_parent, &mixed_extra, None);
+    let extra_map: BTreeMap<String, String> = scrubbed_extra
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        extra_map.get("HOME").map(String::as_str),
+        Some("/tmp/safe-home")
+    );
+    assert_eq!(
+        extra_map.get("XDG_CONFIG_HOME").map(String::as_str),
+        Some("/tmp/safe-xdg")
+    );
+    assert_eq!(
+        extra_map.get("CUSTOM_SAFE_FLAG").map(String::as_str),
+        Some("enabled")
+    );
+    for dropped in [
+        "BASH_FUNC_foo%%",
+        "OPENSSL_CONF",
+        "GLIBC_TUNABLES",
+        "CLAUDE_HOME",
+        "SAFE_CTRL",
+        "SAFE_SECRET",
+    ] {
+        assert!(
+            !extra_map.contains_key(dropped),
+            "build_scrubbed_execution_env must drop unsafe extra_env key {dropped}"
+        );
+    }
 
     // Boot a live AnvilServer and attach LocalExecutionRunner to its HostLogRing.
     let settings_path = tmp.path().join("settings.yaml");
@@ -239,6 +300,9 @@ done
         !argv_line.contains("HELLO_STDIN_ONLY_PROMPT_42"),
         "prompt must never be placed on CLI argv: {argv_line}"
     );
+    assert!(argv_line.contains("--no-session-persistence"));
+    assert!(argv_line.contains("--permission-mode plan"));
+    assert!(argv_line.contains("--disable-slash-commands"));
     assert!(argv_line.contains("--model claude-sonnet-4"));
     assert!(res.stdout.contains("ENV_CARGO_MANIFEST=ABSENT"));
     assert!(res.stdout.contains("ENV_ANTHROPIC=ABSENT"));
@@ -257,19 +321,23 @@ done
         "raw cwd path leaked in stderr"
     );
 
-    // 2. Verify all 3 remaining allowlisted CLIs (`codex`, `agy`, `pi`) invoke with exact args
-    // and valid `thinking` effort forwarding.
+    // 2. Verify all 3 remaining allowlisted CLIs (`codex`, `agy`, `pi`) invoke with exact
+    // read-only headless confinement flags and valid `thinking` effort forwarding.
     for (cli, thinking, expected_flag) in [
         (
             LocalHarnessCli::Codex,
             Some("high"),
             "exec --sandbox read-only -c model_reasoning_effort=\"high\" -",
         ),
-        (LocalHarnessCli::Agy, None, "chat --no-tools"),
+        (
+            LocalHarnessCli::Agy,
+            Some("high"),
+            "--print --output-format text --mode plan --sandbox --disable-slash-commands --effort high",
+        ),
         (
             LocalHarnessCli::Pi,
             Some("medium"),
-            "--print --no-session --thinking medium",
+            "--print --no-session --no-tools --no-extensions --no-skills --thinking medium",
         ),
     ] {
         let mut r = ExecutionRequest::new(cli, "ping");
@@ -284,6 +352,21 @@ done
             out.stdout
         );
     }
+
+    // 2a. Verify filesystem root `cwd = "/"` does not rewrite every `/` to `[path]`.
+    let mut root_req = ExecutionRequest::new(LocalHarnessCli::Pi, "ping");
+    root_req.cwd = Some(PathBuf::from("/"));
+    root_req.path_override = Some(test_path.clone());
+    root_req.timeout = Duration::from_secs(5);
+    let root_out = runner
+        .run(root_req, shutdown_rx.clone())
+        .await
+        .expect("root cwd run");
+    assert!(
+        root_out.stdout.contains("pi-ok/path:") && !root_out.stdout.contains("[path]"),
+        "cwd=/ must not rewrite slashes into [path]: {:?}",
+        root_out.stdout
+    );
 
     // 2b. Verify `probe_harness_capabilities` reports empty vs populated PATH accurately.
     let empty_caps = probe_harness_capabilities(Some(OsStr::new("")));
@@ -626,8 +709,38 @@ async fn execution_tdd_rejects_disallowed_binaries_shell_metachars_bad_args_and_
         assert!(matches!(err, ExecutionError::InvalidRequest { .. }));
     }
 
-    // 3. Scrubbed env vars (including PATH smuggling) in extra_env fail closed without spawning.
-    for bad_key in ["OPENAI_API_KEY", "PATH", "LD_PRELOAD", "HTTP_PROXY"] {
+    // 3. Invalid POSIX keys, hijack/scrubbed env vars, control chars, and secret literals in
+    // `extra_env` all fail closed without spawning.
+    for bad_key in [
+        "BASH_FUNC_foo%%",
+        "1INVALID_START",
+        "BAD-DASH",
+        "BAD=EQ",
+        "OPENAI_API_KEY",
+        "PATH",
+        "PATHEXT",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "LD_PRELOAD",
+        "HTTP_PROXY",
+        "OPENSSL_CONF",
+        "GLIBC_TUNABLES",
+        "GCONV_PATH",
+        "HOSTALIASES",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "PERL5LIB",
+        "RUBYLIB",
+        "SHELL",
+        "COMSPEC",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "AGY_HOME",
+        "PI_CODING_AGENT_DIR",
+    ] {
         let mut bad_env_req = ExecutionRequest::new(LocalHarnessCli::Codex, "hello");
         bad_env_req.path_override = Some(armed_path.clone());
         bad_env_req
@@ -636,14 +749,51 @@ async fn execution_tdd_rejects_disallowed_binaries_shell_metachars_bad_args_and_
         let err = runner
             .run(bad_env_req, rx.clone())
             .await
-            .expect_err("scrubbed extra_env must fail closed");
+            .expect_err("unsafe extra_env key must fail closed");
         assert!(
             matches!(err, ExecutionError::InvalidRequest { .. }),
             "expected InvalidRequest for extra_env {bad_key:?}, got {err:?}"
         );
     }
+    for bad_val in [
+        "line1\nEVIL=1",
+        "has\rcarriage",
+        "sk-ant-api03-secretvalue1234567890abcdef1234",
+    ] {
+        let mut bad_val_req = ExecutionRequest::new(LocalHarnessCli::Codex, "hello");
+        bad_val_req.path_override = Some(armed_path.clone());
+        bad_val_req
+            .extra_env
+            .insert("SAFE_CUSTOM_VAR".to_owned(), bad_val.to_owned());
+        let err = runner
+            .run(bad_val_req, rx.clone())
+            .await
+            .expect_err("unsafe extra_env value must fail closed");
+        assert!(
+            matches!(err, ExecutionError::InvalidRequest { .. }),
+            "expected InvalidRequest for extra_env val {bad_val:?}, got {err:?}"
+        );
+    }
 
-    // 4. Symlinked working directory fails closed without spawning.
+    // 4. Relative cwd, `..` traversal, control-char cwd, symlinked leaf cwd, and symlinked
+    // ancestor cwd (`.../symlink_out/nested`) ALL fail closed without spawning.
+    for bad_cwd in [
+        PathBuf::from("relative/subdir"),
+        work_dir.join("..").join("work"),
+        PathBuf::from("/tmp/bad\ndir"),
+    ] {
+        let mut bad_cwd_req = ExecutionRequest::new(LocalHarnessCli::Pi, "hello");
+        bad_cwd_req.cwd = Some(bad_cwd.clone());
+        bad_cwd_req.path_override = Some(armed_path.clone());
+        let err = runner
+            .run(bad_cwd_req, rx.clone())
+            .await
+            .expect_err("unsafe cwd must fail closed");
+        assert!(
+            matches!(err, ExecutionError::InvalidWorkingDirectory { .. }),
+            "expected InvalidWorkingDirectory for {bad_cwd:?}, got {err:?}"
+        );
+    }
     #[cfg(unix)]
     {
         let sym_work = tmp.path().join("sym-work");
@@ -655,6 +805,25 @@ async fn execution_tdd_rejects_disallowed_binaries_shell_metachars_bad_args_and_
             .run(sym_req, rx.clone())
             .await
             .expect_err("symlinked cwd must fail closed");
+        assert!(matches!(
+            err,
+            ExecutionError::InvalidWorkingDirectory { .. }
+        ));
+
+        // Symlinked ancestor directory (`.../symlink_out/nested`) must ALSO fail closed!
+        let outside_dir = tmp.path().join("outside-target");
+        let nested_dir = outside_dir.join("nested");
+        std::fs::create_dir_all(&nested_dir).expect("mkdir outside nested");
+        let sym_ancestor = work_dir.join("symlink_out");
+        std::os::unix::fs::symlink(&outside_dir, &sym_ancestor).expect("symlink ancestor");
+        let escaped_subdir = sym_ancestor.join("nested");
+        let mut anc_req = ExecutionRequest::new(LocalHarnessCli::Pi, "hello");
+        anc_req.cwd = Some(escaped_subdir);
+        anc_req.path_override = Some(armed_path.clone());
+        let err = runner
+            .run(anc_req, rx.clone())
+            .await
+            .expect_err("symlinked ancestor cwd must fail closed");
         assert!(matches!(
             err,
             ExecutionError::InvalidWorkingDirectory { .. }
