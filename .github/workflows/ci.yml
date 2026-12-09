@@ -37,7 +37,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Enforce dependency and feature policies
         shell: bash
@@ -62,12 +62,12 @@ jobs:
             exit 1
           fi
 
-          # 3. Core offline anvil-cli binary must remain free of HTTP/OAuth stacks (A006).
+          # 3. Core offline anvil-cli binary must remain free of HTTP/OAuth/sync/LLM stacks (A004/A006).
           tree_cli="$(cargo tree --locked -p anvil-cli --prefix none --format '{p}')"
           crates_cli="$(printf '%s\n' "$tree_cli" | awk '{print $1}' | sort -u)"
-          if printf '%s\n' "$crates_cli" | grep -Eq '^(reqwest|oauth2)$'; then
-            echo "ERROR: forbidden network/OAuth crate detected in anvil-cli dependency tree:" >&2
-            printf '%s\n' "$crates_cli" | grep -E '^(reqwest|oauth2)$' >&2
+          if printf '%s\n' "$crates_cli" | grep -Eq '^(reqwest|oauth2|anvil-sync|anvil-llm)$'; then
+            echo "ERROR: forbidden network/OAuth/sync/LLM crate detected in anvil-cli dependency tree:" >&2
+            printf '%s\n' "$crates_cli" | grep -E '^(reqwest|oauth2|anvil-sync|anvil-llm)$' >&2
             exit 1
           fi
 
@@ -81,6 +81,7 @@ jobs:
 
           pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
           cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          cli_cargo = tomllib.loads(pathlib.Path("crates/anvil-cli/Cargo.toml").read_text(encoding="utf-8"))
 
           build_sys = pyproject["build-system"]
           assert build_sys["build-backend"] == "maturin", build_sys
@@ -99,11 +100,102 @@ jobs:
           assert maturin["locked"] is True, maturin
           assert maturin["strip"] is True, maturin
           assert pathlib.Path(maturin["manifest-path"]).is_file(), maturin["manifest-path"]
-          print(f"Verified pyproject.toml maturin bin metadata (version={ws_version})")
+
+          bins = cli_cargo.get("bin", [])
+          assert len(bins) == 1 and bins[0]["name"] == "anvil-rs", bins
+          print(f"Verified pyproject.toml maturin bin metadata (version={ws_version}, bin=anvil-rs)")
           PY
 
-      - name: Run workspace tests
-        run: cargo test --workspace
+      - name: Run workspace tests (debug)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked -- \
+            --skip cli_tdd_batched_plan_score_review_tasks_1000_tasks_under_1000ms_and_replay_identical \
+            --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
+            --skip server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
+            --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
+
+      - name: Verify release SLOs (<10ms cold start, <20ms MCP p95, <50ms 1k snapshot, <1s 1k plan)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p anvil-cli -p anvil-server \
+            --test cli_tdd --test mcp_cli_tdd --test serve_cli_tdd \
+            --test server_tdd --test snapshot_perf_tdd -- \
+            --exact --test-threads=1 \
+            cli_tdd_v02_parity_describe_cold_start_and_all_eight_capabilities_end_to_end \
+            cli_tdd_batched_plan_score_review_tasks_1000_tasks_under_1000ms_and_replay_identical \
+            mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
+            serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path \
+            server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
+            thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
+
+  web-workbench:
+    name: Web Workbench (Typecheck, Build, Vitest & Playwright E2E)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: web-workbench
+
+      - name: Install frontend dependencies
+        run: npm --prefix apps/web ci
+
+      - name: Verify codegen, typecheck, build, and committed dist parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix apps/web run generate:check
+          npm --prefix apps/web run typecheck
+          npm --prefix apps/web run build
+          git diff --exit-code apps/web/dist
+          if [ -n "$(git status --porcelain -- apps/web/dist)" ]; then
+            echo "ERROR: untracked or dirty files detected under apps/web/dist:" >&2
+            git status --porcelain -- apps/web/dist >&2
+            exit 1
+          fi
+
+      - name: Run frontend Vitest and codegen script tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix apps/web test -- --run
+          npm --prefix apps/web run test:scripts
+
+      - name: Build anvil-rs binary with embedded web assets
+        run: cargo build --locked -p anvil-cli
+
+      - name: Install Playwright Chromium
+        run: npx --prefix apps/web playwright install --with-deps chromium
+
+      - name: Run Playwright E2E journeys (J01-J12)
+        run: npx --prefix apps/web playwright test
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-test-results
+          path: apps/web/test-results
+          if-no-files-found: ignore
+          retention-days: 7
 
   audit:
     name: Security Audit

@@ -11,6 +11,7 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -60,6 +61,16 @@ function parseArgs(argv) {
       });
     } else if (arg === "--metadata-file") {
       opts.metadataFile = argv[++i] ?? null;
+    } else if (arg === "--metadata-file-env") {
+      const envName = argv[++i];
+      if (!envName || !/^[A-Z0-9_]+$/i.test(envName)) {
+        throw new Error(`Invalid --metadata-file-env name: ${String(envName)}`);
+      }
+      const envVal = process.env[envName]?.trim();
+      if (!envVal) {
+        throw new Error(`Environment variable ${envName} is unset or empty for --metadata-file-env`);
+      }
+      opts.metadataFile = envVal;
     } else if (arg === "--bin") {
       opts.bin = argv[++i] ?? null;
     } else {
@@ -589,6 +600,149 @@ Implement ${taskTitle.toLowerCase()}.
   runAnvilJson(anvilBin, ["review", "tasks", "--ready"], { cwd: repoDir, env });
 }
 
+function ensureSafeMetadataParent(parentDir) {
+  const resolvedParent = path.resolve(parentDir);
+  const tmpRaw = path.resolve(os.tmpdir());
+  const tmpReal = fs.realpathSync(tmpRaw);
+  let basePrefix = null;
+  let rel = null;
+  if (resolvedParent === tmpRaw || resolvedParent.startsWith(`${tmpRaw}${path.sep}`)) {
+    basePrefix = tmpReal;
+    rel = path.relative(tmpRaw, resolvedParent);
+  } else if (resolvedParent === tmpReal || resolvedParent.startsWith(`${tmpReal}${path.sep}`)) {
+    basePrefix = tmpReal;
+    rel = path.relative(tmpReal, resolvedParent);
+  }
+
+  if (basePrefix !== null && rel !== null) {
+    let current = basePrefix;
+    const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+    for (const segment of segments) {
+      current = path.join(current, segment);
+      try {
+        const st = fs.lstatSync(current);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error(
+            `Refusing to traverse symlinked or non-directory metadata ancestor: ${current}`,
+          );
+        }
+      } catch (err) {
+        if (err && err.code === "ENOENT") {
+          fs.mkdirSync(current, { mode: 0o700 });
+          fs.chmodSync(current, 0o700);
+        } else {
+          throw err;
+        }
+      }
+    }
+    return current;
+  }
+
+  try {
+    const st = fs.lstatSync(resolvedParent);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(
+        `Refusing to write metadata into symlinked or non-directory parent: ${resolvedParent}`,
+      );
+    }
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      fs.mkdirSync(resolvedParent, { recursive: true, mode: 0o700 });
+      const created = fs.lstatSync(resolvedParent);
+      if (created.isSymbolicLink() || !created.isDirectory()) {
+        throw new Error(`Refusing to write metadata into symlinked parent: ${resolvedParent}`);
+      }
+    } else {
+      throw err;
+    }
+  }
+  return resolvedParent;
+}
+
+function assertMetadataTargetNotSymlink(targetPath) {
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(
+        `Refusing to overwrite symlink or non-regular metadata file: ${targetPath}`,
+      );
+    }
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") {
+      throw err;
+    }
+  }
+}
+
+function writeMetadataFileSafely(metadataFile, content) {
+  const resolvedTarget = path.resolve(metadataFile);
+  const safeParent = ensureSafeMetadataParent(path.dirname(resolvedTarget));
+  const safeTarget = path.join(safeParent, path.basename(resolvedTarget));
+  assertMetadataTargetNotSymlink(safeTarget);
+
+  const tmpName = `.meta-${process.pid}-${crypto.randomBytes(8).toString("hex")}.tmp`;
+  const tmpPath = path.join(safeParent, tmpName);
+  const openFlags =
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    fs.constants.O_WRONLY |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, openFlags, 0o600);
+    fs.writeFileSync(fd, content, "utf8");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+
+    assertMetadataTargetNotSymlink(safeTarget);
+    fs.renameSync(tmpPath, safeTarget);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error on failure path.
+      }
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp unlink error on failure path.
+    }
+    throw err;
+  }
+}
+
+function cleanupMetadataFileSafely(metadataFile) {
+  try {
+    const resolvedTarget = path.resolve(metadataFile);
+    const parentDir = path.dirname(resolvedTarget);
+    const parentStat = fs.lstatSync(parentDir);
+    if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+      return;
+    }
+    try {
+      const targetStat = fs.lstatSync(resolvedTarget);
+      if (!targetStat.isSymbolicLink() && targetStat.isFile()) {
+        fs.unlinkSync(resolvedTarget);
+      }
+    } catch {
+      // Ignore already-removed metadata file.
+    }
+    if (path.basename(parentDir).startsWith("anvil-rs-e2e-meta-")) {
+      try {
+        fs.rmdirSync(parentDir);
+      } catch {
+        // Ignore if directory is non-empty or already removed.
+      }
+    }
+  } catch {
+    // Ignore cleanup errors.
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const anvilBin = resolveAnvilBinary(opts.bin);
@@ -635,11 +789,7 @@ async function main() {
     }
 
     if (opts.metadataFile) {
-      try {
-        fs.rmSync(opts.metadataFile, { force: true });
-      } catch {
-        // Ignore.
-      }
+      cleanupMetadataFileSafely(opts.metadataFile);
     }
     try {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -833,8 +983,7 @@ async function main() {
     };
 
     if (opts.metadataFile) {
-      fs.mkdirSync(path.dirname(opts.metadataFile), { recursive: true });
-      fs.writeFileSync(opts.metadataFile, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+      writeMetadataFileSafely(opts.metadataFile, `${JSON.stringify(meta, null, 2)}\n`);
     }
 
     process.stdout.write(`ANVIL_E2E_READY ${JSON.stringify(meta)}\n`);

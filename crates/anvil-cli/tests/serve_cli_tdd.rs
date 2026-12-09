@@ -712,9 +712,14 @@ fn serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path() {
     let warm = http_get(port, &snap_path);
     let elapsed = t0.elapsed();
     assert_eq!(warm.status, 200);
+    let snapshot_budget = if cfg!(debug_assertions) {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_millis(50)
+    };
     assert!(
-        elapsed < Duration::from_millis(500),
-        "1,000-task snapshot took unexpectedly long even in debug mode: {elapsed:?}"
+        elapsed < snapshot_budget,
+        "1,000-task snapshot exceeded budget ({snapshot_budget:?}): {elapsed:?}"
     );
     let _ = server.terminate_gracefully();
 
@@ -2489,4 +2494,144 @@ fn serve_cli_tdd_t009_deploy_templates_and_web_setup_docs_hygiene_and_cli_parity
     }
     assert!(home.join(".anvil").join("serve-catalog.json").is_file());
     assert!(!home.join(".anvil").join("web").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_cli_tdd_working_directory_root_startup_embedded_ui_and_clean_sigterm_sse_drain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("root-cwd-repo");
+    fs::create_dir_all(&home).unwrap();
+    bootstrap_demo_repo(&repo, &home);
+
+    let cfg_path = home.join(".anvil").join("serve-catalog.json");
+    let (ok_enr, enr_j, _, err_enr) = run_cli(
+        Path::new("/"),
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "enroll",
+            repo.to_str().unwrap(),
+            "--label",
+            "Root CWD Demo",
+        ],
+    );
+    assert!(ok_enr, "web enroll from / failed: {enr_j} / {err_enr}");
+    let enrolled_id = enr_j["data"]["repository"]["id"]
+        .as_str()
+        .expect("enrolled id")
+        .to_owned();
+
+    // Launch `anvil-rs web` with `WorkingDirectory=/`, matching systemd and launchd templates.
+    let (server, ready, _stdout_reader) = ServerGuard::spawn(
+        Path::new("/"),
+        &home,
+        &[
+            "--json",
+            "web",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--frontier-rescan-ms",
+            "200",
+        ],
+    );
+    assert_eq!(ready["ok"], true);
+    assert_eq!(ready["event"], "ready");
+    assert_eq!(ready["data"]["host"], "127.0.0.1");
+    assert_eq!(ready["data"]["allow_writes"], false);
+    let port = u16::try_from(ready["data"]["port"].as_u64().expect("port")).unwrap();
+
+    // 1. Embedded React UI serves from `/` with strict CSP and zero external CDN links.
+    let index = http_get(port, "/");
+    assert_eq!(index.status, 200, "GET / failed: {}", index.headers);
+    let index_html = String::from_utf8_lossy(&index.body);
+    assert!(
+        index_html.contains("<!doctype html>") || index_html.contains("<!DOCTYPE html>"),
+        "GET / must serve embedded HTML shell"
+    );
+    assert!(
+        index_html.contains("id=\"root\""),
+        "GET / must serve embedded React root mount"
+    );
+    assert!(
+        index
+            .headers
+            .to_ascii_lowercase()
+            .contains("content-security-policy:"),
+        "GET / must emit strict Content-Security-Policy header: {}",
+        index.headers
+    );
+    for forbidden_cdn in [
+        "https://fonts.googleapis.com",
+        "https://cdn.",
+        "https://unpkg.com",
+    ] {
+        assert!(
+            !index_html.contains(forbidden_cdn),
+            "embedded UI must remain offline with zero external CDN URLs ({forbidden_cdn})"
+        );
+    }
+
+    // 2. Catalog endpoint exposes the enrolled repo even when started from `/`.
+    let cat = http_get(port, "/api/v2/catalog");
+    assert_eq!(
+        cat.status, 200,
+        "GET /api/v2/catalog failed: {}",
+        cat.headers
+    );
+    let cat_j: Value = serde_json::from_slice(&cat.body).unwrap();
+    let repos = cat_j["repositories"].as_array().expect("repositories");
+    assert!(
+        repos.iter().any(|r| r["id"].as_str() == Some(&enrolled_id)),
+        "enrolled repo {enrolled_id} must appear in /api/v2/catalog when started from /: {cat_j}"
+    );
+
+    // 3. Keep an active SSE `/api/v2/events` client open and prove SIGTERM drains cleanly with exit 0.
+    let mut sse_stream = TcpStream::connect(("127.0.0.1", port)).expect("connect SSE");
+    sse_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    sse_stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let sse_req = format!(
+        "GET /api/v2/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n"
+    );
+    sse_stream.write_all(sse_req.as_bytes()).unwrap();
+    let mut sse_reader = BufReader::new(sse_stream);
+    let mut status_line = String::new();
+    sse_reader.read_line(&mut status_line).unwrap();
+    assert!(
+        status_line.contains("200"),
+        "SSE handshake must return 200, got: {status_line:?}"
+    );
+    loop {
+        let mut hdr = String::new();
+        sse_reader.read_line(&mut hdr).unwrap();
+        if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+            break;
+        }
+    }
+    let (ev_name, _ev_data) = read_sse_event(&mut sse_reader);
+    assert!(
+        !ev_name.is_empty(),
+        "expected initial SSE event while streaming from WorkingDirectory=/"
+    );
+
+    // Send SIGTERM while the SSE stream is still open; server must drain cleanly and exit 0.
+    let exit_status = server.terminate_gracefully();
+    assert!(
+        exit_status.success(),
+        "anvil-rs web started from / must exit 0 cleanly on SIGTERM with active SSE client, got: {exit_status:?}"
+    );
+    drop(sse_reader);
 }

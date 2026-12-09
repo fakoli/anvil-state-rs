@@ -329,13 +329,22 @@ fn pyproject_defines_valid_maturin_bin_wheel_metadata_synced_with_workspace() {
         "[tool.maturin].strip must be true to keep native wheel binaries lean"
     );
 
-    // Confirm target crate builds the `anvil-rs` binary.
+    // Confirm target crate builds the single `anvil-rs` binary (no second web server binary).
+    assert_eq!(
+        cli_cargo_raw.matches("[[bin]]").count(),
+        1,
+        "crates/anvil-cli/Cargo.toml must declare exactly one [[bin]] entrypoint (anvil-rs)"
+    );
     let bin_section = cli_cargo
         .get("bin")
         .expect("crates/anvil-cli/Cargo.toml must define [[bin]]");
     assert_eq!(
         unquote_toml_string(bin_section.get("name").expect("[[bin]].name must be set")),
         "anvil-rs"
+    );
+    assert!(
+        !root.join("crates/anvil-web").exists(),
+        "must not split out a separate crates/anvil-web binary crate; single binary is anvil-rs"
     );
 }
 
@@ -366,7 +375,8 @@ fn ci_workflow_enforces_workspace_tests_clippy_and_dependency_policy_guards() {
         "ci.yml must trigger on pull_request"
     );
 
-    // Verify zero job-level permission escalation and zero expression injection in run blocks.
+    // Verify zero job-level permission escalation, persist-credentials: false on every checkout,
+    // and zero expression injection in run blocks.
     let jobs = doc
         .get("jobs")
         .and_then(Value::as_object)
@@ -376,9 +386,27 @@ fn ci_workflow_enforces_workspace_tests_clippy_and_dependency_policy_guards() {
             job_val.get("permissions").is_none(),
             "ci.yml job {job_name} must not escalate beyond top-level contents: read"
         );
+        if let Some(steps) = job_val.get("steps").and_then(Value::as_array) {
+            for step in steps {
+                if step
+                    .get("uses")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| u.starts_with("actions/checkout@"))
+                {
+                    assert_eq!(
+                        step.get("with")
+                            .and_then(|w| w.get("persist-credentials"))
+                            .and_then(Value::as_bool),
+                        Some(false),
+                        "ci.yml job {job_name} checkout must set persist-credentials: false"
+                    );
+                }
+            }
+        }
     }
 
     let runs = collect_all_run_scripts(&doc);
+    let uses = collect_all_uses(&doc);
     assert!(
         !runs.is_empty(),
         "ci.yml must execute shell verification steps"
@@ -390,27 +418,42 @@ fn ci_workflow_enforces_workspace_tests_clippy_and_dependency_policy_guards() {
         );
     }
 
-    let combined: String = runs
+    let check_runs: String = runs
         .iter()
+        .filter(|(j, _, _)| j == "check")
         .map(|(_, _, s)| s.as_str())
         .collect::<Vec<_>>()
         .join("\n");
 
+    // Rust `check` job must stay 100% Node-free (no setup-node, npm, npx, or playwright).
     assert!(
-        combined.contains("cargo fmt --all -- --check"),
-        "ci.yml must run cargo fmt --all -- --check"
+        !uses
+            .iter()
+            .any(|(j, u)| j == "check" && u.starts_with("actions/setup-node@")),
+        "ci.yml `check` job must remain 100% Node-free (no actions/setup-node)"
+    );
+    for forbidden_node_cmd in ["npm ", "npx ", "playwright"] {
+        assert!(
+            !check_runs.contains(forbidden_node_cmd),
+            "ci.yml `check` job must remain 100% Node-free (found {forbidden_node_cmd:?})"
+        );
+    }
+
+    assert!(
+        check_runs.contains("cargo fmt --all -- --check"),
+        "ci.yml `check` job must run cargo fmt --all -- --check"
     );
     assert!(
-        combined.contains("cargo clippy --workspace --all-targets -- -D warnings"),
-        "ci.yml must run cargo clippy --workspace --all-targets -- -D warnings"
+        check_runs.contains("cargo clippy --locked --workspace --all-targets -- -D warnings"),
+        "ci.yml `check` job must run cargo clippy --locked --workspace --all-targets -- -D warnings"
     );
     assert!(
-        combined.contains("cargo test --workspace"),
-        "ci.yml must run cargo test --workspace"
+        check_runs.contains("cargo test --workspace"),
+        "ci.yml `check` job must run cargo test --workspace"
     );
     assert!(
-        combined.contains("preserve_order") && combined.contains("serde_json"),
-        "ci.yml must guard against serde_json/preserve_order activation"
+        check_runs.contains("preserve_order") && check_runs.contains("serde_json"),
+        "ci.yml `check` job must guard against serde_json/preserve_order activation"
     );
     for banned in [
         "serde_yaml",
@@ -422,23 +465,108 @@ fn ci_workflow_enforces_workspace_tests_clippy_and_dependency_policy_guards() {
     ] {
         let pattern_hyphen = banned.replace('_', "[-_]");
         assert!(
-            combined.contains(banned) || combined.contains(&pattern_hyphen),
-            "ci.yml must guard against banned YAML crate {banned}"
+            check_runs.contains(banned) || check_runs.contains(&pattern_hyphen),
+            "ci.yml `check` job must guard against banned YAML crate {banned}"
+        );
+    }
+    for forbidden_cli_crate in ["reqwest", "oauth2", "anvil-sync", "anvil-llm"] {
+        assert!(
+            check_runs.contains(forbidden_cli_crate) && check_runs.contains("anvil-cli"),
+            "ci.yml `check` job must verify core offline anvil-cli excludes {forbidden_cli_crate}"
         );
     }
     assert!(
-        combined.contains("reqwest")
-            && combined.contains("oauth2")
-            && combined.contains("anvil-cli"),
-        "ci.yml must verify core offline anvil-cli excludes reqwest and oauth2"
+        check_runs.contains("pyproject.toml") && check_runs.contains("tomllib"),
+        "ci.yml `check` job must validate pyproject.toml metadata and version parity"
+    );
+
+    // Every latency-sensitive test skipped during parallel debug execution must be explicitly
+    // executed under `--release --exact --test-threads=1` so zero tests are dropped in CI and
+    // production SLOs (<10ms cold start, <20ms MCP p95, <50ms 1k snapshot, <1s 1k plan) are gated.
+    let debug_test_script = runs
+        .iter()
+        .find(|(j, _, s)| j == "check" && s.contains("cargo test --workspace"))
+        .map(|(_, _, s)| s.as_str())
+        .expect("ci.yml `check` job must define a debug workspace test step");
+    let release_slo_script = runs
+        .iter()
+        .find(|(j, _, s)| j == "check" && s.contains("cargo test --locked --release"))
+        .map(|(_, _, s)| s.as_str())
+        .expect("ci.yml `check` job must define a --release SLO verification step");
+    assert!(
+        release_slo_script.contains("--test-threads=1")
+            && release_slo_script.contains(
+                "cli_tdd_v02_parity_describe_cold_start_and_all_eight_capabilities_end_to_end"
+            )
+            && release_slo_script
+                .contains("serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path"),
+        "ci.yml release SLO step must run cold-start and 1,000-task snapshot SLOs single-threaded"
+    );
+    let tokens: Vec<&str> = debug_test_script.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        if pair[0] == "--skip" {
+            let skipped_test = pair[1].trim_end_matches('\\');
+            assert!(
+                release_slo_script.contains(skipped_test),
+                "ci.yml skips {skipped_test:?} in debug tests without executing it in the --release SLO step"
+            );
+        }
+    }
+
+    // Dedicated `web-workbench` CI job: codegen check, typecheck, build, committed dist parity,
+    // Vitest, codegen script tests, `anvil-rs` build, Chromium install, and Playwright E2E.
+    let web_job = jobs
+        .get("web-workbench")
+        .expect("ci.yml must define a dedicated `web-workbench` job");
+    assert_eq!(
+        web_job.get("name").and_then(Value::as_str),
+        Some("Web Workbench (Typecheck, Build, Vitest & Playwright E2E)"),
+        "web-workbench job must expose the canonical status-check name"
     );
     assert!(
-        combined.contains("pyproject.toml") && combined.contains("tomllib"),
-        "ci.yml must validate pyproject.toml metadata and version parity"
+        uses.iter()
+            .any(|(j, u)| j == "web-workbench" && u.starts_with("actions/setup-node@")),
+        "web-workbench job must install Node.js via actions/setup-node"
     );
     assert!(
-        combined.contains("cargo audit"),
-        "ci.yml must run cargo audit advisory checks"
+        uses.iter()
+            .any(|(j, u)| j == "web-workbench" && u.starts_with("dtolnay/rust-toolchain@")),
+        "web-workbench job must install Rust to compile anvil-rs for live Playwright E2E"
+    );
+    let web_runs: String = runs
+        .iter()
+        .filter(|(j, _, _)| j == "web-workbench")
+        .map(|(_, _, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for required in [
+        "npm --prefix apps/web ci",
+        "npm --prefix apps/web run generate:check",
+        "npm --prefix apps/web run typecheck",
+        "npm --prefix apps/web run build",
+        "git diff --exit-code apps/web/dist",
+        "git status --porcelain -- apps/web/dist",
+        "npm --prefix apps/web test -- --run",
+        "npm --prefix apps/web run test:scripts",
+        "cargo build --locked -p anvil-cli",
+        "npx --prefix apps/web playwright install --with-deps chromium",
+        "npx --prefix apps/web playwright test",
+    ] {
+        assert!(
+            web_runs.contains(required),
+            "ci.yml `web-workbench` job must run {required:?}"
+        );
+    }
+
+    let audit_runs: String = runs
+        .iter()
+        .filter(|(j, _, _)| j == "audit")
+        .map(|(_, _, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        audit_runs.contains("cargo audit"),
+        "ci.yml `audit` job must run cargo audit advisory checks"
     );
 }
 
@@ -839,6 +967,7 @@ fn workspace_lockfile_and_packaging_files_are_public_safe_and_policy_clean() {
         "pyproject.toml",
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
+        "apps/web/playwright.config.ts",
     ] {
         let content =
             fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("missing {rel}: {e}"));
@@ -849,6 +978,13 @@ fn workspace_lockfile_and_packaging_files_are_public_safe_and_policy_clean() {
             );
         }
     }
+
+    let pw_cfg = fs::read_to_string(root.join("apps/web/playwright.config.ts"))
+        .expect("apps/web/playwright.config.ts must exist");
+    assert!(
+        pw_cfg.contains("mkdtempSync") && !pw_cfg.contains("anvil-rs-e2e-meta-${PORT}.json"),
+        "playwright.config.ts must store E2E metadata inside a private 0700 mkdtempSync directory"
+    );
 }
 
 fn run_cargo_tree(root: &Path, args: &[&str]) -> String {
