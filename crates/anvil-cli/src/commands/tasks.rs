@@ -3,7 +3,8 @@
 //! evidence gating, lossless capture `submit`, independent `verify`, delegated `N >= 3`
 //! campaign approval, and batch `apply` / `supersede` closeout.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -11,15 +12,15 @@ use anvil_core::{
     AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, AttemptClaimSnapshot,
     AttemptEvidenceSnapshot, AttemptViewInput, CapturedCommandProof, ClaimBoundProofRequirement,
     ClaimId, ClaimStatus, CommandProof, CommandRunner, CommandSpec, DelegatedReviewGateInput,
-    DiffProof, EvidenceBundle, EvidenceCategory, EvidenceGateSubmission, EvidencePreflightInput,
-    LocalCommandRunner, PacketClaimRef, PacketDependencyRef, ParsedPrd, PrdStatus, ProofId,
-    ProofKind, RequiredProofSpec, ReviewTierThresholds, ReviewerReceipt, TaskEvidenceContract,
-    TaskId, TaskPriority, TaskStatus, TaskType, Timestamp, TrustList, VerificationContract,
-    VerificationOutcome, VerificationRequest, WorkPacketInput, WorktreeKind, enforce_evidence_gate,
-    evaluate_delegated_review_receipts, is_collect_only_test_command, load_or_create_signer,
-    normalize_conflict_path, preview_evidence_gate, project_evidence_preflight, redact_text,
-    render_attempt_view, render_work_packet, sha256_hex, sign_acceptance_proof,
-    verify_task_commands_outcome,
+    DependencyGraph, DiffProof, EvidenceBundle, EvidenceCategory, EvidenceGateSubmission,
+    EvidencePreflightInput, LocalCommandRunner, PacketClaimRef, PacketDependencyRef, ParsedPrd,
+    PrdId, PrdStatus, ProofId, ProofKind, RequiredProofSpec, ReviewTierThresholds, ReviewerReceipt,
+    TaskEvidenceContract, TaskId, TaskPriority, TaskStatus, TaskType, Timestamp, TrustList,
+    VerificationContract, VerificationOutcome, VerificationRequest, WorkPacketInput, WorktreeKind,
+    detect_cycle, enforce_evidence_gate, evaluate_delegated_review_receipts,
+    is_collect_only_test_command, load_or_create_signer, normalize_conflict_path,
+    preview_evidence_gate, project_evidence_preflight, redact_text, render_attempt_view,
+    render_work_packet, sha256_hex, sign_acceptance_proof, verify_task_commands_outcome,
 };
 use anvil_git::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitError,
@@ -27,18 +28,22 @@ use anvil_git::{
     rollback_created_claim_worktree,
 };
 use anvil_store::{
-    AttestProgressInput, ClaimTaskInput, CreateTaskInput, ReadOnlyStore,
-    RecordEvidenceAttemptInput, RecordProgressInput, RenewClaimInput, RenewalOutcome, Store,
-    TaskView, TransitionTaskInput, validate_lease_window,
+    AttestProgressInput, BundleClaimView, ClaimTaskInput, ClaimView, ConflictHolderDiagnostics,
+    ConflictKind, ConflictLockView, CreateTaskInput, ReadOnlyStore, RecordEvidenceAttemptInput,
+    RecordProgressInput, RenewClaimInput, RenewalOutcome, Store, TaskView, TransitionTaskInput,
+    decode_conflict_group_lock, encode_conflict_group_lock, normalize_conflict_group_id,
+    validate_lease_window,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
+use crate::commands::CommandOutput;
 use crate::commands::prd::{NextArgs, handle_next, score_store_task, try_load_parsed_prd};
 use crate::workspace::{
-    CliError, GlobalOpts, ResolvedWorkspace, build_claim_identity, export_proof_to_state_dir,
-    is_default_prd, normalize_prd_input, prd_slug, read_bounded_json_file, resolve_actor,
-    resolve_target_prd, resolve_task_id, safe_task_filename, validate_proofs_dir_under,
+    CliError, GlobalOpts, JsonOkEnvelope, ResolvedWorkspace, build_claim_identity,
+    export_proof_to_state_dir, is_default_prd, normalize_prd_input, prd_slug,
+    read_bounded_json_file, resolve_actor, resolve_target_prd, resolve_task_id,
+    resolve_task_id_from_views, safe_task_filename, validate_proofs_dir_under,
     write_symlink_safe_file,
 };
 
@@ -188,6 +193,42 @@ pub enum TaskCommand {
         #[arg(long)]
         reason: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GraphFormatArg {
+    /// Human-readable dependency summary (default).
+    Text,
+    /// Copy-pasteable Mermaid `graph LR` flowchart diagram.
+    Mermaid,
+    /// Canonical JSON envelope (`{"ok": true, "command": "graph", "data": ...}`).
+    Json,
+}
+
+#[derive(Debug, Args)]
+pub struct GraphArgs {
+    /// Output format (`text`, `mermaid`, or `json`).
+    #[arg(short = 'f', long, value_enum, default_value_t = GraphFormatArg::Text)]
+    pub format: GraphFormatArg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ConflictsFormatArg {
+    /// Human-readable summary of active locks and planned overlaps (default).
+    Text,
+    /// Canonical JSON envelope (`{"ok": true, "command": "conflicts", "data": ...}`).
+    Json,
+}
+
+#[derive(Debug, Args)]
+pub struct ConflictsArgs {
+    /// Output format (`text` or `json`).
+    #[arg(short = 'f', long, value_enum, default_value_t = ConflictsFormatArg::Text)]
+    pub format: ConflictsFormatArg,
+
+    /// Optional task ID (bare or PRD-qualified) to inspect active and planned conflicts for one task.
+    #[arg(long)]
+    pub task: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -2272,4 +2313,921 @@ fn apply_single_task(
         "proof_path": proof_path.display().to_string(),
         "task_status": final_status,
     }))
+}
+
+const MERMAID_CLASS_DEFS: &[(&str, &str)] = &[
+    ("proposed", "fill:#eeeeee,stroke:#999999,color:#333333"),
+    ("drafted", "fill:#e7eefc,stroke:#6c8ebf,color:#1a2a4a"),
+    ("reviewed", "fill:#dae8fc,stroke:#6c8ebf,color:#1a2a4a"),
+    ("ready", "fill:#d5e8d4,stroke:#82b366,color:#1a3a1a"),
+    ("claimed", "fill:#fff2cc,stroke:#d6b656,color:#5a4a00"),
+    ("inprogress", "fill:#ffe6cc,stroke:#d79b00,color:#5a3a00"),
+    ("blocked", "fill:#f8cecc,stroke:#b85450,color:#5a0000"),
+    ("needsreview", "fill:#e1d5e7,stroke:#9673a6,color:#3a1a4a"),
+    ("accepted", "fill:#d5e8d4,stroke:#82b366,color:#1a3a1a"),
+    ("done", "fill:#b9e0a5,stroke:#4a7a2a,color:#0a2a0a"),
+    ("rejected", "fill:#f8cecc,stroke:#b85450,color:#5a0000"),
+    ("closed", "fill:#e6e6e6,stroke:#808080,color:#333333"),
+];
+
+const fn mermaid_status_class(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Proposed => "proposed",
+        TaskStatus::Drafted => "drafted",
+        TaskStatus::Reviewed => "reviewed",
+        TaskStatus::Ready => "ready",
+        TaskStatus::Claimed => "claimed",
+        TaskStatus::InProgress => "inprogress",
+        TaskStatus::Blocked => "blocked",
+        TaskStatus::NeedsReview => "needsreview",
+        TaskStatus::Accepted => "accepted",
+        TaskStatus::Done => "done",
+        TaskStatus::Rejected => "rejected",
+        TaskStatus::Closed => "closed",
+    }
+}
+
+/// Deterministic, collision-free Mermaid node ID (`t_` prefix prevents keyword collisions,
+/// and hex-encoding every non-ASCII-alphanumeric byte including `_` prevents ID collisions).
+fn mermaid_node_id(task_id: &str) -> String {
+    let mut out = String::with_capacity(task_id.len().saturating_add(2));
+    out.push_str("t_");
+    for &b in task_id.as_bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(&mut out, "_{b:02x}_");
+        }
+    }
+    out
+}
+
+fn is_bidi_override(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Escape an untrusted text segment for safe single-line embedding inside Mermaid `["..."]`.
+fn escape_mermaid_label(raw: &str) -> String {
+    let redacted = redact_text(raw);
+    let mut out = String::with_capacity(redacted.len());
+    for ch in redacted.chars() {
+        if is_bidi_override(ch) {
+            continue;
+        }
+        if ch.is_control() {
+            if matches!(ch, '\n' | '\r' | '\t') {
+                out.push(' ');
+            }
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '#' => out.push_str("&#35;"),
+            '`' => out.push_str("&#96;"),
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            '{' => out.push_str("&#123;"),
+            '}' => out.push_str("&#125;"),
+            '(' => out.push_str("&#40;"),
+            ')' => out.push_str("&#41;"),
+            ';' => out.push_str("&#59;"),
+            '|' => out.push_str("&#124;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn render_graph_mermaid(
+    tasks: &[&TaskView],
+    all_tasks_by_id: &BTreeMap<&TaskId, &TaskView>,
+) -> String {
+    let mut lines = vec!["graph LR".to_owned()];
+    if tasks.is_empty() {
+        lines.push("  %% no tasks in scope".to_owned());
+        return lines.join("\n");
+    }
+
+    let scoped_ids: BTreeSet<&TaskId> = tasks.iter().map(|t| &t.task_id).collect();
+    let mut external_deps: BTreeSet<&TaskId> = BTreeSet::new();
+    let mut edges: Vec<(&TaskId, &TaskId)> = Vec::new();
+
+    for t in tasks {
+        let mut sorted_deps: Vec<&TaskId> = t.depends_on.iter().collect();
+        sorted_deps.sort();
+        for dep in sorted_deps {
+            if !scoped_ids.contains(dep) {
+                external_deps.insert(dep);
+            }
+            edges.push((dep, &t.task_id));
+        }
+    }
+    edges.sort();
+
+    let mut classed_nodes: Vec<(&str, &'static str)> =
+        Vec::with_capacity(tasks.len().saturating_add(external_deps.len()));
+
+    for t in tasks {
+        let nid = mermaid_node_id(t.task_id.as_str());
+        let label = format!(
+            "{}<br/>{}<br/>({})",
+            escape_mermaid_label(t.task_id.as_str()),
+            escape_mermaid_label(&t.title),
+            t.status
+        );
+        lines.push(format!("  {nid}[\"{label}\"]"));
+        classed_nodes.push((t.task_id.as_str(), mermaid_status_class(t.status)));
+    }
+
+    for dep in &external_deps {
+        let nid = mermaid_node_id(dep.as_str());
+        if let Some(ext) = all_tasks_by_id.get(dep) {
+            let label = format!(
+                "{}<br/>{}<br/>({})",
+                escape_mermaid_label(ext.task_id.as_str()),
+                escape_mermaid_label(&ext.title),
+                ext.status
+            );
+            lines.push(format!("  {nid}[\"{label}\"]"));
+            classed_nodes.push((ext.task_id.as_str(), mermaid_status_class(ext.status)));
+        } else {
+            let label = format!("{}<br/>(missing)", escape_mermaid_label(dep.as_str()));
+            lines.push(format!("  {nid}[\"{label}\"]"));
+        }
+    }
+
+    for (src, dst) in edges {
+        lines.push(format!(
+            "  {} --> {}",
+            mermaid_node_id(src.as_str()),
+            mermaid_node_id(dst.as_str())
+        ));
+    }
+
+    for &(class_name, style) in MERMAID_CLASS_DEFS {
+        lines.push(format!("  classDef {class_name} {style};"));
+    }
+
+    for (raw_id, class_name) in classed_nodes {
+        lines.push(format!("  class {} {class_name};", mermaid_node_id(raw_id)));
+    }
+
+    lines.join("\n")
+}
+
+fn render_graph_text(
+    tasks: &[&TaskView],
+    edge_count: usize,
+    ready_to_claim: &[&TaskId],
+    cycle: Option<&[TaskId]>,
+) -> String {
+    if tasks.is_empty() {
+        return "No tasks in scope.\nRun `anvil-rs graph --format mermaid` for a diagram."
+            .to_owned();
+    }
+
+    let mut out = format!(
+        "Task graph: {} node(s), {} edge(s).\n",
+        tasks.len(),
+        edge_count
+    );
+
+    if let Some(loop_ids) = cycle {
+        let joined: Vec<&str> = loop_ids.iter().map(TaskId::as_str).collect();
+        let _ = writeln!(&mut out, "Cycle detected: {}", joined.join(" -> "));
+    }
+
+    let mut by_status: BTreeMap<String, usize> = BTreeMap::new();
+    for t in tasks {
+        *by_status.entry(t.status.to_string()).or_insert(0) += 1;
+    }
+    out.push_str("\nBy status:\n");
+    for (status, count) in by_status {
+        let _ = writeln!(&mut out, "  {status}: {count}");
+    }
+
+    if ready_to_claim.is_empty() {
+        out.push_str("\nReady to claim: (none)\n");
+    } else {
+        let joined: Vec<&str> = ready_to_claim.iter().map(|id| id.as_str()).collect();
+        let _ = writeln!(&mut out, "\nReady to claim: {}", joined.join(", "));
+    }
+
+    out.push_str("\nRender a diagram with `anvil-rs graph --format mermaid`.");
+    out
+}
+
+/// Strictly read-only task dependency graph (`text`, `mermaid`, or `json`) backed by `ReadOnlyStore`.
+pub fn handle_graph(
+    args: GraphArgs,
+    global: &GlobalOpts,
+    ws: &ResolvedWorkspace,
+) -> Result<CommandOutput, CliError> {
+    let prd_filter: Option<PrdId> = match global
+        .prd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(normalize_prd_input(raw)?),
+        None => None,
+    };
+
+    let ro = ReadOnlyStore::open(&ws.state_dir)?;
+    let all_tasks = ro.list_tasks()?;
+    let active_claims = ro.list_active_claims()?;
+
+    let mut all_tasks_by_id: BTreeMap<&TaskId, &TaskView> = BTreeMap::new();
+    let mut status_by_id: BTreeMap<&TaskId, TaskStatus> = BTreeMap::new();
+    for t in &all_tasks {
+        all_tasks_by_id.insert(&t.task_id, t);
+        status_by_id.insert(&t.task_id, t.status);
+    }
+    let active_claim_tasks: BTreeSet<&TaskId> = active_claims.iter().map(|c| &c.task_id).collect();
+
+    let mut tasks: Vec<&TaskView> = match prd_filter {
+        Some(ref pid) => all_tasks.iter().filter(|t| t.prd_id == *pid).collect(),
+        None => all_tasks.iter().collect(),
+    };
+    tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+
+    let mut dep_graph = DependencyGraph::default();
+    let mut edges: Vec<Value> = Vec::new();
+    for t in &tasks {
+        let mut sorted_deps: Vec<&TaskId> = t.depends_on.iter().collect();
+        sorted_deps.sort();
+        for dep in &sorted_deps {
+            edges.push(json!({
+                "task_id": t.task_id,
+                "depends_on": dep,
+                "satisfied": status_by_id.get(dep).copied() == Some(TaskStatus::Done),
+            }));
+        }
+        dep_graph
+            .edges
+            .insert(t.task_id.clone(), t.depends_on.iter().cloned().collect());
+    }
+
+    let mut nodes: Vec<Value> = Vec::with_capacity(tasks.len());
+    let mut ready_to_claim: Vec<&TaskId> = Vec::new();
+    for t in &tasks {
+        let mut sorted_deps: Vec<&TaskId> = t.depends_on.iter().collect();
+        sorted_deps.sort();
+        let unsatisfied_deps: Vec<&TaskId> = sorted_deps
+            .iter()
+            .copied()
+            .filter(|d| status_by_id.get(d).copied() != Some(TaskStatus::Done))
+            .collect();
+        let dependencies_satisfied = unsatisfied_deps.is_empty();
+        if t.status == TaskStatus::Ready
+            && !active_claim_tasks.contains(&t.task_id)
+            && dependencies_satisfied
+        {
+            ready_to_claim.push(&t.task_id);
+        }
+        nodes.push(json!({
+            "task_id": t.task_id,
+            "prd_id": t.prd_id,
+            "title": t.title,
+            "status": t.status,
+            "depends_on": sorted_deps,
+            "unsatisfied_dependencies": unsatisfied_deps,
+            "dependencies_satisfied": dependencies_satisfied,
+        }));
+    }
+
+    let cycle = detect_cycle(&dep_graph);
+    let diagram = if args.format == GraphFormatArg::Mermaid {
+        Some(render_graph_mermaid(&tasks, &all_tasks_by_id))
+    } else {
+        None
+    };
+
+    let effective_format = match args.format {
+        GraphFormatArg::Mermaid => "mermaid",
+        GraphFormatArg::Json => "json",
+        GraphFormatArg::Text if global.json => "json",
+        GraphFormatArg::Text => "text",
+    };
+
+    let data = json!({
+        "format": effective_format,
+        "prd_filter": prd_filter,
+        "node_count": nodes.len(),
+        "edge_count": edges.len(),
+        "has_cycle": cycle.is_some(),
+        "cycle": cycle,
+        "ready_to_claim": ready_to_claim,
+        "nodes": nodes,
+        "edges": edges,
+        "diagram": diagram,
+    });
+
+    if args.format == GraphFormatArg::Json && !global.json {
+        let envelope = JsonOkEnvelope {
+            ok: true,
+            command: "graph",
+            data: data.clone(),
+        };
+        let line = serde_json::to_string(&envelope)?;
+        return Ok(CommandOutput {
+            text: line,
+            data,
+            exit_code: 0,
+            silent: false,
+            raw_stdout: true,
+            raw_stderr: None,
+        });
+    }
+
+    let text = if let Some(ref mermaid) = diagram {
+        mermaid.clone()
+    } else {
+        render_graph_text(&tasks, edges.len(), &ready_to_claim, cycle.as_deref())
+    };
+    Ok(CommandOutput::ok(text, data))
+}
+
+fn normalize_task_conflict_files(raw_files: &[String]) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    for raw in raw_files {
+        let norm = normalize_conflict_path(raw).unwrap_or_else(|_| raw.trim().to_owned());
+        if !norm.is_empty() {
+            set.insert(norm);
+        }
+    }
+    set
+}
+
+fn normalize_task_conflict_groups(raw_groups: &[String]) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    for raw in raw_groups {
+        let norm = normalize_conflict_group_id(raw).unwrap_or_else(|_| raw.trim().to_owned());
+        if !norm.is_empty() {
+            set.insert(norm);
+        }
+    }
+    set
+}
+
+fn build_readonly_holder_diagnostics(
+    claim: &ClaimView,
+    tasks_by_id: &BTreeMap<&TaskId, &TaskView>,
+    bundle_claims_by_id: &BTreeMap<String, BundleClaimView>,
+    conflict_kind: ConflictKind,
+    resource: String,
+    now: Timestamp,
+) -> ConflictHolderDiagnostics {
+    let elapsed_secs = (now.as_datetime() - claim.updated_at.as_datetime())
+        .num_seconds()
+        .max(0);
+    let heartbeat_age_secs = u64::try_from(elapsed_secs).unwrap_or(0);
+    let blocking_status = tasks_by_id.get(&claim.task_id).map(|t| t.status);
+
+    let stale_reapable = if let Some(bc_id) = claim.bundle_claim_id.as_deref() {
+        claim.status == ClaimStatus::Active
+            && matches!(
+                blocking_status,
+                Some(TaskStatus::Claimed | TaskStatus::InProgress | TaskStatus::Blocked)
+            )
+            && bundle_claims_by_id.get(bc_id).is_some_and(|bc| {
+                bc.status == ClaimStatus::Active
+                    && (now >= bc.lease_expires_at || now >= bc.max_expires_at)
+            })
+    } else {
+        let task_reapable = !matches!(
+            blocking_status,
+            Some(TaskStatus::Accepted | TaskStatus::Done | TaskStatus::Closed)
+        );
+        claim.status == ClaimStatus::Active
+            && task_reapable
+            && (now >= claim.lease_expires_at || now >= claim.max_expires_at)
+    };
+
+    ConflictHolderDiagnostics {
+        conflict_kind,
+        resource,
+        claim_id: claim.claim_id.clone(),
+        generation: claim.generation,
+        actor: claim.holder.clone(),
+        harness_name: claim.harness_name.clone(),
+        session_id: claim.session_id.clone(),
+        session_tag: claim.session_tag.clone(),
+        worktree_kind: claim.worktree_kind,
+        task_id: claim.task_id.clone(),
+        prd_id: claim.prd_id.clone(),
+        reserved_paths: claim.conflict_files.clone(),
+        reserved_conflict_groups: claim.conflict_groups.clone(),
+        heartbeat_age_secs,
+        lease_expires_at: claim.lease_expires_at,
+        max_expires_at: claim.max_expires_at,
+        stale_reapable,
+    }
+}
+
+fn format_planned_overlap_task(task: &TaskView) -> Value {
+    json!({
+        "task_id": task.task_id,
+        "prd_id": task.prd_id,
+        "title": task.title,
+        "status": task.status,
+        "active_claim_id": task.active_claim_id,
+    })
+}
+
+fn format_conflict_lock_json(lock: &ConflictLockView) -> Value {
+    let (lock_kind, resource) = match decode_conflict_group_lock(&lock.file_path) {
+        Some(group) => ("conflict_group", group),
+        None => ("file", lock.file_path.as_str()),
+    };
+    json!({
+        "file_path": lock.file_path,
+        "lock_kind": lock_kind,
+        "resource": resource,
+        "claim_id": lock.claim_id,
+        "task_id": lock.task_id,
+        "prd_id": lock.prd_id,
+    })
+}
+
+fn render_conflicts_text(
+    conflict_locks: &[&ConflictLockView],
+    active_collisions: &[Value],
+    planned_file_overlaps: &[Value],
+    planned_group_overlaps: &[Value],
+    task_conflicts: Option<&Value>,
+) -> String {
+    let mut out = format!(
+        "Conflicts: {} active lock(s), {} active collision(s), {} planned file overlap(s), {} planned group overlap(s).\n",
+        conflict_locks.len(),
+        active_collisions.len(),
+        planned_file_overlaps.len(),
+        planned_group_overlaps.len(),
+    );
+
+    if !active_collisions.is_empty() {
+        out.push_str("\nActive lock collisions:\n");
+        for item in active_collisions {
+            let kind = item["kind"].as_str().unwrap_or("conflict");
+            let resource = item["resource"].as_str().unwrap_or("");
+            let blocked = item["blocked_task_id"].as_str().unwrap_or("");
+            let holder_task = item["holder"]["task_id"].as_str().unwrap_or("");
+            let holder_claim = item["holder"]["claim_id"].as_str().unwrap_or("");
+            let holder_actor = item["holder"]["actor"].as_str().unwrap_or("");
+            let _ = writeln!(
+                &mut out,
+                "  [{kind}] {resource}: {blocked} blocked by {holder_task} ({holder_claim}, actor={holder_actor})"
+            );
+        }
+    }
+
+    if !planned_file_overlaps.is_empty() {
+        out.push_str("\nPlanned overlapping files:\n");
+        for item in planned_file_overlaps {
+            let path = item["file_path"].as_str().unwrap_or("");
+            let task_ids: Vec<&str> = item["tasks"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|t| t["task_id"].as_str()).collect())
+                .unwrap_or_default();
+            let scope = if item["cross_prd"].as_bool() == Some(true) {
+                " [cross-PRD]"
+            } else {
+                ""
+            };
+            let _ = writeln!(&mut out, "  {path}{scope}: {}", task_ids.join(", "));
+        }
+    }
+
+    if !planned_group_overlaps.is_empty() {
+        out.push_str("\nPlanned overlapping conflict groups:\n");
+        for item in planned_group_overlaps {
+            let group = item["conflict_group"].as_str().unwrap_or("");
+            let task_ids: Vec<&str> = item["tasks"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|t| t["task_id"].as_str()).collect())
+                .unwrap_or_default();
+            let scope = if item["cross_prd"].as_bool() == Some(true) {
+                " [cross-PRD]"
+            } else {
+                ""
+            };
+            let _ = writeln!(&mut out, "  {group}{scope}: {}", task_ids.join(", "));
+        }
+    }
+
+    if let Some(tc) = task_conflicts {
+        let tid = tc["task_id"].as_str().unwrap_or("");
+        let active_n = tc["conflicts"].as_array().map_or(0, Vec::len);
+        let planned_f = tc["planned_file_overlaps"].as_array().map_or(0, Vec::len);
+        let planned_g = tc["planned_group_overlaps"].as_array().map_or(0, Vec::len);
+        let _ = writeln!(
+            &mut out,
+            "\nTask {tid}: {active_n} active conflict(s), {planned_f} planned file overlap(s), {planned_g} planned group overlap(s)."
+        );
+    }
+
+    out.trim_end().to_owned()
+}
+
+/// Strictly read-only cross-PRD conflict inspection (active locks, active collisions, planned
+/// overlapping `likely_files` / `conflict_groups`, and optional `--task` drilldown) backed by `ReadOnlyStore`.
+pub fn handle_conflicts(
+    args: ConflictsArgs,
+    global: &GlobalOpts,
+    ws: &ResolvedWorkspace,
+    now: Timestamp,
+) -> Result<CommandOutput, CliError> {
+    let prd_filter: Option<PrdId> = match global
+        .prd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(normalize_prd_input(raw)?),
+        None => None,
+    };
+
+    let mut ro = ReadOnlyStore::open(&ws.state_dir)?;
+    let all_tasks = ro.list_tasks()?;
+    let all_active_claims = ro.list_active_claims()?;
+    let all_locks = ro.list_conflict_locks()?;
+
+    // Only load bundle claims when an active claim is bundle-bound, keeping the common path to 3 tiny queries.
+    let bundle_claims_by_id: BTreeMap<String, BundleClaimView> = if all_active_claims
+        .iter()
+        .any(|c| c.bundle_claim_id.is_some())
+    {
+        ro.canonical_snapshot()?
+            .document
+            .bundle_claims
+            .into_iter()
+            .map(|bc| (bc.bundle_claim_id.clone(), bc))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+
+    let mut tasks_by_id: BTreeMap<&TaskId, &TaskView> = BTreeMap::new();
+    for t in &all_tasks {
+        tasks_by_id.insert(&t.task_id, t);
+    }
+    let mut claims_by_id: BTreeMap<&ClaimId, &ClaimView> = BTreeMap::new();
+    let mut claims_by_task: BTreeMap<&TaskId, &ClaimView> = BTreeMap::new();
+    for c in &all_active_claims {
+        claims_by_id.insert(&c.claim_id, c);
+        claims_by_task.insert(&c.task_id, c);
+    }
+    let mut locks_by_key: BTreeMap<&str, &ConflictLockView> = BTreeMap::new();
+    for lock in &all_locks {
+        locks_by_key.insert(lock.file_path.as_str(), lock);
+    }
+
+    // Collect open (non-terminal) tasks across ALL PRDs so cross-PRD overlaps are always visible.
+    let mut open_tasks: Vec<&TaskView> = all_tasks
+        .iter()
+        .filter(|t| !matches!(t.status, TaskStatus::Done | TaskStatus::Closed))
+        .collect();
+    open_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+
+    let mut files_to_tasks: BTreeMap<String, Vec<&TaskView>> = BTreeMap::new();
+    let mut groups_to_tasks: BTreeMap<String, Vec<&TaskView>> = BTreeMap::new();
+    let mut normalized_by_task: BTreeMap<&TaskId, (BTreeSet<String>, BTreeSet<String>)> =
+        BTreeMap::new();
+
+    for t in &open_tasks {
+        let norm_files = normalize_task_conflict_files(&t.conflict_files);
+        let norm_groups = normalize_task_conflict_groups(&t.conflict_groups);
+        for f in &norm_files {
+            files_to_tasks.entry(f.clone()).or_default().push(t);
+        }
+        for g in &norm_groups {
+            groups_to_tasks.entry(g.clone()).or_default().push(t);
+        }
+        normalized_by_task.insert(&t.task_id, (norm_files, norm_groups));
+    }
+
+    let mut relevant_lock_keys: BTreeSet<String> = BTreeSet::new();
+    let mut relevant_claim_ids: BTreeSet<ClaimId> = BTreeSet::new();
+
+    let mut active_collisions: Vec<Value> = Vec::new();
+    for t in &open_tasks {
+        if let Some(ref pid) = prd_filter
+            && t.prd_id != *pid
+        {
+            continue;
+        }
+        let Some((norm_files, norm_groups)) = normalized_by_task.get(&t.task_id) else {
+            continue;
+        };
+        for file_path in norm_files {
+            if let Some(lock) = locks_by_key.get(file_path.as_str())
+                && lock.task_id != t.task_id
+                && let Some(holder_claim) = claims_by_id.get(&lock.claim_id)
+            {
+                let holder = build_readonly_holder_diagnostics(
+                    holder_claim,
+                    &tasks_by_id,
+                    &bundle_claims_by_id,
+                    ConflictKind::FileOverlap,
+                    file_path.clone(),
+                    now,
+                );
+                relevant_lock_keys.insert(lock.file_path.clone());
+                relevant_claim_ids.insert(lock.claim_id.clone());
+                active_collisions.push(json!({
+                    "kind": "file_overlap",
+                    "resource": file_path,
+                    "blocked_task_id": t.task_id,
+                    "blocked_prd_id": t.prd_id,
+                    "blocked_task_status": t.status,
+                    "cross_prd": t.prd_id != lock.prd_id,
+                    "holder": holder,
+                }));
+            }
+        }
+        for group in norm_groups {
+            let lock_key = encode_conflict_group_lock(group);
+            if let Some(lock) = locks_by_key.get(lock_key.as_str())
+                && lock.task_id != t.task_id
+                && let Some(holder_claim) = claims_by_id.get(&lock.claim_id)
+            {
+                let holder = build_readonly_holder_diagnostics(
+                    holder_claim,
+                    &tasks_by_id,
+                    &bundle_claims_by_id,
+                    ConflictKind::ConflictGroup,
+                    group.clone(),
+                    now,
+                );
+                relevant_lock_keys.insert(lock.file_path.clone());
+                relevant_claim_ids.insert(lock.claim_id.clone());
+                active_collisions.push(json!({
+                    "kind": "conflict_group",
+                    "resource": group,
+                    "blocked_task_id": t.task_id,
+                    "blocked_prd_id": t.prd_id,
+                    "blocked_task_status": t.status,
+                    "cross_prd": t.prd_id != lock.prd_id,
+                    "holder": holder,
+                }));
+            }
+        }
+    }
+
+    let mut planned_file_overlaps: Vec<Value> = Vec::new();
+    for (file_path, overlapping) in &files_to_tasks {
+        if overlapping.len() < 2 {
+            continue;
+        }
+        if let Some(ref pid) = prd_filter
+            && !overlapping.iter().any(|t| t.prd_id == *pid)
+        {
+            continue;
+        }
+        let prd_ids: BTreeSet<&PrdId> = overlapping.iter().map(|t| &t.prd_id).collect();
+        let lock = locks_by_key.get(file_path.as_str()).copied();
+        if let Some(l) = lock {
+            relevant_lock_keys.insert(l.file_path.clone());
+            relevant_claim_ids.insert(l.claim_id.clone());
+        }
+        let task_entries: Vec<Value> = overlapping
+            .iter()
+            .map(|t| format_planned_overlap_task(t))
+            .collect();
+        planned_file_overlaps.push(json!({
+            "file_path": file_path,
+            "task_count": overlapping.len(),
+            "prd_ids": prd_ids,
+            "cross_prd": prd_ids.len() > 1,
+            "locked_by_claim_id": lock.map(|l| &l.claim_id),
+            "locked_by_task_id": lock.map(|l| &l.task_id),
+            "tasks": task_entries,
+        }));
+    }
+
+    let mut planned_group_overlaps: Vec<Value> = Vec::new();
+    for (group, overlapping) in &groups_to_tasks {
+        if overlapping.len() < 2 {
+            continue;
+        }
+        if let Some(ref pid) = prd_filter
+            && !overlapping.iter().any(|t| t.prd_id == *pid)
+        {
+            continue;
+        }
+        let prd_ids: BTreeSet<&PrdId> = overlapping.iter().map(|t| &t.prd_id).collect();
+        let lock_key = encode_conflict_group_lock(group);
+        let lock = locks_by_key.get(lock_key.as_str()).copied();
+        if let Some(l) = lock {
+            relevant_lock_keys.insert(l.file_path.clone());
+            relevant_claim_ids.insert(l.claim_id.clone());
+        }
+        let task_entries: Vec<Value> = overlapping
+            .iter()
+            .map(|t| format_planned_overlap_task(t))
+            .collect();
+        planned_group_overlaps.push(json!({
+            "conflict_group": group,
+            "task_count": overlapping.len(),
+            "prd_ids": prd_ids,
+            "cross_prd": prd_ids.len() > 1,
+            "locked_by_claim_id": lock.map(|l| &l.claim_id),
+            "locked_by_task_id": lock.map(|l| &l.task_id),
+            "tasks": task_entries,
+        }));
+    }
+
+    let filtered_locks: Vec<&ConflictLockView> = match prd_filter {
+        Some(ref pid) => all_locks
+            .iter()
+            .filter(|l| l.prd_id == *pid || relevant_lock_keys.contains(&l.file_path))
+            .collect(),
+        None => all_locks.iter().collect(),
+    };
+    let filtered_claims: Vec<&ClaimView> = match prd_filter {
+        Some(ref pid) => all_active_claims
+            .iter()
+            .filter(|c| c.prd_id == *pid || relevant_claim_ids.contains(&c.claim_id))
+            .collect(),
+        None => all_active_claims.iter().collect(),
+    };
+
+    let task_conflicts: Option<Value> = match args.task.as_deref() {
+        Some(raw_task_id) => {
+            let tid = resolve_task_id_from_views(&all_tasks, raw_task_id, global.prd.as_deref())?;
+            let target = tasks_by_id
+                .get(&tid)
+                .copied()
+                .ok_or_else(|| CliError::NotFound(format!("task '{tid}' not found")))?;
+
+            let mut holders: Vec<ConflictHolderDiagnostics> = Vec::new();
+            if let Some(active) = claims_by_task.get(&target.task_id) {
+                holders.push(build_readonly_holder_diagnostics(
+                    active,
+                    &tasks_by_id,
+                    &bundle_claims_by_id,
+                    ConflictKind::SameTask,
+                    target.task_id.to_string(),
+                    now,
+                ));
+            }
+            let target_files = normalize_task_conflict_files(&target.conflict_files);
+            for file_path in &target_files {
+                if let Some(lock) = locks_by_key.get(file_path.as_str())
+                    && let Some(holder_claim) = claims_by_id.get(&lock.claim_id)
+                {
+                    holders.push(build_readonly_holder_diagnostics(
+                        holder_claim,
+                        &tasks_by_id,
+                        &bundle_claims_by_id,
+                        ConflictKind::FileOverlap,
+                        file_path.clone(),
+                        now,
+                    ));
+                }
+            }
+            let target_groups = normalize_task_conflict_groups(&target.conflict_groups);
+            for group in &target_groups {
+                let lock_key = encode_conflict_group_lock(group);
+                if let Some(lock) = locks_by_key.get(lock_key.as_str())
+                    && let Some(holder_claim) = claims_by_id.get(&lock.claim_id)
+                {
+                    holders.push(build_readonly_holder_diagnostics(
+                        holder_claim,
+                        &tasks_by_id,
+                        &bundle_claims_by_id,
+                        ConflictKind::ConflictGroup,
+                        group.clone(),
+                        now,
+                    ));
+                }
+            }
+
+            let mut task_file_overlaps: Vec<Value> = Vec::new();
+            for file_path in &target_files {
+                if let Some(overlapping) = files_to_tasks.get(file_path)
+                    && overlapping.len() >= 2
+                    && overlapping.iter().any(|t| t.task_id == target.task_id)
+                {
+                    let prd_ids: BTreeSet<&PrdId> = overlapping.iter().map(|t| &t.prd_id).collect();
+                    let lock = locks_by_key.get(file_path.as_str()).copied();
+                    let task_entries: Vec<Value> = overlapping
+                        .iter()
+                        .map(|t| format_planned_overlap_task(t))
+                        .collect();
+                    task_file_overlaps.push(json!({
+                        "file_path": file_path,
+                        "task_count": overlapping.len(),
+                        "prd_ids": prd_ids,
+                        "cross_prd": prd_ids.len() > 1,
+                        "locked_by_claim_id": lock.map(|l| &l.claim_id),
+                        "locked_by_task_id": lock.map(|l| &l.task_id),
+                        "tasks": task_entries,
+                    }));
+                }
+            }
+
+            let mut task_group_overlaps: Vec<Value> = Vec::new();
+            for group in &target_groups {
+                if let Some(overlapping) = groups_to_tasks.get(group)
+                    && overlapping.len() >= 2
+                    && overlapping.iter().any(|t| t.task_id == target.task_id)
+                {
+                    let prd_ids: BTreeSet<&PrdId> = overlapping.iter().map(|t| &t.prd_id).collect();
+                    let lock_key = encode_conflict_group_lock(group);
+                    let lock = locks_by_key.get(lock_key.as_str()).copied();
+                    let task_entries: Vec<Value> = overlapping
+                        .iter()
+                        .map(|t| format_planned_overlap_task(t))
+                        .collect();
+                    task_group_overlaps.push(json!({
+                        "conflict_group": group,
+                        "task_count": overlapping.len(),
+                        "prd_ids": prd_ids,
+                        "cross_prd": prd_ids.len() > 1,
+                        "locked_by_claim_id": lock.map(|l| &l.claim_id),
+                        "locked_by_task_id": lock.map(|l| &l.task_id),
+                        "tasks": task_entries,
+                    }));
+                }
+            }
+
+            let has_active_conflicts = !holders.is_empty();
+            let has_planned_overlaps =
+                !task_file_overlaps.is_empty() || !task_group_overlaps.is_empty();
+            Some(json!({
+                "task_id": target.task_id,
+                "prd_id": target.prd_id,
+                "has_active_conflicts": has_active_conflicts,
+                "has_planned_overlaps": has_planned_overlaps,
+                "has_conflicts": has_active_conflicts || has_planned_overlaps,
+                "conflicts": holders,
+                "planned_file_overlaps": task_file_overlaps,
+                "planned_group_overlaps": task_group_overlaps,
+            }))
+        }
+        None => None,
+    };
+
+    let task_has_conflicts = task_conflicts
+        .as_ref()
+        .and_then(|v| v["has_conflicts"].as_bool())
+        .unwrap_or(false);
+    let has_conflicts = !active_collisions.is_empty()
+        || !planned_file_overlaps.is_empty()
+        || !planned_group_overlaps.is_empty()
+        || task_has_conflicts;
+
+    let conflict_locks_json: Vec<Value> = filtered_locks
+        .iter()
+        .map(|l| format_conflict_lock_json(l))
+        .collect();
+
+    let data = json!({
+        "prd_filter": prd_filter,
+        "has_conflicts": has_conflicts,
+        "lock_count": filtered_locks.len(),
+        "active_claim_count": filtered_claims.len(),
+        "active_collision_count": active_collisions.len(),
+        "planned_file_overlap_count": planned_file_overlaps.len(),
+        "planned_group_overlap_count": planned_group_overlaps.len(),
+        "conflict_locks": conflict_locks_json,
+        "active_claims": filtered_claims,
+        "active_collisions": active_collisions,
+        "planned_file_overlaps": planned_file_overlaps,
+        "planned_group_overlaps": planned_group_overlaps,
+        "task_conflicts": task_conflicts,
+    });
+
+    if args.format == ConflictsFormatArg::Json && !global.json {
+        let envelope = JsonOkEnvelope {
+            ok: true,
+            command: "conflicts",
+            data: data.clone(),
+        };
+        let line = serde_json::to_string(&envelope)?;
+        return Ok(CommandOutput {
+            text: line,
+            data,
+            exit_code: 0,
+            silent: false,
+            raw_stdout: true,
+            raw_stderr: None,
+        });
+    }
+
+    let text = render_conflicts_text(
+        &filtered_locks,
+        &active_collisions,
+        &planned_file_overlaps,
+        &planned_group_overlaps,
+        task_conflicts.as_ref(),
+    );
+    Ok(CommandOutput::ok(text, data))
 }

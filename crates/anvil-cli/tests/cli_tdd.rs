@@ -4916,3 +4916,1050 @@ fn cli_tdd_proof_export_and_auto_export_refuse_symlinks_and_invalid_inputs_fail_
         assert!(!outside_dir.join("new-child").exists());
     }
 }
+
+#[test]
+fn cli_tdd_graph_json_mermaid_text_cross_prd_done_resolution_and_readonly_lock_free() {
+    let temp = tempfile::tempdir().unwrap();
+    let home_dir = temp.path().join("home");
+    let repo_dir = temp.path().join("graph-repo");
+    let uninit_dir = temp.path().join("uninit-repo");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&uninit_dir).unwrap();
+
+    let home = home_dir.to_str().unwrap();
+    let repo_s = repo_dir.to_str().unwrap();
+    let uninit_s = uninit_dir.to_str().unwrap();
+
+    // 0. `describe --json` automatically advertises top-level `graph` and `conflicts`.
+    let (ok_desc, desc_json, _, err_desc) =
+        run_cli_with_env(None, &[("HOME", home)], &["describe", "--json"]);
+    assert!(ok_desc, "describe failed: {desc_json} / {err_desc}");
+    let cmds = desc_json["data"]["commands"].as_array().unwrap();
+    let graph_cmd = cmds
+        .iter()
+        .find(|c| c["path"].as_str() == Some("graph"))
+        .expect("describe must advertise top-level `graph` command");
+    assert!(
+        graph_cmd["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["long"].as_str() == Some("format")),
+        "graph command must advertise --format flag: {graph_cmd}"
+    );
+    let conflicts_cmd = cmds
+        .iter()
+        .find(|c| c["path"].as_str() == Some("conflicts"))
+        .expect("describe must advertise top-level `conflicts` command");
+    assert!(
+        conflicts_cmd["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["long"].as_str() == Some("task")),
+        "conflicts command must advertise --task flag: {conflicts_cmd}"
+    );
+
+    // 1. Uninitialized workspace fails closed without creating any files.
+    let (ok_uninit, uninit_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", uninit_s, "--json", "graph"],
+    );
+    assert!(!ok_uninit, "graph on uninitialized repo must fail closed");
+    assert_eq!(uninit_json["error"]["code"], "not_initialized");
+    assert!(
+        !uninit_dir.join(".anvil").exists(),
+        "read-only graph must not create local .anvil"
+    );
+
+    // 2. Initialize project and verify empty graph output across formats.
+    let (ok_init, init_json, _, err_init) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "init", "--name", "Graph Demo"],
+    );
+    assert!(ok_init, "init failed: {init_json} / {err_init}");
+    let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
+
+    let (ok_empty_m, _, empty_mermaid, err_em) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "graph", "--format", "mermaid"],
+    );
+    assert!(ok_empty_m, "empty mermaid graph failed: {err_em}");
+    assert!(
+        empty_mermaid.starts_with("graph LR\n"),
+        "expected valid Mermaid header on empty graph: {empty_mermaid}"
+    );
+    assert!(
+        empty_mermaid.contains("%% no tasks in scope"),
+        "expected safe Mermaid placeholder comment on empty graph: {empty_mermaid}"
+    );
+
+    // 3. Create & approve default PRD plus two named PRDs (`feature-x` and `feature_x`)
+    //    to verify cross-PRD dependencies, collision-free Mermaid node IDs, and title escaping.
+    for (prd_name, prd_title) in [
+        ("default", "Default Core"),
+        ("feature-x", "Feature X Dash"),
+        ("feature_x", "Feature X Underscore"),
+    ] {
+        let (ok, j, _, e) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd", repo_s, "--json", "--actor", "lead", "prd", "create", "--prd", prd_name,
+                "--title", prd_title,
+            ],
+        );
+        assert!(ok, "create {prd_name} failed: {j} / {e}");
+        let (ok, j, _, e) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd", repo_s, "--json", "--actor", "lead", "prd", "review", "--prd", prd_name,
+            ],
+        );
+        assert!(ok, "review {prd_name} failed: {j} / {e}");
+        let (ok, j, _, e) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd",
+                repo_s,
+                "--json",
+                "--actor",
+                "lead",
+                "prd",
+                "review",
+                "--prd",
+                prd_name,
+                "--approve",
+            ],
+        );
+        assert!(ok, "approve {prd_name} failed: {j} / {e}");
+    }
+
+    // Create default T001 (root) and T002 (depends on T001; title tests Mermaid HTML/syntax escaping).
+    for args in [
+        vec![
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "task",
+            "create",
+            "--prd",
+            "default",
+            "--id",
+            "T001",
+            "--title",
+            "Foundation schema",
+            "--acceptance-criterion",
+            "Schema compiles",
+            "--verify-cmd",
+            "echo ok",
+        ],
+        vec![
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "task",
+            "create",
+            "--prd",
+            "default",
+            "--id",
+            "T002",
+            "--title",
+            "Handle \"quotes\" <script>alert(1)</script> [brackets]; click evil",
+            "--acceptance-criterion",
+            "Escapes cleanly",
+            "--verify-cmd",
+            "echo ok",
+            "--depends-on",
+            "T001",
+        ],
+        vec![
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "task",
+            "create",
+            "--prd",
+            "feature-x",
+            "--id",
+            "feature-x:T001",
+            "--title",
+            "Cross-PRD dependent task",
+            "--acceptance-criterion",
+            "Cross-PRD dep resolves",
+            "--verify-cmd",
+            "echo ok",
+            "--depends-on",
+            "T001",
+        ],
+        vec![
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "task",
+            "create",
+            "--prd",
+            "feature-x",
+            "--id",
+            "feature-x:T002",
+            "--title",
+            "Downstream feature task",
+            "--acceptance-criterion",
+            "Waits for feature-x:T001",
+            "--verify-cmd",
+            "echo ok",
+            "--depends-on",
+            "feature-x:T001",
+        ],
+        vec![
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "task",
+            "create",
+            "--prd",
+            "feature_x",
+            "--id",
+            "feature_x:T001",
+            "--title",
+            "Distinct underscore PRD task",
+            "--acceptance-criterion",
+            "Node ID must not collide with feature-x:T001",
+            "--verify-cmd",
+            "echo ok",
+        ],
+    ] {
+        let (ok, j, _, e) = run_cli_with_env(None, &[("HOME", home)], &args);
+        assert!(ok, "task create {args:?} failed: {j} / {e}");
+    }
+
+    // Promote all tasks to `ready` (passing explicit `--prd` to disambiguate bare `T001`/`T002`).
+    for (prd_name, tid) in [
+        ("default", "T001"),
+        ("default", "T002"),
+        ("feature-x", "feature-x:T001"),
+        ("feature-x", "feature-x:T002"),
+        ("feature_x", "feature_x:T001"),
+    ] {
+        let (ok, j, _, e) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd", repo_s, "--prd", prd_name, "--json", "--actor", "lead", "task", "review",
+                tid,
+            ],
+        );
+        assert!(ok, "review {tid} failed: {j} / {e}");
+        let (ok, j, _, e) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd", repo_s, "--prd", prd_name, "--json", "--actor", "lead", "task", "ready",
+                tid,
+            ],
+        );
+        assert!(ok, "ready {tid} failed: {j} / {e}");
+    }
+
+    // 4. `anvil-rs graph --format json` (WITHOUT global `--json`!) emits valid JSON envelope directly.
+    let (ok_fmt_json, fmt_json, fmt_stdout, err_fmt) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "graph", "--format", "json"],
+    );
+    assert!(
+        ok_fmt_json,
+        "graph --format json failed: {fmt_stdout} / {err_fmt}"
+    );
+    assert_eq!(fmt_json["ok"], true);
+    assert_eq!(fmt_json["command"], "graph");
+    assert_eq!(fmt_json["data"]["node_count"], 5);
+    assert_eq!(fmt_json["data"]["edge_count"], 3);
+    assert_eq!(fmt_json["data"]["has_cycle"], false);
+    assert!(fmt_json["data"]["cycle"].is_null());
+
+    // `graph --json` and `graph --format json --json` emit identical canonical envelopes (no double-wrap!).
+    let (ok_gjson, gjson, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "graph"],
+    );
+    assert!(ok_gjson);
+    assert_eq!(gjson, fmt_json);
+    let (ok_both, both_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "graph", "--format", "json"],
+    );
+    assert!(ok_both);
+    assert_eq!(both_json, fmt_json);
+
+    // 5. `anvil-rs graph --prd feature-x --json` resolves cross-PRD dep `T001` as NOT satisfied yet.
+    let (ok_prd, prd_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--prd", "feature-x", "--json", "graph"],
+    );
+    assert!(ok_prd, "graph --prd feature-x failed: {prd_json}");
+    assert_eq!(prd_json["data"]["node_count"], 2);
+    assert_eq!(prd_json["data"]["edge_count"], 2);
+    let fx_nodes = prd_json["data"]["nodes"].as_array().unwrap();
+    let fx1 = fx_nodes
+        .iter()
+        .find(|n| n["task_id"].as_str() == Some("feature-x:T001"))
+        .unwrap();
+    assert_eq!(fx1["dependencies_satisfied"], false);
+    assert_eq!(fx1["unsatisfied_dependencies"], serde_json::json!(["T001"]));
+    assert_eq!(prd_json["data"]["ready_to_claim"], serde_json::json!([]));
+
+    // 6. `anvil-rs graph --format mermaid` emits valid escaped Mermaid with collision-free node IDs.
+    let (ok_m, _, mermaid_out, err_m) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "graph", "--format", "mermaid"],
+    );
+    assert!(ok_m, "graph --format mermaid failed: {err_m}");
+    assert!(mermaid_out.starts_with("graph LR\n"));
+    assert!(mermaid_out.contains(" --> "));
+    assert!(mermaid_out.contains("classDef ready "));
+    assert!(
+        !mermaid_out.contains("<script>"),
+        "Mermaid output MUST escape raw HTML tags: {mermaid_out}"
+    );
+    assert!(
+        mermaid_out.contains("&lt;script&gt;") && mermaid_out.contains("&quot;quotes&quot;"),
+        "expected escaped HTML/quotes in Mermaid output: {mermaid_out}"
+    );
+    assert!(
+        mermaid_out.contains("&#91;brackets&#93;&#59; click evil"),
+        "Mermaid output MUST escape brackets and semicolons in task titles: {mermaid_out}"
+    );
+    // Node IDs for `feature-x:T001` and `feature_x:T001` must be distinct (collision-free!).
+    let node_ids: Vec<&str> = mermaid_out
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            trimmed.split_once("[\"").map(|(id, _)| id)
+        })
+        .collect();
+    let unique_ids: std::collections::BTreeSet<&str> = node_ids.iter().copied().collect();
+    assert_eq!(
+        node_ids.len(),
+        unique_ids.len(),
+        "Mermaid node IDs collided: {node_ids:?}\n{mermaid_out}"
+    );
+    assert_eq!(node_ids.len(), 5);
+
+    // Scoped `--prd feature-x --format mermaid --json` includes external dependency node `T001` in diagram.
+    let (ok_pm, pm_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--prd",
+            "feature-x",
+            "--json",
+            "graph",
+            "--format",
+            "mermaid",
+        ],
+    );
+    assert!(
+        ok_pm,
+        "graph --prd --format mermaid --json failed: {pm_json}"
+    );
+    let diagram = pm_json["data"]["diagram"].as_str().unwrap();
+    assert!(diagram.starts_with("graph LR\n"));
+    assert!(
+        diagram.contains("T001") && diagram.contains("feature-x:T001") && diagram.contains(" --> "),
+        "scoped mermaid diagram must render external cross-PRD dep edge: {diagram}"
+    );
+
+    // 7. Human-readable default text format succeeds and summarizes nodes/edges/ready tasks.
+    let (ok_txt, _, txt_out, err_txt) =
+        run_cli_with_env(None, &[("HOME", home)], &["--cwd", repo_s, "graph"]);
+    assert!(ok_txt, "graph text failed: {err_txt}");
+    assert!(txt_out.contains("5 node(s)") && txt_out.contains("3 edge(s)"));
+    assert!(txt_out.contains("T001"));
+
+    // 8. Complete `T001` (`claim -> progress -> submit -> verify -> apply`) so it reaches `done`.
+    let keys_dir = temp.path().join("keys");
+    let (ok_kg, kg_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "keygen",
+            "--keys-dir",
+            keys_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_kg, "keygen failed: {kg_json}");
+    let trust_path = temp.path().join("trust.txt");
+    fs::write(
+        &trust_path,
+        format!("{}\n", kg_json["data"]["public_key"].as_str().unwrap()),
+    )
+    .unwrap();
+
+    let (ok, j, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--prd",
+            "default",
+            "--json",
+            "--actor",
+            "worker",
+            "claim",
+            "T001",
+            "--shared-tree",
+        ],
+    );
+    assert!(ok, "claim T001 failed: {j}");
+    let (ok, j, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--prd",
+            "default",
+            "--json",
+            "--actor",
+            "worker",
+            "progress",
+            "T001",
+            "--phase",
+            "impl",
+            "--summary",
+            "done",
+            "--file",
+            "src/schema.rs",
+        ],
+    );
+    assert!(ok, "progress T001 failed: {j}");
+    let (ok, j, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd", repo_s, "--prd", "default", "--json", "--actor", "worker", "submit", "T001",
+            "--cmd", "echo ok",
+        ],
+    );
+    assert!(ok, "submit T001 failed: {j}");
+    let (ok, j, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--prd",
+            "default",
+            "--json",
+            "verify",
+            "T001",
+            "--verifier",
+            "agent:verifier",
+            "--keys-dir",
+            keys_dir.to_str().unwrap(),
+            "--trust-list",
+            trust_path.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "verify T001 failed: {j}");
+    let (ok, j, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--prd",
+            "default",
+            "--json",
+            "apply",
+            "T001",
+            "--decision",
+            "approved",
+            "--reviewer",
+            "human:reviewer",
+            "--keys-dir",
+            keys_dir.to_str().unwrap(),
+            "--trust-list",
+            trust_path.to_str().unwrap(),
+            "--verifier-trust-list",
+            trust_path.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "apply T001 failed: {j}");
+
+    // 9. Cross-PRD `Done` resolution: `feature-x:T001` MUST now report `dependencies_satisfied: true`!
+    let (ok_prd2, prd2_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--prd", "feature-x", "--json", "graph"],
+    );
+    assert!(
+        ok_prd2,
+        "graph --prd feature-x after done failed: {prd2_json}"
+    );
+    let fx_nodes2 = prd2_json["data"]["nodes"].as_array().unwrap();
+    let fx1_after = fx_nodes2
+        .iter()
+        .find(|n| n["task_id"].as_str() == Some("feature-x:T001"))
+        .unwrap();
+    assert_eq!(fx1_after["dependencies_satisfied"], true);
+    assert_eq!(fx1_after["unsatisfied_dependencies"], serde_json::json!([]));
+    assert_eq!(
+        prd2_json["data"]["ready_to_claim"],
+        serde_json::json!(["feature-x:T001"])
+    );
+
+    // 10. Process-level read-only proof: hold exclusive `state.lock` while invoking `graph`.
+    let events_before = fs::read(state_dir.join("events.jsonl")).unwrap();
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(state_dir.join("state.lock"))
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    for graph_args in [
+        vec!["--cwd", repo_s, "--json", "graph"],
+        vec!["--cwd", repo_s, "graph", "--format", "json"],
+        vec!["--cwd", repo_s, "graph", "--format", "mermaid"],
+        vec!["--cwd", repo_s, "--prd", "feature-x", "--json", "graph"],
+    ] {
+        let (ok_ro, _, out_ro, err_ro) = run_cli_with_env(None, &[("HOME", home)], &graph_args);
+        assert!(
+            ok_ro,
+            "read-only graph {graph_args:?} MUST succeed while state.lock is exclusively held: {out_ro} / {err_ro}"
+        );
+    }
+    drop(lock_file);
+    assert_eq!(
+        fs::read(state_dir.join("events.jsonl")).unwrap(),
+        events_before,
+        "read-only graph must not modify events.jsonl"
+    );
+
+    // 11. Invalid `--prd` fails closed.
+    let (ok_bad_prd, bad_prd_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--prd", "../../etc", "--json", "graph"],
+    );
+    assert!(!ok_bad_prd);
+    assert_eq!(bad_prd_json["error"]["code"], "core_error");
+}
+
+#[test]
+fn cli_tdd_conflicts_active_locks_planned_cross_prd_overlaps_and_readonly_lock_free() {
+    let temp = tempfile::tempdir().unwrap();
+    let home_dir = temp.path().join("home");
+    let repo_dir = temp.path().join("conflicts-repo");
+    let uninit_dir = temp.path().join("uninit-conflicts");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&uninit_dir).unwrap();
+
+    let home = home_dir.to_str().unwrap();
+    let repo_s = repo_dir.to_str().unwrap();
+    let uninit_s = uninit_dir.to_str().unwrap();
+
+    // 0. Uninitialized directory fails closed without creating files.
+    let (ok_u, u_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", uninit_s, "--json", "conflicts"],
+    );
+    assert!(!ok_u);
+    assert_eq!(u_json["error"]["code"], "not_initialized");
+    assert!(!uninit_dir.join(".anvil").exists());
+
+    // 1. Initialize workspace, create & approve `default` and `v2` PRDs.
+    let (ok_init, init_json, _, e) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--json",
+            "init",
+            "--name",
+            "Conflicts Demo",
+        ],
+    );
+    assert!(ok_init, "init failed: {init_json} / {e}");
+    let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
+
+    for (prd_id, title) in [("default", "Default PRD"), ("v2", "V2 PRD")] {
+        let (ok, j, _, e) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd", repo_s, "--json", "--actor", "lead", "prd", "create", "--prd", prd_id,
+                "--title", title,
+            ],
+        );
+        assert!(ok, "create {prd_id} failed: {j} / {e}");
+        let (ok, j, _, e) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd", repo_s, "--json", "--actor", "lead", "prd", "review", "--prd", prd_id,
+            ],
+        );
+        assert!(ok, "review {prd_id} failed: {j} / {e}");
+        let (ok, j, _, e) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd",
+                repo_s,
+                "--json",
+                "--actor",
+                "lead",
+                "prd",
+                "review",
+                "--prd",
+                prd_id,
+                "--approve",
+            ],
+        );
+        assert!(ok, "approve {prd_id} failed: {j} / {e}");
+    }
+
+    // Create overlapping tasks across `default` and `v2` (both likely_files and conflict_groups).
+    for args in [
+        vec![
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "task",
+            "create",
+            "--prd",
+            "default",
+            "--id",
+            "T001",
+            "--title",
+            "Edit shared module in default",
+            "--acceptance-criterion",
+            "Works",
+            "--verify-cmd",
+            "echo ok",
+            "--conflict-file",
+            "src/shared.py",
+            "--conflict-file",
+            "src/default_only.py",
+            "--conflict-group",
+            "cg-auth",
+        ],
+        vec![
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "task",
+            "create",
+            "--prd",
+            "v2",
+            "--id",
+            "v2:T001",
+            "--title",
+            "Edit shared module in v2",
+            "--acceptance-criterion",
+            "Works",
+            "--verify-cmd",
+            "echo ok",
+            "--conflict-file",
+            "src/shared.py",
+            "--conflict-group",
+            "cg-auth",
+        ],
+        vec![
+            "--cwd",
+            repo_s,
+            "--json",
+            "--actor",
+            "lead",
+            "task",
+            "create",
+            "--prd",
+            "v2",
+            "--id",
+            "v2:T002",
+            "--title",
+            "Isolated v2 task",
+            "--acceptance-criterion",
+            "No overlaps",
+            "--verify-cmd",
+            "echo ok",
+            "--conflict-file",
+            "src/v2_isolated.py",
+        ],
+    ] {
+        let (ok, j, _, e) = run_cli_with_env(None, &[("HOME", home)], &args);
+        assert!(ok, "task create {args:?} failed: {j} / {e}");
+    }
+    for (prd_name, tid) in [("default", "T001"), ("v2", "v2:T001"), ("v2", "v2:T002")] {
+        let (ok, j, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd", repo_s, "--prd", prd_name, "--json", "--actor", "lead", "task", "review",
+                tid,
+            ],
+        );
+        assert!(ok, "review {tid}: {j}");
+        let (ok, j, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd", repo_s, "--prd", prd_name, "--json", "--actor", "lead", "task", "ready",
+                tid,
+            ],
+        );
+        assert!(ok, "ready {tid}: {j}");
+    }
+
+    // 2. Phase A (no active claims yet): planned cross-PRD overlaps MUST be reported!
+    let (ok_pre, pre_json, _, err_pre) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "conflicts"],
+    );
+    assert!(ok_pre, "conflicts pre-claim failed: {pre_json} / {err_pre}");
+    assert_eq!(pre_json["ok"], true);
+    assert_eq!(pre_json["command"], "conflicts");
+    assert_eq!(pre_json["data"]["has_conflicts"], true);
+    assert_eq!(pre_json["data"]["lock_count"], 0);
+    assert_eq!(pre_json["data"]["active_collision_count"], 0);
+    assert_eq!(pre_json["data"]["planned_file_overlap_count"], 1);
+    assert_eq!(pre_json["data"]["planned_group_overlap_count"], 1);
+    let file_overlap = &pre_json["data"]["planned_file_overlaps"][0];
+    assert_eq!(file_overlap["file_path"], "src/shared.py");
+    assert_eq!(file_overlap["cross_prd"], true);
+    assert_eq!(file_overlap["task_count"], 2);
+    let group_overlap = &pre_json["data"]["planned_group_overlaps"][0];
+    assert_eq!(group_overlap["conflict_group"], "cg-auth");
+    assert_eq!(group_overlap["cross_prd"], true);
+
+    // `--format json` without global `--json` emits identical envelope!
+    let (ok_fmt, fmt_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "conflicts", "--format", "json"],
+    );
+    assert!(ok_fmt);
+    assert_eq!(fmt_json, pre_json);
+
+    // `--prd v2` STILL surfaces the cross-PRD planned overlap involving `default:T001`!
+    let (ok_v2_pre, v2_pre_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--prd", "v2", "--json", "conflicts"],
+    );
+    assert!(ok_v2_pre);
+    assert_eq!(v2_pre_json["data"]["planned_file_overlap_count"], 1);
+    assert_eq!(
+        v2_pre_json["data"]["planned_file_overlaps"][0]["file_path"],
+        "src/shared.py"
+    );
+
+    // Human-readable text format mentions the planned overlap.
+    let (ok_txt, _, txt_out, err_txt) =
+        run_cli_with_env(None, &[("HOME", home)], &["--cwd", repo_s, "conflicts"]);
+    assert!(ok_txt, "conflicts text failed: {err_txt}");
+    assert!(txt_out.contains("src/shared.py") && txt_out.contains("cg-auth"));
+
+    // 3. Phase B (active claim on `T001`): BOTH active lock collisions AND planned overlaps reported!
+    let (ok_clm, clm_json, _, err_clm) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--prd",
+            "default",
+            "--json",
+            "--actor",
+            "worker-a",
+            "--session-tag",
+            "wave3",
+            "claim",
+            "T001",
+            "--shared-tree",
+            "--harness",
+            "codex",
+            "--session-id",
+            "sess-alpha",
+        ],
+    );
+    assert!(ok_clm, "claim T001 failed: {clm_json} / {err_clm}");
+    let claim_id = clm_json["data"]["claim"]["claim_id"]
+        .as_str()
+        .or_else(|| clm_json["data"]["claim_id"].as_str())
+        .unwrap_or_else(|| panic!("missing claim_id in claim output: {clm_json}"))
+        .to_owned();
+
+    let (ok_act, act_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "conflicts"],
+    );
+    assert!(ok_act, "conflicts active failed: {act_json}");
+    assert_eq!(act_json["data"]["has_conflicts"], true);
+    assert_eq!(act_json["data"]["lock_count"], 3);
+    assert_eq!(act_json["data"]["active_claim_count"], 1);
+    assert_eq!(act_json["data"]["active_collision_count"], 2);
+    assert_eq!(act_json["data"]["planned_file_overlap_count"], 1);
+    assert_eq!(act_json["data"]["planned_group_overlap_count"], 1);
+    assert_eq!(
+        act_json["data"]["planned_file_overlaps"][0]["locked_by_claim_id"],
+        claim_id
+    );
+
+    let collisions = act_json["data"]["active_collisions"].as_array().unwrap();
+    assert!(collisions.iter().any(|c| {
+        c["kind"] == "file_overlap"
+            && c["resource"] == "src/shared.py"
+            && c["blocked_task_id"] == "v2:T001"
+            && c["cross_prd"] == true
+            && c["holder"]["claim_id"] == claim_id
+            && c["holder"]["actor"] == "worker-a"
+            && c["holder"]["harness_name"] == "codex"
+            && c["holder"]["session_id"] == "sess-alpha"
+            && c["holder"]["session_tag"] == "wave3"
+            && c["holder"]["stale_reapable"] == false
+    }));
+    assert!(collisions.iter().any(|c| {
+        c["kind"] == "conflict_group"
+            && c["resource"] == "cg-auth"
+            && c["blocked_task_id"] == "v2:T001"
+            && c["cross_prd"] == true
+    }));
+
+    // `--prd v2` surfaces the active cross-PRD locks colliding with v2, NOT unrelated `src/default_only.py`.
+    let (ok_v2_act, v2_act_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--prd", "v2", "--json", "conflicts"],
+    );
+    assert!(ok_v2_act);
+    assert_eq!(v2_act_json["data"]["active_collision_count"], 2);
+    let v2_locks = v2_act_json["data"]["conflict_locks"].as_array().unwrap();
+    assert_eq!(v2_locks.len(), 2);
+    assert!(
+        v2_locks
+            .iter()
+            .all(|l| l["file_path"] != "src/default_only.py"),
+        "PRD-scoped conflicts should not include unrelated non-colliding locks: {v2_locks:?}"
+    );
+
+    // `--task v2:T001` reports both active lock holders and planned overlaps for that task.
+    let (ok_t, t_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "conflicts", "--task", "v2:T001"],
+    );
+    assert!(ok_t, "conflicts --task v2:T001 failed: {t_json}");
+    let tc = &t_json["data"]["task_conflicts"];
+    assert_eq!(tc["task_id"], "v2:T001");
+    assert_eq!(tc["has_active_conflicts"], true);
+    assert_eq!(tc["has_planned_overlaps"], true);
+    assert_eq!(tc["conflicts"].as_array().unwrap().len(), 2);
+
+    // `--prd default --task T001` reports `same_task` active conflict (matching `anvil-mcp` `check_conflicts`).
+    let (ok_t1, t1_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--prd",
+            "default",
+            "--json",
+            "conflicts",
+            "--task",
+            "T001",
+        ],
+    );
+    assert!(ok_t1, "conflicts --task T001 failed: {t1_json}");
+    assert!(
+        t1_json["data"]["task_conflicts"]["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["conflict_kind"] == "same_task")
+    );
+
+    // 4. Phase C: Process-level read-only proof — hold exclusive `state.lock` while invoking `conflicts`.
+    let events_before = fs::read(state_dir.join("events.jsonl")).unwrap();
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(state_dir.join("state.lock"))
+        .unwrap();
+    lock_file.lock().unwrap();
+    for args in [
+        vec!["--cwd", repo_s, "--json", "conflicts"],
+        vec!["--cwd", repo_s, "conflicts", "--format", "json"],
+        vec!["--cwd", repo_s, "--json", "conflicts", "--task", "v2:T001"],
+    ] {
+        let (ok_ro, _, out_ro, err_ro) = run_cli_with_env(None, &[("HOME", home)], &args);
+        assert!(
+            ok_ro,
+            "read-only conflicts {args:?} MUST succeed while state.lock is held: {out_ro} / {err_ro}"
+        );
+    }
+    drop(lock_file);
+    assert_eq!(
+        fs::read(state_dir.join("events.jsonl")).unwrap(),
+        events_before
+    );
+
+    // 5. Phase D: Releasing & closing `T001` clears both active locks and planned overlaps.
+    let (ok_rel, rel_j, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd", repo_s, "--json", "--actor", "worker-a", "release", &claim_id,
+        ],
+    );
+    assert!(ok_rel, "release failed: {rel_j}");
+    let (ok_cls, cls_j, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            repo_s,
+            "--prd",
+            "default",
+            "--json",
+            "--actor",
+            "lead",
+            "task",
+            "close",
+            "T001",
+            "--reason",
+            "superseded",
+        ],
+    );
+    assert!(ok_cls, "close T001 failed: {cls_j}");
+
+    let (ok_after, after_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--json", "conflicts"],
+    );
+    assert!(ok_after);
+    assert_eq!(after_json["data"]["has_conflicts"], false);
+    assert_eq!(after_json["data"]["lock_count"], 0);
+    assert_eq!(after_json["data"]["active_collision_count"], 0);
+    assert_eq!(after_json["data"]["planned_file_overlap_count"], 0);
+    assert_eq!(after_json["data"]["planned_group_overlap_count"], 0);
+
+    // 6. Phase E: Ambiguous bare `--task` across two named PRDs fails closed; `--prd` disambiguates.
+    let amb_repo = temp.path().join("amb-repo");
+    fs::create_dir_all(&amb_repo).unwrap();
+    let amb_s = amb_repo.to_str().unwrap();
+    let (ok, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", amb_s, "--json", "init", "--name", "Amb Demo"],
+    );
+    assert!(ok);
+    for p in ["alpha", "beta"] {
+        let (ok, _, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd", amb_s, "--json", "--actor", "lead", "prd", "create", "--prd", p,
+                "--title", p,
+            ],
+        );
+        assert!(ok);
+        let (ok, _, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd",
+                amb_s,
+                "--json",
+                "--actor",
+                "lead",
+                "task",
+                "create",
+                "--prd",
+                p,
+                "--id",
+                &format!("{p}:T001"),
+                "--title",
+                p,
+            ],
+        );
+        assert!(ok);
+    }
+    let (ok_amb, amb_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", amb_s, "--json", "conflicts", "--task", "T001"],
+    );
+    assert!(
+        !ok_amb,
+        "ambiguous bare --task must fail closed: {amb_json}"
+    );
+    assert_eq!(amb_json["error"]["code"], "ambiguous_task_id");
+
+    let (ok_disamb, disamb_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &[
+            "--cwd",
+            amb_s,
+            "--prd",
+            "alpha",
+            "--json",
+            "conflicts",
+            "--task",
+            "T001",
+        ],
+    );
+    assert!(
+        ok_disamb,
+        "disambiguated --prd --task failed: {disamb_json}"
+    );
+    assert_eq!(
+        disamb_json["data"]["task_conflicts"]["task_id"],
+        "alpha:T001"
+    );
+}
