@@ -27,10 +27,11 @@ use crate::commands::prd::{
     handle_review, handle_score,
 };
 use crate::commands::tasks::{
-    ApplyArgs, ClaimArgs, ListArgs, PacketArgs, PreflightArgs, ProgressArgs, ReapArgs, ReleaseArgs,
-    RenewArgs, ShowArgs, SubmitArgs, TaskArgs, VerifyArgs, handle_apply, handle_claim,
-    handle_evidence_preflight, handle_list, handle_packet, handle_progress, handle_reap,
-    handle_release, handle_renew, handle_show, handle_submit, handle_task, handle_verify,
+    ApplyArgs, ClaimArgs, ConflictsArgs, GraphArgs, ListArgs, PacketArgs, PreflightArgs,
+    ProgressArgs, ReapArgs, ReleaseArgs, RenewArgs, ShowArgs, SubmitArgs, TaskArgs, VerifyArgs,
+    handle_apply, handle_claim, handle_conflicts, handle_evidence_preflight, handle_graph,
+    handle_list, handle_packet, handle_progress, handle_reap, handle_release, handle_renew,
+    handle_show, handle_submit, handle_task, handle_verify,
 };
 use crate::describe::{DescribeArgs, handle_describe};
 use crate::doctor::{DoctorArgs, handle_doctor};
@@ -133,6 +134,10 @@ pub enum Commands {
     Show(ShowArgs),
     /// List tasks with optional `--prd`, `--status`, `--open`, and compact `--limit` bounds.
     List(ListArgs),
+    /// Strictly read-only task dependency graph (`text`, `mermaid`, or `json`) with cross-PRD `Done` resolution.
+    Graph(GraphArgs),
+    /// Strictly read-only cross-PRD conflict lock and planned file/group overlap inspection.
+    Conflicts(ConflictsArgs),
     /// Task namespace (`anvil-rs task <verb>` aliases for all task lifecycle commands).
     Task(TaskArgs),
     /// Unified coordinator execution bundles (`create`, `list`, `show`/`status`, `claim`, `renew`, `release`, `packet`, `progress`, `complete`, `review`, `finalize-review`, `checkpoint`, `reconcile`, `supersede`, `withdraw`).
@@ -301,6 +306,8 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
         Commands::Next(_) => "next",
         Commands::Show(_) => "show",
         Commands::List(_) => "list",
+        Commands::Graph(_) => "graph",
+        Commands::Conflicts(_) => "conflicts",
         Commands::Task(_) => "task",
         Commands::Bundle(_) => "bundle",
         Commands::Claim(_) => "claim",
@@ -357,6 +364,14 @@ pub fn dispatch(
         Commands::McpConfig(args) => handle_mcp_config(args, global),
         Commands::Install(args) => handle_install(args, global, now),
         Commands::Serve(args) => handle_serve(args, global),
+        Commands::Graph(args) => {
+            let ws = resolve_workspace(global, None)?;
+            handle_graph(args, global, &ws)
+        }
+        Commands::Conflicts(args) => {
+            let ws = resolve_workspace(global, None)?;
+            handle_conflicts(args, global, &ws, now)
+        }
         Commands::Init(args) => {
             let layout_override = args.layout.map(StateLayout::from);
             let ws = resolve_workspace(global, layout_override)?;
@@ -449,7 +464,9 @@ pub fn dispatch(
                 | Commands::Mcp(_)
                 | Commands::McpConfig(_)
                 | Commands::Install(_)
-                | Commands::Serve(_) => {
+                | Commands::Serve(_)
+                | Commands::Graph(_)
+                | Commands::Conflicts(_) => {
                     return Err(CliError::InvalidInput(
                         "unexpected command dispatch".to_owned(),
                     ));
