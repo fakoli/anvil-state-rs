@@ -55,7 +55,7 @@ pub use snapshot::{
     ProgressView, ProjectStatus, ReplayReport, SNAPSHOT_COVERED_TABLES, TaskView,
 };
 pub use store::{
-    AUDIT_LOG_FILENAME, AuditKind, AuditRecord, ClaimTaskInput, CreateTaskInput,
+    AUDIT_LOG_FILENAME, AuditKind, AuditRecord, BatchMutation, ClaimTaskInput, CreateTaskInput,
     EVENTS_LOG_FILENAME, ReadOnlyStore, RecordProgressInput, RenewClaimInput,
-    ReplayEquivalenceReport, STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store,
+    ReplayEquivalenceReport, STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, TransitionTaskInput,
 };

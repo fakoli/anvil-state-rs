@@ -10,6 +10,7 @@
 //! - Rejections, idempotent no-ops, and post-log projection failures are routed to sibling
 //!   `audit.jsonl` (never entering `events.jsonl` and never replayed into `state.db`).
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -21,13 +22,14 @@ use anvil_core::{
     AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, ClaimProgressRecordedData,
     ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus, CommandProof, Event,
     EventId, EventPayload, EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData,
-    PrdCreatedData, PrdId, PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectId,
-    ProjectInitializedData, TaskClaimedData, TaskCompletedData, TaskCompletionInput,
-    TaskCreatedData, TaskId, TaskReviewInput, TaskReviewedData, TaskStatus, TaskStatusChangedData,
-    Timestamp, TransitionError, TrustList, VerificationContract, VerificationRecordedData,
-    VerifiedProof, canonical_json_bytes, redact_text, validate_evidence_submission,
-    validate_prd_transition, validate_task_claim, validate_task_completion, validate_task_progress,
-    validate_task_review, validate_task_status_transition, verify_verified_proof,
+    PrdApprovalLineage, PrdCreatedData, PrdId, PrdStatus, PrdStatusChangedData,
+    ProgressAttestedData, ProjectId, ProjectInitializedData, TaskClaimedData, TaskCompletedData,
+    TaskCompletionInput, TaskCreatedData, TaskId, TaskReviewInput, TaskReviewedData, TaskStatus,
+    TaskStatusChangedData, TaskTransitionContext, Timestamp, TransitionError, TrustList,
+    VerificationContract, VerificationRecordedData, VerifiedProof, canonical_json_bytes,
+    redact_text, validate_evidence_submission, validate_prd_transition, validate_task_claim,
+    validate_task_completion, validate_task_progress, validate_task_review,
+    validate_task_status_transition, verify_verified_proof,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -120,6 +122,30 @@ pub struct CreateTaskInput {
     pub depends_on: Vec<TaskId>,
     /// Declarative verification contract.
     pub verification_contract: VerificationContract,
+}
+
+/// Input parameters for a single task status transition inside [`Store::transition_tasks_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransitionTaskInput {
+    /// Target task ID.
+    pub task_id: TaskId,
+    /// Target task status.
+    pub to: TaskStatus,
+    /// Optional rationale (required for `blocked` and `closed` transitions).
+    pub reason: Option<String>,
+}
+
+/// Validated domain mutation eligible for atomic batched execution via [`Store::append_events_batch`].
+///
+/// Security-gated operations requiring cryptographic proofs, human approval authority,
+/// or conflict-lock leases (`apply_review`, `complete_task`, `claim_task`, `transition_prd`)
+/// are intentionally excluded so storage preserves zero bypass paths (`R002`, `R003`).
+#[derive(Debug, Clone)]
+pub enum BatchMutation {
+    /// Create a new task in `drafted` state under an owning PRD.
+    CreateTask(CreateTaskInput),
+    /// Transition a task's status through the state-machine and bundle ownership guards.
+    TransitionTask(TransitionTaskInput),
 }
 
 /// Input parameters for claiming a task lease.
@@ -439,14 +465,7 @@ impl Store {
         let actor_ref = actor.clone();
         self.run_locked_mutation(&actor_ref, "task_created", &target_id, now, |lock, conn| {
             let _ = projection::load_prd(conn, &input.prd_id)?;
-            let exists: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM tasks WHERE task_id = ?1",
-                    params![input.task_id.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if exists.is_some() {
+            if task_exists_in_db(conn, &input.task_id)? {
                 return Err(StoreError::AlreadyExists {
                     kind: "Task",
                     id: input.task_id.to_string(),
@@ -469,6 +488,254 @@ impl Store {
         })
     }
 
+    /// Atomically execute a batch of validated domain mutations under a single `state.lock`
+    /// acquisition, a single head-parity check, one buffered `events.jsonl` write + `sync_all()`,
+    /// and one SQLite `BEGIN IMMEDIATE` transaction (`R003`, `A003`).
+    ///
+    /// All domain invariants, duplicate checks, bundle ownership guards, state-machine
+    /// transitions, and event-line limits are validated in memory before any byte is written
+    /// to `events.jsonl`. If any mutation in the batch fails validation, zero bytes are
+    /// appended to `events.jsonl` and zero rows are written to `state.db`.
+    ///
+    /// Returns an empty `Vec` without touching disk if `mutations` is empty.
+    pub fn append_events_batch(
+        &self,
+        mutations: Vec<BatchMutation>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
+        self.run_batch_mutations(mutations, actor, now, "events_batch")
+    }
+
+    /// Atomically create multiple tasks in `drafted` state in a single lock, fsync, and SQLite
+    /// transaction (`R003`).
+    ///
+    /// Rejects the entire batch with zero partial writes if any owning PRD is missing, any
+    /// `task_id` already exists (in `state.db` or duplicated within `inputs`), or any
+    /// conflict path/group fails normalization.
+    pub fn create_tasks_batch(
+        &self,
+        inputs: Vec<CreateTaskInput>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
+        let mutations = inputs.into_iter().map(BatchMutation::CreateTask).collect();
+        self.run_batch_mutations(mutations, actor, now, "task_created_batch")
+    }
+
+    /// Atomically apply multiple task status transitions in a single lock, fsync, and SQLite
+    /// transaction (`R003`).
+    ///
+    /// Tracks intra-batch status progression so multi-step transitions for the same task
+    /// (for example `drafted -> reviewed` followed by `reviewed -> ready`) execute atomically.
+    /// Rejects the entire batch with zero partial writes if any transition violates the state
+    /// machine, owning-PRD approval lineage, readiness contract, or bundle coordinator guard.
+    pub fn transition_tasks_batch(
+        &self,
+        transitions: Vec<TransitionTaskInput>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
+        let mutations = transitions
+            .into_iter()
+            .map(BatchMutation::TransitionTask)
+            .collect();
+        self.run_batch_mutations(mutations, actor, now, "task_status_changed_batch")
+    }
+
+    fn run_batch_mutations(
+        &self,
+        mutations: Vec<BatchMutation>,
+        actor: ActorId,
+        now: Timestamp,
+        audit_action: &'static str,
+    ) -> Result<Vec<Event>, StoreError> {
+        if mutations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(&actor_ref, audit_action, "*", now, |lock, conn| {
+            let mut prd_cache: HashMap<PrdId, (PrdView, PrdApprovalLineage)> = HashMap::new();
+            let mut task_cache: HashMap<TaskId, SimulatedBatchTask> = HashMap::new();
+            let mut policy: Option<EvidenceGatePolicy> = None;
+            let mut project_id: Option<ProjectId> = None;
+            let mut blocking_bundles_map: Option<HashMap<TaskId, Vec<(String, String)>>> = None;
+            let mut payloads = Vec::with_capacity(mutations.len());
+
+            for mutation in mutations {
+                match mutation {
+                    BatchMutation::CreateTask(input) => {
+                        if !prd_cache.contains_key(&input.prd_id) {
+                            let prd = projection::load_prd(conn, &input.prd_id)?;
+                            let lineage = prd_approval_lineage_from_view(&prd);
+                            prd_cache.insert(input.prd_id.clone(), (prd, lineage));
+                        }
+                        if task_cache.contains_key(&input.task_id)
+                            || task_exists_in_db(conn, &input.task_id)?
+                        {
+                            return Err(StoreError::AlreadyExists {
+                                kind: "Task",
+                                id: input.task_id.to_string(),
+                            });
+                        }
+
+                        let conflict_files =
+                            projection::normalize_unique_paths(&input.conflict_files)?;
+                        let conflict_groups =
+                            claims::normalize_unique_conflict_groups(&input.conflict_groups)?;
+
+                        task_cache.insert(
+                            input.task_id.clone(),
+                            SimulatedBatchTask {
+                                prd_id: input.prd_id.clone(),
+                                title: input.title.clone(),
+                                status: TaskStatus::Drafted,
+                                acceptance_criteria: input.acceptance_criteria.clone(),
+                                verification_contract: input.verification_contract.clone(),
+                                active_claim_id: None,
+                                active_claim_holder: None,
+                                created_in_batch: true,
+                            },
+                        );
+
+                        payloads.push(EventPayload::TaskCreated(TaskCreatedData {
+                            task_id: input.task_id,
+                            prd_id: input.prd_id,
+                            title: input.title,
+                            acceptance_criteria: input.acceptance_criteria,
+                            conflict_files,
+                            conflict_groups,
+                            depends_on: input.depends_on,
+                            verification_contract: input.verification_contract,
+                        }));
+                    }
+                    BatchMutation::TransitionTask(input) => {
+                        let active_policy = match policy {
+                            Some(p) => p,
+                            None => {
+                                let loaded = projection::load_policy(conn)?;
+                                policy = Some(loaded);
+                                loaded
+                            }
+                        };
+                        let active_project_id = match project_id.as_ref() {
+                            Some(pid) => pid.clone(),
+                            None => {
+                                let loaded = load_project_id(conn)?;
+                                project_id = Some(loaded.clone());
+                                loaded
+                            }
+                        };
+
+                        if !task_cache.contains_key(&input.task_id) {
+                            let task = projection::load_task(conn, &input.task_id)?;
+                            let active_claim_holder = match &task.active_claim_id {
+                                Some(cid) => Some(projection::load_claim(conn, cid)?.holder),
+                                None => None,
+                            };
+                            task_cache.insert(
+                                input.task_id.clone(),
+                                SimulatedBatchTask {
+                                    prd_id: task.prd_id,
+                                    title: task.title,
+                                    status: task.status,
+                                    acceptance_criteria: task.acceptance_criteria,
+                                    verification_contract: task.verification_contract,
+                                    active_claim_id: task.active_claim_id,
+                                    active_claim_holder,
+                                    created_in_batch: false,
+                                },
+                            );
+                        }
+
+                        let sim =
+                            task_cache
+                                .get(&input.task_id)
+                                .ok_or_else(|| StoreError::NotFound {
+                                    kind: "Task",
+                                    id: input.task_id.to_string(),
+                                })?;
+
+                        if !sim.created_in_batch {
+                            let bundles_map = match blocking_bundles_map.as_ref() {
+                                Some(map) => map,
+                                None => {
+                                    let loaded = load_all_blocking_bundles_map(conn)?;
+                                    blocking_bundles_map.insert(loaded)
+                                }
+                            };
+                            let owning_bundles = bundles_map
+                                .get(&input.task_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            verify_task_transition_bundle_guard(
+                                conn,
+                                &input.task_id,
+                                sim.status,
+                                sim.active_claim_id.as_ref(),
+                                input.to,
+                                &actor,
+                                now,
+                                owning_bundles,
+                            )?;
+                        }
+
+                        if !prd_cache.contains_key(&sim.prd_id) {
+                            let prd = projection::load_prd(conn, &sim.prd_id)?;
+                            let lineage = prd_approval_lineage_from_view(&prd);
+                            prd_cache.insert(sim.prd_id.clone(), (prd, lineage));
+                        }
+                        let prd_lineage = prd_cache
+                            .get(&sim.prd_id)
+                            .map(|(_, lineage)| lineage.clone())
+                            .ok_or_else(|| StoreError::NotFound {
+                                kind: "PRD",
+                                id: sim.prd_id.to_string(),
+                            })?;
+
+                        let ctx = TaskTransitionContext {
+                            project_id: active_project_id,
+                            task_id: input.task_id.clone(),
+                            prd_id: sim.prd_id.clone(),
+                            prd_lineage,
+                            title: sim.title.clone(),
+                            status: sim.status,
+                            acceptance_criteria: sim.acceptance_criteria.clone(),
+                            verification_contract: sim.verification_contract.clone(),
+                            active_claim_id: sim.active_claim_id.clone(),
+                            active_claim_holder: sim.active_claim_holder.clone(),
+                            unmet_dependencies: Vec::new(),
+                        };
+                        validate_task_status_transition(
+                            &ctx,
+                            input.to,
+                            input.reason.as_deref(),
+                            active_policy,
+                        )?;
+
+                        let from_status = ctx.status;
+                        if let Some(sim_mut) = task_cache.get_mut(&input.task_id) {
+                            sim_mut.status = input.to;
+                            if input.to == TaskStatus::Closed {
+                                sim_mut.active_claim_id = None;
+                                sim_mut.active_claim_holder = None;
+                            }
+                        }
+
+                        payloads.push(EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                            task_id: input.task_id,
+                            from: from_status,
+                            to: input.to,
+                            reason: input.reason,
+                        }));
+                    }
+                }
+            }
+
+            self.append_and_project_batch_locked(lock, conn, actor, now, payloads)
+        })
+    }
+
     /// Transition a task's status (enforcing readiness gate & owning-PRD approval binding).
     pub fn transition_task(
         &self,
@@ -486,62 +753,18 @@ impl Store {
             now,
             |lock, conn| {
                 let task = projection::load_task(conn, task_id)?;
-                let mut verified_bundle_block = false;
-                if let Some(ref cid) = task.active_claim_id {
-                    let claim = projection::load_claim(conn, cid)?;
-                    if let Some(bc_id) = claim.bundle_claim_id.as_deref() {
-                        let bc = projection::load_bundle_claim(conn, bc_id)?;
-                        let bundle = projection::load_bundle(conn, &bc.bundle_id)?;
-                        if actor != bundle.coordinator {
-                            return Err(StoreError::BundleInvariant {
-                                code: "bundle_coordinator_required",
-                                reason: format!(
-                                    "actor {actor} cannot transition task {task_id} owned by bundle {} (status={}, coordinator={})",
-                                    bundle.bundle_id, bundle.status, bundle.coordinator
-                                ),
-                            });
-                        }
-                        if bundle.status == "active"
-                            && to == TaskStatus::Blocked
-                            && matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress)
-                        {
-                            crate::bundles::verify_member_claim_coordinator_guard(
-                                conn, &claim, &actor, now, false,
-                            )?;
-                            verified_bundle_block = true;
-                        } else {
-                            return Err(StoreError::BundleInvariant {
-                                code: "bundle_use_bundle_lifecycle",
-                                reason: format!(
-                                    "task {task_id} has bundle-bound claim {cid} under bundle {} (status={}); use bundle lifecycle or independent review/apply instead of direct transition_task",
-                                    bundle.bundle_id, bundle.status
-                                ),
-                            });
-                        }
-                    }
-                }
-                if !verified_bundle_block {
-                    let owning_bundles =
-                        projection::list_blocking_bundles_for_task(conn, task_id, false)?;
-                    if let Some((bundle_id, bundle_status)) = owning_bundles.first() {
-                        let bundle = projection::load_bundle(conn, bundle_id)?;
-                        if actor != bundle.coordinator {
-                            return Err(StoreError::BundleInvariant {
-                                code: "bundle_coordinator_required",
-                                reason: format!(
-                                    "actor {actor} cannot transition task {task_id} owned by bundle {bundle_id} (status={bundle_status}, coordinator={})",
-                                    bundle.coordinator
-                                ),
-                            });
-                        }
-                        return Err(StoreError::BundleInvariant {
-                            code: "bundle_use_bundle_lifecycle",
-                            reason: format!(
-                                "task {task_id} is owned by bundle {bundle_id} (status={bundle_status}); withdraw, release, or supersede the bundle before directly transitioning member status"
-                            ),
-                        });
-                    }
-                }
+                let owning_bundles =
+                    projection::list_blocking_bundles_for_task(conn, task_id, false)?;
+                verify_task_transition_bundle_guard(
+                    conn,
+                    task_id,
+                    task.status,
+                    task.active_claim_id.as_ref(),
+                    to,
+                    &actor,
+                    now,
+                    &owning_bundles,
+                )?;
                 let policy = projection::load_policy(conn)?;
                 let ctx = projection::load_task_transition_context(conn, task_id)?;
                 validate_task_status_transition(&ctx, to, reason.as_deref(), policy)?;
@@ -1549,76 +1772,149 @@ impl Store {
         now: Timestamp,
         payload: EventPayload,
     ) -> Result<Event, StoreError> {
-        let (last_seq, last_event_id) = verify_db_and_log_head(&self.events_log_path(), conn)?;
-        let next_seq = last_seq
-            .checked_add(1)
-            .ok_or_else(|| StoreError::CorruptEventLog {
-                line: 0,
-                kind: EventLogCorruptionKind::SequenceGap,
-                reason: "event sequence overflow".to_owned(),
-            })?;
+        let mut events =
+            self.append_and_project_batch_locked(lock, conn, actor, now, vec![payload])?;
+        events.pop().ok_or_else(|| {
+            StoreError::Io(std::io::Error::other(
+                "single-event batch append unexpectedly returned zero events",
+            ))
+        })
+    }
 
-        let target_id = payload_target_id(&payload);
-        let event = Event::new(next_seq, last_event_id, now, actor, payload)?;
-        let mut line = canonical_json_bytes(&event)?;
-        line.push(b'\n');
-        if line.len() > MAX_EVENT_LINE_BYTES {
-            return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "encoded event line ({} bytes) exceeds maximum allowed size ({MAX_EVENT_LINE_BYTES} bytes)",
-                    line.len()
-                ),
-            )));
+    /// Append one or more hash-chained events to `events.jsonl` first in a single buffered write
+    /// and a single `fsync` (`sync_all`), then project all events atomically inside one SQLite
+    /// `BEGIN IMMEDIATE` transaction (`R003`, `A003`).
+    ///
+    /// Taking `&SidecarLockGuard` proves at compile time that `state.lock` is held.
+    pub(crate) fn append_and_project_batch_locked(
+        &self,
+        lock: &SidecarLockGuard,
+        conn: &mut Connection,
+        actor: ActorId,
+        now: Timestamp,
+        payloads: Vec<EventPayload>,
+    ) -> Result<Vec<Event>, StoreError> {
+        if payloads.is_empty() {
+            return Ok(Vec::new());
         }
 
-        // Step 1 (Log-First): append to `events.jsonl` and fsync (`sync_all`) BEFORE SQLite.
+        let (mut last_seq, mut last_event_id) =
+            verify_db_and_log_head(&self.events_log_path(), conn)?;
+
+        let mut events = Vec::with_capacity(payloads.len());
+        let mut targets = Vec::with_capacity(payloads.len());
+        let mut buffer = Vec::with_capacity(payloads.len().saturating_mul(256));
+
+        for payload in payloads {
+            let next_seq = last_seq
+                .checked_add(1)
+                .ok_or_else(|| StoreError::CorruptEventLog {
+                    line: 0,
+                    kind: EventLogCorruptionKind::SequenceGap,
+                    reason: "event sequence overflow".to_owned(),
+                })?;
+
+            if next_seq == 1 && !matches!(payload, EventPayload::ProjectInitialized(_)) {
+                return Err(StoreError::CorruptEventLog {
+                    line: 0,
+                    kind: EventLogCorruptionKind::InvalidGenesis,
+                    reason: format!(
+                        "event seq 1 must be project_initialized, got {}",
+                        payload.action_name()
+                    ),
+                });
+            }
+            if next_seq > 1 && matches!(payload, EventPayload::ProjectInitialized(_)) {
+                return Err(StoreError::CorruptEventLog {
+                    line: 0,
+                    kind: EventLogCorruptionKind::InvalidGenesis,
+                    reason: format!("duplicate project_initialized at seq {next_seq}"),
+                });
+            }
+
+            let target_id = payload_target_id(&payload);
+            let event = Event::new(next_seq, last_event_id, now, actor.clone(), payload)?;
+            let mut line = canonical_json_bytes(&event)?;
+            line.push(b'\n');
+            if line.len() > MAX_EVENT_LINE_BYTES {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "encoded event line ({} bytes) exceeds maximum allowed size ({MAX_EVENT_LINE_BYTES} bytes)",
+                        line.len()
+                    ),
+                )));
+            }
+
+            buffer.extend_from_slice(&line);
+            last_seq = event.seq;
+            last_event_id = Some(event.id.clone());
+            events.push(event);
+            targets.push(target_id);
+        }
+
+        // Step 1 (Log-First): append entire batch in one buffered write + single fsync BEFORE SQLite.
         let events_path = self.events_log_path();
         let (mut log_file, created) =
             open_regular_file(&events_path, RegularOpenMode::AppendOrCreate)?;
         let prev_len = log_file.metadata()?.len();
-        if let Err(write_err) = log_file.write_all(&line) {
-            if log_file.metadata().is_ok_and(|m| m.len() > prev_len) {
-                let _ = log_file.set_len(prev_len);
-                let _ = log_file.sync_all();
-            }
-            return Err(StoreError::Io(write_err));
-        }
-        log_file.sync_all()?;
+        write_batch_or_truncate_with(&mut log_file, prev_len, |file| {
+            file.write_all(&buffer)?;
+            file.sync_all()
+        })?;
         if created {
             sync_dir(&self.state_dir)?;
         }
 
-        // Step 2: atomically project into SQLite inside `BEGIN IMMEDIATE`.
-        let proj_res = (|| -> Result<(), StoreError> {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            projection::apply_event_to_tx(&tx, &event)?;
-            tx.commit()?;
+        // Step 2: atomically project the entire batch into SQLite inside ONE `BEGIN IMMEDIATE` tx.
+        let proj_res: Result<(), (usize, StoreError)> = (|| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| (0usize, StoreError::from(e)))?;
+            for (idx, event) in events.iter().enumerate() {
+                projection::apply_event_to_tx(&tx, event).map_err(|e| (idx, e))?;
+            }
+            tx.commit()
+                .map_err(|e| (events.len().saturating_sub(1), StoreError::from(e)))?;
             Ok(())
         })();
 
-        if let Err(proj_err) = proj_res {
-            let reason = sanitize_audit_text(&proj_err.to_string(), MAX_AUDIT_REASON_BYTES);
-            let _ = self.append_audit_locked(
-                lock,
-                &AuditRecord {
-                    timestamp: now,
-                    kind: AuditKind::WriteFailedAfterLog,
-                    actor: event.actor.clone(),
-                    action: event.payload.action_name().to_owned(),
-                    target_id: sanitize_audit_text(&target_id, MAX_AUDIT_TARGET_ID_BYTES),
-                    event_id: Some(event.id.clone()),
-                    reason: reason.clone(),
-                },
-            );
-            return Err(StoreError::ProjectionFailedAfterLog {
-                seq: event.seq,
-                event_id: event.id.to_string(),
-                reason,
-            });
+        if let Err((failed_idx, proj_err)) = proj_res {
+            let failed_event = events.get(failed_idx).or_else(|| events.first());
+            let failed_target = targets.get(failed_idx).map(String::as_str).unwrap_or("*");
+            let raw_reason = if events.len() > 1 {
+                format!(
+                    "batch event {}/{} failed projection: {proj_err}",
+                    failed_idx.saturating_add(1),
+                    events.len()
+                )
+            } else {
+                proj_err.to_string()
+            };
+            let reason = sanitize_audit_text(&raw_reason, MAX_AUDIT_REASON_BYTES);
+            if let Some(ev) = failed_event {
+                let _ = self.append_audit_locked(
+                    lock,
+                    &AuditRecord {
+                        timestamp: now,
+                        kind: AuditKind::WriteFailedAfterLog,
+                        actor: ev.actor.clone(),
+                        action: ev.payload.action_name().to_owned(),
+                        target_id: sanitize_audit_text(failed_target, MAX_AUDIT_TARGET_ID_BYTES),
+                        event_id: Some(ev.id.clone()),
+                        reason: reason.clone(),
+                    },
+                );
+                return Err(StoreError::ProjectionFailedAfterLog {
+                    seq: ev.seq,
+                    event_id: ev.id.to_string(),
+                    reason,
+                });
+            }
+            return Err(proj_err);
         }
 
-        Ok(event)
+        Ok(events)
     }
 
     /// Append a canonical JSONL record to sibling `audit.jsonl`.
@@ -2559,4 +2855,270 @@ pub(crate) fn remove_wal_sidecars(db_path: &Path) -> Result<(), StoreError> {
         }
     }
     Ok(())
+}
+
+struct SimulatedBatchTask {
+    prd_id: PrdId,
+    title: String,
+    status: TaskStatus,
+    acceptance_criteria: Vec<String>,
+    verification_contract: VerificationContract,
+    active_claim_id: Option<ClaimId>,
+    active_claim_holder: Option<ActorId>,
+    created_in_batch: bool,
+}
+
+fn task_exists_in_db(conn: &Connection, task_id: &TaskId) -> Result<bool, StoreError> {
+    let mut stmt = conn.prepare_cached("SELECT 1 FROM tasks WHERE task_id = ?1")?;
+    let exists: Option<i64> = stmt
+        .query_row(params![task_id.as_str()], |r| r.get(0))
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn load_project_id(conn: &Connection) -> Result<ProjectId, StoreError> {
+    let raw: String = conn
+        .query_row("SELECT value FROM meta WHERE key = 'project_id'", [], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound {
+            kind: "Project",
+            id: "meta.project_id".to_owned(),
+        })?;
+    Ok(ProjectId::new(raw)?)
+}
+
+fn prd_approval_lineage_from_view(prd: &PrdView) -> PrdApprovalLineage {
+    let content_event_matches = prd.content_event_id == prd.approved_content_event_id;
+    PrdApprovalLineage {
+        status: prd.status,
+        current_revision: prd.revision,
+        current_content_sha256: prd.content_sha256.clone(),
+        current_material_sha256: prd.material_sha256.clone(),
+        approved_revision: if content_event_matches {
+            prd.approved_revision
+        } else {
+            None
+        },
+        approved_content_sha256: prd.approved_content_sha256.clone(),
+        approved_material_sha256: prd.approved_material_sha256.clone(),
+    }
+}
+
+fn load_all_blocking_bundles_map(
+    conn: &Connection,
+) -> Result<HashMap<TaskId, Vec<(String, String)>>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT bm.task_id, b.bundle_id, b.status
+         FROM bundle_members bm
+         INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
+         WHERE b.status IN ('planned', 'active', 'in_review')
+         ORDER BY bm.task_id ASC, b.bundle_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut map: HashMap<TaskId, Vec<(String, String)>> = HashMap::new();
+    for row in rows {
+        let (tid_raw, bundle_id, status) = row?;
+        let tid = TaskId::new(tid_raw)?;
+        map.entry(tid).or_default().push((bundle_id, status));
+    }
+    Ok(map)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_task_transition_bundle_guard(
+    conn: &Connection,
+    task_id: &TaskId,
+    current_status: TaskStatus,
+    active_claim_id: Option<&ClaimId>,
+    to: TaskStatus,
+    actor: &ActorId,
+    now: Timestamp,
+    owning_bundles: &[(String, String)],
+) -> Result<(), StoreError> {
+    let mut verified_bundle_block = false;
+    if let Some(cid) = active_claim_id {
+        let claim = projection::load_claim(conn, cid)?;
+        if let Some(bc_id) = claim.bundle_claim_id.as_deref() {
+            let bc = projection::load_bundle_claim(conn, bc_id)?;
+            let bundle = projection::load_bundle(conn, &bc.bundle_id)?;
+            if *actor != bundle.coordinator {
+                return Err(StoreError::BundleInvariant {
+                    code: "bundle_coordinator_required",
+                    reason: format!(
+                        "actor {actor} cannot transition task {task_id} owned by bundle {} (status={}, coordinator={})",
+                        bundle.bundle_id, bundle.status, bundle.coordinator
+                    ),
+                });
+            }
+            if bundle.status == "active"
+                && to == TaskStatus::Blocked
+                && matches!(current_status, TaskStatus::Claimed | TaskStatus::InProgress)
+            {
+                crate::bundles::verify_member_claim_coordinator_guard(
+                    conn, &claim, actor, now, false,
+                )?;
+                verified_bundle_block = true;
+            } else {
+                return Err(StoreError::BundleInvariant {
+                    code: "bundle_use_bundle_lifecycle",
+                    reason: format!(
+                        "task {task_id} has bundle-bound claim {cid} under bundle {} (status={}); use bundle lifecycle or independent review/apply instead of direct transition_task",
+                        bundle.bundle_id, bundle.status
+                    ),
+                });
+            }
+        }
+    }
+    if !verified_bundle_block && let Some((bundle_id, bundle_status)) = owning_bundles.first() {
+        let bundle = projection::load_bundle(conn, bundle_id)?;
+        if *actor != bundle.coordinator {
+            return Err(StoreError::BundleInvariant {
+                code: "bundle_coordinator_required",
+                reason: format!(
+                    "actor {actor} cannot transition task {task_id} owned by bundle {bundle_id} (status={bundle_status}, coordinator={})",
+                    bundle.coordinator
+                ),
+            });
+        }
+        return Err(StoreError::BundleInvariant {
+            code: "bundle_use_bundle_lifecycle",
+            reason: format!(
+                "task {task_id} is owned by bundle {bundle_id} (status={bundle_status}); withdraw, release, or supersede the bundle before directly transitioning member status"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn write_batch_or_truncate_with<F>(
+    log_file: &mut File,
+    prev_len: u64,
+    writer: F,
+) -> Result<(), StoreError>
+where
+    F: FnOnce(&mut File) -> std::io::Result<()>,
+{
+    if let Err(io_err) = writer(log_file) {
+        if log_file.metadata().is_ok_and(|m| m.len() > prev_len) {
+            let _ = log_file.set_len(prev_len);
+            let _ = log_file.sync_all();
+        }
+        return Err(StoreError::Io(io_err));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod batch_unit_tests {
+    use super::*;
+    use anvil_core::sha256_hex;
+
+    #[test]
+    fn write_batch_or_truncate_rolls_back_partial_uncommitted_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Timestamp::parse_rfc3339_z("2026-12-08T10:00:00Z").unwrap();
+        let actor = ActorId::new("human:lead").unwrap();
+        let store = Store::init(
+            dir.path(),
+            ProjectId::new("trunc-test").unwrap(),
+            "Truncation Test",
+            actor.clone(),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        let events_path = store.events_log_path();
+        let initial_bytes = fs::read(&events_path).unwrap();
+        let prev_len = u64::try_from(initial_bytes.len()).unwrap();
+
+        let (mut log_file, _) =
+            open_regular_file(&events_path, RegularOpenMode::AppendOrCreate).unwrap();
+        let err = write_batch_or_truncate_with(&mut log_file, prev_len, |file| {
+            file.write_all(b"{\"partial\":1}\n{\"truncated\":")?;
+            Err(std::io::Error::other("simulated disk full mid-batch"))
+        })
+        .unwrap_err();
+        assert!(matches!(err, StoreError::Io(_)));
+        drop(log_file);
+
+        // File must be truncated cleanly back to `prev_len` with exact original bytes and head parity!
+        assert_eq!(fs::read(&events_path).unwrap(), initial_bytes);
+        let (seq, _) = store.verify_head_parity().unwrap();
+        assert_eq!(seq, 1);
+
+        // Subsequent normal writes still succeed cleanly.
+        store
+            .create_prd(
+                PrdId::new("PRD-001").unwrap(),
+                "After Truncate",
+                sha256_hex(b"after"),
+                actor,
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        let (seq_after, _) = store.verify_head_parity().unwrap();
+        assert_eq!(seq_after, 2);
+    }
+
+    #[test]
+    fn append_and_project_batch_locked_rejects_duplicate_genesis_pre_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Timestamp::parse_rfc3339_z("2026-12-08T10:00:00Z").unwrap();
+        let actor = ActorId::new("human:lead").unwrap();
+        let store = Store::init(
+            dir.path(),
+            ProjectId::new("genesis-test").unwrap(),
+            "Genesis Test",
+            actor.clone(),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let prd_id = PrdId::new("PRD-001").unwrap();
+        let initial_bytes = fs::read(store.events_log_path()).unwrap();
+
+        let err = store
+            .run_locked_mutation(&actor, "raw_batch", "*", t0, |lock, conn| {
+                store.append_and_project_batch_locked(
+                    lock,
+                    conn,
+                    actor.clone(),
+                    t0.checked_add_secs(1).unwrap(),
+                    vec![
+                        EventPayload::PrdCreated(PrdCreatedData {
+                            prd_id: prd_id.clone(),
+                            title: "Valid First".to_owned(),
+                            content_sha256: sha256_hex(b"prd"),
+                        }),
+                        EventPayload::ProjectInitialized(ProjectInitializedData {
+                            project_id: ProjectId::new("genesis-test").unwrap(),
+                            name: "Dup Genesis".to_owned(),
+                            policy: EvidenceGatePolicy::default(),
+                        }),
+                    ],
+                )
+            })
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            StoreError::CorruptEventLog {
+                kind: EventLogCorruptionKind::InvalidGenesis,
+                ..
+            }
+        ));
+        assert_eq!(fs::read(store.events_log_path()).unwrap(), initial_bytes);
+        assert!(store.list_prds().unwrap().is_empty());
+        assert_eq!(store.verify_head_parity().unwrap().0, 1);
+    }
 }
