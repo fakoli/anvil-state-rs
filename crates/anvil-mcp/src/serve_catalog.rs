@@ -1,0 +1,1390 @@
+//! Clean-slate `~/.anvil/serve-catalog.json` v2 schema, symlink-safe `0600` locked
+//! persistence, and non-temporary `prd parse` auto-enrollment (`R004`, `OQ004`, `T004.2`).
+//!
+//! Safety & compatibility invariants:
+//! - **Clean-slate Rust catalog only (`OQ004`):** Reads and writes strictly
+//!   `~/.anvil/serve-catalog.json` (or an explicit `--config` path) with zero coupling
+//!   to legacy Python `~/.anvil/web/{config,workspaces}.json`.
+//! - **Additive schema v2 reading v1 seamlessly:** Accepts `schema_version: 1`
+//!   (defaulting `source = config`, `removable = false`) and `schema_version: 2`,
+//!   always writing `schema_version: 2` while preserving `port`, `allowed_https_origins`,
+//!   and `remote_hosts` intact.
+//! - **Symlink-safe `0600` + `O_NOFOLLOW` + sidecar lock:** Coordinates concurrent
+//!   `anvil-server`, `anvil-cli`, and `anvil-mcp` writers via exclusive OS locks on
+//!   `.<catalog>.lock` (`0600`, `O_NOFOLLOW`) and atomic temp-file + `sync_all` + `rename`.
+//! - **Best-effort non-overwriting `auto_prd`:** `prd parse` auto-enrollment skips
+//!   system temporary directories and `ANVIL_WEB_AUTO_ENROLL=0` opt-outs cleanly,
+//!   never overwrites `source: "config"` or `source: "web_ui"` entries, enforces the
+//!   `<= 64` workspace cap, and never fails `prd parse`.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anvil_core::{ProjectId, Timestamp, contains_secret_literal, sha256_hex};
+use anvil_store::ANVIL_STATE_DIRNAME;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Canonical clean-slate catalog filename under `~/.anvil/`.
+pub const SERVE_CATALOG_FILENAME: &str = "serve-catalog.json";
+/// Legacy v1 catalog schema version accepted seamlessly on read.
+pub const SERVE_CATALOG_SCHEMA_V1: u32 = 1;
+/// Current additive v2 catalog schema version emitted on write.
+pub const SERVE_CATALOG_SCHEMA_V2: u32 = 2;
+/// Hard ceiling on enrolled workspaces matching `anvil-server::MAX_MERGED_WORKSPACES`.
+pub const MAX_MERGED_WORKSPACES: usize = 64;
+/// Maximum persisted `allowed_https_origins` entries in `serve-catalog.json` v2.
+pub const MAX_ALLOWED_HTTPS_ORIGINS: usize = 4;
+/// Maximum persisted `remote_hosts` entries in `serve-catalog.json` v2.
+pub const MAX_REMOTE_HOSTS: usize = 16;
+/// Maximum size in bytes of `serve-catalog.json` (`1 MiB`).
+pub const MAX_SERVE_CATALOG_BYTES: usize = 1_048_576;
+/// Maximum label byte length matching API v2 `RepositorySummaryV2.label` (`1..=256`).
+pub const MAX_WORKSPACE_LABEL_BYTES: usize = 256;
+/// Environment variable controlling automatic `prd parse` enrollment (set to `0` to opt out).
+pub const WEB_AUTO_ENROLL_ENV_VAR: &str = "ANVIL_WEB_AUTO_ENROLL";
+
+static CATALOG_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Origin provenance of an enrolled repository inside `~/.anvil/serve-catalog.json` v2.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogWorkspaceSource {
+    /// Enrolled via `anvil-rs serve enroll` or upgraded from schema v1 (`removable: false`).
+    #[default]
+    Config,
+    /// Opened dynamically through the Web UI (`removable: true`).
+    WebUi,
+    /// Auto-enrolled upon successful non-temporary `prd parse` (`removable: true`).
+    AutoPrd,
+}
+
+impl CatalogWorkspaceSource {
+    /// Canonical wire string matching API v2 `RepositorySourceV2`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::WebUi => "web_ui",
+            Self::AutoPrd => "auto_prd",
+        }
+    }
+
+    /// Whether this entry may be closed from the Web UI (`false` for `config`).
+    #[must_use]
+    pub const fn is_removable(self) -> bool {
+        !matches!(self, Self::Config)
+    }
+}
+
+/// Persisted repository entry inside clean-slate `~/.anvil/serve-catalog.json` (v1 & v2).
+///
+/// Field layout is wire-identical to `anvil_server::CatalogWorkspaceEntry` (`deny_unknown_fields`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogWorkspaceEntry {
+    pub id: String,
+    pub label: String,
+    pub project_id: String,
+    pub repo_root: PathBuf,
+    pub state_dir: PathBuf,
+    #[serde(default = "default_true")]
+    pub native_writer: bool,
+    #[serde(default)]
+    pub source: CatalogWorkspaceSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_at: Option<String>,
+}
+
+impl CatalogWorkspaceEntry {
+    /// Whether this persisted entry is removable via HTTP `/close` (`false` for `config`).
+    #[must_use]
+    pub const fn is_removable(&self) -> bool {
+        self.source.is_removable()
+    }
+}
+
+/// Persisted remote host entry inside clean-slate `~/.anvil/serve-catalog.json` v2.
+///
+/// Field layout is wire-identical to `anvil_server::CatalogRemoteHostEntry` (`deny_unknown_fields`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogRemoteHostEntry {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+}
+
+/// Additive clean-slate `~/.anvil/serve-catalog.json` document (reads v1 & v2, writes v2).
+///
+/// Field layout is wire-identical to `anvil_server::ServeCatalogFile` (`deny_unknown_fields`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServeCatalogFile {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub repositories: Vec<CatalogWorkspaceEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_https_origins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_hosts: Vec<CatalogRemoteHostEntry>,
+}
+
+impl Default for ServeCatalogFile {
+    fn default() -> Self {
+        Self::default_v2()
+    }
+}
+
+impl ServeCatalogFile {
+    /// Create an empty schema v2 catalog document.
+    #[must_use]
+    pub fn default_v2() -> Self {
+        Self {
+            schema_version: SERVE_CATALOG_SCHEMA_V2,
+            repositories: Vec::new(),
+            port: None,
+            allowed_https_origins: Vec::new(),
+            remote_hosts: Vec::new(),
+        }
+    }
+}
+
+/// Typed errors returned while reading, validating, locking, or saving `serve-catalog.json`.
+#[derive(Debug, Error)]
+pub enum ServeCatalogError {
+    /// Validation, symlink, traversal, schema, or capacity violation.
+    #[error("{0}")]
+    InvalidInput(String),
+
+    /// JSON serialization or deserialization error.
+    #[error("serve catalog JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// Underlying filesystem or lock I/O error.
+    #[error("serve catalog I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Exclusive OS sidecar lock guard coordinating concurrent readers/writers of `serve-catalog.json`.
+#[derive(Debug)]
+pub struct ServeCatalogLockGuard {
+    _file: File,
+}
+
+/// Outcome of a best-effort `prd parse` auto-enrollment attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoEnrollOutcome {
+    /// Wrote or refreshed a `source: "auto_prd"` entry in `~/.anvil/serve-catalog.json`.
+    Enrolled {
+        catalog_path: PathBuf,
+        repository_id: String,
+    },
+    /// Matching `source: "auto_prd"` entry was already up to date (no disk rewrite needed).
+    AlreadyEnrolled {
+        catalog_path: PathBuf,
+        repository_id: String,
+    },
+    /// Preserved an existing higher-precedence `config` or `web_ui` entry untouched.
+    PreservedExisting {
+        catalog_path: PathBuf,
+        repository_id: String,
+        source: CatalogWorkspaceSource,
+    },
+    /// Skipped because `ANVIL_WEB_AUTO_ENROLL` disabled auto-enrollment.
+    DisabledByEnv,
+    /// Skipped because the target repository or workspace resides under a system temp directory.
+    SkippedTempPath,
+    /// Skipped because no valid non-symlinked home directory was available.
+    SkippedNoHomeDir,
+    /// Skipped because the catalog already reached the 64-workspace cap.
+    SkippedCapacityReached,
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Derive a deterministic 24-character lowercase hex repository ID from a repository root path.
+///
+/// Matches `anvil_server::EnrolledRepository::repository_id_for_root` identically.
+#[must_use]
+pub fn repository_id_for_root(repo_root: &Path) -> String {
+    let canonical = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let digest = sha256_hex(canonical.to_string_lossy().as_bytes());
+    digest.chars().take(24).collect()
+}
+
+/// Validate a 24-character lowercase hexadecimal repository identifier.
+pub fn validate_repo_id_hex(id: &str) -> Result<(), ServeCatalogError> {
+    if id.len() != 24 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "invalid repository id {id:?}: must be 24 lowercase hex characters"
+        )));
+    }
+    Ok(())
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn reject_secret_or_control(raw: &str, field: &str) -> Result<(), ServeCatalogError> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "{field} cannot contain control characters"
+        )));
+    }
+    if contains_secret_literal(raw) {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "{field} cannot contain secret literals"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a workspace or remote-host display label (`1..=256` bytes, no control/bidi/secret chars).
+pub fn validate_workspace_label(raw: &str) -> Result<String, ServeCatalogError> {
+    reject_secret_or_control(raw, "repository label")?;
+    if raw.chars().any(is_bidi_control) {
+        return Err(ServeCatalogError::InvalidInput(
+            "repository label cannot contain bidirectional control characters".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_WORKSPACE_LABEL_BYTES {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "repository label length must be 1..={MAX_WORKSPACE_LABEL_BYTES} bytes"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_catalog_path_chars(path: &Path, field: &str) -> Result<(), ServeCatalogError> {
+    let text = path.to_string_lossy();
+    if text.trim().is_empty() {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "{field} cannot be empty"
+        )));
+    }
+    if text.chars().any(|c| c.is_control()) {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "{field} cannot contain control characters"
+        )));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "{field} cannot contain '..' traversal segments"
+        )));
+    }
+    if !path.is_absolute() {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "{field} must be an absolute path"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_https_origin(raw: &str) -> Result<(), ServeCatalogError> {
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "allowed_https_origins entry contains whitespace or control characters: {raw:?}"
+        )));
+    }
+    if contains_secret_literal(raw) {
+        return Err(ServeCatalogError::InvalidInput(
+            "allowed_https_origins entry cannot contain secret literals".to_owned(),
+        ));
+    }
+    let Some(authority) = raw.strip_prefix("https://") else {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "allowed_https_origins entry must start with https://: {raw:?}"
+        )));
+    };
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('\\')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+        || authority.starts_with('[')
+    {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "allowed_https_origins entry must be bare https://<host>[:port]: {raw:?}"
+        )));
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port_str)) => {
+            if h.is_empty() || h.contains(':') {
+                return Err(ServeCatalogError::InvalidInput(format!(
+                    "invalid allowed_https_origins authority {authority:?}"
+                )));
+            }
+            let port = port_str.parse::<u16>().map_err(|_| {
+                ServeCatalogError::InvalidInput(format!(
+                    "invalid allowed_https_origins port in {authority:?}"
+                ))
+            })?;
+            if port == 0 {
+                return Err(ServeCatalogError::InvalidInput(format!(
+                    "allowed_https_origins port cannot be 0 in {authority:?}"
+                )));
+            }
+            h
+        }
+        None => authority,
+    };
+    let valid_host = !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.starts_with('-')
+        && !host.ends_with('-')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if !valid_host {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "invalid allowed_https_origins hostname in {authority:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_remote_host_id(raw: &str) -> Result<(), ServeCatalogError> {
+    reject_secret_or_control(raw, "remote_host.id")?;
+    let valid = !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+    if !valid {
+        return Err(ServeCatalogError::InvalidInput(
+            "remote_host.id must be 1..=64 ASCII [A-Za-z0-9._-] characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_remote_host_url(raw: &str) -> Result<(), ServeCatalogError> {
+    reject_secret_or_control(raw, "remote_host.url")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_whitespace) {
+        return Err(ServeCatalogError::InvalidInput(
+            "remote_host.url must be a compact URL (1..=512 chars) without whitespace".to_owned(),
+        ));
+    }
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(ServeCatalogError::InvalidInput(
+            "remote_host.url must use https:// or loopback http://127.0.0.1".to_owned(),
+        ));
+    };
+    if rest.contains('?') || rest.contains('#') {
+        return Err(ServeCatalogError::InvalidInput(
+            "remote_host.url cannot contain query parameters or fragments".to_owned(),
+        ));
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
+        return Err(ServeCatalogError::InvalidInput(
+            "remote_host.url contains an invalid or credentialed authority".to_owned(),
+        ));
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port_str)) => {
+            if h.is_empty() || h.contains(':') {
+                return Err(ServeCatalogError::InvalidInput(
+                    "remote_host.url contains a malformed host".to_owned(),
+                ));
+            }
+            let port = port_str.parse::<u16>().map_err(|_| {
+                ServeCatalogError::InvalidInput(
+                    "remote_host.url contains an invalid port".to_owned(),
+                )
+            })?;
+            if port == 0 {
+                return Err(ServeCatalogError::InvalidInput(
+                    "remote_host.url port cannot be 0".to_owned(),
+                ));
+            }
+            h
+        }
+        None => authority,
+    };
+    let valid_host = !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if !valid_host {
+        return Err(ServeCatalogError::InvalidInput(
+            "remote_host.url contains an invalid hostname".to_owned(),
+        ));
+    }
+    if !is_https && host != "127.0.0.1" {
+        return Err(ServeCatalogError::InvalidInput(
+            "non-HTTPS remote_host.url is permitted only for 127.0.0.1".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate all schema, count, identifier, path, origin, and remote-host invariants on a [`ServeCatalogFile`].
+pub fn validate_serve_catalog(catalog: &ServeCatalogFile) -> Result<(), ServeCatalogError> {
+    if catalog.schema_version != SERVE_CATALOG_SCHEMA_V1
+        && catalog.schema_version != SERVE_CATALOG_SCHEMA_V2
+    {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "unsupported serve catalog schema_version {} (expected 1 or 2)",
+            catalog.schema_version
+        )));
+    }
+    if catalog.repositories.len() > MAX_MERGED_WORKSPACES {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "serve catalog exceeds maximum of {MAX_MERGED_WORKSPACES} enrolled repositories"
+        )));
+    }
+    let mut seen_repo_ids = BTreeSet::new();
+    for entry in &catalog.repositories {
+        validate_repo_id_hex(&entry.id)?;
+        if !seen_repo_ids.insert(entry.id.as_str()) {
+            return Err(ServeCatalogError::InvalidInput(format!(
+                "duplicate repository id {:?} in serve catalog",
+                entry.id
+            )));
+        }
+        let _ = validate_workspace_label(&entry.label)?;
+        ProjectId::new(&entry.project_id).map_err(|e| {
+            ServeCatalogError::InvalidInput(format!("invalid project_id in serve catalog: {e}"))
+        })?;
+        validate_catalog_path_chars(&entry.repo_root, "catalog repo_root")?;
+        validate_catalog_path_chars(&entry.state_dir, "catalog state_dir")?;
+        if let Some(ref ts) = entry.opened_at {
+            reject_secret_or_control(ts, "opened_at")?;
+        }
+    }
+    if catalog.allowed_https_origins.len() > MAX_ALLOWED_HTTPS_ORIGINS {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "allowed_https_origins cannot exceed {MAX_ALLOWED_HTTPS_ORIGINS} entries"
+        )));
+    }
+    for origin in &catalog.allowed_https_origins {
+        validate_https_origin(origin)?;
+    }
+    if catalog.remote_hosts.len() > MAX_REMOTE_HOSTS {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "remote_hosts cannot exceed {MAX_REMOTE_HOSTS} entries"
+        )));
+    }
+    let mut seen_host_ids = BTreeSet::new();
+    for host in &catalog.remote_hosts {
+        validate_remote_host_id(&host.id)?;
+        if !seen_host_ids.insert(host.id.as_str()) {
+            return Err(ServeCatalogError::InvalidInput(format!(
+                "duplicate remote_host id {:?} in serve catalog",
+                host.id
+            )));
+        }
+        let _ = validate_workspace_label(&host.label)?;
+        validate_remote_host_url(&host.url)?;
+    }
+    Ok(())
+}
+
+/// Refuse `..` traversal, symlinked target paths, and symlinked ancestor directories
+/// (allowing only standard depth-1 Unix OS root symlinks such as `/var -> /private/var`,
+/// `/tmp -> /private/tmp`, and `/etc -> /private/etc`).
+pub fn ensure_no_symlink_target(target: &Path) -> Result<(), ServeCatalogError> {
+    if target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "serve catalog path cannot contain '..' traversal segments: {}",
+            target.display()
+        )));
+    }
+
+    let mut prefix = PathBuf::new();
+    let mut normal_depth: usize = 0;
+    let is_abs = target.is_absolute();
+    let total_normals = target
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+
+    for comp in target.components() {
+        prefix.push(comp);
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        normal_depth += 1;
+        let is_final = normal_depth == total_normals;
+        if is_abs && !is_final && normal_depth == 1 {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ServeCatalogError::InvalidInput(if is_final {
+                    format!("refusing symlink serve catalog path: {}", prefix.display())
+                } else {
+                    format!(
+                        "refusing symlinked ancestor directory for serve catalog: {}",
+                        prefix.display()
+                    )
+                }));
+            }
+            Ok(meta) if !is_final && !meta.is_dir() => {
+                return Err(ServeCatalogError::InvalidInput(format!(
+                    "refusing non-directory ancestor for serve catalog: {}",
+                    prefix.display()
+                )));
+            }
+            Ok(meta) if is_final && !meta.is_file() => {
+                return Err(ServeCatalogError::InvalidInput(format!(
+                    "refusing non-regular serve catalog path: {}",
+                    prefix.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(err) => return Err(ServeCatalogError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+fn ensure_parent_dirs_no_symlink(path: &Path) -> Result<(PathBuf, String), ServeCatalogError> {
+    ensure_no_symlink_target(path)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| {
+            ServeCatalogError::InvalidInput(format!(
+                "serve catalog path has invalid filename: {}",
+                path.display()
+            ))
+        })?
+        .to_owned();
+    let parent = path.parent().ok_or_else(|| {
+        ServeCatalogError::InvalidInput(format!(
+            "serve catalog path has no parent directory: {}",
+            path.display()
+        ))
+    })?;
+
+    let mut cursor = parent;
+    let mut missing = Vec::new();
+    let existing_root = loop {
+        match fs::symlink_metadata(cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(ServeCatalogError::InvalidInput(format!(
+                        "refusing symlink or non-directory catalog ancestor: {}",
+                        cursor.display()
+                    )));
+                }
+                break cursor.to_path_buf();
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let seg = cursor
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| {
+                        ServeCatalogError::InvalidInput(format!(
+                            "serve catalog path has invalid ancestor name: {}",
+                            cursor.display()
+                        ))
+                    })?
+                    .to_owned();
+                missing.push(seg);
+                let Some(next) = cursor.parent() else {
+                    return Err(ServeCatalogError::InvalidInput(format!(
+                        "serve catalog path has no existing ancestor directory: {}",
+                        path.display()
+                    )));
+                };
+                cursor = next;
+            }
+            Err(err) => return Err(ServeCatalogError::Io(err)),
+        }
+    };
+    missing.reverse();
+
+    let mut dir = existing_root;
+    for seg in missing {
+        dir.push(seg);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(ServeCatalogError::InvalidInput(format!(
+                    "refusing symlink or non-directory catalog ancestor: {}",
+                    dir.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&dir)?;
+                #[cfg(unix)]
+                if dir.file_name().and_then(|n| n.to_str()) == Some(ANVIL_STATE_DIRNAME) {
+                    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+                }
+            }
+            Err(err) => return Err(ServeCatalogError::Io(err)),
+        }
+    }
+    ensure_no_symlink_target(path)?;
+    Ok((dir, file_name))
+}
+
+/// Acquire the exclusive OS sidecar lock (`.<catalog_filename>.lock`, `0600` + `O_NOFOLLOW`).
+pub fn acquire_serve_catalog_lock(
+    catalog_path: &Path,
+) -> Result<ServeCatalogLockGuard, ServeCatalogError> {
+    let (parent, file_name) = ensure_parent_dirs_no_symlink(catalog_path)?;
+    let lock_path = parent.join(format!(".{file_name}.lock"));
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "refusing symlink or non-regular catalog lock file: {}",
+            lock_path.display()
+        )));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+
+    let file = opts.open(&lock_path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return ServeCatalogError::InvalidInput(format!(
+                "refusing symlinked catalog lock file: {}",
+                lock_path.display()
+            ));
+        }
+        ServeCatalogError::Io(err)
+    })?;
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "catalog lock target is not a regular file: {}",
+            lock_path.display()
+        )));
+    }
+
+    file.lock()?;
+    Ok(ServeCatalogLockGuard { _file: file })
+}
+
+/// Load `serve-catalog.json` (accepting schema v1 and v2 seamlessly) with `O_NOFOLLOW` and byte cap.
+pub fn load_serve_catalog(catalog_path: &Path) -> Result<ServeCatalogFile, ServeCatalogError> {
+    ensure_no_symlink_target(catalog_path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+
+    let mut file = match opts.open(catalog_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(ServeCatalogFile::default_v2());
+        }
+        Err(err) => {
+            #[cfg(unix)]
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(ServeCatalogError::InvalidInput(format!(
+                    "refusing symlinked serve-catalog.json: {}",
+                    catalog_path.display()
+                )));
+            }
+            return Err(ServeCatalogError::Io(err));
+        }
+    };
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "serve catalog path must be a regular file: {}",
+            catalog_path.display()
+        )));
+    }
+    if meta.len() > MAX_SERVE_CATALOG_BYTES as u64 {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "serve catalog exceeds maximum size limit of {MAX_SERVE_CATALOG_BYTES} bytes"
+        )));
+    }
+
+    let mut buf = Vec::with_capacity(
+        usize::try_from(meta.len())
+            .unwrap_or(0)
+            .min(MAX_SERVE_CATALOG_BYTES),
+    );
+    Read::by_ref(&mut file)
+        .take((MAX_SERVE_CATALOG_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_SERVE_CATALOG_BYTES {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "serve catalog exceeds maximum size limit of {MAX_SERVE_CATALOG_BYTES} bytes"
+        )));
+    }
+    let text = String::from_utf8(buf).map_err(|_| {
+        ServeCatalogError::InvalidInput("serve catalog is not valid UTF-8".to_owned())
+    })?;
+    if text.trim().is_empty() {
+        return Ok(ServeCatalogFile::default_v2());
+    }
+    let parsed: ServeCatalogFile = serde_json::from_str(&text)?;
+    validate_serve_catalog(&parsed)?;
+    Ok(parsed)
+}
+
+/// Atomically persist `serve-catalog.json` as schema v2 (`0600` + `O_NOFOLLOW` + temp rename).
+pub fn save_serve_catalog(
+    catalog_path: &Path,
+    catalog: &ServeCatalogFile,
+) -> Result<(), ServeCatalogError> {
+    let mut normalized = catalog.clone();
+    normalized.schema_version = SERVE_CATALOG_SCHEMA_V2;
+    normalized.repositories.sort_by(|a, b| a.id.cmp(&b.id));
+    validate_serve_catalog(&normalized)?;
+
+    let (parent, file_name) = ensure_parent_dirs_no_symlink(catalog_path)?;
+    if let Ok(meta) = fs::symlink_metadata(catalog_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "refusing to overwrite symlink or non-regular serve-catalog.json: {}",
+            catalog_path.display()
+        )));
+    }
+
+    let content = format!("{}\n", serde_json::to_string_pretty(&normalized)?);
+    if content.len() > MAX_SERVE_CATALOG_BYTES {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "serialized serve-catalog.json exceeds maximum size limit of {MAX_SERVE_CATALOG_BYTES} bytes"
+        )));
+    }
+
+    let seq = CATALOG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let mut guard = TempFileGuard(Some(tmp_path.clone()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+
+    let mut tmp_file = opts.open(&tmp_path)?;
+    #[cfg(unix)]
+    tmp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    tmp_file.write_all(content.as_bytes())?;
+    tmp_file.sync_all()?;
+    drop(tmp_file);
+
+    fs::rename(&tmp_path, catalog_path)?;
+    guard.disarm();
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(&parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Evaluate `ANVIL_WEB_AUTO_ENROLL` from an environment lookup closure.
+///
+/// - Unset or empty -> enabled (`true`, default).
+/// - `"1" | "true" | "yes" | "on"` (ASCII case-insensitive) -> enabled (`true`).
+/// - `"0" | "false" | "no" | "off"` or any other non-empty value -> disabled (`false`, fail-closed).
+#[must_use]
+pub fn is_auto_enroll_enabled_from_env<F>(env_get: &F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = env_get(WEB_AUTO_ENROLL_ENV_VAR) else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn push_unique_temp_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if candidate.as_os_str().is_empty() || !candidate.is_absolute() {
+        return;
+    }
+    if !roots.contains(&candidate) {
+        roots.push(candidate.clone());
+    }
+    if let Ok(canon) = fs::canonicalize(&candidate)
+        && !roots.contains(&canon)
+    {
+        roots.push(canon);
+    }
+}
+
+/// Collect system temporary root directories (both raw and canonicalized) for test/temp exclusion.
+#[must_use]
+pub fn collect_system_temp_roots<F>(env_get: &F) -> Vec<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut roots = Vec::new();
+    push_unique_temp_root(&mut roots, std::env::temp_dir());
+    for key in ["TMPDIR", "TEMP", "TMP"] {
+        if let Some(val) = env_get(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                push_unique_temp_root(&mut roots, PathBuf::from(trimmed));
+            }
+        }
+    }
+    #[cfg(unix)]
+    for unix_tmp in [
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/var/folders",
+        "/private/var/folders",
+        "/dev/shm",
+    ] {
+        push_unique_temp_root(&mut roots, PathBuf::from(unix_tmp));
+    }
+    roots
+}
+
+/// Returns `true` when `path` (raw or canonicalized) resides inside any temporary root directory.
+#[must_use]
+pub fn is_under_temp_roots(path: &Path, temp_roots: &[PathBuf]) -> bool {
+    if temp_roots.iter().any(|root| path.starts_with(root)) {
+        return true;
+    }
+    if let Ok(canon) = fs::canonicalize(path)
+        && temp_roots.iter().any(|root| canon.starts_with(root))
+    {
+        return true;
+    }
+    false
+}
+
+fn resolve_safe_home_dir<F>(env_get: &F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    #[cfg(windows)]
+    let raw = env_get("HOME").or_else(|| env_get("USERPROFILE"))?;
+    #[cfg(not(windows))]
+    let raw = env_get("HOME")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let home = PathBuf::from(trimmed);
+    if !home.is_absolute() || home.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&home).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    Some(home)
+}
+
+fn is_path_inside_home(path: &Path, home: &Path) -> bool {
+    if path.starts_with(home) {
+        return true;
+    }
+    if let (Ok(canon_path), Ok(canon_home)) = (fs::canonicalize(path), fs::canonicalize(home)) {
+        return canon_path.starts_with(&canon_home);
+    }
+    false
+}
+
+/// Auto-enroll a real non-temporary repository into clean-slate `~/.anvil/serve-catalog.json` v2
+/// as `source: "auto_prd"` (`removable: true`) after a successful `prd parse` / MCP `parse_prd`.
+///
+/// Guarantees:
+/// - Skips cleanly when `ANVIL_WEB_AUTO_ENROLL` opts out (e.g. `0`).
+/// - Skips cleanly when `repo_root`, `checkout_root`, or an external `state_dir` resides under
+///   system temporary directories (`std::env::temp_dir()`, `TMPDIR`/`TEMP`/`TMP`, `/tmp`, `/var/tmp`, etc.).
+/// - Never touches Python `~/.anvil/web/`.
+/// - Never overwrites existing `source: "config"` (including v1 entries) or `source: "web_ui"` entries.
+/// - Respects the 64-workspace cap and preserves additive v2 fields (`port`, `allowed_https_origins`, `remote_hosts`).
+pub fn auto_enroll_prd_workspace<F>(
+    repo_root: &Path,
+    checkout_root: &Path,
+    state_dir: &Path,
+    project_id: &ProjectId,
+    project_name: &str,
+    now: Timestamp,
+    env_get: &F,
+) -> Result<AutoEnrollOutcome, ServeCatalogError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if !is_auto_enroll_enabled_from_env(env_get) {
+        return Ok(AutoEnrollOutcome::DisabledByEnv);
+    }
+
+    let temp_roots = collect_system_temp_roots(env_get);
+    if is_under_temp_roots(repo_root, &temp_roots)
+        || is_under_temp_roots(checkout_root, &temp_roots)
+    {
+        return Ok(AutoEnrollOutcome::SkippedTempPath);
+    }
+
+    let Some(home_dir) = resolve_safe_home_dir(env_get) else {
+        return Ok(AutoEnrollOutcome::SkippedNoHomeDir);
+    };
+
+    if !is_path_inside_home(state_dir, &home_dir) && is_under_temp_roots(state_dir, &temp_roots) {
+        return Ok(AutoEnrollOutcome::SkippedTempPath);
+    }
+
+    let canonical_root = fs::canonicalize(repo_root)?;
+    let canonical_state = fs::canonicalize(state_dir)?;
+    if is_under_temp_roots(&canonical_root, &temp_roots) {
+        return Ok(AutoEnrollOutcome::SkippedTempPath);
+    }
+    if !is_path_inside_home(&canonical_state, &home_dir)
+        && is_under_temp_roots(&canonical_state, &temp_roots)
+    {
+        return Ok(AutoEnrollOutcome::SkippedTempPath);
+    }
+    validate_catalog_path_chars(&canonical_root, "catalog repo_root")?;
+    validate_catalog_path_chars(&canonical_state, "catalog state_dir")?;
+
+    let dot_anvil = home_dir.join(ANVIL_STATE_DIRNAME);
+    if let Ok(meta) = fs::symlink_metadata(&dot_anvil)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "refusing symlink or non-directory catalog parent: {}",
+            dot_anvil.display()
+        )));
+    }
+
+    let catalog_path = dot_anvil.join(SERVE_CATALOG_FILENAME);
+    ensure_no_symlink_target(&catalog_path)?;
+
+    let _lock = acquire_serve_catalog_lock(&catalog_path)?;
+    let mut catalog = load_serve_catalog(&catalog_path)?;
+    let repo_id = repository_id_for_root(&canonical_root);
+    let label = validate_workspace_label(project_name)
+        .or_else(|_| validate_workspace_label(project_id.as_str()))
+        .unwrap_or_else(|_| repo_id.clone());
+
+    if let Some(existing) = catalog.repositories.iter_mut().find(|r| r.id == repo_id) {
+        if existing.source != CatalogWorkspaceSource::AutoPrd {
+            return Ok(AutoEnrollOutcome::PreservedExisting {
+                catalog_path,
+                repository_id: repo_id,
+                source: existing.source,
+            });
+        }
+        let unchanged = existing.repo_root == canonical_root
+            && existing.state_dir == canonical_state
+            && existing.project_id == project_id.as_str()
+            && existing.label == label
+            && existing.opened_at.is_some();
+        if unchanged {
+            return Ok(AutoEnrollOutcome::AlreadyEnrolled {
+                catalog_path,
+                repository_id: repo_id,
+            });
+        }
+        existing.label = label;
+        existing.project_id = project_id.as_str().to_owned();
+        existing.repo_root = canonical_root;
+        existing.state_dir = canonical_state;
+        if existing.opened_at.is_none() {
+            existing.opened_at = Some(now.to_rfc3339_z());
+        }
+        save_serve_catalog(&catalog_path, &catalog)?;
+        return Ok(AutoEnrollOutcome::Enrolled {
+            catalog_path,
+            repository_id: repo_id,
+        });
+    }
+
+    if catalog.repositories.len() >= MAX_MERGED_WORKSPACES {
+        return Ok(AutoEnrollOutcome::SkippedCapacityReached);
+    }
+
+    catalog.repositories.push(CatalogWorkspaceEntry {
+        id: repo_id.clone(),
+        label,
+        project_id: project_id.as_str().to_owned(),
+        repo_root: canonical_root,
+        state_dir: canonical_state,
+        native_writer: true,
+        source: CatalogWorkspaceSource::AutoPrd,
+        opened_at: Some(now.to_rfc3339_z()),
+    });
+    save_serve_catalog(&catalog_path, &catalog)?;
+    Ok(AutoEnrollOutcome::Enrolled {
+        catalog_path,
+        repository_id: repo_id,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn non_temp_scratch_dir() -> tempfile::TempDir {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("anvil-t004-2-unit-scratch");
+        fs::create_dir_all(&base).unwrap();
+        let canonical_base = fs::canonicalize(&base).unwrap();
+        tempfile::Builder::new()
+            .prefix("serve-cat-")
+            .tempdir_in(&canonical_base)
+            .unwrap()
+    }
+
+    #[test]
+    fn env_opt_out_defaults_enabled_and_fails_closed_on_zero_or_falsy() {
+        let check = |val: Option<&str>| {
+            let owned = val.map(ToOwned::to_owned);
+            is_auto_enroll_enabled_from_env(&move |k| {
+                if k == WEB_AUTO_ENROLL_ENV_VAR {
+                    owned.clone()
+                } else {
+                    None
+                }
+            })
+        };
+
+        assert!(check(None));
+        assert!(check(Some("")));
+        assert!(check(Some("   ")));
+        assert!(check(Some("1")));
+        assert!(check(Some("true")));
+        assert!(check(Some("YES")));
+        assert!(check(Some("on")));
+
+        for off in ["0", "false", "FALSE", "no", "off", "disabled", "invalid"] {
+            assert!(!check(Some(off)), "expected {off:?} to disable auto-enroll");
+        }
+    }
+
+    #[test]
+    fn temp_root_matching_is_component_aware() {
+        let roots = vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
+        assert!(is_under_temp_roots(Path::new("/tmp/anvil-test"), &roots));
+        assert!(is_under_temp_roots(Path::new("/var/tmp/repo"), &roots));
+        assert!(!is_under_temp_roots(Path::new("/tmp_real/repo"), &roots));
+        assert!(!is_under_temp_roots(Path::new("/srv/projects/app"), &roots));
+    }
+
+    #[test]
+    fn auto_enroll_writes_v2_preserves_config_and_additive_fields_and_respects_cap() {
+        let scratch = non_temp_scratch_dir();
+        let home = scratch.path().join("home");
+        let repo_a = scratch.path().join("repo-a");
+        let state_a = repo_a.join(".anvil");
+        let repo_b = scratch.path().join("repo-b");
+        let state_b = repo_b.join(".anvil");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state_a).unwrap();
+        fs::create_dir_all(&state_b).unwrap();
+
+        let catalog_path = home.join(".anvil").join(SERVE_CATALOG_FILENAME);
+        let id_a = repository_id_for_root(&repo_a);
+        let id_b = repository_id_for_root(&repo_b);
+
+        // Seed a schema v1 catalog containing repo_a (implicit config) plus additive v2 fields in a v2 check.
+        fs::create_dir_all(catalog_path.parent().unwrap()).unwrap();
+        let v1_seed = serde_json::json!({
+            "schema_version": 1,
+            "repositories": [
+                {
+                    "id": id_a,
+                    "label": "Pinned V1 Config",
+                    "project_id": "proj-a",
+                    "repo_root": fs::canonicalize(&repo_a).unwrap(),
+                    "state_dir": fs::canonicalize(&state_a).unwrap(),
+                    "native_writer": false
+                }
+            ],
+            "port": 9441,
+            "allowed_https_origins": ["https://anvil.example.test"],
+            "remote_hosts": [
+                {
+                    "id": "peer-node",
+                    "label": "Peer Node",
+                    "url": "https://peer.example.test"
+                }
+            ]
+        });
+        fs::write(
+            &catalog_path,
+            serde_json::to_string_pretty(&v1_seed).unwrap(),
+        )
+        .unwrap();
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("HOME".to_owned(), home.display().to_string());
+        let env_get = |k: &str| env_map.get(k).cloned();
+
+        // 1. Existing v1 config entry MUST NOT be overwritten or downgraded to auto_prd.
+        let res_a = auto_enroll_prd_workspace(
+            &repo_a,
+            &repo_a,
+            &state_a,
+            &ProjectId::new("proj-a").unwrap(),
+            "New Name Should Not Overwrite",
+            Timestamp::now(),
+            &env_get,
+        )
+        .unwrap();
+        assert_eq!(
+            res_a,
+            AutoEnrollOutcome::PreservedExisting {
+                catalog_path: catalog_path.clone(),
+                repository_id: id_a.clone(),
+                source: CatalogWorkspaceSource::Config,
+            }
+        );
+
+        // 2. New non-temp repo_b enrolls as auto_prd and upgrades catalog to v2 while preserving additive fields.
+        let res_b = auto_enroll_prd_workspace(
+            &repo_b,
+            &repo_b,
+            &state_b,
+            &ProjectId::new("proj-b").unwrap(),
+            "Project B",
+            Timestamp::now(),
+            &env_get,
+        )
+        .unwrap();
+        assert_eq!(
+            res_b,
+            AutoEnrollOutcome::Enrolled {
+                catalog_path: catalog_path.clone(),
+                repository_id: id_b.clone(),
+            }
+        );
+
+        let loaded = load_serve_catalog(&catalog_path).unwrap();
+        assert_eq!(loaded.schema_version, SERVE_CATALOG_SCHEMA_V2);
+        assert_eq!(loaded.port, Some(9441));
+        assert_eq!(
+            loaded.allowed_https_origins,
+            vec!["https://anvil.example.test"]
+        );
+        assert_eq!(loaded.remote_hosts.len(), 1);
+        assert_eq!(loaded.remote_hosts[0].id, "peer-node");
+        assert_eq!(loaded.repositories.len(), 2);
+
+        let entry_a = loaded.repositories.iter().find(|r| r.id == id_a).unwrap();
+        assert_eq!(entry_a.source, CatalogWorkspaceSource::Config);
+        assert_eq!(entry_a.label, "Pinned V1 Config");
+        assert!(!entry_a.native_writer);
+        assert!(!entry_a.is_removable());
+
+        let entry_b = loaded.repositories.iter().find(|r| r.id == id_b).unwrap();
+        assert_eq!(entry_b.source, CatalogWorkspaceSource::AutoPrd);
+        assert_eq!(entry_b.label, "Project B");
+        assert!(entry_b.native_writer);
+        assert!(entry_b.is_removable());
+        assert!(entry_b.opened_at.is_some());
+
+        // 3. Re-enrolling unchanged auto_prd returns AlreadyEnrolled without error.
+        let res_b2 = auto_enroll_prd_workspace(
+            &repo_b,
+            &repo_b,
+            &state_b,
+            &ProjectId::new("proj-b").unwrap(),
+            "Project B",
+            Timestamp::now(),
+            &env_get,
+        )
+        .unwrap();
+        assert_eq!(
+            res_b2,
+            AutoEnrollOutcome::AlreadyEnrolled {
+                catalog_path: catalog_path.clone(),
+                repository_id: id_b,
+            }
+        );
+
+        // 4. Zero coupling to Python ~/.anvil/web/.
+        assert!(!home.join(".anvil").join("web").exists());
+
+        // 5. Existing `web_ui` entry is preserved untouched, and 65th auto-enroll hits capacity cap cleanly.
+        let mut full_cat = loaded;
+        let id_b_target = repository_id_for_root(&repo_b);
+        full_cat
+            .repositories
+            .iter_mut()
+            .find(|r| r.id == id_b_target)
+            .expect("repo_b must exist in catalog")
+            .source = CatalogWorkspaceSource::WebUi;
+        save_serve_catalog(&catalog_path, &full_cat).unwrap();
+        let res_web = auto_enroll_prd_workspace(
+            &repo_b,
+            &repo_b,
+            &state_b,
+            &ProjectId::new("proj-b").unwrap(),
+            "Should Not Downgrade WebUi",
+            Timestamp::now(),
+            &env_get,
+        )
+        .unwrap();
+        assert_eq!(
+            res_web,
+            AutoEnrollOutcome::PreservedExisting {
+                catalog_path: catalog_path.clone(),
+                repository_id: id_b_target,
+                source: CatalogWorkspaceSource::WebUi,
+            }
+        );
+
+        let mut capped = ServeCatalogFile::default_v2();
+        for idx in 0..MAX_MERGED_WORKSPACES {
+            let fake_root = scratch.path().join(format!("capped-repo-{idx:02}"));
+            let fake_state = fake_root.join(".anvil");
+            capped.repositories.push(CatalogWorkspaceEntry {
+                id: format!("{idx:024x}"),
+                label: format!("Repo {idx}"),
+                project_id: format!("proj-{idx}"),
+                repo_root: fake_root,
+                state_dir: fake_state,
+                native_writer: true,
+                source: CatalogWorkspaceSource::Config,
+                opened_at: None,
+            });
+        }
+        save_serve_catalog(&catalog_path, &capped).unwrap();
+        let repo_65 = scratch.path().join("repo-65");
+        let state_65 = repo_65.join(".anvil");
+        fs::create_dir_all(&state_65).unwrap();
+        let cap_res = auto_enroll_prd_workspace(
+            &repo_65,
+            &repo_65,
+            &state_65,
+            &ProjectId::new("proj-65").unwrap(),
+            "Repo 65",
+            Timestamp::now(),
+            &env_get,
+        )
+        .unwrap();
+        assert_eq!(cap_res, AutoEnrollOutcome::SkippedCapacityReached);
+        assert_eq!(
+            load_serve_catalog(&catalog_path)
+                .unwrap()
+                .repositories
+                .len(),
+            MAX_MERGED_WORKSPACES
+        );
+    }
+
+    #[test]
+    fn auto_enroll_skips_when_opt_out_or_temp_dir_and_leaves_no_catalog() {
+        let scratch = non_temp_scratch_dir();
+        let home_opt_out = scratch.path().join("home-opt-out");
+        let non_temp_repo = scratch.path().join("real-repo");
+        let non_temp_state = non_temp_repo.join(".anvil");
+        fs::create_dir_all(&home_opt_out).unwrap();
+        fs::create_dir_all(&non_temp_state).unwrap();
+
+        let mut env_off = BTreeMap::new();
+        env_off.insert("HOME".to_owned(), home_opt_out.display().to_string());
+        env_off.insert(WEB_AUTO_ENROLL_ENV_VAR.to_owned(), "0".to_owned());
+        let outcome_off = auto_enroll_prd_workspace(
+            &non_temp_repo,
+            &non_temp_repo,
+            &non_temp_state,
+            &ProjectId::new("real-proj").unwrap(),
+            "Real Proj",
+            Timestamp::now(),
+            &|k| env_off.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(outcome_off, AutoEnrollOutcome::DisabledByEnv);
+        assert!(
+            !home_opt_out
+                .join(".anvil")
+                .join(SERVE_CATALOG_FILENAME)
+                .exists()
+        );
+
+        // System tempdir repo must be skipped cleanly.
+        let sys_tmp = tempfile::tempdir().unwrap();
+        let tmp_repo = sys_tmp.path().join("ephemeral-repo");
+        let tmp_state = tmp_repo.join(".anvil");
+        let home_tmp_test = scratch.path().join("home-tmp-test");
+        fs::create_dir_all(&tmp_state).unwrap();
+        fs::create_dir_all(&home_tmp_test).unwrap();
+
+        let mut env_tmp = BTreeMap::new();
+        env_tmp.insert("HOME".to_owned(), home_tmp_test.display().to_string());
+        let outcome_tmp = auto_enroll_prd_workspace(
+            &tmp_repo,
+            &tmp_repo,
+            &tmp_state,
+            &ProjectId::new("tmp-proj").unwrap(),
+            "Temp Proj",
+            Timestamp::now(),
+            &|k| env_tmp.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(outcome_tmp, AutoEnrollOutcome::SkippedTempPath);
+        assert!(
+            !home_tmp_test
+                .join(".anvil")
+                .join(SERVE_CATALOG_FILENAME)
+                .exists()
+        );
+    }
+}

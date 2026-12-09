@@ -3985,6 +3985,21 @@ pub(crate) fn handle_parse_prd(
         now,
     )?;
 
+    // Best-effort clean-slate `serve-catalog.json` v2 auto-enrollment (`R004`, `T004.2`):
+    // skips system temp paths and `ANVIL_WEB_AUTO_ENROLL=0`, never overwrites `config`/`web_ui`,
+    // and never fails `parse_prd`.
+    if let Ok(status) = store.status() {
+        let _ = crate::serve_catalog::auto_enroll_prd_workspace(
+            &ws.repo_root,
+            &ws.checkout_root,
+            &ws.state_dir,
+            &status.project_id,
+            &status.name,
+            now,
+            &|key| server.env_lookup().get(key),
+        );
+    }
+
     let (action, prd_view, managed_path) = match &outcome {
         PrdSyncOutcome::Created {
             prd, managed_path, ..
