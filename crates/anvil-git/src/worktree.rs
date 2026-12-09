@@ -712,21 +712,54 @@ pub fn prepare_claim_worktree(
                 "-b".to_owned(),
                 branch.clone(),
                 "--".to_owned(),
-                target_str,
+                target_str.clone(),
                 base_sha.clone(),
             ];
             run_git_with_timeout(repo.canonical_repo_root(), &args, &request.git_config)?;
 
-            let created_repo = GitRepo::discover(&resolved_target)?;
-            write_anvil_managed_marker(created_repo.git_dir())?;
-            // Re-open to verify marker classification and shared canonical repository identity.
-            let verified_repo = GitRepo::discover(&resolved_target)?;
-            if verified_repo.worktree_kind() != WorktreeKind::AnvilManaged {
-                return Err(GitError::InvalidInput(format!(
-                    "newly created worktree {} did not classify as anvil_managed",
-                    verified_repo.worktree_root().display()
-                )));
-            }
+            let verified_repo = match (|| -> Result<GitRepo, GitError> {
+                let created_repo = GitRepo::discover(&resolved_target)?;
+                write_anvil_managed_marker(created_repo.git_dir())?;
+                // Re-open to verify marker classification and shared canonical repository identity.
+                let verified = GitRepo::discover(&resolved_target)?;
+                if verified.worktree_kind() != WorktreeKind::AnvilManaged {
+                    return Err(GitError::InvalidInput(format!(
+                        "newly created worktree {} did not classify as anvil_managed",
+                        verified.worktree_root().display()
+                    )));
+                }
+                Ok(verified)
+            })() {
+                Ok(verified) => verified,
+                Err(err) => {
+                    // Best-effort non-force cleanup if post-add marker/verification failed so
+                    // half-created worktrees and branches are never leaked.
+                    let remove_args = vec![
+                        "worktree".to_owned(),
+                        "remove".to_owned(),
+                        "--".to_owned(),
+                        target_str,
+                    ];
+                    let _ = run_git_with_timeout(
+                        repo.canonical_repo_root(),
+                        &remove_args,
+                        &request.git_config,
+                    );
+                    let full_ref = format!("refs/heads/{branch}");
+                    let del_ref_args = vec![
+                        "update-ref".to_owned(),
+                        "-d".to_owned(),
+                        full_ref,
+                        base_sha.clone(),
+                    ];
+                    let _ = run_git_with_timeout(
+                        repo.canonical_repo_root(),
+                        &del_ref_args,
+                        &request.git_config,
+                    );
+                    return Err(err);
+                }
+            };
 
             Ok(PreparedClaimWorktree {
                 action: plan.action,
@@ -742,6 +775,73 @@ pub fn prepare_claim_worktree(
             })
         }
     }
+}
+
+/// Safely roll back an Anvil-managed worktree and branch that were freshly created by
+/// [`prepare_claim_worktree`] when subsequent claim acquisition fails (`R005`, `R019`).
+///
+/// Safety invariants:
+/// - No-op when `prepared.created` is `false` (never touches pre-existing shared trees,
+///   `linked_harness` worktrees, or reused worktrees).
+/// - Uses non-force [`remove_orphan_worktree`] (`git worktree remove -- <path>`) so dirty,
+///   locked, unmerged, or non-Anvil-managed worktrees are never destructively deleted.
+/// - Atomically deletes `refs/heads/<branch>` via `git update-ref -d <ref> <base_sha>`
+///   compare-and-delete ONLY if the branch still points at `prepared.base_sha`.
+pub fn rollback_created_claim_worktree(
+    repo: &GitRepo,
+    prepared: &PreparedClaimWorktree,
+    git_config: &GitCommandConfig,
+) -> Result<(), GitError> {
+    if !prepared.created {
+        return Ok(());
+    }
+    if prepared.worktree_kind != WorktreeKind::AnvilManaged {
+        return Err(GitError::InvalidInput(format!(
+            "refusing to roll back non-anvil_managed worktree kind {}",
+            prepared.worktree_kind
+        )));
+    }
+    git_config.validate()?;
+    validate_commit_sha_hex(&prepared.base_sha)?;
+
+    let wt_str = prepared
+        .worktree_root
+        .to_str()
+        .ok_or_else(|| {
+            GitError::InvalidInput(format!(
+                "worktree path is not valid UTF-8: {}",
+                prepared.worktree_root.display()
+            ))
+        })?
+        .to_owned();
+
+    // Step 1: Non-force removal of the freshly created Anvil-managed worktree.
+    let _ = remove_orphan_worktree(repo, &wt_str, &[], &prepared.base_sha, None, git_config)?;
+
+    // Step 2: Atomic compare-and-delete of the freshly created `agent/<task>-<slug>` branch
+    // ONLY while it still points to `prepared.base_sha` (zero force-delete risk).
+    if let Some(ref branch) = prepared.branch {
+        validate_branch_name_syntax(branch)?;
+        let fresh_repo = GitRepo::discover(repo.worktree_root())?;
+        let full_ref = format!("refs/heads/{branch}");
+        if let Ok(current_sha) = fresh_repo.rev_parse_commit(&full_ref) {
+            if current_sha != prepared.base_sha {
+                return Err(GitError::InvalidInput(format!(
+                    "refusing to delete branch {branch:?} during rollback because its tip ({current_sha}) moved past base_sha ({})",
+                    prepared.base_sha
+                )));
+            }
+            let args = vec![
+                "update-ref".to_owned(),
+                "-d".to_owned(),
+                full_ref,
+                prepared.base_sha.clone(),
+            ];
+            run_git_with_timeout(repo.canonical_repo_root(), &args, git_config)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Inspect all registered linked worktrees strictly read-only via `gix` and classify which
@@ -1055,7 +1155,7 @@ pub fn merge_check(
     })
 }
 
-fn validate_branch_for_creation(repo: &GitRepo, branch: &str) -> Result<(), GitError> {
+fn validate_branch_name_syntax(branch: &str) -> Result<(), GitError> {
     if branch.is_empty()
         || branch.starts_with('-')
         || branch.contains("..")
@@ -1063,9 +1163,23 @@ fn validate_branch_for_creation(repo: &GitRepo, branch: &str) -> Result<(), GitE
         || branch.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(GitError::InvalidInput(format!(
-            "unsafe branch name for worktree creation: {branch:?}"
+            "unsafe branch name for worktree operation: {branch:?}"
         )));
     }
+    Ok(())
+}
+
+fn validate_commit_sha_hex(sha: &str) -> Result<(), GitError> {
+    if sha.len() != 40 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(GitError::InvalidInput(format!(
+            "invalid commit SHA for worktree rollback: {sha:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_branch_for_creation(repo: &GitRepo, branch: &str) -> Result<(), GitError> {
+    validate_branch_name_syntax(branch)?;
     let full_ref = format!("refs/heads/{branch}");
     if repo.rev_parse(&full_ref).is_ok() {
         return Err(GitError::BranchAlreadyExists {

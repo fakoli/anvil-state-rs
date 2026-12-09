@@ -12,18 +12,24 @@ use anvil_core::{
     AttemptEvidenceSnapshot, AttemptViewInput, CapturedCommandProof, ClaimBoundProofRequirement,
     ClaimId, ClaimStatus, CommandProof, CommandRunner, CommandSpec, DelegatedReviewGateInput,
     DiffProof, EvidenceBundle, EvidenceCategory, EvidenceGateSubmission, EvidencePreflightInput,
-    LocalCommandRunner, PacketClaimRef, PacketDependencyRef, ParsedPrd, ProofId, ProofKind,
-    RequiredProofSpec, ReviewTierThresholds, ReviewerReceipt, TaskEvidenceContract, TaskId,
-    TaskPriority, TaskStatus, TaskType, Timestamp, TrustList, VerificationContract,
+    LocalCommandRunner, PacketClaimRef, PacketDependencyRef, ParsedPrd, PrdStatus, ProofId,
+    ProofKind, RequiredProofSpec, ReviewTierThresholds, ReviewerReceipt, TaskEvidenceContract,
+    TaskId, TaskPriority, TaskStatus, TaskType, Timestamp, TrustList, VerificationContract,
     VerificationOutcome, VerificationRequest, WorkPacketInput, WorktreeKind, enforce_evidence_gate,
     evaluate_delegated_review_receipts, is_collect_only_test_command, load_or_create_signer,
     normalize_conflict_path, preview_evidence_gate, project_evidence_preflight, redact_text,
     render_attempt_view, render_work_packet, sha256_hex, sign_acceptance_proof,
     verify_task_commands_outcome,
 };
+use anvil_git::{
+    ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitError,
+    GitRepo, IsolationAction, PreparedClaimWorktree, plan_claim_isolation, prepare_claim_worktree,
+    rollback_created_claim_worktree,
+};
 use anvil_store::{
-    AttestProgressInput, ClaimTaskInput, CreateTaskInput, RecordEvidenceAttemptInput,
-    RecordProgressInput, RenewClaimInput, RenewalOutcome, Store, TaskView,
+    AttestProgressInput, ClaimTaskInput, CreateTaskInput, ReadOnlyStore,
+    RecordEvidenceAttemptInput, RecordProgressInput, RenewClaimInput, RenewalOutcome, Store,
+    TaskView, validate_lease_window,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -220,6 +226,22 @@ pub struct ClaimArgs {
     /// Hard maximum claim age in seconds (`<= 4x ttl_secs`, defaults to configured `max_claim_age_secs`).
     #[arg(long)]
     pub max_age_secs: Option<i64>,
+
+    /// Isolate this claim in a linked Git worktree on `agent/<task>-<slug>` (reuses enclosing `linked_harness` without nesting).
+    #[arg(long, conflicts_with = "shared_tree")]
+    pub worktree: bool,
+
+    /// Explicitly opt into shared-tree claiming (ignores `.worktrees/` in dirty checks).
+    #[arg(long, conflicts_with = "worktree")]
+    pub shared_tree: bool,
+
+    /// Explicit destination path for an Anvil-managed worktree (implies `--worktree`; conflicts with `--shared-tree`).
+    #[arg(long, conflicts_with = "shared_tree")]
+    pub worktree_path: Option<PathBuf>,
+
+    /// Base Git revision to branch from when creating a linked worktree (defaults to `HEAD`; conflicts with `--shared-tree`).
+    #[arg(long, conflicts_with = "shared_tree")]
+    pub base_ref: Option<String>,
 
     /// Explicit harness name override (`claude-code`, `codex`, `antigravity`, `pi`).
     #[arg(long)]
@@ -784,6 +806,183 @@ pub fn handle_list(
     ))
 }
 
+struct ClaimGitOutcome {
+    repo: Option<GitRepo>,
+    prepared: Option<PreparedClaimWorktree>,
+    mode: ClaimIsolationMode,
+    action_label: &'static str,
+    worktree_created: bool,
+    auto_enabled_worktree: bool,
+    worktree_kind_hint: Option<WorktreeKind>,
+    worktree_path: Option<String>,
+    branch: Option<String>,
+    base_sha: Option<String>,
+    reason: String,
+}
+
+const fn isolation_mode_label(mode: ClaimIsolationMode) -> &'static str {
+    match mode {
+        ClaimIsolationMode::Auto => "auto",
+        ClaimIsolationMode::Worktree => "worktree",
+        ClaimIsolationMode::SharedTree => "shared_tree",
+    }
+}
+
+const fn isolation_action_label(action: IsolationAction) -> &'static str {
+    match action {
+        IsolationAction::CreateAnvilWorktree => "create_anvil_worktree",
+        IsolationAction::ReuseLinkedHarness => "reuse_linked_harness",
+        IsolationAction::ReuseAnvilWorktree => "reuse_anvil_worktree",
+        IsolationAction::UseSharedTree => "use_shared_tree",
+    }
+}
+
+fn should_skip_git_for_known_store_rejection(
+    store: &Store,
+    task: &TaskView,
+    claim_id: &ClaimId,
+    now: Timestamp,
+) -> Result<bool, CliError> {
+    if store.get_claim(claim_id).is_ok() {
+        return Ok(true);
+    }
+    if !matches!(
+        task.status,
+        TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::InProgress | TaskStatus::NeedsReview
+    ) {
+        return Ok(true);
+    }
+    let conflicts = store.inspect_claim_conflicts(&task.task_id, now)?;
+    if conflicts.iter().any(|c| !c.stale_reapable) {
+        return Ok(true);
+    }
+    if store.get_prd(&task.prd_id)?.status != PrdStatus::Approved {
+        return Ok(true);
+    }
+    for dep_id in &task.depends_on {
+        let dep_done = store
+            .get_task(dep_id)
+            .is_ok_and(|dep_task| dep_task.status == TaskStatus::Done);
+        if !dep_done {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn prepare_claim_git_isolation(
+    task: &TaskView,
+    args: &ClaimArgs,
+    ws: &ResolvedWorkspace,
+    now: Timestamp,
+    git_config: &GitCommandConfig,
+) -> Result<ClaimGitOutcome, CliError> {
+    let mode = if args.shared_tree {
+        ClaimIsolationMode::SharedTree
+    } else if args.worktree || args.worktree_path.is_some() {
+        ClaimIsolationMode::Worktree
+    } else {
+        ClaimIsolationMode::Auto
+    };
+    let explicit_git_required =
+        args.worktree || args.worktree_path.is_some() || args.base_ref.is_some();
+
+    let repo = match GitRepo::discover(&ws.working_dir) {
+        Ok(repo) => repo,
+        Err(err @ GitError::NotARepository { .. }) => {
+            if explicit_git_required {
+                return Err(CliError::Git(err));
+            }
+            return Ok(ClaimGitOutcome {
+                repo: None,
+                prepared: None,
+                mode,
+                action_label: "non_git",
+                worktree_created: false,
+                auto_enabled_worktree: false,
+                worktree_kind_hint: None,
+                worktree_path: None,
+                branch: None,
+                base_sha: None,
+                reason: "not inside a git repository; proceeding with state-only claim".to_owned(),
+            });
+        }
+        Err(err) => return Err(CliError::Git(err)),
+    };
+
+    // Count only live non-expired active claims on other tasks so stale claims due for
+    // auto-reap do not spuriously trigger auto-`--worktree`.
+    let active_claims_in_repo = ReadOnlyStore::open(&ws.state_dir)?
+        .list_active_claims()?
+        .into_iter()
+        .filter(|c| {
+            c.status == ClaimStatus::Active
+                && c.task_id != task.task_id
+                && c.lease_expires_at > now
+                && c.max_expires_at > now
+        })
+        .count();
+
+    let isolation = ClaimIsolationInput {
+        task_id: task.task_id.clone(),
+        task_title: task.title.clone(),
+        mode,
+        active_claims_in_repo,
+        custom_worktree_path: args.worktree_path.clone(),
+    };
+    let plan = plan_claim_isolation(&repo, &isolation)?;
+
+    if let Some(explicit_kind) = args.worktree_kind.map(WorktreeKind::from)
+        && plan.action == IsolationAction::CreateAnvilWorktree
+        && explicit_kind != WorktreeKind::AnvilManaged
+    {
+        return Err(CliError::InvalidInput(format!(
+            "cannot override --worktree-kind to '{explicit_kind}' when creating an Anvil-managed worktree"
+        )));
+    }
+
+    let head = repo.head_info()?;
+    if head.is_unborn
+        && !explicit_git_required
+        && plan.action != IsolationAction::CreateAnvilWorktree
+    {
+        return Ok(ClaimGitOutcome {
+            worktree_kind_hint: Some(plan.target_worktree_kind),
+            worktree_path: Some(repo.worktree_root().display().to_string()),
+            branch: head.branch,
+            base_sha: None,
+            action_label: isolation_action_label(plan.action),
+            worktree_created: false,
+            auto_enabled_worktree: false,
+            reason: format!("{} (unborn HEAD)", plan.reason),
+            repo: Some(repo),
+            prepared: None,
+            mode,
+        });
+    }
+
+    let mut request = ClaimWorktreeRequest::new(isolation);
+    if let Some(ref base_ref) = args.base_ref {
+        request.base_ref = base_ref.clone();
+    }
+    request.git_config = git_config.clone();
+
+    let prepared = prepare_claim_worktree(&repo, &request)?;
+    Ok(ClaimGitOutcome {
+        action_label: isolation_action_label(prepared.action),
+        worktree_created: prepared.created,
+        auto_enabled_worktree: prepared.auto_enabled_worktree,
+        worktree_kind_hint: Some(prepared.worktree_kind),
+        worktree_path: Some(prepared.worktree_root.display().to_string()),
+        branch: prepared.branch.clone(),
+        base_sha: Some(prepared.base_sha.clone()),
+        reason: prepared.reason.clone(),
+        repo: Some(repo),
+        prepared: Some(prepared),
+        mode,
+    })
+}
+
 pub fn handle_claim(
     args: ClaimArgs,
     global: &GlobalOpts,
@@ -792,17 +991,11 @@ pub fn handle_claim(
 ) -> Result<(String, Value), CliError> {
     let store = Store::open(&ws.state_dir)?;
     let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
+    let task = store.get_task(&task_id)?;
     let holder = resolve_actor(global.actor.as_deref(), "agent")?;
-    let identity = build_claim_identity(
-        &ws.working_dir,
-        args.harness.as_deref(),
-        args.session_id.as_deref(),
-        global.session_tag.as_deref(),
-        args.worktree_kind.map(WorktreeKind::from),
-    )?;
 
     let claim_id = match args.claim_id {
-        Some(raw) => ClaimId::new(raw)?,
+        Some(ref raw) => ClaimId::new(raw)?,
         None => {
             let seed = format!("{task_id}:{holder}:{}", now.to_rfc3339_z());
             let digest = sha256_hex(seed.as_bytes());
@@ -819,26 +1012,151 @@ pub fn handle_claim(
         .max(lease_ttl_secs)
         .min(lease_ttl_secs.saturating_mul(4));
     let max_claim_age_secs = args.max_age_secs.unwrap_or(default_max_age);
+    validate_lease_window(lease_ttl_secs, max_claim_age_secs)?;
 
-    let ev = store.claim_task(ClaimTaskInput {
+    // Validate & normalize harness/session/session_tag identity BEFORE creating any Git
+    // worktree or branch so invalid identity inputs can never leak a newly created worktree.
+    let mut identity = build_claim_identity(
+        &ws.working_dir,
+        args.harness.as_deref(),
+        args.session_id.as_deref(),
+        global.session_tag.as_deref(),
+        args.worktree_kind.map(WorktreeKind::from),
+    )?;
+
+    let git_config = GitCommandConfig::default();
+    let skip_git = should_skip_git_for_known_store_rejection(&store, &task, &claim_id, now)?;
+    let explicit_worktree_requested = args.worktree || args.worktree_path.is_some();
+    let explicit_git_required = explicit_worktree_requested || args.base_ref.is_some();
+
+    let git_outcome = if skip_git {
+        ClaimGitOutcome {
+            repo: None,
+            prepared: None,
+            mode: if args.shared_tree {
+                ClaimIsolationMode::SharedTree
+            } else if explicit_worktree_requested {
+                ClaimIsolationMode::Worktree
+            } else {
+                ClaimIsolationMode::Auto
+            },
+            action_label: "non_git",
+            worktree_created: false,
+            auto_enabled_worktree: false,
+            worktree_kind_hint: None,
+            worktree_path: None,
+            branch: None,
+            base_sha: None,
+            reason: "preflight delegated directly to store claim gate".to_owned(),
+        }
+    } else {
+        prepare_claim_git_isolation(&task, &args, ws, now, &git_config)?
+    };
+
+    if args.worktree_kind.is_none()
+        && let Some(kind) = git_outcome.worktree_kind_hint
+    {
+        identity.worktree_kind = Some(kind);
+    }
+
+    let ev = match store.claim_task(ClaimTaskInput {
         task_id: task_id.clone(),
         claim_id: claim_id.clone(),
-        holder,
+        holder: holder.clone(),
         lease_ttl_secs,
         max_claim_age_secs,
         identity,
         now,
-    })?;
+    }) {
+        Ok(ev) => {
+            // Guard against a rare TOCTOU race where a transient conflict cleared between
+            // preflight and `store.claim_task`, bypassing git isolation / dirty-tree checks.
+            if skip_git && (explicit_git_required || GitRepo::discover(&ws.working_dir).is_ok()) {
+                if let Err(rb_err) = store.release_claim(
+                    &claim_id,
+                    "rolled back claim acquired after transient conflict cleared before git isolation",
+                    holder.clone(),
+                    now,
+                ) {
+                    return Err(CliError::ClaimRollbackFailed {
+                        primary_code: "invalid_input",
+                        message: "concurrent claim state changed before git isolation could run"
+                            .to_owned(),
+                        rollback_error: rb_err.to_string(),
+                    });
+                }
+                return Err(CliError::InvalidInput(
+                    "concurrent claim conflict cleared before git isolation checks ran; please retry"
+                        .to_owned(),
+                ));
+            }
+            ev
+        }
+        Err(store_err) => {
+            if let (Some(repo), Some(prepared)) =
+                (git_outcome.repo.as_ref(), git_outcome.prepared.as_ref())
+                && prepared.created
+                && let Err(rb_err) = rollback_created_claim_worktree(repo, prepared, &git_config)
+            {
+                let primary = CliError::Store(store_err);
+                return Err(CliError::ClaimRollbackFailed {
+                    primary_code: primary.code(),
+                    message: primary.to_string(),
+                    rollback_error: rb_err.to_string(),
+                });
+            }
+            return Err(CliError::Store(store_err));
+        }
+    };
+
     let claim = store.get_claim(&claim_id)?;
-    let text = format!(
-        "Claimed {} as {} (gen={}, expires {})",
-        task_id, claim.claim_id, claim.generation, claim.lease_expires_at
-    );
+    let effective_worktree_kind = claim
+        .worktree_kind
+        .or(git_outcome.worktree_kind_hint)
+        .unwrap_or(WorktreeKind::Primary);
+    let text = if git_outcome.worktree_created {
+        format!(
+            "Claimed {} as {} (gen={}, expires {}, worktree={}, branch={})",
+            task_id,
+            claim.claim_id,
+            claim.generation,
+            claim.lease_expires_at,
+            git_outcome.worktree_path.as_deref().unwrap_or("-"),
+            git_outcome.branch.as_deref().unwrap_or("-"),
+        )
+    } else if matches!(
+        git_outcome.action_label,
+        "reuse_linked_harness" | "reuse_anvil_worktree"
+    ) {
+        format!(
+            "Claimed {} as {} (gen={}, expires {}, worktree={}, kind={})",
+            task_id,
+            claim.claim_id,
+            claim.generation,
+            claim.lease_expires_at,
+            git_outcome.worktree_path.as_deref().unwrap_or("-"),
+            effective_worktree_kind,
+        )
+    } else {
+        format!(
+            "Claimed {} as {} (gen={}, expires {})",
+            task_id, claim.claim_id, claim.generation, claim.lease_expires_at
+        )
+    };
     Ok((
         text,
         json!({
             "event_id": ev.id,
             "claim": claim,
+            "isolation_mode": isolation_mode_label(git_outcome.mode),
+            "isolation_action": git_outcome.action_label,
+            "worktree_created": git_outcome.worktree_created,
+            "auto_enabled_worktree": git_outcome.auto_enabled_worktree,
+            "worktree_kind": effective_worktree_kind,
+            "worktree_path": git_outcome.worktree_path,
+            "branch": git_outcome.branch,
+            "base_sha": git_outcome.base_sha,
+            "isolation_reason": git_outcome.reason,
         }),
     ))
 }

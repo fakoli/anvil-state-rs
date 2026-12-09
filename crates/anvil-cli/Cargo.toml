@@ -2,7 +2,7 @@
 name = "anvil-cli"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.95"
 license.workspace = true
 description = "Fast single-binary CLI for Anvil State-RS"
 
@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 anvil-core.workspace = true
+anvil-git.workspace = true
 anvil-mcp.workspace = true
 anvil-store.workspace = true
 chrono.workspace = true
