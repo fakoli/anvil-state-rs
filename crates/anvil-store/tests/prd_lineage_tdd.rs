@@ -368,6 +368,40 @@ mod rich_revisions {
     }
 
     #[test]
+    fn earlier_external_definition_wins_over_a_later_rich_definition() {
+        let lean = sample_prd_markdown("Demo", &[("R001", "Ship.")]);
+        let lean = lean.replace("## Goals\n", "## Goals\n\n[map]: docs/first.md\n");
+        let source = format!(
+            "{lean}\n## Architecture & Technical Constraints\n[Plan][map] ![Diagram][map]\n\n[map]: docs/second.md\n"
+        );
+        let parsed = parse_prd(&source).unwrap();
+        assert_eq!(
+            parsed.rich_context.sections[0].blocks[0].asset_references,
+            ["docs/first.md", "docs/first.md"]
+        );
+        let (dir, store, id, at) = fixture();
+        let outcome = sync(&store, &id, at, &source);
+        let EventPayload::PrdParsed(data) = &outcome.event().unwrap().payload else {
+            panic!("expected initial PRD")
+        };
+        assert_eq!(data.rich_reference_bindings["map"], "docs/first.md");
+        let mut corrupt = data.rich_context.clone();
+        corrupt.sections[0].blocks[0].asset_references[0] = "docs/second.md".to_owned();
+        assert!(
+            corrupt
+                .validate_for_replay(["R001"].into_iter(), &data.rich_reference_bindings)
+                .is_err()
+        );
+        fs::remove_file(store.managed_prd_path(&id)).unwrap();
+        let (replayed, _) = Store::replay_from_empty(dir.path()).unwrap();
+        let lineage = replayed.get_prd_lineage(&id).unwrap();
+        assert_eq!(
+            lineage.current_rich_context(&parsed.source_sha256),
+            Some(&parsed.rich_context)
+        );
+    }
+
+    #[test]
     fn nested_shortcuts_keep_the_full_document_resolution() {
         let lean = sample_prd_markdown("Demo", &[("R001", "Ship.")]);
         for location in ["### Second", "## Edge Cases & Failure Modes", "## Appendix"] {

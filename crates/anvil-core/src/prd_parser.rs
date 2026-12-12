@@ -495,8 +495,8 @@ impl PrdRichContext {
         self.validate_for_replay(requirement_ids, &BTreeMap::new())
     }
 
-    /// Capture only destinations used by the fragments but defined outside
-    /// them. Definitions in discarded sections are unavailable during replay.
+    /// Capture only references whose effective target would be missing or
+    /// different when parsing the stored fragments without the rest of the PRD.
     pub fn validate_for_sync<'a>(
         &self,
         requirement_ids: impl Iterator<Item = &'a str>,
@@ -509,38 +509,28 @@ impl PrdRichContext {
         }
         let known = requirement_ids.map(str::to_owned).collect();
         self.check_markdown(source, &known, |_| None)?;
-        let mut document = None;
-        let mut external = BTreeMap::new();
+        let document = std::cell::OnceCell::new();
         self.check_fragments(&known, |label| {
-            let parser = document.get_or_insert_with(|| MdParser::new(source));
+            let parser = document.get_or_init(|| MdParser::new(source));
             let destination = &parser.reference_definitions().get(label)?.dest;
-            if destination.len() > MAX_RICH_SECTION_BYTES || !is_safe_rich_asset(destination) {
-                return None;
-            }
-            external.insert(label.to_owned(), destination.to_string());
-            Some(destination.to_string())
-        })?;
-        Ok(external)
+            (destination.len() <= MAX_RICH_SECTION_BYTES).then(|| destination.to_string())
+        })
     }
 
-    /// Re-derive every annotation from the immutable fragments, resolving only
-    /// the references whose definitions are absent from the rich sections.
+    /// Re-derive annotations with the effective bindings from the source event.
     pub fn validate_for_replay<'a>(
         &self,
         requirement_ids: impl Iterator<Item = &'a str>,
         external: &BTreeMap<String, String>,
     ) -> Result<(), &'static str> {
         let known = requirement_ids.map(str::to_owned).collect();
-        let mut used = BTreeSet::new();
-        self.check_fragments(&known, |label| {
-            let (key, destination) = external.get_key_value(label)?;
-            if destination.len() > MAX_RICH_SECTION_BYTES || !is_safe_rich_asset(destination) {
-                return None;
-            }
-            used.insert(key);
-            Some(destination.clone())
+        let used = self.check_fragments(&known, |label| {
+            external
+                .get(label)
+                .filter(|value| value.len() <= MAX_RICH_SECTION_BYTES)
+                .cloned()
         })?;
-        if used.len() != external.len() {
+        if &used != external {
             return Err("Unused rich PRD reference binding");
         }
         Ok(())
@@ -549,10 +539,10 @@ impl PrdRichContext {
     fn check_fragments(
         &self,
         known: &BTreeSet<String>,
-        resolve: impl FnMut(&str) -> Option<String>,
-    ) -> Result<(), &'static str> {
+        resolve: impl Fn(&str) -> Option<String>,
+    ) -> Result<BTreeMap<String, String>, &'static str> {
         if self.is_empty() {
-            return Ok(());
+            return Ok(BTreeMap::new());
         }
         // Preserve the document order. Parsing blocks in isolation can change
         // which target wins, e.g. [Design [v1]](doc.md) with [v1] defined later.
@@ -589,8 +579,8 @@ impl PrdRichContext {
         &self,
         markdown: &str,
         known: &BTreeSet<String>,
-        resolve: impl FnMut(&str) -> Option<String>,
-    ) -> Result<(), &'static str> {
+        resolve: impl Fn(&str) -> Option<String>,
+    ) -> Result<BTreeMap<String, String>, &'static str> {
         let line_starts = compute_line_starts(markdown);
         let headings = extract_root_atx_headings(markdown, &line_starts);
         let sections: Vec<_> = h2_section_ranges(&headings, markdown.len())
@@ -601,7 +591,7 @@ impl PrdRichContext {
             })
             .collect();
         let mut diags = DiagCollector::default();
-        let parsed = parse_rich_context(
+        let (parsed, used) = parse_rich_context(
             markdown,
             &sections,
             &line_starts,
@@ -612,7 +602,7 @@ impl PrdRichContext {
         if !diags.is_empty() || &parsed != self {
             return Err("Rich PRD annotations do not match Markdown");
         }
-        Ok(())
+        Ok(used)
     }
 }
 
@@ -854,7 +844,7 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
     };
     let known_req_ids: BTreeSet<String> = requirements.iter().map(|r| r.id.clone()).collect();
 
-    let rich_context = parse_rich_context(
+    let (rich_context, _) = parse_rich_context(
         markdown,
         &rich_headings,
         &line_starts,
@@ -983,11 +973,12 @@ fn parse_rich_context(
     line_starts: &[usize],
     known_req_ids: &BTreeSet<String>,
     diags: &mut DiagCollector,
-    mut resolve: impl FnMut(&str) -> Option<String>,
-) -> PrdRichContext {
+    resolve: impl Fn(&str) -> Option<String>,
+) -> (PrdRichContext, BTreeMap<String, String>) {
     let mut rich = PrdRichContext::default();
+    let mut bindings = BTreeMap::new();
     if sections.is_empty() {
-        return rich;
+        return (rich, bindings);
     }
     // Resolve references in the full document, even when a definition occurs in
     // another block. CommonMark excludes code, comments and escaped markers.
@@ -996,11 +987,9 @@ fn parse_rich_context(
     // interpreting ordinary bracketed prose as a broken shortcut link.
     let missing_reference = |link: pulldown_cmark::BrokenLink<'_>| {
         use pulldown_cmark::LinkType;
-        if let Some(destination) = resolve(&link.reference) {
-            return Some((destination.into(), "".into()));
-        }
-        matches!(link.link_type, LinkType::Reference | LinkType::Collapsed)
-            .then(|| ("".into(), "".into()))
+        (matches!(link.link_type, LinkType::Reference | LinkType::Collapsed)
+            || resolve(&link.reference).is_some())
+        .then(|| ("".into(), "".into()))
     };
     let mut annotations = MdParser::new_with_broken_link_callback(
         markdown,
@@ -1082,7 +1071,25 @@ fn parse_rich_context(
                 let line = byte_offset_to_line(line_starts, offset);
                 let prefix = markdown[line_starts[line - 1]..offset].trim_end_matches([' ', '\t']);
                 match event {
-                    MdEvent::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                    MdEvent::Start(
+                        Tag::Link {
+                            id, mut dest_url, ..
+                        }
+                        | Tag::Image {
+                            id, mut dest_url, ..
+                        },
+                    ) => {
+                        // The first definition in the PRD wins. An earlier external
+                        // definition can shadow a local one, so the broken-link
+                        // callback alone cannot restore full-document precedence.
+                        // Inline links have no reference ID and cannot be overridden.
+                        if !id.is_empty()
+                            && let Some(target) = resolve(&id)
+                            && target != dest_url.as_ref()
+                        {
+                            bindings.insert(id.into_string(), target.clone());
+                            dest_url = target.into();
+                        }
                         asset_bytes += dest_url.len();
                         if asset_bytes > MAX_RICH_SECTION_BYTES {
                             diags.push(
@@ -1143,7 +1150,7 @@ fn parse_rich_context(
             blocks,
         });
     }
-    rich
+    (rich, bindings)
 }
 
 #[derive(Default)]
