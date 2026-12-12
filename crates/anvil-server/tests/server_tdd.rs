@@ -3970,3 +3970,163 @@ async fn server_tdd_read_pool_drains_ui_burst_without_spurious_503() {
         );
     }
 }
+
+#[tokio::test]
+async fn server_tdd_v04_t002_container_bind_opt_in_public_port_host_origin_and_auth_guards() {
+    use anvil_server::{ServerError, WebAuthMode, parse_bind_addr};
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let browse_root = tmp.path().join("workspaces");
+    std::fs::create_dir_all(&browse_root).expect("mkdir workspaces");
+    let settings_path = tmp.path().join("web-settings.yaml");
+
+    // 1. Default ServerConfig refuses non-loopback bind without opt-in.
+    let mut no_opt_cfg = ServerConfig::loopback(settings_path.clone());
+    no_opt_cfg.bind_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8780));
+    assert!(matches!(
+        no_opt_cfg.validate(),
+        Err(ServerError::NonLoopbackBind(_))
+    ));
+
+    // 2. Opt-in non-loopback requires explicit existing non-symlink browse_root.
+    let mut no_browse_cfg = ServerConfig::loopback(settings_path.clone());
+    no_browse_cfg.bind_addr = parse_bind_addr("0.0.0.0", 0, true).expect("parse 0.0.0.0");
+    no_browse_cfg.allow_non_loopback = true;
+    assert!(matches!(
+        no_browse_cfg.validate(),
+        Err(ServerError::InvalidConfig(_))
+    ));
+
+    // 3. Writable non-loopback requires explicit auth mode; unavailable modes fail closed.
+    let mut rw_no_auth = no_browse_cfg.clone();
+    rw_no_auth.browse_root = Some(browse_root.clone());
+    rw_no_auth.allow_writes = true;
+    rw_no_auth.actor = Some(ActorId::new("container-op").expect("actor"));
+    assert!(matches!(
+        rw_no_auth.validate(),
+        Err(ServerError::InvalidConfig(_))
+    ));
+
+    for mode in [WebAuthMode::ApiKey, WebAuthMode::Tailscale] {
+        let mut unavail = rw_no_auth.clone();
+        unavail.auth_mode = mode;
+        assert!(
+            matches!(unavail.validate(), Err(ServerError::InvalidConfig(_))),
+            "unavailable auth mode {mode:?} must fail closed before bind"
+        );
+    }
+
+    // 4. public_port == Some(0) and wildcard/forged allowed_https_origins fail closed.
+    let mut bad_pub_port = no_browse_cfg.clone();
+    bad_pub_port.browse_root = Some(browse_root.clone());
+    bad_pub_port.public_port = Some(0);
+    assert!(matches!(
+        bad_pub_port.validate(),
+        Err(ServerError::InvalidConfig(_))
+    ));
+
+    for bad_origin in [
+        "*",
+        "https://*.example.test",
+        "http://anvil.example.test",
+        "https://0.0.0.0:8443",
+    ] {
+        let mut bad_org_cfg = no_browse_cfg.clone();
+        bad_org_cfg.browse_root = Some(browse_root.clone());
+        bad_org_cfg.allowed_https_origins = vec![bad_origin.to_owned()];
+        assert!(
+            matches!(bad_org_cfg.validate(), Err(ServerError::InvalidConfig(_))),
+            "invalid origin {bad_origin:?} must fail closed"
+        );
+    }
+
+    // 5. Valid read-only opt-in container config binds 0.0.0.0:0 and enforces remapped
+    //    public_port + allowed_https_origins while rejecting wildcards and forged headers with 403.
+    let mut valid_cfg = ServerConfig::loopback(settings_path);
+    valid_cfg.bind_addr = parse_bind_addr("0.0.0.0", 0, true).expect("parse 0.0.0.0");
+    valid_cfg.allow_non_loopback = true;
+    valid_cfg.browse_root = Some(browse_root);
+    valid_cfg.public_port = Some(18780);
+    valid_cfg.allowed_https_origins = vec!["https://anvil.example.test".to_owned()];
+    valid_cfg.enable_fs_watcher = false;
+
+    let server = AnvilServer::new(valid_cfg).expect("valid container server");
+    let bound = server.bind().await.expect("bind 0.0.0.0:0");
+    let bound_port = bound.local_addr().port();
+    assert_eq!(
+        bound.local_addr().ip(),
+        std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    );
+    let router = bound.router();
+
+    let send = |host: &str, origin: Option<&str>| {
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v2/catalog")
+            .header(header::HOST, host);
+        if let Some(org) = origin {
+            builder = builder.header(header::ORIGIN, org);
+        }
+        builder.body(Body::empty()).expect("request")
+    };
+
+    // Allowed: remapped public port, bound port, configured HTTPS origin.
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(send("127.0.0.1:18780", Some("http://127.0.0.1:18780")))
+            .await
+            .expect("remapped")
+            .status(),
+        StatusCode::OK
+    );
+    let bound_host = format!("127.0.0.1:{bound_port}");
+    let bound_origin = format!("http://127.0.0.1:{bound_port}");
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(send(&bound_host, Some(&bound_origin)))
+            .await
+            .expect("bound port")
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(send(
+                "anvil.example.test",
+                Some("https://anvil.example.test")
+            ))
+            .await
+            .expect("https origin")
+            .status(),
+        StatusCode::OK
+    );
+
+    // Forbidden (403): wildcards, forged hosts/origins, wrong ports, wrong schemes, 0.0.0.0, localhost.
+    for (host, origin) in [
+        ("*", None),
+        ("anvil.example.test", Some("*")),
+        ("anvil.example.test", Some("https://*.example.test")),
+        ("evil.example.test", Some("https://evil.example.test")),
+        ("0.0.0.0:18780", None),
+        ("localhost:18780", Some("http://localhost:18780")),
+        ("127.0.0.1:29999", Some("http://127.0.0.1:29999")),
+        ("127.0.0.1:18780", Some("https://127.0.0.1:18780")),
+        ("127.0.0.1:18780", Some(bound_origin.as_str())),
+        ("anvil.example.test", Some("http://anvil.example.test")),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(send(host, origin))
+            .await
+            .expect("forbidden check");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "Host={host:?} Origin={origin:?} must return 403"
+        );
+    }
+}
