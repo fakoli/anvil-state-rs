@@ -865,6 +865,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Execution mode (default: smoke).",
     )
     parser.add_argument(
+        "--qualify",
+        action="store_true",
+        help="Alias for `--mode measure` (or `--mode evaluate` when `--reports` is supplied).",
+    )
+    parser.add_argument(
+        "--runtime",
+        default=os.environ.get("CONTAINER_RUNTIME", "docker"),
+        choices=("docker", "podman"),
+        help="Container CLI binary to invoke (`docker` or `podman`, default: `docker` or `$CONTAINER_RUNTIME`).",
+    )
+    parser.add_argument(
         "--image",
         default="anvil-rs:acceptance",
         help="Docker image tag/ref to build or test (default: anvil-rs:acceptance).",
@@ -946,7 +957,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     repo_root = pathlib.Path(__file__).resolve().parent.parent
 
-    if args.mode == "evaluate":
+    mode = args.mode
+    if args.qualify:
+        mode = "evaluate" if args.reports else "measure"
+
+    if mode == "evaluate":
         if not args.reports:
             print(
                 json.dumps(
@@ -974,7 +989,7 @@ def main(argv: list[str] | None = None) -> int:
         emit_report(result, args.report_out)
         return 0 if result["passed"] else 1
 
-    docker = DockerClient()
+    docker = DockerClient(docker_bin=args.runtime)
     run_id = uuid.uuid4().hex[:12]
     host_arch = normalize_arch()
     target_arch = normalize_arch(args.platform) if args.platform else host_arch
@@ -983,7 +998,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.skip_build:
         docker.build(repo_root, args.image, platform_arg=args.platform)
 
-    if args.mode == "smoke":
+    if mode == "smoke":
         smoke = run_smoke_suite(docker, image_ref=args.image, run_id=run_id)
         image_digest = docker.inspect_image_id(args.image)
         compressed_bytes = docker.measure_compressed_layers_bytes(args.image)

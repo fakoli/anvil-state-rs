@@ -156,14 +156,14 @@ python3 scripts/container_acceptance.py
 
 # Native architecture measurement (20 PID-1 starts, 100 snapshot reads, 30s warm RSS, compressed layer sum)
 python3 scripts/container_acceptance.py \
-  --mode measure \
+  --qualify \
   --image anvil-rs:release-amd64 \
   --skip-build \
   --report-out artifacts/qualification-amd64.json
 
 # Multi-architecture release qualification gate (requires passing native linux/amd64 + linux/arm64 reports)
 python3 scripts/container_acceptance.py \
-  --mode evaluate \
+  --qualify \
   --reports artifacts/qualification-amd64.json artifacts/qualification-arm64.json
 ```
 

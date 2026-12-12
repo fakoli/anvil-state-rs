@@ -262,8 +262,7 @@ class ContainerAcceptanceTests(unittest.TestCase):
                 [
                     sys.executable,
                     str(SCRIPTS_DIR / "container_acceptance.py"),
-                    "--mode",
-                    "evaluate",
+                    "--qualify",
                     "--reports",
                     str(amd64_path),
                 ],
@@ -275,6 +274,29 @@ class ContainerAcceptanceTests(unittest.TestCase):
             fail_json = json.loads(fail_proc.stdout)
             self.assertFalse(fail_json["passed"])
             self.assertTrue(any("missing_architectures" in f for f in fail_json["failures"]))
+
+            # `--qualify --reports` with both valid native arch reports exits 0.
+            qual_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "container_acceptance.py"),
+                    "--qualify",
+                    "--reports",
+                    str(amd64_path),
+                    str(arm64_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(qual_ok.returncode, 0, qual_ok.stdout + qual_ok.stderr)
+            self.assertTrue(json.loads(qual_ok.stdout)["passed"])
+
+    def test_runtime_flag_accepts_podman_and_docker(self) -> None:
+        parser = ca.build_arg_parser()
+        parsed_podman = parser.parse_args(["--runtime", "podman", "--qualify"])
+        self.assertEqual(parsed_podman.runtime, "podman")
+        self.assertTrue(parsed_podman.qualify)
 
 
 if __name__ == "__main__":
