@@ -893,6 +893,10 @@ async fn full_end_to_end_mcp_workflow_delegates_directly_to_store_and_core() {
         )
         .await;
     assert_eq!(packet["task_id"], "T001");
+    assert_eq!(
+        packet["packet"]["constraints"],
+        json!(["Non-goal: No external network calls."])
+    );
     let packet_path = PathBuf::from(packet["written_path"].as_str().expect("written_path"));
     assert!(packet_path.is_file());
     assert!(
@@ -3375,4 +3379,159 @@ async fn rust_namespace_overrides_fail_closed_without_mutating_legacy_state_hash
         fixtures_before,
         "failed legacy overrides must not mutate any fixture files"
     );
+}
+
+#[tokio::test]
+async fn mcp_packet_context_is_complete_scoped_and_fails_closed_before_writing() {
+    let (_tmp, _home, repo, env) = make_repo_and_home();
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            planning_override: Some(true),
+            ..McpServerConfig::default()
+        },
+        env,
+    )
+    .await;
+    client
+        .call_ok("init_project", json!({"name":"Packets"}))
+        .await;
+    let source = repo.join("source.md");
+    let lean = SAMPLE_PRD_SIMPLE
+        .replace("## Non-Goals\n\n- None.\n", "")
+        .replace("src/other.rs", "tests/other.rs")
+        .replace(
+            "## Requirements\n",
+            "## Requirements\n- R002: Other feature.\n",
+        );
+    fs::write(&source, &lean).unwrap();
+    let parse_args = json!({"prd":"feature-x", "file":source});
+    let parsed = client.call_ok("parse_prd", parse_args.clone()).await;
+    let managed = Path::new(parsed["managed_prd_path"].as_str().unwrap());
+    client
+        .call_ok("plan_tasks", json!({"prd":"feature-x"}))
+        .await;
+    let tool = "generate_work_packet";
+    let packet_args = json!({"task_id":"feature-x:T001","write_to_packets_dir":true});
+    let initial = client.call_ok(tool, packet_args.clone()).await;
+    let written = Path::new(initial["written_path"].as_str().unwrap());
+    let baseline = &initial["packet"];
+    assert_eq!(baseline["constraints"], json!([]));
+    assert_eq!(baseline["decisions"], json!([]));
+    assert_eq!(baseline["packet_context_bytes"], 0);
+    assert_eq!(
+        baseline["required_proofs"][0]["command"],
+        "echo verified-t001"
+    );
+    assert_eq!(baseline["assumptions"][0]["id"], "A001");
+    assert_eq!(baseline["claims"][0]["id"], "result_ok");
+
+    let non_goal = "Replicate data\n  to a remote service.";
+    let decision = "D007: Permit access only\n  to the owner.";
+    let tree = format!(
+        "~~~text\nroot/\n{}    leaf\n~~~\n[layout](https://example.test/view.svg)\n",
+        "  branch/\n".repeat(1_000)
+    );
+    let rich = format!(
+        "{lean}\n## Non-Goals\n- {non_goal}\n## Decisions\n- {decision}\n\
+         ## Architecture & Technical Constraints\nKeep changes local.\n\
+         ### Storage\n**Requirements:** R001\n{tree}\
+         ### Other\n**Requirements:** R002\nUnrelated rule.\n\
+         ## Edge Cases & Failure Modes\n### Recovery\n**Required:** true\nKeep backups.\n\
+         ## Problem Statement\npassword=optional_fixture\n~~~text\n{}\n~~~\n### Detail\n{}\n",
+        "oversized".repeat(1_024),
+        "🌍".repeat(3_000)
+    );
+    fs::write(&source, rich).unwrap();
+    client.call_ok("parse_prd", parse_args.clone()).await;
+    for (task_id, variant, limit) in [
+        ("feature-x:T001", "full", 8192),
+        ("feature-x:T002", "lightweight", 2048),
+    ] {
+        let response = client
+            .call_raw(tool, json!({"task_id":task_id,"write_to_packets_dir":true}))
+            .await;
+        let result = &response["result"];
+        let envelope = &result["structuredContent"];
+        assert_eq!(result["isError"], false, "{}", envelope["error"]);
+        assert_eq!(
+            &serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+            envelope
+        );
+        let data = &envelope["data"];
+        let packet = &data["packet"];
+        let markdown = data["markdown"].as_str().unwrap();
+        assert_eq!(
+            markdown,
+            fs::read_to_string(data["written_path"].as_str().unwrap()).unwrap()
+        );
+        assert_eq!(packet["variant"], variant);
+        assert_eq!(packet["decisions"][0]["decision"], decision);
+        assert!(markdown.contains(decision));
+        for text in [non_goal, "Keep changes local.", &tree, "Keep backups."] {
+            assert!(markdown.contains(text));
+            assert!(
+                packet["constraints"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.as_str().unwrap().contains(text))
+            );
+        }
+        let optional = packet["optional_context"].as_str().unwrap();
+        assert!(optional.contains("[REDACTED]") && optional.contains('🌍'));
+        assert!(optional.ends_with("(+2 optional items omitted)"));
+        assert!(optional.len() <= limit && optional.len() > limit - 8);
+        assert_eq!(packet["omitted_optional_items"], 2);
+        assert_eq!(packet["optional_context_bytes"], optional.len());
+        let mandatory = packet["mandatory_context_bytes"].as_u64().unwrap();
+        assert!(mandatory > 8192);
+        assert_eq!(
+            packet["packet_context_bytes"],
+            mandatory + optional.len() as u64
+        );
+        for phrase in ["optional_fixture", "oversized", "Unrelated rule."] {
+            assert!(!response.to_string().contains(phrase));
+        }
+        if task_id == "feature-x:T001" {
+            for key in [
+                "description",
+                "assumptions",
+                "verification",
+                "required_proofs",
+                "claims",
+                "artifact_assertions",
+            ] {
+                assert_eq!(packet[key], baseline[key]);
+            }
+        }
+    }
+
+    let previous = fs::read(written).unwrap();
+    let assert_refused = |response: Value| {
+        let envelope = &response["result"]["structuredContent"];
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(envelope["error"]["code"], "packet_error");
+        assert!(envelope.get("data").is_none());
+        assert!(!response.to_string().contains("unsafe_fixture"));
+        assert_eq!(fs::read(written).unwrap(), previous);
+    };
+    fs::write(managed, &lean).unwrap();
+    assert_refused(client.call_raw(tool, packet_args.clone()).await);
+    fs::write(managed, "malformed PRD").unwrap();
+    assert_refused(client.call_raw(tool, packet_args.clone()).await);
+    fs::remove_file(managed).unwrap();
+    assert_refused(client.call_raw(tool, packet_args.clone()).await);
+    for invalid in [
+        format!("{lean}\n## Non-Goals\n- Send data\n  password=unsafe_fixture\n"),
+        lean.replace("Verification runs offline.", "Use password=unsafe_fixture"),
+        // A packet can fit by itself yet exceed the stdio line limit once the
+        // JSON-RPC response carries both text and structured content.
+        format!("{lean}\n## Non-Goals\n- {}\n", "\"".repeat(1_500_000)),
+    ] {
+        fs::write(&source, invalid).unwrap();
+        client.call_ok("parse_prd", parse_args.clone()).await;
+        assert_refused(client.call_raw(tool, packet_args.clone()).await);
+    }
+    client.shutdown().await;
 }

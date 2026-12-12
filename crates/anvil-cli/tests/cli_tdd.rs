@@ -147,6 +147,15 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     let (ok, _) = run_json(&state_dir, &["task", "ready", "--id", "T001"]);
     assert!(ok);
 
+    // A manually created PRD and task have no managed source.
+    let (ok, packet) = run_json(&state_dir, &["packet", "T001"]);
+    assert!(ok, "{packet}");
+    assert_eq!(packet["data"]["packet"]["packet_context_bytes"], 0);
+    assert_eq!(
+        packet["data"]["packet"]["required_proofs"][1]["command"],
+        verify_cmd_2
+    );
+
     // 5. Claim -> Progress-gated Renew -> Submit
     let (ok, _) = run_json(
         &state_dir,
@@ -1157,6 +1166,10 @@ fn cli_full_surface_prd_parse_plan_score_next_packet_preflight_snapshot_drift_an
         &["--cwd", repo_s, "--json", "packet", "T001"],
     );
     assert!(ok, "packet failed: {pkt_json} / {err}");
+    assert_eq!(
+        pkt_json["data"]["packet"]["constraints"],
+        serde_json::json!(["Non-goal: No external network calls."])
+    );
     assert!(
         pkt_json["data"]["markdown"]
             .as_str()
@@ -7310,4 +7323,144 @@ fn v04_t004_doctor_emits_structured_wal_mount_diagnostics_for_local_unsafe_and_u
         anvil_core::sha256_hex(&fs::read(state_dir.join("events.jsonl")).unwrap()),
         events_sha_before
     );
+}
+
+#[test]
+fn cli_packet_context_preserves_controls_and_refuses_unverified_source_or_unsafe_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    fs::create_dir(&home).unwrap();
+    assert!(
+        Command::new("git")
+            .env("HOME", &home)
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let run = |args: &[&str]| {
+        let mut command = vec!["--json"];
+        command.extend_from_slice(args);
+        run_cli_with_env(Some(&repo), &[("HOME", home.to_str().unwrap())], &command)
+    };
+    let success = |args: &[&str]| {
+        let (ok, response, _, stderr) = run(args);
+        assert!(ok, "{args:?} failed: {response} / {stderr}");
+        response["data"].clone()
+    };
+    success(&["init", "--name", "Packet context"]);
+    let parse = |source: &str| {
+        fs::write(repo.join("source.md"), source).unwrap();
+        let parsed = success(&["prd", "parse", "--file", "source.md"]);
+        std::path::PathBuf::from(parsed["managed_prd_path"].as_str().unwrap())
+    };
+
+    let lean = sample_prd_markdown("Packet context")
+        .replace("## Non-Goals\n\n- No external network calls.\n", "")
+        .replace("src/core.rs", "tests/core.rs");
+    let managed = parse(&lean);
+    success(&["plan"]);
+    let packet_args = ["packet", "T001", "--write-to-packets-dir"];
+    let initial = success(&packet_args);
+    let written = Path::new(initial["written_path"].as_str().unwrap());
+    let baseline = &initial["packet"];
+    assert_eq!(baseline["constraints"], serde_json::json!([]));
+    assert_eq!(baseline["decisions"], serde_json::json!([]));
+    assert_eq!(baseline["packet_context_bytes"], 0);
+    assert_eq!(
+        baseline["required_proofs"][0]["command"],
+        "printf 'core-ok'"
+    );
+    assert_eq!(baseline["assumptions"][0]["id"], "A001");
+
+    let non_goal = "Replicate data\n  to a remote service.";
+    let decision = "D007: Permit access only\n  to the owner.";
+    let tree = format!(
+        "~~~text\nroot/\n{}    leaf\n~~~\n[layout](docs/layout.svg)\n",
+        "  branch/\n".repeat(1_000)
+    );
+    let rich = format!(
+        "{lean}\n## Non-Goals\n- {non_goal}\n## Decisions\n- {decision}\n\
+         ## Architecture & Technical Constraints\nKeep changes local.\n\
+         ### Storage\n**Requirements:** R001\n{tree}\
+         ## Rollout, Observability & Rollback\n### Recovery\n**Required:** true\nKeep backups.\n\
+         ## Problem Statement\npassword=optional_fixture\n~~~text\n{}\n~~~\n### Detail\n{}\n",
+        "oversized".repeat(1_024),
+        "🌍".repeat(3_000)
+    );
+    parse(&rich);
+    for (task_id, variant, limit) in [("T001", "lightweight", 2048), ("T002", "full", 8192)] {
+        let data = success(&["packet", task_id, "--write-to-packets-dir"]);
+        let packet = &data["packet"];
+        let markdown = data["markdown"].as_str().unwrap();
+        assert_eq!(
+            markdown,
+            fs::read_to_string(data["written_path"].as_str().unwrap()).unwrap()
+        );
+        assert_eq!(packet["variant"], variant);
+        assert_eq!(packet["decisions"][0]["decision"], decision);
+        assert!(markdown.contains(decision));
+        for text in [non_goal, "Keep changes local.", &tree, "Keep backups."] {
+            assert!(markdown.contains(text));
+            assert!(
+                packet["constraints"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.as_str().unwrap().contains(text))
+            );
+        }
+        let optional = packet["optional_context"].as_str().unwrap();
+        assert!(optional.contains("[REDACTED]") && optional.contains('🌍'));
+        assert!(optional.ends_with("(+2 optional items omitted)"));
+        assert!(optional.len() <= limit && optional.len() > limit - 8);
+        assert_eq!(packet["omitted_optional_items"], 2);
+        assert_eq!(packet["optional_context_bytes"], optional.len());
+        let mandatory = packet["mandatory_context_bytes"].as_u64().unwrap();
+        assert!(mandatory > 8192);
+        assert_eq!(
+            packet["packet_context_bytes"],
+            mandatory + optional.len() as u64
+        );
+        assert!(!data.to_string().contains("optional_fixture"));
+        assert!(!markdown.contains("oversized"));
+        if task_id == "T001" {
+            for key in [
+                "description",
+                "assumptions",
+                "verification",
+                "required_proofs",
+            ] {
+                assert_eq!(packet[key], baseline[key]);
+            }
+        }
+    }
+
+    let previous = fs::read(written).unwrap();
+    let refuses = || {
+        let (ok, response, stdout, stderr) = run(&packet_args);
+        assert!(!ok);
+        assert_eq!(response["error"]["code"], "packet_error");
+        assert!(response.get("data").is_none());
+        assert!(!stdout.contains("unsafe_fixture") && !stderr.contains("unsafe_fixture"));
+        assert_eq!(fs::read(written).unwrap(), previous);
+    };
+    fs::write(&managed, &lean).unwrap();
+    refuses();
+    fs::write(&managed, "malformed PRD").unwrap();
+    refuses();
+    fs::remove_file(&managed).unwrap();
+    refuses();
+    parse(&format!(
+        "{lean}\n## Decisions\n- Stay local\n  password=unsafe_fixture\n"
+    ));
+    refuses();
+    // Assumptions and proofs also must not be changed by envelope redaction.
+    parse(&lean.replace(
+        "Local verification runs offline.",
+        "Use password=unsafe_fixture",
+    ));
+    refuses();
 }
