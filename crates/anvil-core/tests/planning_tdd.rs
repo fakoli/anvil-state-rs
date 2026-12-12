@@ -1834,27 +1834,30 @@ Migration: backfill drafts.
 [help]: docs/help.md
 "#
     );
-    for link in ["[the guide][help]", "[help][]", "[help]"] {
-        let document = source.replace("[the guide][help]", link);
-        let assess = |input: &str| {
-            assess_behavioral_readiness_with_profile(
-                &parse_prd(input).unwrap(),
-                ReadinessProfile::Rich,
-            )
-            .findings
-            .into_iter()
-            .map(|finding| finding.id)
-            .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            assess(&document),
-            ["BR-RICH-KPI", "BR-RICH-ROLLOUT"],
-            "{link}"
-        );
-        assert!(
-            assess(&document.replace("Editors", "[role]"))
-                .iter()
-                .any(|id| id == "BR-001")
-        );
+    for reference_heading in ["### References", "## References"] {
+        let source = source.replace("### References", reference_heading);
+        for link in ["[the guide][help]", "[help][]", "[help]"] {
+            let document = source.replace("[the guide][help]", link);
+            let assess = |input: &str| {
+                assess_behavioral_readiness_with_profile(
+                    &parse_prd(input).unwrap(),
+                    ReadinessProfile::Rich,
+                )
+                .findings
+                .into_iter()
+                .map(|finding| finding.id)
+                .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                assess(&document),
+                ["BR-RICH-KPI", "BR-RICH-ROLLOUT"],
+                "{link}"
+            );
+            assert!(
+                assess(&document.replace("Editors", "[role]"))
+                    .iter()
+                    .any(|id| id == "BR-001")
+            );
+        }
     }
 }

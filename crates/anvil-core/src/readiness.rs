@@ -616,47 +616,27 @@ fn decision_text(prd: &ParsedPrd, kind: RichSectionKind) -> String {
     else {
         return decisions;
     };
-    let shortcut_labels = std::cell::OnceCell::new();
     for block in &section.blocks {
         let mut body = String::new();
         let mut skip_text = false;
         let mut has_heading = false;
-        // Reference definitions can live in another section. Only their
-        // visible labels matter here. Bare [role] prompts remain plain text.
-        let external_label = |link: pulldown_cmark::BrokenLink<'_>| {
-            if block.asset_references.is_empty() {
-                return None;
-            }
-            if link.link_type == LinkType::Shortcut {
-                let labels = shortcut_labels.get_or_init(|| {
-                    let mut labels = BTreeSet::new();
-                    for fragment in prd
-                        .rich_context
-                        .sections
-                        .iter()
-                        .flat_map(|section| &section.blocks)
-                    {
-                        let parser = Parser::new(&fragment.markdown);
-                        labels.extend(
-                            parser
-                                .reference_definitions()
-                                .iter()
-                                .map(|(label, _)| label.to_lowercase()),
-                        );
-                    }
-                    labels
-                });
-                if !labels.contains(&link.reference.to_lowercase()) {
-                    return None;
-                }
-            }
-            Some(("".into(), "".into()))
+        // Even definitions outside the rich sections contribute destinations.
+        // Recognize external labels only if the full-document parser resolved
+        // every candidate. Extra bracketed text may be an unfinished prompt.
+        let external_label = |_: pulldown_cmark::BrokenLink<'_>| Some(("".into(), "".into()));
+        let parse = |resolve| {
+            Parser::new_with_broken_link_callback(
+                &block.markdown,
+                pulldown_cmark::Options::empty(),
+                resolve,
+            )
         };
-        for event in Parser::new_with_broken_link_callback(
-            &block.markdown,
-            pulldown_cmark::Options::empty(),
-            Some(external_label),
-        ) {
+        let resolved = !block.asset_references.is_empty()
+            && parse(Some(external_label))
+                .filter(|event| matches!(event, Event::Start(Tag::Link { .. } | Tag::Image { .. })))
+                .count()
+                == block.asset_references.len();
+        for event in parse(resolved.then_some(external_label)) {
             match event {
                 Event::Start(Tag::Heading { .. }) if body.is_empty() => has_heading = true,
                 Event::Start(
