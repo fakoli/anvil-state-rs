@@ -1490,6 +1490,10 @@ fn rich_sections_reject_duplicate_aliases_controls_and_excess_bytes_with_bounded
             PrdErrorCode::DuplicateId,
         ),
         (
+            "## Problem Statement\u{85}\nKeep this clean.",
+            PrdErrorCode::UnsafeControlChar,
+        ),
+        (
             "## Target Users & Journeys\nOperator\u{202e} role",
             PrdErrorCode::UnsafeControlChar,
         ),
@@ -1546,6 +1550,7 @@ fn rich_sections_round_trip_in_source_order_with_scoped_and_global_fragments() {
 ~~~mermaid
 graph LR
   Draft --> Preview
+**Required: true
 ~~~
 ```json
 {"example": "[literal](../not-an-asset)"}
@@ -1621,6 +1626,13 @@ Watch failures.
 #[test]
 fn rich_metadata_cannot_silently_broaden_scope_or_drop_required_context() {
     for invalid in [
+        "**Requirements:**R999",
+        "**requirements** R002",
+        "**required** true",
+        "**Requirements: R003**",
+        "**Required: true**",
+        "**Requirements: R002",
+        "**Required: true",
         "**Requirements** R001",
         "**Requirements:** R003",
         "**Requirements:** R001,,R002",
@@ -1640,6 +1652,8 @@ fn rich_metadata_cannot_silently_broaden_scope_or_drop_required_context() {
 #[test]
 fn rich_assets_allow_only_repository_relative_paths_and_well_formed_https_references() {
     for invalid in [
+        "![asset][missing]",
+        "[asset][missing]",
         "[asset](docs/broken link.png)",
         "[asset](   )",
         "[asset](../private.md)",
@@ -1680,4 +1694,27 @@ fn indented_rich_headings_preserve_their_leading_spaces_and_line_endings() {
         assert_eq!(blocks[0].markdown, block);
         assert_eq!(blocks[0].requirement_ids, ["R001"]);
     }
+}
+
+#[test]
+fn malformed_scope_diagnostics_do_not_echo_untrusted_values() {
+    let source = format!(
+        "{LEAN_SPEC}\n## Target Users & Journeys\n### Save\n**Requirements:** private-{}",
+        "x".repeat(600)
+    );
+    let error = parse_prd(&source).unwrap_err();
+    assert_eq!(error.diagnostics[0].code, PrdErrorCode::InvalidId);
+    assert!(error.diagnostics.iter().all(|diagnostic| {
+        diagnostic.message.chars().count() <= anvil_core::MAX_DIAGNOSTIC_MESSAGE_CHARS
+            && !diagnostic.message.contains("private-")
+    }));
+}
+
+#[test]
+fn rich_metadata_adjacent_values_and_https_paths_preserve_scope() {
+    let parsed = parse_prd(&format!("{LEAN_SPEC}\n## Problem Statement\n### Design\n**Required:**true\n**Requirements:**R002\n[preview](https://example.test/docs:alpha)")).unwrap();
+    let block = &parsed.rich_context.sections[0].blocks[0];
+    assert_eq!(block.requirement_ids, ["R002"]);
+    assert!(block.required);
+    assert_eq!(block.asset_references, ["https://example.test/docs:alpha"]);
 }

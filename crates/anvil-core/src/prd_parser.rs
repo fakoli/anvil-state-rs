@@ -830,7 +830,29 @@ fn parse_rich_context(
     }
     // Resolve references in the full document, even when a definition occurs in
     // another block. CommonMark excludes code, comments and escaped markers.
-    let mut annotations = MdParser::new(markdown).into_offset_iter().peekable();
+    let mut in_code = false;
+    // Surface unresolved explicit references as empty destinations, without
+    // interpreting ordinary bracketed prose as a broken shortcut link.
+    let missing_reference = |link: pulldown_cmark::BrokenLink<'_>| {
+        use pulldown_cmark::LinkType;
+        matches!(link.link_type, LinkType::Reference | LinkType::Collapsed)
+            .then(|| ("".into(), "".into()))
+    };
+    let mut annotations = MdParser::new_with_broken_link_callback(
+        markdown,
+        pulldown_cmark::Options::empty(),
+        Some(missing_reference),
+    )
+    .into_offset_iter()
+    .filter(|(event, _)| {
+        match event {
+            MdEvent::Start(Tag::CodeBlock(_)) => in_code = true,
+            MdEvent::End(TagEnd::CodeBlock) => in_code = false,
+            _ => {}
+        }
+        !in_code
+    })
+    .peekable();
     // CommonMark offsets omit up to three leading spaces on an ATX heading.
     // Preserve them even in Markdown with bare CR line endings.
     let heading_start = |offset: usize| {
@@ -855,7 +877,7 @@ fn parse_rich_context(
             );
             continue;
         }
-        if body
+        if markdown[h2.start..end]
             .chars()
             .any(|c| !matches!(c, '\r' | '\n' | '\t') && is_unsafe_control_or_format_char(c))
         {
@@ -921,7 +943,11 @@ fn parse_rich_context(
                             );
                         }
                     }
-                    MdEvent::Start(Tag::Strong) if prefix.is_empty() || prefix.ends_with('\r') => {
+                    // Missing closing markers are plain text in CommonMark.
+                    MdEvent::Start(Tag::Strong) | MdEvent::Text(_)
+                        if (prefix.is_empty() || prefix.ends_with('\r'))
+                            && markdown[offset..].starts_with("**") =>
+                    {
                         metadata.parse_field(markdown, offset, line, known_req_ids, diags);
                     }
                     // CommonMark emits a literal closing bracket instead of a link
@@ -982,12 +1008,18 @@ impl RichMetadata {
         let requirements = strip_bold_field(field, "Requirements");
         let required = strip_bold_field(field, "Required");
         if requirements.is_none() && required.is_none() {
-            if field.starts_with("**Requirements**") || field.starts_with("**Required**") {
+            let label = field[2..]
+                .split(['*', ':'])
+                .next()
+                .unwrap_or_default()
+                .trim();
+            if label.eq_ignore_ascii_case("requirements") || label.eq_ignore_ascii_case("required")
+            {
                 diags.push(
                     "rich context",
                     line,
                     PrdErrorCode::MalformedField,
-                    "Missing colon in scope metadata.",
+                    "Expected **Requirements:** or **Required:** metadata.",
                 );
             }
             return;
@@ -1042,17 +1074,17 @@ fn is_safe_rich_asset(destination: &str) -> bool {
         return false;
     }
     let location = destination.split(['?', '#']).next().unwrap_or_default();
-    let path = if let Some((scheme, rest)) = location.split_once("://") {
+    let (path, remote) = if let Some((scheme, rest)) = location.split_once("://") {
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
         if !scheme.eq_ignore_ascii_case("https") || !valid_asset_authority(authority) {
             return false;
         }
-        path
+        (path, true)
     } else {
         if location.is_empty() || location.starts_with('/') || location.contains(':') {
             return false;
         }
-        location
+        (location, false)
     };
 
     for segment in path.split('/') {
@@ -1073,7 +1105,8 @@ fn is_safe_rich_asset(destination: &str) -> bool {
             return false;
         };
         if name == ".."
-            || name.contains(['/', '\\', ':', '%'])
+            || name.contains(['/', '\\', '%'])
+            || (!remote && name.contains(':'))
             || name.chars().any(is_unsafe_control_or_format_char)
         {
             return false;
@@ -1378,7 +1411,6 @@ fn sanitize_diagnostic_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (count, ch) in raw.chars().enumerate() {
         if count >= max_chars {
-            out.push_str("...");
             break;
         }
         if is_unsafe_control_or_format_char(ch) {
@@ -2499,7 +2531,7 @@ fn parse_req_ref_list(
                 section,
                 line_no,
                 PrdErrorCode::InvalidId,
-                format!("Invalid requirement reference '{token}'; expected strict 'R<digits>'."),
+                "Invalid requirement reference. Expected R followed by digits.",
             );
             continue;
         }
@@ -2508,7 +2540,7 @@ fn parse_req_ref_list(
                 section,
                 line_no,
                 PrdErrorCode::UnknownReference,
-                format!("Unknown requirement reference '{token}'."),
+                "Unknown requirement reference. Use an ID declared in Requirements.",
             );
             continue;
         }
