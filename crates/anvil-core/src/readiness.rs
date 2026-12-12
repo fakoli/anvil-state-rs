@@ -616,6 +616,7 @@ fn decision_text(prd: &ParsedPrd, kind: RichSectionKind) -> String {
     };
     for block in &section.blocks {
         let mut body = String::new();
+        let mut paragraph_start = 0;
         let mut in_code = false;
         let mut has_heading = false;
         for event in Parser::new(&block.markdown) {
@@ -624,9 +625,19 @@ fn decision_text(prd: &ParsedPrd, kind: RichSectionKind) -> String {
                 Event::Start(Tag::CodeBlock(_)) => in_code = true,
                 Event::End(TagEnd::CodeBlock) => in_code = false,
                 Event::Text(text) | Event::Code(text) if !in_code => body.push_str(&text),
-                Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::Heading(_))
-                | Event::SoftBreak
-                | Event::HardBreak => body.push('\n'),
+                Event::SoftBreak | Event::HardBreak => {
+                    // Scope markers are line-based even if the first prose
+                    // line immediately follows them in the same paragraph.
+                    if is_scope_metadata(&body[paragraph_start..]) {
+                        body.truncate(paragraph_start);
+                    } else {
+                        body.push(' ');
+                    }
+                }
+                Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::Heading(_)) => {
+                    body.push('\n');
+                    paragraph_start = body.len();
+                }
                 _ => {}
             }
         }
@@ -655,11 +666,18 @@ fn decision_text(prd: &ParsedPrd, kind: RichSectionKind) -> String {
     decisions
 }
 
+fn is_scope_metadata(text: &str) -> bool {
+    let Some((label, _)) = text.split_once(':') else {
+        return false;
+    };
+    let label = label.trim_matches('*');
+    label.eq_ignore_ascii_case("required") || label.eq_ignore_ascii_case("requirements")
+}
+
 fn is_decision(line: &str) -> bool {
     // Ignore prompts even after a label such as "Migration: [add plan]".
     let value = line.split_once(':').map_or(line, |(_, text)| text.trim());
-    !line.starts_with("requirements:")
-        && !line.starts_with("required:")
+    !is_scope_metadata(line)
         && !line.ends_with(['?', ':'])
         && !value.starts_with('[')
         && !(value.starts_with('<') && value.ends_with('>'))

@@ -1667,3 +1667,54 @@ Return to the old writer if failures increase.
         ["BR-RICH-KPI", "BR-RICH-CONSTRAINTS", "BR-RICH-ROLLOUT"]
     );
 }
+
+#[test]
+fn readiness_uses_markdown_paragraphs_but_keeps_h3_metadata_separate() {
+    use anvil_core::{ReadinessProfile, assess_behavioral_readiness_with_profile, parse_prd};
+
+    let assess = |context: &str| {
+        let parsed = parse_prd(&format!("{READINESS_PRD}{context}")).unwrap();
+        assess_behavioral_readiness_with_profile(&parsed, ReadinessProfile::Rich)
+    };
+    let wrapped = "
+## Success Metrics & KPIs
+- TODO: specify a target of
+  99%
+
+## Architecture & Technical Constraints
+### Storage
+**Requirements:** R001
+**Required:** true
+Security:
+Restrict writes to the owner.
+
+Migration:
+Copy old drafts on first read.
+
+## Edge Cases & Failure Modes
+TODO:
+Report the missing draft.
+";
+    let joined = wrapped
+        .replace("of\n  99%", "of 99%")
+        .replace("Security:\n", "Security: ")
+        .replace("Migration:\n", "Migration: ")
+        .replace("TODO:\n", "TODO: ");
+    let report = assess(wrapped);
+    assert_eq!(report, assess(&joined));
+    let ids: Vec<_> = report
+        .findings
+        .iter()
+        .map(|finding| finding.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "BR-001",
+            "BR-AC-BOUNDARY",
+            "BR-RICH-KPI",
+            "BR-RICH-EDGE",
+            "BR-RICH-ROLLOUT"
+        ]
+    );
+}
