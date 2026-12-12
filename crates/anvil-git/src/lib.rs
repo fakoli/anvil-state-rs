@@ -36,14 +36,15 @@ pub mod worktree;
 
 pub use worktree::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimIsolationPlan, ClaimWorktreeRequest,
-    DEFAULT_GIT_TIMEOUT_SECS, GitCommandConfig, IsolationAction, MAX_GIT_OUTPUT_BYTES,
-    MAX_GIT_TIMEOUT_SECS, MAX_SLUG_BYTES, MergeCheckReport, MergeCheckStatus,
-    OperatorForceConfirmation, OrphanReconciliationReport, OrphanWorktreeStatus,
+    DEFAULT_GIT_TIMEOUT_SECS, GitCommandConfig, GitMountDiagnostic, GitMountDiagnosticKind,
+    IsolationAction, MAX_GIT_OUTPUT_BYTES, MAX_GIT_TIMEOUT_SECS, MAX_SLUG_BYTES, MergeCheckReport,
+    MergeCheckStatus, OperatorForceConfirmation, OrphanReconciliationReport, OrphanWorktreeStatus,
     PreparedClaimWorktree, RemovalBlockReason, RemovedWorktree, WORKTREE_BRANCH_PREFIX,
-    check_shared_tree_clean, format_agent_branch_name, format_worktree_dir_name,
+    check_shared_tree_clean, classify_git_stderr_diagnostic, diagnose_git_mount,
+    format_agent_branch_name, format_worktree_dir_name, inspect_git_mount_health,
     inspect_orphan_worktrees, merge_check, plan_claim_isolation, prepare_claim_worktree,
-    reconcile_orphan_worktrees, remove_orphan_worktree, rollback_created_claim_worktree,
-    slugify_title,
+    reconcile_orphan_worktrees, redact_git_diagnostic_text, remove_orphan_worktree,
+    rollback_created_claim_worktree, slugify_title,
 };
 
 /// Domain prefix for deterministic canonical Git repository identifiers.
@@ -176,6 +177,10 @@ pub enum GitError {
         /// Redacted bounded stderr diagnostic.
         stderr: String,
     },
+
+    /// Structured redacted diagnostic for container/mount Git ownership or worktree pointer issues (`v0.4 T013`).
+    #[error("[{}] {} {}", .0.code, .0.summary, .0.guidance)]
+    MountDiagnostic(Box<GitMountDiagnostic>),
 
     /// Underlying `gix` library failure.
     #[error("gix error: {0}")]
@@ -434,15 +439,22 @@ impl GitRepo {
         perms.env.home = gix::sec::Permission::Allow;
         perms.env.xdg_config_home = gix::sec::Permission::Allow;
         let open_opts = gix::open::Options::isolated().permissions(perms);
-        let repo = gix::discover_opts(
+        let repo = match gix::discover_opts(
             &search_start,
             gix::discover::upwards::Options::default(),
             open_opts,
-        )
-        .map_err(|err| GitError::NotARepository {
-            path: raw.to_path_buf(),
-            reason: redact_text(&err.to_string()),
-        })?;
+        ) {
+            Ok(repo) => repo,
+            Err(err) => {
+                if let Some(diag) = inspect_git_mount_health(&search_start) {
+                    return Err(GitError::MountDiagnostic(Box::new(diag)));
+                }
+                return Err(GitError::NotARepository {
+                    path: raw.to_path_buf(),
+                    reason: redact_git_diagnostic_text(&err.to_string(), &[raw, &search_start]),
+                });
+            }
+        };
 
         let raw_workdir = repo
             .workdir()

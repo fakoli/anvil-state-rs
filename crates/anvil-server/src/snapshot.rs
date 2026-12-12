@@ -20,7 +20,9 @@ use anvil_core::{
     ClosureResolution, MAX_PRD_BYTES, PrdDecisionError, PrdId, TaskPriority, TaskStatus, Timestamp,
     VerificationContract, parse_prd, redact_text, sha256_hex,
 };
-use anvil_git::GitRepo;
+use anvil_git::{
+    GitMountDiagnostic, GitRepo, classify_git_stderr_diagnostic, inspect_git_mount_health,
+};
 use anvil_protocol::v2::{
     API_V2_VERSION, ActiveClaimSummaryV2, BundlesResponseV2, ClaimTelemetryV2, ConflictGroupItemV2,
     ConflictsResponseV2, FrontierEventV2, FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2,
@@ -51,6 +53,7 @@ const MAX_GIT_DIFF_PATCH_BYTES: usize = 65_536;
 const GIT_DIFF_REDACT_LOOKAHEAD_BYTES: usize = 4_096;
 const MAX_GIT_DIFF_NUMSTAT_BYTES: usize = 262_144;
 const MAX_GIT_DIFF_FILES: usize = 200;
+const MAX_GIT_STDERR_BYTES: usize = 8_192;
 const GIT_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MERGE_TREE_BYTES: usize = 262_144;
 const MAX_MERGE_CHECK_SIBLINGS: usize = 16;
@@ -560,11 +563,19 @@ fn terminate_git_process_group(pgid: u32) {
     }
 }
 
-fn run_readonly_git_bounded(
+struct BoundedGitOutput {
+    exit_code: i32,
+    stdout: Vec<u8>,
+    stderr: String,
+    truncated: bool,
+}
+
+fn run_readonly_git_bounded_with_bin(
+    git_bin: &Path,
     repo_root: &Path,
     args: &[&str],
     max_bytes: usize,
-) -> Result<(i32, Vec<u8>, bool), &'static str> {
+) -> Result<BoundedGitOutput, &'static str> {
     let Ok(meta) = std::fs::symlink_metadata(repo_root) else {
         return Err("Repository root unavailable.");
     };
@@ -574,7 +585,7 @@ fn run_readonly_git_bounded(
 
     let path_env =
         std::env::var_os("PATH").unwrap_or_else(|| std::ffi::OsString::from("/usr/bin:/bin"));
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(git_bin);
     cmd.env_clear()
         .env("PATH", path_env)
         .env("LC_ALL", "C")
@@ -601,7 +612,7 @@ fn run_readonly_git_bounded(
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     #[cfg(unix)]
     {
@@ -616,6 +627,12 @@ fn run_readonly_git_bounded(
         let _ = child.kill();
         let _ = child.wait();
         return Err("Unable to capture Git stdout.");
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        terminate_git_process_group(pgid);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Unable to capture Git stderr.");
     };
 
     let limit = max_bytes.saturating_add(1);
@@ -644,6 +661,26 @@ fn run_readonly_git_bounded(
         (buf, truncated)
     });
 
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(MAX_GIT_STDERR_BYTES.min(4_096));
+        let mut chunk = [0u8; 4_096];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = MAX_GIT_STDERR_BYTES.saturating_sub(buf.len());
+                    if remaining > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        drop(stderr);
+        buf
+    });
+
     let deadline = Instant::now() + GIT_SUBPROCESS_TIMEOUT;
     let exit_code = loop {
         match child.try_wait() {
@@ -653,12 +690,13 @@ fn run_readonly_git_bounded(
                 let timed_out = Instant::now() >= deadline;
                 if hit_trunc || timed_out {
                     // Terminate entire process group BEFORE reaping `child.wait()` so no grandchild
-                    // holds stdout open and no recycled PID is ever signaled.
+                    // holds stdout/stderr open and no recycled PID is ever signaled.
                     terminate_git_process_group(pgid);
                     let _ = child.kill();
                     let status = child.wait().ok();
                     if timed_out && !hit_trunc {
                         let _ = reader.join();
+                        let _ = stderr_reader.join();
                         return Err("Git command timed out.");
                     }
                     break status.and_then(|s| s.code()).unwrap_or(1);
@@ -670,15 +708,56 @@ fn run_readonly_git_bounded(
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
+                let _ = stderr_reader.join();
                 return Err("Failed waiting for Git process.");
             }
         }
     };
 
     let Ok((bytes, truncated)) = reader.join() else {
+        let _ = stderr_reader.join();
         return Err("Git output reader interrupted.");
     };
-    Ok((exit_code, bytes, truncated))
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+    Ok(BoundedGitOutput {
+        exit_code,
+        stdout: bytes,
+        stderr: stderr_text,
+        truncated,
+    })
+}
+
+fn run_readonly_git_bounded(
+    repo_root: &Path,
+    args: &[&str],
+    max_bytes: usize,
+) -> Result<(i32, Vec<u8>, bool), &'static str> {
+    let out = run_readonly_git_bounded_with_bin(Path::new("git"), repo_root, args, max_bytes)?;
+    Ok((out.exit_code, out.stdout, out.truncated))
+}
+
+/// Probe a mounted repository for Git ownership errors (`dubious ownership`) or unreachable
+/// host-absolute `.git` worktree pointers strictly read-only without mutating host Git trust
+/// or leaking raw host paths (`v0.4 T013`).
+#[must_use]
+pub fn diagnose_snapshot_git_mount_with_bin(
+    repo_root: &Path,
+    git_bin: &Path,
+) -> Option<GitMountDiagnostic> {
+    if let Some(diag) = inspect_git_mount_health(repo_root) {
+        return Some(diag);
+    }
+    if std::fs::symlink_metadata(repo_root.join(".git")).is_err() {
+        return None;
+    }
+    if let Ok(out) =
+        run_readonly_git_bounded_with_bin(git_bin, repo_root, &["rev-parse", "--git-dir"], 256)
+        && out.exit_code != 0
+    {
+        return classify_git_stderr_diagnostic(&out.stderr);
+    }
+    None
 }
 
 fn resolve_git_commit_sha(repo_root: &Path, ref_name: &str) -> Option<String> {
@@ -765,7 +844,44 @@ fn build_bounded_git_diff(
     state_dir: &Path,
     hint: &TaskDiffRangeHint,
 ) -> GitDiffSummaryV2 {
+    build_bounded_git_diff_internal(repo_root, state_dir, hint, Path::new("git"))
+}
+
+/// Build a bounded, redacted [`GitDiffSummaryV2`] using an explicit `git_bin` executable path
+/// so callers and tests can exercise mount/ownership diagnostics deterministically without
+/// mutating global `PATH` or host Git configuration (`v0.4 T013`).
+pub fn build_bounded_git_diff_with_git_bin(
+    repo_root: &Path,
+    state_dir: &Path,
+    hint_base: Option<&str>,
+    hint_head: Option<&str>,
+    hint_branch: Option<&str>,
+    has_claim_or_evidence: bool,
+    git_bin: &Path,
+) -> GitDiffSummaryV2 {
+    let hint = TaskDiffRangeHint {
+        diff_proof_base: hint_base.map(ToOwned::to_owned),
+        diff_proof_head: hint_head.map(ToOwned::to_owned),
+        claim_branch: hint_branch.map(ToOwned::to_owned),
+        has_claim_or_evidence,
+    };
+    build_bounded_git_diff_internal(repo_root, state_dir, &hint, git_bin)
+}
+
+fn build_bounded_git_diff_internal(
+    repo_root: &Path,
+    state_dir: &Path,
+    hint: &TaskDiffRangeHint,
+    git_bin: &Path,
+) -> GitDiffSummaryV2 {
     let forbidden = [repo_root, state_dir];
+    if let Some(diag) = diagnose_snapshot_git_mount_with_bin(repo_root, git_bin) {
+        return unavailable_git_diff(
+            None,
+            None,
+            sanitize_message(&diag.format_reason(), &forbidden),
+        );
+    }
     let Ok(_git_repo) = GitRepo::discover(repo_root) else {
         return unavailable_git_diff(None, None, "Repository root is not a Git repository.");
     };
@@ -947,7 +1063,8 @@ fn build_bounded_git_diff(
         }
     };
 
-    let (stat_rc, stat_bytes, stat_truncated) = match run_readonly_git_bounded(
+    let stat_out = match run_readonly_git_bounded_with_bin(
+        git_bin,
         repo_root,
         &[
             "diff",
@@ -964,13 +1081,15 @@ fn build_bounded_git_diff(
             return unavailable_git_diff(Some(resolved_base), Some(resolved_head), reason);
         }
     };
-    if stat_rc != 0 && !stat_truncated {
-        return unavailable_git_diff(
-            Some(resolved_base),
-            Some(resolved_head),
-            "Unable to compute git diff numstat for the recorded range.",
-        );
+    if stat_out.exit_code != 0 && !stat_out.truncated {
+        let reason = classify_git_stderr_diagnostic(&stat_out.stderr)
+            .map(|d| sanitize_message(&d.format_reason(), &forbidden))
+            .unwrap_or_else(|| {
+                "Unable to compute git diff numstat for the recorded range.".to_owned()
+            });
+        return unavailable_git_diff(Some(resolved_base), Some(resolved_head), reason);
     }
+    let (stat_bytes, stat_truncated) = (stat_out.stdout, stat_out.truncated);
 
     let stat_text = String::from_utf8_lossy(&stat_bytes);
     let mut all_files: Vec<GitDiffFileStatV2> = Vec::new();
@@ -1007,7 +1126,8 @@ fn build_bounded_git_diff(
     all_files.truncate(MAX_GIT_DIFF_FILES);
 
     let read_limit = MAX_GIT_DIFF_PATCH_BYTES + GIT_DIFF_REDACT_LOOKAHEAD_BYTES;
-    let (patch_rc, patch_bytes, patch_truncated) = match run_readonly_git_bounded(
+    let patch_out = match run_readonly_git_bounded_with_bin(
+        git_bin,
         repo_root,
         &[
             "diff",
@@ -1025,13 +1145,15 @@ fn build_bounded_git_diff(
             return unavailable_git_diff(Some(resolved_base), Some(resolved_head), reason);
         }
     };
-    if patch_rc != 0 && !patch_truncated {
-        return unavailable_git_diff(
-            Some(resolved_base),
-            Some(resolved_head),
-            "Unable to compute git diff patch for the recorded range.",
-        );
+    if patch_out.exit_code != 0 && !patch_out.truncated {
+        let reason = classify_git_stderr_diagnostic(&patch_out.stderr)
+            .map(|d| sanitize_message(&d.format_reason(), &forbidden))
+            .unwrap_or_else(|| {
+                "Unable to compute git diff patch for the recorded range.".to_owned()
+            });
+        return unavailable_git_diff(Some(resolved_base), Some(resolved_head), reason);
     }
+    let (patch_bytes, patch_truncated) = (patch_out.stdout, patch_out.truncated);
 
     let raw_patch = String::from_utf8_lossy(&patch_bytes);
     let safe_patch = scrub_untruncated(&raw_patch, &forbidden);
@@ -4276,6 +4398,20 @@ pub async fn build_merge_check(
     prd_id: &str,
     task_id: &str,
 ) -> Result<MergeCheckResponseV2, ApiError> {
+    build_merge_check_with_git_bin(pool, repo, prd_id, task_id, Path::new("git")).await
+}
+
+/// Build a read-only [`MergeCheckResponseV2`] using an explicit `git_bin` executable path so
+/// tests can simulate Git ownership errors deterministically without mutating host Git trust
+/// or global `PATH` (`v0.4 T013`).
+pub async fn build_merge_check_with_git_bin(
+    pool: &ReadOnlyPool,
+    repo: &EnrolledRepository,
+    prd_id: &str,
+    task_id: &str,
+    git_bin: &Path,
+) -> Result<MergeCheckResponseV2, ApiError> {
+    let git_bin_owned = git_bin.to_path_buf();
     validate_entity_id(prd_id, "prd_id")?;
     validate_task_id_param(task_id, "task_id")?;
     let prd_owned = prd_id.to_owned();
@@ -4386,6 +4522,17 @@ pub async fn build_merge_check(
             reason: Some(reason),
             siblings: MergeCheckSiblingsV2::default(),
         };
+
+        if let Some(diag) =
+            diagnose_snapshot_git_mount_with_bin(&repo_clone.repo_root, &git_bin_owned)
+        {
+            return unavailable(
+                None,
+                None,
+                Some(diag.code.clone()),
+                sanitize_message(&diag.format_reason(), &forbidden),
+            );
+        }
 
         let dot_git_meta = std::fs::symlink_metadata(repo_clone.repo_root.join(".git")).ok();
         let has_local_git_marker = dot_git_meta
@@ -5753,7 +5900,8 @@ pub async fn build_host_diagnostics(
         let mut logs_truncated = controller_truncated || score_jobs_truncated;
         let mut entries: Vec<HostLogEntryV2> = Vec::new();
 
-        // 1. Enrolled repository `events.jsonl` bounded tails (O_NOFOLLOW + fstat).
+        // 1. Enrolled repository `events.jsonl` bounded tails (O_NOFOLLOW + fstat)
+        //    plus read-only Git mount health diagnostics (`v0.4 T013`).
         for repo in &repositories {
             let (repo_logs, repo_trunc) =
                 read_repo_frontier_log_tail(repo, &observed_at, &forbidden_refs);
@@ -5761,6 +5909,23 @@ pub async fn build_host_diagnostics(
                 logs_truncated = true;
             }
             entries.extend(repo_logs);
+
+            if let Some(diag) = inspect_git_mount_health(&repo.repo_root) {
+                entries.push(HostLogEntryV2 {
+                    timestamp: observed_at.clone(),
+                    source: HostLogSourceV2::Controller,
+                    level: HostLogLevelV2::Warn,
+                    action: format!("git.mount.{}", diag.code),
+                    repository_id: Some(repo.id.clone()),
+                    repository_label: Some(repo.label.clone()),
+                    actor: None,
+                    target: None,
+                    message: sanitize_message(
+                        &format!("{} {}", diag.summary, diag.guidance),
+                        &forbidden_refs,
+                    ),
+                });
+            }
         }
 
         // 2. Score job records.

@@ -49,6 +49,8 @@ pub const MAX_GIT_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_SLUG_BYTES: usize = 40;
 
 const MAX_CONFIRMATION_REASON_BYTES: usize = 512;
+const MAX_GITDIR_POINTER_BYTES: usize = 4 * 1024;
+const MAX_DIAGNOSTIC_TEXT_BYTES: usize = 512;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 #[cfg(unix)]
@@ -278,6 +280,389 @@ impl RemovalBlockReason {
     }
 }
 
+/// Structured classification of container/mount-induced Git repository problems (`v0.4 T013`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitMountDiagnosticKind {
+    /// Git rejected repository access due to UID/GID ownership mismatch (`dubious ownership`).
+    OwnershipMismatch,
+    /// Checkout `.git` file contains an absolute `gitdir:` pointer whose target is unreachable
+    /// (typical when a host-created linked worktree is bind-mounted into a container).
+    UnreachableHostWorktreePointer,
+    /// Repository `.git` file pointer is malformed, symlinked, or unreadable.
+    InvalidGitPointer,
+}
+
+impl GitMountDiagnosticKind {
+    /// Stable machine-readable diagnostic error code.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::OwnershipMismatch => "git_ownership_error",
+            Self::UnreachableHostWorktreePointer => "git_worktree_pointer_unreachable",
+            Self::InvalidGitPointer => "git_pointer_invalid",
+        }
+    }
+}
+
+/// Actionable, redacted, path-safe diagnostic returned for Git mount or worktree pointer issues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitMountDiagnostic {
+    /// Machine-readable diagnostic classification.
+    pub kind: GitMountDiagnosticKind,
+    /// Stable snake_case diagnostic code (`git_ownership_error`, `git_worktree_pointer_unreachable`,
+    /// `git_pointer_invalid`).
+    pub code: String,
+    /// Redacted, path-free summary safe for API/CLI/log output.
+    pub summary: String,
+    /// Actionable remediation guidance (never advises mutating host Git trust globally).
+    pub guidance: String,
+}
+
+impl GitMountDiagnostic {
+    /// Build a redacted ownership-mismatch diagnostic (`dubious ownership`).
+    #[must_use]
+    pub fn ownership_mismatch() -> Self {
+        let kind = GitMountDiagnosticKind::OwnershipMismatch;
+        Self {
+            kind,
+            code: kind.code().to_owned(),
+            summary: "Git refused repository access due to a directory ownership mismatch (dubious ownership).".to_owned(),
+            guidance: "Run the container with a UID/GID matching the mounted repository owner or configure an explicit scoped safe.directory entry inside container runtime config; do not alter host Git trust globally.".to_owned(),
+        }
+    }
+
+    /// Build a redacted unreachable host-absolute `.git` worktree pointer diagnostic.
+    #[must_use]
+    pub fn unreachable_host_worktree_pointer() -> Self {
+        let kind = GitMountDiagnosticKind::UnreachableHostWorktreePointer;
+        Self {
+            kind,
+            code: kind.code().to_owned(),
+            summary: "Linked Git worktree pointer references an unreachable host-absolute path."
+                .to_owned(),
+            guidance: "Mount the primary repository (including its `.git` directory) at a matching path or mount a primary checkout / relative worktree path; do not rewrite host `.git` pointers blindly.".to_owned(),
+        }
+    }
+
+    /// Build a redacted malformed/symlinked `.git` pointer diagnostic.
+    #[must_use]
+    pub fn invalid_git_pointer(detail: &str) -> Self {
+        let kind = GitMountDiagnosticKind::InvalidGitPointer;
+        Self {
+            kind,
+            code: kind.code().to_owned(),
+            summary: redact_git_diagnostic_text(detail, &[]),
+            guidance: "Ensure the mounted repository has a valid non-symlink `.git` directory or readable `gitdir:` file.".to_owned(),
+        }
+    }
+
+    /// Format a single bounded reason string containing the machine-readable code, summary, and guidance.
+    #[must_use]
+    pub fn format_reason(&self) -> String {
+        format!("[{}] {} {}", self.code, self.summary, self.guidance)
+    }
+}
+
+/// Returns `true` when `raw` looks like a host-absolute POSIX, Windows drive, or UNC path.
+fn is_host_absolute_git_path(raw: &str) -> bool {
+    if raw.starts_with('/') || raw.starts_with("\\\\") {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Returns `true` when `raw` is an absolute path for a different OS family (e.g., Windows `C:\...`
+/// or UNC `\\...` inspected on Unix, or POSIX `/...` inspected on Windows).
+fn is_foreign_os_absolute_path(raw: &str) -> bool {
+    #[cfg(unix)]
+    {
+        let bytes = raw.as_bytes();
+        raw.starts_with("\\\\")
+            || (bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/'))
+    }
+    #[cfg(windows)]
+    {
+        raw.starts_with('/') && !raw.starts_with("//")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = raw;
+        false
+    }
+}
+
+fn read_small_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<String, &'static str> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "Git metadata pointer is unreadable.")?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Git metadata pointer is a symlink or non-regular file.");
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|_| "Git metadata pointer could not be opened safely.")?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|_| "Git metadata pointer metadata could not be read.")?;
+    if !opened_meta.is_file() {
+        return Err("Git metadata pointer is not a regular file.");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return Err("Git metadata pointer changed while opening.");
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Git metadata pointer could not be read.")?;
+    if bytes.len() > max_bytes {
+        return Err("Git metadata pointer exceeds safe size limit.");
+    }
+    String::from_utf8(bytes).map_err(|_| "Git metadata pointer is not valid UTF-8.")
+}
+
+/// Inspect `<repo_root>/.git` read-only (zero subprocesses, zero mutations) to diagnose
+/// container/mount pointer problems such as unreachable host-absolute `.git` worktree pointers
+/// or symlinked/malformed `.git` files without leaking raw host paths (`v0.4 T013`).
+#[must_use]
+pub fn inspect_git_mount_health(repo_root: &Path) -> Option<GitMountDiagnostic> {
+    let dot_git = repo_root.join(".git");
+    let meta = match fs::symlink_metadata(&dot_git) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return None,
+        Err(_) => {
+            return Some(GitMountDiagnostic::invalid_git_pointer(
+                "Repository `.git` entry could not be inspected.",
+            ));
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        return Some(GitMountDiagnostic::invalid_git_pointer(
+            "Repository `.git` entry is a symlink rather than a directory or regular pointer file.",
+        ));
+    }
+    if meta.is_dir() {
+        return None;
+    }
+    if !meta.is_file() {
+        return Some(GitMountDiagnostic::invalid_git_pointer(
+            "Repository `.git` entry is neither a directory nor a regular pointer file.",
+        ));
+    }
+
+    let raw_content = match read_small_regular_file_nofollow(&dot_git, MAX_GITDIR_POINTER_BYTES) {
+        Ok(text) => text,
+        Err(reason) => return Some(GitMountDiagnostic::invalid_git_pointer(reason)),
+    };
+    let Some(first_line) = raw_content.lines().next() else {
+        return Some(GitMountDiagnostic::invalid_git_pointer(
+            "Repository `.git` pointer file is empty.",
+        ));
+    };
+    let Some(raw_target) = first_line.trim().strip_prefix("gitdir:") else {
+        return Some(GitMountDiagnostic::invalid_git_pointer(
+            "Repository `.git` pointer file is missing a valid `gitdir:` header.",
+        ));
+    };
+    let target_str = raw_target.trim();
+    if target_str.is_empty() || target_str.chars().any(char::is_control) {
+        return Some(GitMountDiagnostic::invalid_git_pointer(
+            "Repository `.git` pointer file contains an empty or invalid `gitdir:` target.",
+        ));
+    }
+
+    if is_foreign_os_absolute_path(target_str) {
+        return Some(GitMountDiagnostic::unreachable_host_worktree_pointer());
+    }
+
+    let is_host_abs = is_host_absolute_git_path(target_str);
+    let resolved_gitdir = if is_host_abs {
+        PathBuf::from(target_str)
+    } else {
+        repo_root.join(target_str)
+    };
+
+    match fs::symlink_metadata(&resolved_gitdir) {
+        Ok(target_meta) if target_meta.is_dir() && !target_meta.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Some(GitMountDiagnostic::invalid_git_pointer(
+                "Repository `.git` `gitdir:` target is a symlink or not a directory.",
+            ));
+        }
+        Err(_) if is_host_abs => {
+            return Some(GitMountDiagnostic::unreachable_host_worktree_pointer());
+        }
+        Err(_) => {
+            return Some(GitMountDiagnostic::invalid_git_pointer(
+                "Repository `.git` relative `gitdir:` target does not exist.",
+            ));
+        }
+    }
+
+    // Also inspect `<gitdir>/commondir` for unreachable host-absolute common-dir pointers.
+    let commondir_file = resolved_gitdir.join("commondir");
+    if let Ok(cm_meta) = fs::symlink_metadata(&commondir_file)
+        && !cm_meta.file_type().is_symlink()
+        && cm_meta.is_file()
+        && let Ok(cm_text) =
+            read_small_regular_file_nofollow(&commondir_file, MAX_GITDIR_POINTER_BYTES)
+        && let Some(cm_target) = cm_text.lines().next().map(str::trim)
+        && !cm_target.is_empty()
+    {
+        if is_foreign_os_absolute_path(cm_target) {
+            return Some(GitMountDiagnostic::unreachable_host_worktree_pointer());
+        }
+        if is_host_absolute_git_path(cm_target)
+            && !fs::symlink_metadata(Path::new(cm_target))
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        {
+            return Some(GitMountDiagnostic::unreachable_host_worktree_pointer());
+        }
+    }
+
+    None
+}
+
+/// Classify raw `git` stderr into a structured, redacted, path-free [`GitMountDiagnostic`]
+/// when the failure stems from Git ownership checks (`dubious ownership`) or an unreachable
+/// linked worktree pointer (`v0.4 T013`).
+#[must_use]
+pub fn classify_git_stderr_diagnostic(stderr: &str) -> Option<GitMountDiagnostic> {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("dubious ownership")
+        || (lower.contains("safe.directory") && lower.contains("owned by"))
+    {
+        return Some(GitMountDiagnostic::ownership_mismatch());
+    }
+    if lower.contains("not a git repository:")
+        && (lower.contains(".git/worktrees/")
+            || lower.contains(".git\\worktrees\\")
+            || lower.contains("gitdir:"))
+    {
+        return Some(GitMountDiagnostic::unreachable_host_worktree_pointer());
+    }
+    None
+}
+
+fn is_path_token_byte(b: u8) -> bool {
+    !b.is_ascii_whitespace() && !matches!(b, b'\'' | b'"' | b'`' | b')' | b']' | b'>' | b',' | b';')
+}
+
+/// Linear-time scrubber removing secrets, explicit forbidden paths, and host-absolute filesystem
+/// paths (Unix host prefixes, Windows drive paths, UNC paths) from Git diagnostic messages.
+#[must_use]
+pub fn redact_git_diagnostic_text(raw: &str, forbidden_paths: &[&Path]) -> String {
+    let mut text = redact_text(raw);
+
+    let mut needles: Vec<String> = Vec::new();
+    for path in forbidden_paths {
+        let s = path.to_string_lossy().into_owned();
+        if !s.is_empty() {
+            needles.push(s);
+        }
+        if let Ok(canon) = fs::canonicalize(path) {
+            let cs = canon.to_string_lossy().into_owned();
+            if !cs.is_empty() {
+                needles.push(cs);
+            }
+        }
+    }
+    needles.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    needles.dedup();
+    for needle in &needles {
+        text = text.replace(needle.as_str(), "[REDACTED_PATH]");
+    }
+
+    const UNIX_HOST_PREFIXES: &[&str] = &[
+        "/home/",
+        "/Users/",
+        "/private/",
+        "/var/",
+        "/tmp/",
+        "/mnt/",
+        "/Volumes/",
+        "/workspaces/",
+        "/data/",
+        "/opt/",
+        "/srv/",
+        "/root/",
+    ];
+
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let matched_unix = UNIX_HOST_PREFIXES
+            .iter()
+            .any(|prefix| rest.starts_with(prefix));
+        let matched_win_drive = bytes.len().saturating_sub(i) >= 3
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/');
+        let matched_unc = rest.starts_with("\\\\")
+            && bytes.len().saturating_sub(i) >= 3
+            && is_path_token_byte(bytes[i + 2]);
+
+        if matched_unix || matched_win_drive || matched_unc {
+            out.push_str("[REDACTED_PATH]");
+            while i < bytes.len() && is_path_token_byte(bytes[i]) {
+                i += 1;
+            }
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    if out.len() <= MAX_DIAGNOSTIC_TEXT_BYTES {
+        return out;
+    }
+    let mut end = MAX_DIAGNOSTIC_TEXT_BYTES;
+    while end > 0 && !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &out[..end])
+}
+
+/// Diagnose mount-induced Git problems for `repo_root` strictly read-only without modifying
+/// repository files or global Git trust (`v0.4 T013`):
+/// 1. Checks `<repo_root>/.git` for unreachable host-absolute worktree pointers or invalid pointers.
+/// 2. If a `.git` entry exists, probes `git rev-parse --git-dir` via `git_config` to surface
+///    directory ownership errors (`dubious ownership`) as a redacted [`GitMountDiagnostic`].
+#[must_use]
+pub fn diagnose_git_mount(
+    repo_root: &Path,
+    git_config: &GitCommandConfig,
+) -> Option<GitMountDiagnostic> {
+    if let Some(diag) = inspect_git_mount_health(repo_root) {
+        return Some(diag);
+    }
+    if fs::symlink_metadata(repo_root.join(".git")).is_err() {
+        return None;
+    }
+    let args = vec!["rev-parse".to_owned(), "--git-dir".to_owned()];
+    match run_git_with_timeout(repo_root, &args, git_config) {
+        Ok(_) => None,
+        Err(GitError::MountDiagnostic(diag)) => Some(*diag),
+        Err(_) => None,
+    }
+}
+
 /// Read-only inspection report for a single registered linked worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -318,6 +703,9 @@ pub struct OrphanWorktreeStatus {
     pub block_reasons: Vec<RemovalBlockReason>,
     /// `true` iff `block_reasons.is_empty()` (safe for unattended non-force removal).
     pub safe_to_remove: bool,
+    /// Optional redacted mount diagnostic when this worktree pointer is unreachable or invalid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_diagnostic: Option<GitMountDiagnostic>,
 }
 
 /// Explicit, target-bound operator confirmation required before invoking `git worktree remove --force`
@@ -883,10 +1271,15 @@ pub fn inspect_orphan_worktrees(
         let mut head_sha = None;
         let mut head_branch = None;
         let mut is_merged_into_base = None;
+        let mut mount_diagnostic = None;
 
         if !wt.exists_on_disk {
             reasons.insert(RemovalBlockReason::MissingCheckout);
+            if is_host_absolute_git_path(&wt.worktree_root.to_string_lossy()) {
+                mount_diagnostic = Some(GitMountDiagnostic::unreachable_host_worktree_pointer());
+            }
         } else {
+            mount_diagnostic = inspect_git_mount_health(&wt.worktree_root);
             match GitRepo::discover(&wt.worktree_root) {
                 Ok(wt_repo) => {
                     match wt_repo.status(&StatusOptions::default()) {
@@ -927,6 +1320,10 @@ pub fn inspect_orphan_worktrees(
                         }
                     }
                 }
+                Err(GitError::MountDiagnostic(diag)) => {
+                    mount_diagnostic = Some(*diag);
+                    reasons.insert(RemovalBlockReason::UnreadableState);
+                }
                 Err(_) => {
                     reasons.insert(RemovalBlockReason::UnreadableState);
                 }
@@ -951,6 +1348,7 @@ pub fn inspect_orphan_worktrees(
             is_merged_into_base,
             block_reasons,
             safe_to_remove,
+            mount_diagnostic,
         });
     }
 
@@ -1561,7 +1959,11 @@ fn run_git_with_timeout(
 
     if !status.success() {
         let exit_code = status.code().unwrap_or(-1);
-        let stderr_text = redact_text(String::from_utf8_lossy(&stderr).trim());
+        let raw_stderr = String::from_utf8_lossy(&stderr);
+        if let Some(diag) = classify_git_stderr_diagnostic(raw_stderr.trim()) {
+            return Err(GitError::MountDiagnostic(Box::new(diag)));
+        }
+        let stderr_text = redact_git_diagnostic_text(raw_stderr.trim(), &[repo_root]);
         return Err(GitError::GitCommandFailed {
             args: args.to_vec(),
             exit_code,

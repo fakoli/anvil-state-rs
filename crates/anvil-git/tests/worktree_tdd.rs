@@ -8,12 +8,13 @@ use std::time::{Duration, Instant};
 use anvil_core::{ActorId, TaskId, WorktreeKind};
 use anvil_git::{
     ANVIL_MANAGED_WORKTREE_MARKER, ClaimIsolationInput, ClaimIsolationMode, ClaimIsolationPlan,
-    ClaimWorktreeRequest, GitCommandConfig, GitError, GitRepo, IsolationAction, MergeCheckReport,
-    MergeCheckStatus, OperatorForceConfirmation, OrphanWorktreeStatus, PreparedClaimWorktree,
-    RemovalBlockReason, check_shared_tree_clean, format_agent_branch_name,
-    format_worktree_dir_name, inspect_orphan_worktrees, merge_check, plan_claim_isolation,
-    prepare_claim_worktree, reconcile_orphan_worktrees, remove_orphan_worktree,
-    rollback_created_claim_worktree, slugify_title,
+    ClaimWorktreeRequest, GitCommandConfig, GitError, GitMountDiagnosticKind, GitRepo,
+    IsolationAction, MergeCheckReport, MergeCheckStatus, OperatorForceConfirmation,
+    OrphanWorktreeStatus, PreparedClaimWorktree, RemovalBlockReason, check_shared_tree_clean,
+    diagnose_git_mount, format_agent_branch_name, format_worktree_dir_name,
+    inspect_git_mount_health, inspect_orphan_worktrees, merge_check, plan_claim_isolation,
+    prepare_claim_worktree, reconcile_orphan_worktrees, redact_git_diagnostic_text,
+    remove_orphan_worktree, rollback_created_claim_worktree, slugify_title,
 };
 
 fn git_fixture(dir: &Path, args: &[&str]) -> String {
@@ -1341,4 +1342,233 @@ fn worktree_rollback_removes_newly_created_worktree_and_branch_even_from_non_hea
         .expect_err("rollback must refuse to delete worktree with unmerged commits");
     assert!(matches!(err, GitError::DestructiveRemovalRefused { .. }));
     assert!(created2.worktree_root.is_dir());
+}
+
+#[test]
+fn worktree_t013_diagnoses_unreachable_host_absolute_git_pointers_without_leaking_host_paths() {
+    let root = tempfile::tempdir().unwrap();
+
+    // 1. POSIX host-absolute `.git` worktree pointer targeting an unreachable host path.
+    let posix_wt = root.path().join("mounted-posix-wt");
+    fs::create_dir_all(&posix_wt).unwrap();
+    let posix_host_path = "/home/private-host-user/work/secret-repo/.git/worktrees/wt-container";
+    fs::write(
+        posix_wt.join(".git"),
+        format!("gitdir: {posix_host_path}\n"),
+    )
+    .unwrap();
+
+    let diag = inspect_git_mount_health(&posix_wt).expect("must diagnose unreachable posix gitdir");
+    assert_eq!(
+        diag.kind,
+        GitMountDiagnosticKind::UnreachableHostWorktreePointer
+    );
+    assert_eq!(diag.code, "git_worktree_pointer_unreachable");
+    let serialized = serde_json::to_string(&diag).unwrap();
+    assert!(
+        !serialized.contains("private-host-user"),
+        "leaked host user: {serialized}"
+    );
+    assert!(
+        !serialized.contains("secret-repo"),
+        "leaked host repo: {serialized}"
+    );
+
+    let discover_err =
+        GitRepo::discover(&posix_wt).expect_err("discover must fail with mount diagnostic");
+    match &discover_err {
+        GitError::MountDiagnostic(d) => {
+            assert_eq!(
+                d.kind,
+                GitMountDiagnosticKind::UnreachableHostWorktreePointer
+            );
+            assert_eq!(d.code, "git_worktree_pointer_unreachable");
+        }
+        other => panic!("expected GitError::MountDiagnostic, got {other:?}"),
+    }
+    let err_msg = discover_err.to_string();
+    assert!(
+        !err_msg.contains("private-host-user"),
+        "leaked host path in error: {err_msg}"
+    );
+    assert!(
+        !err_msg.contains("secret-repo"),
+        "leaked host path in error: {err_msg}"
+    );
+
+    // 2. Windows host-absolute `.git` worktree pointer mounted into a container.
+    let win_wt = root.path().join("mounted-win-wt");
+    fs::create_dir_all(&win_wt).unwrap();
+    let win_host_path = r"C:\Users\private-win-user\src\corp-repo\.git\worktrees\wt-win";
+    fs::write(win_wt.join(".git"), format!("gitdir: {win_host_path}\n")).unwrap();
+
+    let win_diag =
+        inspect_git_mount_health(&win_wt).expect("must diagnose unreachable windows gitdir");
+    assert_eq!(
+        win_diag.kind,
+        GitMountDiagnosticKind::UnreachableHostWorktreePointer
+    );
+    assert_eq!(win_diag.code, "git_worktree_pointer_unreachable");
+    assert!(!win_diag.format_reason().contains("private-win-user"));
+    assert!(!win_diag.format_reason().contains("corp-repo"));
+
+    // 3. Reachable `.git` pointer whose `commondir` points at an unreachable host-absolute path.
+    let cm_wt = root.path().join("mounted-commondir-wt");
+    let local_gitdir = root.path().join("local-wt-gitdir");
+    fs::create_dir_all(&cm_wt).unwrap();
+    fs::create_dir_all(&local_gitdir).unwrap();
+    fs::write(
+        cm_wt.join(".git"),
+        format!("gitdir: {}\n", local_gitdir.display()),
+    )
+    .unwrap();
+    fs::write(
+        local_gitdir.join("commondir"),
+        "/Users/host-mac-user/dev/hidden-main/.git\n",
+    )
+    .unwrap();
+
+    let cm_diag = inspect_git_mount_health(&cm_wt).expect("must diagnose unreachable commondir");
+    assert_eq!(
+        cm_diag.kind,
+        GitMountDiagnosticKind::UnreachableHostWorktreePointer
+    );
+    assert!(!cm_diag.format_reason().contains("host-mac-user"));
+    assert!(!cm_diag.format_reason().contains("hidden-main"));
+
+    // 4. Orphan inspection surfaces `mount_diagnostic` when a registered worktree checkout
+    //    points to an unreachable host-absolute path, without panicking.
+    let repo_dir = root.path().join("primary-with-host-wt");
+    let _c1 = init_repo(&repo_dir);
+    let primary = GitRepo::discover(&repo_dir).unwrap();
+    let fake_admin = primary
+        .git_common_dir()
+        .join("worktrees")
+        .join("host-only-wt");
+    fs::create_dir_all(&fake_admin).unwrap();
+    fs::write(
+        fake_admin.join("gitdir"),
+        "/home/host-only-dev/checkouts/ghost-wt/.git\n",
+    )
+    .unwrap();
+    fs::write(fake_admin.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    let orphans = inspect_orphan_worktrees(&primary, &[], "HEAD").unwrap();
+    let ghost = orphans
+        .iter()
+        .find(|o| o.name == "host-only-wt")
+        .expect("host-only-wt should appear in orphan report");
+    assert!(!ghost.exists_on_disk);
+    assert!(!ghost.safe_to_remove);
+    assert!(
+        ghost
+            .block_reasons
+            .contains(&RemovalBlockReason::MissingCheckout)
+    );
+    let ghost_diag = ghost
+        .mount_diagnostic
+        .as_ref()
+        .expect("missing host-absolute worktree must carry mount_diagnostic");
+    assert_eq!(
+        ghost_diag.kind,
+        GitMountDiagnosticKind::UnreachableHostWorktreePointer
+    );
+    assert!(!ghost_diag.format_reason().contains("host-only-dev"));
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_t013_diagnoses_simulated_git_ownership_errors_and_redacts_paths_and_secrets() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let repo_dir = root.path().join("ownership-repo");
+    let _c1 = init_repo(&repo_dir);
+    let primary = GitRepo::discover(&repo_dir).unwrap();
+
+    let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    let fake_git = root.path().join("fake-dubious-git.sh");
+    fs::write(
+        &fake_git,
+        format!(
+            "#!/bin/sh\n\
+             echo \"fatal: detected dubious ownership in repository at '/home/secret-owner/private-repo'\" >&2\n\
+             echo \"To add an exception for this directory, call:\" >&2\n\
+             echo \"\\tgit config --global --add safe.directory /home/secret-owner/private-repo\" >&2\n\
+             echo \"token={secret}\" >&2\n\
+             exit 128\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let git_cfg = GitCommandConfig {
+        git_bin: fake_git.clone(),
+        timeout_secs: 10,
+    };
+
+    // 1. Read-only `diagnose_git_mount` returns structured redacted `git_ownership_error`.
+    let diag = diagnose_git_mount(&repo_dir, &git_cfg)
+        .expect("simulated dubious ownership must produce GitMountDiagnostic");
+    assert_eq!(diag.kind, GitMountDiagnosticKind::OwnershipMismatch);
+    assert_eq!(diag.code, "git_ownership_error");
+    let rendered = diag.format_reason();
+    assert!(
+        !rendered.contains("secret-owner"),
+        "leaked host owner: {rendered}"
+    );
+    assert!(
+        !rendered.contains("private-repo"),
+        "leaked host repo: {rendered}"
+    );
+    assert!(
+        !rendered.contains(secret),
+        "leaked secret token: {rendered}"
+    );
+
+    // 2. Mutating worktree operation hitting simulated dubious ownership returns `GitError::MountDiagnostic`.
+    let mut req = ClaimWorktreeRequest::new(ClaimIsolationInput {
+        task_id: tid("T701"),
+        task_title: "Ownership Error".to_owned(),
+        mode: ClaimIsolationMode::Worktree,
+        active_claims_in_repo: 0,
+        custom_worktree_path: None,
+    });
+    req.git_config = git_cfg;
+    let err = prepare_claim_worktree(&primary, &req).expect_err(
+        "worktree creation must surface structured mount diagnostic on dubious ownership",
+    );
+    match &err {
+        GitError::MountDiagnostic(d) => {
+            assert_eq!(d.kind, GitMountDiagnosticKind::OwnershipMismatch);
+            assert_eq!(d.code, "git_ownership_error");
+        }
+        other => panic!("expected GitError::MountDiagnostic, got {other:?}"),
+    }
+    let err_str = err.to_string();
+    assert!(
+        !err_str.contains("secret-owner"),
+        "leaked host owner: {err_str}"
+    );
+    assert!(
+        !err_str.contains("private-repo"),
+        "leaked host repo: {err_str}"
+    );
+    assert!(!err_str.contains(secret), "leaked secret token: {err_str}");
+
+    // 3. Linear-time `redact_git_diagnostic_text` scrubs Unix/Windows host paths and secrets cleanly.
+    let scrubbed = redact_git_diagnostic_text(
+        &format!("error at /home/alice/repo and C:\\Users\\bob\\repo with Bearer {secret}"),
+        &[&repo_dir],
+    );
+    assert!(
+        !scrubbed.contains("/home/alice/repo"),
+        "unix host path leaked: {scrubbed}"
+    );
+    assert!(
+        !scrubbed.contains("C:\\Users\\bob\\repo"),
+        "win host path leaked: {scrubbed}"
+    );
+    assert!(!scrubbed.contains(secret), "secret leaked: {scrubbed}");
+    assert!(scrubbed.contains("[REDACTED_PATH]"));
 }
