@@ -573,3 +573,191 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: pypi-wheels/
+
+  container-qualify:
+    name: Qualify Native Container Image (${{ matrix.platform }})
+    needs: [preflight]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux/amd64
+            arch_slug: amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch_slug: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build and qualify native container image
+        shell: bash
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
+          ARCH_SLUG: ${{ matrix.arch_slug }}
+          EXPECTED_GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p container-qualify
+          IMAGE_TAG="anvil-rs:qualify-${ARCH_SLUG}"
+          python3 scripts/container_acceptance.py \
+            --qualify \
+            --image "$IMAGE_TAG" \
+            --platform "$TARGET_PLATFORM" \
+            --report-out "container-qualify/report-${ARCH_SLUG}.json"
+
+          IMAGE_DIGEST="$(docker image inspect --format '{{.Id}}' "$IMAGE_TAG")"
+          if [ -z "$IMAGE_DIGEST" ]; then
+            echo "ERROR: failed to inspect qualified image digest for $IMAGE_TAG" >&2
+            exit 1
+          fi
+          printf '%s\n' "$IMAGE_DIGEST" > "container-qualify/image-${ARCH_SLUG}.digest"
+          docker save "$IMAGE_TAG" -o "container-qualify/image-${ARCH_SLUG}.tar"
+
+          python3 - "container-qualify/report-${ARCH_SLUG}.json" "$IMAGE_DIGEST" "$EXPECTED_GIT_SHA" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          report_path, expected_digest, expected_sha = sys.argv[1:4]
+          report = json.loads(pathlib.Path(report_path).read_text(encoding="utf-8"))
+          assert report.get("passed") is True, f"qualification failed: {report.get('failures')}"
+          assert report.get("native") is True and report.get("emulated") is False, report
+          assert report.get("image_digest") == expected_digest, (report.get("image_digest"), expected_digest)
+          assert report.get("git_sha") == expected_sha, (report.get("git_sha"), expected_sha)
+          print(f"Verified native qualification artifact digest={expected_digest} sha={expected_sha}")
+          PY
+
+      - name: Verify zero lingering acceptance containers
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          lingering="$(docker ps -a --filter 'label=anvil.acceptance.run' --format '{{.ID}} {{.Names}}')"
+          if [ -n "$lingering" ]; then
+            echo "ERROR: lingering acceptance containers detected:" >&2
+            printf '%s\n' "$lingering" >&2
+            exit 1
+          fi
+
+      - name: Upload qualified platform image and evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-qualify-${{ matrix.arch_slug }}
+          path: |
+            container-qualify/report-${{ matrix.arch_slug }}.json
+            container-qualify/image-${{ matrix.arch_slug }}.tar
+            container-qualify/image-${{ matrix.arch_slug }}.digest
+          if-no-files-found: error
+
+  publish-container:
+    name: Publish Qualified Multi-Arch Container to GHCR
+    needs: [preflight, container-qualify]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download qualified platform images and evidence
+        uses: actions/download-artifact@v4
+        with:
+          pattern: container-qualify-*
+          path: container-qualify
+          merge-multiple: true
+
+      - name: Load exact qualified platform images and enforce release qualification gate
+        shell: bash
+        env:
+          EXPECTED_GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            for required in "container-qualify/report-${arch}.json" "container-qualify/image-${arch}.tar" "container-qualify/image-${arch}.digest"; do
+              if [ ! -f "$required" ]; then
+                echo "ERROR: missing required qualification artifact: $required" >&2
+                exit 1
+              fi
+            done
+            docker load -i "container-qualify/image-${arch}.tar"
+          done
+
+          AMD64_RECORDED="$(tr -d '[:space:]' < container-qualify/image-amd64.digest)"
+          ARM64_RECORDED="$(tr -d '[:space:]' < container-qualify/image-arm64.digest)"
+          AMD64_LOADED="$(docker image inspect --format '{{.Id}}' anvil-rs:qualify-amd64)"
+          ARM64_LOADED="$(docker image inspect --format '{{.Id}}' anvil-rs:qualify-arm64)"
+          if [ "$AMD64_LOADED" != "$AMD64_RECORDED" ] || [ "$ARM64_LOADED" != "$ARM64_RECORDED" ]; then
+            echo "ERROR: loaded image digest mismatch (amd64=$AMD64_LOADED vs $AMD64_RECORDED, arm64=$ARM64_LOADED vs $ARM64_RECORDED)" >&2
+            exit 1
+          fi
+
+          python3 scripts/container_acceptance.py \
+            --qualify \
+            --reports container-qualify/report-amd64.json container-qualify/report-arm64.json \
+            --expected-git-sha "$EXPECTED_GIT_SHA" \
+            --expected-image-digest "linux/amd64=$AMD64_LOADED" \
+            --expected-image-digest "linux/arm64=$ARM64_LOADED" \
+            --report-out container-qualify/evaluation.json
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push exact qualified platform images and publish versioned multi-arch manifest
+        id: push-manifest
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          IMAGE_REPO="ghcr.io/${GH_REPO,,}"
+          SEMVER_TAG="${RELEASE_TAG#v}"
+
+          docker tag anvil-rs:qualify-amd64 "${IMAGE_REPO}:${RELEASE_TAG}-amd64"
+          docker tag anvil-rs:qualify-arm64 "${IMAGE_REPO}:${RELEASE_TAG}-arm64"
+          docker push "${IMAGE_REPO}:${RELEASE_TAG}-amd64"
+          docker push "${IMAGE_REPO}:${RELEASE_TAG}-arm64"
+
+          AMD64_REPO_DIGEST="$(docker image inspect --format '{{index .RepoDigests 0}}' "${IMAGE_REPO}:${RELEASE_TAG}-amd64")"
+          ARM64_REPO_DIGEST="$(docker image inspect --format '{{index .RepoDigests 0}}' "${IMAGE_REPO}:${RELEASE_TAG}-arm64")"
+          if [ -z "$AMD64_REPO_DIGEST" ] || [ -z "$ARM64_REPO_DIGEST" ]; then
+            echo "ERROR: missing pushed repository digests for qualified platform images" >&2
+            exit 1
+          fi
+
+          docker buildx imagetools create \
+            -t "${IMAGE_REPO}:${RELEASE_TAG}" \
+            -t "${IMAGE_REPO}:${SEMVER_TAG}" \
+            "$AMD64_REPO_DIGEST" \
+            "$ARM64_REPO_DIGEST"
+
+          MANIFEST_OUT="$(docker buildx imagetools inspect "${IMAGE_REPO}:${RELEASE_TAG}")"
+          printf '%s\n' "$MANIFEST_OUT"
+          printf '%s\n' "$MANIFEST_OUT" | grep -Fq "linux/amd64"
+          printf '%s\n' "$MANIFEST_OUT" | grep -Fq "linux/arm64"
+
+          MANIFEST_DIGEST="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "${IMAGE_REPO}:${RELEASE_TAG}" | tr -d '"')"
+          echo "image_repo=${IMAGE_REPO}" >> "$GITHUB_OUTPUT"
+          echo "manifest_digest=${MANIFEST_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest SLSA build provenance for published multi-arch container image
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.push-manifest.outputs.image_repo }}
+          subject-digest: ${{ steps.push-manifest.outputs.manifest_digest }}
+          push-to-registry: true
