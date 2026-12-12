@@ -1881,7 +1881,9 @@ fn packaging_tdd_prd_guide_examples_parse_and_assess_without_findings() {
   set -e
   unset ANVIL_PRD GIT_DIR GIT_WORK_TREE
   export ANVIL_RS_STATE_DIR="$PWD/.anvil-rs" ANVIL_WEB_AUTO_ENROLL=0
+  test ! -e .git
   mkdir -m 700 "$ANVIL_RS_STATE_DIR"
+  git init -q
   anvil-rs init --layout local"#
         ),
         "the example must isolate state and stop on failure before parsing"
