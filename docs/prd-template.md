@@ -32,7 +32,8 @@ a rubric.
 
 Template generation and assessment default to `standard`, including for
 versioned PRDs. Choose the assessment profile separately from the template.
-The MCP tool `assess_prd` accepts the same profile names. Use
+In planning mode (`anvil-rs mcp --planning`), the MCP tool `assess_prd`
+accepts the same profile names. Use
 `anvil-rs describe --json` to inspect the CLI flags.
 
 ## One interview for `start-prd` and `prd`
@@ -72,8 +73,9 @@ of UTF-8. Markdown headings inside fenced examples stay part of the example.
 ### Design fragments and work packets
 
 Use an H3 (`###`) to start a fragment. Put `**Requirements:** R001, R002`
-directly below it to limit the fragment to tasks matching either ID. Declare
-each ID in `## Requirements`. Scope ends at the next H3 or H2. Unscoped
+directly below it to limit the fragment to tasks whose owning feature
+references either ID. Declare each ID in `## Requirements`. Scope ends at
+the next H3 or H2. Unscoped
 fragments and the section introduction apply globally.
 
 All applicable architecture blocks are mandatory. In another rich section,
@@ -102,16 +104,27 @@ commit-pinned URL or record a SHA-256 digest of the referenced file.
 
 ## Try the worked examples
 
-Copy the contents of one example into `draft.md`. To keep the examples out
-of a real project, use a fresh, disposable Git checkout for each. The next
-commands initialize local Rust state, save a managed PRD revision, assess
-the **lean** example and inspect its recorded source digest.
+For each example, create a new temporary directory outside existing projects.
+Run `git init -q` there to make a standalone repository. Linked worktrees
+can share their parent repository's state. Copy one example into a new
+`draft.md` in that directory.
+
+Run the whole block together. It overrides inherited state settings, disables
+catalog enrollment and stops on any error, including an existing state
+directory. It then saves the **lean** example as a managed revision, assesses
+it and shows its source digest.
 
 ```sh
-anvil-rs init --layout local
-anvil-rs prd parse --file draft.md
-anvil-rs prd assess --profile lean --json
-anvil-rs prd show --json
+(
+  set -e
+  unset ANVIL_PRD GIT_DIR GIT_WORK_TREE
+  export ANVIL_RS_STATE_DIR="$PWD/.anvil-rs" ANVIL_WEB_AUTO_ENROLL=0
+  mkdir -m 700 "$ANVIL_RS_STATE_DIR"
+  anvil-rs init --layout local
+  anvil-rs prd parse --file draft.md
+  anvil-rs prd assess --profile lean --json
+  anvil-rs prd show --json
+)
 ```
 
 For the **rich** example, change the assessment flag to `--profile rich`.

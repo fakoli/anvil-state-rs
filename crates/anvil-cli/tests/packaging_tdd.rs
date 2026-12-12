@@ -1849,9 +1849,10 @@ fn run_prd_guide_command(temp: &tempfile::TempDir, args: &[&str]) -> Value {
         .env("ANVIL_RS_HOME", home.join(".anvil-rs"))
         .env("ANVIL_WEB_AUTO_ENROLL", "0")
         .env_remove("ANVIL_PRD")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
         .env_remove("ANVIL_RS_MOUNTINFO_PATH")
-        .arg("--state-dir")
-        .arg(temp.path().join("repo/.anvil-rs"));
+        .env("ANVIL_RS_STATE_DIR", temp.path().join("repo/.anvil-rs"));
     if !args.contains(&"--json") {
         command.arg("--json");
     }
@@ -1873,6 +1874,18 @@ fn packaging_tdd_prd_guide_examples_parse_and_assess_without_findings() {
         .replace("\r\n", "\n");
 
     // Compare the documented commands to fixed arguments. Never execute Markdown as a script.
+    assert!(
+        guide.contains(
+            r#"```sh
+(
+  set -e
+  unset ANVIL_PRD GIT_DIR GIT_WORK_TREE
+  export ANVIL_RS_STATE_DIR="$PWD/.anvil-rs" ANVIL_WEB_AUTO_ENROLL=0
+  mkdir -m 700 "$ANVIL_RS_STATE_DIR"
+  anvil-rs init --layout local"#
+        ),
+        "the example must isolate state and stop on failure before parsing"
+    );
     let commands = extract_documented_anvil_rs_commands(&guide);
     let title = commands
         .first()
@@ -1927,6 +1940,7 @@ fn packaging_tdd_prd_guide_examples_parse_and_assess_without_findings() {
         let temp = prd_guide_checkout();
         let run = |args: &[&str]| run_prd_guide_command(&temp, args);
         fs::write(temp.path().join("repo/draft.md"), &markdown).unwrap();
+        fs::create_dir(temp.path().join("repo/.anvil-rs")).unwrap();
         run(init);
         let parsed = run(parse);
         let assessed = run(&assess(profile));
