@@ -575,6 +575,7 @@ impl AnvilServer {
             score_jobs,
             execution_runner,
             execution_path_override: config.execution_path_override,
+            started_at: std::time::Instant::now(),
         });
 
         Ok(Self {

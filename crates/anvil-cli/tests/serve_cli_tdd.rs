@@ -40,6 +40,7 @@ const HARNESS_ENV_KEYS: &[&str] = &[
     "ANVIL_WEB_API_KEY_ENV",
     "ANVIL_WEB_TAILSCALE_ALLOWED_USERS",
     "ANVIL_WEB_TRUSTED_PROXY_IPS",
+    "ANVIL_WEB_PORT",
     "TMPDIR",
     "TEMP",
     "TMP",
@@ -4433,4 +4434,324 @@ fn serve_cli_tdd_v04_t010_tailscale_serve_cli_startup_guards_trusted_ingress_and
         "untrusted TCP peer must receive 403 even with valid Host and forged Tailscale-User-Login"
     );
     assert!(server2.terminate_gracefully().success());
+}
+
+#[test]
+fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without_credentials() {
+    use std::net::TcpListener;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let rust_home = tmp.path().join("rust-home");
+    let browse_root = tmp.path().join("workspaces");
+    let repo = browse_root.join("health-repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&rust_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let st = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .expect("git init");
+    assert!(st.success());
+
+    let rust_home_s = rust_home.to_str().unwrap();
+    let browse_root_s = browse_root.to_str().unwrap();
+    let base_env = [("ANVIL_RS_HOME", rust_home_s)];
+
+    let (ok_init, init_j, _, err_init) = run_cli(
+        &repo,
+        &home,
+        &base_env,
+        &["--json", "init", "--name", "Health Repo"],
+    );
+    assert!(ok_init, "init failed: {init_j} / {err_init}");
+
+    // 1. Launch an authenticated (`api-key`) writable container server and prove `anvil-rs web healthcheck`
+    //    succeeds with exit 0 + bounded path-free JSON while carrying ZERO application credentials.
+    let api_key = "anvil-t012-healthcheck-secret-0123456789";
+    let (server, ready, _reader) = ServerGuard::spawn_with_env(
+        &repo,
+        &home,
+        &[
+            ("ANVIL_RS_HOME", rust_home_s),
+            ("ANVIL_WEB_ALLOW_NON_LOOPBACK", "1"),
+            ("ANVIL_WEB_BROWSE_ROOT", browse_root_s),
+            ("ANVIL_WEB_AUTH_MODE", "api-key"),
+            ("ANVIL_WEB_API_KEY", api_key),
+        ],
+        &[
+            "--json",
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--allow-writes",
+            "--actor",
+            "health-op",
+        ],
+    );
+    assert_eq!(ready["data"]["endpoints"]["healthz"], "/api/v2/healthz");
+    let port = u16::try_from(ready["data"]["port"].as_u64().expect("port")).unwrap();
+    let port_s = port.to_string();
+
+    // Direct GET /api/v2/healthz returns minimal path-free, secret-free JSON without credentials.
+    let raw_hz = http_get(port, "/api/v2/healthz");
+    assert_eq!(raw_hz.status, 200);
+    let raw_hz_text = String::from_utf8_lossy(&raw_hz.body);
+    assert!(!raw_hz_text.contains(api_key));
+    assert!(!raw_hz_text.contains(rust_home_s));
+    assert!(!raw_hz_text.contains(browse_root_s));
+    let hz_j: Value = serde_json::from_slice(&raw_hz.body).unwrap();
+    assert_eq!(hz_j["status"], "ok");
+    assert!(hz_j["version"].as_str().is_some_and(|v| !v.is_empty()));
+    assert!(hz_j["uptime_ms"].as_u64().is_some());
+    assert_eq!(hz_j["writable"], true);
+    assert_eq!(hz_j["enrolled_repos"], 1);
+
+    // Built-in `anvil-rs --json web healthcheck --port <port>` exits 0 without ANVIL_WEB_API_KEY in env.
+    let (ok_hc, hc_j, hc_out, hc_err) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "healthcheck",
+            "--port",
+            &port_s,
+            "--timeout-ms",
+            "2000",
+        ],
+    );
+    assert!(
+        ok_hc,
+        "healthcheck must exit 0 against live server: {hc_j} / {hc_err}"
+    );
+    assert_eq!(hc_j["ok"], true);
+    assert_eq!(hc_j["data"]["healthy"], true);
+    assert_eq!(hc_j["data"]["status"], "ok");
+    assert_eq!(hc_j["data"]["http_status"], 200);
+    assert_eq!(hc_j["data"]["port"], port);
+    assert_eq!(hc_j["data"]["writable"], true);
+    assert_eq!(hc_j["data"]["enrolled_repos"], 1);
+    assert!(!hc_out.contains(api_key));
+    assert!(!hc_out.contains(rust_home_s));
+
+    // Also works via `ANVIL_WEB_PORT` env var without passing `--port`.
+    let (ok_env_hc, env_hc_j, _, env_hc_err) = run_cli(
+        &repo,
+        &home,
+        &[("ANVIL_WEB_PORT", &port_s)],
+        &["--json", "web", "healthcheck"],
+    );
+    assert!(
+        ok_env_hc,
+        "ANVIL_WEB_PORT healthcheck failed: {env_hc_j} / {env_hc_err}"
+    );
+    assert_eq!(env_hc_j["data"]["healthy"], true);
+
+    // Stop server and verify `healthcheck` exits non-zero promptly against stopped server.
+    assert!(server.terminate_gracefully().success());
+    let stop_start = Instant::now();
+    let (ok_down, down_j, _, _) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "healthcheck",
+            "--port",
+            &port_s,
+            "--timeout-ms",
+            "1000",
+        ],
+    );
+    assert!(
+        !ok_down,
+        "healthcheck against stopped server must exit non-zero: {down_j}"
+    );
+    assert_eq!(down_j["ok"], false);
+    assert!(stop_start.elapsed() < Duration::from_secs(2));
+
+    // 2. Tailscale Serve mode also exposes `/api/v2/healthz` locally so `healthcheck` exits 0 without identity headers.
+    let (ts_server, ts_ready, _ts_reader) = ServerGuard::spawn_with_env(
+        &repo,
+        &home,
+        &[
+            ("ANVIL_RS_HOME", rust_home_s),
+            ("ANVIL_WEB_ALLOW_NON_LOOPBACK", "1"),
+            ("ANVIL_WEB_BROWSE_ROOT", browse_root_s),
+            ("ANVIL_WEB_AUTH_MODE", "tailscale"),
+            ("ANVIL_WEB_TAILSCALE_ALLOWED_USERS", "alice@example.test"),
+            ("ANVIL_WEB_TRUSTED_PROXY_IPS", "192.0.2.10"),
+        ],
+        &[
+            "--json",
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--allowed-origin",
+            "https://anvil.example.ts.net",
+        ],
+    );
+    let ts_port = u16::try_from(ts_ready["data"]["port"].as_u64().expect("ts port")).unwrap();
+    let ts_port_s = ts_port.to_string();
+    let (ok_ts_hc, ts_hc_j, _, ts_hc_err) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &["--json", "web", "healthcheck", "--port", &ts_port_s],
+    );
+    assert!(
+        ok_ts_hc,
+        "healthcheck must succeed in Tailscale mode too: {ts_hc_j} / {ts_hc_err}"
+    );
+    assert_eq!(ts_hc_j["data"]["healthy"], true);
+    assert!(ts_server.terminate_gracefully().success());
+
+    // 3. Non-200 HTTP response (503) fails closed with non-zero exit.
+    let err_listener = TcpListener::bind("127.0.0.1:0").expect("bind 503 mock");
+    let err_port = err_listener.local_addr().unwrap().port();
+    let err_handle = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = err_listener.accept() {
+            let mut req_buf = [0u8; 512];
+            let _ = s.read(&mut req_buf);
+            let _ = s.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"unhealthy\"}",
+            );
+        }
+    });
+    let (ok_503, j_503, _, _) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "healthcheck",
+            "--port",
+            &err_port.to_string(),
+            "--timeout-ms",
+            "1000",
+        ],
+    );
+    let _ = err_handle.join();
+    assert!(!ok_503, "non-200 healthz must exit non-zero: {j_503}");
+    assert_eq!(j_503["ok"], false);
+
+    // 4. Stalling tarpit server times out strictly within configured `--timeout-ms`.
+    let slow_listener = TcpListener::bind("127.0.0.1:0").expect("bind tarpit mock");
+    let slow_port = slow_listener.local_addr().unwrap().port();
+    let slow_handle = std::thread::spawn(move || {
+        if let Ok((_s, _)) = slow_listener.accept() {
+            std::thread::sleep(Duration::from_millis(800));
+        }
+    });
+    let t0 = Instant::now();
+    let (ok_slow, j_slow, _, _) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "healthcheck",
+            "--port",
+            &slow_port.to_string(),
+            "--timeout-ms",
+            "200",
+        ],
+    );
+    let elapsed = t0.elapsed();
+    let _ = slow_handle.join();
+    assert!(!ok_slow, "stalling server must time out non-zero: {j_slow}");
+    assert_eq!(j_slow["ok"], false);
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "healthcheck must abort promptly within timeout budget, took {elapsed:?}"
+    );
+
+    // 5. Crafted near-usize::MAX chunked transfer-encoding size fails closed cleanly without overflow/panic.
+    let overflow_listener = TcpListener::bind("127.0.0.1:0").expect("bind chunk overflow mock");
+    let overflow_port = overflow_listener.local_addr().unwrap().port();
+    let overflow_handle = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = overflow_listener.accept() {
+            let mut req_buf = [0u8; 512];
+            let _ = s.read(&mut req_buf);
+            // Send a valid first chunk (`1\r\na\r\n`, advancing `pos` to 6) followed by
+            // `usize::MAX - 6 - 1` so `pos + len == usize::MAX - 1` and unchecked `end + 2` would overflow.
+            let near_max = usize::MAX - 7;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\na\r\n{near_max:x}\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    let (ok_ovf, j_ovf, _, ovf_err) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "healthcheck",
+            "--port",
+            &overflow_port.to_string(),
+            "--timeout-ms",
+            "1000",
+        ],
+    );
+    let _ = overflow_handle.join();
+    assert!(
+        !ok_ovf,
+        "near-usize::MAX chunk size must fail closed cleanly: {j_ovf} / {ovf_err}"
+    );
+    assert_eq!(j_ovf["ok"], false);
+    assert!(
+        !ovf_err.contains("panicked"),
+        "healthcheck must not panic on near-usize::MAX chunk header: {ovf_err}"
+    );
+
+    // 6. Non-loopback `--host` and out-of-range `--timeout-ms` fail closed before connecting.
+    let (ok_bad_host, bad_host_j, _, _) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "healthcheck",
+            "--host",
+            "evil.example.test",
+            "--port",
+            "8780",
+        ],
+    );
+    assert!(
+        !ok_bad_host,
+        "non-loopback healthcheck host must fail closed: {bad_host_j}"
+    );
+    assert_eq!(bad_host_j["error"]["code"], "non_loopback_bind");
+
+    let (ok_bad_to, bad_to_j, _, _) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "healthcheck",
+            "--port",
+            "8780",
+            "--timeout-ms",
+            "50",
+        ],
+    );
+    assert!(!ok_bad_to, "timeout < 100ms must fail closed: {bad_to_j}");
+    assert_eq!(bad_to_j["error"]["code"], "invalid_input");
 }

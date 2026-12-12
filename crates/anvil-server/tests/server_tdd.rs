@@ -5005,3 +5005,99 @@ async fn server_tdd_v04_t010_tailscale_serve_trusted_ingress_allowlist_tagged_cl
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn server_tdd_v04_t012_minimal_healthz_is_path_free_public_and_rejects_query_and_forged_host()
+{
+    use anvil_server::{ApiKeySecret, WebAuthMode, parse_bind_addr};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let browse_root = tmp.path().join("workspaces");
+    std::fs::create_dir_all(&browse_root).expect("mkdir");
+    let settings_path = tmp.path().join("web-settings.yaml");
+    let secret_str = "anvil-t012-server-healthz-key-0123456789";
+
+    let mut cfg = ServerConfig::loopback(settings_path);
+    cfg.bind_addr = parse_bind_addr("0.0.0.0", 8780, true).expect("bind");
+    cfg.allow_non_loopback = true;
+    cfg.browse_root = Some(browse_root.clone());
+    cfg.allow_writes = true;
+    cfg.actor = Some(ActorId::new("health-op").expect("actor"));
+    cfg.auth_mode = WebAuthMode::ApiKey;
+    cfg.api_key = Some(ApiKeySecret::new(secret_str).expect("key"));
+    cfg.enable_fs_watcher = false;
+
+    let server = AnvilServer::new(cfg).expect("server");
+    let router = server.router();
+
+    // GET /api/v2/healthz succeeds without Bearer credentials and returns path-free/secret-free JSON.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v2/healthz")
+                .header(header::HOST, "127.0.0.1:8780")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("healthz");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .expect("bytes");
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains(secret_str));
+    assert!(!text.contains(browse_root.to_str().expect("utf8")));
+    let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(parsed["status"], "ok");
+    assert!(parsed["version"].as_str().is_some_and(|v| !v.is_empty()));
+    assert!(parsed["uptime_ms"].as_u64().is_some());
+    assert_eq!(parsed["writable"], true);
+    assert_eq!(parsed["enrolled_repos"], 0);
+
+    // HEAD /api/v2/healthz also returns 200 without credentials.
+    let head_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/api/v2/healthz")
+                .header(header::HOST, "127.0.0.1:8780")
+                .body(Body::empty())
+                .expect("head req"),
+        )
+        .await
+        .expect("head healthz");
+    assert_eq!(head_resp.status(), StatusCode::OK);
+
+    // Unexpected query param -> 400; forged Host -> 403; credential query param -> 401.
+    let bad_query = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v2/healthz?verbose=1")
+                .header(header::HOST, "127.0.0.1:8780")
+                .body(Body::empty())
+                .expect("query req"),
+        )
+        .await
+        .expect("query");
+    assert_eq!(bad_query.status(), StatusCode::BAD_REQUEST);
+
+    let forged_host = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v2/healthz")
+                .header(header::HOST, "evil.example.test")
+                .body(Body::empty())
+                .expect("forged req"),
+        )
+        .await
+        .expect("forged");
+    assert_eq!(forged_host.status(), StatusCode::FORBIDDEN);
+}
