@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anvil_core::{ActorId, EvidenceGatePolicy, PrdId, ProjectId, Timestamp, VerificationContract};
 use anvil_protocol::v2::RepositorySnapshotResponseV2;
@@ -205,20 +205,26 @@ async fn thousand_task_snapshot_returns_complete_board_state_under_50ms_without_
     let _ = warm_resp.into_body().collect().await.expect("warm body");
 
     // Timed 1,000-task snapshot request (full HTTP handler + bulk SQL + JSON serialization).
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri(&uri)
-        .header(header::HOST, "127.0.0.1:8780")
-        .body(Body::empty())
-        .expect("timed req");
-    let started = Instant::now();
-    let resp = router.oneshot(req).await.expect("timed resp");
-    assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-    let elapsed = started.elapsed();
+    // Judge the median of five reads so one stall on a shared runner cannot fail the budget.
+    let mut samples = Vec::with_capacity(5);
+    let mut bytes = Default::default();
+    for _ in 0..5 {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(&uri)
+            .header(header::HOST, "127.0.0.1:8780")
+            .body(Body::empty())
+            .expect("timed req");
+        let started = Instant::now();
+        let resp = router.clone().oneshot(req).await.expect("timed resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        samples.push(started.elapsed());
+    }
+    samples.sort();
+    let median = samples[samples.len() / 2];
     eprintln!(
-        "1,000-task snapshot latency: {:.2} ms ({} bytes)",
-        elapsed.as_secs_f64() * 1000.0,
+        "1,000-task snapshot latency: median {median:?} of {samples:?} ({} bytes)",
         bytes.len()
     );
 
@@ -259,9 +265,8 @@ async fn thousand_task_snapshot_returns_complete_board_state_under_50ms_without_
     }
 
     assert!(
-        elapsed.as_millis() < 50,
-        "1,000-task snapshot took {} ms (budget: <50 ms)",
-        elapsed.as_millis()
+        median < Duration::from_millis(50),
+        "1,000-task snapshot median {median:?} (budget: <50 ms), all reads: {samples:?}"
     );
     let _ = PrdId::new("PRD-default");
 }

@@ -733,18 +733,25 @@ fn serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path() {
         1_000
     );
 
-    let t0 = Instant::now();
-    let warm = http_get(port, &snap_path);
-    let elapsed = t0.elapsed();
-    assert_eq!(warm.status, 200);
+    // Judge the median of five reads so one stall on a shared runner cannot fail the budget.
+    let mut samples = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let warm = http_get(port, &snap_path);
+        samples.push(t0.elapsed());
+        assert_eq!(warm.status, 200);
+    }
+    samples.sort();
+    let median = samples[samples.len() / 2];
+    eprintln!("1,000-task served snapshot latency: median {median:?} of {samples:?}");
     let snapshot_budget = if cfg!(debug_assertions) {
         Duration::from_millis(500)
     } else {
         Duration::from_millis(50)
     };
     assert!(
-        elapsed < snapshot_budget,
-        "1,000-task snapshot exceeded budget ({snapshot_budget:?}): {elapsed:?}"
+        median < snapshot_budget,
+        "1,000-task snapshot median {median:?} (budget: <{snapshot_budget:?}), all reads: {samples:?}"
     );
     let _ = server.terminate_gracefully();
 
