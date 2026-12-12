@@ -590,14 +590,40 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     await page.getByRole("button", { name: "Discard Draft & Use Server" }).click();
     await expect(prdTextarea).toHaveValue(/Concurrent CAS edit/);
     const reloadedMarkdown = await prdTextarea.inputValue();
-    await prdTextarea.fill(
-      `${reloadedMarkdown.trimEnd()}\n\n<!-- Post-CAS browser edit verified -->\n`,
-    );
+    await expect(page.getByLabel("Readiness profile")).toHaveCount(0);
+    const linkedRequests: string[] = [];
+    page.on("request", (request) => {
+      if (/example\.test|docs\/mock\.svg/.test(request.url())) linkedRequests.push(request.url());
+    });
+    const fragment = [
+      "### Storage",
+      "```text", "app/", "    api/", "```",
+      "```http", "GET /v2/schema", "```",
+      "```mermaid", "graph LR", "    Draft --> Saved", "```",
+      "![Mockup](docs/mock.svg) [API](https://example.test/schema)", "",
+    ].join("\n");
+    const heading = "Architecture & Technical Constraints";
+    const richMarkdown = `${reloadedMarkdown.trimEnd()}\n\n<!-- Post-CAS browser edit verified -->\n\n## ${heading}\n${fragment}`;
+    await prdTextarea.fill(richMarkdown);
     await page.getByRole("button", { name: /Save New Version/ }).click();
     await expect(page.getByRole("button", { name: /Save New Version \(v4\)/ })).toBeVisible({
       timeout: 15_000,
     });
-    await expect(prdTextarea).toHaveValue(/Post-CAS browser edit verified/);
+    await expect(prdTextarea).toHaveValue(richMarkdown);
+    await waitForConnectedWorkbench(page);
+    await selectRepository(page, "Alpha App");
+    await page.getByRole("button", { name: "Edit PRD" }).click();
+    await expect(prdTextarea).toHaveValue(richMarkdown);
+    await page.getByText(heading, { exact: true }).click();
+    expect(await page.locator("details code").first().textContent()).toBe(fragment);
+    await expect(page.getByRole("link", { name: "https://example.test/schema" })).toHaveAttribute(
+      "href", "https://example.test/schema",
+    );
+    await page.getByLabel("Readiness profile").selectOption("rich");
+    await expect(page.getByText(/KPIs?|measurable/i).first()).toBeVisible();
+    await page.getByRole("tab", { name: "Preview" }).click();
+    expect(linkedRequests).toEqual([]);
+    await page.getByRole("tab", { name: "Write" }).click();
 
     // Re-approve default PRD after material edit (draft -> reviewed -> approved) so downstream Bundle/Plan workflows succeed.
     const markReviewedBtn = page.getByRole("button", { name: "Mark Reviewed" });
