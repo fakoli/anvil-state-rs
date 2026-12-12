@@ -944,8 +944,9 @@ async fn workspaces_tdd_security_guards_max_64_cap_symlinks_traversal_and_extern
         assert_eq!(st_sym, StatusCode::BAD_REQUEST);
         assert_eq!(err_sym.error.code, "symlink_refused");
 
-        // Symlinked `~/.anvil/workspaces` ancestor must also fail closed with `symlink_refused`!
-        let sym_home_ws = home.join(".anvil").join("workspaces");
+        // Symlinked `~/.anvil-rs/workspaces` ancestor must also fail closed with `symlink_refused`!
+        fs::create_dir_all(home.join(ANVIL_STATE_DIRNAME)).expect("mkdir .anvil-rs");
+        let sym_home_ws = home.join(ANVIL_STATE_DIRNAME).join("workspaces");
         let evil_dir = tmp.path().join("evil-ws-target");
         fs::create_dir_all(&evil_dir).expect("mkdir evil");
         std::os::unix::fs::symlink(&evil_dir, &sym_home_ws).expect("symlink workspaces");

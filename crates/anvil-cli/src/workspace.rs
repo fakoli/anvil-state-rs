@@ -17,9 +17,10 @@ use anvil_core::{
 use anvil_git::GitError;
 use anvil_server::ServerError;
 use anvil_store::{
-    ANVIL_STATE_DIRNAME, ClaimIdentity, ConflictHolderDiagnostics, EVENTS_LOG_FILENAME,
-    MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME, Store, StoreError, TaskView, canonicalize_repo_root,
-    resolve_workspace_paths, workspace_key_for_root,
+    ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, ClaimIdentity, ConflictHolderDiagnostics,
+    EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME, Store, StoreError, TaskView,
+    canonicalize_repo_root, resolve_rust_home_dir_from_env, resolve_workspace_paths_in_rust_home,
+    validate_direct_rust_state_dir, workspace_key_for_root,
 };
 use clap::Args;
 use serde::Serialize;
@@ -39,7 +40,7 @@ pub struct GlobalOpts {
     #[arg(long, visible_alias = "root", global = true)]
     pub cwd: Option<PathBuf>,
 
-    /// Explicit direct `.anvil` state directory override.
+    /// Explicit direct `.anvil-rs` state directory override.
     #[arg(long, global = true, env = "ANVIL_RS_STATE_DIR")]
     pub state_dir: Option<PathBuf>,
 
@@ -341,9 +342,9 @@ pub struct ResolvedWorkspace {
     pub repo_root: PathBuf,
     /// Deterministic workspace key (`<slug>-<hash8>`).
     pub workspace_key: String,
-    /// Parent workspace directory (`<home>/.anvil/workspaces/<key>` or repo root for local).
+    /// Parent workspace directory (`$ANVIL_RS_HOME/workspaces/<key>` or repo root for local).
     pub workspace_dir: PathBuf,
-    /// Authoritative `.anvil` state directory (`events.jsonl`, `state.db`, `state.lock`, `prds/`).
+    /// Authoritative `.anvil-rs` state directory (`events.jsonl`, `state.db`, `state.lock`, `prds/`).
     pub state_dir: PathBuf,
     /// Managed PRD Markdown directory (`<state_dir>/prds`).
     pub managed_prds_dir: PathBuf,
@@ -384,6 +385,45 @@ pub(crate) fn env_home_dir() -> Result<PathBuf, CliError> {
         })
 }
 
+/// Resolve and validate the isolated Rust home root (`ANVIL_RS_HOME` > `$HOME/.anvil-rs`).
+///
+/// Never reads legacy `ANVIL_HOME` or `ANVIL_ROOT`, and maps validation failures to bounded
+/// `CliError::InvalidStateRoot`.
+pub(crate) fn resolve_cli_rust_home_dir() -> Result<PathBuf, CliError> {
+    resolve_rust_home_dir_from_env()
+        .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))
+}
+
+/// Optional Rust home resolution for config loading:
+/// - If `ANVIL_RS_HOME` is explicitly set in the environment and invalid, fails closed!
+/// - If `ANVIL_RS_HOME` is unset and `HOME`/`USERPROFILE` is absent (offline `--state-dir`
+///   or `--layout local`), returns `Ok(None)`.
+fn resolve_optional_rust_home_for_config() -> Result<Option<PathBuf>, CliError> {
+    let explicit_set = std::env::var_os(ANVIL_RS_HOME_ENV).is_some_and(|v| !v.is_empty());
+    match resolve_rust_home_dir_from_env() {
+        Ok(dir) => Ok(Some(dir)),
+        Err(StoreError::Io(err)) if !explicit_set && err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(err) => Err(CliError::InvalidStateRoot(bound_error_message(
+            &err.to_string(),
+        ))),
+    }
+}
+
+fn bound_error_message(raw: &str) -> String {
+    const MAX_LEN: usize = 512;
+    let redacted = redact_text(raw);
+    if redacted.len() <= MAX_LEN {
+        return redacted;
+    }
+    let mut end = MAX_LEN;
+    while end > 0 && !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &redacted[..end])
+}
+
 fn env_layout_override() -> Option<StateLayout> {
     let raw = std::env::var("ANVIL_STATE_LAYOUT").ok()?;
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -394,18 +434,20 @@ fn env_layout_override() -> Option<StateLayout> {
 }
 
 /// Walk upward from `start` to locate the nearest enclosing git root (`.git` dir or file),
-/// initialized in-repo `.anvil/` directory, or ancestor directory owning an initialized HOME
-/// workspace (`~/.anvil/workspaces/<slug>-<hash8>/.anvil/`); falls back to `start` itself.
+/// initialized in-repo `.anvil-rs/` directory, or ancestor directory owning an initialized Rust
+/// HOME workspace (`$ANVIL_RS_HOME/workspaces/<slug>-<hash8>/.anvil-rs/`); falls back to `start`.
+///
+/// Legacy `.anvil/` directories are intentionally ignored during discovery.
 pub(crate) fn discover_project_anchor(start: &Path) -> PathBuf {
-    let home = env_home_dir().ok();
+    let rust_home = resolve_rust_home_dir_from_env().ok();
     let mut cur = Some(start);
     while let Some(dir) = cur {
         if dir.join(".git").exists() || is_initialized_state_dir(&dir.join(ANVIL_STATE_DIRNAME)) {
             return dir.to_path_buf();
         }
-        if let Some(ref home_dir) = home
+        if let Some(ref rh) = rust_home
             && let Ok(canon) = fs::canonicalize(dir)
-            && let Ok(paths) = resolve_workspace_paths(&canon, home_dir, StateLayout::Home)
+            && let Ok(paths) = resolve_workspace_paths_in_rust_home(&canon, rh, StateLayout::Home)
             && is_initialized_state_dir(&paths.state_dir)
         {
             return dir.to_path_buf();
@@ -415,15 +457,17 @@ pub(crate) fn discover_project_anchor(start: &Path) -> PathBuf {
     start.to_path_buf()
 }
 
-/// Resolve workspace and state directory implementing smart `ANVIL_ROOT` repo-to-HOME mapping:
+/// Resolve isolated Rust workspace and state directory paths (`v0.4 R002`, `T001`):
 ///
-/// 1. Explicit `--state-dir` / `ANVIL_RS_STATE_DIR` -> literal state directory.
-/// 2. Explicit `--cwd` / `--root` -> inspect local `.anvil` or resolve via `layout` (`Home` default).
-/// 3. `ANVIL_ROOT` -> if path does not exist, fail closed (`invalid_state_root`); if `<ANVIL_ROOT>`
-///    itself or `<ANVIL_ROOT>/.anvil` is initialized, use it directly; otherwise transparently map
-///    `<ANVIL_ROOT>` to its canonical HOME workspace (`~/.anvil/workspaces/<slug>-<hash8>/.anvil/`).
-/// 4. Current working directory walk-up -> local `.anvil` if present or `StateLayout::Local`,
-///    otherwise canonical HOME workspace.
+/// 1. Explicit `--state-dir` / `ANVIL_RS_STATE_DIR` -> validated direct Rust state directory
+///    (fails closed before mutation on legacy `.anvil`, incompatible DB/log, symlinks, or unsafe paths).
+/// 2. Explicit `--cwd` / `--root` -> inspect local `.anvil-rs` or resolve via `layout` (`Home` default
+///    under `$ANVIL_RS_HOME` or `$HOME/.anvil-rs`).
+/// 3. Current working directory walk-up -> local `.anvil-rs` if initialized or `StateLayout::Local`,
+///    otherwise canonical Rust HOME workspace (`$ANVIL_RS_HOME/workspaces/<slug>-<hash8>/.anvil-rs`).
+///
+/// Inherited legacy `ANVIL_ROOT`, `ANVIL_HOME`, and `.anvil/` directories never redirect Rust
+/// workspace resolution or become writable targets.
 pub fn resolve_workspace(
     opts: &GlobalOpts,
     layout_override: Option<StateLayout>,
@@ -440,13 +484,15 @@ pub fn resolve_workspace(
         None => process_cwd,
     };
 
-    // Priority 1: Explicit `--state-dir` / `ANVIL_RS_STATE_DIR` (direct literal state directory).
+    // Priority 1: Explicit `--state-dir` / `ANVIL_RS_STATE_DIR` (validated direct Rust state dir).
     if let Some(ref explicit_state) = opts.state_dir {
-        let state_dir = if explicit_state.is_absolute() {
+        let candidate = if explicit_state.is_absolute() {
             explicit_state.clone()
         } else {
             working_dir.join(explicit_state)
         };
+        let state_dir = validate_direct_rust_state_dir(&candidate)
+            .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
         let checkout_root = fs::canonicalize(&working_dir).unwrap_or_else(|_| working_dir.clone());
         let repo_root =
             canonicalize_repo_root(&checkout_root).unwrap_or_else(|_| checkout_root.clone());
@@ -482,48 +528,7 @@ pub fn resolve_workspace(
         return resolve_from_repo_path(&working_dir, &anchor, layout_override);
     }
 
-    // Priority 3: `ANVIL_ROOT` environment variable (smart repo-to-HOME mapping per R015 / AC #2).
-    if let Some(raw_root) = std::env::var_os("ANVIL_ROOT").filter(|v| !v.is_empty()) {
-        let root_path = PathBuf::from(raw_root);
-        if !root_path.exists() || !root_path.is_dir() {
-            return Err(CliError::InvalidStateRoot(format!(
-                "ANVIL_ROOT does not exist or is not a directory: {}",
-                root_path.display()
-            )));
-        }
-        let canonical_target = fs::canonicalize(&root_path)?;
-        // Case 3a: ANVIL_ROOT points directly to a `.anvil` state directory.
-        if is_initialized_state_dir(&canonical_target) {
-            let workspace_dir = canonical_target
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| canonical_target.clone());
-            let workspace_key = workspace_key_for_root(&workspace_dir);
-            let managed_prds_dir = canonical_target.join(MANAGED_PRDS_DIRNAME);
-            let checkout_anchor = discover_project_anchor(&working_dir);
-            let checkout_root = fs::canonicalize(&checkout_anchor).unwrap_or(checkout_anchor);
-            let config = load_config_best_effort(&checkout_root, &canonical_target)?;
-            return Ok(ResolvedWorkspace {
-                working_dir,
-                checkout_root,
-                repo_root: workspace_dir.clone(),
-                workspace_key,
-                workspace_dir,
-                state_dir: canonical_target,
-                managed_prds_dir,
-                layout: StateLayout::Local,
-                config,
-            });
-        }
-        // Case 3b: ANVIL_ROOT points to a repo directory (or a subdirectory inside a repo /
-        // linked worktree) containing an in-repo `.anvil/` OR transparently resolves to its
-        // canonical HOME workspace! Since `--cwd` was not explicitly passed, commands run
-        // relative to `ANVIL_ROOT`.
-        let anchor = discover_project_anchor(&canonical_target);
-        return resolve_from_repo_path(&canonical_target, &anchor, layout_override);
-    }
-
-    // Priority 4: Default CWD walk-up.
+    // Priority 3: Default CWD walk-up (never redirected by legacy ANVIL_ROOT / ANVIL_HOME).
     let anchor = discover_project_anchor(&working_dir);
     resolve_from_repo_path(&working_dir, &anchor, layout_override)
 }
@@ -581,11 +586,13 @@ fn resolve_workspace_with_default_config(opts: &GlobalOpts) -> Result<ResolvedWo
         None => process_cwd,
     };
     if let Some(ref explicit_state) = opts.state_dir {
-        let state_dir = if explicit_state.is_absolute() {
+        let candidate = if explicit_state.is_absolute() {
             explicit_state.clone()
         } else {
             working_dir.join(explicit_state)
         };
+        let state_dir = validate_direct_rust_state_dir(&candidate)
+            .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
         let checkout_root = fs::canonicalize(&working_dir).unwrap_or_else(|_| working_dir.clone());
         let repo_root =
             canonicalize_repo_root(&checkout_root).unwrap_or_else(|_| checkout_root.clone());
@@ -615,38 +622,6 @@ fn resolve_workspace_with_default_config(opts: &GlobalOpts) -> Result<ResolvedWo
             )));
         }
         (working_dir.clone(), discover_project_anchor(&working_dir))
-    } else if let Some(raw_root) = std::env::var_os("ANVIL_ROOT").filter(|v| !v.is_empty()) {
-        let root_path = PathBuf::from(raw_root);
-        if !root_path.exists() || !root_path.is_dir() {
-            return Err(CliError::InvalidStateRoot(format!(
-                "ANVIL_ROOT does not exist or is not a directory: {}",
-                root_path.display()
-            )));
-        }
-        let canonical_target = fs::canonicalize(&root_path)?;
-        if is_initialized_state_dir(&canonical_target) {
-            let workspace_dir = canonical_target
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| canonical_target.clone());
-            let workspace_key = workspace_key_for_root(&workspace_dir);
-            let managed_prds_dir = canonical_target.join(MANAGED_PRDS_DIRNAME);
-            let checkout_anchor = discover_project_anchor(&working_dir);
-            let checkout_root = fs::canonicalize(&checkout_anchor).unwrap_or(checkout_anchor);
-            return Ok(ResolvedWorkspace {
-                working_dir,
-                checkout_root,
-                repo_root: workspace_dir.clone(),
-                workspace_key,
-                workspace_dir,
-                state_dir: canonical_target,
-                managed_prds_dir,
-                layout: StateLayout::Local,
-                config: AnvilConfig::default(),
-            });
-        }
-        let anc = discover_project_anchor(&canonical_target);
-        (canonical_target, anc)
     } else {
         (working_dir.clone(), discover_project_anchor(&working_dir))
     };
@@ -663,16 +638,20 @@ fn resolve_workspace_with_default_config(opts: &GlobalOpts) -> Result<ResolvedWo
     };
     let paths = match effective_layout {
         StateLayout::Home => {
-            let home = env_home_dir()?;
-            resolve_workspace_paths(&canonical_repo_root, &home, StateLayout::Home)?
+            let rust_home = resolve_cli_rust_home_dir()?;
+            resolve_workspace_paths_in_rust_home(
+                &canonical_repo_root,
+                &rust_home,
+                StateLayout::Home,
+            )
+            .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?
         }
-        StateLayout::Local => anvil_store::WorkspacePaths {
-            workspace_key: workspace_key_for_root(&canonical_repo_root),
-            state_dir: local_state_dir.clone(),
-            managed_prds_dir: local_state_dir.join(MANAGED_PRDS_DIRNAME),
-            workspace_dir: canonical_repo_root.clone(),
-            canonical_repo_root: canonical_repo_root.clone(),
-        },
+        StateLayout::Local => resolve_workspace_paths_in_rust_home(
+            &canonical_repo_root,
+            Path::new(""),
+            StateLayout::Local,
+        )
+        .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?,
     };
     Ok(ResolvedWorkspace {
         working_dir: effective_working_dir,
@@ -709,21 +688,20 @@ fn resolve_from_repo_path(
 
     let paths = match effective_layout {
         StateLayout::Home => {
-            let home = env_home_dir()?;
-            resolve_workspace_paths(&canonical_repo_root, &home, StateLayout::Home)?
+            let rust_home = resolve_cli_rust_home_dir()?;
+            resolve_workspace_paths_in_rust_home(
+                &canonical_repo_root,
+                &rust_home,
+                StateLayout::Home,
+            )
+            .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?
         }
-        StateLayout::Local => {
-            let workspace_key = workspace_key_for_root(&canonical_repo_root);
-            let state_dir = canonical_repo_root.join(ANVIL_STATE_DIRNAME);
-            let managed_prds_dir = state_dir.join(MANAGED_PRDS_DIRNAME);
-            anvil_store::WorkspacePaths {
-                canonical_repo_root: canonical_repo_root.clone(),
-                workspace_key,
-                workspace_dir: canonical_repo_root.clone(),
-                state_dir,
-                managed_prds_dir,
-            }
-        }
+        StateLayout::Local => resolve_workspace_paths_in_rust_home(
+            &canonical_repo_root,
+            Path::new(""),
+            StateLayout::Local,
+        )
+        .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?,
     };
 
     let config = load_config_best_effort(&paths.canonical_repo_root, &paths.state_dir)?;
@@ -752,10 +730,8 @@ fn load_config_best_effort(repo_root: &Path, state_dir: &Path) -> Result<AnvilCo
     } else {
         None
     };
-    let global_path = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .map(|h| h.join(ANVIL_STATE_DIRNAME).join("config.yaml"))
+    let global_path = resolve_optional_rust_home_for_config()?
+        .map(|rh| rh.join("config.yaml"))
         .filter(|p| fs::symlink_metadata(p).is_ok());
 
     let cfg = load_config(&ConfigLoadOptions {

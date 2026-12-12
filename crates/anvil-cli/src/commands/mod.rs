@@ -116,7 +116,7 @@ impl From<LayoutArg> for StateLayout {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Initialize a new v2 Anvil State-RS workspace (`~/.anvil/workspaces/<slug>-<hash8>/.anvil/` by default).
+    /// Initialize a new v2 Anvil State-RS workspace (`~/.anvil-rs/workspaces/<slug>-<hash8>/.anvil-rs/` by default).
     Init(InitArgs),
     /// Show project status summary and canonical managed PRD paths.
     Status,
@@ -203,7 +203,7 @@ pub struct InitArgs {
     #[arg(long)]
     pub project_id: Option<String>,
 
-    /// Explicit workspace layout (`home` default, or `local` for in-repo `.anvil/`).
+    /// Explicit workspace layout (`home` default, or `local` for in-repo `.anvil-rs/`).
     #[arg(long, value_enum)]
     pub layout: Option<LayoutArg>,
 

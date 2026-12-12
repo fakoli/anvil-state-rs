@@ -5,10 +5,11 @@
 //! - **Zero Markdown parsing inside `anvil-store` (`R012`):** callers parse PRDs via
 //!   `anvil_core::parse_prd` and supply pre-computed [`ParsedPrdSyncMetadata`] so both
 //!   live commits and `replay_from_empty()` operate solely on canonical event payloads.
-//! - **Canonical repo-hash HOME workspaces (`R011`):** two clones with identical directory
-//!   basenames hash distinct canonical roots into `<home>/.anvil/workspaces/<slug>-<hash8>/.anvil/`
-//!   with zero state collision, while linked git worktrees of the same clone resolve to
-//!   their shared repository workspace.
+//! - **Canonical repo-hash HOME workspaces (`R011`, `v0.4 R002`):** two clones with identical
+//!   directory basenames hash distinct canonical roots into
+//!   `$ANVIL_RS_HOME/workspaces/<slug>-<hash8>/.anvil-rs/` (default `~/.anvil-rs/workspaces/...`)
+//!   with zero state collision and complete isolation from legacy `.anvil/`, while linked git
+//!   worktrees of the same clone resolve to their shared repository workspace.
 //! - **Exact 4-tuple approval lineage:** `(revision, source_sha256, material_sha256, content_event_id)`
 //!   is persisted across `prds` and `prd_revisions`; revisions demote approval to `draft` and
 //!   supersede changed/removed requirements non-destructively without deleting historical rows
@@ -21,7 +22,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anvil_core::{
@@ -35,23 +36,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
 use crate::projection;
+use crate::schema::SCHEMA_VERSION;
 use crate::snapshot::{
     EvidenceAttemptView, PrdRequirementStatus, PrdRequirementView, PrdRevisionView, PrdView,
     TaskView,
 };
 use crate::store::{
-    AuditKind, AuditRecord, RegularOpenMode, Store, ensure_real_directory, inspect_regular_file,
-    open_regular_file, open_store_db, sync_dir,
+    AuditKind, AuditRecord, EVENTS_LOG_FILENAME, RegularOpenMode, STATE_DB_FILENAME,
+    STATE_LOCK_FILENAME, Store, ensure_real_directory, inspect_regular_file, open_regular_file,
+    open_store_db, sync_dir,
 };
 
 /// Subdirectory inside a state directory holding atomically synced managed PRD source files.
 pub const MANAGED_PRDS_DIRNAME: &str = "prds";
-/// Default state directory name nested inside a workspace or local repository root.
-pub const ANVIL_STATE_DIRNAME: &str = ".anvil";
+/// Default isolated Rust state directory name nested inside a Rust workspace or local repository root.
+pub const ANVIL_STATE_DIRNAME: &str = ".anvil-rs";
+/// Legacy Anvil state directory name (never silently opened or mutated by Rust commands).
+pub const LEGACY_ANVIL_STATE_DIRNAME: &str = ".anvil";
+/// Environment variable selecting the isolated Rust home root (defaults to `$HOME/.anvil-rs`).
+pub const ANVIL_RS_HOME_ENV: &str = "ANVIL_RS_HOME";
 /// Maximum byte length of the sanitized directory-basename slug in a workspace key.
 pub const MAX_WORKSPACE_SLUG_BYTES: usize = 48;
 
 const MAX_GITDIR_POINTER_BYTES: usize = 4 * 1024;
+const MAX_DIRECT_STATE_PROBE_LINE_BYTES: usize = 64 * 1024;
 const MAX_REQUIREMENT_ID_BYTES: usize = 64;
 const MAX_REQUIREMENT_TEXT_BYTES: usize = 16 * 1024;
 const MAX_COMMAND_BYTES: usize = 65_536;
@@ -65,9 +73,9 @@ pub struct WorkspacePaths {
     pub canonical_repo_root: PathBuf,
     /// Deterministic workspace key (`<sanitized-basename>-<hash8>`).
     pub workspace_key: String,
-    /// Workspace root directory (`<home>/.anvil/workspaces/<key>` for `Home`, or `canonical_repo_root` for `Local`).
+    /// Workspace root directory (`<rust_home>/workspaces/<key>` for `Home`, or `canonical_repo_root` for `Local`).
     pub workspace_dir: PathBuf,
-    /// Authoritative `.anvil` state directory holding `events.jsonl`, `state.db`, `state.lock`, and `prds/`.
+    /// Authoritative `.anvil-rs` state directory holding `events.jsonl`, `state.db`, `state.lock`, and `prds/`.
     pub state_dir: PathBuf,
     /// Directory inside `state_dir` holding atomically synced managed PRD Markdown files.
     pub managed_prds_dir: PathBuf,
@@ -225,36 +233,420 @@ fn sanitize_workspace_slug(raw: &str) -> String {
     }
 }
 
-/// Resolve deterministic [`WorkspacePaths`] for `repo_root` against an explicit `home_dir`.
-///
-/// Using an explicit `home_dir` avoids process-global environment mutation in library code
-/// and tests (`unsafe_code = "forbid"` in Rust 2024).
-pub fn resolve_workspace_paths(
-    repo_root: impl AsRef<Path>,
-    home_dir: impl AsRef<Path>,
-    layout: StateLayout,
-) -> Result<WorkspacePaths, StoreError> {
-    let home = home_dir.as_ref();
-    if home.as_os_str().is_empty() {
-        return Err(StoreError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "home_dir cannot be empty",
+fn invalid_path_input(msg: impl Into<String>) -> StoreError {
+    StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        msg.into(),
+    ))
+}
+
+fn path_has_legacy_dot_anvil_component(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        Component::Normal(seg) => seg == LEGACY_ANVIL_STATE_DIRNAME,
+        _ => false,
+    })
+}
+
+fn validate_path_syntax(path: &Path, label: &str) -> Result<(), StoreError> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err(invalid_path_input(format!("{label} cannot be empty")));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(invalid_path_input(format!(
+            "{label} cannot contain control characters"
         )));
     }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(invalid_path_input(format!(
+            "{label} cannot contain '..' traversal segments: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_directory_target_no_symlinks(
+    path: &Path,
+    label: &str,
+    reject_canonical_legacy: bool,
+) -> Result<(), StoreError> {
+    let (path_existed, nearest_existing) = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(invalid_path_input(format!(
+                    "refusing symlink or non-directory {label}: {}",
+                    path.display()
+                )));
+            }
+            (true, Some(path.to_path_buf()))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut cursor = path.parent();
+            let mut found = None;
+            while let Some(ancestor) = cursor {
+                match fs::symlink_metadata(ancestor) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(invalid_path_input(format!(
+                                "refusing symlink or non-directory ancestor for {label}: {}",
+                                ancestor.display()
+                            )));
+                        }
+                        found = Some(ancestor.to_path_buf());
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        cursor = ancestor.parent();
+                    }
+                    Err(err) => return Err(StoreError::Io(err)),
+                }
+            }
+            (false, found)
+        }
+        Err(err) => return Err(StoreError::Io(err)),
+    };
+
+    if let Some(existing) = nearest_existing {
+        // Walk ancestors of the nearest existing directory to reject symlinked parents
+        // (skipping direct children of `/` such as macOS `/tmp` -> `/private/tmp` and `/var`).
+        let mut parent_cursor = existing.parent();
+        while let Some(ancestor) = parent_cursor {
+            let is_top_level_os_dir = ancestor.parent().is_some_and(is_filesystem_root);
+            if !is_filesystem_root(ancestor) && !is_top_level_os_dir {
+                let meta = fs::symlink_metadata(ancestor)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(invalid_path_input(format!(
+                        "refusing symlink or non-directory ancestor for {label}: {}",
+                        ancestor.display()
+                    )));
+                }
+            }
+            parent_cursor = ancestor.parent();
+        }
+
+        let canonical = fs::canonicalize(&existing)?;
+        if reject_canonical_legacy && path_has_legacy_dot_anvil_component(&canonical) {
+            return Err(invalid_path_input(format!(
+                "refusing canonical legacy `.anvil` destination as {label}: {}; use `.anvil-rs` or `anvil-rs import`",
+                path.display()
+            )));
+        }
+        if path_existed && is_filesystem_root(&canonical) {
+            return Err(invalid_path_input(format!(
+                "refusing filesystem root as {label}: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_filesystem_root(path: &Path) -> bool {
+    path.parent().is_none()
+}
+
+/// Read SQLite's 100-byte file header directly on an `O_NOFOLLOW` descriptor and return
+/// `Some(user_version)` for valid SQLite 3 files without opening SQLite or creating `-shm`/`-wal` sidecars.
+fn read_sqlite_user_version_readonly(path: &Path) -> Result<Option<u32>, StoreError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid_path_input(format!(
+            "refusing non-regular database file: {}",
+            path.display()
+        )));
+    }
+    let mut header = [0u8; 100];
+    let mut read_total = 0usize;
+    while read_total < header.len() {
+        let n = file.read(&mut header[read_total..])?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    if read_total < 100 || &header[0..16] != b"SQLite format 3\0" {
+        return Ok(None);
+    }
+    let version = u32::from_be_bytes([header[60], header[61], header[62], header[63]]);
+    Ok(Some(version))
+}
+
+fn validate_existing_state_entries_not_legacy(state_dir: &Path) -> Result<(), StoreError> {
+    if !state_dir.exists() {
+        return Ok(());
+    }
+
+    if fs::symlink_metadata(state_dir.join(".git")).is_ok() {
+        return Err(invalid_path_input(format!(
+            "refusing direct state directory that contains a .git repository: {}",
+            state_dir.display()
+        )));
+    }
+
+    for file_name in [
+        EVENTS_LOG_FILENAME,
+        STATE_DB_FILENAME,
+        STATE_LOCK_FILENAME,
+        "config.yaml",
+    ] {
+        let entry = state_dir.join(file_name);
+        match fs::symlink_metadata(&entry) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(invalid_path_input(format!(
+                        "refusing symlink or non-regular state entry: {}",
+                        entry.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StoreError::Io(err)),
+        }
+    }
+
+    let prds_entry = state_dir.join(MANAGED_PRDS_DIRNAME);
+    match fs::symlink_metadata(&prds_entry) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(invalid_path_input(format!(
+                    "refusing symlink or non-directory managed prds path: {}",
+                    prds_entry.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(StoreError::Io(err)),
+    }
+
+    let db_path = state_dir.join(STATE_DB_FILENAME);
+    let events_path = state_dir.join(EVENTS_LOG_FILENAME);
+    let events_exists = fs::symlink_metadata(&events_path).is_ok();
+
+    if fs::symlink_metadata(&db_path).is_ok() {
+        match read_sqlite_user_version_readonly(&db_path)? {
+            Some(version) if version == SCHEMA_VERSION => {}
+            Some(version) => {
+                return Err(invalid_path_input(format!(
+                    "refusing legacy or incompatible state database at {} (SQLite user_version={version}, expected Rust v{SCHEMA_VERSION}); use `anvil-rs import` instead",
+                    state_dir.display()
+                )));
+            }
+            None => {
+                return Err(invalid_path_input(format!(
+                    "refusing corrupt or non-SQLite state database at {}",
+                    db_path.display()
+                )));
+            }
+        }
+    }
+
+    for legacy_db in ["anvil.db", "tasks.db"] {
+        if fs::symlink_metadata(state_dir.join(legacy_db)).is_ok() {
+            return Err(invalid_path_input(format!(
+                "refusing legacy database ({legacy_db}) in direct state directory {}; use `anvil-rs import` instead",
+                state_dir.display()
+            )));
+        }
+    }
+
+    if events_exists {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = opts.open(&events_path)?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid_path_input(format!(
+                "refusing non-regular event log file: {}",
+                events_path.display()
+            )));
+        }
+        let mut buf = Vec::new();
+        file.take((MAX_DIRECT_STATE_PROBE_LINE_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut buf)?;
+        let hit_cap_without_newline =
+            buf.len() > MAX_DIRECT_STATE_PROBE_LINE_BYTES && !buf.contains(&b'\n');
+        if hit_cap_without_newline {
+            return Err(invalid_path_input(format!(
+                "refusing oversized first line in event log at {}; use `anvil-rs import` instead",
+                events_path.display()
+            )));
+        }
+        let first_line_bytes = buf
+            .split(|&b| b == b'\n')
+            .map(|line| {
+                let start = line
+                    .iter()
+                    .position(|b| !matches!(b, b' ' | b'\t' | b'\r'))
+                    .unwrap_or(line.len());
+                let end = line
+                    .iter()
+                    .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r'))
+                    .map_or(start, |idx| idx + 1);
+                &line[start..end]
+            })
+            .find(|line| !line.is_empty());
+        let Some(raw_line) = first_line_bytes else {
+            return Err(invalid_path_input(format!(
+                "refusing empty event log at {}",
+                events_path.display()
+            )));
+        };
+        let first_non_empty = std::str::from_utf8(raw_line).map_err(|_| {
+            invalid_path_input(format!(
+                "refusing non-UTF-8 event log at {}",
+                events_path.display()
+            ))
+        })?;
+        if serde_json::from_str::<Event>(first_non_empty).is_err() {
+            return Err(invalid_path_input(format!(
+                "refusing legacy or invalid Rust event log at {}; use `anvil-rs import` instead",
+                events_path.display()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Resolve and validate the isolated Rust home root (`ANVIL_RS_HOME` or `<user_home>/.anvil-rs`).
+///
+/// Never reads legacy `ANVIL_HOME` or `ANVIL_ROOT`, and rejects relative `ANVIL_RS_HOME`,
+/// `..` traversal, control characters, symlinks, legacy `.anvil` paths, or `.git` repositories.
+pub fn resolve_rust_home_dir(
+    anvil_rs_home: Option<&Path>,
+    user_home: Option<&Path>,
+) -> Result<PathBuf, StoreError> {
+    if let Some(explicit) = anvil_rs_home {
+        validate_path_syntax(explicit, ANVIL_RS_HOME_ENV)?;
+        if !explicit.is_absolute() {
+            return Err(invalid_path_input(format!(
+                "{ANVIL_RS_HOME_ENV} must be an absolute directory path: {}",
+                explicit.display()
+            )));
+        }
+        if is_filesystem_root(explicit) {
+            return Err(invalid_path_input(format!(
+                "{ANVIL_RS_HOME_ENV} cannot be the filesystem root: {}",
+                explicit.display()
+            )));
+        }
+        if path_has_legacy_dot_anvil_component(explicit) {
+            return Err(invalid_path_input(format!(
+                "refusing legacy `.anvil` path as {ANVIL_RS_HOME_ENV}: {}; use `~/.anvil-rs` or a dedicated Rust home directory",
+                explicit.display()
+            )));
+        }
+        validate_directory_target_no_symlinks(explicit, ANVIL_RS_HOME_ENV, true)?;
+        validate_existing_state_entries_not_legacy(explicit)?;
+        return Ok(explicit.to_path_buf());
+    }
+
+    let home = user_home
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "HOME / USERPROFILE environment variable is not set",
+            ))
+        })?;
+    validate_path_syntax(home, "HOME")?;
+    if !home.is_absolute() {
+        return Err(invalid_path_input(format!(
+            "HOME must be an absolute directory path: {}",
+            home.display()
+        )));
+    }
+    if path_has_legacy_dot_anvil_component(home) {
+        return Err(invalid_path_input(format!(
+            "refusing legacy `.anvil` path as HOME: {}",
+            home.display()
+        )));
+    }
+    let rust_home = home.join(ANVIL_STATE_DIRNAME);
+    validate_directory_target_no_symlinks(&rust_home, "Rust home directory", true)?;
+    Ok(rust_home)
+}
+
+/// Resolve the isolated Rust home root from process environment (`ANVIL_RS_HOME` > `$HOME/.anvil-rs`).
+///
+/// Explicitly ignores legacy `ANVIL_HOME` and `ANVIL_ROOT`.
+pub fn resolve_rust_home_dir_from_env() -> Result<PathBuf, StoreError> {
+    let explicit = std::env::var_os(ANVIL_RS_HOME_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let user_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_rust_home_dir(explicit.as_deref(), user_home.as_deref())
+}
+
+/// Validate an explicit direct Rust state directory override (`--state-dir` / `ANVIL_RS_STATE_DIR`).
+///
+/// Fails closed before any mutation when targeting:
+/// - empty paths, control characters, or `..` traversal segments,
+/// - filesystem root `/` or a directory containing `.git`,
+/// - any legacy `.anvil` path component,
+/// - symlinked state targets, symlinked ancestors, or non-directory targets,
+/// - existing directories containing legacy/non-v2 SQLite databases or non-Rust event logs.
+pub fn validate_direct_rust_state_dir(state_dir: impl AsRef<Path>) -> Result<PathBuf, StoreError> {
+    let path = state_dir.as_ref();
+    validate_path_syntax(path, "state_dir")?;
+    if is_filesystem_root(path) {
+        return Err(invalid_path_input(format!(
+            "refusing filesystem root as state_dir: {}",
+            path.display()
+        )));
+    }
+    if path_has_legacy_dot_anvil_component(path) {
+        return Err(invalid_path_input(format!(
+            "refusing legacy `.anvil` destination as direct Rust state_dir: {}; use `.anvil-rs` or `anvil-rs import`",
+            path.display()
+        )));
+    }
+    validate_directory_target_no_symlinks(path, "state_dir", true)?;
+    validate_existing_state_entries_not_legacy(path)?;
+    Ok(path.to_path_buf())
+}
+
+/// Resolve deterministic [`WorkspacePaths`] for `repo_root` against an explicit isolated `rust_home`
+/// (e.g., `$ANVIL_RS_HOME` or `$HOME/.anvil-rs`).
+///
+/// - `StateLayout::Home`: `<rust_home>/workspaces/<slug>-<hash8>/.anvil-rs`
+/// - `StateLayout::Local`: `<canonical_repo_root>/.anvil-rs`
+pub fn resolve_workspace_paths_in_rust_home(
+    repo_root: impl AsRef<Path>,
+    rust_home: impl AsRef<Path>,
+    layout: StateLayout,
+) -> Result<WorkspacePaths, StoreError> {
     let canonical_repo_root = canonicalize_repo_root(repo_root)?;
     let workspace_key = workspace_key_for_root(&canonical_repo_root);
 
     let (workspace_dir, state_dir) = match layout {
         StateLayout::Home => {
-            let ws_dir = home
-                .join(ANVIL_STATE_DIRNAME)
-                .join("workspaces")
-                .join(&workspace_key);
+            let rh = rust_home.as_ref();
+            validate_path_syntax(rh, "rust_home")?;
+            if path_has_legacy_dot_anvil_component(rh) {
+                return Err(invalid_path_input(format!(
+                    "refusing legacy `.anvil` path as rust_home: {}",
+                    rh.display()
+                )));
+            }
+            validate_directory_target_no_symlinks(rh, "rust_home", true)?;
+            let ws_dir = rh.join("workspaces").join(&workspace_key);
             let st_dir = ws_dir.join(ANVIL_STATE_DIRNAME);
+            validate_directory_target_no_symlinks(&st_dir, "home state directory", true)?;
             (ws_dir, st_dir)
         }
         StateLayout::Local => {
             let st_dir = canonical_repo_root.join(ANVIL_STATE_DIRNAME);
+            validate_directory_target_no_symlinks(&st_dir, "local state directory", false)?;
             (canonical_repo_root.clone(), st_dir)
         }
     };
@@ -269,22 +661,38 @@ pub fn resolve_workspace_paths(
     })
 }
 
-/// Resolve [`WorkspacePaths`] reading the current user's `HOME` (`USERPROFILE` on Windows).
+/// Resolve deterministic [`WorkspacePaths`] for `repo_root` against an explicit user `home_dir`
+/// (placing Home-layout workspaces under `<home_dir>/.anvil-rs/workspaces/<key>/.anvil-rs`).
+///
+/// Using an explicit `home_dir` avoids process-global environment mutation in library code
+/// and tests (`unsafe_code = "forbid"` in Rust 2024).
+pub fn resolve_workspace_paths(
+    repo_root: impl AsRef<Path>,
+    home_dir: impl AsRef<Path>,
+    layout: StateLayout,
+) -> Result<WorkspacePaths, StoreError> {
+    let home = home_dir.as_ref();
+    if home.as_os_str().is_empty() {
+        return Err(invalid_path_input("home_dir cannot be empty"));
+    }
+    let rust_home = home.join(ANVIL_STATE_DIRNAME);
+    resolve_workspace_paths_in_rust_home(repo_root, &rust_home, layout)
+}
+
+/// Resolve [`WorkspacePaths`] reading `ANVIL_RS_HOME` (default `$HOME/.anvil-rs`) for `Home` layout.
 pub fn resolve_workspace_paths_from_env(
     repo_root: impl AsRef<Path>,
     layout: StateLayout,
 ) -> Result<WorkspacePaths, StoreError> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| {
-            StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "HOME / USERPROFILE environment variable is not set",
-            ))
-        })?;
-    resolve_workspace_paths(repo_root, home, layout)
+    match layout {
+        StateLayout::Home => {
+            let rust_home = resolve_rust_home_dir_from_env()?;
+            resolve_workspace_paths_in_rust_home(repo_root, &rust_home, StateLayout::Home)
+        }
+        StateLayout::Local => {
+            resolve_workspace_paths_in_rust_home(repo_root, Path::new(""), StateLayout::Local)
+        }
+    }
 }
 
 /// Exact 4-tuple PRD revision lineage (`R011`).

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anvil_core::sha256_hex;
 use anvil_protocol::v2::{FrontierRepoStateV2, HostLogLevelV2, HostLogSourceV2, ScoreJobStateV2};
-use anvil_store::{EVENTS_LOG_FILENAME, STATE_DB_FILENAME};
+use anvil_store::{ANVIL_STATE_DIRNAME, EVENTS_LOG_FILENAME, STATE_DB_FILENAME};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_core::Stream;
@@ -525,7 +525,7 @@ fn is_relevant_fs_event(event: &NotifyEvent, catalog_filename: Option<&str>) -> 
             || name == STATE_DB_FILENAME
             || name == "state.db-wal"
             || name == "state.db-shm"
-            || name == ".anvil"
+            || name == ANVIL_STATE_DIRNAME
             || name.starts_with(EVENTS_LOG_FILENAME)
             || matches!(
                 event.kind,

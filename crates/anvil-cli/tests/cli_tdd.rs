@@ -391,6 +391,8 @@ fn run_cli_with_env(
     // Isolate from any ambient ANVIL_* / harness env vars in the host test runner.
     for key in [
         "ANVIL_ROOT",
+        "ANVIL_HOME",
+        "ANVIL_RS_HOME",
         "ANVIL_PRD",
         "ANVIL_ACTOR",
         "ANVIL_GATE_ACTOR",
@@ -587,20 +589,29 @@ fn cli_smart_anvil_root_maps_repo_and_worktree_to_canonical_home_workspace() {
     assert_eq!(init_a["ok"], true);
     assert_eq!(init_a["command"], "init");
     assert!(!repo_a.join(".anvil").exists());
+    assert!(!repo_a.join(".anvil-rs").exists());
     let state_dir_a = init_a["data"]["state_dir"].as_str().unwrap().to_owned();
     let prd_path_a = init_a["data"]["prd_path"].as_str().unwrap().to_owned();
     assert!(state_dir_a.starts_with(home_str));
+    assert!(
+        state_dir_a.contains(".anvil-rs"),
+        "home workspace must live under ~/.anvil-rs: {state_dir_a}"
+    );
     assert!(prd_path_a.ends_with("PRD-default.md"));
 
-    // 2. Passing ANVIL_ROOT=<repo_a> WITHOUT an in-repo .anvil/ transparently maps to HOME workspace!
+    // 2. Passing `--cwd <repo_a>` maps to canonical HOME workspace even if legacy ANVIL_ROOT / ANVIL_HOME are inherited!
     let (ok, status_root, _, stderr) = run_cli_with_env(
         Some(temp.path()),
-        &[("HOME", home_str), ("ANVIL_ROOT", repo_a_str)],
-        &["status", "--json"],
+        &[
+            ("HOME", home_str),
+            ("ANVIL_ROOT", repo_b_str),
+            ("ANVIL_HOME", temp.path().to_str().unwrap()),
+        ],
+        &["--cwd", repo_a_str, "status", "--json"],
     );
     assert!(
         ok,
-        "ANVIL_ROOT smart resolution failed: {status_root} / {stderr}"
+        "--cwd canonical HOME resolution failed: {status_root} / {stderr}"
     );
     assert_eq!(status_root["ok"], true);
     assert_eq!(status_root["data"]["project_id"], "repo-a");
@@ -610,7 +621,7 @@ fn cli_smart_anvil_root_maps_repo_and_worktree_to_canonical_home_workspace() {
     // 3. Running from linked git worktree wt_a maps to the EXACT SAME canonical HOME workspace!
     let (ok, status_wt, _, _) = run_cli_with_env(
         Some(&wt_a),
-        &[("HOME", home_str)],
+        &[("HOME", home_str), ("ANVIL_ROOT", repo_b_str)],
         &["--root", wt_a_str, "--json", "status"],
     );
     assert!(ok, "worktree status failed: {status_wt}");
@@ -626,15 +637,12 @@ fn cli_smart_anvil_root_maps_repo_and_worktree_to_canonical_home_workspace() {
     let state_dir_b = init_b["data"]["state_dir"].as_str().unwrap().to_owned();
     assert_ne!(state_dir_a, state_dir_b);
 
-    // 5. Nonexistent ANVIL_ROOT fails closed with `invalid_state_root`
+    // 5. Nonexistent --cwd fails closed with `invalid_state_root`
     let missing_root = temp.path().join("does-not-exist");
     let (ok_bad, bad_json, _, _) = run_cli_with_env(
         None,
-        &[
-            ("HOME", home_str),
-            ("ANVIL_ROOT", missing_root.to_str().unwrap()),
-        ],
-        &["status", "--json"],
+        &[("HOME", home_str)],
+        &["--cwd", missing_root.to_str().unwrap(), "status", "--json"],
     );
     assert!(!ok_bad);
     assert_eq!(bad_json["ok"], false);
@@ -2263,16 +2271,20 @@ fn cli_qualified_default_task_id_and_anvil_root_subdir_resolution() {
     assert!(ok, "init failed: {init_json} / {err}");
     let expected_state_dir = init_json["data"]["state_dir"].as_str().unwrap().to_owned();
 
-    // ANVIL_ROOT pointing to repo subdir and linked worktree subdir MUST resolve to the SAME HOME workspace!
+    // Running from repo subdir and linked worktree subdir MUST resolve to the SAME Rust HOME workspace,
+    // even when a stale legacy ANVIL_ROOT points elsewhere!
     for root_dir in [&repo_sub, &wt_sub] {
         let (ok_st, st_json, _, err) = run_cli_with_env(
-            Some(temp.path()),
-            &[("HOME", home), ("ANVIL_ROOT", root_dir.to_str().unwrap())],
+            Some(root_dir),
+            &[
+                ("HOME", home),
+                ("ANVIL_ROOT", temp.path().to_str().unwrap()),
+            ],
             &["status", "--json"],
         );
         assert!(
             ok_st,
-            "ANVIL_ROOT={} status failed: {st_json} / {err}",
+            "cwd={} status failed: {st_json} / {err}",
             root_dir.display()
         );
         assert_eq!(st_json["data"]["state_dir"], expected_state_dir);
@@ -6653,4 +6665,458 @@ Extend shared module alongside default PRD.
         &["--json", "serve", "--config", cat_s, "unenroll", &repo_id],
     );
     assert!(ok_un, "serve unenroll failed: {un_json} / {e}");
+}
+
+#[test]
+fn cli_tdd_v04_t001_isolated_rust_home_local_and_direct_state_guards_preserve_legacy_hashes() {
+    let temp = tempfile::tempdir().unwrap();
+    let home_dir = temp.path().join("home");
+    let custom_rust_home = temp.path().join("custom-rust-home");
+    let legacy_anvil_home = temp.path().join("legacy-anvil-home");
+    let legacy_anvil_root = temp.path().join("legacy-anvil-root");
+    let repo = temp.path().join("project-alpha");
+    let wt = temp.path().join("project-alpha-wt");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&custom_rust_home).unwrap();
+    fs::create_dir_all(&legacy_anvil_home).unwrap();
+    fs::create_dir_all(legacy_anvil_root.join(".anvil")).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    // Initialize real Git repo + linked worktree + nested subdir.
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Anvil Test"][..],
+        &["config", "user.email", "test@example.test"][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    fs::write(repo.join("README.md"), "# Project Alpha\n").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "commit", "-m", "initial"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "feat/t001-wt",
+                wt.to_str().unwrap(),
+            ])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let repo_sub = repo.join("src").join("nested");
+    let wt_sub = wt.join("src").join("nested");
+    fs::create_dir_all(&repo_sub).unwrap();
+    fs::create_dir_all(&wt_sub).unwrap();
+
+    // Build a genuine SQLite database with legacy Python `user_version = 28` by initializing
+    // a scratch v2 store and patching the documented SQLite header `user_version` bytes (60..64).
+    let py_db_bytes = {
+        let scratch = temp.path().join("scratch-sqlite-seed");
+        let _s = anvil_store::Store::init(
+            &scratch,
+            anvil_core::ProjectId::new("seed").unwrap(),
+            "Seed",
+            anvil_core::ActorId::new("seed").unwrap(),
+            anvil_core::Timestamp::now(),
+            anvil_core::EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let mut bytes = fs::read(scratch.join("state.db")).unwrap();
+        assert!(bytes.len() >= 100 && &bytes[0..16] == b"SQLite format 3\0");
+        bytes[60..64].copy_from_slice(&28u32.to_be_bytes());
+        bytes
+    };
+
+    // Plant realistic legacy `.anvil` state/config in HOME, repo, ANVIL_HOME, ANVIL_ROOT, and renamed copies.
+    let legacy_home_anvil = home_dir.join(".anvil");
+    let legacy_repo_anvil = repo.join(".anvil");
+    let renamed_py_db_dir = temp.path().join("renamed-legacy-db");
+    let renamed_py_events_dir = temp.path().join("renamed-legacy-events");
+    for d in [
+        &legacy_home_anvil,
+        &legacy_repo_anvil,
+        &renamed_py_db_dir,
+        &renamed_py_events_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let legacy_events =
+        b"{\"event_id\":\"E000001\",\"event_type\":\"project_init\",\"payload\":{}}\n";
+    let legacy_files: Vec<(std::path::PathBuf, Vec<u8>)> = vec![
+        (
+            legacy_home_anvil.join("config.yaml"),
+            b"state_layout: local\n".to_vec(),
+        ),
+        (legacy_home_anvil.join("state.db"), py_db_bytes.clone()),
+        (legacy_repo_anvil.join("state.db"), py_db_bytes.clone()),
+        (
+            legacy_repo_anvil.join("events.jsonl"),
+            legacy_events.to_vec(),
+        ),
+        (
+            legacy_repo_anvil.join("config.yaml"),
+            b"default_actor: legacy-user\n".to_vec(),
+        ),
+        (
+            legacy_anvil_home.join("config.yaml"),
+            b"state_layout: local\n".to_vec(),
+        ),
+        (
+            legacy_anvil_root.join(".anvil").join("events.jsonl"),
+            legacy_events.to_vec(),
+        ),
+        (renamed_py_db_dir.join("state.db"), py_db_bytes),
+        (
+            renamed_py_events_dir.join("events.jsonl"),
+            legacy_events.to_vec(),
+        ),
+    ];
+    let mut legacy_hashes: Vec<(std::path::PathBuf, String)> = Vec::new();
+    for (path, bytes) in &legacy_files {
+        fs::write(path, bytes).unwrap();
+        legacy_hashes.push((path.clone(), anvil_core::sha256_hex(bytes)));
+    }
+
+    let home_s = home_dir.to_str().unwrap();
+    let custom_rh_s = custom_rust_home.to_str().unwrap();
+    let legacy_home_s = legacy_anvil_home.to_str().unwrap();
+    let legacy_root_s = legacy_anvil_root.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+
+    // 1. Default HOME layout resolves under `~/.anvil-rs/workspaces/<key>/.anvil-rs`,
+    //    ignoring inherited `ANVIL_ROOT`, `ANVIL_HOME`, and sibling `<repo>/.anvil/`!
+    let (ok_init, init_j, _, err_init) = run_cli_with_env(
+        Some(&repo),
+        &[
+            ("HOME", home_s),
+            ("ANVIL_ROOT", legacy_root_s),
+            ("ANVIL_HOME", legacy_home_s),
+        ],
+        &[
+            "--json",
+            "--actor",
+            "rust-builder",
+            "init",
+            "--name",
+            "Alpha RS",
+        ],
+    );
+    assert!(ok_init, "default home init failed: {init_j} / {err_init}");
+    let default_state_dir = init_j["data"]["state_dir"].as_str().unwrap().to_owned();
+    let expected_default_prefix = home_dir
+        .join(".anvil-rs")
+        .join("workspaces")
+        .display()
+        .to_string();
+    assert!(
+        default_state_dir.starts_with(&expected_default_prefix)
+            && default_state_dir.ends_with(".anvil-rs"),
+        "expected state_dir under ~/.anvil-rs/workspaces/<key>/.anvil-rs, got: {default_state_dir}"
+    );
+    assert!(
+        !repo.join(".anvil-rs").exists(),
+        "default home init must not create local .anvil-rs"
+    );
+
+    // Linked worktree + nested subdir resolve the EXACT SAME canonical `~/.anvil-rs` workspace!
+    for dir in [&wt, &repo_sub, &wt_sub] {
+        let (ok_st, st_j, _, err_st) = run_cli_with_env(
+            Some(dir),
+            &[
+                ("HOME", home_s),
+                ("ANVIL_ROOT", legacy_root_s),
+                ("ANVIL_HOME", legacy_home_s),
+            ],
+            &["--json", "status"],
+        );
+        assert!(
+            ok_st,
+            "status from {} failed: {st_j} / {err_st}",
+            dir.display()
+        );
+        assert_eq!(st_j["data"]["state_dir"], default_state_dir);
+    }
+
+    // 2. Explicit `ANVIL_RS_HOME` resolves under `$ANVIL_RS_HOME/workspaces/<key>/.anvil-rs`
+    //    (and linked worktrees resolve the exact same workspace under `ANVIL_RS_HOME`).
+    let (ok_rh_init, rh_init_j, _, err_rh_init) = run_cli_with_env(
+        Some(&repo),
+        &[
+            ("HOME", home_s),
+            ("ANVIL_RS_HOME", custom_rh_s),
+            ("ANVIL_ROOT", legacy_root_s),
+            ("ANVIL_HOME", legacy_home_s),
+        ],
+        &[
+            "--json",
+            "--actor",
+            "rust-builder",
+            "init",
+            "--name",
+            "Alpha Custom Home",
+        ],
+    );
+    assert!(
+        ok_rh_init,
+        "ANVIL_RS_HOME init failed: {rh_init_j} / {err_rh_init}"
+    );
+    let custom_rh_state_dir = rh_init_j["data"]["state_dir"].as_str().unwrap().to_owned();
+    let expected_custom_prefix = custom_rust_home.join("workspaces").display().to_string();
+    assert!(
+        custom_rh_state_dir.starts_with(&expected_custom_prefix)
+            && custom_rh_state_dir.ends_with(".anvil-rs"),
+        "expected state_dir under $ANVIL_RS_HOME/workspaces/<key>/.anvil-rs, got: {custom_rh_state_dir}"
+    );
+    let (ok_rh_wt, rh_wt_j, _, err_rh_wt) = run_cli_with_env(
+        Some(&wt_sub),
+        &[("HOME", home_s), ("ANVIL_RS_HOME", custom_rh_s)],
+        &["--json", "status"],
+    );
+    assert!(
+        ok_rh_wt,
+        "ANVIL_RS_HOME worktree status failed: {rh_wt_j} / {err_rh_wt}"
+    );
+    assert_eq!(rh_wt_j["data"]["state_dir"], custom_rh_state_dir);
+
+    // 3. Explicit local layout (`--layout local`) creates `<repo>/.anvil-rs` beside `<repo>/.anvil`
+    //    and linked worktrees resolve that shared canonical `<repo>/.anvil-rs`.
+    let (ok_loc, loc_j, _, err_loc) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ROOT", legacy_root_s)],
+        &[
+            "--json",
+            "--actor",
+            "rust-builder",
+            "init",
+            "--layout",
+            "local",
+            "--name",
+            "Alpha Local",
+        ],
+    );
+    assert!(ok_loc, "local layout init failed: {loc_j} / {err_loc}");
+    let expected_local_state = fs::canonicalize(&repo).unwrap().join(".anvil-rs");
+    assert_eq!(
+        loc_j["data"]["state_dir"],
+        expected_local_state.display().to_string()
+    );
+    let (ok_loc_wt, loc_wt_j, _, err_loc_wt) =
+        run_cli_with_env(Some(&wt), &[("HOME", home_s)], &["--json", "status"]);
+    assert!(
+        ok_loc_wt,
+        "local worktree status failed: {loc_wt_j} / {err_loc_wt}"
+    );
+    assert_eq!(
+        loc_wt_j["data"]["state_dir"],
+        expected_local_state.display().to_string()
+    );
+
+    // 4. Valid direct `--state-dir` and `ANVIL_RS_STATE_DIR` override succeeds cleanly.
+    let direct_rust_dir = temp.path().join("direct-rust-state");
+    let direct_s = direct_rust_dir.to_str().unwrap();
+    let (ok_dir_init, dir_init_j, _, err_dir_init) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_RS_STATE_DIR", direct_s)],
+        &[
+            "--json",
+            "--actor",
+            "rust-builder",
+            "init",
+            "--name",
+            "Alpha Direct",
+        ],
+    );
+    assert!(
+        ok_dir_init,
+        "direct ANVIL_RS_STATE_DIR init failed: {dir_init_j} / {err_dir_init}"
+    );
+    assert_eq!(dir_init_j["data"]["state_dir"], direct_s);
+    let (ok_dir_st, dir_st_j, _, _) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s)],
+        &["--state-dir", direct_s, "--json", "status"],
+    );
+    assert!(ok_dir_st && dir_st_j["data"]["state_dir"] == direct_s);
+
+    // 5. Legacy or unsafe overrides exit non-zero BEFORE mutation with bounded `invalid_state_root` error.
+    let bad_state_targets: Vec<(&str, String)> = vec![
+        (
+            "legacy repo .anvil",
+            legacy_repo_anvil.display().to_string(),
+        ),
+        (
+            "legacy home .anvil",
+            legacy_home_anvil.display().to_string(),
+        ),
+        (
+            "nonexistent .anvil path",
+            temp.path()
+                .join("would-be-created")
+                .join(".anvil")
+                .display()
+                .to_string(),
+        ),
+        (
+            "renamed legacy v28 SQLite DB",
+            renamed_py_db_dir.display().to_string(),
+        ),
+        (
+            "renamed legacy events.jsonl",
+            renamed_py_events_dir.display().to_string(),
+        ),
+        ("repo containing .git", repo_s.to_owned()),
+        ("filesystem root", "/".to_owned()),
+        (
+            "parent traversal",
+            temp.path().join("a/../b").display().to_string(),
+        ),
+    ];
+    for (label, target) in &bad_state_targets {
+        let (ok_bad, bad_j, _, _) = run_cli_with_env(
+            Some(&repo),
+            &[("HOME", home_s), ("ANVIL_RS_STATE_DIR", target.as_str())],
+            &["--json", "init", "--name", "Must Fail"],
+        );
+        assert!(
+            !ok_bad,
+            "expected ANVIL_RS_STATE_DIR failure for {label} ({target}), got: {bad_j}"
+        );
+        assert_eq!(
+            bad_j["error"]["code"], "invalid_state_root",
+            "wrong error code for {label}: {bad_j}"
+        );
+        let msg = bad_j["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            !msg.is_empty() && msg.len() <= 600,
+            "error message for {label} must be non-empty and bounded: {msg:?}"
+        );
+    }
+    assert!(
+        !temp.path().join("would-be-created").exists(),
+        "rejected legacy .anvil override must create zero directories"
+    );
+
+    // Unsafe `ANVIL_RS_HOME` values also fail closed before mutation.
+    for (label, bad_rh) in [
+        ("relative ANVIL_RS_HOME", "relative/rust-home".to_owned()),
+        (
+            "legacy .anvil ANVIL_RS_HOME",
+            legacy_home_anvil.display().to_string(),
+        ),
+        (
+            "parent traversal ANVIL_RS_HOME",
+            temp.path().join("x/../y").display().to_string(),
+        ),
+    ] {
+        let (ok_bad, bad_j, _, _) = run_cli_with_env(
+            Some(&repo),
+            &[("HOME", home_s), ("ANVIL_RS_HOME", bad_rh.as_str())],
+            &["--json", "init", "--name", "Must Fail Home"],
+        );
+        assert!(
+            !ok_bad,
+            "expected failure for {label} ({bad_rh}), got: {bad_j}"
+        );
+        assert_eq!(bad_j["error"]["code"], "invalid_state_root");
+    }
+
+    // Symlink target & symlinked ancestor fail closed without creating files/dirs on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let real_outside = temp.path().join("real-outside");
+        fs::create_dir_all(&real_outside).unwrap();
+        let sym_target = temp.path().join("sym-state-dir");
+        symlink(&real_outside, &sym_target).unwrap();
+
+        for target in [
+            sym_target.display().to_string(),
+            sym_target.join("nested-state").display().to_string(),
+        ] {
+            let (ok_sym, sym_j, _, _) = run_cli_with_env(
+                Some(&repo),
+                &[("HOME", home_s)],
+                &[
+                    "--state-dir",
+                    &target,
+                    "--json",
+                    "init",
+                    "--name",
+                    "Sym Fail",
+                ],
+            );
+            assert!(
+                !ok_sym,
+                "symlink state-dir {target} must fail closed: {sym_j}"
+            );
+            assert_eq!(sym_j["error"]["code"], "invalid_state_root");
+        }
+        assert!(
+            !real_outside.join("nested-state").exists()
+                && !real_outside.join("events.jsonl").exists(),
+            "rejected symlink override must never mutate real_outside"
+        );
+
+        let (ok_sym_rh, sym_rh_j, _, _) = run_cli_with_env(
+            Some(&repo),
+            &[
+                ("HOME", home_s),
+                ("ANVIL_RS_HOME", sym_target.to_str().unwrap()),
+            ],
+            &["--json", "init", "--name", "Sym Home Fail"],
+        );
+        assert!(
+            !ok_sym_rh,
+            "symlink ANVIL_RS_HOME must fail closed: {sym_rh_j}"
+        );
+        assert_eq!(sym_rh_j["error"]["code"], "invalid_state_root");
+    }
+
+    // 6. Every single legacy file hash across HOME, repo, ANVIL_HOME, ANVIL_ROOT, and renamed copies is unchanged!
+    for (path, expected_sha) in &legacy_hashes {
+        let actual_bytes = fs::read(path).unwrap_or_else(|e| {
+            panic!(
+                "legacy file {} disappeared or unreadable: {e}",
+                path.display()
+            )
+        });
+        let actual_sha = anvil_core::sha256_hex(&actual_bytes);
+        assert_eq!(
+            &actual_sha,
+            expected_sha,
+            "legacy file {} hash changed!",
+            path.display()
+        );
+    }
 }

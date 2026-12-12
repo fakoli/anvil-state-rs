@@ -2749,7 +2749,7 @@ async fn mcp_tdd_parse_prd_auto_enroll_non_temp_preserves_config_and_skips_opt_o
     let prd_path = PathBuf::from(init_data["prd_path"].as_str().expect("prd_path"));
     fs::write(&prd_path, SAMPLE_PRD_V1).expect("write SAMPLE_PRD_V1");
 
-    let catalog_path = home_ac1.join(".anvil").join(SERVE_CATALOG_FILENAME);
+    let catalog_path = home_ac1.join(".anvil-rs").join(SERVE_CATALOG_FILENAME);
     assert!(
         !catalog_path.exists(),
         "init_project alone must not write serve-catalog.json"
@@ -2759,7 +2759,7 @@ async fn mcp_tdd_parse_prd_auto_enroll_non_temp_preserves_config_and_skips_opt_o
     assert_eq!(parse_data["action"], "parsed");
     assert!(
         catalog_path.is_file(),
-        "MCP parse_prd in non-temp repo must write ~/.anvil/serve-catalog.json"
+        "MCP parse_prd in non-temp repo must write ~/.anvil-rs/serve-catalog.json"
     );
     assert!(
         !home_ac1.join(".anvil").join("web").exists(),
@@ -2856,10 +2856,10 @@ async fn mcp_tdd_parse_prd_auto_enroll_non_temp_preserves_config_and_skips_opt_o
     assert_eq!(parse_off["action"], "parsed");
     assert!(
         !home_off
-            .join(".anvil")
+            .join(".anvil-rs")
             .join(SERVE_CATALOG_FILENAME)
             .exists(),
-        "ANVIL_WEB_AUTO_ENROLL=0 must write zero entries to ~/.anvil/serve-catalog.json"
+        "ANVIL_WEB_AUTO_ENROLL=0 must write zero entries to ~/.anvil-rs/serve-catalog.json"
     );
     assert!(!home_off.join(".anvil").join("web").exists());
     client_off.shutdown().await;
@@ -2889,10 +2889,10 @@ async fn mcp_tdd_parse_prd_auto_enroll_non_temp_preserves_config_and_skips_opt_o
     assert_eq!(parse_tmp["action"], "parsed");
     assert!(
         !home_tmp
-            .join(".anvil")
+            .join(".anvil-rs")
             .join(SERVE_CATALOG_FILENAME)
             .exists(),
-        "temp directory repo must write zero entries to ~/.anvil/serve-catalog.json"
+        "temp directory repo must write zero entries to ~/.anvil-rs/serve-catalog.json"
     );
     assert!(!home_tmp.join(".anvil").join("web").exists());
     client_tmp.shutdown().await;
