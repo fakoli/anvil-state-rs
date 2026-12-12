@@ -21,15 +21,16 @@ use anvil_core::{
     EvidenceCategory, EvidenceGatePolicy, EvidenceGateSubmission, EvidencePreflightInput,
     GovernorConfig, LocalCommandRunner, MAX_PRD_BYTES, MIN_DELEGATED_REVIEW_RECEIPTS,
     OfferCandidate, OfferRequest, PacketClaimRef, PacketDependencyRef, PacketError, ParsedPrd,
-    PrdId, PrdStatus, ProjectId, ProofId, ProofKind, RequiredProofSpec, ReviewTierThresholds,
-    ReviewerReceipt, RiskCeiling, ScoringInput, StateLayout, TaskEvidenceContract, TaskId,
-    TaskPriority, TaskStatus, TaskType, Timestamp, TransitionError, TrustList,
-    VerificationContract, WorkPacketInput, WorktreeKind, YamlLimits, assess_behavioral_readiness,
-    canonical_json_bytes_with_limits, derive_review_tier, diagnose_next_offer,
-    enforce_evidence_gate, evaluate_delegated_review_receipts, is_collect_only_test_command,
-    load_config, normalize_conflict_path, parse_prd, preview_evidence_gate,
-    project_evidence_preflight, redact_json_value, redact_text, render_attempt_view,
-    render_work_packet, score_task, sha256_hex, sign_acceptance_proof, within_risk_ceiling,
+    PrdId, PrdStatus, ProjectId, ProofId, ProofKind, ReadinessProfile, ReadinessProfileError,
+    RequiredProofSpec, ReviewTierThresholds, ReviewerReceipt, RiskCeiling, ScoringInput,
+    StateLayout, TaskEvidenceContract, TaskId, TaskPriority, TaskStatus, TaskType, Timestamp,
+    TransitionError, TrustList, VerificationContract, WorkPacketInput, WorktreeKind, YamlLimits,
+    assess_behavioral_readiness_with_profile, canonical_json_bytes_with_limits, derive_review_tier,
+    diagnose_next_offer, enforce_evidence_gate, evaluate_delegated_review_receipts,
+    is_collect_only_test_command, load_config, normalize_conflict_path, parse_prd,
+    preview_evidence_gate, project_evidence_preflight, redact_json_value, redact_text,
+    render_attempt_view, render_work_packet, score_task, sha256_hex, sign_acceptance_proof,
+    within_risk_ceiling,
 };
 use anvil_store::{
     ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, AttestProgressInput, ClaimIdentity, ClaimTaskInput,
@@ -773,6 +774,40 @@ pub struct PrdFileParams {
     /// Actor identity (CLI: `--actor`).
     #[serde(default)]
     pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+pub struct AssessPrdParams {
+    /// PRD ID. If neither id nor prd is set, use the sole registered PRD or the default draft.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Explicit Markdown source. A missing file never falls back to another draft.
+    #[serde(default)]
+    pub file: Option<String>,
+    /// Working directory or repository root (CLI: `--cwd` / `--root`).
+    #[serde(default, alias = "root")]
+    pub cwd: Option<String>,
+    /// Explicit direct `.anvil-rs` state directory override (CLI: `--state-dir`).
+    #[serde(default)]
+    pub state_dir: Option<String>,
+    /// Target PRD partition (CLI: `--prd`).
+    #[serde(default)]
+    pub prd: Option<String>,
+    /// Actor identity (CLI: `--actor`).
+    #[serde(default)]
+    pub actor: Option<String>,
+    /// Readiness checks to run, independent of the PRD ID.
+    #[serde(default = "default_assessment_profile")]
+    #[schemars(with = "String", extend("enum" = ["lean", "standard", "rich"]))]
+    pub profile: Value,
+}
+
+// Only omission selects the default. Keep explicit nulls and unknown values
+// until the handler can return the same structured invalid_input as the CLI.
+fn default_assessment_profile() -> Value {
+    json!(ReadinessProfile::default())
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -2152,7 +2187,7 @@ fn load_managed_prd_if_present(
                 Ok(parsed) => Ok(Some(parsed)),
                 Err(err) => Err(ToolError::PrdParseFailed {
                     count: err.diagnostics.len(),
-                    summary: err.to_string(),
+                    summary: err.summary(),
                     diagnostics: serde_json::to_value(&err.diagnostics)?,
                 }),
             }
@@ -2160,6 +2195,77 @@ fn load_managed_prd_if_present(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(ToolError::Io(err)),
     }
+}
+
+/// Select the sole registered PRD for implicit assessment in both the CLI and
+/// MCP. An uninitialized or ambiguous workspace uses the default draft. Never
+/// label a checkout draft as a named PRD whose managed source has disappeared.
+pub fn implicit_assessment_prd(state_dir: &Path, file: Option<&Path>) -> Result<PrdId, StoreError> {
+    if is_initialized_state_dir(state_dir) {
+        let prds = ReadOnlyStore::open(state_dir)?.list_prds()?;
+        if let [prd] = prds.as_slice() {
+            let managed = state_dir
+                .join(MANAGED_PRDS_DIRNAME)
+                .join(format!("{}.md", prd.prd_id));
+            if file.is_some()
+                || !matches!(
+                    fs::symlink_metadata(managed),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                )
+            {
+                return Ok(prd.prd_id.clone());
+            }
+        }
+    }
+    Ok(PrdId::new("PRD-default")?)
+}
+
+/// Resolve a specific PRD for inspection. Only the default partition can
+/// use a checkout draft, and a supplied file always takes precedence.
+pub fn scoped_prd_source(
+    prd_id: &PrdId,
+    explicit: Option<&Path>,
+    working_dir: &Path,
+    managed_prds_dir: &Path,
+    checkout_root: &Path,
+    repo_root: &Path,
+) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    if let Some(file) = explicit {
+        return Ok(working_dir.join(file));
+    }
+    match fs::symlink_metadata(managed_prds_dir) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to read managed PRD through symlink or non-directory path: {}",
+                    managed_prds_dir.display()
+                ),
+            ));
+        }
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let managed = managed_prds_dir.join(format!("{prd_id}.md"));
+    let mut candidates = vec![managed.clone()];
+    if is_default_prd(prd_id) {
+        candidates.extend([checkout_root.join("prd.md"), repo_root.join("prd.md")]);
+    }
+    for path in candidates {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::new(
+        ErrorKind::NotFound,
+        format!(
+            "PRD source file not found for {prd_id} at {}; run `anvil-rs prd parse` or pass --file <path>",
+            managed.display()
+        ),
+    ))
 }
 
 fn resolve_prd_source_file(
@@ -2203,7 +2309,7 @@ fn read_and_parse_prd_file(path: &Path) -> Result<(String, ParsedPrd), ToolError
         Ok(parsed) => Ok((raw, parsed)),
         Err(err) => Err(ToolError::PrdParseFailed {
             count: err.diagnostics.len(),
-            summary: err.to_string(),
+            summary: err.summary(),
             diagnostics: serde_json::to_value(&err.diagnostics)?,
         }),
     }
@@ -4123,8 +4229,14 @@ pub(crate) fn handle_parse_prd(
 
 pub(crate) fn handle_assess_prd(
     server: &AnvilMcpServer,
-    params: PrdFileParams,
+    params: AssessPrdParams,
 ) -> Result<Value, ToolError> {
+    let profile = params
+        .profile
+        .as_str()
+        .ok_or(ReadinessProfileError)
+        .and_then(str::parse)
+        .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
     let scope = ScopeArgs {
         cwd: params.cwd.as_deref(),
         state_dir: params.state_dir.as_deref(),
@@ -4133,16 +4245,31 @@ pub(crate) fn handle_assess_prd(
     };
     let ws = resolve_workspace(server, &scope, None)?;
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
+    let file = params.file.as_deref().map(Path::new);
     let prd_id = match params.id.as_deref().or(prd_opt.as_deref()) {
         Some(raw) => normalize_prd_input(raw)?,
-        None => PrdId::new("PRD-default")?,
+        None => implicit_assessment_prd(&ws.state_dir, file)?,
     };
-    let source_path = resolve_prd_source_file(&ws, &prd_id, params.file.as_deref())?;
+    let source_path = scoped_prd_source(
+        &prd_id,
+        file,
+        &ws.working_dir,
+        &ws.managed_prds_dir,
+        &ws.checkout_root,
+        &ws.repo_root,
+    )
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidInput => ToolError::InvalidInput(error.to_string()),
+        std::io::ErrorKind::NotFound => ToolError::NotFound(error.to_string()),
+        _ => ToolError::Io(error),
+    })?;
     let (_, parsed) = read_and_parse_prd_file(&source_path)?;
-    let report = assess_behavioral_readiness(&parsed);
+    let report = assess_behavioral_readiness_with_profile(&parsed, profile);
 
     Ok(json!({
         "prd_id": prd_id,
+        "source_sha256": parsed.source_sha256,
+        "rich_context": parsed.rich_context.for_display(),
         "source_path": source_path.display().to_string(),
         "advisory_only": true,
         "report": report,

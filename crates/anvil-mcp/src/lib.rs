@@ -43,9 +43,9 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::tools::{
-    ApplyReviewDecisionParams, BundleIdParams, BundleReasonParams, CheckConflictsParams,
-    CheckpointBundleParams, ClaimBundleParams, ClaimTaskParams, CreateBundleParams,
-    DescribeSurfaceParams, EditDependenciesParams, FinalizeBundleReviewParams,
+    ApplyReviewDecisionParams, AssessPrdParams, BundleIdParams, BundleReasonParams,
+    CheckConflictsParams, CheckpointBundleParams, ClaimBundleParams, ClaimTaskParams,
+    CreateBundleParams, DescribeSurfaceParams, EditDependenciesParams, FinalizeBundleReviewParams,
     GenerateWorkPacketParams, GetNextTaskParams, GetTaskParams, InitProjectParams, ListTasksParams,
     PlanTasksParams, PrdFileParams, ProjectScopeParams, RecordBundleReviewParams,
     ReleaseTaskParams, RenewClaimParams, ReviewPrdParams, ReviewTasksParams, ScoreTasksParams,
@@ -1242,10 +1242,10 @@ impl AnvilMcpServer {
 
     #[tool(
         name = "assess_prd",
-        description = "Assess PRD behavioral readiness and produce deterministic advisory findings.",
+        description = "Assess PRD readiness offline (lean, standard or rich). Return advisory findings, the source digest and displayable rich context.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn assess_prd(&self, Parameters(params): Parameters<PrdFileParams>) -> CallToolResult {
+    async fn assess_prd(&self, Parameters(params): Parameters<AssessPrdParams>) -> CallToolResult {
         self.run_blocking("assess_prd", move |server, _| {
             tools::handle_assess_prd(&server, params)
         })

@@ -100,6 +100,17 @@ pub struct PrdParseError {
     pub truncated: bool,
 }
 
+impl PrdParseError {
+    /// Short explanation for error envelopes that already include the count
+    /// and individual source locations.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        self.diagnostics
+            .first()
+            .map_or_else(|| self.to_string(), |diagnostic| diagnostic.message.clone())
+    }
+}
+
 impl fmt::Display for PrdParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -485,6 +496,24 @@ impl PrdRichContext {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.sections.is_empty()
+    }
+
+    /// Return the complete context only when raw Markdown and resolved targets
+    /// can both be displayed verbatim. Markdown entities can hide a sensitive
+    /// key, and a reference definition can live outside the rich sections.
+    #[must_use]
+    pub fn for_display(&self) -> Option<&Self> {
+        self.sections
+            .iter()
+            .flat_map(|section| &section.blocks)
+            .all(|block| {
+                !contains_secret_literal(&block.markdown)
+                    && !block
+                        .asset_references
+                        .iter()
+                        .any(|target| contains_secret_literal(target))
+            })
+            .then_some(self)
     }
 
     /// Validate a self-contained rich document without an external source.

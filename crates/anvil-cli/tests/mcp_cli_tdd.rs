@@ -267,14 +267,18 @@ fn make_temp_workspace() -> (TempDir, PathBuf, PathBuf) {
     (tmp, home, repo)
 }
 
-fn run_cli_ok(args: &[&str], home: &Path) -> Value {
+fn run_cli(args: &[&str], home: &Path) -> std::process::Output {
     let mut cmd = Command::new(anvil_bin());
     cmd.args(args);
     for var in SCRUBBED_HARNESS_ENV {
         cmd.env_remove(var);
     }
     cmd.env("HOME", home);
-    let out = cmd.output().expect("run anvil-rs cli");
+    cmd.output().expect("run anvil-rs cli")
+}
+
+fn run_cli_ok(args: &[&str], home: &Path) -> Value {
+    let out = run_cli(args, home);
     assert!(
         out.status.success(),
         "cli failed ({:?}): stdout={} stderr={}",
@@ -409,6 +413,151 @@ fn mcp_stdio_launches_without_python_and_enforces_27_vs_39_surface_gating() {
             "`describe` missing `mcp --{expected}`; flags={flags:?}"
         );
     }
+}
+
+#[test]
+fn mcp_stdio_assessment_matches_cli_profiles_sources_and_errors() {
+    let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, home, repo) = make_temp_workspace();
+    let cwd = repo.to_str().unwrap();
+    let mut server = StdioMcpProcess::spawn(
+        &["--cwd", cwd, "mcp", "--planning"],
+        &[("HOME", home.to_str().unwrap())],
+        false,
+    );
+    let cli = |args: &[&str]| {
+        run_cli_ok(&[&["--cwd", cwd, "--json"][..], args].concat(), &home)["data"].clone()
+    };
+    let manifest = cli(&["describe"]);
+    let tools = server.list_tools();
+    let assess = tools
+        .iter()
+        .find(|tool| tool["name"] == "assess_prd")
+        .unwrap();
+    let profile = &assess["inputSchema"]["properties"]["profile"];
+    for path in ["prd assess", "prd template"] {
+        let command = manifest["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["path"] == path)
+            .unwrap();
+        let flag = command["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["long"] == "profile")
+            .unwrap();
+        assert_eq!(flag["possible_values"], profile["enum"]);
+    }
+
+    let lean = "# Project: Draft\n## Summary\nSave work.\n## Goals\n- Keep changes.\n## Requirements\n- R001: Preserve drafts.\n";
+    let rich = format!(
+        "{lean}\n## Target Users & Journeys\nOperators review saved drafts.\n\n## Architecture & Technical Constraints\n### Layout\n**Requirements:** R001\n\n```text\nsrc/\n    editor.rs\n```\n[Map](docs/map.svg)\n"
+    );
+    fs::write(repo.join("prd.md"), lean).unwrap();
+    fs::write(repo.join("release.md"), &rich).unwrap();
+    let draft = cli(&["prd", "assess", "--file", "prd.md"]);
+    let (mcp_draft, _) = server.call_ok_timed("assess_prd", json!({"file":"prd.md"}));
+    assert_eq!(draft["report"], mcp_draft["report"]);
+    assert_eq!(draft["source_sha256"], mcp_draft["source_sha256"]);
+    assert!(!home.join(".anvil-rs").exists());
+    assert!(!repo.join(".anvil-rs").exists());
+
+    let (init, _) = server.call_ok_timed("init_project", json!({"name":"Readiness"}));
+    let state = Path::new(init["state_dir"].as_str().unwrap());
+    let (parsed, _) = server.call_ok_timed("parse_prd", json!({"id":"v4", "file":"release.md"}));
+    let shown = cli(&["prd", "show", "--id", "v4"]);
+    assert_eq!(
+        shown["rich_context"],
+        json!(anvil_core::parse_prd(&rich).unwrap().rich_context)
+    );
+    let managed = Path::new(parsed["managed_prd_path"].as_str().unwrap());
+    let snapshot = || ["events.jsonl", "state.db"].map(|name| fs::read(state.join(name)).unwrap());
+    let before = snapshot();
+
+    for (file, source) in [(None, rich.as_str()), (Some("prd.md"), lean)] {
+        for selected in [None, Some("lean"), Some("standard"), Some("rich")] {
+            let mut args = vec!["prd", "assess"];
+            let mut params = json!({});
+            if let Some(path) = file {
+                args.extend(["--id", "default", "--file", path]);
+                params = json!({"id":"default", "file":path});
+            }
+            if let Some(name) = selected {
+                args.extend(["--profile", name]);
+                params["profile"] = json!(name);
+            }
+            let expected = cli(&args);
+            let (actual, _) = server.call_ok_timed("assess_prd", params);
+            for key in [
+                "report",
+                "prd_id",
+                "source_path",
+                "source_sha256",
+                "advisory_only",
+            ] {
+                assert_eq!(actual[key], expected[key], "{key} {args:?}");
+            }
+            assert_eq!(actual["report"]["profile"], selected.unwrap_or("standard"));
+            assert_eq!(
+                actual["source_sha256"],
+                anvil_core::sha256_hex(source.as_bytes())
+            );
+            if file.is_none() {
+                assert_eq!(actual["prd_id"], "PRD-v4");
+                assert_eq!(actual["rich_context"], shown["rich_context"]);
+            } else {
+                assert_eq!(actual["rich_context"], json!({"sections":[]}));
+            }
+        }
+    }
+
+    assert_eq!(fs::read_to_string(managed).unwrap(), rich);
+    fs::remove_file(managed).unwrap();
+    fs::write(
+        repo.join("invalid.md"),
+        format!("{rich}\n## Target Users & Journeys\nDuplicate.\n"),
+    )
+    .unwrap();
+    for (flag, value, code) in [
+        ("profile", "release", "invalid_input"),
+        ("id", "v4", "not_found"),
+        ("prd", "v4", "not_found"),
+        ("file", "absent.md", "io_error"),
+        ("file", "invalid.md", "prd_parse_failed"),
+    ] {
+        let out = run_cli(
+            &[
+                "--cwd",
+                cwd,
+                "--json",
+                "prd",
+                "assess",
+                &format!("--{flag}"),
+                value,
+            ],
+            &home,
+        );
+        assert!(!out.status.success());
+        let expected: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let (response, _) = server.call_raw_timed("assess_prd", json!({(flag):value}));
+        let error = &response["result"]["structuredContent"]["error"];
+        assert_eq!(error["code"], code, "{response}");
+        assert_eq!(*error, expected["error"]);
+    }
+    let (fallback, _) = server.call_ok_timed("assess_prd", json!({}));
+    assert_eq!(fallback["prd_id"], "PRD-default");
+    assert_eq!(
+        fallback["source_sha256"],
+        anvil_core::sha256_hex(lean.as_bytes())
+    );
+    let (explicit, _) = server.call_ok_timed("assess_prd", json!({"id":"v4", "file":"release.md"}));
+    assert_eq!(explicit["source_sha256"], shown["source_sha256"]);
+    assert_eq!(explicit["rich_context"], shown["rich_context"]);
+    assert_eq!(server.shutdown_cleanly(), (String::new(), String::new()));
+    assert_eq!(snapshot(), before);
+    assert!(!managed.exists());
 }
 
 #[test]

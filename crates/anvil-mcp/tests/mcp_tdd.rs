@@ -643,7 +643,10 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
             "parse_prd",
             &["id", "file", "cwd", "state_dir", "prd", "actor"],
         ),
-        ("assess_prd", &["id", "file", "cwd", "state_dir", "prd"]),
+        (
+            "assess_prd",
+            &["id", "file", "cwd", "state_dir", "prd", "profile"],
+        ),
         (
             "review_prd",
             &[
@@ -751,6 +754,31 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
         );
     }
 
+    let profile = &schemas_by_name["assess_prd"]["properties"]["profile"];
+    assert_eq!(profile["type"], "string");
+    assert_eq!(profile["enum"], json!(["lean", "standard", "rich"]));
+    assert_eq!(profile["default"], "standard");
+    for (name, schema) in &schemas_by_name {
+        assert_eq!(
+            schema["properties"].get("profile").is_some(),
+            name == "assess_prd",
+            "{name}"
+        );
+    }
+    for name in [
+        "parse_prd",
+        "plan_tasks",
+        "find_decisions",
+        "get_project_status",
+    ] {
+        let response = client.call_raw(name, json!({"profile": "lean"})).await;
+        assert!(response.to_string().contains("unknown field"), "{response}");
+    }
+    let unknown = client
+        .call_raw("assess_prd", json!({"profiles":"rich"}))
+        .await;
+    assert!(unknown.to_string().contains("unknown field"), "{unknown}");
+
     // Unknown parameter must be rejected fail-closed at JSON-RPC parameter deserialization.
     let bad_resp = client
         .call_raw(
@@ -764,6 +792,57 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
     );
 
     client.shutdown().await;
+}
+
+#[tokio::test]
+async fn assessment_rejects_invalid_profiles_and_withholds_sensitive_rich_context() {
+    let (_tmp, home, repo, env) = make_repo_and_home();
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            ..McpServerConfig::default()
+        },
+        env,
+    )
+    .await;
+    for profile in [json!("release"), json!(""), Value::Null, json!(false)] {
+        let error = client
+            .call_tool_err("assess_prd", json!({"profile":profile}))
+            .await;
+        assert_eq!(error["code"], "invalid_input");
+        assert_eq!(
+            error["message"],
+            anvil_core::ReadinessProfileError.to_string()
+        );
+    }
+
+    // Withhold the entire context, including innocuous blocks, when either
+    // Markdown or a resolved reference would require redaction.
+    for markdown in [
+        "token=synthetic_test_value",
+        "[view](https://example.test/map?tok&#101;n=synthetic_test_value)",
+        "[view][design]\n\n## Notes\n\n[design]: https://example.test/map?tok&#101;n=synthetic_test_value",
+    ] {
+        let source = format!(
+            "{SAMPLE_PRD_V1}\n## Problem Statement\n\nUnrelated narrative.\n\n## Target Users & Journeys\n\n{markdown}\n"
+        );
+        fs::write(repo.join("draft.md"), &source).unwrap();
+        let response = client
+            .call_raw("assess_prd", json!({"file":"draft.md"}))
+            .await;
+        let data = &response["result"]["structuredContent"]["data"];
+        assert_eq!(
+            data["source_sha256"],
+            anvil_core::sha256_hex(source.as_bytes())
+        );
+        assert_eq!(data.get("rich_context"), Some(&Value::Null));
+        assert!(data["report"]["findings"].is_array());
+        assert!(!response.to_string().contains("synthetic_test_value"));
+        assert!(!response.to_string().contains("Unrelated narrative."));
+    }
+    client.shutdown().await;
+    assert!(!repo.join(".anvil-rs").exists());
+    assert!(!home.join(".anvil-rs").exists());
 }
 
 #[tokio::test]
