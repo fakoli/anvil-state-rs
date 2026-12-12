@@ -2730,6 +2730,8 @@ pub async fn build_prd_document(
             markdown,
             decisions,
             counts_by_kind,
+            rich_context: None,
+            readiness: None,
             parse_warnings,
         })
     })

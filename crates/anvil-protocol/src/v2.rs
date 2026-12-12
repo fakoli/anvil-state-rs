@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub use anvil_core::TaskPriority;
+use anvil_core::{ReadinessFinding, prd_parser::PrdRichContext};
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -678,6 +679,15 @@ pub struct PrdDecisionItemV2 {
     pub prd_ref: String,
 }
 
+/// Advisory findings for each profile, computed from one document revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdReadinessV2 {
+    pub lean: Vec<ReadinessFinding>,
+    pub standard: Vec<ReadinessFinding>,
+    pub rich: Vec<ReadinessFinding>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrdDocumentResponseV2 {
@@ -701,6 +711,11 @@ pub struct PrdDocumentResponseV2 {
     pub counts_by_kind: BTreeMap<String, u64>,
     #[serde(default)]
     pub parse_warnings: Vec<String>,
+    /// Absent on lean or unavailable sources, including legacy responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich_context: Option<PrdRichContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<PrdReadinessV2>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -3529,6 +3529,146 @@
             "title": "Prd Id",
             "type": "string"
           },
+          "readiness": {
+            "additionalProperties": false,
+            "properties": {
+              "lean": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "category": {
+                      "type": "string"
+                    },
+                    "challenge_question": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "location": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "severity": {
+                      "enum": [
+                        "info",
+                        "warning"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "category",
+                    "severity",
+                    "location",
+                    "message",
+                    "challenge_question"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "rich": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "category": {
+                      "type": "string"
+                    },
+                    "challenge_question": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "location": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "severity": {
+                      "enum": [
+                        "info",
+                        "warning"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "category",
+                    "severity",
+                    "location",
+                    "message",
+                    "challenge_question"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "standard": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "category": {
+                      "type": "string"
+                    },
+                    "challenge_question": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "location": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "severity": {
+                      "enum": [
+                        "info",
+                        "warning"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "category",
+                    "severity",
+                    "location",
+                    "message",
+                    "challenge_question"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "lean",
+              "standard",
+              "rich"
+            ],
+            "type": "object"
+          },
           "repository_id": {
             "pattern": "^[0-9a-f]{24}$",
             "title": "Repository Id",
@@ -3538,6 +3678,76 @@
             "minimum": 1,
             "title": "Revision",
             "type": "integer"
+          },
+          "rich_context": {
+            "additionalProperties": false,
+            "properties": {
+              "sections": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "blocks": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "asset_references": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "markdown": {
+                            "type": "string"
+                          },
+                          "required": {
+                            "type": "boolean"
+                          },
+                          "requirement_ids": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "markdown",
+                          "requirement_ids",
+                          "required",
+                          "asset_references"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "heading": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "enum": [
+                        "problem_statement",
+                        "target_users",
+                        "success_metrics",
+                        "architecture",
+                        "edge_cases",
+                        "rollout"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "heading",
+                    "blocks"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "sections"
+            ],
+            "type": "object"
           },
           "source_digest": {
             "anyOf": [

@@ -1652,6 +1652,8 @@ fn build_prd_response_from_store(
         markdown,
         decisions,
         counts_by_kind,
+        rich_context: None,
+        readiness: None,
         parse_warnings,
     })
 }

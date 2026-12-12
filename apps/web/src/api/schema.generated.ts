@@ -573,8 +573,49 @@ export interface PrdDocumentResponseV2 {
   markdown?: string | null;
   parse_warnings?: string[];
   prd_id: string;
+  readiness?: {
+    lean: ({
+      category: string;
+      challenge_question: string;
+      id: string;
+      line?: number;
+      location: string;
+      message: string;
+      severity: "info" | "warning";
+    })[];
+    rich: ({
+      category: string;
+      challenge_question: string;
+      id: string;
+      line?: number;
+      location: string;
+      message: string;
+      severity: "info" | "warning";
+    })[];
+    standard: ({
+      category: string;
+      challenge_question: string;
+      id: string;
+      line?: number;
+      location: string;
+      message: string;
+      severity: "info" | "warning";
+    })[];
+  };
   repository_id: string;
   revision: number;
+  rich_context?: {
+    sections: ({
+      blocks: {
+        asset_references: string[];
+        markdown: string;
+        required: boolean;
+        requirement_ids: string[];
+      }[];
+      heading: string;
+      kind: "problem_statement" | "target_users" | "success_metrics" | "architecture" | "edge_cases" | "rollout";
+    })[];
+  };
   source_digest?: string | null;
   source_size_bytes?: number | null;
   status: string;
