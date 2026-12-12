@@ -486,6 +486,58 @@ impl PrdRichContext {
     pub fn is_empty(&self) -> bool {
         self.sections.is_empty()
     }
+
+    /// Recheck storage invariants on typed context without reparsing Markdown
+    /// or consulting managed files. Replay has only the content event.
+    pub fn validate_for_storage<'a>(
+        &self,
+        requirement_ids: impl Iterator<Item = &'a str>,
+    ) -> Result<(), &'static str> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let known: BTreeSet<_> = requirement_ids.collect();
+        for (index, section) in self.sections.iter().enumerate() {
+            if self.sections[..index]
+                .iter()
+                .any(|prior| prior.kind == section.kind)
+                || section.heading.len() > MAX_PRD_BYTES
+                || has_unsafe_heading_controls(&section.heading)
+                || RichSectionKind::from_heading(&normalize_section_name(&section.heading))
+                    != Some(section.kind)
+            {
+                return Err("Invalid or duplicate rich PRD heading");
+            }
+            let mut body_bytes = 0;
+            let mut asset_bytes = 0;
+            for block in &section.blocks {
+                body_bytes += block.markdown.len();
+                if body_bytes > MAX_RICH_SECTION_BYTES
+                    || block.markdown.trim().is_empty()
+                    || has_unsafe_rich_controls(&block.markdown)
+                {
+                    return Err("Invalid or oversized rich PRD content");
+                }
+                if (section.kind == RichSectionKind::Architecture && !block.required)
+                    || block.requirement_ids.iter().map(String::len).sum::<usize>()
+                        > block.markdown.len()
+                    || block
+                        .requirement_ids
+                        .iter()
+                        .any(|id| !is_strict_req_id(id) || !known.contains(id.as_str()))
+                {
+                    return Err("Invalid rich PRD scope or required marker");
+                }
+                for destination in &block.asset_references {
+                    asset_bytes += destination.len();
+                    if asset_bytes > MAX_RICH_SECTION_BYTES || !is_safe_rich_asset(destination) {
+                        return Err("Invalid or oversized rich PRD asset reference");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Complete deterministic parse output of a CommonMark PRD document.
@@ -646,11 +698,7 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         let h2 = &headings[heading_idx];
         // Reject controls before normalization. An invisible character must
         // not turn a required section into an unrecognized heading.
-        if h2
-            .text
-            .chars()
-            .any(|c| c != '\t' && is_unsafe_control_or_format_char(c))
-        {
+        if has_unsafe_heading_controls(&h2.text) {
             diags.push(
                 "heading",
                 h2.line,
@@ -832,6 +880,17 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
     })
 }
 
+fn has_unsafe_heading_controls(heading: &str) -> bool {
+    heading
+        .chars()
+        .any(|c| c != '\t' && is_unsafe_control_or_format_char(c))
+}
+
+fn has_unsafe_rich_controls(body: &str) -> bool {
+    body.chars()
+        .any(|c| !matches!(c, '\r' | '\n' | '\t') && is_unsafe_control_or_format_char(c))
+}
+
 fn parse_rich_context(
     markdown: &str,
     sections: &[(RichSectionKind, &[RootHeading], usize)],
@@ -892,10 +951,7 @@ fn parse_rich_context(
             );
             continue;
         }
-        if body
-            .chars()
-            .any(|c| !matches!(c, '\r' | '\n' | '\t') && is_unsafe_control_or_format_char(c))
-        {
+        if has_unsafe_rich_controls(body) {
             diags.push(
                 &h2.text,
                 h2.line,

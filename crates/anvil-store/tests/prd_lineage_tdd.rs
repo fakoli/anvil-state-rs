@@ -162,6 +162,246 @@ fn create_ready_task(
     tid
 }
 
+mod rich_revisions {
+    use super::*;
+    use anvil_core::canonical_json_bytes;
+
+    const FRAGMENT: &str = "\n## Architecture & Technical Constraints\n\n### Layout\n**Requirements:** R001\n\n```text\nsrc/\n  api/\n```\n[Design](docs/design.md)\n";
+
+    fn fixture() -> (tempfile::TempDir, Store, PrdId, Timestamp) {
+        let dir = tempfile::tempdir().unwrap();
+        let at = ts("2026-12-08T10:00:00Z");
+        let store = Store::init(
+            dir.path(),
+            ProjectId::new("rich-replay").unwrap(),
+            "Replay",
+            actor("operator"),
+            at,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        (dir, store, PrdId::new("PRD-RICH").unwrap(), at)
+    }
+
+    fn sync(store: &Store, id: &PrdId, at: Timestamp, source: &str) -> PrdSyncOutcome {
+        let parsed = parse_prd(source).unwrap();
+        store
+            .sync_prd_bytes(
+                id.clone(),
+                source.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                actor("operator"),
+                at,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn replay_preserves_native_context_independently_of_managed_sources() {
+        let (dir, store, id, at) = fixture();
+        let lean = sample_prd_markdown("Demo", &[("R001", "Ship.")]);
+        let rich = format!("{lean}{FRAGMENT}");
+        let revised = rich.replace("docs/design.md", "https://example.test/design");
+        for source in [&rich, &revised] {
+            let outcome = sync(&store, &id, at, source);
+            let context = parse_prd(source).unwrap().rich_context;
+            let payload = serde_json::to_value(&outcome.event().unwrap().payload).unwrap();
+            assert_eq!(
+                payload["data"]["rich_context"],
+                serde_json::to_value(context).unwrap()
+            );
+            assert!(matches!(
+                sync(&store, &id, at, source),
+                PrdSyncOutcome::Unchanged { .. }
+            ));
+        }
+        fs::remove_file(store.managed_prd_path(&id)).unwrap();
+        let snapshot = store.canonical_snapshot().unwrap();
+        let (replayed, report) = Store::replay_from_empty(dir.path()).unwrap();
+        assert_eq!(report.state_sha256, snapshot.state_sha256);
+        let revisions = replayed.list_prd_revisions(&id).unwrap();
+        assert_eq!(revisions.len(), 2);
+        for (revision, source) in revisions.iter().zip([&rich, &revised]) {
+            assert_eq!(revision.source_sha256, sha256_hex(source.as_bytes()));
+            assert_eq!(
+                canonical_json_bytes(&revision.rich_context).unwrap(),
+                canonical_json_bytes(&parse_prd(source).unwrap().rich_context).unwrap()
+            );
+        }
+        let lineage = replayed.get_prd_lineage(&id).unwrap();
+        let parsed = parse_prd(&revised).unwrap();
+        assert_eq!(
+            lineage.current_rich_context(&parsed.source_sha256),
+            Some(&parsed.rich_context)
+        );
+        assert!(
+            lineage
+                .current_rich_context(&sha256_hex(rich.as_bytes()))
+                .is_none()
+        );
+        // Dropping all rich sections must not re-use the previous context.
+        sync(&replayed, &id, at, &lean);
+        let lineage = replayed.get_prd_lineage(&id).unwrap();
+        assert_eq!(lineage.current.revision, 3);
+        assert!(
+            lineage
+                .current_rich_context(&sha256_hex(revised.as_bytes()))
+                .is_none()
+        );
+        assert!(
+            lineage
+                .current_rich_context(&sha256_hex(lean.as_bytes()))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            serde_json::to_value(&lineage.revisions[2])
+                .unwrap()
+                .get("rich_context")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sync_upgrades_legacy_source_with_rich_headings_once() {
+        let (dir, store, id, at) = fixture();
+        let lean = sample_prd_markdown("Demo", &[("R001", "Ship.")]);
+        let rich = format!("{lean}{FRAGMENT}");
+        let parsed = parse_prd(&rich).unwrap();
+        // Older parsers ignored these H2s but kept the source and material hashes.
+        let mut legacy = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
+        legacy.rich_context = Default::default();
+        store
+            .sync_prd_bytes(id.clone(), rich.as_bytes(), legacy, actor("operator"), at)
+            .unwrap();
+        let (replayed, _) = Store::replay_from_empty(dir.path()).unwrap();
+        assert!(matches!(
+            sync(&replayed, &id, at, &rich),
+            PrdSyncOutcome::Revised { .. }
+        ));
+        assert!(matches!(
+            sync(&replayed, &id, at, &rich),
+            PrdSyncOutcome::Unchanged { .. }
+        ));
+        let lineage = replayed.get_prd_lineage(&id).unwrap();
+        assert_eq!(lineage.current.revision, 2);
+        assert!(lineage.revisions[0].rich_context.is_empty());
+        assert_eq!(
+            lineage.current_rich_context(&parsed.source_sha256),
+            Some(&parsed.rich_context)
+        );
+    }
+
+    #[test]
+    fn lean_events_and_snapshot_keep_their_pre_rich_digests() {
+        let (dir, store, id, at) = fixture();
+        for title in ["First", "Revised"] {
+            sync(
+                &store,
+                &id,
+                at,
+                &sample_prd_markdown(title, &[("R001", "Ship.")]),
+            );
+        }
+        let events = fs::read_to_string(store.events_log_path()).unwrap();
+        assert!(!events.contains("rich_context"));
+        let before = store.canonical_snapshot().unwrap().state_sha256;
+        // Exact event and projection digests from the pre-rich event format.
+        assert_eq!(
+            (sha256_hex(events.as_bytes()), before.clone()),
+            (
+                "76eb7ce2b5192aeb11fcf54b93529b581cef89f18f375a8aab35e22990276b63".to_owned(),
+                "05bdcbebf6367479e04699d61143d695880cc57e7b6b1283f640c81eb29c9b41".to_owned()
+            )
+        );
+        let (_, report) = Store::replay_from_empty(dir.path()).unwrap();
+        assert_eq!(report.state_sha256, before);
+        assert_eq!(fs::read_to_string(store.events_log_path()).unwrap(), events);
+    }
+
+    #[test]
+    fn replay_refuses_invalid_rich_context_before_publishing_any_rows() {
+        use anvil_core::{Event, EventPayload};
+        use anvil_store::EventLogCorruptionKind;
+        let (dir, store, id, at) = fixture();
+        let lean = sample_prd_markdown("Demo", &[("R001", "Ship.")]);
+        sync(&store, &id, at, &lean);
+        let prefix = fs::read(store.events_log_path()).unwrap();
+        let outcome = sync(&store, &id, at, &format!("{lean}{FRAGMENT}"));
+        let event = outcome.event().unwrap();
+        let before = store.canonical_snapshot().unwrap().state_sha256;
+
+        let corruptions: &[fn(&mut anvil_core::prd_parser::RichSection)] = &[
+            |section| section.blocks[0].markdown = "x".repeat(32 * 1024 + 1),
+            |section| section.blocks[0].markdown.push('\u{202e}'),
+            |section| section.blocks[0].required = false,
+            |section| section.blocks[0].requirement_ids[0] = "R999".to_owned(),
+            |section| section.blocks[0].asset_references[0] = "../outside".to_owned(),
+            |section| section.heading = "Edge Cases & Failure Modes".to_owned(),
+        ];
+        for corrupt in corruptions {
+            // Recompute a valid event ID so the projection must independently reject
+            // the payload even when the outer event chain is intact.
+            let mut payload = event.payload.clone();
+            let EventPayload::PrdRevised(data) = &mut payload else {
+                panic!("expected revision")
+            };
+            corrupt(&mut data.rich_context.sections[0]);
+            let replacement = Event::new(
+                event.seq,
+                event.parent_id.clone(),
+                at,
+                event.actor.clone(),
+                payload,
+            )
+            .unwrap();
+            let mut bytes = prefix.clone();
+            bytes.extend_from_slice(&canonical_json_bytes(&replacement).unwrap());
+            bytes.push(b'\n');
+            fs::write(store.events_log_path(), bytes).unwrap();
+            assert!(matches!(
+                Store::replay_from_empty(dir.path()),
+                Err(StoreError::CorruptEventLog {
+                    line: 3,
+                    kind: EventLogCorruptionKind::ProjectionInvariant,
+                    ..
+                })
+            ));
+            assert_eq!(store.canonical_snapshot().unwrap().state_sha256, before);
+            assert!(!dir.path().join("state.db.rebuilding").exists());
+        }
+    }
+
+    #[test]
+    fn mismatched_source_and_context_cannot_be_synced() {
+        let (_dir, store, id, at) = fixture();
+        let lean = sample_prd_markdown("Demo", &[("R001", "Ship.")]);
+        let rich = format!("{lean}{FRAGMENT}");
+        let parsed = parse_prd(&rich).unwrap();
+        let before = fs::read(store.events_log_path()).unwrap();
+        assert!(
+            store
+                .sync_prd_bytes(
+                    id.clone(),
+                    lean.as_bytes(),
+                    ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                    actor("operator"),
+                    at,
+                )
+                .is_err()
+        );
+        let mut invalid = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
+        invalid.rich_context.sections[0].blocks[0].required = false;
+        assert!(
+            store
+                .sync_prd_bytes(id.clone(), rich.as_bytes(), invalid, actor("operator"), at)
+                .is_err()
+        );
+        assert_eq!(fs::read(store.events_log_path()).unwrap(), before);
+        assert!(!store.managed_prd_path(&id).exists());
+    }
+}
+
 mod prd_lineage {
     use super::*;
 
@@ -742,6 +982,8 @@ mod prd_lineage {
 
         let dup_meta = ParsedPrdSyncMetadata {
             title: "Dup".to_owned(),
+            source_sha256: sha256_hex(md_v1.as_bytes()),
+            rich_context: Default::default(),
             material_sha256: sha256_hex(b"dup"),
             requirements: vec![
                 PrdRequirementRecord {

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use anvil_core::prd_parser::PrdRichContext;
 use anvil_core::{
     ActorId, ClaimId, ClaimStatus, ClosureResolution, EventId, EvidenceGatePolicy, PrdId,
     PrdStatus, ProjectId, ProofId, TaskId, TaskPriority, TaskStatus, Timestamp,
@@ -71,6 +72,9 @@ pub struct PrdRevisionView {
     pub material_sha256: Option<String>,
     /// Authoritative `EventId` that introduced this revision.
     pub content_event_id: EventId,
+    /// Context projected from the immutable event referenced by this revision.
+    #[serde(default, skip_serializing_if = "PrdRichContext::is_empty")]
+    pub rich_context: PrdRichContext,
     /// Timestamp when this revision was recorded.
     pub recorded_at: Timestamp,
 }

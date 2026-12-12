@@ -25,6 +25,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use anvil_core::prd_parser::PrdRichContext;
 use anvil_core::{
     ActorId, ClaimId, ClaimStatus, Event, EventId, EventPayload, EvidenceAttemptRecordedData,
     MAX_PRD_BYTES, MAX_TITLE_BYTES, ParsedPrd, PrdEntity, PrdId, PrdParsedData,
@@ -761,6 +762,23 @@ pub struct PrdLineageView {
 }
 
 impl PrdLineageView {
+    /// Return the current revision's context only if it matches the inspected source.
+    /// A changed managed file or a mismatched lineage has no usable projection.
+    #[must_use]
+    pub fn current_rich_context(&self, source_sha256: &str) -> Option<&PrdRichContext> {
+        self.revisions
+            .last()
+            .filter(|row| {
+                row.prd_id == self.prd_id
+                    && row.revision == self.current.revision
+                    && row.source_sha256 == source_sha256
+                    && row.source_sha256 == self.current.source_sha256
+                    && row.material_sha256 == self.current.material_sha256
+                    && Some(&row.content_event_id) == self.current.content_event_id.as_ref()
+            })
+            .map(|row| &row.rich_context)
+    }
+
     /// Return `true` iff the PRD is currently `Approved` and all four lineage coordinates
     /// `(revision, source_sha256, material_sha256, content_event_id)` match the approved lineage.
     #[must_use]
@@ -777,6 +795,10 @@ impl PrdLineageView {
 /// and requirement sets inside canonical `prd_parsed` / `prd_revised` events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedPrdSyncMetadata {
+    /// Digest of the exact input the caller parsed, checked before publication.
+    pub source_sha256: String,
+    /// Rich sections carried by this revision, if present.
+    pub rich_context: PrdRichContext,
     /// Parsed PRD title (H1 heading).
     pub title: String,
     /// Title-invariant material SHA-256 hex digest computed by `anvil_core::parse_prd`.
@@ -799,6 +821,8 @@ impl ParsedPrdSyncMetadata {
             .collect();
         Self {
             title: parsed.title.clone(),
+            source_sha256: parsed.source_sha256.clone(),
+            rich_context: parsed.rich_context.clone(),
             material_sha256: parsed.material_sha256.clone(),
             requirements,
         }
@@ -1025,6 +1049,12 @@ impl Store {
         validate_sync_metadata(&metadata)?;
 
         let source_sha256 = sha256_hex(raw_bytes);
+        if source_sha256 != metadata.source_sha256 {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "PRD source changed since parsing",
+            )));
+        }
         let prds_dir = self.managed_prds_dir();
         let managed_path = self.managed_prd_path(&prd_id);
         let target_id = prd_id.as_str().to_owned();
@@ -1049,6 +1079,7 @@ impl Store {
                         source_sha256,
                         material_sha256: metadata.material_sha256,
                         requirements: metadata.requirements,
+                        rich_context: metadata.rich_context,
                     });
                     let event = self.append_and_project_locked(lock, conn, actor, now, payload)?;
                     staged.commit_atomic(&managed_path, &prds_dir)?;
@@ -1078,7 +1109,10 @@ impl Store {
                         && current_prd.material_sha256.as_deref()
                             == Some(metadata.material_sha256.as_str())
                         && current_prd.title == metadata.title
-                        && active_requirements_equal(&existing_active, &metadata.requirements);
+                        && active_requirements_equal(&existing_active, &metadata.requirements)
+                        // An older parser may have ignored rich headings in these same bytes.
+                        && projection::load_prd_rich_context(conn, current_prd.content_event_id.as_ref())?
+                            == metadata.rich_context;
 
                     if unchanged {
                         let needs_file_sync = !managed_exists
@@ -1140,6 +1174,7 @@ impl Store {
                         source_sha256,
                         material_sha256: metadata.material_sha256,
                         requirements: metadata.requirements,
+                        rich_context: metadata.rich_context,
                     });
                     let event = self.append_and_project_locked(lock, conn, actor, now, payload)?;
                     staged.commit_atomic(&managed_path, &prds_dir)?;
@@ -1512,6 +1547,20 @@ fn validate_prd_source_bytes(raw_bytes: &[u8]) -> Result<(), StoreError> {
 }
 
 fn validate_sync_metadata(meta: &ParsedPrdSyncMetadata) -> Result<(), StoreError> {
+    // The append path writes the event log before projecting SQLite. Reject
+    // invalid rich metadata here as well as in the independent replay path.
+    meta.rich_context
+        .validate_for_storage(
+            meta.requirements
+                .iter()
+                .map(|req| req.requirement_id.as_str()),
+        )
+        .map_err(|reason| {
+            StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                reason,
+            ))
+        })?;
     let title = meta.title.trim();
     if title.is_empty() || title.len() > MAX_TITLE_BYTES || title.chars().any(char::is_control) {
         return Err(StoreError::Io(std::io::Error::new(
