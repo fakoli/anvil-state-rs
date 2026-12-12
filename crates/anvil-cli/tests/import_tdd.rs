@@ -6384,3 +6384,158 @@ VALUES ('T001', 'F1', 'PRD-beta', 'Beta Task', 'Desc', 'ready', 'high', 'feature
     );
     assert_eq!(beta_src_before, snapshot_tree_hashes(&beta_src));
 }
+
+#[test]
+fn imported_rich_prd_replays_and_diverges_until_explicit_backed_up_replacement() {
+    const FRAGMENT: &str = "### Rollback layout
+**Requirements:** R002
+**Required:** true
+
+```text
+release/
+  └── previous/
+```
+[Layout](docs/layout.svg) [Guide](https://example.test/rollback)
+";
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let rust_home = home.join(ANVIL_STATE_DIRNAME);
+    let repo = tmp.path().join("repo");
+    let legacy = repo.join(LEGACY_ANVIL_STATE_DIRNAME);
+    let destination = repo.join(ANVIL_STATE_DIRNAME);
+    let legacy_db = legacy.join("state.db");
+    let legacy_file = legacy.join("prds/PRD-rich.md");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(legacy.join("prds")).unwrap();
+    let fixture = include_str!("fixtures/import/lean-prd.md");
+    let original = format!("{fixture}\n## Rollout, Observability & Rollback\n\n{FRAGMENT}");
+    let original_digest = sha256_hex(original.as_bytes());
+    fs::write(&legacy_file, &original).unwrap();
+    let sql = format!(
+        "INSERT INTO projects VALUES ('demo', 'Demo', '', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+         INSERT INTO prds (id, project_id, title, is_default, source_sha256, provenance_state)
+         VALUES ('PRD-rich', 'demo', 'Rich PRD', 1, '{original_digest}', 'available');"
+    );
+    build_python_v28_db_from_sql(&legacy_db, &sql, &[]);
+    let legacy_before = snapshot_tree_hashes(&legacy);
+
+    let run = |args: &[&str]| {
+        let mut command = vec!["--state-dir", destination.to_str().unwrap(), "--json"];
+        command.extend_from_slice(args);
+        let env = [
+            ("HOME", home.as_path()),
+            ("ANVIL_RS_HOME", rust_home.as_path()),
+        ];
+        let (ok, mut response, stdout, stderr) = run_cli_with_env(Some(&repo), &env, &command);
+        assert!(response.is_object(), "{args:?}: {stdout} / {stderr}");
+        if ok {
+            Ok(response["data"].take())
+        } else {
+            Err(response["error"].take())
+        }
+    };
+    let id = PrdId::new("PRD-rich").unwrap();
+    let check_current = |source: &str, revision| {
+        let store = Store::open(&destination).unwrap();
+        assert_eq!(
+            fs::read(store.managed_prd_path(&id)).unwrap(),
+            source.as_bytes()
+        );
+        let lineage = store.get_prd_lineage(&id).unwrap();
+        let digest = sha256_hex(source.as_bytes());
+        assert_eq!(lineage.current.revision, revision);
+        assert_eq!(lineage.current.source_sha256, digest);
+        assert_eq!(
+            lineage.current_rich_context(&digest),
+            Some(&parse_prd(source).unwrap().rich_context)
+        );
+        lineage
+    };
+
+    let source = legacy.to_str().unwrap();
+    let apply = ["import", "--source", source, "--apply"];
+    assert_eq!(
+        run(&apply).unwrap()["project_outcomes"][0]["outcome"],
+        "applied"
+    );
+    check_current(&original, 1);
+    let replay = || {
+        run(&["replay"]).unwrap()["events_replayed"]
+            .as_u64()
+            .unwrap()
+    };
+    let imported_events = replay();
+    assert!(imported_events > 0);
+    let replayed = check_current(&original, 1);
+    let context = replayed.current_rich_context(&original_digest).unwrap();
+    let block = &context.sections[0].blocks[0];
+    assert!(block.required);
+    assert_eq!(block.requirement_ids, ["R002"]);
+    assert_eq!(block.markdown, FRAGMENT);
+    assert_eq!(
+        block.asset_references,
+        ["docs/layout.svg", "https://example.test/rollback"]
+    );
+
+    let rust_edit = original.replace("previous/", "rust-only/");
+    fs::write(repo.join("edit.md"), &rust_edit).unwrap();
+    let parsed = run(&["prd", "parse", "--id", id.as_str(), "--file", "edit.md"]).unwrap();
+    assert_eq!(parsed["outcome"], "revised");
+    let edited = check_current(&rust_edit, 2);
+    assert!(edited.current_rich_context(&original_digest).is_none());
+    assert_eq!(snapshot_tree_hashes(&legacy), legacy_before);
+
+    // Give both edits revision 2 so the digest check catches a silent refresh.
+    let rust_before = snapshot_tree_hashes(&destination);
+    let legacy_edit = original.replace("previous/", "legacy-only/");
+    fs::write(&legacy_file, &legacy_edit).unwrap();
+    let new_digest = sha256_hex(legacy_edit.as_bytes());
+    exec_python_sqlite_sql(
+        &legacy_db,
+        &format!(
+            "UPDATE prds SET revision = 2, source_sha256 = '{new_digest}' WHERE id = 'PRD-rich'"
+        ),
+    );
+    let legacy_after = snapshot_tree_hashes(&legacy);
+    let shown = run(&["prd", "show", "--id", id.as_str()]).unwrap();
+    assert_eq!(shown["lineage"]["current"], json!(edited.current));
+    assert_eq!(shown["revision"], edited.current.revision);
+    assert_eq!(shown["source_sha256"], edited.current.source_sha256);
+    assert_eq!(
+        shown["rich_context"],
+        json!(parse_prd(&rust_edit).unwrap().rich_context)
+    );
+    assert_eq!(snapshot_tree_hashes(&destination), rust_before);
+    let conflict = run(&apply).unwrap_err();
+    assert_eq!(
+        conflict["details"]["project_outcomes"][0]["error_code"],
+        "target_conflict"
+    );
+    assert_eq!(snapshot_tree_hashes(&destination), rust_before);
+
+    // Replace the same PRD ID. Its previous two revisions must survive only in the backup.
+    let preview = run(&["import", "--source", source, "--replace"]).unwrap();
+    let revision = &preview["projects"][0]["conflict"]["current_revision"]["revision_id"];
+    let replaced = run(&[
+        "import",
+        "--source",
+        source,
+        "--replace",
+        "--apply",
+        "--expected-revision",
+        revision.as_str().unwrap(),
+    ])
+    .unwrap();
+    let outcome = &replaced["project_outcomes"][0];
+    assert_eq!(outcome["outcome"], "replaced");
+    let backup = Path::new(outcome["backup_dir"].as_str().unwrap());
+    let manifest = fs::read(backup.join("backup-manifest.json")).unwrap();
+    assert_eq!(outcome["backup_manifest_sha256"], sha256_hex(&manifest));
+    let backed_up = snapshot_tree_hashes(&backup.join("state"));
+    for path in ["prds/PRD-rich.md", "events.jsonl", "state.db"] {
+        assert_eq!(backed_up[Path::new(path)], rust_before[Path::new(path)]);
+    }
+    assert_eq!(replay(), imported_events);
+    assert_eq!(check_current(&legacy_edit, 1).revisions.len(), 1);
+    assert_eq!(snapshot_tree_hashes(&legacy), legacy_after);
+}
