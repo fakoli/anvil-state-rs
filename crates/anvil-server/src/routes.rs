@@ -26,11 +26,11 @@ use anvil_protocol::v2::{
     PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2,
     PrdCreatePreviewRequestV2, PrdDocumentResponseV2, PrdReviseRequestV2, PreviewResolutionV2,
     PreviewResponseV2, RemoteHostSummaryV2, RepositoryCloseResponseV2, RepositoryOpenActionV2,
-    RepositoryOpenRequestV2, RepositoryOpenResponseV2, ReviewTasksConfirmRequestV2,
-    ReviewTasksOutcomeV2, ReviewTasksPreviewRequestV2, ScoreConfirmRequestV2,
-    ScoreJobListResponseV2, ScoreJobStatusV2, ScorePreviewRequestV2, SettingsConfirmRequestV2,
-    SettingsPreviewResponseV2, SettingsUpdateOutcomeV2, SettingsUpdatePreviewRequestV2,
-    TaskActionKind, TaskActionPreviewRequestV2, TaskInspectionResponseV2, TaskReviseRequestV2,
+    RepositoryOpenResponseV2, ReviewTasksConfirmRequestV2, ReviewTasksOutcomeV2,
+    ReviewTasksPreviewRequestV2, ScoreConfirmRequestV2, ScoreJobListResponseV2, ScoreJobStatusV2,
+    ScorePreviewRequestV2, SettingsConfirmRequestV2, SettingsPreviewResponseV2,
+    SettingsUpdateOutcomeV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
+    TaskActionPreviewRequestV2, TaskInspectionResponseV2, TaskReviseRequestV2,
 };
 use anvil_store::{TaskView, analyze_bundle_graph};
 use axum::body::Bytes;
@@ -72,7 +72,9 @@ use crate::snapshot::{
     validate_task_id_param,
 };
 use crate::sse::{FrontierWatcher, build_sse_response};
-use crate::workspaces::{CatalogRemoteHostEntry, ManagedRepository, WorkspaceRegistry};
+use crate::workspaces::{
+    CatalogRemoteHostEntry, HostContainerPathMapping, ManagedRepository, WorkspaceRegistry,
+};
 use crate::writer::{
     WriteActorHandle, WriteCommand, build_execution_task_prompt, build_plan_llm_prompt,
     map_reasoning_effort_to_thinking, parse_llm_proposed_plan_tasks, prepare_validated_plan_tasks,
@@ -522,6 +524,42 @@ async fn get_catalog(
     }))
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenRepositoryPayload {
+    root: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    path_mappings: Vec<HostContainerPathMapping>,
+    #[serde(default)]
+    initialize_fresh: bool,
+}
+
+fn parse_browse_map_path(raw: Option<&str>) -> Result<Vec<HostContainerPathMapping>, ApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut mappings = Vec::new();
+    for pair in raw.split(',') {
+        let trimmed = pair.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((host_prefix, container_prefix)) = trimmed.split_once('=') else {
+            return Err(ApiError::bad_request(
+                "invalid_path_mapping",
+                "map_path query entries must use <host_prefix>=<container_prefix> syntax.",
+            ));
+        };
+        mappings.push(HostContainerPathMapping {
+            host_prefix: host_prefix.trim().to_owned(),
+            container_prefix: container_prefix.trim().to_owned(),
+        });
+    }
+    Ok(mappings)
+}
+
 async fn browse_filesystem(
     State(state): State<Arc<AppState>>,
     uri: Uri,
@@ -532,30 +570,42 @@ async fn browse_filesystem(
             "Directory browsing requires a writable controller session (--allow-writes).",
         ));
     }
-    let params = parse_allowed_query_with_limit(&uri, &["path"], 6_144)?;
+    let params = parse_allowed_query_with_limit(&uri, &["path", "map_path"], 6_144)?;
     let raw_path = params.get("path").cloned();
+    let mappings = parse_browse_map_path(params.get("map_path").map(String::as_str))?;
     let workspaces = Arc::clone(&state.workspaces);
-    let resp =
-        tokio::task::spawn_blocking(move || workspaces.browse_filesystem(raw_path.as_deref()))
-            .await
-            .map_err(|e| ApiError::bad_gateway("browse_worker_failed", e.to_string(), &[]))??;
+    let resp = tokio::task::spawn_blocking(move || {
+        workspaces.browse_filesystem_with_mappings(raw_path.as_deref(), &mappings)
+    })
+    .await
+    .map_err(|e| ApiError::bad_gateway("browse_worker_failed", e.to_string(), &[]))??;
     Ok(Json(resp))
 }
 
 async fn open_repository(
     State(state): State<Arc<AppState>>,
     uri: Uri,
-    StrictJson(req): StrictJson<RepositoryOpenRequestV2>,
+    StrictJson(req): StrictJson<OpenRepositoryPayload>,
 ) -> Result<Json<RepositoryOpenResponseV2>, ApiError> {
     reject_any_query(&uri)?;
     let actor = state.require_write_actor()?;
     let workspaces = Arc::clone(&state.workspaces);
     let root = req.root;
     let label = req.label;
-    let (managed, action) =
-        tokio::task::spawn_blocking(move || workspaces.open_workspace(&root, label.as_deref()))
-            .await
-            .map_err(|e| ApiError::bad_gateway("workspace_worker_failed", e.to_string(), &[]))??;
+    let path_mappings = req.path_mappings;
+    let initialize_fresh = req.initialize_fresh;
+    let actor_for_open = actor.clone();
+    let (managed, action) = tokio::task::spawn_blocking(move || {
+        workspaces.open_workspace_with_options(
+            &root,
+            label.as_deref(),
+            &path_mappings,
+            initialize_fresh,
+            Some(&actor_for_open),
+        )
+    })
+    .await
+    .map_err(|e| ApiError::bad_gateway("workspace_worker_failed", e.to_string(), &[]))??;
 
     if action == RepositoryOpenActionV2::Opened {
         state.watcher.reload_workspaces();

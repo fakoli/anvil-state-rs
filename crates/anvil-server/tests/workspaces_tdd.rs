@@ -1301,3 +1301,841 @@ async fn workspaces_tdd_nonzero_wal_advances_state_revision_tag_and_browse_trunc
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(3), serve_task).await;
 }
+
+fn synthetic_legacy_sqlite_v1_header() -> Vec<u8> {
+    let mut header = vec![0u8; 100];
+    header[..16].copy_from_slice(b"SQLite format 3\0");
+    header[16..18].copy_from_slice(&4096u16.to_be_bytes());
+    header[18] = 1;
+    header[19] = 1;
+    header[60..64].copy_from_slice(&1u32.to_be_bytes());
+    header
+}
+
+fn snapshot_tree_hashes(root: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+    fn walk(base: &Path, cur: &Path, out: &mut std::collections::BTreeMap<PathBuf, String>) {
+        if !cur.exists() {
+            return;
+        }
+        let mut entries: Vec<PathBuf> = fs::read_dir(cur)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let meta = fs::symlink_metadata(&path).expect("symlink_metadata");
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                walk(base, &path, out);
+            } else if meta.is_file() && !meta.file_type().is_symlink() {
+                let rel = path.strip_prefix(base).expect("strip").to_path_buf();
+                let bytes = fs::read(&path).expect("read");
+                out.insert(rel, anvil_core::sha256_hex(&bytes));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn percent_encode_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn init_real_git_repo_and_worktree(repo: &Path, wt: &Path) {
+    fs::create_dir_all(repo).expect("mkdir git repo");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.name", "Anvil T003 Test"]);
+    run(&["config", "user.email", "anvil-t003@example.test"]);
+    fs::write(repo.join("README.md"), "hello\n").expect("write README");
+    run(&["add", "README.md"]);
+    run(&["commit", "-q", "-m", "initial"]);
+    run(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/t003-wt",
+        &wt.display().to_string(),
+    ]);
+}
+
+#[tokio::test]
+async fn workspaces_tdd_v04_t003_browse_root_confinement_and_non_loopback_startup_guard() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let workspaces_root = tmp.path().join("workspaces");
+    let outside_dir = tmp.path().join("outside-secret-area");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&workspaces_root).expect("mkdir workspaces");
+    fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+    // Seed sensitive credential/signing-key dirs & files inside `workspaces_root` to verify
+    // inventory NEVER exposes them.
+    fs::create_dir_all(workspaces_root.join("keys")).expect("mkdir keys");
+    fs::create_dir_all(workspaces_root.join("secrets")).expect("mkdir secrets");
+    fs::create_dir_all(workspaces_root.join("credentials")).expect("mkdir credentials");
+    fs::write(
+        workspaces_root.join(".env"),
+        "API_KEY=ghp_0123456789abcdefghijklmnopqrstuvwxyz\n",
+    )
+    .expect("write .env");
+    fs::write(
+        workspaces_root.join("keys").join("signing_key.pem"),
+        "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n",
+    )
+    .expect("write pem");
+
+    let (inside_repo, _inside_state, inside_id) = seed_local_repo(
+        &workspaces_root,
+        "inside-repo",
+        "inside-proj",
+        "Inside Repo",
+    );
+    let (outside_repo, _outside_state, _outside_id) =
+        seed_local_repo(&outside_dir, "outside-repo", "outside-proj", "Outside Repo");
+
+    #[cfg(unix)]
+    let escape_symlink = {
+        let link = workspaces_root.join("escape-link");
+        std::os::unix::fs::symlink(&outside_repo, &link).expect("symlink outside repo");
+        link
+    };
+
+    // AC2: Non-loopback server without explicit `browse_root` MUST fail closed before bind!
+    let mut bad_non_loopback =
+        ServerConfig::loopback(home.join(".anvil-rs").join("web-settings.yaml"));
+    bad_non_loopback.allow_non_loopback = true;
+    bad_non_loopback.browse_root = None;
+    let err = AnvilServer::new(bad_non_loopback)
+        .expect_err("non-loopback startup without browse_root must fail closed");
+    assert!(
+        err.to_string().contains("browse-root"),
+        "unexpected error: {err}"
+    );
+
+    // AC1: Confined server with `--browse-root <workspaces_root>`.
+    let mut cfg = ServerConfig::loopback(home.join(".anvil-rs").join("web-settings.yaml"));
+    cfg.allow_writes = true;
+    cfg.actor = Some(actor());
+    cfg.home_dir = Some(home.clone());
+    cfg.browse_root = Some(workspaces_root.clone());
+    cfg.enable_fs_watcher = false;
+
+    let server = AnvilServer::new(cfg).expect("confined server");
+    let csrf = server.csrf_token().expect("csrf").to_owned();
+    let router = server.router();
+
+    // 1. Default browse (no `path`) lands strictly at `workspaces_root`, with `parent_path: None`,
+    //    only `workspaces_root` in `roots`, and ZERO credential/key directories in `entries`!
+    let (st_default, browse_default): (_, FilesystemBrowseResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req("/api/v2/filesystem/browse"))
+            .await
+            .expect("default browse"),
+    )
+    .await;
+    assert_eq!(st_default, StatusCode::OK);
+    let canon_ws = fs::canonicalize(&workspaces_root).expect("canon workspaces");
+    assert_eq!(browse_default.current_path, canon_ws.to_string_lossy());
+    assert_eq!(browse_default.parent_path, None);
+    assert_eq!(browse_default.roots.len(), 1);
+    assert_eq!(browse_default.roots[0].path, canon_ws.to_string_lossy());
+    assert!(
+        browse_default
+            .entries
+            .iter()
+            .any(|e| e.name == "inside-repo" && e.has_anvil_state),
+        "inside-repo must be listed and recognized"
+    );
+    for forbidden_name in ["keys", "secrets", "credentials", ".env", "escape-link"] {
+        assert!(
+            !browse_default
+                .entries
+                .iter()
+                .any(|e| e.name == forbidden_name),
+            "sensitive or symlink entry {forbidden_name:?} must never appear in browse inventory"
+        );
+    }
+
+    // 2. Browsing and opening `inside-repo` succeeds (200 OK).
+    let encoded_inside = percent_encode_path(&inside_repo);
+    let (st_inside_browse, inside_browse): (_, FilesystemBrowseResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/filesystem/browse?path={encoded_inside}"
+            )))
+            .await
+            .expect("browse inside"),
+    )
+    .await;
+    assert_eq!(st_inside_browse, StatusCode::OK);
+    assert!(inside_browse.current_has_anvil_state);
+    assert_eq!(
+        inside_browse.parent_path.as_deref(),
+        Some(canon_ws.to_string_lossy().as_ref())
+    );
+
+    let open_inside_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v2/repositories/open")
+        .header(header::HOST, "127.0.0.1:8780")
+        .header(header::ORIGIN, "http://127.0.0.1:8780")
+        .header("X-Anvil-CSRF", &csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "root": inside_repo.to_string_lossy() }).to_string(),
+        ))
+        .expect("open inside");
+    let (st_open_inside, opened_inside): (_, RepositoryOpenResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(open_inside_req)
+            .await
+            .expect("open inside"),
+    )
+    .await;
+    assert_eq!(st_open_inside, StatusCode::OK);
+    assert_eq!(opened_inside.action, RepositoryOpenActionV2::Opened);
+    assert_eq!(opened_inside.repository.id, inside_id);
+
+    // 3. Browsing AND opening `/etc`, `<workspaces>/../etc`, `<outside_repo>`, and symlink escape
+    //    MUST all return HTTP 403 (`browse_root_violation`)!
+    let traversal_etc = format!("{}/../etc", workspaces_root.display());
+    let mut forbidden_paths: Vec<String> = vec![
+        "/etc".to_owned(),
+        traversal_etc,
+        outside_repo.display().to_string(),
+        "/nonexistent-outside-oracle".to_owned(),
+    ];
+    #[cfg(unix)]
+    {
+        forbidden_paths.push(escape_symlink.display().to_string());
+        forbidden_paths.push(escape_symlink.join("sub").display().to_string());
+    }
+
+    for bad_path in &forbidden_paths {
+        let enc = percent_encode_str(bad_path);
+        let (st_b, err_b): (_, ApiV2ErrorEnvelope) = read_json(
+            router
+                .clone()
+                .oneshot(get_req(&format!("/api/v2/filesystem/browse?path={enc}")))
+                .await
+                .expect("forbidden browse"),
+        )
+        .await;
+        assert_eq!(
+            st_b,
+            StatusCode::FORBIDDEN,
+            "browse({bad_path:?}) must return 403, got {st_b} ({err_b:?})"
+        );
+        assert_eq!(err_b.error.code, "browse_root_violation");
+
+        let open_bad_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v2/repositories/open")
+            .header(header::HOST, "127.0.0.1:8780")
+            .header(header::ORIGIN, "http://127.0.0.1:8780")
+            .header("X-Anvil-CSRF", &csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "root": bad_path }).to_string()))
+            .expect("open bad");
+        let (st_o, err_o): (_, ApiV2ErrorEnvelope) = read_json(
+            router
+                .clone()
+                .oneshot(open_bad_req)
+                .await
+                .expect("forbidden open"),
+        )
+        .await;
+        assert_eq!(
+            st_o,
+            StatusCode::FORBIDDEN,
+            "open({bad_path:?}) must return 403, got {st_o} ({err_o:?})"
+        );
+        assert_eq!(err_o.error.code, "browse_root_violation");
+    }
+}
+
+#[tokio::test]
+async fn workspaces_tdd_v04_t003_explicit_mapping_legacy_choices_worktree_reuse_and_diagnostics() {
+    use anvil_server::workspaces::{WorkspaceRegistry, WorkspaceStateStatus};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let workspaces_root = tmp.path().join("workspaces");
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&workspaces_root).expect("mkdir workspaces");
+    fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+    let canon_ws = fs::canonicalize(&workspaces_root).expect("canon workspaces");
+    let rust_home = home.join(ANVIL_STATE_DIRNAME);
+
+    // 1. Repository initialized on host at `/host/projects/mapped-app`, mounted at `<workspaces>/mapped-app`.
+    let mounted_repo = workspaces_root.join("mapped-app");
+    fs::create_dir_all(mounted_repo.join(".git")).expect("mkdir mounted .git");
+    let host_repo_path = PathBuf::from("/host/projects/mapped-app");
+    let mapped_key = anvil_store::workspace_key_for_root(&host_repo_path);
+    let mapped_state_dir = rust_home
+        .join("workspaces")
+        .join(&mapped_key)
+        .join(ANVIL_STATE_DIRNAME);
+    let now = Timestamp::parse_rfc3339_z("2026-12-11T12:00:00Z").expect("ts");
+    let mapped_store = Store::init(
+        &mapped_state_dir,
+        ProjectId::new("mapped-app").expect("pid"),
+        "Mapped Container App".to_owned(),
+        actor(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .expect("init mapped rust state");
+    drop(mapped_store);
+
+    // 2. Legacy-only repository inside `<workspaces>/legacy-only` (only `.anvil/`, ZERO `.anvil-rs/`).
+    let legacy_repo = workspaces_root.join("legacy-only");
+    let legacy_dot_anvil = legacy_repo.join(".anvil");
+    fs::create_dir_all(&legacy_dot_anvil).expect("mkdir legacy .anvil");
+    fs::write(
+        legacy_dot_anvil.join("state.db"),
+        synthetic_legacy_sqlite_v1_header(),
+    )
+    .expect("write v1 state.db");
+    fs::write(legacy_dot_anvil.join("events.jsonl"), "{\"legacy\":true}\n")
+        .expect("write legacy events");
+    fs::write(
+        legacy_dot_anvil.join("config.yaml"),
+        "state_layout: local\n",
+    )
+    .expect("write legacy config");
+    let legacy_hashes_before = snapshot_tree_hashes(&legacy_dot_anvil);
+
+    // 3. Linked git worktree inside `<workspaces>` reusing an existing Rust workspace of its primary repo.
+    let wt_primary = workspaces_root.join("git-primary");
+    let wt_linked = workspaces_root.join("git-linked-wt");
+    init_real_git_repo_and_worktree(&wt_primary, &wt_linked);
+    let canon_wt_primary = fs::canonicalize(&wt_primary).expect("canon primary");
+    let wt_primary_paths =
+        resolve_workspace_paths(&canon_wt_primary, &home, StateLayout::Home).expect("wt paths");
+    let wt_store = Store::init(
+        &wt_primary_paths.state_dir,
+        ProjectId::new("git-primary").expect("pid"),
+        "Git Primary Rust".to_owned(),
+        actor(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .expect("init wt primary store");
+    drop(wt_store);
+
+    // 4. Bind-mounted linked worktree whose `.git` file points at `/host/projects/mapped-app/.git/worktrees/wt-1`.
+    let host_ptr_wt = workspaces_root.join("host-ptr-wt");
+    fs::create_dir_all(&host_ptr_wt).expect("mkdir host_ptr_wt");
+    fs::write(
+        host_ptr_wt.join(".git"),
+        "gitdir: /host/projects/mapped-app/.git/worktrees/wt-1\n",
+    )
+    .expect("write host gitdir");
+
+    // 5. Unsupported source format: `.anvil-rs` containing a non-v2 SQLite DB + standalone `anvil.db`.
+    let bad_schema_repo = workspaces_root.join("bad-schema-repo");
+    fs::create_dir_all(bad_schema_repo.join(ANVIL_STATE_DIRNAME)).expect("mkdir .anvil-rs");
+    fs::write(
+        bad_schema_repo.join(ANVIL_STATE_DIRNAME).join("state.db"),
+        synthetic_legacy_sqlite_v1_header(),
+    )
+    .expect("write bad v1 state.db");
+    fs::write(
+        bad_schema_repo
+            .join(ANVIL_STATE_DIRNAME)
+            .join("events.jsonl"),
+        "{}\n",
+    )
+    .expect("write events");
+
+    let stray_db_repo = workspaces_root.join("stray-db-repo");
+    fs::create_dir_all(&stray_db_repo).expect("mkdir stray");
+    fs::write(stray_db_repo.join("anvil.db"), b"legacy-db").expect("write anvil.db");
+
+    // Build confined writable server.
+    let mut cfg = ServerConfig::loopback(home.join(".anvil-rs").join("web-settings.yaml"));
+    cfg.allow_writes = true;
+    cfg.actor = Some(actor());
+    cfg.home_dir = Some(home.clone());
+    cfg.browse_root = Some(workspaces_root.clone());
+    cfg.enable_fs_watcher = false;
+    let server = AnvilServer::new(cfg).expect("server");
+    let csrf = server.csrf_token().expect("csrf").to_owned();
+    let router = server.router();
+
+    let post_open = |body: Value| {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/v2/repositories/open")
+            .header(header::HOST, "127.0.0.1:8780")
+            .header(header::ORIGIN, "http://127.0.0.1:8780")
+            .header("X-Anvil-CSRF", &csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("open req")
+    };
+
+    // A. Browse with `?map_path=/host/projects=<workspaces>` detects `mapped-app`!
+    let map_param = format!("/host/projects={}", canon_ws.display());
+    let enc_map = percent_encode_str(&map_param);
+    let (st_mb, browse_mapped): (_, FilesystemBrowseResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/filesystem/browse?map_path={enc_map}"
+            )))
+            .await
+            .expect("browse mapped"),
+    )
+    .await;
+    assert_eq!(st_mb, StatusCode::OK);
+    let mapped_entry = browse_mapped
+        .entries
+        .iter()
+        .find(|e| e.name == "mapped-app")
+        .expect("mapped-app entry");
+    assert!(mapped_entry.has_anvil_state);
+    assert_eq!(mapped_entry.project_id.as_deref(), Some("mapped-app"));
+
+    // Legacy-only repo MUST NOT report `has_anvil_state: true` and MUST NOT create `.anvil-rs`.
+    let legacy_entry = browse_mapped
+        .entries
+        .iter()
+        .find(|e| e.name == "legacy-only")
+        .expect("legacy-only entry");
+    assert!(!legacy_entry.has_anvil_state);
+    assert!(!legacy_repo.join(ANVIL_STATE_DIRNAME).exists());
+
+    // B. Registration of mounted repo via explicit `path_mappings` resolves its existing Rust identity!
+    let (st_open_mapped, opened_mapped): (_, RepositoryOpenResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_open(json!({
+                "root": mounted_repo.to_string_lossy(),
+                "path_mappings": [{
+                    "host_prefix": "/host/projects",
+                    "container_prefix": canon_ws.to_string_lossy()
+                }]
+            })))
+            .await
+            .expect("open mapped"),
+    )
+    .await;
+    assert_eq!(st_open_mapped, StatusCode::OK);
+    assert_eq!(opened_mapped.action, RepositoryOpenActionV2::Opened);
+    assert_eq!(opened_mapped.repository.project_id, "mapped-app");
+
+    // C. Linked git worktree reuses existing Rust workspace (both local git worktree & host-ptr mapped worktree)!
+    let (st_open_wt, opened_wt): (_, RepositoryOpenResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_open(json!({ "root": wt_linked.to_string_lossy() })))
+            .await
+            .expect("open wt"),
+    )
+    .await;
+    assert_eq!(st_open_wt, StatusCode::OK);
+    assert_eq!(opened_wt.repository.project_id, "git-primary");
+
+    let (st_open_host_wt, opened_host_wt): (_, RepositoryOpenResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_open(json!({
+                "root": host_ptr_wt.to_string_lossy(),
+                "path_mappings": [{
+                    "host_prefix": "/host/projects",
+                    "container_prefix": canon_ws.to_string_lossy()
+                }]
+            })))
+            .await
+            .expect("open host ptr wt"),
+    )
+    .await;
+    assert_eq!(st_open_host_wt, StatusCode::OK);
+    assert_eq!(opened_host_wt.repository.project_id, "mapped-app");
+
+    // D. Legacy-only registration without `initialize_fresh` offers import or fresh init & creates ZERO files!
+    let (st_legacy_err, legacy_err): (_, ApiV2ErrorEnvelope) = read_json(
+        router
+            .clone()
+            .oneshot(post_open(json!({ "root": legacy_repo.to_string_lossy() })))
+            .await
+            .expect("open legacy"),
+    )
+    .await;
+    assert_eq!(st_legacy_err, StatusCode::CONFLICT);
+    assert_eq!(
+        legacy_err.error.code,
+        "legacy_state_requires_import_or_fresh_init"
+    );
+    assert!(
+        legacy_err
+            .error
+            .message
+            .contains("anvil-rs import --source")
+    );
+    assert!(legacy_err.error.message.contains("anvil-rs init"));
+    assert!(
+        !legacy_repo.join(ANVIL_STATE_DIRNAME).exists(),
+        "discovery/legacy rejection must not create .anvil-rs"
+    );
+    let legacy_home_rust_state = rust_home
+        .join("workspaces")
+        .join(anvil_store::workspace_key_for_root(
+            &fs::canonicalize(&legacy_repo).expect("canon legacy"),
+        ))
+        .join(ANVIL_STATE_DIRNAME);
+    assert!(
+        !legacy_home_rust_state.exists(),
+        "discovery/legacy rejection must not create empty Rust home workspace"
+    );
+    assert_eq!(
+        snapshot_tree_hashes(&legacy_dot_anvil),
+        legacy_hashes_before
+    );
+
+    // Structured library inspection exposes exact onboarding choices with zero mutations.
+    let reg = WorkspaceRegistry::new(Vec::new(), None, Some(home.clone()))
+        .expect("reg")
+        .with_browse_root(Some(workspaces_root.clone()))
+        .expect("browse root");
+    let insp = reg
+        .inspect_workspace_registration(&legacy_repo.to_string_lossy(), &[])
+        .expect("inspect legacy");
+    assert_eq!(insp.state_status, WorkspaceStateStatus::LegacyOnly);
+    let choices = insp.onboarding_choices.expect("onboarding choices");
+    assert!(choices.import_command.contains("anvil-rs import --source"));
+    assert_eq!(choices.fresh_init_command, "anvil-rs init");
+    assert!(choices.can_initialize_fresh);
+    assert_eq!(
+        snapshot_tree_hashes(&legacy_dot_anvil),
+        legacy_hashes_before
+    );
+
+    // Explicit opt-in `initialize_fresh: true` creates an isolated Rust workspace while keeping legacy `.anvil/` byte-identical!
+    let (st_fresh, opened_fresh): (_, RepositoryOpenResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_open(json!({
+                "root": legacy_repo.to_string_lossy(),
+                "label": "Fresh Legacy App",
+                "initialize_fresh": true
+            })))
+            .await
+            .expect("open fresh"),
+    )
+    .await;
+    assert_eq!(st_fresh, StatusCode::OK);
+    assert_eq!(opened_fresh.action, RepositoryOpenActionV2::Opened);
+    assert_eq!(opened_fresh.repository.project_id, "fresh-legacy-app");
+    assert!(legacy_home_rust_state.join("state.db").is_file());
+    assert_eq!(
+        snapshot_tree_hashes(&legacy_dot_anvil),
+        legacy_hashes_before,
+        "explicit fresh init must leave legacy .anvil hashes 100% unchanged"
+    );
+
+    // E. Ambiguous equal-specificity mappings fail closed with HTTP 409 `ambiguous_path_mapping`.
+    let (st_ambig, ambig_err): (_, ApiV2ErrorEnvelope) = read_json(
+        router
+            .clone()
+            .oneshot(post_open(json!({
+                "root": mounted_repo.to_string_lossy(),
+                "path_mappings": [
+                    { "host_prefix": "/host/a", "container_prefix": canon_ws.to_string_lossy() },
+                    { "host_prefix": "/host/b", "container_prefix": canon_ws.to_string_lossy() }
+                ]
+            })))
+            .await
+            .expect("ambig"),
+    )
+    .await;
+    assert_eq!(st_ambig, StatusCode::CONFLICT);
+    assert_eq!(ambig_err.error.code, "ambiguous_path_mapping");
+
+    // F. Unsupported source formats return structured diagnostics without mutation.
+    let (st_bad_schema, bad_schema_err): (_, ApiV2ErrorEnvelope) = read_json(
+        router
+            .clone()
+            .oneshot(post_open(
+                json!({ "root": bad_schema_repo.to_string_lossy() }),
+            ))
+            .await
+            .expect("bad schema"),
+    )
+    .await;
+    assert_eq!(st_bad_schema, StatusCode::CONFLICT);
+    assert_eq!(bad_schema_err.error.code, "schema_mismatch");
+
+    let (st_stray, stray_err): (_, ApiV2ErrorEnvelope) = read_json(
+        router
+            .clone()
+            .oneshot(post_open(
+                json!({ "root": stray_db_repo.to_string_lossy() }),
+            ))
+            .await
+            .expect("stray db"),
+    )
+    .await;
+    assert_eq!(st_stray, StatusCode::BAD_REQUEST);
+    assert_eq!(stray_err.error.code, "unsupported_source_format");
+
+    // G. Out-of-bounds `path_mappings.container_prefix` returns HTTP 403 `browse_root_violation`.
+    let (st_oob_map, oob_map_err): (_, ApiV2ErrorEnvelope) = read_json(
+        router
+            .clone()
+            .oneshot(post_open(json!({
+                "root": mounted_repo.to_string_lossy(),
+                "path_mappings": [{
+                    "host_prefix": "/host/projects",
+                    "container_prefix": outside_dir.to_string_lossy()
+                }]
+            })))
+            .await
+            .expect("oob mapping"),
+    )
+    .await;
+    assert_eq!(st_oob_map, StatusCode::FORBIDDEN);
+    assert_eq!(oob_map_err.error.code, "browse_root_violation");
+}
+
+#[test]
+fn workspaces_tdd_v04_t003_security_regressions_rust_home_symlink_state_main_root_and_mixed_legacy_db()
+ {
+    use anvil_server::workspaces::{WorkspaceRegistry, WorkspaceStateStatus};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let custom_rust_home = tmp.path().join("var-lib-anvil");
+    let workspaces_root = tmp.path().join("workspaces");
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&custom_rust_home).expect("mkdir custom_rust_home");
+    fs::create_dir_all(&workspaces_root).expect("mkdir workspaces");
+    fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+    let now = Timestamp::parse_rfc3339_z("2026-12-11T12:00:00Z").expect("ts");
+
+    // 1. Distinct `home_dir` + explicit `rust_home` (`ANVIL_RS_HOME` container model):
+    //    `browse_filesystem`, `inspect_workspace_registration`, and `initialize_fresh: true`
+    //    MUST resolve & write under `custom_rust_home`, NOT `<home>/.anvil-rs`!
+    let custom_repo = workspaces_root.join("container-app");
+    fs::create_dir_all(custom_repo.join(".git")).expect("mkdir container-app .git");
+    let canon_custom_repo = fs::canonicalize(&custom_repo).expect("canon custom_repo");
+    let expected_custom_state = anvil_store::resolve_workspace_paths_in_rust_home(
+        &canon_custom_repo,
+        &custom_rust_home,
+        StateLayout::Home,
+    )
+    .expect("custom rust home paths")
+    .state_dir;
+
+    let reg = WorkspaceRegistry::new(Vec::new(), None, Some(home.clone()))
+        .expect("reg")
+        .with_rust_home(Some(custom_rust_home.clone()))
+        .expect("rust_home")
+        .with_browse_root(Some(workspaces_root.clone()))
+        .expect("browse_root");
+
+    let (opened_fresh, action) = reg
+        .open_workspace_with_options(
+            &custom_repo.to_string_lossy(),
+            Some("Container App"),
+            &[],
+            true,
+            Some(&actor()),
+        )
+        .expect("fresh init under custom rust_home");
+    assert_eq!(action, RepositoryOpenActionV2::Opened);
+    assert_eq!(opened_fresh.repo.project_id, "container-app");
+    assert!(
+        expected_custom_state.join("state.db").is_file(),
+        "fresh init must write under custom rust_home, not $HOME/.anvil-rs"
+    );
+    assert!(
+        !home.join(ANVIL_STATE_DIRNAME).exists(),
+        "$HOME/.anvil-rs must remain untouched when explicit rust_home is set"
+    );
+
+    let browse_custom = reg.browse_filesystem(None).expect("browse custom");
+    let app_entry = browse_custom
+        .entries
+        .iter()
+        .find(|e| e.name == "container-app")
+        .expect("container-app entry");
+    assert!(app_entry.has_anvil_state);
+    assert_eq!(app_entry.project_id.as_deref(), Some("container-app"));
+
+    // 2. Mixed `.anvil-rs` containing BOTH valid `state.db`+`events.jsonl` AND legacy `anvil.db`:
+    //    MUST NOT register as `RustInitialized` (must fail closed as `unsupported_source_format`
+    //    and report `has_anvil_state: false` in browse)!
+    let (mixed_repo, mixed_state, _) = seed_local_repo(
+        &workspaces_root,
+        "mixed-db-repo",
+        "mixed-proj",
+        "Mixed Proj",
+    );
+    fs::write(mixed_state.join("anvil.db"), b"legacy-sqlite-bytes").expect("write anvil.db");
+
+    let mixed_insp = reg
+        .inspect_workspace_registration(&mixed_repo.to_string_lossy(), &[])
+        .expect("inspect mixed");
+    assert_eq!(
+        mixed_insp.state_status,
+        WorkspaceStateStatus::UnsupportedFormat
+    );
+    let mixed_open_err = reg
+        .open_workspace(&mixed_repo.to_string_lossy(), None)
+        .expect_err("mixed .anvil-rs with anvil.db must fail closed");
+    assert_eq!(mixed_open_err.code, "unsupported_source_format");
+
+    let browse_after_mixed = reg.browse_filesystem(None).expect("browse mixed");
+    let mixed_entry = browse_after_mixed
+        .entries
+        .iter()
+        .find(|e| e.name == "mixed-db-repo")
+        .expect("mixed entry");
+    assert!(
+        !mixed_entry.has_anvil_state,
+        "mixed .anvil-rs with anvil.db must not appear as valid Rust state in browse"
+    );
+
+    // 3. Symlinked `<browse_root>/sym-state-repo/.anvil-rs -> <outside>/real/.anvil-rs`:
+    //    MUST NOT leak outside `project_id`/`project_name` during browse and MUST fail closed on open!
+    #[cfg(unix)]
+    {
+        let (_outside_repo, outside_state, _) = seed_local_repo(
+            &outside_dir,
+            "outside-secret-repo",
+            "secret-proj",
+            "Secret Proj",
+        );
+        let sym_state_repo = workspaces_root.join("sym-state-repo");
+        fs::create_dir_all(&sym_state_repo).expect("mkdir sym-state-repo");
+        std::os::unix::fs::symlink(&outside_state, sym_state_repo.join(ANVIL_STATE_DIRNAME))
+            .expect("symlink .anvil-rs");
+
+        let browse_sym = reg.browse_filesystem(None).expect("browse sym");
+        let sym_entry = browse_sym
+            .entries
+            .iter()
+            .find(|e| e.name == "sym-state-repo")
+            .expect("sym-state-repo entry");
+        assert!(
+            !sym_entry.has_anvil_state,
+            "symlinked .anvil-rs must not report has_anvil_state during browse"
+        );
+        assert_eq!(
+            sym_entry.project_id, None,
+            "symlinked .anvil-rs must never leak outside project_id during browse"
+        );
+        assert_eq!(
+            sym_entry.project_name, None,
+            "symlinked .anvil-rs must never leak outside project_name during browse"
+        );
+
+        let sym_open_err = reg
+            .open_workspace(&sym_state_repo.to_string_lossy(), None)
+            .expect_err("symlinked .anvil-rs must fail closed");
+        assert_eq!(sym_open_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(sym_open_err.code, "browse_root_violation");
+    }
+
+    // 4. Linked git worktree inside `browse_root` whose primary repo is OUTSIDE `browse_root`:
+    //    MUST NOT probe local `<outside_primary>/.anvil-rs` or `<outside_primary>/.anvil`,
+    //    while STILL reusing a trusted `$ANVIL_RS_HOME` workspace if one exists!
+    let outside_primary = outside_dir.join("outside-git-primary");
+    let inside_wt = workspaces_root.join("inside-linked-wt");
+    init_real_git_repo_and_worktree(&outside_primary, &inside_wt);
+
+    // Seed local `<outside_primary>/.anvil-rs` and `<outside_primary>/.anvil` outside `browse_root`.
+    let outside_local_state = outside_primary.join(ANVIL_STATE_DIRNAME);
+    let _out_store = Store::init(
+        &outside_local_state,
+        ProjectId::new("outside-local-secret").expect("pid"),
+        "Outside Local Secret".to_owned(),
+        actor(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .expect("init outside local store");
+    fs::create_dir_all(outside_primary.join(".anvil")).expect("mkdir outside .anvil");
+    fs::write(
+        outside_primary.join(".anvil").join("config.yaml"),
+        "state_layout: local\n",
+    )
+    .expect("write outside legacy config");
+
+    let wt_insp_confined = reg
+        .inspect_workspace_registration(&inside_wt.to_string_lossy(), &[])
+        .expect("inspect inside_wt");
+    assert_eq!(
+        wt_insp_confined.state_status,
+        WorkspaceStateStatus::Uninitialized,
+        "linked worktree must not probe local .anvil-rs or .anvil on main_root outside browse_root"
+    );
+    assert_eq!(wt_insp_confined.project_id, None);
+
+    // Now seed trusted `$ANVIL_RS_HOME` workspace for `outside_primary` -> worktree reuses it cleanly!
+    let canon_outside_primary = fs::canonicalize(&outside_primary).expect("canon outside primary");
+    let trusted_home_state = anvil_store::resolve_workspace_paths_in_rust_home(
+        &canon_outside_primary,
+        &custom_rust_home,
+        StateLayout::Home,
+    )
+    .expect("trusted home state")
+    .state_dir;
+    let _trusted_store = Store::init(
+        &trusted_home_state,
+        ProjectId::new("trusted-rust-home-wt").expect("pid"),
+        "Trusted Rust Home WT".to_owned(),
+        actor(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .expect("init trusted home store");
+
+    let wt_insp_trusted = reg
+        .inspect_workspace_registration(&inside_wt.to_string_lossy(), &[])
+        .expect("inspect inside_wt with trusted rust home");
+    assert_eq!(
+        wt_insp_trusted.state_status,
+        WorkspaceStateStatus::RustInitialized
+    );
+    assert_eq!(
+        wt_insp_trusted.project_id.as_deref(),
+        Some("trusted-rust-home-wt")
+    );
+}
