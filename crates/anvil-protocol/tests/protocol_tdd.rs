@@ -1118,6 +1118,8 @@ fn all_94_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_op
             "markdown": "# PRD\n",
             "decisions": [prd_decision],
             "counts_by_kind": { "open_question": 1 },
+            "rich_context": { "sections": [] },
+            "readiness": { "lean": [], "standard": [], "rich": [] },
             "parse_warnings": []
         }),
         schemas,
@@ -2182,4 +2184,38 @@ fn design_tokens_contract_defines_valid_forge_dark_and_drafting_table_themes() {
         color_key_sets[0], color_key_sets[1],
         "forge_dark and drafting_table must define identical semantic color token keys"
     );
+}
+
+#[test]
+fn prd_document_accepts_legacy_responses_and_roundtrips_rich_sections_and_readiness() {
+    let mut document = json!({
+        "repository_id": REPO_ID,
+        "prd_id": "default",
+        "title": "Preview",
+        "status": "draft",
+        "revision": 1,
+        "is_default": true,
+        "content_available": true,
+        "decisions": [],
+        "counts_by_kind": {}
+    });
+    let lean: PrdDocumentResponseV2 = serde_json::from_value(document.clone()).unwrap();
+    assert!(lean.rich_context.is_none() && lean.readiness.is_none());
+    let legacy = serde_json::to_value(&lean).unwrap();
+    assert!(legacy.get("rich_context").is_none() && legacy.get("readiness").is_none());
+
+    let markdown = "# Project: Preview\n\n## Summary\nShow a draft.\n\n## Goals\n- Show.\n\n## Requirements\n- R001: Preview.\n\n## Architecture & Technical Constraints\n### Layout\n**Requirements:** R001\n\n```text\nsrc/\n  draft/\n```\n[Design](docs/layout.svg)\n";
+    let parsed = anvil_core::parse_prd(markdown).unwrap();
+    let findings = anvil_core::assess_behavioral_readiness(&parsed).findings;
+    assert!(!findings.is_empty());
+    document["markdown"] = json!(markdown);
+    document["rich_context"] = json!(parsed.rich_context);
+    document["readiness"] = json!({"lean": [], "standard": findings, "rich": findings});
+    let rich: PrdDocumentResponseV2 = serde_json::from_value(document.clone()).unwrap();
+    let serialized = serde_json::to_value(&rich).unwrap();
+    for field in ["rich_context", "readiness"] {
+        assert_eq!(serialized[field], document[field]);
+    }
+    document["rich_context"]["sections"][0]["kind"] = json!("invalid");
+    assert!(serde_json::from_value::<PrdDocumentResponseV2>(document).is_err());
 }
