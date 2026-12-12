@@ -1363,10 +1363,52 @@ async fn rich_prd_document_tracks_managed_source_across_create_revise_and_read()
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(std::fs::read_to_string(&managed).expect("managed"), source);
 
-    std::fs::remove_file(managed).expect("missing source");
+    std::fs::remove_file(&managed).expect("missing source");
     let missing = request_prd_document(&server, get_req(&uri)).await;
     assert!(!missing.content_available && missing.source_digest.is_none());
     assert!(missing.rich_context.is_none() && missing.readiness.is_none());
+
+    let save = revise_prd_request(&server, &uri, &revised, source);
+    let response = server
+        .router()
+        .oneshot(save)
+        .await
+        .expect("missing source save");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(!managed.exists());
+}
+
+#[tokio::test]
+async fn rich_prd_document_and_inbox_withhold_decisions_with_local_paths() {
+    let h = TestHarness::new();
+    let server = h.build_server(true);
+    let source = format!(
+        "{SAMPLE_PRD_MD}\n## Problem Statement\n\n[NEEDS DECISION: Keep files in {}?]\n",
+        h.state_dir.display(),
+    );
+    let document = create_prd_document(&server, &h.repo_id, "private-path", &source).await;
+    assert!(!document.content_available && document.decisions.is_empty());
+    let (status, inbox): (_, InboxResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req("/api/v2/inbox"))
+            .await
+            .expect("inbox"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !inbox
+            .decisions
+            .iter()
+            .any(|item| item.prd_id == document.prd_id)
+    );
+    assert!(
+        inbox
+            .decisions
+            .iter()
+            .any(|item| item.prd_id == "PRD-default")
+    );
 }
 
 #[tokio::test]
@@ -1382,6 +1424,13 @@ async fn rich_prd_document_bounds_expanded_decision_context() {
     assert!(document.decisions.is_empty() && document.rich_context.is_none());
     assert_eq!(document.parse_warnings.len(), 1);
     assert!(document.parse_warnings[0].len() <= 512);
+    assert!(document.parse_warnings[0].contains("decision context"));
+
+    // The same number of decisions in separate short paragraphs fits easily.
+    let source = source.replace(&paragraph, &"[NEEDS DECISION]\n\n".repeat(1100));
+    let compact = create_prd_document(&server, &h.repo_id, "compact", &source).await;
+    assert!(compact.content_available);
+    assert_eq!(compact.counts_by_kind.get("needs_decision"), Some(&1100));
 }
 
 #[tokio::test]
@@ -1491,7 +1540,7 @@ async fn prd_plan_review_score_bundle_and_execution_flows_preserve_store_parity(
     assert_eq!(prd_doc.revision, 1);
 
     // 2. Revise PRD with optimistic CAS -> bumps to revision 2.
-    let revised_md = "# Project: Auth V2\n\n## Summary\n\nAdd session hardening to the loopback API server.\n\n## Goals\n\n- Harden auth sessions with strict token validation.\n\n## Requirements\n\n- R001: Harden auth sessions.\n\n## Features\n\n### F001: Auth\n\nSession token checks.\n\n**Requirements:** R001\n\n## Tasks\n\n### T010: Add session token check\n\n**Feature:** F001\n**Priority:** high\n**Type:** feature\n\nValidate session tokens strictly.\n\n**Acceptance criteria:**\n\n- Invalid tokens fail closed.\n\n**Verification:**\n\n- `cargo test -p anvil-server`\n";
+    let revised_md = "# Project: Auth V2\n\n## Summary\n\nAdd session hardening to the loopback API server.\n\n## Goals\n\n- Harden auth sessions with strict token validation.\n\n## Requirements\n\n- R001: Harden auth sessions.\n\n## Features\n\n### F001: Auth\n\nSession token checks.\n\n**Requirements:** R001\n\n## Tasks\n\n### T010: Add session token check\n\n**Feature:** F001\n**Priority:** high\n**Type:** feature\n\nValidate session tokens strictly.\n\n**Acceptance criteria:**\n\n- Invalid tokens fail closed.\n\n**Verification:**\n\n- `cargo test -p anvil-server`\n\n## Problem Statement\n\nOperators need session validation.\n";
     let (st, revised_doc): (_, PrdDocumentResponseV2) = read_json(
         router
             .clone()
@@ -1556,6 +1605,7 @@ async fn prd_plan_review_score_bundle_and_execution_flows_preserve_store_parity(
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        assert_rich_document(&updated, revised_md);
         if action == PrdActionKind::Approve {
             assert_eq!(updated.status, "approved");
         }

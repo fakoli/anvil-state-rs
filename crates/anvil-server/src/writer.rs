@@ -36,8 +36,8 @@ use anvil_protocol::v2::{
 use anvil_store::{
     BatchMutation, BundleCheckpointInput, ClaimBundleInput, ClaimIdentity, ClaimTaskInput,
     CreateBundleInput, CreateTaskInput, MAX_BUNDLE_REVIEW_ROUNDS, MAX_BUNDLE_SERIAL_STAGES,
-    MAX_BUNDLE_TASKS, ParsedPrdSyncMetadata, RecordProgressInput, RenewClaimInput, ReviseTaskInput,
-    Store, StoreError, TaskView, analyze_bundle_graph, open_readonly_connection,
+    MAX_BUNDLE_TASKS, ParsedPrdSyncMetadata, PrdView, RecordProgressInput, RenewClaimInput,
+    ReviseTaskInput, Store, StoreError, TaskView, analyze_bundle_graph, open_readonly_connection,
 };
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -1605,22 +1605,17 @@ fn exec_revise_task(
     }
 }
 
-fn build_prd_response_from_store(
+fn project_stored_prd(
     repo: &EnrolledRepository,
-    store: &Store,
-    prd_id: &PrdId,
+    prd: &PrdView,
 ) -> Result<PrdDocumentResponseV2, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let prd = store
-        .get_prd(prd_id)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
     project_prd_document(
         repo,
         prd.prd_id.to_string(),
-        prd.title,
+        prd.title.clone(),
         prd.status.to_string(),
         prd.revision,
-        prd.content_sha256,
+        prd.content_sha256.clone(),
     )
 }
 
@@ -1631,18 +1626,26 @@ fn check_prd_revision(
     expected_revision: u64,
     expected_source_digest: Option<&str>,
 ) -> Result<PrdDocumentResponseV2, ApiError> {
-    let current = build_prd_response_from_store(repo, store, prd_id)?;
-    if current.revision != expected_revision
-        || expected_source_digest
-            .is_some_and(|digest| current.content_digest.as_deref() != Some(digest))
-        || (current.source_digest.is_some() && current.source_digest != current.content_digest)
-    {
-        return Err(ApiError::conflict(
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let current = store
+        .get_prd(prd_id)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let stale = || {
+        ApiError::conflict(
             "stale_state",
             "PRD revision or content changed since read. Refresh and retry.",
-        ));
+        )
+    };
+    if current.revision != expected_revision
+        || expected_source_digest.is_some_and(|digest| digest != current.content_sha256)
+    {
+        return Err(stale());
     }
-    Ok(current)
+    let document = project_stored_prd(repo, &current)?;
+    if document.source_digest != document.content_digest {
+        return Err(stale());
+    }
+    Ok(document)
 }
 
 fn exec_confirm_prd_create(
@@ -1662,16 +1665,16 @@ fn exec_confirm_prd_create(
     }
     let parsed =
         parse_prd(markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-    store
+    let synced = store
         .sync_prd_bytes(
-            pid.clone(),
+            pid,
             markdown.as_bytes(),
             ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
             actor,
             Timestamp::now(),
         )
         .map_err(|e| map_store_error(&e, &forbidden))?;
-    build_prd_response_from_store(repo, &store, &pid)
+    project_stored_prd(repo, synced.prd())
 }
 
 fn exec_revise_prd(
@@ -1704,16 +1707,16 @@ fn exec_revise_prd(
     }
     let parsed =
         parse_prd(markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-    store
+    let synced = store
         .sync_prd_bytes(
-            pid.clone(),
+            pid,
             markdown.as_bytes(),
             ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
             actor,
             Timestamp::now(),
         )
         .map_err(|e| map_store_error(&e, &forbidden))?;
-    build_prd_response_from_store(repo, &store, &pid)
+    project_stored_prd(repo, synced.prd())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1734,7 +1737,7 @@ fn exec_confirm_prd_action(
     }
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
     let pid = normalize_prd_id(prd_id)?;
-    let current = check_prd_revision(
+    let mut current = check_prd_revision(
         repo,
         &store,
         &pid,
@@ -1744,16 +1747,20 @@ fn exec_confirm_prd_action(
 
     let now = Timestamp::now();
     match action {
-        PrdActionKind::Review => {
+        PrdActionKind::Review | PrdActionKind::Approve => {
+            let (status, authority) = match action {
+                PrdActionKind::Approve => (
+                    PrdStatus::Approved,
+                    Some(ApprovalAuthority::human_confirmed(actor.clone())),
+                ),
+                _ => (PrdStatus::Reviewed, None),
+            };
             store
-                .transition_prd(&pid, PrdStatus::Reviewed, notes, None, actor, now)
+                .transition_prd(&pid, status, notes, authority.as_ref(), actor, now)
                 .map_err(|e| map_store_error(&e, &forbidden))?;
-        }
-        PrdActionKind::Approve => {
-            let auth = ApprovalAuthority::human_confirmed(actor.clone());
-            store
-                .transition_prd(&pid, PrdStatus::Approved, notes, Some(&auth), actor, now)
-                .map_err(|e| map_store_error(&e, &forbidden))?;
+            // A status transition preserves the content revision and its findings.
+            current.status = status.to_string();
+            Ok(current)
         }
         PrdActionKind::ResolveDecision => {
             let Some(dec_id) = decision_id else {
@@ -1778,19 +1785,18 @@ fn exec_confirm_prd_action(
                 apply_prd_decision_resolution(pid.as_str(), &existing_md, dec_id, res_text)?;
             let parsed = parse_prd(&updated_md)
                 .map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-            store
+            let synced = store
                 .sync_prd_bytes(
-                    pid.clone(),
+                    pid,
                     updated_md.as_bytes(),
                     ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
                     actor,
                     now,
                 )
                 .map_err(|e| map_store_error(&e, &forbidden))?;
+            project_stored_prd(repo, synced.prd())
         }
     }
-
-    build_prd_response_from_store(repo, &store, &pid)
 }
 
 #[allow(clippy::too_many_arguments)]

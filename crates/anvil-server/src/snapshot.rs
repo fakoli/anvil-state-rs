@@ -2633,6 +2633,48 @@ struct PrdInspection {
     counts_by_kind: BTreeMap<String, u64>,
 }
 
+// Core copies the enclosing paragraph and up to two headings into each inline
+// decision. Bound that expansion before extraction, even for a small source.
+// Count possible markers conservatively (including code examples), and do not
+// split at blank lines inside a possible multiline Markdown comment.
+fn exceeds_decision_context_limit(markdown: &str) -> bool {
+    const MARKER: &str = "[NEEDS DECISION";
+    if !markdown.contains(MARKER) {
+        return false;
+    }
+
+    let mut remaining = crate::MAX_PROXY_RESPONSE_BYTES;
+    let mut paragraph_bytes = 0;
+    let mut marker_count = 0usize;
+    let mut paragraph_cost = 0;
+    let mut longest_heading = 0;
+    let mut in_comment = false;
+    for line in markdown.lines() {
+        if !in_comment && line.trim().is_empty() {
+            remaining -= paragraph_cost;
+            paragraph_cost = 0;
+            paragraph_bytes = 0;
+            marker_count = 0;
+            continue;
+        }
+        if let Some((_, tail)) = line.rsplit_once("<!--") {
+            in_comment = !tail.contains("-->");
+        } else if in_comment && line.contains("-->") {
+            in_comment = false;
+        }
+        if line.trim_start().starts_with("##") {
+            longest_heading = longest_heading.max(line.len());
+        }
+        paragraph_bytes += line.len() + 1;
+        marker_count += line.matches(MARKER).count();
+        paragraph_cost = marker_count.saturating_mul(paragraph_bytes + 2 * longest_heading);
+        if paragraph_cost > remaining {
+            return true;
+        }
+    }
+    false
+}
+
 // A redacted editor buffer could be saved over the original. Withhold the entire
 // source and its derivatives instead. Check resolved destinations independently:
 // Markdown entities may obscure a sensitive key in the original source.
@@ -2669,6 +2711,12 @@ fn inspect_prd(
                 return Err(redacted());
             }
         }
+    }
+    if exceeds_decision_context_limit(markdown) {
+        return Err(vec![
+            "PRD content unavailable because expanded decision context may exceed the size limit."
+                .to_owned(),
+        ]);
     }
     // Removing comments and joining lines can reveal a literal only in the
     // extracted decision text, even when the raw paragraph looks safe.
@@ -3017,9 +3065,10 @@ pub async fn build_inbox(
 
                 let mut repo_decisions = Vec::new();
                 for pid in prd_ids {
-                    if let Ok(Some(md)) = read_managed_prd_markdown(&repo_clone.state_dir, &pid) {
-                        let (decs, _, _) = extract_prd_decisions(&pid, &md);
-                        for d in decs {
+                    if let Ok(Some(md)) = read_managed_prd_markdown(&repo_clone.state_dir, &pid)
+                        && let Ok(source) = inspect_prd(&pid, &md, &forbidden)
+                    {
+                        for d in source.decisions {
                             repo_decisions.push(InboxDecisionItemV2 {
                                 repository_id: repo_clone.id.clone(),
                                 repository_label: repo_clone.label.clone(),
