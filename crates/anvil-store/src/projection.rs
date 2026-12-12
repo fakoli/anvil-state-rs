@@ -129,13 +129,24 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
     }
 
     let rich_metadata = match &event.payload {
-        EventPayload::PrdParsed(data) => Some((&data.rich_context, &data.requirements)),
-        EventPayload::PrdRevised(data) => Some((&data.rich_context, &data.requirements)),
+        EventPayload::PrdParsed(data) => Some((
+            &data.rich_context,
+            &data.requirements,
+            &data.rich_reference_bindings,
+        )),
+        EventPayload::PrdRevised(data) => Some((
+            &data.rich_context,
+            &data.requirements,
+            &data.rich_reference_bindings,
+        )),
         _ => None,
     };
-    if let Some((context, requirements)) = rich_metadata {
+    if let Some((context, requirements, bindings)) = rich_metadata {
         context
-            .validate_for_storage(requirements.iter().map(|req| req.requirement_id.as_str()))
+            .validate_for_replay(
+                requirements.iter().map(|req| req.requirement_id.as_str()),
+                bindings,
+            )
             .map_err(|reason| StoreError::CorruptEventLog {
                 line: 0,
                 kind: EventLogCorruptionKind::ProjectionInvariant,

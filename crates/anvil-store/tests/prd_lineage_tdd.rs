@@ -164,7 +164,7 @@ fn create_ready_task(
 
 mod rich_revisions {
     use super::*;
-    use anvil_core::canonical_json_bytes;
+    use anvil_core::{Event, EventPayload, canonical_json_bytes};
 
     const FRAGMENT: &str = "\n## Architecture & Technical Constraints\n\n### Layout\n**Requirements:** R001\n\n```text\nsrc/\n  api/\n```\n[Design](docs/design.md)\n";
 
@@ -264,6 +264,22 @@ mod rich_revisions {
         );
     }
 
+    // Recompute a valid event ID so replay must independently validate the payload.
+    fn replace_last_event(store: &Store, prefix: &[u8], event: &Event, payload: EventPayload) {
+        let replacement = Event::new(
+            event.seq,
+            event.parent_id.clone(),
+            event.timestamp,
+            event.actor.clone(),
+            payload,
+        )
+        .unwrap();
+        let mut bytes = prefix.to_vec();
+        bytes.extend_from_slice(&canonical_json_bytes(&replacement).unwrap());
+        bytes.push(b'\n');
+        fs::write(store.events_log_path(), bytes).unwrap();
+    }
+
     #[test]
     fn sync_upgrades_legacy_source_with_rich_headings_once() {
         let (dir, store, id, at) = fixture();
@@ -271,11 +287,15 @@ mod rich_revisions {
         let rich = format!("{lean}{FRAGMENT}");
         let parsed = parse_prd(&rich).unwrap();
         // Older parsers ignored these H2s but kept the source and material hashes.
-        let mut legacy = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
-        legacy.rich_context = Default::default();
-        store
-            .sync_prd_bytes(id.clone(), rich.as_bytes(), legacy, actor("operator"), at)
-            .unwrap();
+        let prefix = fs::read(store.events_log_path()).unwrap();
+        let outcome = sync(&store, &id, at, &rich);
+        let event = outcome.event().unwrap();
+        let mut legacy = event.payload.clone();
+        let EventPayload::PrdParsed(data) = &mut legacy else {
+            panic!("expected initial PRD")
+        };
+        data.rich_context = Default::default();
+        replace_last_event(&store, &prefix, event, legacy);
         let (replayed, _) = Store::replay_from_empty(dir.path()).unwrap();
         assert!(matches!(
             sync(&replayed, &id, at, &rich),
@@ -307,6 +327,7 @@ mod rich_revisions {
         }
         let events = fs::read_to_string(store.events_log_path()).unwrap();
         assert!(!events.contains("rich_context"));
+        assert!(!events.contains("rich_reference_bindings"));
         let before = store.canonical_snapshot().unwrap().state_sha256;
         // Exact event and projection digests from the pre-rich event format.
         assert_eq!(
@@ -347,48 +368,82 @@ mod rich_revisions {
     }
 
     #[test]
+    fn nested_shortcuts_keep_the_full_document_resolution() {
+        let lean = sample_prd_markdown("Demo", &[("R001", "Ship.")]);
+        for location in ["### Second", "## Edge Cases & Failure Modes", "## Appendix"] {
+            let source = format!("{lean}{ROLLOUT}{location}\n[v1]: docs/revision.md\n");
+            let parsed = parse_prd(&source).unwrap();
+            assert_eq!(
+                parsed.rich_context.sections[0].blocks[0].asset_references,
+                ["docs/revision.md"]
+            );
+            let (dir, store, id, at) = fixture();
+            let outcome = sync(&store, &id, at, &source);
+            let anvil_core::EventPayload::PrdParsed(data) = &outcome.event().unwrap().payload
+            else {
+                panic!("expected initial PRD")
+            };
+            if location == "## Appendix" {
+                assert_eq!(data.rich_reference_bindings.len(), 1);
+                assert_eq!(data.rich_reference_bindings["v1"], "docs/revision.md");
+            } else {
+                assert!(data.rich_reference_bindings.is_empty());
+                parsed
+                    .rich_context
+                    .validate_for_storage(["R001"].into_iter())
+                    .unwrap();
+            }
+            fs::remove_file(store.managed_prd_path(&id)).unwrap();
+            let (replayed, _) = Store::replay_from_empty(dir.path()).unwrap();
+            let lineage = replayed.get_prd_lineage(&id).unwrap();
+            assert_eq!(
+                lineage.current_rich_context(&parsed.source_sha256),
+                Some(&parsed.rich_context)
+            );
+        }
+    }
+
+    #[test]
     fn replay_refuses_invalid_rich_context_before_publishing_any_rows() {
-        use anvil_core::{Event, EventPayload};
         use anvil_store::EventLogCorruptionKind;
         let (dir, store, id, at) = fixture();
         let lean = sample_prd_markdown("Demo", &[("R001", "Ship."), ("R002", "Verify.")]);
         sync(&store, &id, at, &lean);
         let prefix = fs::read(store.events_log_path()).unwrap();
-        let outcome = sync(&store, &id, at, &format!("{lean}{ROLLOUT}"));
+        let architecture = "\n## Architecture & Technical Constraints\n[Design][A] [Again][A]\n\n[A]: docs/layout.md\n\n```md\n## Literal\n### Also literal\n```\n";
+        let outcome = sync(&store, &id, at, &format!("{lean}{ROLLOUT}{architecture}"));
         let event = outcome.event().unwrap();
         let before = store.canonical_snapshot().unwrap().state_sha256;
 
-        let corruptions: &[fn(&mut anvil_core::prd_parser::RichSection)] = &[
-            |section| section.blocks[0].markdown = "x".repeat(32 * 1024 + 1),
-            |section| section.blocks[0].markdown.push('\u{202e}'),
-            |section| section.blocks[0].required = false,
-            |section| section.blocks[0].requirement_ids[0] = "R002".to_owned(),
-            |section| section.blocks[0].asset_references.clear(),
-            |section| section.blocks[0].asset_references[0] = "docs/other.md".to_owned(),
-            |section| section.blocks[0].requirement_ids[0] = "R999".to_owned(),
-            |section| section.blocks[0].asset_references[0] = "../outside".to_owned(),
-            |section| section.heading = "Edge Cases & Failure Modes".to_owned(),
+        let corruptions: &[fn(&mut [anvil_core::prd_parser::RichSection])] = &[
+            |sections| sections[1].blocks[0].asset_references[1] = "docs/different.md".to_owned(),
+            |sections| {
+                sections[1].blocks[0]
+                    .markdown
+                    .push_str("\n## Edge Cases & Failure Modes\n### Independent\nHidden.\n")
+            },
+            |sections| {
+                sections[1].blocks[0]
+                    .markdown
+                    .push_str("\n### Independent\nHidden.\n")
+            },
+            |sections| sections[0].blocks[0].markdown = "x".repeat(32 * 1024 + 1),
+            |sections| sections[0].blocks[0].markdown.push('\u{202e}'),
+            |sections| sections[0].blocks[0].required = false,
+            |sections| sections[0].blocks[0].requirement_ids[0] = "R002".to_owned(),
+            |sections| sections[0].blocks[0].asset_references.clear(),
+            |sections| sections[0].blocks[0].asset_references[0] = "docs/other.md".to_owned(),
+            |sections| sections[0].blocks[0].requirement_ids[0] = "R999".to_owned(),
+            |sections| sections[0].blocks[0].asset_references[0] = "../outside".to_owned(),
+            |sections| sections[0].heading = "Edge Cases & Failure Modes".to_owned(),
         ];
         for corrupt in corruptions {
-            // Recompute a valid event ID so the projection must independently reject
-            // the payload even when the outer event chain is intact.
             let mut payload = event.payload.clone();
             let EventPayload::PrdRevised(data) = &mut payload else {
                 panic!("expected revision")
             };
-            corrupt(&mut data.rich_context.sections[0]);
-            let replacement = Event::new(
-                event.seq,
-                event.parent_id.clone(),
-                at,
-                event.actor.clone(),
-                payload,
-            )
-            .unwrap();
-            let mut bytes = prefix.clone();
-            bytes.extend_from_slice(&canonical_json_bytes(&replacement).unwrap());
-            bytes.push(b'\n');
-            fs::write(store.events_log_path(), bytes).unwrap();
+            corrupt(&mut data.rich_context.sections);
+            replace_last_event(&store, &prefix, event, payload);
             assert!(matches!(
                 Store::replay_from_empty(dir.path()),
                 Err(StoreError::CorruptEventLog {
@@ -420,6 +475,18 @@ mod rich_revisions {
                 )
                 .is_err()
         );
+        let copied = parse_prd(&format!("{lean}{ROLLOUT}")).unwrap();
+        let mut edited = parsed.rich_context.clone();
+        edited.sections[0].blocks[0].markdown.push_str("Changed.\n");
+        for context in [copied.rich_context, edited, Default::default()] {
+            let mut invalid = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
+            invalid.rich_context = context;
+            assert!(
+                store
+                    .sync_prd_bytes(id.clone(), rich.as_bytes(), invalid, actor("operator"), at)
+                    .is_err()
+            );
+        }
         let mut invalid = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
         invalid.rich_context.sections[0].blocks[0].required = false;
         assert!(

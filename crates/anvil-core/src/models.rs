@@ -920,6 +920,9 @@ pub struct PrdParsedData {
     /// Rich Markdown for this source revision. Omitted to preserve lean event IDs.
     #[serde(default, skip_serializing_if = "PrdRichContext::is_empty")]
     pub rich_context: PrdRichContext,
+    /// Only references defined outside the stored fragments, for replay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rich_reference_bindings: BTreeMap<String, String>,
 }
 
 /// Payload for `prd_revised` (non-destructive revision bump, draft demotion, and requirement supersession).
@@ -942,6 +945,9 @@ pub struct PrdRevisedData {
     /// Rich Markdown for this source revision. Omitted to preserve lean event IDs.
     #[serde(default, skip_serializing_if = "PrdRichContext::is_empty")]
     pub rich_context: PrdRichContext,
+    /// Only references defined outside the stored fragments, for replay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rich_reference_bindings: BTreeMap<String, String>,
 }
 
 /// Payload for `evidence_attempt_recorded` (lossless retention of unbounded passing and failing

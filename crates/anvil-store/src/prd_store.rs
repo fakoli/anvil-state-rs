@@ -1045,9 +1045,7 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<PrdSyncOutcome, StoreError> {
-        validate_prd_source_bytes(raw_bytes)?;
-        validate_sync_metadata(&metadata)?;
-
+        let source = validate_prd_source_bytes(raw_bytes)?;
         let source_sha256 = sha256_hex(raw_bytes);
         if source_sha256 != metadata.source_sha256 {
             return Err(StoreError::Io(std::io::Error::new(
@@ -1055,6 +1053,7 @@ impl Store {
                 "PRD source changed since parsing",
             )));
         }
+        let rich_reference_bindings = validate_sync_metadata(&metadata, source)?;
         let prds_dir = self.managed_prds_dir();
         let managed_path = self.managed_prd_path(&prd_id);
         let target_id = prd_id.as_str().to_owned();
@@ -1080,6 +1079,7 @@ impl Store {
                         material_sha256: metadata.material_sha256,
                         requirements: metadata.requirements,
                         rich_context: metadata.rich_context,
+                        rich_reference_bindings,
                     });
                     let event = self.append_and_project_locked(lock, conn, actor, now, payload)?;
                     staged.commit_atomic(&managed_path, &prds_dir)?;
@@ -1175,6 +1175,7 @@ impl Store {
                         material_sha256: metadata.material_sha256,
                         requirements: metadata.requirements,
                         rich_context: metadata.rich_context,
+                        rich_reference_bindings,
                     });
                     let event = self.append_and_project_locked(lock, conn, actor, now, payload)?;
                     staged.commit_atomic(&managed_path, &prds_dir)?;
@@ -1524,7 +1525,7 @@ fn read_managed_file_sha256(managed_path: &Path) -> Result<String, StoreError> {
     Ok(sha256_hex(&buf))
 }
 
-fn validate_prd_source_bytes(raw_bytes: &[u8]) -> Result<(), StoreError> {
+fn validate_prd_source_bytes(raw_bytes: &[u8]) -> Result<&str, StoreError> {
     if raw_bytes.is_empty() {
         return Err(StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1537,23 +1538,27 @@ fn validate_prd_source_bytes(raw_bytes: &[u8]) -> Result<(), StoreError> {
             format!("PRD source exceeds maximum allowed size ({MAX_PRD_BYTES} bytes)"),
         )));
     }
-    if std::str::from_utf8(raw_bytes).is_err() {
-        return Err(StoreError::Io(std::io::Error::new(
+    std::str::from_utf8(raw_bytes).map_err(|_| {
+        StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "PRD source content must be valid UTF-8",
-        )));
-    }
-    Ok(())
+        ))
+    })
 }
 
-fn validate_sync_metadata(meta: &ParsedPrdSyncMetadata) -> Result<(), StoreError> {
+fn validate_sync_metadata(
+    meta: &ParsedPrdSyncMetadata,
+    source: &str,
+) -> Result<BTreeMap<String, String>, StoreError> {
     // The append path writes the event log before projecting SQLite. Reject
     // invalid rich metadata here as well as in the independent replay path.
-    meta.rich_context
-        .validate_for_storage(
+    let bindings = meta
+        .rich_context
+        .validate_for_sync(
             meta.requirements
                 .iter()
                 .map(|req| req.requirement_id.as_str()),
+            source,
         )
         .map_err(|reason| {
             StoreError::Io(std::io::Error::new(
@@ -1605,7 +1610,7 @@ fn validate_sync_metadata(meta: &ParsedPrdSyncMetadata) -> Result<(), StoreError
             )));
         }
     }
-    Ok(())
+    Ok(bindings)
 }
 
 fn validate_evidence_attempt_input(input: &RecordEvidenceAttemptInput) -> Result<(), StoreError> {
