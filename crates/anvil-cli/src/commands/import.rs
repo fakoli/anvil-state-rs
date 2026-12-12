@@ -29,7 +29,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anvil_core::{
-    ConfigLayer, ConfigLoadOptions, Event, MAX_CONFIG_BYTES, MAX_PRD_BYTES, StateLayout,
+    ActorId, ConfigLayer, ConfigLoadOptions, Event, MAX_CONFIG_BYTES, MAX_PRD_BYTES, StateLayout,
     YamlLimits, contains_secret_literal, load_config, parse_bounded_yaml_default, parse_prd,
     redact_json_value, redact_text, sha256_hex,
 };
@@ -42,7 +42,7 @@ use anvil_mcp::serve_catalog::{
 };
 use anvil_server::settings::{
     StoredGlobalSettings, WEB_SETTINGS_FILENAME, ensure_no_symlink_target, load_global_settings,
-    save_global_settings,
+    reject_secret_or_control, save_global_settings,
 };
 use anvil_store::{
     ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, EVENTS_LOG_FILENAME, LEGACY_ANVIL_STATE_DIRNAME,
@@ -1693,7 +1693,7 @@ fn inspect_project_repo_source(collector: &mut PreviewCollector, repo_path: &Pat
 
     if let Some(ref st) = source_state_dir {
         record_sensitive_entries_in_dir(collector, st);
-        inspect_project_config_candidate(collector, st, &canonical_repo);
+        inspect_project_config_candidate(collector, st, Some(&canonical_repo));
     }
 
     if collector.config_only {
@@ -1797,7 +1797,10 @@ fn inspect_direct_state_source(
                     return;
                 }
             };
-        inspect_project_config_candidate(collector, state_dir, &canonical_repo);
+        inspect_project_config_candidate(collector, state_dir, Some(&canonical_repo));
+        if collector.config_only {
+            return;
+        }
         register_project_candidate(
             collector,
             ProjectCandidateInput {
@@ -1817,6 +1820,10 @@ fn inspect_direct_state_source(
 
     // No target repo root and no direct `--state-dir` -> report ambiguous target mapping unless `--state-dir` is provided.
     if collector.direct_state_dir.is_some() {
+        inspect_project_config_candidate(collector, state_dir, None);
+        if collector.config_only {
+            return;
+        }
         register_project_candidate(
             collector,
             ProjectCandidateInput {
@@ -2765,11 +2772,11 @@ fn inspect_home_config_candidates(collector: &mut PreviewCollector, home_dir: &P
 fn inspect_project_config_candidate(
     collector: &mut PreviewCollector,
     source_state_dir: &Path,
-    canonical_repo_root: &Path,
+    canonical_repo_root: Option<&Path>,
 ) {
     let cfg_path = source_state_dir.join("config.yaml");
     if fs::symlink_metadata(&cfg_path).is_ok() {
-        classify_config_file(collector, &cfg_path, "project", Some(canonical_repo_root));
+        classify_config_file(collector, &cfg_path, "project", canonical_repo_root);
     }
 }
 
@@ -3060,21 +3067,6 @@ fn classify_config_file(
         _ => None,
     };
 
-    if has_secret_indicator {
-        let msg = format!(
-            "configuration file {} contains a disallowed secret literal; secret values are withheld and refused for conversion",
-            path.display()
-        );
-        collector.config_blocking_errors.push(bound_redacted(&msg));
-        collector.push_diagnostic(
-            DiagnosticSeverity::Error,
-            "config_secret_rejected",
-            Some(path),
-            target_path.as_deref(),
-            &msg,
-        );
-    }
-
     let (status, target_exists, note) = match classification {
         ConfigClassification::RustCliConfigYaml => {
             let staged_payload = if has_secret_indicator {
@@ -3194,22 +3186,40 @@ fn finalize_config_staging(
     has_secret_indicator: bool,
     default_note: Option<String>,
 ) -> (MappingStatus, bool, Option<String>) {
+    if has_secret_indicator {
+        let msg = format!(
+            "configuration file {} contains a disallowed secret literal; secret values are withheld and refused for conversion",
+            src_path.display()
+        );
+        collector.config_blocking_errors.push(bound_redacted(&msg));
+        collector.push_diagnostic(
+            DiagnosticSeverity::Error,
+            "config_secret_rejected",
+            Some(src_path),
+            target_path,
+            &msg,
+        );
+        return (
+            MappingStatus::Blocked,
+            target_path.is_some_and(|p| fs::symlink_metadata(p).is_ok()),
+            Some("secret literal forbidden in configuration (contents withheld)".to_owned()),
+        );
+    }
+
     let Some(payload_res) = staged_payload else {
         return (MappingStatus::Unsupported, false, default_note);
     };
     let payload = match payload_res {
         Ok(p) => p,
         Err(msg) => {
-            if !has_secret_indicator {
-                collector.config_blocking_errors.push(bound_redacted(&msg));
-                collector.push_diagnostic(
-                    DiagnosticSeverity::Error,
-                    "config_transform_failed",
-                    Some(src_path),
-                    target_path,
-                    &msg,
-                );
-            }
+            collector.config_blocking_errors.push(bound_redacted(&msg));
+            collector.push_diagnostic(
+                DiagnosticSeverity::Error,
+                "config_transform_failed",
+                Some(src_path),
+                target_path,
+                &msg,
+            );
             return (MappingStatus::Blocked, false, Some(bound_redacted(&msg)));
         }
     };
@@ -3471,12 +3481,20 @@ fn transform_cli_config_layer(
     if rendered_yaml.len() > MAX_CONFIG_BYTES {
         return Err("converted CLI config exceeds 128 KiB limit".to_owned());
     }
-    // Round-trip verify through the bounded YAML parser before staging!
+    // Round-trip verify through the bounded YAML parser AND full `AnvilConfig` invariants before staging!
     let verified: ConfigLayer = parse_bounded_yaml_default(&rendered_yaml)
         .map_err(|_| "converted CLI YAML failed round-trip verification".to_owned())?;
     if verified != layer {
         return Err("converted CLI YAML did not round-trip identically".to_owned());
     }
+    load_config(&ConfigLoadOptions {
+        global_path: None,
+        project_path: None,
+        cli_overrides: layer.clone(),
+        limits: YamlLimits::default(),
+        require_project_file: false,
+    })
+    .map_err(|e| format!("converted CLI config failed invariant validation: {e}"))?;
 
     Ok(StagedConfigPayload::CliYaml {
         layer: Box::new(layer),
@@ -3562,14 +3580,14 @@ fn transform_web_settings_yaml(
     dest_path: Option<&Path>,
     settings: StoredGlobalSettings,
 ) -> Result<StagedConfigPayload, String> {
+    // Pre-validate every `StoredGlobalSettings` invariant enforced by `save_global_settings`
+    // BEFORE committing any sibling file in an all-or-nothing batch!
+    validate_staged_web_settings(&settings)?;
+
     let src_str = redact_text(&src_path.display().to_string());
     let dest_str = dest_path.map(|p| redact_text(&p.display().to_string()));
 
-    if let Some(ref base_url) = settings.custom_base_url {
-        validate_url_no_userinfo_or_secret(base_url, "custom_base_url")?;
-    }
     if let Some(ref env_name) = settings.custom_api_key_env {
-        validate_env_var_name(env_name, "custom_api_key_env")?;
         let resolved = std::env::var_os(env_name).is_some_and(|v| !v.is_empty());
         collector.secret_references.push(SecretReferenceEntry {
             source_path: src_str.clone(),
@@ -3586,14 +3604,7 @@ fn transform_web_settings_yaml(
             },
         });
     }
-    if let Some(ref profile) = settings.bedrock_profile {
-        if profile.trim().is_empty()
-            || profile
-                .chars()
-                .any(|c| c.is_control() || is_bidi_control(c))
-        {
-            return Err("invalid `bedrock_profile` value".to_owned());
-        }
+    if settings.bedrock_profile.is_some() {
         collector.secret_references.push(SecretReferenceEntry {
             source_path: src_str,
             destination_path: dest_str,
@@ -3607,6 +3618,122 @@ fn transform_web_settings_yaml(
     Ok(StagedConfigPayload::WebSettingsYaml {
         settings: Box::new(settings),
     })
+}
+
+fn validate_staged_web_settings(settings: &StoredGlobalSettings) -> Result<(), String> {
+    const FORBIDDEN_MODEL_PREFIXES: &[&str] = &[
+        "gemini-api:",
+        "blade:",
+        "evergreen:",
+        "beyond-api:",
+        "http:",
+        "https:",
+    ];
+
+    if let Some(ref model) = settings.llm_model {
+        reject_secret_or_control(model, "llm_model").map_err(|e| e.message)?;
+        let trimmed = model.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            return Err("llm_model must be between 1 and 256 characters".to_owned());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if FORBIDDEN_MODEL_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+        {
+            return Err("llm_model uses a disallowed URI or provider prefix".to_owned());
+        }
+    }
+    if !(1..=5).contains(&settings.auto_expand_threshold) {
+        return Err("auto_expand_threshold must be between 1 and 5".to_owned());
+    }
+    if let Some(ceiling) = settings.score_ceiling
+        && !(1..=5).contains(&ceiling)
+    {
+        return Err("score_ceiling must be between 1 and 5".to_owned());
+    }
+    if let Some(ref actor) = settings.default_actor {
+        reject_secret_or_control(actor, "default_actor").map_err(|e| e.message)?;
+        ActorId::new(actor.clone()).map_err(|e| e.to_string())?;
+    }
+    if let Some(ref region) = settings.bedrock_region {
+        reject_secret_or_control(region, "bedrock_region").map_err(|e| e.message)?;
+        let trimmed = region.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err("bedrock_region must be between 1 and 128 characters".to_owned());
+        }
+    }
+    if let Some(ref profile) = settings.bedrock_profile {
+        reject_secret_or_control(profile, "bedrock_profile").map_err(|e| e.message)?;
+        let trimmed = profile.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err("bedrock_profile must be between 1 and 128 characters".to_owned());
+        }
+    }
+    if let Some(ref url) = settings.custom_base_url {
+        validate_custom_base_url_strict(url)?;
+    }
+    if let Some(ref env_name) = settings.custom_api_key_env {
+        validate_env_var_name(env_name, "custom_api_key_env")?;
+    }
+    Ok(())
+}
+
+fn validate_custom_base_url_strict(raw: &str) -> Result<(), String> {
+    reject_secret_or_control(raw, "custom_base_url").map_err(|e| e.message)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_whitespace) {
+        return Err(
+            "custom_base_url must be a compact URL (1..=512 chars) without whitespace".to_owned(),
+        );
+    }
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("custom_base_url must use https:// or loopback http://127.0.0.1".to_owned());
+    };
+    if rest.contains('?') || rest.contains('#') {
+        return Err("custom_base_url cannot include query parameters or fragments".to_owned());
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(
+            "custom_base_url must include a valid host and cannot contain embedded credentials"
+                .to_owned(),
+        );
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, p)) => {
+            if h.is_empty() || h.contains(':') {
+                return Err("custom_base_url contains a malformed host".to_owned());
+            }
+            let port = p
+                .parse::<u16>()
+                .map_err(|_| "custom_base_url contains an invalid port".to_owned())?;
+            if port == 0 {
+                return Err("custom_base_url port cannot be 0".to_owned());
+            }
+            h
+        }
+        None => authority,
+    };
+    let valid_host = !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if !valid_host {
+        return Err("custom_base_url contains an invalid hostname".to_owned());
+    }
+    if !is_https && host != "127.0.0.1" {
+        return Err("non-HTTPS custom_base_url is permitted only for 127.0.0.1".to_owned());
+    }
+    Ok(())
 }
 
 fn transform_legacy_web_config_json(
@@ -3987,11 +4114,43 @@ fn apply_staged_config_conversion(collector: PreviewCollector) -> Result<Command
             continue;
         }
 
-        // Re-verify destination path safety right before writing.
+        // Re-verify destination path safety right before writing; for `ServeCatalogJson`,
+        // acquire the exclusive catalog lock BEFORE re-checking existence, backing up, and writing.
         ensure_no_symlink_target(&staged.dest_path)
             .map_err(|e| CliError::InvalidStateRoot(bound_redacted(&e.message)))?;
 
-        let (backup_path, backup_sha256) = if staged.target_exists {
+        let _catalog_lock =
+            if matches!(staged.payload, StagedConfigPayload::ServeCatalogJson { .. }) {
+                Some(
+                    acquire_serve_catalog_lock(&staged.dest_path)
+                        .map_err(|e| CliError::InvalidInput(bound_redacted(&e.to_string())))?,
+                )
+            } else {
+                None
+            };
+
+        // Re-check destination existence right before write to close concurrent-creation TOCTOU.
+        let exists_now = match fs::symlink_metadata(&staged.dest_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CliError::InvalidStateRoot(format!(
+                        "refusing symlink or non-regular configuration target: {}",
+                        staged.dest_path.display()
+                    )));
+                }
+                if !staged.target_exists && !collector.replace_requested {
+                    return Err(CliError::InvalidInput(format!(
+                        "destination {} was created concurrently; re-run with `--replace --apply` to back up and replace",
+                        staged.dest_path.display()
+                    )));
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(CliError::Io(err)),
+        };
+
+        let (backup_path, backup_sha256) = if exists_now {
             let (bp, bsha) =
                 backup_existing_config_file(&staged.dest_path, collector.rust_home.as_deref())?;
             let bp_str = redact_text(&bp.display().to_string());
@@ -4044,8 +4203,6 @@ fn apply_staged_config_conversion(collector: PreviewCollector) -> Result<Command
                 }
             }
             StagedConfigPayload::ServeCatalogJson { catalog } => {
-                let _lock = acquire_serve_catalog_lock(&staged.dest_path)
-                    .map_err(|e| CliError::InvalidInput(bound_redacted(&e.to_string())))?;
                 save_serve_catalog(&staged.dest_path, catalog)
                     .map_err(|e| CliError::InvalidInput(bound_redacted(&e.to_string())))?;
                 let loaded = load_serve_catalog(&staged.dest_path)
@@ -4185,6 +4342,8 @@ fn write_yaml_object(map: &serde_json::Map<String, Value>, indent: usize, out: &
                 if has_non_null {
                     out.push_str(&format!("{pad}{key}:\n"));
                     write_yaml_object(child, indent + 2, out);
+                } else {
+                    out.push_str(&format!("{pad}{key}: {{}}\n"));
                 }
             }
         }
@@ -4269,17 +4428,34 @@ fn backup_existing_config_file(
         .unwrap_or("config");
     let backup_path =
         backup_root.join(format!("{file_name}.bak.{ts}.{}.{seq}", std::process::id()));
+    let tmp_backup_path = backup_root.join(format!(
+        ".{file_name}.bak.tmp.{ts}.{}.{seq}",
+        std::process::id()
+    ));
     ensure_no_symlink_target(&backup_path)
+        .map_err(|e| CliError::InvalidStateRoot(bound_redacted(&e.message)))?;
+    ensure_no_symlink_target(&tmp_backup_path)
         .map_err(|e| CliError::InvalidStateRoot(bound_redacted(&e.message)))?;
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let mut f = opts.open(&backup_path)?;
-    f.write_all(&raw)?;
-    f.sync_all()?;
+    let mut f = opts.open(&tmp_backup_path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        f.write_all(&raw)?;
+        f.sync_all()?;
+        Ok(())
+    })();
     drop(f);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_backup_path);
+        return Err(CliError::Io(err));
+    }
+    if let Err(err) = fs::rename(&tmp_backup_path, &backup_path) {
+        let _ = fs::remove_file(&tmp_backup_path);
+        return Err(CliError::Io(err));
+    }
     #[cfg(unix)]
     if let Ok(dir) = fs::File::open(&backup_root) {
         let _ = dir.sync_all();
@@ -4305,10 +4481,10 @@ fn validate_env_var_name(name: &str, field: &str) -> Result<(), String> {
     let bytes = name.as_bytes();
     let valid = !bytes.is_empty()
         && bytes.len() <= 128
-        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && (bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
         && bytes
             .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_');
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
     if !valid {
         return Err(format!(
             "`{field}` is not a valid environment variable identifier"

@@ -2036,4 +2036,161 @@ fn import_config_transform_conflicts_replace_backup_mixed_unknown_secret_and_mal
     assert!(!ok_env);
     assert!(!rs_env.exists());
     assert!(!env_out.contains("NEVER_COPY") && !env_err.contains("NEVER_COPY"));
+
+    // 6. Secret-bearing JSON config (`web/config.json` & `serve-catalog.json`) MUST fail closed
+    //    on `--apply` even when paired with a valid sibling CLI `config.yaml` (all-or-nothing!).
+    let json_sec_home = tmp.path().join("json-secret-home");
+    let rs_json_sec = tmp.path().join("rs-json-secret");
+    fs::create_dir_all(json_sec_home.join("web")).expect("mkdir web");
+    fs::write(
+        json_sec_home.join("config.yaml"),
+        "default_lease_secs: 3600\n",
+    )
+    .expect("write sibling valid config.yaml");
+    fs::write(
+        json_sec_home.join("web").join("config.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_id": "anvil.web.config.v1",
+            "port": 8780,
+            "remote_hosts": [{
+                "id": "bad-node",
+                "label": secret_lit,
+                "base_url": "https://node.example.test:8780"
+            }]
+        }))
+        .expect("json"),
+    )
+    .expect("write secret web/config.json");
+
+    let (ok_jsec, jsec_json, jsec_out, jsec_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_json_sec)],
+        &[
+            "import",
+            "--source",
+            json_sec_home.to_str().expect("utf8"),
+            "--config-only",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_jsec,
+        "secret-bearing web/config.json must fail closed on --apply: {jsec_out} / {jsec_err}"
+    );
+    assert_eq!(jsec_json["ok"], json!(false));
+    assert!(
+        !rs_json_sec.exists(),
+        "secret-bearing JSON config must abort sibling config.yaml write atomically"
+    );
+    assert!(!jsec_out.contains(secret_lit) && !jsec_err.contains(secret_lit));
+
+    // 7. Pre-validated `StoredGlobalSettings` invariant violation (`score_ceiling: 99`, forbidden
+    //    `llm_model` prefix, non-HTTPS `custom_base_url`) MUST abort multi-file `--apply` BEFORE
+    //    writing sibling valid `config.yaml`!
+    for (label, bad_web_body) in [
+        ("bad-ceiling", "score_ceiling: 99\n"),
+        (
+            "bad-model-prefix",
+            "llm_model: \"https://evil.example.test/m\"\n",
+        ),
+        (
+            "bad-http-url",
+            "custom_base_url: \"http://remote.example.test:8080\"\n",
+        ),
+        ("lowercase-env", "custom_api_key_env: \"lowercase_key\"\n"),
+    ] {
+        let inv_dir = tmp.path().join(format!("inv-{label}"));
+        let rs_inv = tmp.path().join(format!("rs-inv-{label}"));
+        fs::create_dir_all(&inv_dir).expect("mkdir inv_dir");
+        let valid_cli = inv_dir.join("config.yaml");
+        let invalid_web = inv_dir.join("web-settings.yaml");
+        fs::write(&valid_cli, "default_lease_secs: 3600\n").expect("write valid_cli");
+        fs::write(&invalid_web, bad_web_body).expect("write invalid_web");
+
+        let (ok_inv, inv_json, inv_out, inv_err) = run_cli_with_env(
+            None,
+            &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_inv)],
+            &[
+                "import",
+                "--source",
+                valid_cli.to_str().expect("utf8"),
+                "--source",
+                invalid_web.to_str().expect("utf8"),
+                "--apply",
+                "--json",
+            ],
+        );
+        assert!(
+            !ok_inv,
+            "invalid web settings `{label}` must fail closed before writing sibling config.yaml: {inv_out} / {inv_err}"
+        );
+        assert_eq!(inv_json["ok"], json!(false));
+        assert!(
+            !rs_inv.exists(),
+            "all-or-nothing batch `{label}` must write zero destination files"
+        );
+    }
+
+    // 8. Semantic CLI invariant failure (`default_lease_secs: 0`) must also fail in staging
+    //    before writing sibling valid `web-settings.yaml`!
+    let bad_cli_dir = tmp.path().join("inv-bad-cli");
+    let rs_bad_cli = tmp.path().join("rs-inv-bad-cli");
+    fs::create_dir_all(&bad_cli_dir).expect("mkdir bad_cli_dir");
+    fs::write(bad_cli_dir.join("config.yaml"), "default_lease_secs: 0\n").expect("write bad cli");
+    fs::write(
+        bad_cli_dir.join("web-settings.yaml"),
+        "default_actor: valid-actor\n",
+    )
+    .expect("write valid web");
+    let (ok_bcli, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_bad_cli)],
+        &[
+            "import",
+            "--source",
+            bad_cli_dir.join("config.yaml").to_str().expect("utf8"),
+            "--source",
+            bad_cli_dir
+                .join("web-settings.yaml")
+                .to_str()
+                .expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(!ok_bcli, "default_lease_secs=0 must fail pre-write staging");
+    assert!(!rs_bad_cli.exists());
+
+    // 9. Direct state directory with `--config-only --state-dir --apply` converts `<state_dir>/config.yaml`
+    //    (including empty nested `evidence_gate: {}` round-trip!).
+    let direct_src = tmp.path().join("direct-state-src");
+    let direct_dst = tmp.path().join("direct-state-dst");
+    fs::create_dir_all(&direct_src).expect("mkdir direct_src");
+    write_synthetic_sqlite_db(&direct_src.join("state.db"), 28);
+    fs::write(
+        direct_src.join("config.yaml"),
+        "default_lease_secs: 3600\nevidence_gate: {}\n",
+    )
+    .expect("write direct config.yaml");
+    let (ok_ds, ds_json, ds_out, ds_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_bad_cli)],
+        &[
+            "import",
+            "--state-dir",
+            direct_dst.to_str().expect("utf8"),
+            "--source",
+            direct_src.to_str().expect("utf8"),
+            "--config-only",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        ok_ds,
+        "direct state --config-only --apply failed: {ds_out} / {ds_err}"
+    );
+    assert_eq!(ds_json["data"]["summary"]["written_count"], json!(1));
+    assert!(direct_dst.join("config.yaml").is_file());
 }
