@@ -3525,13 +3525,28 @@ async fn mcp_packet_context_is_complete_scoped_and_fails_closed_before_writing()
     for invalid in [
         format!("{lean}\n## Non-Goals\n- Send data\n  password=unsafe_fixture\n"),
         lean.replace("Verification runs offline.", "Use password=unsafe_fixture"),
-        // A packet can fit by itself yet exceed the stdio line limit once the
-        // JSON-RPC response carries both text and structured content.
-        format!("{lean}\n## Non-Goals\n- {}\n", "\"".repeat(1_500_000)),
     ] {
         fs::write(&source, invalid).unwrap();
         client.call_ok("parse_prd", parse_args.clone()).await;
         assert_refused(client.call_raw(tool, packet_args.clone()).await);
     }
+
+    // The escaped text and structured payload fit individually and together.
+    // Adding the actual JSON-RPC ID pushes the full line over the stdio bound.
+    let large = format!("{lean}\n## Non-Goals\n- {}\n", "\"".repeat(1_350_000));
+    fs::write(&source, large).unwrap();
+    client.call_ok("parse_prd", parse_args).await;
+    client
+        .send_line(&json!({
+            "jsonrpc": "2.0", "id": "a".repeat(640_000), "method": "tools/call",
+            "params": {"name": tool, "arguments": packet_args}
+        }))
+        .await;
+    let oversized = client.recv_line().await;
+    assert_eq!(
+        oversized["result"]["structuredContent"]["error"]["message"],
+        anvil_core::PacketError::DeliveryLimit.to_string()
+    );
+    assert_refused(oversized);
     client.shutdown().await;
 }

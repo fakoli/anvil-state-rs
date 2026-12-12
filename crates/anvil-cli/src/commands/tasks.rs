@@ -8,19 +8,21 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
     AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, AttemptClaimSnapshot,
     AttemptEvidenceSnapshot, AttemptViewInput, CapturedCommandProof, ClaimBoundProofRequirement,
     ClaimId, ClaimStatus, CommandProof, CommandRunner, CommandSpec, DelegatedReviewGateInput,
     DependencyGraph, DiffProof, EvidenceBundle, EvidenceCategory, EvidenceGateSubmission,
-    EvidencePreflightInput, LocalCommandRunner, PacketClaimRef, PacketDependencyRef, ParsedPrd,
-    PrdId, PrdStatus, ProofId, ProofKind, RequiredProofSpec, ReviewTierThresholds, ReviewerReceipt,
-    TaskEvidenceContract, TaskId, TaskPriority, TaskStatus, TaskType, Timestamp, TrustList,
-    VerificationContract, VerificationOutcome, VerificationRequest, WorkPacketInput, WorktreeKind,
-    detect_cycle, enforce_evidence_gate, evaluate_delegated_review_receipts,
-    is_collect_only_test_command, load_or_create_signer, normalize_conflict_path,
-    preview_evidence_gate, project_evidence_preflight, redact_text, render_attempt_view,
-    render_work_packet, sha256_hex, sign_acceptance_proof, verify_task_commands_outcome,
+    EvidencePreflightInput, LocalCommandRunner, PacketClaimRef, PacketDependencyRef, PacketError,
+    ParsedPrd, PrdId, PrdStatus, ProofId, ProofKind, RequiredProofSpec, ReviewTierThresholds,
+    ReviewerReceipt, TaskEvidenceContract, TaskId, TaskPriority, TaskStatus, TaskType, Timestamp,
+    TrustList, VerificationContract, VerificationOutcome, VerificationRequest, WorkPacketInput,
+    WorktreeKind, canonical_json_bytes, detect_cycle, enforce_evidence_gate,
+    evaluate_delegated_review_receipts, is_collect_only_test_command, load_or_create_signer,
+    normalize_conflict_path, preview_evidence_gate, project_evidence_preflight, redact_json_value,
+    redact_text, render_attempt_view, render_work_packet, sha256_hex, sign_acceptance_proof,
+    verify_task_commands_outcome,
 };
 use anvil_git::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitError,
@@ -38,7 +40,9 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::commands::CommandOutput;
-use crate::commands::prd::{NextArgs, handle_next, score_store_task, try_load_parsed_prd};
+use crate::commands::prd::{
+    NextArgs, handle_next, read_and_parse_prd_file, score_store_task, try_load_parsed_prd,
+};
 use crate::workspace::{
     CliError, GlobalOpts, JsonOkEnvelope, ResolvedWorkspace, build_claim_identity,
     export_proof_to_state_dir, is_default_prd, normalize_prd_input, prd_slug,
@@ -1387,10 +1391,10 @@ pub fn handle_packet(
     let store = Store::open(&ws.state_dir)?;
     let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
-    let prd = store.get_prd(&task.prd_id)?;
     let snap = store.canonical_snapshot()?;
 
     if args.attempt {
+        let prd = store.get_prd(&task.prd_id)?;
         let task_claims: Vec<_> = snap
             .document
             .claims
@@ -1474,7 +1478,35 @@ pub fn handle_packet(
         ));
     }
 
-    let parsed_prd = try_load_parsed_prd(ws, &task.prd_id);
+    // A manually created PRD has no material hash and needs no source.
+    // A parsed PRD must match the managed file and the current event projection.
+    let invalid_source = || {
+        PacketError::InvalidInput(
+            "managed PRD is missing, invalid or stale. Restore the source or parse it again".into(),
+        )
+    };
+    if std::fs::symlink_metadata(&ws.managed_prds_dir).is_ok_and(|meta| !meta.is_dir()) {
+        return Err(invalid_source().into());
+    }
+    let managed_path = ws.managed_prd_path(&task.prd_id);
+    let parsed_prd = match std::fs::symlink_metadata(&managed_path) {
+        Ok(meta) if meta.is_file() => {
+            let (_, parsed) =
+                read_and_parse_prd_file(&managed_path).map_err(|_| invalid_source())?;
+            Some(parsed)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        _ => return Err(invalid_source().into()),
+    };
+    let lineage = store.get_prd_lineage(&task.prd_id)?;
+    match &parsed_prd {
+        Some(parsed)
+            if lineage.current.material_sha256.as_ref() == Some(&parsed.material_sha256)
+                && lineage.current_rich_context(&parsed.source_sha256)
+                    == Some(&parsed.rich_context) => {}
+        None if lineage.current.material_sha256.is_none() => {}
+        _ => return Err(invalid_source().into()),
+    }
     let parsed_task = parsed_prd.as_ref().and_then(|p| {
         p.tasks
             .iter()
@@ -1531,7 +1563,7 @@ pub fn handle_packet(
         .collect();
 
     let scores = score_store_task(&task, parsed_prd.as_ref());
-    let packet = render_work_packet(&WorkPacketInput {
+    let input = WorkPacketInput {
         task_id: task.task_id.clone(),
         prd_id: task.prd_id.clone(),
         title: task.title.clone(),
@@ -1566,28 +1598,38 @@ pub fn handle_packet(
             review_tier_max_min: ws.config.review_tier_max_min,
             review_tier_light_risk_max: ws.config.review_tier_light_risk_max,
         },
-    });
-
-    let written_path = if args.write_to_packets_dir {
-        let dir = ws.state_dir.join("packets");
-        let out_path = dir.join(format!("{}.md", safe_task_filename(&task.task_id)));
-        write_symlink_safe_file(&out_path, &packet.markdown)?;
-        Some(out_path.display().to_string())
-    } else {
-        None
     };
-
-    Ok((
-        packet.markdown.clone(),
-        json!({
-            "task_id": packet.task_id,
-            "variant": packet.variant,
-            "review_tier": packet.review_tier,
-            "written_path": written_path,
-            "markdown": packet.markdown,
-            "packet": packet.json,
-        }),
-    ))
+    let packet = match &parsed_prd {
+        Some(prd) => render_work_packet_with_prd(&input, prd)?,
+        None => render_work_packet(&input),
+    };
+    let written_path = args.write_to_packets_dir.then(|| {
+        ws.state_dir
+            .join("packets")
+            .join(format!("{}.md", safe_task_filename(&task.task_id)))
+    });
+    let data = json!({
+        "task_id": packet.task_id,
+        "variant": packet.variant,
+        "review_tier": packet.review_tier,
+        "written_path": written_path.as_ref().map(|path| path.display().to_string()),
+        "markdown": packet.markdown,
+        "packet": packet.json,
+    });
+    // Neither the JSON mirror nor the Markdown file may alter a proof or assumption.
+    if redact_json_value(&data) != data {
+        return Err(PacketError::UnsafeMandatoryContext.into());
+    }
+    canonical_json_bytes(&JsonOkEnvelope {
+        ok: true,
+        command: "packet",
+        data: &data,
+    })
+    .map_err(|_| PacketError::DeliveryLimit)?;
+    if let Some(path) = written_path {
+        write_symlink_safe_file(&path, &packet.markdown)?;
+    }
+    Ok((packet.markdown, data))
 }
 
 pub fn handle_evidence_preflight(

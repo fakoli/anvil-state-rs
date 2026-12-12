@@ -35,7 +35,7 @@ use anvil_core::{
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig, Tool};
-use rmcp::service::RoleServer;
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::IntoTransport;
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
@@ -706,18 +706,24 @@ impl AnvilMcpServer {
     where
         F: FnOnce(Self, Timestamp) -> Result<Value, ToolError> + Send + 'static,
     {
+        finish_result(command, self.run_handler(f).await)
+    }
+
+    async fn run_handler<F, T>(&self, f: F) -> Result<T, ToolError>
+    where
+        F: FnOnce(Self, Timestamp) -> Result<T, ToolError> + Send + 'static,
+        T: Send + 'static,
+    {
         let server = self.clone();
         let now = Timestamp::now();
-        match tokio::task::spawn_blocking(move || f(server, now)).await {
-            Ok(outcome) => finish_result(command, outcome),
-            Err(join_err) => err_result(
-                command,
+        tokio::task::spawn_blocking(move || f(server, now))
+            .await
+            .map_err(|join_err| {
                 ToolError::InvalidInput(format!(
                     "MCP blocking worker failed: {}",
                     redact_text(&join_err.to_string())
-                )),
-            ),
-        }
+                ))
+            })?
     }
 
     fn describe_surface_payload(&self) -> Value {
@@ -876,11 +882,13 @@ impl AnvilMcpServer {
     async fn generate_work_packet(
         &self,
         Parameters(params): Parameters<GenerateWorkPacketParams>,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        self.run_blocking("generate_work_packet", move |server, _| {
-            tools::handle_generate_work_packet(&server, params)
+        self.run_handler(move |server, _| {
+            tools::handle_generate_work_packet(&server, params, context.id)
         })
         .await
+        .unwrap_or_else(|error| err_result("generate_work_packet", error))
     }
 
     #[tool(
