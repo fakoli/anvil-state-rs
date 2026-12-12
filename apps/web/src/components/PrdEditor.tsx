@@ -29,6 +29,41 @@ export interface PrdEditorProps {
   } | null) => void;
 }
 
+function textareaValue(markdown: string): string {
+  return markdown.replace(/\r\n?/g, "\n");
+}
+
+// Textareas normalize all line endings to LF. Splice the edit into the raw draft
+// so even a mixed-ending design fragment outside the edit stays byte-for-byte intact.
+function applyMarkdownEdit(markdown: string, next: string): string {
+  if (!markdown.includes("\r")) return next;
+
+  const previous = textareaValue(markdown);
+  let start = 0;
+  while (start < previous.length && previous[start] === next[start]) start++;
+  let end = previous.length;
+  let nextEnd = next.length;
+  while (end > start && nextEnd > start && previous[end - 1] === next[nextEnd - 1]) {
+    end--;
+    nextEnd--;
+  }
+
+  function rawOffset(index: number): number {
+    let offset = index;
+    for (let i = 0; i < offset; i++) {
+      if (markdown[i] === "\r" && markdown[i + 1] === "\n") {
+        offset++;
+        i++;
+      }
+    }
+    return offset;
+  }
+
+  const newline = markdown.match(/\r\n?|\n/)?.[0] ?? "\n";
+  const inserted = next.slice(start, nextEnd).replace(/\n/g, newline);
+  return markdown.slice(0, rawOffset(start)) + inserted + markdown.slice(rawOffset(end));
+}
+
 // Only the server's parsed references become links. Keep code and diagram source literal.
 function isValidReference(reference: string): boolean {
   if (!reference || /[\s\\\p{Cc}\p{Cf}]/u.test(reference)) return false;
@@ -73,14 +108,16 @@ function PrdInspection({ prd }: { prd: PrdDocumentResponseV2 }) {
               </span>
               <pre className="md-code-block"><code>{block.markdown}</code></pre>
               {block.asset_references.map((reference, position) =>
-                isValidReference(reference) ? (
+                !isValidReference(reference) ? (
+                  <span key={position} role="status">
+                    Invalid reference. Use a repository path or an HTTPS URL without credentials.
+                  </span>
+                ) : /^https:\/\//i.test(reference) ? (
                   <a key={position} href={reference} target="_blank" rel="noopener noreferrer">
                     {reference}
                   </a>
                 ) : (
-                  <span key={position} role="status">
-                    Invalid reference. Use a repository path or an HTTPS URL without credentials.
-                  </span>
+                  <div key={position}>Repository file · <code>{reference}</code></div>
                 ),
               )}
             </div>
@@ -295,9 +332,9 @@ export function PrdEditor({
               aria-label="PRD markdown document"
               className="modal-input editor-textarea editor-prd-textarea"
               rows={14}
-              value={markdown}
+              value={textareaValue(markdown)}
               disabled={!canEdit || saving}
-              onChange={(e) => setMarkdown(e.target.value)}
+              onChange={(e) => setMarkdown(applyMarkdownEdit(markdown, e.target.value))}
             />
           ) : (
             <div className="editor-preview-box">

@@ -31,6 +31,37 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     window.localStorage.clear();
   });
 
+  it("preserves unchanged mixed line endings in both Save and CAS retry bodies", () => {
+    const fragment = "## Architecture & Technical Constraints\r\n### Tree\r\n```text\rapp/\r\n    api/\n```\r\n";
+    const prd: PrdDocumentResponseV2 = {
+      repository_id: REPO_ID, prd_id: "default", title: "Spec", status: "draft", revision: 1,
+      content_available: true, is_default: true, counts_by_kind: {}, decisions: [],
+      markdown: "# Old\r\n" + fragment, source_digest: "a".repeat(64),
+    };
+    const onSavePrd = vi.fn();
+    const onRegisterCasHandlers = vi.fn();
+    render(
+      <PrdEditor
+        repositoryId={REPO_ID}
+        prd={prd}
+        workflowEnabled
+        saving={false}
+        onSavePrd={onSavePrd}
+        onRequestPrdAction={vi.fn()}
+        onRegisterCasHandlers={onRegisterCasHandlers}
+      />,
+    );
+
+    const textarea = screen.getByLabelText("PRD markdown document") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: textarea.value.replace("Old", "New\nSummary") } });
+    fireEvent.change(textarea, { target: { value: textarea.value + "End" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save New Version (v2)" }));
+    const expectedMarkdown = "# New\r\nSummary\r\n" + fragment + "End";
+    expect(onSavePrd.mock.calls[0]?.[0].markdown).toBe(expectedMarkdown);
+    const { getRetryRequest } = onRegisterCasHandlers.mock.calls.at(-1)?.[0];
+    expect(getRetryRequest({ ...prd, revision: 2 }).request.markdown).toBe(expectedMarkdown);
+  });
+
   it("inspects the saved PRD, keeps fragments literal and hides old context during edits", () => {
     const fragment = "### Schema\n```html\n<script>example()</script>\n```\n";
     const markdown = "# Spec\n## Architecture & Technical Constraints\n" + fragment;
@@ -72,8 +103,9 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     expect(container.querySelector("script, img, iframe")).toBeNull();
     expect(screen.getByText(/Required.*R002/)).toBeTruthy();
     expect(screen.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
-      "docs/mock%20up.svg", "https://example.test/ui#mock",
+      "https://example.test/ui#mock",
     ]);
+    expect(screen.getByText("docs/mock%20up.svg").closest("a")).toBeNull();
     expect(screen.getAllByText(/Invalid reference/)).toHaveLength(4);
     const profile = screen.getByRole("combobox", { name: "Readiness profile" });
     expect((profile as HTMLSelectElement).value).toBe("standard");
