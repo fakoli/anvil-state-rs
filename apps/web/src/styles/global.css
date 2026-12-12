@@ -1209,6 +1209,38 @@ textarea {
   color: var(--ink-muted);
 }
 
+.prd-inspection {
+  overflow-wrap: anywhere;
+  font-size: var(--text-sm);
+}
+
+.prd-inspection details {
+  min-width: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--bg-pane);
+}
+
+.prd-inspection summary {
+  padding: var(--space-sm) var(--space-md);
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.prd-inspection select {
+  width: auto;
+}
+
+.prd-fragment {
+  padding: 0 var(--space-md) var(--space-sm);
+}
+
+.prd-fragment a {
+  display: block;
+  width: fit-content;
+  color: var(--accent);
+}
+
 .md-code-block {
   margin: var(--space-xs) 0;
   padding: var(--space-sm);

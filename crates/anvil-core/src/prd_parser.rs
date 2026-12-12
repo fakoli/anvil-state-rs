@@ -1898,11 +1898,82 @@ fn parse_optional_bullet_section(
     let Some(&(_line, start, end)) = sections.get(key) else {
         return Vec::new();
     };
+    if matches!(key, "decisions" | "non-goals") {
+        return packet_controls(&markdown[start..end]);
+    }
     let body = strip_html_comments_preserving_lines(&markdown[start..end]);
     extract_bullets(&body)
         .into_iter()
         .map(|(_, text)| text)
         .collect()
+}
+
+// Strip only comments recognized by CommonMark. A literal `<!--` in inline
+// code or an indented fence must never swallow a later instruction.
+fn control_markdown(body: &str) -> std::borrow::Cow<'_, str> {
+    if !body.contains("<!--") {
+        return body.into();
+    }
+    let mut text = String::with_capacity(body.len());
+    let mut start = 0;
+    for (event, range) in MdParser::new(body).into_offset_iter() {
+        if !matches!(
+            event,
+            MdEvent::InlineHtml(_) | MdEvent::Start(Tag::HtmlBlock)
+        ) {
+            continue;
+        }
+        // A block event can include more comments and visible text on
+        // the closing line. Keep the line break outside the final comment.
+        let mut rest = body[range.clone()].trim_start();
+        if !rest.starts_with("<!--") {
+            continue;
+        }
+        text.push_str(&body[start..range.end - rest.len()]);
+        while rest.starts_with("<!--") {
+            rest = rest.split_once("-->").map_or("", |(_, tail)| tail);
+            start = range.end - rest.len();
+            rest = rest.trim_start_matches([' ', '\t']);
+        }
+    }
+    text.push_str(&body[start..]);
+    text.into()
+}
+
+// A mandatory control is one complete Markdown item or standalone paragraph.
+// Slice the source so wrapping, nested lists and fenced layouts survive verbatim.
+fn packet_controls(body: &str) -> Vec<String> {
+    let body = control_markdown(body);
+    let mut controls = Vec::new();
+    let mut covered_until = 0;
+    for (event, range) in MdParser::new(&body).into_offset_iter() {
+        if range.start < covered_until {
+            continue;
+        }
+        let content = match event {
+            MdEvent::Start(Tag::Item) => {
+                covered_until = range.end;
+                list_item_content(&body[range])
+            }
+            MdEvent::Start(Tag::Paragraph) => &body[range],
+            MdEvent::Start(Tag::BlockQuote(_)) => {
+                covered_until = range.end;
+                continue;
+            }
+            _ => continue,
+        }
+        .trim();
+        if !content.is_empty() && !is_none_placeholder(content) {
+            controls.push(content.to_owned());
+        }
+    }
+    controls
+}
+
+fn list_item_content(item: &str) -> &str {
+    item.trim_start()
+        .split_once(char::is_whitespace)
+        .map_or("", |(_, content)| content)
 }
 
 fn extract_bullets(body: &str) -> Vec<(usize, String)> {
@@ -3648,6 +3719,66 @@ struct AnchoredOpenQuestion {
     line_idx: usize,
 }
 
+// Packets group nested decisions with their parent. Parse the original list
+// for resolution: removing the parent marker changes indented items into code.
+fn resolved_decision_ids(markdown: &str, decisions: &[String]) -> BTreeSet<String> {
+    let mut ids = decisions
+        .iter()
+        .filter_map(|text| extract_leading_decision_id(text))
+        .collect::<BTreeSet<_>>();
+    if !decisions.iter().any(|text| text.contains('\n')) {
+        return ids;
+    }
+    let headings = extract_root_atx_headings(markdown, &compute_line_starts(markdown));
+    for (group, end) in h2_section_ranges(&headings, markdown.len()) {
+        let Some(section) = group
+            .first()
+            .filter(|h| normalize_section_name(&h.text) == "decisions")
+        else {
+            continue;
+        };
+        // Identify list structure before removing comments. A marker with
+        // its comment erased can otherwise turn into a Setext underline.
+        let body = &markdown[section.end..end];
+        let mut quote_end = 0;
+        let mut at_item_start = false;
+        for (event, range) in MdParser::new(body).into_offset_iter() {
+            if range.start < quote_end {
+                continue;
+            }
+            match event {
+                MdEvent::Start(Tag::BlockQuote(_)) => quote_end = range.end,
+                MdEvent::Start(Tag::Item) | MdEvent::End(TagEnd::Heading(_)) => {
+                    at_item_start = true;
+                    continue;
+                }
+                MdEvent::Start(Tag::HtmlBlock) if at_item_start => {
+                    let visible = control_markdown(&body[range]);
+                    ids.extend(extract_leading_decision_id(&visible));
+                    at_item_start = visible.trim().is_empty();
+                    continue;
+                }
+                MdEvent::Html(_) | MdEvent::End(TagEnd::HtmlBlock) => continue,
+                // Loose lists emit paragraphs. Tight lists go straight to
+                // inline events after the marker (or after comment blocks).
+                MdEvent::Start(Tag::Paragraph) => {
+                    ids.extend(extract_leading_decision_id(&control_markdown(&body[range])));
+                }
+                MdEvent::Start(Tag::Strong) | MdEvent::Text(_) | MdEvent::Code(_)
+                    if at_item_start =>
+                {
+                    if let Some(line) = body[range.start..].lines().next() {
+                        ids.extend(extract_leading_decision_id(line));
+                    }
+                }
+                _ => {}
+            }
+            at_item_start = false;
+        }
+    }
+    ids
+}
+
 /// Extract an explicit leading decision ID token (such as `"OQ001"` in `"OQ001: ..."`,
 /// `"**OQ001:** ..."`, `"**OQ001**: ..."`, or `` "`ND-001`: ..." ``).
 ///
@@ -4049,11 +4180,7 @@ pub fn extract_prd_decisions_from_parsed(
     markdown: &str,
     parsed: &ParsedPrd,
 ) -> PrdDecisionsReport {
-    let resolved_ids: BTreeSet<String> = parsed
-        .decisions
-        .iter()
-        .filter_map(|d| extract_leading_decision_id(d))
-        .collect();
+    let resolved_ids = resolved_decision_ids(markdown, &parsed.decisions);
 
     let needs_decisions = extract_needs_decisions_anchored(prd_id, markdown, &resolved_ids);
     let open_questions = extract_open_questions_anchored(prd_id, markdown, &resolved_ids);
@@ -4208,11 +4335,7 @@ pub fn apply_prd_decision_resolution(
     }
 
     let parsed = parse_prd(markdown)?;
-    let resolved_ids: BTreeSet<String> = parsed
-        .decisions
-        .iter()
-        .filter_map(|d| extract_leading_decision_id(d))
-        .collect();
+    let resolved_ids = resolved_decision_ids(markdown, &parsed.decisions);
 
     let needs_decisions = extract_needs_decisions_anchored(prd_id, markdown, &resolved_ids);
     let open_questions = extract_open_questions_anchored(prd_id, markdown, &resolved_ids);

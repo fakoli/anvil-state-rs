@@ -29,6 +29,137 @@ export interface PrdEditorProps {
   } | null) => void;
 }
 
+function textareaValue(markdown: string): string {
+  return markdown.replace(/\r\n?/g, "\n");
+}
+
+// Textareas normalize all line endings to LF. Splice the edit into the raw draft
+// so even a mixed-ending design fragment outside the edit stays byte-for-byte intact.
+function applyMarkdownEdit(markdown: string, next: string): string {
+  if (!markdown.includes("\r")) return next;
+
+  const previous = textareaValue(markdown);
+  let start = 0;
+  while (start < previous.length && previous[start] === next[start]) start++;
+  let end = previous.length;
+  let nextEnd = next.length;
+  while (end > start && nextEnd > start && previous[end - 1] === next[nextEnd - 1]) {
+    end--;
+    nextEnd--;
+  }
+
+  function rawOffset(index: number): number {
+    let offset = index;
+    for (let i = 0; i < offset; i++) {
+      if (markdown[i] === "\r" && markdown[i + 1] === "\n") {
+        offset++;
+        i++;
+      }
+    }
+    return offset;
+  }
+
+  const newline = markdown.match(/\r\n?|\n/)?.[0] ?? "\n";
+  const inserted = next.slice(start, nextEnd).replace(/\n/g, newline);
+  // A bare CR and a separate LF must remain two line breaks at either seam.
+  function join(left: string, right: string): string {
+    return left.endsWith("\r") && right.startsWith("\n") ? left + "\r" + right : left + right;
+  }
+  return join(join(markdown.slice(0, rawOffset(start)), inserted), markdown.slice(rawOffset(end)));
+}
+
+// Only the server's parsed references become links. Keep code and diagram source literal.
+function isValidReference(reference: string): boolean {
+  if (!reference || /[\s\\\p{Cc}\p{Cf}]/u.test(reference)) return false;
+  try {
+    const remote = /^https:\/\//i.test(reference);
+    const path = reference.split(/[?#]/, 1)[0] ?? "";
+    if (remote) {
+      const authority = path.slice(8).split("/", 1)[0];
+      if (!authority || /[@%]/.test(authority) || new URL(reference).protocol !== "https:") {
+        return false;
+      }
+    } else if (!path || path.startsWith("/") || path.includes(":")) {
+      return false;
+    }
+    return path.split("/").every((segment) => {
+      const name = decodeURIComponent(segment);
+      return name !== ".." && !/[\\/%\p{Cc}\p{Cf}]/u.test(name) && (remote || !name.includes(":"));
+    });
+  } catch {
+    return false;
+  }
+}
+
+function PrdInspection({ prd }: { prd: PrdDocumentResponseV2 }) {
+  const [profile, setProfile] = useState<"lean" | "standard" | "rich">("standard");
+  const sections = prd.rich_context?.sections;
+  const findings = prd.readiness?.[profile];
+  if (!prd.content_available || prd.markdown == null || !prd.source_digest ||
+      prd.source_digest !== prd.content_digest || (!sections?.length && !findings)) {
+    return null;
+  }
+
+  return (
+    <section className="cockpit-section prd-inspection" aria-label="Saved PRD details">
+      {sections?.map((section) => (
+        <details key={section.kind}>
+          <summary>{section.heading}</summary>
+          {section.blocks.map((block, index) => (
+            <div key={index} className="prd-fragment">
+              <span className="pane-muted">
+                {block.required ? "Required" : "Optional"} · {block.requirement_ids.join(", ") || "All requirements"}
+              </span>
+              <pre className="md-code-block"><code>{block.markdown}</code></pre>
+              {block.asset_references.map((reference, position) =>
+                !isValidReference(reference) ? (
+                  <span key={position} role="status">
+                    Invalid reference. Use a repository path or an HTTPS URL without credentials.
+                  </span>
+                ) : /^https:\/\//i.test(reference) ? (
+                  <a key={position} href={reference} target="_blank" rel="noopener noreferrer">
+                    {reference}
+                  </a>
+                ) : (
+                  <div key={position}>Repository file · <code>{reference}</code></div>
+                ),
+              )}
+            </div>
+          ))}
+        </details>
+      ))}
+      {findings && (
+        <>
+          <div className="cockpit-section-header">
+            <h3 className="inbox-section-title">Readiness ({findings.length})</h3>
+            <select
+              className="modal-input"
+              aria-label="Readiness profile"
+              value={profile}
+              onChange={(event) => setProfile(event.target.value as typeof profile)}
+            >
+              <option value="lean">Lean</option>
+              <option value="standard">Standard</option>
+              <option value="rich">Rich</option>
+            </select>
+          </div>
+          {findings.length === 0 && <p className="pane-muted">No advisories for this profile.</p>}
+          {findings.map((finding, index) => (
+            <div key={index} className="cockpit-card">
+              <span className="pane-muted">
+                {finding.id} · {finding.severity} · {finding.location}
+                {finding.line != null && ` · Line ${finding.line}`}
+              </span>
+              <strong>{finding.message}</strong>
+              <span>{finding.challenge_question}</span>
+            </div>
+          ))}
+        </>
+      )}
+    </section>
+  );
+}
+
 export function PrdEditor({
   repositoryId,
   prd,
@@ -205,9 +336,9 @@ export function PrdEditor({
               aria-label="PRD markdown document"
               className="modal-input editor-textarea editor-prd-textarea"
               rows={14}
-              value={markdown}
+              value={textareaValue(markdown)}
               disabled={!canEdit || saving}
-              onChange={(e) => setMarkdown(e.target.value)}
+              onChange={(e) => setMarkdown(applyMarkdownEdit(markdown, e.target.value))}
             />
           ) : (
             <div className="editor-preview-box">
@@ -233,6 +364,13 @@ export function PrdEditor({
               {saving ? "Saving..." : `Save New Version (v${prd.revision + 1})`}
             </button>
           </div>
+
+          {prd.parse_warnings?.map((warning, index) => (
+            <div key={index} className="cockpit-card" role="status">{warning}</div>
+          ))}
+          {!dirty && markdown === prd.markdown && (
+            <PrdInspection key={storageKey} prd={prd} />
+          )}
 
           <section className="cockpit-section" aria-label="Unresolved PRD Decisions">
             <h3 className="inbox-section-title">

@@ -25,8 +25,8 @@ use crate::commands::bundle::{BundleArgs, handle_bundle};
 use crate::commands::git::{MergeCheckArgs, handle_merge_check};
 use crate::commands::import::{IMPORT_LONG_ABOUT, ImportArgs, handle_import};
 use crate::commands::prd::{
-    NextArgs, PlanArgs, PrdArgs, ReviewArgs, ScoreArgs, handle_next, handle_plan, handle_prd,
-    handle_review, handle_score,
+    NextArgs, PlanArgs, PrdAction, PrdArgs, ReviewArgs, ScoreArgs, handle_next, handle_plan,
+    handle_prd, handle_review, handle_score,
 };
 use crate::commands::tasks::{
     ApplyArgs, ClaimArgs, ConflictsArgs, GraphArgs, ListArgs, PacketArgs, PreflightArgs,
@@ -122,7 +122,7 @@ pub enum Commands {
     Init(InitArgs),
     /// Show project status summary and canonical managed PRD paths.
     Status,
-    /// Manage PRDs (`create`, `parse`, `assess`, `find-decisions`, `resolve-decision`, `show`, `list`, `review`, `approve-bulk`, `supersede`).
+    /// Manage PRDs (`template`, `create`, `parse`, `assess`, `find-decisions`, `resolve-decision`, `show`, `list`, `review`, `approve-bulk`, `supersede`).
     Prd(PrdArgs),
     /// Draft tasks from a managed PRD Markdown document with cycle-free dependency validation.
     Plan(PlanArgs),
@@ -373,6 +373,30 @@ pub fn dispatch(
         Commands::Install(args) => handle_install(args, global, now),
         Commands::Import(args) => handle_import(args, global),
         Commands::Serve(args) => handle_serve(args, global),
+        Commands::Prd(args) => {
+            let (text, data) = match args.action {
+                PrdAction::Template {
+                    profile,
+                    title,
+                    output,
+                    force,
+                } => {
+                    let profile = profile.map_err(|err| CliError::InvalidInput(err.to_string()))?;
+                    let output = output.map(|path| resolve_offline_path(global, &path));
+                    prd::handle_template(profile, &title, output.as_deref(), force)?
+                }
+                PrdAction::Assess { id, file, profile } => {
+                    let profile = profile.map_err(|err| CliError::InvalidInput(err.to_string()))?;
+                    let ws = resolve_workspace(global, None)?;
+                    prd::handle_assess(id, file, profile, global, &ws)?
+                }
+                PrdAction::Managed(action) => {
+                    let ws = resolve_workspace(global, None)?;
+                    handle_prd(action, global, &ws, now)?
+                }
+            };
+            Ok(CommandOutput::ok(text, data))
+        }
         Commands::Graph(args) => {
             let ws = resolve_workspace(global, None)?;
             handle_graph(args, global, &ws)
@@ -438,7 +462,6 @@ pub fn dispatch(
             let ws = resolve_workspace(global, None)?;
             let (text, data) = match other {
                 Commands::Status => handle_status(global, &ws)?,
-                Commands::Prd(args) => handle_prd(args, global, &ws, now)?,
                 Commands::Plan(args) => handle_plan(args, global, &ws, now)?,
                 Commands::Score(args) => handle_score(args, global, &ws)?,
                 Commands::Review(args) => handle_review(args, global, &ws, now)?,
@@ -465,6 +488,7 @@ pub fn dispatch(
                 Commands::MergeCheck(args) => handle_merge_check(args, global, &ws)?,
                 Commands::Proof(args) => handle_proof(args, global, &ws)?,
                 Commands::Init(_)
+                | Commands::Prd(_)
                 | Commands::Keygen(_)
                 | Commands::Hook(_)
                 | Commands::GateCheck(_)
