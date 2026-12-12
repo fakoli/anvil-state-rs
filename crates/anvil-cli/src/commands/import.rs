@@ -1,32 +1,49 @@
-//! Explicit one-way import inventory and read-only preview (`anvil-rs import --source`, `v0.4 R008`, `R009`, `T007`).
+//! Explicit one-way import inventory, read-only preview, and staged configuration
+//! transformation (`anvil-rs import --source`, `v0.4 R008`, `R009`, `T007`, `T017`).
 //!
 //! Safety & isolation invariants:
 //! - **Preview by default with zero writes:** Preview mode never creates directories, opens SQLite
 //!   connections (zero `-shm`/`-wal` side effects), modifies legacy sources, or mutates Rust targets.
-//! - **Application fail-closed in T007:** Passing `--apply` exits non-zero before touching the
-//!   filesystem until staged conversion (`T017`–`T020`) is enabled.
+//! - **Staged config apply (`T017`) with project apply gated until `T018`–`T020`:** Configuration
+//!   conversion (`--config-only --apply` or direct config file sources with `--apply`) validates
+//!   every selected config in memory, rejects ambiguity/secrets/conflicts before touching disk,
+//!   writes `0600` symlink-safe separate Rust files (`config.yaml`, `web-settings.yaml`,
+//!   `serve-catalog.json`), backs up replaced destinations on `--replace`, and is an idempotent
+//!   no-op when run twice on identical input.
 //! - **Explicit source scope only:** Only explicitly selected `--source` paths and registered entries
 //!   inside a selected home (`web/workspaces.json`, `web/config.json`, `serve-catalog.json`,
 //!   `workspaces/<entry>`) are inspected; unrelated directories are never scanned.
 //! - **Zero configuration content disclosure:** Configuration files (`config.yaml`, `web-settings.yaml`,
 //!   `web/config.json`, `serve-catalog.json`) are classified by pinned schema only; raw contents,
 //!   parsed values, and secrets are never printed or returned in JSON. Sensitive files (`keys/`,
-//!   `.env*`, `*.pem`) are recorded as excluded without reading them.
+//!   `.env*`, `*.pem`, account/auth state) are recorded as excluded without reading or copying them.
 //! - **Canonical linked-worktree deduplication:** Multiple checkouts or linked Git worktrees of the
 //!   same repository collapse into a single canonical project entry.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anvil_core::{
-    ConfigLayer, Event, MAX_CONFIG_BYTES, MAX_PRD_BYTES, StateLayout, contains_secret_literal,
-    parse_bounded_yaml_default, parse_prd, redact_json_value, redact_text, sha256_hex,
+    ConfigLayer, ConfigLoadOptions, Event, MAX_CONFIG_BYTES, MAX_PRD_BYTES, StateLayout,
+    YamlLimits, contains_secret_literal, load_config, parse_bounded_yaml_default, parse_prd,
+    redact_json_value, redact_text, sha256_hex,
 };
-use anvil_server::settings::StoredGlobalSettings;
+use anvil_mcp::serve_catalog::{
+    CatalogRemoteHostEntry, CatalogWorkspaceEntry, CatalogWorkspaceSource,
+    MAX_ALLOWED_HTTPS_ORIGINS, MAX_MERGED_WORKSPACES, MAX_REMOTE_HOSTS, SERVE_CATALOG_FILENAME,
+    SERVE_CATALOG_SCHEMA_V2, ServeCatalogFile, acquire_serve_catalog_lock, load_serve_catalog,
+    repository_id_for_root, save_serve_catalog, validate_https_origin, validate_remote_host_id,
+    validate_remote_host_url, validate_serve_catalog, validate_workspace_label,
+};
+use anvil_server::settings::{
+    StoredGlobalSettings, WEB_SETTINGS_FILENAME, ensure_no_symlink_target, load_global_settings,
+    save_global_settings,
+};
 use anvil_store::{
     ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, EVENTS_LOG_FILENAME, LEGACY_ANVIL_STATE_DIRNAME,
     MANAGED_PRDS_DIRNAME, SCHEMA_VERSION, SNAPSHOT_DB_FILENAME, SNAPSHOT_EVENTS_FILENAME,
@@ -40,6 +57,8 @@ use serde_json::{Value, json};
 
 use crate::commands::{CommandOutput, LayoutArg};
 use crate::workspace::{CliError, GlobalOpts, normalize_prd_input, resolve_cli_rust_home_dir};
+
+static CONFIG_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Pinned supported Python Anvil SQLite `PRAGMA user_version` (`anvil 0.6.38`).
 pub const PINNED_PYTHON_SCHEMA_VERSION: u32 = 28;
@@ -61,19 +80,19 @@ const MAX_DIAGNOSTICS: usize = 128;
 const MAX_DIAGNOSTIC_MSG_BYTES: usize = 512;
 
 /// Long help text documenting selection, mapping, apply, and replacement for `anvil-rs import --help`.
-pub const IMPORT_LONG_ABOUT: &str = "Explicit one-way importer from legacy `.anvil` homes, project-local `.anvil` states, native Rust snapshot backups, or standalone PRD Markdown files into isolated Rust `.anvil-rs` state.\n\n\
+pub const IMPORT_LONG_ABOUT: &str = "Explicit one-way importer from legacy `.anvil` homes, project-local `.anvil` states, native Rust snapshot backups, configuration files, or standalone PRD Markdown files into isolated Rust `.anvil-rs` state.\n\n\
 SELECTION:\n\
-  Pass one or more `--source <PATH>` targets (legacy home directory such as `~/.anvil` or `/host-anvil`, repository root, direct `.anvil` state directory, snapshot backup directory, or standalone `.md` PRD file). Use `--project <FILTER>` to narrow a home inventory to selected workspace keys, project IDs, or repository paths, and `--prd <ID>` to scope PRDs. Unrelated directories are never scanned.\n\n\
+  Pass one or more `--source <PATH>` targets (legacy home directory such as `~/.anvil` or `/host-anvil`, repository root, direct `.anvil` state directory, snapshot backup directory, configuration file such as `config.yaml`/`web-settings.yaml`/`web/config.json`/`serve-catalog.json`, or standalone `.md` PRD file). Use `--project <FILTER>` to narrow a home inventory to selected workspace keys, project IDs, or repository paths, `--prd <ID>` to scope PRDs, and `--config-only` to limit selection to configuration files. Unrelated directories are never scanned.\n\n\
 MAPPING:\n\
   Use `--map-path <FROM=TO>` to remap host repository path prefixes recorded in a legacy home (for example `/host/repos=/workspaces`) onto mounted paths, `--target-root <DIR>` for standalone PRDs or unmapped state directories, and `--layout <home|local>` to target `$ANVIL_RS_HOME/workspaces/<key>/.anvil-rs` or `<repo>/.anvil-rs`. Linked Git worktrees collapse into their canonical main repository project.\n\n\
 APPLY & REPLACEMENT:\n\
-  Preview is the default and writes zero files to source or destination paths. Pass `--apply` to activate staged conversion (disabled until staged conversion lands). Existing Rust destinations are refused by default; pass `--replace` to preview replacement impact or request recoverable backed-up replacement together with `--apply`.";
+  Preview is the default and writes zero files to source or destination paths. Pass `--apply` (with `--config-only` or direct configuration file sources) to stage, verify, and write separate Rust configuration files (`config.yaml`, `web-settings.yaml`, `serve-catalog.json`); project-state apply remains gated until staged state conversion lands. Existing Rust destinations are refused by default (identical conversions are an idempotent no-op); pass `--replace` to preview replacement impact or create a verified destination backup before replacing together with `--apply`.";
 
 /// Explicit one-way importer CLI arguments (`anvil-rs import --source ...`).
 #[derive(Debug, Args)]
 pub struct ImportArgs {
     /// Explicit source path(s) to inventory/preview: legacy home dir (e.g. `~/.anvil` or `/host-anvil`),
-    /// repository root, direct `.anvil` state dir, native snapshot backup dir, or standalone PRD `.md` file.
+    /// repository root, direct `.anvil` state dir, native snapshot backup dir, config file, or standalone PRD `.md` file.
     #[arg(long = "source", value_name = "PATH", required = true)]
     pub sources: Vec<PathBuf>,
 
@@ -93,7 +112,11 @@ pub struct ImportArgs {
     #[arg(long, value_enum, default_value_t = LayoutArg::Home)]
     pub layout: LayoutArg,
 
-    /// Explicitly apply staged import into isolated Rust state (preview is default; disabled until staged conversion lands).
+    /// Limit import preview/apply strictly to selected CLI and Web configuration files.
+    #[arg(long)]
+    pub config_only: bool,
+
+    /// Explicitly apply staged import into isolated Rust state (preview is default; enabled for configuration conversion, project state conversion follows in T018-T020).
     #[arg(long)]
     pub apply: bool,
 
@@ -133,6 +156,7 @@ enum SourceKind {
     ProjectRepo,
     StateDir,
     SnapshotBackup,
+    ConfigFile,
     StandalonePrd,
     Missing,
     Unsupported,
@@ -155,6 +179,7 @@ enum PinnedFormat {
 #[serde(rename_all = "snake_case")]
 enum MappingStatus {
     Mapped,
+    Unchanged,
     Conflict,
     ReplacePreview,
     Ambiguous,
@@ -317,11 +342,90 @@ struct LegacyWebWorkspaceEntry {
     project_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct RemappedReferenceEntry {
+    source_path: String,
+    field: String,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_path: Option<String>,
+    note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SecretReferenceEntry {
+    source_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination_path: Option<String>,
+    field: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    env_var: Option<String>,
+    resolved: bool,
+    action_required: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StagedConfigPayload {
+    CliYaml {
+        layer: Box<ConfigLayer>,
+        rendered_yaml: String,
+    },
+    WebSettingsYaml {
+        settings: Box<StoredGlobalSettings>,
+    },
+    ServeCatalogJson {
+        catalog: Box<ServeCatalogFile>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct StagedConfigTarget {
+    source_paths: Vec<String>,
+    source_sha256s: Vec<String>,
+    scope: &'static str,
+    classification: ConfigClassification,
+    dest_path: PathBuf,
+    payload: StagedConfigPayload,
+    target_exists: bool,
+    no_op: bool,
+    conflicting_sources: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AppliedConfigOutcome {
+    destination_path: String,
+    classification: ConfigClassification,
+    source_paths: Vec<String>,
+    source_sha256s: Vec<String>,
+    outcome: &'static str,
+    wrote: bool,
+    no_op: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_sha256: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyWebRemoteHost {
+    id: String,
+    label: String,
+    base_url: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct LegacyWebConfigDoc {
     schema_id: String,
     #[serde(default)]
     repositories: Vec<LegacyWebWorkspaceEntry>,
+    #[serde(default)]
+    allowed_https_origins: Vec<String>,
+    #[serde(default)]
+    remote_hosts: Vec<LegacyWebRemoteHost>,
+    #[serde(default)]
+    port: Option<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -329,6 +433,12 @@ struct LegacyServeCatalogDoc {
     schema_version: u32,
     #[serde(default)]
     repositories: Vec<LegacyServeCatalogEntry>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    allowed_https_origins: Vec<String>,
+    #[serde(default)]
+    remote_hosts: Vec<CatalogRemoteHostEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -340,6 +450,10 @@ struct LegacyServeCatalogEntry {
     repo_root: String,
     #[serde(default)]
     state_dir: Option<String>,
+    #[serde(default)]
+    source: CatalogWorkspaceSource,
+    #[serde(default)]
+    opened_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -356,12 +470,18 @@ struct PreviewCollector {
     prd_filter: Option<String>,
     project_filters: Vec<String>,
     map_rules: Vec<PathMappingRule>,
+    config_only: bool,
     replace_requested: bool,
     sources: Vec<SourceInspectionEntry>,
     /// Keyed by canonical grouping identity (`repo:<canon>` or `unmapped:<path>`).
     projects: BTreeMap<String, ProjectMappingEntry>,
     standalone_prds: Vec<StandalonePrdMappingEntry>,
     configs: Vec<ConfigInventoryEntry>,
+    staged_configs: BTreeMap<PathBuf, StagedConfigTarget>,
+    remapped_references: Vec<RemappedReferenceEntry>,
+    secret_references: Vec<SecretReferenceEntry>,
+    config_blocking_errors: Vec<String>,
+    direct_sensitive_selected: bool,
     excluded_sensitive: Vec<ExcludedSensitiveEntry>,
     unsupported_items: Vec<UnsupportedOrMissingItem>,
     missing_items: Vec<UnsupportedOrMissingItem>,
@@ -487,15 +607,9 @@ impl PreviewCollector {
     }
 }
 
-/// Dispatch `anvil-rs import --source ...` (read-only preview by default; `--apply` disabled in T007).
+/// Dispatch `anvil-rs import --source ...` (read-only preview by default; staged config
+/// conversion enabled for `--apply` in `T017`, project state apply follows in `T018`–`T020`).
 pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOutput, CliError> {
-    // 1. Validate `--apply` fail-closed immediately before inspecting or touching any path.
-    if args.apply {
-        return Err(CliError::InvalidInput(
-            "import `--apply` is currently disabled until staged conversion (T017-T020) is available; re-run without `--apply` for read-only inventory and preview".to_owned(),
-        ));
-    }
-
     let process_cwd = std::env::current_dir()?;
     let working_dir = match global.cwd {
         Some(ref p) => {
@@ -596,11 +710,17 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
         prd_filter,
         project_filters: args.projects,
         map_rules,
+        config_only: args.config_only,
         replace_requested: args.replace,
         sources: Vec::new(),
         projects: BTreeMap::new(),
         standalone_prds: Vec::new(),
         configs: Vec::new(),
+        staged_configs: BTreeMap::new(),
+        remapped_references: Vec::new(),
+        secret_references: Vec::new(),
+        config_blocking_errors: Vec::new(),
+        direct_sensitive_selected: false,
         excluded_sensitive: Vec::new(),
         unsupported_items: Vec::new(),
         missing_items: Vec::new(),
@@ -637,13 +757,21 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
         );
     }
 
+    // If `--apply` was requested, apply staged configuration conversion when eligible;
+    // fail closed before creating/mutating any file if project-state apply is requested
+    // (pending T018-T020) or if any selected config has ambiguity, conflict, secret literal,
+    // or unsupported/malformed schema.
+    if args.apply {
+        return apply_staged_config_conversion(collector);
+    }
+
     let projects_vec: Vec<ProjectMappingEntry> = collector.projects.into_values().collect();
     let mapped_projects = projects_vec
         .iter()
         .filter(|p| {
             matches!(
                 p.status,
-                MappingStatus::Mapped | MappingStatus::ReplacePreview
+                MappingStatus::Mapped | MappingStatus::ReplacePreview | MappingStatus::Unchanged
             )
         })
         .count();
@@ -654,7 +782,7 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
         .filter(|p| {
             matches!(
                 p.status,
-                MappingStatus::Mapped | MappingStatus::ReplacePreview
+                MappingStatus::Mapped | MappingStatus::ReplacePreview | MappingStatus::Unchanged
             )
         })
         .count();
@@ -682,6 +810,11 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
         .iter()
         .filter(|d| d.severity == DiagnosticSeverity::Error)
         .count();
+    let unresolved_secret_setup: Vec<&SecretReferenceEntry> = collector
+        .secret_references
+        .iter()
+        .filter(|r| !r.resolved)
+        .collect();
 
     let summary = json!({
         "total_sources": collector.sources.len(),
@@ -693,6 +826,8 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
         "mapped_standalone_prds": standalone_mapped,
         "conflict_standalone_prds": standalone_conflicts,
         "config_items": collector.configs.len(),
+        "remapped_references_count": collector.remapped_references.len(),
+        "unresolved_secret_setup_count": unresolved_secret_setup.len(),
         "excluded_sensitive_count": collector.excluded_sensitive.len(),
         "unsupported_count": unsupported_count,
         "ambiguous_count": ambiguous_count,
@@ -704,6 +839,7 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
     let data = redact_json_value(&json!({
         "mode": "preview",
         "apply_enabled": false,
+        "config_apply_enabled": true,
         "replace_requested": collector.replace_requested,
         "wrote_any_files": false,
         "layout": collector.layout,
@@ -713,12 +849,20 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
             "python_anvil_v28",
             "rust_v2_state",
             "rust_snapshot_backup_v1",
-            "standalone_prd_markdown_v1"
+            "standalone_prd_markdown_v1",
+            "rust_cli_config_yaml",
+            "rust_web_settings_yaml",
+            "legacy_web_config_json_v1",
+            "rust_serve_catalog_v1",
+            "rust_serve_catalog_v2"
         ],
         "sources": collector.sources,
         "projects": projects_vec,
         "standalone_prds": collector.standalone_prds,
         "configs": collector.configs,
+        "remapped_references": collector.remapped_references,
+        "secret_references": collector.secret_references,
+        "unresolved_secret_setup": unresolved_secret_setup,
         "excluded_sensitive": collector.excluded_sensitive,
         "unsupported_items": collector.unsupported_items,
         "missing_items": collector.missing_items,
@@ -727,7 +871,7 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
     }));
 
     let text = format!(
-        "Import preview (read-only, wrote 0 files, --apply disabled): {} source(s), {} project(s) ({} mapped, {} conflict(s), {} deduplicated worktree(s)), {} standalone PRD(s), {} config item(s), {} unsupported, {} ambiguous, {} missing, {} blocking diagnostic(s)",
+        "Import preview (read-only, wrote 0 files): {} source(s), {} project(s) ({} mapped, {} conflict(s), {} deduplicated worktree(s)), {} standalone PRD(s), {} config item(s), {} unsupported, {} ambiguous, {} missing, {} blocking diagnostic(s)",
         collector.sources.len(),
         projects_vec.len(),
         mapped_projects,
@@ -926,11 +1070,12 @@ fn inspect_file_source(collector: &mut PreviewCollector, file_path: &Path, worki
         .unwrap_or_default();
 
     if is_sensitive_filename(file_name) {
+        collector.direct_sensitive_selected = true;
         collector.sources.push(SourceInspectionEntry {
             source_path: source_str,
             source_kind: SourceKind::Unsupported,
             status: "excluded",
-            detail: Some("sensitive credential/key file excluded".to_owned()),
+            detail: Some("sensitive credential/key/account file excluded".to_owned()),
         });
         collector.excluded_sensitive.push(ExcludedSensitiveEntry {
             source_path: redact_text(&file_path.display().to_string()),
@@ -949,6 +1094,40 @@ fn inspect_file_source(collector: &mut PreviewCollector, file_path: &Path, worki
         return;
     }
 
+    let is_config_ext = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("yaml")
+                || ext.eq_ignore_ascii_case("yml")
+                || ext.eq_ignore_ascii_case("json")
+        });
+
+    if is_config_ext {
+        collector.sources.push(SourceInspectionEntry {
+            source_path: source_str,
+            source_kind: SourceKind::ConfigFile,
+            status: "inspected",
+            detail: Some("explicit configuration file (contents withheld)".to_owned()),
+        });
+        let (scope, project_repo) =
+            if collector.direct_state_dir.is_some() || collector.target_root.is_some() {
+                let repo = collector.target_root.as_deref().and_then(|r| {
+                    match resolve_candidate_repo_identity(r) {
+                        CandidateRepoIdentity::Resolved { canonical_repo, .. } => {
+                            Some(canonical_repo)
+                        }
+                        CandidateRepoIdentity::SymlinkRejected(_) => None,
+                    }
+                });
+                ("project", repo)
+            } else {
+                ("home", None)
+            };
+        classify_config_file(collector, file_path, scope, project_repo.as_deref());
+        return;
+    }
+
     let is_markdown = file_path
         .extension()
         .and_then(|e| e.to_str())
@@ -959,13 +1138,16 @@ fn inspect_file_source(collector: &mut PreviewCollector, file_path: &Path, worki
             source_path: source_str,
             source_kind: SourceKind::Unsupported,
             status: "unsupported",
-            detail: Some("unsupported file format (expected standalone `.md` PRD)".to_owned()),
+            detail: Some(
+                "unsupported file format (expected config `.yaml`/`.json` or standalone `.md` PRD)"
+                    .to_owned(),
+            ),
         });
         collector.push_unsupported(
             file_path,
             "unsupported_source_format",
             format!(
-                "unsupported file source {} (only standalone `.md` PRD files are supported as file sources)",
+                "unsupported file source {} (only pinned `.yaml`/`.json` config files or standalone `.md` PRDs are supported as file sources)",
                 file_path.display()
             ),
         );
@@ -1125,8 +1307,12 @@ fn inspect_home_source(collector: &mut PreviewCollector, home_dir: &Path) {
     // 1. Record excluded sensitive entries under the selected home without reading them.
     record_sensitive_entries_in_dir(collector, home_dir);
 
-    // 2. Inventory home-level config candidates (classification only, NEVER display contents!).
+    // 2. Inventory home-level config candidates (classification + staged transform; NEVER display contents!).
     inspect_home_config_candidates(collector, home_dir);
+
+    if collector.config_only {
+        return;
+    }
 
     // 3. Collect registered workspace records from pinned registry files only.
     let mut registered: Vec<HomeRegistryRecord> = Vec::new();
@@ -1508,6 +1694,10 @@ fn inspect_project_repo_source(collector: &mut PreviewCollector, repo_path: &Pat
     if let Some(ref st) = source_state_dir {
         record_sensitive_entries_in_dir(collector, st);
         inspect_project_config_candidate(collector, st, &canonical_repo);
+    }
+
+    if collector.config_only {
+        return;
     }
 
     if source_state_dir.is_none() {
@@ -2583,7 +2773,7 @@ fn inspect_project_config_candidate(
     }
 }
 
-/// Classify a configuration file by pinned schema ONLY.
+/// Classify a configuration file by pinned schema AND stage its verified Rust transformation.
 ///
 /// SECURITY INVARIANT: Never displays, echoes, or embeds file contents, key values, or secrets
 /// in any output field or diagnostic string.
@@ -2603,7 +2793,7 @@ fn classify_config_file(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-    let max_bytes = if file_name == "serve-catalog.json" {
+    let max_bytes = if file_name == SERVE_CATALOG_FILENAME {
         MAX_SERVE_CATALOG_BYTES
     } else if is_json {
         MAX_WEB_JSON_BYTES
@@ -2625,10 +2815,12 @@ fn classify_config_file(
                 status: MappingStatus::Unsupported,
                 note: Some(bound_redacted(&msg)),
             });
+            collector.config_blocking_errors.push(bound_redacted(&msg));
             collector.push_unsupported(path, "config_unreadable", &msg);
             return;
         }
     };
+    let source_sha256 = sha256_hex(&raw_bytes);
 
     let Ok(raw_text) = std::str::from_utf8(&raw_bytes) else {
         let msg = format!("configuration file is not valid UTF-8: {}", path.display());
@@ -2643,11 +2835,12 @@ fn classify_config_file(
             status: MappingStatus::Unsupported,
             note: Some("non-UTF-8 configuration file".to_owned()),
         });
+        collector.config_blocking_errors.push(bound_redacted(&msg));
         collector.push_unsupported(path, "malformed_config", &msg);
         return;
     };
 
-    let has_secret_indicator = contains_secret_literal(raw_text);
+    let raw_secret_indicator = contains_secret_literal(raw_text);
 
     if is_json {
         let parsed_val: Value = match serde_json::from_str(raw_text) {
@@ -2660,35 +2853,45 @@ fn classify_config_file(
                     classification: ConfigClassification::MalformedConfig,
                     target_path: None,
                     target_exists: false,
-                    contains_secret_indicator: has_secret_indicator,
+                    contains_secret_indicator: raw_secret_indicator,
                     contents_displayed: false,
                     status: MappingStatus::Unsupported,
                     note: Some("malformed JSON (contents withheld)".to_owned()),
                 });
+                collector.config_blocking_errors.push(bound_redacted(&msg));
                 collector.push_unsupported(path, "malformed_config", &msg);
                 return;
             }
         };
+        let has_secret_indicator = value_contains_secret_literal(&parsed_val);
 
-        let (classification, target_path, status, note) =
+        let (classification, target_path, staged_payload, note) =
             if parsed_val.get("schema_id").and_then(Value::as_str)
                 == Some(PINNED_WEB_CONFIG_SCHEMA_ID)
             {
                 let tgt = collector
                     .rust_home
                     .as_ref()
-                    .map(|rh| rh.join("serve-catalog.json"));
-                let exists = tgt
-                    .as_ref()
-                    .is_some_and(|p| fs::symlink_metadata(p).is_ok());
-                let st = config_mapping_status(exists, collector.replace_requested);
+                    .map(|rh| rh.join(SERVE_CATALOG_FILENAME));
+                let payload = if has_secret_indicator {
+                    Err(
+                        "configuration contains a disallowed secret literal (contents withheld)"
+                            .to_owned(),
+                    )
+                } else {
+                    transform_legacy_web_config_json(collector, path, raw_text).map(|cat| {
+                        StagedConfigPayload::ServeCatalogJson {
+                            catalog: Box::new(cat),
+                        }
+                    })
+                };
                 (
                     ConfigClassification::LegacyWebConfigJsonV1,
                     tgt,
-                    st,
+                    Some(payload),
                     Some("pinned legacy web config v1 (contents withheld)".to_owned()),
                 )
-            } else if file_name == "serve-catalog.json"
+            } else if file_name == SERVE_CATALOG_FILENAME
                 && matches!(
                     parsed_val.get("schema_version").and_then(Value::as_u64),
                     Some(1 | 2)
@@ -2702,15 +2905,23 @@ fn classify_config_file(
                 let tgt = collector
                     .rust_home
                     .as_ref()
-                    .map(|rh| rh.join("serve-catalog.json"));
-                let exists = tgt
-                    .as_ref()
-                    .is_some_and(|p| fs::symlink_metadata(p).is_ok());
-                let st = config_mapping_status(exists, collector.replace_requested);
+                    .map(|rh| rh.join(SERVE_CATALOG_FILENAME));
+                let payload = if has_secret_indicator {
+                    Err(
+                        "configuration contains a disallowed secret literal (contents withheld)"
+                            .to_owned(),
+                    )
+                } else {
+                    transform_serve_catalog_json(collector, path, raw_text).map(|cat| {
+                        StagedConfigPayload::ServeCatalogJson {
+                            catalog: Box::new(cat),
+                        }
+                    })
+                };
                 (
                     cls,
                     tgt,
-                    st,
+                    Some(payload),
                     Some("pinned Rust serve catalog (contents withheld)".to_owned()),
                 )
             } else {
@@ -2718,18 +2929,29 @@ fn classify_config_file(
                     "unsupported JSON configuration schema in {} (contents withheld)",
                     path.display()
                 );
+                collector.config_blocking_errors.push(bound_redacted(&msg));
                 collector.push_unsupported(path, "unsupported_config_format", &msg);
                 (
                     ConfigClassification::UnsupportedConfigFormat,
                     None,
-                    MappingStatus::Unsupported,
+                    None,
                     Some("unsupported JSON config schema (contents withheld)".to_owned()),
                 )
             };
 
-        let target_exists = target_path
-            .as_ref()
-            .is_some_and(|p| fs::symlink_metadata(p).is_ok());
+        let (status, target_exists, final_note) = finalize_config_staging(
+            collector,
+            path,
+            &src_str,
+            &source_sha256,
+            scope,
+            classification,
+            target_path.as_deref(),
+            staged_payload,
+            has_secret_indicator,
+            note,
+        );
+
         collector.configs.push(ConfigInventoryEntry {
             source_path: src_str,
             scope,
@@ -2739,7 +2961,7 @@ fn classify_config_file(
             contains_secret_indicator: has_secret_indicator,
             contents_displayed: false,
             status,
-            note,
+            note: final_note,
         });
         return;
     }
@@ -2758,19 +2980,23 @@ fn classify_config_file(
                 classification: ConfigClassification::MalformedConfig,
                 target_path: None,
                 target_exists: false,
-                contains_secret_indicator: has_secret_indicator,
+                contains_secret_indicator: raw_secret_indicator,
                 contents_displayed: false,
                 status: MappingStatus::Unsupported,
                 note: Some("malformed YAML (contents withheld)".to_owned()),
             });
+            collector.config_blocking_errors.push(bound_redacted(&msg));
             collector.push_unsupported(path, "malformed_config", &msg);
             return;
         }
     };
+    let has_secret_indicator = map_contains_secret_literal(&raw_map);
 
-    let cli_ok = parse_bounded_yaml_default::<ConfigLayer>(raw_text).is_ok();
-    let web_ok = parse_bounded_yaml_default::<StoredGlobalSettings>(raw_text).is_ok();
-    let is_web_filename = file_name == "web-settings.yaml";
+    let cli_parsed = parse_bounded_yaml_default::<ConfigLayer>(raw_text);
+    let web_parsed = parse_bounded_yaml_default::<StoredGlobalSettings>(raw_text);
+    let cli_ok = cli_parsed.is_ok();
+    let web_ok = web_parsed.is_ok();
+    let is_web_filename = file_name == WEB_SETTINGS_FILENAME;
 
     let classification = if raw_map.is_empty() {
         if is_web_filename {
@@ -2830,20 +3056,75 @@ fn classify_config_file(
         ConfigClassification::RustWebSettingsYaml => collector
             .rust_home
             .as_ref()
-            .map(|rh| rh.join("web-settings.yaml")),
+            .map(|rh| rh.join(WEB_SETTINGS_FILENAME)),
         _ => None,
     };
 
-    let target_exists = target_path
-        .as_ref()
-        .is_some_and(|p| fs::symlink_metadata(p).is_ok());
+    if has_secret_indicator {
+        let msg = format!(
+            "configuration file {} contains a disallowed secret literal; secret values are withheld and refused for conversion",
+            path.display()
+        );
+        collector.config_blocking_errors.push(bound_redacted(&msg));
+        collector.push_diagnostic(
+            DiagnosticSeverity::Error,
+            "config_secret_rejected",
+            Some(path),
+            target_path.as_deref(),
+            &msg,
+        );
+    }
 
-    let (status, note) = match classification {
-        ConfigClassification::RustCliConfigYaml | ConfigClassification::RustWebSettingsYaml => {
-            let st = config_mapping_status(target_exists, collector.replace_requested);
-            (
-                st,
-                Some("pinned YAML schema (contents withheld)".to_owned()),
+    let (status, target_exists, note) = match classification {
+        ConfigClassification::RustCliConfigYaml => {
+            let staged_payload = if has_secret_indicator {
+                Err("secret literal forbidden in configuration (contents withheld)".to_owned())
+            } else {
+                match cli_parsed {
+                    Ok(layer) => {
+                        transform_cli_config_layer(collector, path, target_path.as_deref(), layer)
+                    }
+                    Err(_) => Err("failed to parse pinned CLI config schema".to_owned()),
+                }
+            };
+            finalize_config_staging(
+                collector,
+                path,
+                &src_str,
+                &source_sha256,
+                scope,
+                classification,
+                target_path.as_deref(),
+                Some(staged_payload),
+                has_secret_indicator,
+                Some("pinned CLI YAML schema (contents withheld)".to_owned()),
+            )
+        }
+        ConfigClassification::RustWebSettingsYaml => {
+            let staged_payload = if has_secret_indicator {
+                Err("secret literal forbidden in configuration (contents withheld)".to_owned())
+            } else {
+                match web_parsed {
+                    Ok(settings) => transform_web_settings_yaml(
+                        collector,
+                        path,
+                        target_path.as_deref(),
+                        settings,
+                    ),
+                    Err(_) => Err("failed to parse pinned Web settings schema".to_owned()),
+                }
+            };
+            finalize_config_staging(
+                collector,
+                path,
+                &src_str,
+                &source_sha256,
+                scope,
+                classification,
+                target_path.as_deref(),
+                Some(staged_payload),
+                has_secret_indicator,
+                Some("pinned Web settings YAML schema (contents withheld)".to_owned()),
             )
         }
         ConfigClassification::AmbiguousConfigYaml => {
@@ -2851,9 +3132,11 @@ fn classify_config_file(
                 "ambiguous YAML config schema in {} (matches both CLI and Web schemas; contents withheld)",
                 path.display()
             );
+            collector.config_blocking_errors.push(bound_redacted(&msg));
             collector.push_ambiguous(path, "ambiguous_config_schema", &msg);
             (
                 MappingStatus::Ambiguous,
+                false,
                 Some("ambiguous CLI/Web YAML schema (contents withheld)".to_owned()),
             )
         }
@@ -2862,9 +3145,11 @@ fn classify_config_file(
                 "ambiguous mixed CLI + Web settings keys in {} (contents withheld)",
                 path.display()
             );
+            collector.config_blocking_errors.push(bound_redacted(&msg));
             collector.push_ambiguous(path, "ambiguous_mixed_config", &msg);
             (
                 MappingStatus::Ambiguous,
+                false,
                 Some("mixed CLI and Web keys (contents withheld)".to_owned()),
             )
         }
@@ -2873,26 +3158,15 @@ fn classify_config_file(
                 "unsupported YAML configuration schema in {} (contents withheld)",
                 path.display()
             );
+            collector.config_blocking_errors.push(bound_redacted(&msg));
             collector.push_unsupported(path, "unsupported_config_format", &msg);
             (
                 MappingStatus::Unsupported,
+                false,
                 Some("unsupported YAML schema (contents withheld)".to_owned()),
             )
         }
     };
-
-    if has_secret_indicator {
-        collector.push_diagnostic(
-            DiagnosticSeverity::Warning,
-            "config_secret_indicator_detected",
-            Some(path),
-            target_path.as_deref(),
-            format!(
-                "configuration file {} contains a secret-like literal; secret values are withheld and will not be copied",
-                path.display()
-            ),
-        );
-    }
 
     collector.configs.push(ConfigInventoryEntry {
         source_path: src_str,
@@ -2905,6 +3179,1226 @@ fn classify_config_file(
         status,
         note,
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_config_staging(
+    collector: &mut PreviewCollector,
+    src_path: &Path,
+    src_str: &str,
+    source_sha256: &str,
+    scope: &'static str,
+    classification: ConfigClassification,
+    target_path: Option<&Path>,
+    staged_payload: Option<Result<StagedConfigPayload, String>>,
+    has_secret_indicator: bool,
+    default_note: Option<String>,
+) -> (MappingStatus, bool, Option<String>) {
+    let Some(payload_res) = staged_payload else {
+        return (MappingStatus::Unsupported, false, default_note);
+    };
+    let payload = match payload_res {
+        Ok(p) => p,
+        Err(msg) => {
+            if !has_secret_indicator {
+                collector.config_blocking_errors.push(bound_redacted(&msg));
+                collector.push_diagnostic(
+                    DiagnosticSeverity::Error,
+                    "config_transform_failed",
+                    Some(src_path),
+                    target_path,
+                    &msg,
+                );
+            }
+            return (MappingStatus::Blocked, false, Some(bound_redacted(&msg)));
+        }
+    };
+
+    let Some(dest_path) = target_path else {
+        let msg = format!(
+            "cannot resolve destination path for configuration {}",
+            src_path.display()
+        );
+        collector.config_blocking_errors.push(bound_redacted(&msg));
+        collector.push_diagnostic(
+            DiagnosticSeverity::Error,
+            "target_resolution_failed",
+            Some(src_path),
+            None,
+            &msg,
+        );
+        return (MappingStatus::Blocked, false, Some(bound_redacted(&msg)));
+    };
+
+    // Validate destination path safety (zero symlinks, zero legacy `.anvil` destination, zero overlap).
+    if let Err(err) = ensure_no_symlink_target(dest_path) {
+        let msg = format!(
+            "refusing unsafe configuration target {}: {}",
+            dest_path.display(),
+            err.message
+        );
+        collector.config_blocking_errors.push(bound_redacted(&msg));
+        collector.push_diagnostic(
+            DiagnosticSeverity::Error,
+            "unsafe_target_path",
+            Some(src_path),
+            Some(dest_path),
+            &msg,
+        );
+        return (MappingStatus::Blocked, true, Some(bound_redacted(&msg)));
+    }
+    if path_has_legacy_dot_anvil_component(dest_path) {
+        let msg = format!(
+            "refusing legacy `.anvil` destination for configuration: {}",
+            dest_path.display()
+        );
+        collector.config_blocking_errors.push(bound_redacted(&msg));
+        collector.push_diagnostic(
+            DiagnosticSeverity::Error,
+            "unsafe_target_path",
+            Some(src_path),
+            Some(dest_path),
+            &msg,
+        );
+        return (MappingStatus::Blocked, false, Some(bound_redacted(&msg)));
+    }
+    if paths_overlap(src_path, dest_path) {
+        let msg = format!(
+            "configuration source {} overlaps destination {}",
+            src_path.display(),
+            dest_path.display()
+        );
+        collector.config_blocking_errors.push(bound_redacted(&msg));
+        collector.push_diagnostic(
+            DiagnosticSeverity::Error,
+            "source_target_overlap",
+            Some(src_path),
+            Some(dest_path),
+            &msg,
+        );
+        return (MappingStatus::Blocked, true, Some(bound_redacted(&msg)));
+    }
+
+    // Check if another source already staged a DIFFERENT payload for this exact destination.
+    if let Some(existing_staged) = collector.staged_configs.get_mut(dest_path) {
+        if !existing_staged.source_paths.iter().any(|s| s == src_str) {
+            existing_staged.source_paths.push(src_str.to_owned());
+            existing_staged
+                .source_sha256s
+                .push(source_sha256.to_owned());
+        }
+        let existing_target_exists = existing_staged.target_exists;
+        let existing_no_op = existing_staged.no_op;
+        if existing_staged.payload != payload {
+            existing_staged.conflicting_sources = true;
+            let msg = format!(
+                "conflicting configuration sources map to the same destination {} with different values (contents withheld)",
+                dest_path.display()
+            );
+            collector.config_blocking_errors.push(bound_redacted(&msg));
+            collector.push_diagnostic(
+                DiagnosticSeverity::Error,
+                "conflicting_config_sources",
+                Some(src_path),
+                Some(dest_path),
+                &msg,
+            );
+            return (
+                MappingStatus::Conflict,
+                existing_target_exists,
+                Some(
+                    "conflicting values across selected configuration sources (contents withheld)"
+                        .to_owned(),
+                ),
+            );
+        }
+        let st = if existing_no_op {
+            MappingStatus::Unchanged
+        } else {
+            config_mapping_status(existing_target_exists, collector.replace_requested)
+        };
+        return (st, existing_target_exists, default_note);
+    }
+
+    // Inspect existing destination file for idempotent no-op vs conflict.
+    let (target_exists, no_op) = match fs::symlink_metadata(dest_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, false),
+        Err(err) => {
+            let msg = format!(
+                "unable to inspect configuration target {}: {err}",
+                dest_path.display()
+            );
+            collector.config_blocking_errors.push(bound_redacted(&msg));
+            collector.push_diagnostic(
+                DiagnosticSeverity::Error,
+                "unsafe_target_path",
+                Some(src_path),
+                Some(dest_path),
+                &msg,
+            );
+            return (MappingStatus::Blocked, false, Some(bound_redacted(&msg)));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                let msg = format!(
+                    "refusing symlink or non-regular configuration destination: {}",
+                    dest_path.display()
+                );
+                collector.config_blocking_errors.push(bound_redacted(&msg));
+                collector.push_diagnostic(
+                    DiagnosticSeverity::Error,
+                    "unsafe_target_path",
+                    Some(src_path),
+                    Some(dest_path),
+                    &msg,
+                );
+                return (MappingStatus::Blocked, true, Some(bound_redacted(&msg)));
+            }
+            let identical = payload_matches_existing(dest_path, &payload);
+            (true, identical)
+        }
+    };
+
+    let status = if no_op {
+        MappingStatus::Unchanged
+    } else {
+        config_mapping_status(target_exists, collector.replace_requested)
+    };
+
+    collector.staged_configs.insert(
+        dest_path.to_path_buf(),
+        StagedConfigTarget {
+            source_paths: vec![src_str.to_owned()],
+            source_sha256s: vec![source_sha256.to_owned()],
+            scope,
+            classification,
+            dest_path: dest_path.to_path_buf(),
+            payload,
+            target_exists,
+            no_op,
+            conflicting_sources: false,
+        },
+    );
+
+    let note = if no_op {
+        Some(
+            "destination already matches converted configuration (no-op; contents withheld)"
+                .to_owned(),
+        )
+    } else {
+        default_note
+    };
+    (status, target_exists, note)
+}
+
+fn transform_cli_config_layer(
+    collector: &mut PreviewCollector,
+    src_path: &Path,
+    dest_path: Option<&Path>,
+    mut layer: ConfigLayer,
+) -> Result<StagedConfigPayload, String> {
+    let src_str = redact_text(&src_path.display().to_string());
+    let dest_str = dest_path.map(|p| redact_text(&p.display().to_string()));
+
+    // Validate `llm_base_url` carries no userinfo or secret literals.
+    if let Some(ref base_url) = layer.llm_base_url {
+        validate_url_no_userinfo_or_secret(base_url, "llm_base_url")?;
+    }
+
+    // Validate & record `api_key_env` (preserve env-var name; never read or display value!).
+    if let Some(ref env_name) = layer.api_key_env {
+        validate_env_var_name(env_name, "api_key_env")?;
+        let resolved = std::env::var_os(env_name).is_some_and(|v| !v.is_empty());
+        collector.secret_references.push(SecretReferenceEntry {
+            source_path: src_str.clone(),
+            destination_path: dest_str.clone(),
+            field: "api_key_env".to_owned(),
+            env_var: Some(env_name.clone()),
+            resolved,
+            action_required: if resolved {
+                format!("environment variable `{env_name}` is configured in the current environment")
+            } else {
+                format!(
+                    "set environment variable `{env_name}` (or supply via container secret/env injection) before enabling remote API access"
+                )
+            },
+        });
+    }
+
+    // Remap or strip declared path references without ever copying keys/credentials/secrets!
+    remap_or_strip_cli_secret_path(
+        collector,
+        &src_str,
+        dest_str.as_deref(),
+        "keys_dir",
+        &mut layer.keys_dir,
+        "provision Ed25519 signing keys explicitly via `anvil-rs keygen`; legacy signing keys are never copied",
+    )?;
+    remap_or_strip_cli_secret_path(
+        collector,
+        &src_str,
+        dest_str.as_deref(),
+        "trust_list_path",
+        &mut layer.trust_list_path,
+        "provision a Rust-scoped Ed25519 trust list explicitly before offline proof verification",
+    )?;
+    remap_or_strip_cli_secret_path(
+        collector,
+        &src_str,
+        dest_str.as_deref(),
+        "credentials_path",
+        &mut layer.credentials_path,
+        "provision operator credentials explicitly in protected storage; legacy credential files are never copied",
+    )?;
+    remap_or_strip_cli_secret_path(
+        collector,
+        &src_str,
+        dest_str.as_deref(),
+        "secrets_dir",
+        &mut layer.secrets_dir,
+        "provision secrets directory explicitly in protected storage; legacy secrets are never copied",
+    )?;
+    remap_or_strip_cli_secret_path(
+        collector,
+        &src_str,
+        dest_str.as_deref(),
+        "api_key_file",
+        &mut layer.api_key_file,
+        "provision API key file explicitly (`0600`) in protected storage; legacy key files are never copied",
+    )?;
+
+    let rendered_yaml = render_config_layer_yaml(&layer)?;
+    if rendered_yaml.len() > MAX_CONFIG_BYTES {
+        return Err("converted CLI config exceeds 128 KiB limit".to_owned());
+    }
+    // Round-trip verify through the bounded YAML parser before staging!
+    let verified: ConfigLayer = parse_bounded_yaml_default(&rendered_yaml)
+        .map_err(|_| "converted CLI YAML failed round-trip verification".to_owned())?;
+    if verified != layer {
+        return Err("converted CLI YAML did not round-trip identically".to_owned());
+    }
+
+    Ok(StagedConfigPayload::CliYaml {
+        layer: Box::new(layer),
+        rendered_yaml,
+    })
+}
+
+fn remap_or_strip_cli_secret_path(
+    collector: &mut PreviewCollector,
+    src_str: &str,
+    dest_str: Option<&str>,
+    field: &'static str,
+    slot: &mut Option<PathBuf>,
+    setup_action: &str,
+) -> Result<(), String> {
+    let Some(orig_path) = slot.clone() else {
+        return Ok(());
+    };
+    validate_cli_path_syntax(&orig_path, field).map_err(|e| e.to_string())?;
+
+    let (mapped_path, was_remapped) = collector.apply_path_mapping(&orig_path);
+    if path_has_legacy_dot_anvil_component(&mapped_path) {
+        // Never carry a legacy `.anvil` key/credential path into `.anvil-rs`!
+        *slot = None;
+        collector.remapped_references.push(RemappedReferenceEntry {
+            source_path: src_str.to_owned(),
+            field: field.to_owned(),
+            status: "stripped_legacy_reference",
+            target_path: None,
+            note: format!(
+                "omitted legacy `.anvil` `{field}` reference instead of copying or pointing at legacy state"
+            ),
+        });
+        collector.secret_references.push(SecretReferenceEntry {
+            source_path: src_str.to_owned(),
+            destination_path: dest_str.map(ToOwned::to_owned),
+            field: field.to_owned(),
+            env_var: None,
+            resolved: false,
+            action_required: setup_action.to_owned(),
+        });
+        return Ok(());
+    }
+
+    if was_remapped {
+        *slot = Some(mapped_path.clone());
+        collector.remapped_references.push(RemappedReferenceEntry {
+            source_path: src_str.to_owned(),
+            field: field.to_owned(),
+            status: "remapped_via_map_path",
+            target_path: Some(redact_text(&mapped_path.display().to_string())),
+            note: format!("remapped `{field}` via `--map-path` without copying secret files"),
+        });
+    } else {
+        collector.remapped_references.push(RemappedReferenceEntry {
+            source_path: src_str.to_owned(),
+            field: field.to_owned(),
+            status: "preserved_external_reference",
+            target_path: Some(redact_text(&mapped_path.display().to_string())),
+            note: format!("preserved external `{field}` reference without copying files"),
+        });
+    }
+
+    let exists = fs::symlink_metadata(&mapped_path).is_ok();
+    collector.secret_references.push(SecretReferenceEntry {
+        source_path: src_str.to_owned(),
+        destination_path: dest_str.map(ToOwned::to_owned),
+        field: field.to_owned(),
+        env_var: None,
+        resolved: exists,
+        action_required: if exists {
+            format!("referenced `{field}` path exists locally; files are not copied")
+        } else {
+            setup_action.to_owned()
+        },
+    });
+    Ok(())
+}
+
+fn transform_web_settings_yaml(
+    collector: &mut PreviewCollector,
+    src_path: &Path,
+    dest_path: Option<&Path>,
+    settings: StoredGlobalSettings,
+) -> Result<StagedConfigPayload, String> {
+    let src_str = redact_text(&src_path.display().to_string());
+    let dest_str = dest_path.map(|p| redact_text(&p.display().to_string()));
+
+    if let Some(ref base_url) = settings.custom_base_url {
+        validate_url_no_userinfo_or_secret(base_url, "custom_base_url")?;
+    }
+    if let Some(ref env_name) = settings.custom_api_key_env {
+        validate_env_var_name(env_name, "custom_api_key_env")?;
+        let resolved = std::env::var_os(env_name).is_some_and(|v| !v.is_empty());
+        collector.secret_references.push(SecretReferenceEntry {
+            source_path: src_str.clone(),
+            destination_path: dest_str.clone(),
+            field: "custom_api_key_env".to_owned(),
+            env_var: Some(env_name.clone()),
+            resolved,
+            action_required: if resolved {
+                format!("environment variable `{env_name}` is configured in the current environment")
+            } else {
+                format!(
+                    "set environment variable `{env_name}` before using custom API provider in Anvil Web"
+                )
+            },
+        });
+    }
+    if let Some(ref profile) = settings.bedrock_profile {
+        if profile.trim().is_empty()
+            || profile
+                .chars()
+                .any(|c| c.is_control() || is_bidi_control(c))
+        {
+            return Err("invalid `bedrock_profile` value".to_owned());
+        }
+        collector.secret_references.push(SecretReferenceEntry {
+            source_path: src_str,
+            destination_path: dest_str,
+            field: "bedrock_profile".to_owned(),
+            env_var: None,
+            resolved: false,
+            action_required: "configure external AWS Bedrock credentials/profile in the runtime environment; account files are never copied".to_owned(),
+        });
+    }
+
+    Ok(StagedConfigPayload::WebSettingsYaml {
+        settings: Box::new(settings),
+    })
+}
+
+fn transform_legacy_web_config_json(
+    collector: &mut PreviewCollector,
+    src_path: &Path,
+    raw_text: &str,
+) -> Result<ServeCatalogFile, String> {
+    let doc: LegacyWebConfigDoc = serde_json::from_str(raw_text)
+        .map_err(|_| "malformed legacy web config JSON".to_owned())?;
+    if doc.schema_id != PINNED_WEB_CONFIG_SCHEMA_ID {
+        return Err("unsupported legacy web config schema_id".to_owned());
+    }
+    if doc.allowed_https_origins.len() > MAX_ALLOWED_HTTPS_ORIGINS {
+        return Err(format!(
+            "legacy web config exceeds maximum of {MAX_ALLOWED_HTTPS_ORIGINS} allowed_https_origins"
+        ));
+    }
+    if doc.remote_hosts.len() > MAX_REMOTE_HOSTS {
+        return Err(format!(
+            "legacy web config exceeds maximum of {MAX_REMOTE_HOSTS} remote_hosts"
+        ));
+    }
+
+    let mut allowed_https_origins = Vec::with_capacity(doc.allowed_https_origins.len());
+    for origin in doc.allowed_https_origins {
+        validate_https_origin(&origin).map_err(|e| format!("invalid allowed_https_origin: {e}"))?;
+        if !allowed_https_origins.contains(&origin) {
+            allowed_https_origins.push(origin);
+        }
+    }
+
+    let mut remote_hosts = Vec::with_capacity(doc.remote_hosts.len());
+    for host in doc.remote_hosts {
+        validate_remote_host_id(&host.id).map_err(|e| format!("invalid remote_host id: {e}"))?;
+        let label = validate_workspace_label(&host.label)
+            .map_err(|e| format!("invalid remote_host label: {e}"))?;
+        let url = validate_remote_host_url(&host.base_url)
+            .map_err(|e| format!("invalid remote_host URL: {e}"))?;
+        remote_hosts.push(CatalogRemoteHostEntry {
+            id: host.id,
+            label,
+            url,
+        });
+    }
+    remote_hosts.sort_by(|a, b| a.id.cmp(&b.id));
+
+    if doc.repositories.len() > MAX_MERGED_WORKSPACES {
+        return Err(format!(
+            "configuration exceeds maximum of {MAX_MERGED_WORKSPACES} repositories"
+        ));
+    }
+
+    let src_str = redact_text(&src_path.display().to_string());
+    let mut repos_by_id: BTreeMap<String, CatalogWorkspaceEntry> = BTreeMap::new();
+    for repo in doc.repositories {
+        let raw_root = PathBuf::from(&repo.root);
+        validate_cli_path_syntax(&raw_root, "web config repository root")
+            .map_err(|e| e.to_string())?;
+        if !raw_root.is_absolute() {
+            return Err("web config repository root must be absolute".to_owned());
+        }
+        let (mapped_root, was_remapped) = collector.apply_path_mapping(&raw_root);
+        let canonical_repo = match resolve_candidate_repo_identity(&mapped_root) {
+            CandidateRepoIdentity::Resolved { canonical_repo, .. } => canonical_repo,
+            CandidateRepoIdentity::SymlinkRejected(msg) => return Err(msg),
+        };
+        let state_dir = resolve_rust_state_dir_for_catalog_entry(collector, &canonical_repo)?;
+        let id = repository_id_for_root(&canonical_repo);
+        let raw_label = repo.label.unwrap_or_else(|| {
+            canonical_repo
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "repository".to_owned())
+        });
+        let label =
+            validate_workspace_label(&raw_label).map_err(|e| format!("invalid repo label: {e}"))?;
+        let project_id = repo
+            .project_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| workspace_key_for_root(&canonical_repo));
+
+        if was_remapped {
+            collector.remapped_references.push(RemappedReferenceEntry {
+                source_path: src_str.clone(),
+                field: format!("repositories[{id}].repo_root"),
+                status: "remapped_via_map_path",
+                target_path: Some(redact_text(&canonical_repo.display().to_string())),
+                note: "remapped legacy web repository root and derived isolated Rust state_dir"
+                    .to_owned(),
+            });
+        }
+        repos_by_id
+            .entry(id.clone())
+            .or_insert(CatalogWorkspaceEntry {
+                id,
+                label,
+                project_id,
+                repo_root: canonical_repo,
+                state_dir,
+                native_writer: true,
+                source: CatalogWorkspaceSource::Config,
+                opened_at: None,
+            });
+    }
+
+    let catalog = ServeCatalogFile {
+        schema_version: SERVE_CATALOG_SCHEMA_V2,
+        repositories: repos_by_id.into_values().collect(),
+        port: doc.port,
+        allowed_https_origins,
+        remote_hosts,
+    };
+    validate_serve_catalog(&catalog)
+        .map_err(|e| format!("converted serve catalog failed validation: {e}"))?;
+    Ok(catalog)
+}
+
+fn transform_serve_catalog_json(
+    collector: &mut PreviewCollector,
+    src_path: &Path,
+    raw_text: &str,
+) -> Result<ServeCatalogFile, String> {
+    let doc: LegacyServeCatalogDoc =
+        serde_json::from_str(raw_text).map_err(|_| "malformed serve-catalog.json".to_owned())?;
+    if !matches!(doc.schema_version, 1 | 2) {
+        return Err("unsupported serve-catalog.json schema_version".to_owned());
+    }
+    if doc.allowed_https_origins.len() > MAX_ALLOWED_HTTPS_ORIGINS {
+        return Err(format!(
+            "serve-catalog exceeds maximum of {MAX_ALLOWED_HTTPS_ORIGINS} allowed_https_origins"
+        ));
+    }
+    if doc.remote_hosts.len() > MAX_REMOTE_HOSTS {
+        return Err(format!(
+            "serve-catalog exceeds maximum of {MAX_REMOTE_HOSTS} remote_hosts"
+        ));
+    }
+
+    let mut allowed_https_origins = Vec::with_capacity(doc.allowed_https_origins.len());
+    for origin in doc.allowed_https_origins {
+        validate_https_origin(&origin).map_err(|e| format!("invalid allowed_https_origin: {e}"))?;
+        if !allowed_https_origins.contains(&origin) {
+            allowed_https_origins.push(origin);
+        }
+    }
+
+    let mut remote_hosts = Vec::with_capacity(doc.remote_hosts.len());
+    for host in doc.remote_hosts {
+        validate_remote_host_id(&host.id).map_err(|e| format!("invalid remote_host id: {e}"))?;
+        let label = validate_workspace_label(&host.label)
+            .map_err(|e| format!("invalid remote_host label: {e}"))?;
+        let url = validate_remote_host_url(&host.url)
+            .map_err(|e| format!("invalid remote_host URL: {e}"))?;
+        remote_hosts.push(CatalogRemoteHostEntry {
+            id: host.id,
+            label,
+            url,
+        });
+    }
+    remote_hosts.sort_by(|a, b| a.id.cmp(&b.id));
+
+    if doc.repositories.len() > MAX_MERGED_WORKSPACES {
+        return Err(format!(
+            "configuration exceeds maximum of {MAX_MERGED_WORKSPACES} repositories"
+        ));
+    }
+
+    let src_str = redact_text(&src_path.display().to_string());
+    let mut repos_by_id: BTreeMap<String, CatalogWorkspaceEntry> = BTreeMap::new();
+    for repo in doc.repositories {
+        let raw_root = PathBuf::from(&repo.repo_root);
+        validate_cli_path_syntax(&raw_root, "catalog repo_root").map_err(|e| e.to_string())?;
+        if !raw_root.is_absolute() {
+            return Err("catalog repo_root must be absolute".to_owned());
+        }
+        let (mapped_root, was_remapped) = collector.apply_path_mapping(&raw_root);
+        let canonical_repo = match resolve_candidate_repo_identity(&mapped_root) {
+            CandidateRepoIdentity::Resolved { canonical_repo, .. } => canonical_repo,
+            CandidateRepoIdentity::SymlinkRejected(msg) => return Err(msg),
+        };
+        let state_dir = resolve_rust_state_dir_for_catalog_entry(collector, &canonical_repo)?;
+        let id = repository_id_for_root(&canonical_repo);
+        let raw_label = repo.label.unwrap_or_else(|| {
+            canonical_repo
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "repository".to_owned())
+        });
+        let label =
+            validate_workspace_label(&raw_label).map_err(|e| format!("invalid repo label: {e}"))?;
+        let project_id = repo
+            .project_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| workspace_key_for_root(&canonical_repo));
+
+        if was_remapped || repo.state_dir.as_deref() != Some(&state_dir.display().to_string()) {
+            collector.remapped_references.push(RemappedReferenceEntry {
+                source_path: src_str.clone(),
+                field: format!("repositories[{id}].state_dir"),
+                status: "remapped_to_rust_namespace",
+                target_path: Some(redact_text(&state_dir.display().to_string())),
+                note: "remapped catalog entry to isolated Rust `.anvil-rs` state directory"
+                    .to_owned(),
+            });
+        }
+
+        repos_by_id
+            .entry(id.clone())
+            .or_insert(CatalogWorkspaceEntry {
+                id,
+                label,
+                project_id,
+                repo_root: canonical_repo,
+                state_dir,
+                native_writer: true,
+                source: repo.source,
+                opened_at: repo.opened_at,
+            });
+    }
+
+    let catalog = ServeCatalogFile {
+        schema_version: SERVE_CATALOG_SCHEMA_V2,
+        repositories: repos_by_id.into_values().collect(),
+        port: doc.port,
+        allowed_https_origins,
+        remote_hosts,
+    };
+    validate_serve_catalog(&catalog)
+        .map_err(|e| format!("converted serve catalog failed validation: {e}"))?;
+    Ok(catalog)
+}
+
+fn resolve_rust_state_dir_for_catalog_entry(
+    collector: &PreviewCollector,
+    canonical_repo: &Path,
+) -> Result<PathBuf, String> {
+    let key = workspace_key_for_root(canonical_repo);
+    match collector.layout {
+        StateLayout::Home => {
+            let rh = collector.rust_home.as_ref().ok_or_else(|| {
+                "cannot resolve Rust home layout without `ANVIL_RS_HOME` or `HOME`".to_owned()
+            })?;
+            Ok(rh.join("workspaces").join(key).join(ANVIL_STATE_DIRNAME))
+        }
+        StateLayout::Local => Ok(canonical_repo.join(ANVIL_STATE_DIRNAME)),
+    }
+}
+
+fn payload_matches_existing(dest_path: &Path, payload: &StagedConfigPayload) -> bool {
+    match payload {
+        StagedConfigPayload::CliYaml { layer, .. } => {
+            let Ok(raw_bytes) = read_regular_file_bounded(dest_path, MAX_CONFIG_BYTES) else {
+                return false;
+            };
+            let Ok(text) = std::str::from_utf8(&raw_bytes) else {
+                return false;
+            };
+            parse_bounded_yaml_default::<ConfigLayer>(text)
+                .ok()
+                .is_some_and(|existing| existing == **layer)
+        }
+        StagedConfigPayload::WebSettingsYaml { settings } => load_global_settings(dest_path)
+            .ok()
+            .is_some_and(|(existing, existed)| existed && existing == **settings),
+        StagedConfigPayload::ServeCatalogJson { catalog } => load_serve_catalog(dest_path)
+            .ok()
+            .is_some_and(|existing| existing == **catalog),
+    }
+}
+
+fn apply_staged_config_conversion(collector: PreviewCollector) -> Result<CommandOutput, CliError> {
+    // 1. Refuse applying non-config sources (projects / standalone PRDs / empty non-config dirs)
+    //    until staged state conversion (T018-T020) lands.
+    let has_non_config_items =
+        !collector.projects.is_empty() || !collector.standalone_prds.is_empty();
+    let has_any_config_work = !collector.configs.is_empty()
+        || !collector.staged_configs.is_empty()
+        || !collector.config_blocking_errors.is_empty()
+        || collector.direct_sensitive_selected;
+
+    if !collector.config_only && has_non_config_items {
+        return Err(CliError::InvalidInput(
+            "project and standalone PRD `--apply` is disabled until staged state conversion (T018-T020) lands; pass `--config-only --apply` to apply configuration conversions only, or omit `--apply` for preview".to_owned(),
+        ));
+    }
+
+    if !has_any_config_work {
+        return Err(CliError::InvalidInput(
+            "no pinned configuration files were selected for `--apply`; select a configuration file or legacy home with `--config-only --apply`, or omit `--apply` for preview".to_owned(),
+        ));
+    }
+
+    // 2. Fail closed BEFORE writing any file if ANY selected item is sensitive, ambiguous,
+    //    malformed, unsupported, secret-bearing, conflicting across sources, or collides with an
+    //    existing different destination without `--replace`.
+    let mut failure_reasons: Vec<String> = Vec::new();
+    if collector.direct_sensitive_selected {
+        failure_reasons.push(
+            "refusing to copy or import sensitive credential, key, account, or `.env` file"
+                .to_owned(),
+        );
+    }
+    for err in &collector.config_blocking_errors {
+        failure_reasons.push(err.clone());
+    }
+    for item in &collector.unsupported_items {
+        if !failure_reasons.iter().any(|r| r == &item.message) {
+            failure_reasons.push(item.message.clone());
+        }
+    }
+    for item in &collector.missing_items {
+        failure_reasons.push(item.message.clone());
+    }
+    for staged in collector.staged_configs.values() {
+        if staged.conflicting_sources {
+            failure_reasons.push(format!(
+                "conflicting selected sources target {}",
+                staged.dest_path.display()
+            ));
+        }
+        if staged.target_exists && !staged.no_op && !collector.replace_requested {
+            failure_reasons.push(format!(
+                "destination {} already exists with different settings; pass `--replace --apply` to back up and replace",
+                staged.dest_path.display()
+            ));
+        }
+    }
+
+    if !failure_reasons.is_empty() {
+        let unresolved_secret_setup: Vec<&SecretReferenceEntry> = collector
+            .secret_references
+            .iter()
+            .filter(|r| !r.resolved)
+            .collect();
+        let details = redact_json_value(&json!({
+            "mode": "apply",
+            "apply_scope": "config",
+            "wrote_any_files": false,
+            "reasons": failure_reasons,
+            "configs": collector.configs,
+            "excluded_sensitive": collector.excluded_sensitive,
+            "unresolved_secret_setup": unresolved_secret_setup,
+            "diagnostics": collector.diagnostics,
+        }));
+        return Err(CliError::GateRejected {
+            message: format!(
+                "configuration import refused with {} blocking error(s); zero destination files modified",
+                failure_reasons.len()
+            ),
+            details,
+        });
+    }
+
+    // 3. Commit every validated target (no-op unchanged destinations, back up replaced ones,
+    //    atomically write `0600` files, and verify each written destination by reading it back).
+    let mut outcomes = Vec::with_capacity(collector.staged_configs.len());
+    let mut backups = Vec::new();
+    let mut any_written = false;
+
+    for staged in collector.staged_configs.values() {
+        if staged.no_op {
+            let existing_sha =
+                read_regular_file_bounded(&staged.dest_path, MAX_SERVE_CATALOG_BYTES)
+                    .ok()
+                    .map(|b| sha256_hex(&b));
+            outcomes.push(AppliedConfigOutcome {
+                destination_path: redact_text(&staged.dest_path.display().to_string()),
+                classification: staged.classification,
+                source_paths: staged.source_paths.clone(),
+                source_sha256s: staged.source_sha256s.clone(),
+                outcome: "unchanged",
+                wrote: false,
+                no_op: true,
+                destination_sha256: existing_sha,
+                backup_path: None,
+                backup_sha256: None,
+            });
+            continue;
+        }
+
+        // Re-verify destination path safety right before writing.
+        ensure_no_symlink_target(&staged.dest_path)
+            .map_err(|e| CliError::InvalidStateRoot(bound_redacted(&e.message)))?;
+
+        let (backup_path, backup_sha256) = if staged.target_exists {
+            let (bp, bsha) =
+                backup_existing_config_file(&staged.dest_path, collector.rust_home.as_deref())?;
+            let bp_str = redact_text(&bp.display().to_string());
+            backups.push(json!({
+                "destination_path": redact_text(&staged.dest_path.display().to_string()),
+                "backup_path": bp_str,
+                "backup_sha256": bsha,
+            }));
+            (Some(bp_str), Some(bsha))
+        } else {
+            (None, None)
+        };
+
+        match &staged.payload {
+            StagedConfigPayload::CliYaml {
+                layer,
+                rendered_yaml,
+            } => {
+                write_atomic_config_yaml(&staged.dest_path, rendered_yaml)?;
+                // Verify committed file through `load_config` & `parse_bounded_yaml_default`!
+                let verify_bytes = read_regular_file_bounded(&staged.dest_path, MAX_CONFIG_BYTES)
+                    .map_err(CliError::InvalidInput)?;
+                let verify_text = std::str::from_utf8(&verify_bytes).map_err(|_| {
+                    CliError::InvalidInput("written config.yaml is not UTF-8".to_owned())
+                })?;
+                let parsed_back: ConfigLayer = parse_bounded_yaml_default(verify_text)
+                    .map_err(|e| CliError::InvalidInput(bound_redacted(&e.to_string())))?;
+                if parsed_back != **layer {
+                    return Err(CliError::InvalidInput(
+                        "post-write verification mismatch on config.yaml".to_owned(),
+                    ));
+                }
+                load_config(&ConfigLoadOptions {
+                    global_path: (staged.scope == "home").then_some(staged.dest_path.as_path()),
+                    project_path: (staged.scope == "project").then_some(staged.dest_path.as_path()),
+                    cli_overrides: ConfigLayer::default(),
+                    limits: YamlLimits::default(),
+                    require_project_file: false,
+                })?;
+            }
+            StagedConfigPayload::WebSettingsYaml { settings } => {
+                save_global_settings(&staged.dest_path, settings)
+                    .map_err(|e| CliError::InvalidInput(bound_redacted(&e.message)))?;
+                let (loaded, existed) = load_global_settings(&staged.dest_path)
+                    .map_err(|e| CliError::InvalidInput(bound_redacted(&e.message)))?;
+                if !existed || loaded != **settings {
+                    return Err(CliError::InvalidInput(
+                        "post-write verification mismatch on web-settings.yaml".to_owned(),
+                    ));
+                }
+            }
+            StagedConfigPayload::ServeCatalogJson { catalog } => {
+                let _lock = acquire_serve_catalog_lock(&staged.dest_path)
+                    .map_err(|e| CliError::InvalidInput(bound_redacted(&e.to_string())))?;
+                save_serve_catalog(&staged.dest_path, catalog)
+                    .map_err(|e| CliError::InvalidInput(bound_redacted(&e.to_string())))?;
+                let loaded = load_serve_catalog(&staged.dest_path)
+                    .map_err(|e| CliError::InvalidInput(bound_redacted(&e.to_string())))?;
+                if loaded != **catalog {
+                    return Err(CliError::InvalidInput(
+                        "post-write verification mismatch on serve-catalog.json".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        any_written = true;
+        let dest_sha = read_regular_file_bounded(&staged.dest_path, MAX_SERVE_CATALOG_BYTES)
+            .ok()
+            .map(|b| sha256_hex(&b));
+        outcomes.push(AppliedConfigOutcome {
+            destination_path: redact_text(&staged.dest_path.display().to_string()),
+            classification: staged.classification,
+            source_paths: staged.source_paths.clone(),
+            source_sha256s: staged.source_sha256s.clone(),
+            outcome: if backup_path.is_some() {
+                "replaced"
+            } else {
+                "written"
+            },
+            wrote: true,
+            no_op: false,
+            destination_sha256: dest_sha,
+            backup_path,
+            backup_sha256,
+        });
+    }
+
+    let unresolved_secret_setup: Vec<&SecretReferenceEntry> = collector
+        .secret_references
+        .iter()
+        .filter(|r| !r.resolved)
+        .collect();
+    let written_count = outcomes.iter().filter(|o| o.wrote).count();
+    let unchanged_count = outcomes.iter().filter(|o| o.no_op).count();
+    let all_noop = written_count == 0;
+
+    let data = redact_json_value(&json!({
+        "mode": "apply",
+        "apply_scope": "config",
+        "replace_requested": collector.replace_requested,
+        "wrote_any_files": any_written,
+        "all_noop": all_noop,
+        "rust_home": collector.rust_home.as_ref().map(|p| p.display().to_string()),
+        "config_conversions": outcomes,
+        "backups": backups,
+        "remapped_references": collector.remapped_references,
+        "secret_references": collector.secret_references,
+        "unresolved_secret_setup": unresolved_secret_setup,
+        "excluded_sensitive": collector.excluded_sensitive,
+        "diagnostics": collector.diagnostics,
+        "summary": {
+            "total_destinations": outcomes.len(),
+            "written_count": written_count,
+            "unchanged_count": unchanged_count,
+            "replaced_count": backups.len(),
+            "remapped_references_count": collector.remapped_references.len(),
+            "unresolved_secret_setup_count": unresolved_secret_setup.len(),
+            "excluded_sensitive_count": collector.excluded_sensitive.len(),
+        },
+    }));
+
+    let text = format!(
+        "Config import applied: {} destination(s) ({} written, {} unchanged no-op, {} backed up & replaced, {} unresolved secret setup item(s))",
+        outcomes.len(),
+        written_count,
+        unchanged_count,
+        backups.len(),
+        unresolved_secret_setup.len(),
+    );
+
+    Ok(CommandOutput::ok(text, data))
+}
+
+fn render_config_layer_yaml(layer: &ConfigLayer) -> Result<String, String> {
+    let val = serde_json::to_value(layer)
+        .map_err(|e| format!("failed to serialize CLI config layer: {e}"))?;
+    let Some(obj) = val.as_object() else {
+        return Err("CLI config layer did not serialize as a mapping".to_owned());
+    };
+    let mut out = String::new();
+    write_yaml_object(obj, 0, &mut out);
+    if out.is_empty() {
+        out.push_str("{}\n");
+    }
+    Ok(out)
+}
+
+fn write_yaml_object(map: &serde_json::Map<String, Value>, indent: usize, out: &mut String) {
+    let mut keys: Vec<&String> = map
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, _)| k)
+        .collect();
+    keys.sort();
+    let pad = " ".repeat(indent);
+    for key in keys {
+        let Some(val) = map.get(key) else {
+            continue;
+        };
+        match val {
+            Value::Null => {}
+            Value::Bool(b) => {
+                out.push_str(&format!("{pad}{key}: {b}\n"));
+            }
+            Value::Number(n) => {
+                out.push_str(&format!("{pad}{key}: {n}\n"));
+            }
+            Value::String(s) => {
+                let quoted = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
+                out.push_str(&format!("{pad}{key}: {quoted}\n"));
+            }
+            Value::Array(items) => {
+                if items.is_empty() {
+                    out.push_str(&format!("{pad}{key}: []\n"));
+                } else {
+                    out.push_str(&format!("{pad}{key}:\n"));
+                    for item in items {
+                        let rendered = match item {
+                            Value::String(s) => {
+                                serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
+                            }
+                            other => other.to_string(),
+                        };
+                        out.push_str(&format!("{pad}  - {rendered}\n"));
+                    }
+                }
+            }
+            Value::Object(child) => {
+                let has_non_null = child.values().any(|v| !v.is_null());
+                if has_non_null {
+                    out.push_str(&format!("{pad}{key}:\n"));
+                    write_yaml_object(child, indent + 2, out);
+                }
+            }
+        }
+    }
+}
+
+fn write_atomic_config_yaml(dest_path: &Path, yaml: &str) -> Result<(), CliError> {
+    ensure_no_symlink_target(dest_path)
+        .map_err(|e| CliError::InvalidStateRoot(bound_redacted(&e.message)))?;
+    let parent = dest_path.parent().ok_or_else(|| {
+        CliError::InvalidStateRoot("configuration target path has no parent directory".to_owned())
+    })?;
+    ensure_private_dir_all(parent)?;
+    ensure_no_symlink_target(dest_path)
+        .map_err(|e| CliError::InvalidStateRoot(bound_redacted(&e.message)))?;
+    if let Ok(meta) = fs::symlink_metadata(dest_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(CliError::InvalidStateRoot(format!(
+            "refusing to overwrite symlink or non-regular configuration path: {}",
+            dest_path.display()
+        )));
+    }
+
+    let seq = CONFIG_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.yaml");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+
+    let mut tmp = opts.open(&tmp_path)?;
+    let res = (|| -> std::io::Result<()> {
+        tmp.write_all(yaml.as_bytes())?;
+        tmp.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp);
+    if let Err(err) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::Io(err));
+    }
+    if let Err(err) = fs::rename(&tmp_path, dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::Io(err));
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn backup_existing_config_file(
+    dest_path: &Path,
+    rust_home: Option<&Path>,
+) -> Result<(PathBuf, String), CliError> {
+    let raw = read_regular_file_bounded(dest_path, MAX_SERVE_CATALOG_BYTES)
+        .map_err(CliError::InvalidInput)?;
+    let digest = sha256_hex(&raw);
+
+    let backup_root = rust_home
+        .map(|rh| rh.join(".import-backups"))
+        .or_else(|| dest_path.parent().map(|p| p.join(".import-backups")))
+        .ok_or_else(|| {
+            CliError::InvalidStateRoot("unable to resolve backup directory".to_owned())
+        })?;
+    ensure_no_symlink_target(&backup_root)
+        .map_err(|e| CliError::InvalidStateRoot(bound_redacted(&e.message)))?;
+    ensure_private_dir_all(&backup_root)?;
+
+    let seq = CONFIG_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ts = chrono::Utc::now().timestamp();
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let backup_path =
+        backup_root.join(format!("{file_name}.bak.{ts}.{}.{seq}", std::process::id()));
+    ensure_no_symlink_target(&backup_path)
+        .map_err(|e| CliError::InvalidStateRoot(bound_redacted(&e.message)))?;
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut f = opts.open(&backup_path)?;
+    f.write_all(&raw)?;
+    f.sync_all()?;
+    drop(f);
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(&backup_root) {
+        let _ = dir.sync_all();
+    }
+    Ok((backup_path, digest))
+}
+
+fn ensure_private_dir_all(dir: &Path) -> Result<(), CliError> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir)?;
+    Ok(())
+}
+
+fn validate_env_var_name(name: &str, field: &str) -> Result<(), String> {
+    if contains_secret_literal(name) {
+        return Err(format!(
+            "`{field}` must be an env var name, not a secret literal"
+        ));
+    }
+    let bytes = name.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= 128
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid {
+        return Err(format!(
+            "`{field}` is not a valid environment variable identifier"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_url_no_userinfo_or_secret(url: &str, field: &str) -> Result<(), String> {
+    if contains_secret_literal(url) || url.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+        return Err(format!(
+            "`{field}` contains disallowed secret or control characters"
+        ));
+    }
+    if let Some((_, rest)) = url.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        if authority.contains('@') {
+            return Err(format!(
+                "`{field}` must not contain embedded URL credentials/userinfo"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn map_contains_secret_literal(map: &BTreeMap<String, Value>) -> bool {
+    for (k, v) in map {
+        if value_contains_secret_literal(v) {
+            return true;
+        }
+        // Detect literal secret assignments under non-reference key names (excluding declared
+        // env-var/path reference fields like `api_key_env`, `custom_api_key_env`, `api_key_file`,
+        // `secrets_dir`, `credentials_path`).
+        let kl = k.to_ascii_lowercase();
+        let is_declared_ref = matches!(
+            kl.as_str(),
+            "api_key_env"
+                | "custom_api_key_env"
+                | "api_key_file"
+                | "secrets_dir"
+                | "credentials_path"
+                | "keys_dir"
+                | "trust_list_path"
+        );
+        if !is_declared_ref
+            && (kl.contains("secret")
+                || kl.contains("token")
+                || kl.contains("password")
+                || kl.contains("api_key"))
+            && v.as_str().is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn value_contains_secret_literal(val: &Value) -> bool {
+    match val {
+        Value::String(s) => contains_secret_literal(s),
+        Value::Array(items) => items.iter().any(value_contains_secret_literal),
+        Value::Object(obj) => obj.iter().any(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            let is_declared_ref = matches!(
+                kl.as_str(),
+                "api_key_env"
+                    | "custom_api_key_env"
+                    | "api_key_file"
+                    | "secrets_dir"
+                    | "credentials_path"
+                    | "keys_dir"
+                    | "trust_list_path"
+            );
+            value_contains_secret_literal(v)
+                || (!is_declared_ref
+                    && (kl.contains("secret")
+                        || kl.contains("token")
+                        || kl.contains("password")
+                        || kl.contains("api_key"))
+                    && v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        }),
+        _ => false,
+    }
+}
+
+fn path_has_legacy_dot_anvil_component(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        Component::Normal(seg) => seg == LEGACY_ANVIL_STATE_DIRNAME,
+        _ => false,
+    })
 }
 
 fn config_mapping_status(target_exists: bool, replace_requested: bool) -> MappingStatus {
@@ -2932,7 +4426,19 @@ fn is_cli_only_config_key(key: &str) -> bool {
             | "evidence_gate"
             | "max_command_timeout_secs"
             | "max_output_bytes"
+            | "capture_evidence"
+            | "fast_lane_complexity_max"
+            | "fast_lane_blast_radius_max"
+            | "review_tier_max_min"
+            | "review_tier_light_risk_max"
             | "keys_dir"
+            | "trust_list_path"
+            | "credentials_path"
+            | "secrets_dir"
+            | "api_key_file"
+            | "api_key_env"
+            | "llm_base_url"
+            | "worktree_setup_commands"
     )
 }
 
@@ -2940,7 +4446,6 @@ fn is_web_only_config_key(key: &str) -> bool {
     matches!(
         key,
         "llm_provider"
-            | "llm_allow_api"
             | "llm_model"
             | "llm_tier"
             | "llm_reasoning_effort"
@@ -3516,6 +5021,10 @@ fn is_sensitive_filename(name: &str) -> bool {
         || lower.ends_with(".key")
         || lower.contains("credential")
         || lower.contains("secret")
+        || lower.contains("token")
+        || lower.starts_with("account")
+        || lower.starts_with("auth")
+        || lower.starts_with("session")
 }
 
 fn has_any_direct_state_file(dir: &Path) -> bool {
