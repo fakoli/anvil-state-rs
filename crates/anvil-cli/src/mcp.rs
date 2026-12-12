@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anvil_core::redact_text;
 use anvil_mcp::{AnvilMcpServer, HarnessKind, McpServerConfig};
+use anvil_store::validate_direct_rust_state_dir;
 use clap::Args;
 use serde_json::Value;
 
@@ -39,13 +40,24 @@ pub struct McpArgs {
 }
 
 fn mcp_stderr_error(message: &str) -> CommandOutput {
+    const MAX_LEN: usize = 512;
+    let redacted = redact_text(message);
+    let bounded = if redacted.len() <= MAX_LEN {
+        redacted
+    } else {
+        let mut end = MAX_LEN;
+        while end > 0 && !redacted.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &redacted[..end])
+    };
     CommandOutput {
         text: String::new(),
         data: Value::Null,
         exit_code: 1,
         silent: true,
         raw_stdout: false,
-        raw_stderr: Some(format!("error: {}", redact_text(message))),
+        raw_stderr: Some(format!("error: {bounded}")),
     }
 }
 
@@ -109,21 +121,31 @@ pub fn handle_mcp(args: McpArgs, global: &GlobalOpts) -> CommandOutput {
         None => None,
     };
 
-    let state_dir_override = global
+    let state_dir_override = match global
         .state_dir
         .as_deref()
-        .filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty())
-        .map(|raw| {
-            if raw.is_absolute() {
-                raw.display().to_string()
-            } else if let Some(ref base) = project_root {
-                base.join(raw).display().to_string()
-            } else if let Ok(cwd) = std::env::current_dir() {
-                cwd.join(raw).display().to_string()
-            } else {
-                raw.display().to_string()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        Some(raw) => {
+            if raw.as_os_str().to_string_lossy().trim().is_empty() {
+                return mcp_stderr_error("state_dir cannot be empty or whitespace-only");
             }
-        });
+            let candidate = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else if let Some(ref base) = project_root {
+                base.join(raw)
+            } else if let Ok(cwd) = std::env::current_dir() {
+                cwd.join(raw)
+            } else {
+                raw.to_path_buf()
+            };
+            match validate_direct_rust_state_dir(&candidate) {
+                Ok(validated) => Some(validated.display().to_string()),
+                Err(err) => return mcp_stderr_error(&err.to_string()),
+            }
+        }
+        None => None,
+    };
     let prd_override = global
         .prd
         .as_deref()

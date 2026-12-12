@@ -80,7 +80,7 @@ const SNAPSHOT_ENV_KEYS: &[&str] = &[
     "ANVIL_ACTOR",
     "ANVIL_GATE_ACTOR",
     "ANVIL_PRD",
-    "ANVIL_ROOT",
+    anvil_store::ANVIL_RS_HOME_ENV,
     "ANVIL_RS_STATE_DIR",
     "ANVIL_STATE_LAYOUT",
     "ANVIL_SESSION_ID",
