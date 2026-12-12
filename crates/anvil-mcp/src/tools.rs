@@ -11,23 +11,25 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
     AcceptanceDecision, AcceptanceProof, ActiveClaimRef, ActorId, AnvilConfig, ApprovalAuthority,
-    AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptViewInput, CapturedCommandProof,
-    ClaimBoundProofRequirement, ClaimId, ClaimStatus, CommandProof, CommandRunner, CommandSpec,
-    ConfigLayer, ConfigLoadOptions, DelegatedApprovalPolicy, DelegatedReviewGateInput,
-    DependencyEdit, DependencyGraph, DiffProof, EvidenceBundle, EvidenceCategory,
-    EvidenceGatePolicy, EvidenceGateSubmission, EvidencePreflightInput, GovernorConfig,
-    LocalCommandRunner, MAX_PRD_BYTES, MIN_DELEGATED_REVIEW_RECEIPTS, OfferCandidate, OfferRequest,
-    PacketClaimRef, PacketDependencyRef, ParsedPrd, PrdId, PrdStatus, ProjectId, ProofId,
-    ProofKind, RequiredProofSpec, ReviewTierThresholds, ReviewerReceipt, RiskCeiling, ScoringInput,
-    StateLayout, TaskEvidenceContract, TaskId, TaskPriority, TaskStatus, TaskType, Timestamp,
-    TransitionError, TrustList, VerificationContract, WorkPacketInput, WorktreeKind, YamlLimits,
-    assess_behavioral_readiness, derive_review_tier, diagnose_next_offer, enforce_evidence_gate,
-    evaluate_delegated_review_receipts, is_collect_only_test_command, load_config,
-    normalize_conflict_path, parse_prd, preview_evidence_gate, project_evidence_preflight,
-    redact_json_value, redact_text, render_attempt_view, render_work_packet, score_task,
-    sha256_hex, sign_acceptance_proof, within_risk_ceiling,
+    AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptViewInput, CanonicalLimits,
+    CapturedCommandProof, ClaimBoundProofRequirement, ClaimId, ClaimStatus, CommandProof,
+    CommandRunner, CommandSpec, ConfigLayer, ConfigLoadOptions, DelegatedApprovalPolicy,
+    DelegatedReviewGateInput, DependencyEdit, DependencyGraph, DiffProof, EvidenceBundle,
+    EvidenceCategory, EvidenceGatePolicy, EvidenceGateSubmission, EvidencePreflightInput,
+    GovernorConfig, LocalCommandRunner, MAX_PRD_BYTES, MIN_DELEGATED_REVIEW_RECEIPTS,
+    OfferCandidate, OfferRequest, PacketClaimRef, PacketDependencyRef, PacketError, ParsedPrd,
+    PrdId, PrdStatus, ProjectId, ProofId, ProofKind, RequiredProofSpec, ReviewTierThresholds,
+    ReviewerReceipt, RiskCeiling, ScoringInput, StateLayout, TaskEvidenceContract, TaskId,
+    TaskPriority, TaskStatus, TaskType, Timestamp, TransitionError, TrustList,
+    VerificationContract, WorkPacketInput, WorktreeKind, YamlLimits, assess_behavioral_readiness,
+    canonical_json_bytes_with_limits, derive_review_tier, diagnose_next_offer,
+    enforce_evidence_gate, evaluate_delegated_review_receipts, is_collect_only_test_command,
+    load_config, normalize_conflict_path, parse_prd, preview_evidence_gate,
+    project_evidence_preflight, redact_json_value, redact_text, render_attempt_view,
+    render_work_packet, score_task, sha256_hex, sign_acceptance_proof, within_risk_ceiling,
 };
 use anvil_store::{
     ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, AttestProgressInput, ClaimIdentity, ClaimTaskInput,
@@ -37,8 +39,9 @@ use anvil_store::{
     TaskView, canonicalize_repo_root, resolve_rust_home_dir, resolve_workspace_paths_in_rust_home,
     validate_direct_rust_state_dir, workspace_key_for_root,
 };
-use rmcp::model::CallToolResult;
+use rmcp::model::{CallToolResult, JsonRpcResponse, JsonRpcVersion2_0, RequestId};
 use rmcp::schemars::JsonSchema;
+use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -239,7 +242,7 @@ fn conflicts_to_json(conflicts: &[ConflictHolderDiagnostics]) -> Value {
     }
 }
 
-pub(crate) fn ok_result(command: &str, data: Value) -> CallToolResult {
+pub(crate) fn ok_result(command: &str, data: &Value) -> CallToolResult {
     CallToolResult::structured(redact_json_value(&json!({
         "ok": true,
         "command": command,
@@ -257,7 +260,7 @@ pub(crate) fn err_result(command: &str, err: ToolError) -> CallToolResult {
 
 pub(crate) fn finish_result(command: &str, outcome: Result<Value, ToolError>) -> CallToolResult {
     match outcome {
-        Ok(data) => ok_result(command, data),
+        Ok(data) => ok_result(command, &data),
         Err(err) => err_result(command, err),
     }
 }
@@ -2840,7 +2843,8 @@ pub(crate) fn handle_renew_claim(
 pub(crate) fn handle_generate_work_packet(
     server: &AnvilMcpServer,
     params: GenerateWorkPacketParams,
-) -> Result<Value, ToolError> {
+    request_id: RequestId,
+) -> Result<CallToolResult, ToolError> {
     let scope = ScopeArgs {
         cwd: params.cwd.as_deref(),
         state_dir: params.state_dir.as_deref(),
@@ -2853,7 +2857,27 @@ pub(crate) fn handle_generate_work_packet(
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
     let task = store.get_task(&task_id)?;
     let snap = store.canonical_snapshot()?;
-    let parsed_prd = load_managed_prd_if_present(server, &ws, &task.prd_id)?;
+    // A manually created PRD has no material hash and needs no source.
+    // A parsed PRD must match the managed file and the current event projection.
+    let invalid_source = || {
+        PacketError::InvalidInput(
+            "managed PRD is missing, invalid or stale. Restore the source or parse it again".into(),
+        )
+    };
+    if fs::symlink_metadata(&ws.managed_prds_dir).is_ok_and(|meta| !meta.is_dir()) {
+        return Err(invalid_source().into());
+    }
+    let parsed_prd =
+        load_managed_prd_if_present(server, &ws, &task.prd_id).map_err(|_| invalid_source())?;
+    let lineage = store.get_prd_lineage(&task.prd_id)?;
+    match &parsed_prd {
+        Some(parsed)
+            if lineage.current.material_sha256.as_ref() == Some(&parsed.material_sha256)
+                && lineage.current_rich_context(&parsed.source_sha256)
+                    == Some(&parsed.rich_context) => {}
+        None if lineage.current.material_sha256.is_none() => {}
+        _ => return Err(invalid_source().into()),
+    }
     let parsed_task = parsed_prd.as_ref().and_then(|p| {
         p.tasks
             .iter()
@@ -2910,7 +2934,7 @@ pub(crate) fn handle_generate_work_packet(
         .collect();
 
     let scores = score_store_task(&task, parsed_prd.as_ref());
-    let packet = render_work_packet(&WorkPacketInput {
+    let input = WorkPacketInput {
         task_id: task.task_id.clone(),
         prd_id: task.prd_id.clone(),
         title: task.title.clone(),
@@ -2945,25 +2969,52 @@ pub(crate) fn handle_generate_work_packet(
             review_tier_max_min: ws.config.review_tier_max_min,
             review_tier_light_risk_max: ws.config.review_tier_light_risk_max,
         },
-    });
-
-    let written_path = if params.write_to_packets_dir {
-        let dir = ws.state_dir.join("packets");
-        let out_path = dir.join(format!("{}.md", safe_task_filename(&task.task_id)));
-        write_symlink_safe_file(&out_path, &packet.markdown)?;
-        Some(out_path.display().to_string())
-    } else {
-        None
     };
-
-    Ok(json!({
+    let packet = match &parsed_prd {
+        Some(prd) => render_work_packet_with_prd(&input, prd)?,
+        None => render_work_packet(&input),
+    };
+    let written_path = params.write_to_packets_dir.then(|| {
+        ws.state_dir
+            .join("packets")
+            .join(format!("{}.md", safe_task_filename(&task.task_id)))
+    });
+    let data = json!({
         "task_id": packet.task_id,
         "variant": packet.variant,
         "review_tier": packet.review_tier,
-        "written_path": written_path,
+        "written_path": written_path.as_ref().map(|path| path.display().to_string()),
         "markdown": packet.markdown,
         "packet": packet.json,
-    }))
+    });
+    let result = ok_result("generate_work_packet", &data);
+    if result
+        .structured_content
+        .as_ref()
+        .and_then(|value| value.get("data"))
+        != Some(&data)
+    {
+        return Err(PacketError::UnsafeMandatoryContext.into());
+    }
+    // The stdio frame includes both text and structured content, the request
+    // ID and one trailing newline. Check it before publishing the file.
+    let response = JsonRpcResponse {
+        jsonrpc: JsonRpcVersion2_0,
+        id: request_id,
+        result,
+    };
+    canonical_json_bytes_with_limits(
+        &response,
+        CanonicalLimits {
+            max_bytes: DEFAULT_MAX_LINE_LENGTH - 1,
+            ..CanonicalLimits::default()
+        },
+    )
+    .map_err(|_| PacketError::DeliveryLimit)?;
+    if let Some(path) = written_path {
+        write_symlink_safe_file(&path, &packet.markdown)?;
+    }
+    Ok(response.result)
 }
 
 pub(crate) fn handle_get_attempt_view(

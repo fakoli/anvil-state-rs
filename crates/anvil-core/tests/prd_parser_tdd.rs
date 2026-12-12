@@ -1722,3 +1722,172 @@ fn rich_metadata_adjacent_values_and_https_paths_preserve_scope() {
     assert!(block.required);
     assert_eq!(block.asset_references, ["https://example.test/docs:alpha"]);
 }
+
+#[test]
+fn packet_controls_keep_wrapped_qualifiers_and_nested_fragments_once() {
+    let controls = r#"
+## Non-Goals
+
+- Replicate data
+  to a remote service.
+- Export user files
+without explicit consent.
+
+<!-- skipped -->
+```markdown
+- This example is not a control.
+```
+
+## Decisions
+
+- D007: Permit access only
+  to the owner.
+
+  Keep the following layout:
+
+  ```text
+  output/
+    draft
+  ```
+  - Preserve indentation.
+- D008: Sync explicitly.
+"#;
+    for separator in ["\n", "\r\n"] {
+        let source = format!("{LEAN_SPEC}{controls}").replace('\n', separator);
+        let parsed = parse_prd(&source).unwrap();
+        assert_eq!(
+            parsed.non_goals,
+            [
+                format!("Replicate data{separator}  to a remote service."),
+                format!("Export user files{separator}without explicit consent.")
+            ]
+        );
+        let start = source.find("D007:").unwrap();
+        let end = source.find("- D008:").unwrap();
+        assert_eq!(
+            parsed.decisions,
+            [source[start..end].trim_end(), "D008: Sync explicitly."]
+        );
+    }
+}
+
+#[test]
+fn packet_controls_accept_prose_and_numbered_items_but_ignore_empty_sections() {
+    let source = format!(
+        "{LEAN_SPEC}
+## Decisions
+D003: Keep drafts local.
+
+1. D004: Use atomic writes.
+2. D005: Keep the
+   previous version.
+
+## Non-Goals
+None declared.
+"
+    );
+    let parsed = parse_prd(&source).unwrap();
+    assert_eq!(
+        parsed.decisions,
+        [
+            "D003: Keep drafts local.",
+            "D004: Use atomic writes.",
+            "D005: Keep the\n   previous version."
+        ]
+    );
+    assert!(parsed.non_goals.is_empty());
+}
+
+#[test]
+fn packet_controls_keep_literal_comments_without_promoting_real_comments() {
+    let source = format!(
+        "{LEAN_SPEC}
+## Decisions
+- D001: Keep the literal `<!--` marker and `<!-- preview -->`.
+- D002: Keep <!-- hidden -->all writes local.
+- D003: Preserve this example.
+  - Example
+
+    ```html
+    <!-- example -->
+    ```
+<!--
+- D004: Hidden.
+-->
+- D005: End.
+"
+    );
+    let parsed = parse_prd(&source).unwrap();
+    assert_eq!(
+        parsed.decisions,
+        [
+            "D001: Keep the literal `<!--` marker and `<!-- preview -->`.",
+            "D002: Keep all writes local.",
+            "D003: Preserve this example.\n  - Example\n\n    ```html\n    <!-- example -->\n    ```",
+            "D005: End.",
+        ]
+    );
+}
+
+#[test]
+fn nested_resolutions_survive_packet_grouping_and_ignore_fenced_examples() {
+    let source = format!(
+        "{LEAN_SPEC}
+## Open Questions
+- OQ001: Where should drafts live?
+- OQ002: How should drafts sync?
+
+## Decisions
+- Storage:
+  - OQ001: Keep drafts local.
+
+  ```text
+  - OQ002: This is an example.
+  ```
+"
+    );
+    for (parent, padding) in [
+        ("- Storage:\n", "  "),
+        ("- Storage:\n\n", "    "),
+        ("- Storage:\n", "    "),
+        ("- Storage:\n", "     "),
+        ("10. Storage:\n", "    "),
+    ] {
+        for id in [
+            "OQ001:",
+            "<!-- rationale --> OQ001:",
+            "\nINDENT  OQ001:",
+            "<!-- first --> <!-- second --> OQ001:",
+            "<!-- first -->\nINDENT  <!-- second -->\nINDENT  OQ001:",
+            "<!-- rationale -->\nINDENT  OQ001:",
+            "<!-- a\nINDENT  b -->\nINDENT  **OQ001:**",
+        ] {
+            // A bare dash after prose is a Setext underline. Start a
+            // separate paragraph so this fixture actually exercises a list.
+            let gap = if id.starts_with('\n') && !parent.ends_with("\n\n") {
+                "\n"
+            } else {
+                ""
+            };
+            let id = id.replace("INDENT", padding);
+            let source = source.replace(
+                "- Storage:\n  - OQ001: Keep",
+                &format!("{parent}{gap}{padding}- {id} Keep"),
+            );
+            let questions = extract_prd_decisions("PRD-default", &source);
+            assert_eq!(
+                questions
+                    .decisions
+                    .iter()
+                    .map(|item| item.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["OQ002"],
+                "{source}"
+            );
+            assert!(
+                apply_prd_decision_resolution("PRD-default", &source, "OQ001", "Other answer")
+                    .is_err()
+            );
+        }
+    }
+}
