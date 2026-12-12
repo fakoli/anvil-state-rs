@@ -4481,6 +4481,33 @@ mod packet_context {
     }
 
     #[test]
+    fn overlapping_reference_destinations_survive_excluded_definitions() {
+        let source = format!(
+            "{LEAN}
+## Architecture & Technical Constraints
+[A][a] [B][b]
+### Other
+**Requirements:** R002
+
+[a]: docs/plan.md.bak
+[b]: docs/plan.md
+"
+        );
+        let prd = parse_prd(&source).unwrap();
+        for variant in [PacketVariant::Lightweight, PacketVariant::Full] {
+            let packet = render_work_packet_with_prd(&input(variant), &prd).unwrap();
+            for destination in ["docs/plan.md.bak", "docs/plan.md"] {
+                assert!(
+                    packet
+                        .markdown
+                        .lines()
+                        .any(|line| line == format!("Asset: {destination}"))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn reference_style_assets_are_checked_and_delivered_with_their_block() {
         let input = input(PacketVariant::Lightweight);
         let source = format!(

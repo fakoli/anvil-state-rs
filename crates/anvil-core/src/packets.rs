@@ -626,6 +626,16 @@ pub fn render_work_packet_with_prd(
             let mut has_external_reference = false;
             // A reference-style link can be defined outside the selected block.
             // Carry its destination without pulling unrelated sections into scope.
+            let mut carried = BTreeSet::new();
+            if !block.asset_references.is_empty() {
+                for event in Parser::new(&block.markdown) {
+                    if let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) =
+                        event
+                    {
+                        carried.insert(dest_url.into_string());
+                    }
+                }
+            }
             for destination in &block.asset_references {
                 if unsafe_instruction(destination) {
                     if mandatory {
@@ -636,7 +646,7 @@ pub fn render_work_packet_with_prd(
                     fragment = REDACTED.to_owned();
                     break;
                 }
-                if !fragment.contains(destination) {
+                if carried.insert(destination.clone()) {
                     has_external_reference = true;
                     fragment.push_str("\nAsset: ");
                     fragment.push_str(destination);
