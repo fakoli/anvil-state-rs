@@ -3713,19 +3713,35 @@ struct AnchoredOpenQuestion {
     line_idx: usize,
 }
 
-// Packets retain nested decisions with their parent. Resolution still needs
-// each item ID, excluding examples in fenced or inline code.
-fn resolved_decision_ids(decisions: &[String]) -> BTreeSet<String> {
-    let mut ids = BTreeSet::new();
-    for decision in decisions {
-        ids.extend(extract_leading_decision_id(decision));
-        if decision.contains('\n') {
-            for (event, range) in MdParser::new(decision).into_offset_iter() {
-                if matches!(event, MdEvent::Start(Tag::Item)) {
-                    ids.extend(extract_leading_decision_id(list_item_content(
-                        &decision[range],
-                    )));
+// Packets group nested decisions with their parent. Parse the original list
+// for resolution: removing the parent marker changes indented items into code.
+fn resolved_decision_ids(markdown: &str, decisions: &[String]) -> BTreeSet<String> {
+    let mut ids = decisions
+        .iter()
+        .filter_map(|text| extract_leading_decision_id(text))
+        .collect::<BTreeSet<_>>();
+    if !decisions.iter().any(|text| text.contains('\n')) {
+        return ids;
+    }
+    let headings = extract_root_atx_headings(markdown, &compute_line_starts(markdown));
+    for (group, end) in h2_section_ranges(&headings, markdown.len()) {
+        let Some(section) = group
+            .first()
+            .filter(|h| normalize_section_name(&h.text) == "decisions")
+        else {
+            continue;
+        };
+        let body = &markdown[section.end..end];
+        let mut quote_end = 0;
+        for (event, range) in MdParser::new(body).into_offset_iter() {
+            match event {
+                MdEvent::Start(Tag::BlockQuote(_)) => quote_end = quote_end.max(range.end),
+                MdEvent::Start(Tag::Item) if range.start >= quote_end => {
+                    if let Some(line) = body[range].lines().next() {
+                        ids.extend(extract_leading_decision_id(list_item_content(line)));
+                    }
                 }
+                _ => {}
             }
         }
     }
@@ -4133,7 +4149,7 @@ pub fn extract_prd_decisions_from_parsed(
     markdown: &str,
     parsed: &ParsedPrd,
 ) -> PrdDecisionsReport {
-    let resolved_ids = resolved_decision_ids(&parsed.decisions);
+    let resolved_ids = resolved_decision_ids(markdown, &parsed.decisions);
 
     let needs_decisions = extract_needs_decisions_anchored(prd_id, markdown, &resolved_ids);
     let open_questions = extract_open_questions_anchored(prd_id, markdown, &resolved_ids);
@@ -4288,7 +4304,7 @@ pub fn apply_prd_decision_resolution(
     }
 
     let parsed = parse_prd(markdown)?;
-    let resolved_ids = resolved_decision_ids(&parsed.decisions);
+    let resolved_ids = resolved_decision_ids(markdown, &parsed.decisions);
 
     let needs_decisions = extract_needs_decisions_anchored(prd_id, markdown, &resolved_ids);
     let open_questions = extract_open_questions_anchored(prd_id, markdown, &resolved_ids);

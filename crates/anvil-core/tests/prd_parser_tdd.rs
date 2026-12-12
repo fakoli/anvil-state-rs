@@ -1846,16 +1846,19 @@ fn nested_resolutions_survive_packet_grouping_and_ignore_fenced_examples() {
   ```
 "
     );
-    let questions = extract_prd_decisions("PRD-default", &source);
-    assert_eq!(
-        questions
-            .decisions
-            .iter()
-            .map(|item| item.id.as_str())
-            .collect::<Vec<_>>(),
-        ["OQ002"]
-    );
-    assert!(
-        apply_prd_decision_resolution("PRD-default", &source, "OQ001", "Other answer").is_err()
-    );
+    for prefix in ["- Storage:\n  ", "- Storage:\n\n    ", "10. Storage:\n    "] {
+        let source = source.replace("- Storage:\n  ", prefix);
+        let questions = extract_prd_decisions("PRD-default", &source);
+        assert_eq!(
+            questions
+                .decisions
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["OQ002"]
+        );
+        assert!(
+            apply_prd_decision_resolution("PRD-default", &source, "OQ001", "Other answer").is_err()
+        );
+    }
 }
