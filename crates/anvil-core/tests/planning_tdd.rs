@@ -1763,6 +1763,7 @@ fn rich_evidence_distinguishes_filled_labels_from_prompts_and_links() {
         "
 ## Success Metrics & KPIs
 TODO:
+Metric: completion
 Target: 99%
 ",
         "
@@ -1833,14 +1834,27 @@ Migration: backfill drafts.
 [help]: docs/help.md
 "#
     );
-    let report = assess_behavioral_readiness_with_profile(
-        &parse_prd(&source).unwrap(),
-        ReadinessProfile::Rich,
-    );
-    let ids: Vec<_> = report
-        .findings
-        .iter()
-        .map(|finding| finding.id.as_str())
-        .collect();
-    assert_eq!(ids, ["BR-RICH-KPI", "BR-RICH-ROLLOUT"]);
+    for link in ["[the guide][help]", "[help][]", "[help]"] {
+        let document = source.replace("[the guide][help]", link);
+        let assess = |input: &str| {
+            assess_behavioral_readiness_with_profile(
+                &parse_prd(input).unwrap(),
+                ReadinessProfile::Rich,
+            )
+            .findings
+            .into_iter()
+            .map(|finding| finding.id)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            assess(&document),
+            ["BR-RICH-KPI", "BR-RICH-ROLLOUT"],
+            "{link}"
+        );
+        assert!(
+            assess(&document.replace("Editors", "[role]"))
+                .iter()
+                .any(|id| id == "BR-001")
+        );
+    }
 }

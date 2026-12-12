@@ -616,6 +616,7 @@ fn decision_text(prd: &ParsedPrd, kind: RichSectionKind) -> String {
     else {
         return decisions;
     };
+    let shortcut_labels = std::cell::OnceCell::new();
     for block in &section.blocks {
         let mut body = String::new();
         let mut skip_text = false;
@@ -623,9 +624,33 @@ fn decision_text(prd: &ParsedPrd, kind: RichSectionKind) -> String {
         // Reference definitions can live in another section. Only their
         // visible labels matter here. Bare [role] prompts remain plain text.
         let external_label = |link: pulldown_cmark::BrokenLink<'_>| {
-            (!block.asset_references.is_empty()
-                && matches!(link.link_type, LinkType::Reference | LinkType::Collapsed))
-            .then(|| ("".into(), "".into()))
+            if block.asset_references.is_empty() {
+                return None;
+            }
+            if link.link_type == LinkType::Shortcut {
+                let labels = shortcut_labels.get_or_init(|| {
+                    let mut labels = BTreeSet::new();
+                    for fragment in prd
+                        .rich_context
+                        .sections
+                        .iter()
+                        .flat_map(|section| &section.blocks)
+                    {
+                        let parser = Parser::new(&fragment.markdown);
+                        labels.extend(
+                            parser
+                                .reference_definitions()
+                                .iter()
+                                .map(|(label, _)| label.to_lowercase()),
+                        );
+                    }
+                    labels
+                });
+                if !labels.contains(&link.reference.to_lowercase()) {
+                    return None;
+                }
+            }
+            Some(("".into(), "".into()))
         };
         for event in Parser::new_with_broken_link_callback(
             &block.markdown,
@@ -667,9 +692,14 @@ fn decision_text(prd: &ParsedPrd, kind: RichSectionKind) -> String {
                 if is_scope_metadata(line) {
                     continue;
                 }
-                if label_value(line).is_some()
-                    && !UNFINISHED.contains(&answer.trim_end_matches(':'))
-                {
+                if UNFINISHED.contains(&line.trim_end_matches(':')) {
+                    // A standalone marker introduces all following lines in
+                    // this paragraph, even if several have their own labels.
+                    append_decision(&mut decisions, &answer);
+                    answer.clear();
+                    break;
+                }
+                if label_value(line).is_some() {
                     append_decision(&mut decisions, &answer);
                     answer.clear();
                 }
