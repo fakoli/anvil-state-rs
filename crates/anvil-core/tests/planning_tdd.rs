@@ -1762,6 +1762,11 @@ fn rich_evidence_distinguishes_filled_labels_from_prompts_and_links() {
     for context in [
         "
 ## Success Metrics & KPIs
+TODO:
+Target: 99%
+",
+        "
+## Success Metrics & KPIs
 KPI 1: Improve save performance.
 ## Architecture & Technical Constraints
 Security:
@@ -1794,8 +1799,9 @@ If [condition], [response].
 <https://example.test/rollout/rollback>
 ",
     ] {
+        let actual = assess(context);
         for id in &empty {
-            assert!(assess(context).contains(id), "missing {id} for {context}");
+            assert!(actual.contains(id), "missing {id} for {context}");
         }
     }
     assert!(
@@ -1809,4 +1815,32 @@ Migration: backfill drafts.
         .iter()
         .any(|id| id == "BR-RICH-CONSTRAINTS")
     );
+}
+
+#[test]
+fn cross_block_reference_labels_and_inline_code_are_not_unfinished_prompts() {
+    use anvil_core::{ReadinessProfile, assess_behavioral_readiness_with_profile, parse_prd};
+    let source = format!(
+        r#"{READINESS_PRD}
+## Target Users & Journeys
+Editors follow [the guide][help].
+## Edge Cases & Failure Modes
+On error show [the guide][help].
+## Architecture & Technical Constraints
+Security: enforce `{{"flags": [true]}}`.
+Migration: backfill drafts.
+### References
+[help]: docs/help.md
+"#
+    );
+    let report = assess_behavioral_readiness_with_profile(
+        &parse_prd(&source).unwrap(),
+        ReadinessProfile::Rich,
+    );
+    let ids: Vec<_> = report
+        .findings
+        .iter()
+        .map(|finding| finding.id.as_str())
+        .collect();
+    assert_eq!(ids, ["BR-RICH-KPI", "BR-RICH-ROLLOUT"]);
 }

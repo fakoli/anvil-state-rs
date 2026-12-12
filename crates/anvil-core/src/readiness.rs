@@ -620,7 +620,18 @@ fn decision_text(prd: &ParsedPrd, kind: RichSectionKind) -> String {
         let mut body = String::new();
         let mut skip_text = false;
         let mut has_heading = false;
-        for event in Parser::new(&block.markdown) {
+        // Reference definitions can live in another section. Only their
+        // visible labels matter here. Bare [role] prompts remain plain text.
+        let external_label = |link: pulldown_cmark::BrokenLink<'_>| {
+            (!block.asset_references.is_empty()
+                && matches!(link.link_type, LinkType::Reference | LinkType::Collapsed))
+            .then(|| ("".into(), "".into()))
+        };
+        for event in Parser::new_with_broken_link_callback(
+            &block.markdown,
+            pulldown_cmark::Options::empty(),
+            Some(external_label),
+        ) {
             match event {
                 Event::Start(Tag::Heading { .. }) if body.is_empty() => has_heading = true,
                 Event::Start(
@@ -631,7 +642,12 @@ fn decision_text(prd: &ParsedPrd, kind: RichSectionKind) -> String {
                     },
                 ) => skip_text = true,
                 Event::End(TagEnd::CodeBlock | TagEnd::Link) => skip_text = false,
-                Event::Text(text) | Event::Code(text) if !skip_text => body.push_str(&text),
+                Event::Text(text) if !skip_text => body.push_str(&text),
+                // Retain inline identifiers and targets, but do not interpret
+                // code syntax (JSON arrays, generic types) as prompt delimiters.
+                Event::Code(text) if !skip_text => {
+                    body.push_str(&text.replace(['[', '<', '{', ':'], " "));
+                }
                 Event::SoftBreak | Event::HardBreak => body.push('\n'),
                 Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::Heading(_)) => {
                     body.push_str("\n\n");
@@ -651,7 +667,9 @@ fn decision_text(prd: &ParsedPrd, kind: RichSectionKind) -> String {
                 if is_scope_metadata(line) {
                     continue;
                 }
-                if label_value(line).is_some() {
+                if label_value(line).is_some()
+                    && !UNFINISHED.contains(&answer.trim_end_matches(':'))
+                {
                     append_decision(&mut decisions, &answer);
                     answer.clear();
                 }
@@ -694,12 +712,14 @@ fn label_value(line: &str) -> Option<&str> {
     .then(|| value.trim())
 }
 
+const UNFINISHED: &[&str] = &["todo", "tbd", "tbc", "fixme", "placeholder"];
+
 fn append_decision(decisions: &mut String, line: &str) {
     let value = label_value(line).unwrap_or(line);
     let prompt = ["describe ", "specify ", "enter ", "define ", "fill in "];
     if !value.chars().any(char::is_alphanumeric)
         || value.ends_with(['?', ':'])
-        || contains_any_word(line, &["todo", "tbd", "tbc", "fixme", "placeholder"])
+        || contains_any_word(line, UNFINISHED)
         || prompt.iter().any(|prefix| value.starts_with(prefix))
         || value.contains("{{")
         || value
