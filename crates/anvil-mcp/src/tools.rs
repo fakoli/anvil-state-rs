@@ -4244,9 +4244,13 @@ pub(crate) fn handle_assess_prd(
         ..ScopeArgs::default()
     };
     let ws = resolve_workspace(server, &scope, None)?;
-    let prd_opt = effective_prd(scope.prd, server.env_lookup());
+    // Explicit selectors, including empty ones, must reach the CLI's validation.
+    let requested = params
+        .id
+        .or(params.prd)
+        .or_else(|| effective_prd(None, server.env_lookup()));
     let file = params.file.as_deref().map(Path::new);
-    let prd_id = match params.id.as_deref().or(prd_opt.as_deref()) {
+    let prd_id = match requested.as_deref() {
         Some(raw) => normalize_prd_input(raw)?,
         None => implicit_assessment_prd(&ws.state_dir, file)?,
     };

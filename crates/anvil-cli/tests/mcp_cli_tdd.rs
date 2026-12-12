@@ -522,6 +522,10 @@ fn mcp_stdio_assessment_matches_cli_profiles_sources_and_errors() {
     .unwrap();
     for (flag, value, code) in [
         ("profile", "release", "invalid_input"),
+        ("prd", "", "invalid_input"),
+        ("prd", "  ", "invalid_input"),
+        ("id", "", "invalid_input"),
+        ("id", "  ", "invalid_input"),
         ("id", "v4", "not_found"),
         ("prd", "v4", "not_found"),
         ("file", "absent.md", "io_error"),
