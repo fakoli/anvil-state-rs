@@ -1930,3 +1930,212 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_legacy_choices_worktree_reuse_
     assert_eq!(st_oob_map, StatusCode::FORBIDDEN);
     assert_eq!(oob_map_err.error.code, "browse_root_violation");
 }
+
+#[test]
+fn workspaces_tdd_v04_t003_security_regressions_rust_home_symlink_state_main_root_and_mixed_legacy_db()
+ {
+    use anvil_server::workspaces::{WorkspaceRegistry, WorkspaceStateStatus};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let custom_rust_home = tmp.path().join("var-lib-anvil");
+    let workspaces_root = tmp.path().join("workspaces");
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&custom_rust_home).expect("mkdir custom_rust_home");
+    fs::create_dir_all(&workspaces_root).expect("mkdir workspaces");
+    fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+    let now = Timestamp::parse_rfc3339_z("2026-12-11T12:00:00Z").expect("ts");
+
+    // 1. Distinct `home_dir` + explicit `rust_home` (`ANVIL_RS_HOME` container model):
+    //    `browse_filesystem`, `inspect_workspace_registration`, and `initialize_fresh: true`
+    //    MUST resolve & write under `custom_rust_home`, NOT `<home>/.anvil-rs`!
+    let custom_repo = workspaces_root.join("container-app");
+    fs::create_dir_all(custom_repo.join(".git")).expect("mkdir container-app .git");
+    let canon_custom_repo = fs::canonicalize(&custom_repo).expect("canon custom_repo");
+    let expected_custom_state = anvil_store::resolve_workspace_paths_in_rust_home(
+        &canon_custom_repo,
+        &custom_rust_home,
+        StateLayout::Home,
+    )
+    .expect("custom rust home paths")
+    .state_dir;
+
+    let reg = WorkspaceRegistry::new(Vec::new(), None, Some(home.clone()))
+        .expect("reg")
+        .with_rust_home(Some(custom_rust_home.clone()))
+        .expect("rust_home")
+        .with_browse_root(Some(workspaces_root.clone()))
+        .expect("browse_root");
+
+    let (opened_fresh, action) = reg
+        .open_workspace_with_options(
+            &custom_repo.to_string_lossy(),
+            Some("Container App"),
+            &[],
+            true,
+            Some(&actor()),
+        )
+        .expect("fresh init under custom rust_home");
+    assert_eq!(action, RepositoryOpenActionV2::Opened);
+    assert_eq!(opened_fresh.repo.project_id, "container-app");
+    assert!(
+        expected_custom_state.join("state.db").is_file(),
+        "fresh init must write under custom rust_home, not $HOME/.anvil-rs"
+    );
+    assert!(
+        !home.join(ANVIL_STATE_DIRNAME).exists(),
+        "$HOME/.anvil-rs must remain untouched when explicit rust_home is set"
+    );
+
+    let browse_custom = reg.browse_filesystem(None).expect("browse custom");
+    let app_entry = browse_custom
+        .entries
+        .iter()
+        .find(|e| e.name == "container-app")
+        .expect("container-app entry");
+    assert!(app_entry.has_anvil_state);
+    assert_eq!(app_entry.project_id.as_deref(), Some("container-app"));
+
+    // 2. Mixed `.anvil-rs` containing BOTH valid `state.db`+`events.jsonl` AND legacy `anvil.db`:
+    //    MUST NOT register as `RustInitialized` (must fail closed as `unsupported_source_format`
+    //    and report `has_anvil_state: false` in browse)!
+    let (mixed_repo, mixed_state, _) = seed_local_repo(
+        &workspaces_root,
+        "mixed-db-repo",
+        "mixed-proj",
+        "Mixed Proj",
+    );
+    fs::write(mixed_state.join("anvil.db"), b"legacy-sqlite-bytes").expect("write anvil.db");
+
+    let mixed_insp = reg
+        .inspect_workspace_registration(&mixed_repo.to_string_lossy(), &[])
+        .expect("inspect mixed");
+    assert_eq!(
+        mixed_insp.state_status,
+        WorkspaceStateStatus::UnsupportedFormat
+    );
+    let mixed_open_err = reg
+        .open_workspace(&mixed_repo.to_string_lossy(), None)
+        .expect_err("mixed .anvil-rs with anvil.db must fail closed");
+    assert_eq!(mixed_open_err.code, "unsupported_source_format");
+
+    let browse_after_mixed = reg.browse_filesystem(None).expect("browse mixed");
+    let mixed_entry = browse_after_mixed
+        .entries
+        .iter()
+        .find(|e| e.name == "mixed-db-repo")
+        .expect("mixed entry");
+    assert!(
+        !mixed_entry.has_anvil_state,
+        "mixed .anvil-rs with anvil.db must not appear as valid Rust state in browse"
+    );
+
+    // 3. Symlinked `<browse_root>/sym-state-repo/.anvil-rs -> <outside>/real/.anvil-rs`:
+    //    MUST NOT leak outside `project_id`/`project_name` during browse and MUST fail closed on open!
+    #[cfg(unix)]
+    {
+        let (_outside_repo, outside_state, _) = seed_local_repo(
+            &outside_dir,
+            "outside-secret-repo",
+            "secret-proj",
+            "Secret Proj",
+        );
+        let sym_state_repo = workspaces_root.join("sym-state-repo");
+        fs::create_dir_all(&sym_state_repo).expect("mkdir sym-state-repo");
+        std::os::unix::fs::symlink(&outside_state, sym_state_repo.join(ANVIL_STATE_DIRNAME))
+            .expect("symlink .anvil-rs");
+
+        let browse_sym = reg.browse_filesystem(None).expect("browse sym");
+        let sym_entry = browse_sym
+            .entries
+            .iter()
+            .find(|e| e.name == "sym-state-repo")
+            .expect("sym-state-repo entry");
+        assert!(
+            !sym_entry.has_anvil_state,
+            "symlinked .anvil-rs must not report has_anvil_state during browse"
+        );
+        assert_eq!(
+            sym_entry.project_id, None,
+            "symlinked .anvil-rs must never leak outside project_id during browse"
+        );
+        assert_eq!(
+            sym_entry.project_name, None,
+            "symlinked .anvil-rs must never leak outside project_name during browse"
+        );
+
+        let sym_open_err = reg
+            .open_workspace(&sym_state_repo.to_string_lossy(), None)
+            .expect_err("symlinked .anvil-rs must fail closed");
+        assert_eq!(sym_open_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(sym_open_err.code, "browse_root_violation");
+    }
+
+    // 4. Linked git worktree inside `browse_root` whose primary repo is OUTSIDE `browse_root`:
+    //    MUST NOT probe local `<outside_primary>/.anvil-rs` or `<outside_primary>/.anvil`,
+    //    while STILL reusing a trusted `$ANVIL_RS_HOME` workspace if one exists!
+    let outside_primary = outside_dir.join("outside-git-primary");
+    let inside_wt = workspaces_root.join("inside-linked-wt");
+    init_real_git_repo_and_worktree(&outside_primary, &inside_wt);
+
+    // Seed local `<outside_primary>/.anvil-rs` and `<outside_primary>/.anvil` outside `browse_root`.
+    let outside_local_state = outside_primary.join(ANVIL_STATE_DIRNAME);
+    let _out_store = Store::init(
+        &outside_local_state,
+        ProjectId::new("outside-local-secret").expect("pid"),
+        "Outside Local Secret".to_owned(),
+        actor(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .expect("init outside local store");
+    fs::create_dir_all(outside_primary.join(".anvil")).expect("mkdir outside .anvil");
+    fs::write(
+        outside_primary.join(".anvil").join("config.yaml"),
+        "state_layout: local\n",
+    )
+    .expect("write outside legacy config");
+
+    let wt_insp_confined = reg
+        .inspect_workspace_registration(&inside_wt.to_string_lossy(), &[])
+        .expect("inspect inside_wt");
+    assert_eq!(
+        wt_insp_confined.state_status,
+        WorkspaceStateStatus::Uninitialized,
+        "linked worktree must not probe local .anvil-rs or .anvil on main_root outside browse_root"
+    );
+    assert_eq!(wt_insp_confined.project_id, None);
+
+    // Now seed trusted `$ANVIL_RS_HOME` workspace for `outside_primary` -> worktree reuses it cleanly!
+    let canon_outside_primary = fs::canonicalize(&outside_primary).expect("canon outside primary");
+    let trusted_home_state = anvil_store::resolve_workspace_paths_in_rust_home(
+        &canon_outside_primary,
+        &custom_rust_home,
+        StateLayout::Home,
+    )
+    .expect("trusted home state")
+    .state_dir;
+    let _trusted_store = Store::init(
+        &trusted_home_state,
+        ProjectId::new("trusted-rust-home-wt").expect("pid"),
+        "Trusted Rust Home WT".to_owned(),
+        actor(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .expect("init trusted home store");
+
+    let wt_insp_trusted = reg
+        .inspect_workspace_registration(&inside_wt.to_string_lossy(), &[])
+        .expect("inspect inside_wt with trusted rust home");
+    assert_eq!(
+        wt_insp_trusted.state_status,
+        WorkspaceStateStatus::RustInitialized
+    );
+    assert_eq!(
+        wt_insp_trusted.project_id.as_deref(),
+        Some("trusted-rust-home-wt")
+    );
+}
