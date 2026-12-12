@@ -16,9 +16,10 @@
 //!   separated from CLI `$ANVIL_RS_HOME/config.yaml` with zero legacy fallback.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anvil_core::{ActorId, Timestamp, redact_text};
 use anvil_mcp::serve_catalog::{
@@ -32,7 +33,7 @@ use anvil_server::{
     AnvilServer, DEFAULT_API_KEY_ENV, DEFAULT_LOOPBACK_HOST, DEFAULT_LOOPBACK_PORT,
     EnrolledRepository, ParsedUpstreamOrigin, ServerConfig, ServerError, TailscaleAuthConfig,
     WebAuthMode, is_strict_loopback_v4, load_api_key_from_env, load_api_key_from_file,
-    parse_bind_addr, validate_remote_host_id,
+    parse_bind_addr, parse_loopback_bind_addr, validate_remote_host_id,
 };
 use anvil_store::{LEGACY_ANVIL_STATE_DIRNAME, Store};
 use clap::{Args, Subcommand};
@@ -43,6 +44,11 @@ use crate::workspace::{
     CliError, GlobalOpts, bound_error_message, env_home_dir, is_bidi_control,
     is_initialized_state_dir, resolve_cli_rust_home_dir, resolve_workspace,
 };
+
+const DEFAULT_HEALTHCHECK_TIMEOUT_MS: u64 = 2_000;
+const MIN_HEALTHCHECK_TIMEOUT_MS: u64 = 100;
+const MAX_HEALTHCHECK_TIMEOUT_MS: u64 = 30_000;
+const MAX_HEALTHCHECK_RESPONSE_BYTES: usize = 16 * 1024;
 
 /// CLI flags for `anvil-rs serve` (visible alias: `anvil-rs web`).
 #[derive(Debug, Args)]
@@ -193,6 +199,20 @@ pub enum ServeCommand {
         #[arg(long)]
         clear_origins: bool,
     },
+    /// Probe a running `anvil-rs web` instance via `GET /api/v2/healthz` with zero external tools or credentials.
+    Healthcheck {
+        /// Loopback host to probe (strictly `127.0.0.1` only; all other hosts fail closed).
+        #[arg(long)]
+        host: Option<String>,
+
+        /// TCP port to probe (`1..=65535`; defaults to parent `--port`, catalog `port`, or `8780`).
+        #[arg(long, env = "ANVIL_WEB_PORT")]
+        port: Option<u16>,
+
+        /// Total probe timeout in milliseconds (`100..=30000`, default `2000`).
+        #[arg(long, default_value_t = DEFAULT_HEALTHCHECK_TIMEOUT_MS)]
+        timeout_ms: u64,
+    },
 }
 
 fn map_catalog_err(err: ServeCatalogError) -> CliError {
@@ -253,10 +273,40 @@ fn remote_host_entry_to_json(host: &CatalogRemoteHostEntry) -> serde_json::Value
     })
 }
 
-/// Dispatch `anvil-rs serve` / `anvil-rs web` and its catalog subcommands (`enroll`, `list`, `unenroll`, `host-add`, `host-list`, `host-remove`, `config`).
+/// Dispatch `anvil-rs serve` / `anvil-rs web` and its catalog/healthcheck subcommands (`enroll`, `list`, `unenroll`, `host-add`, `host-list`, `host-remove`, `config`, `healthcheck`).
 pub fn handle_serve(args: ServeArgs, global: &GlobalOpts) -> Result<CommandOutput, CliError> {
+    if matches!(args.action, Some(ServeCommand::Healthcheck { .. })) {
+        let Some(ServeCommand::Healthcheck {
+            host,
+            port,
+            timeout_ms,
+        }) = args.action
+        else {
+            return Err(CliError::InvalidInput(
+                "unexpected healthcheck dispatch".to_owned(),
+            ));
+        };
+        return handle_healthcheck(
+            host.as_deref(),
+            port.or(args.port),
+            timeout_ms,
+            args.config.as_deref(),
+            global,
+        );
+    }
     let catalog_loc = resolve_catalog_location(args.config.as_deref(), global)?;
     match args.action {
+        Some(ServeCommand::Healthcheck {
+            host,
+            port,
+            timeout_ms,
+        }) => handle_healthcheck(
+            host.as_deref(),
+            port.or(args.port),
+            timeout_ms,
+            args.config.as_deref(),
+            global,
+        ),
         Some(ServeCommand::Enroll {
             path,
             label,
@@ -1415,6 +1465,7 @@ fn emit_readiness(info: ReadinessInfo<'_>) -> Result<(), CliError> {
             json!({
                 "catalog": "/api/v2/catalog",
                 "events": "/api/v2/events",
+                "healthz": "/api/v2/healthz",
                 "hosts": "/api/v2/hosts",
                 "ui": "/",
             }),
@@ -1463,6 +1514,220 @@ fn emit_readiness(info: ReadinessInfo<'_>) -> Result<(), CliError> {
         let _ = writeln!(stderr, "Note: {hint}");
     }
     Ok(())
+}
+
+fn decode_http_response_body(headers: &str, raw_body: &[u8]) -> Result<Vec<u8>, CliError> {
+    let is_chunked = headers.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    if !is_chunked {
+        return Ok(raw_body.to_vec());
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw_body.len() {
+        let Some(rel) = raw_body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(CliError::Server(ServerError::Runtime(
+                "healthcheck received truncated chunked response".to_owned(),
+            )));
+        };
+        let size_line = String::from_utf8_lossy(&raw_body[pos..pos + rel]);
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let len = usize::from_str_radix(hex_part, 16).map_err(|_| {
+            CliError::Server(ServerError::Runtime(
+                "healthcheck received malformed chunked encoding".to_owned(),
+            ))
+        })?;
+        pos += rel + 2;
+        if len == 0 {
+            return Ok(out);
+        }
+        let end = pos.checked_add(len).ok_or_else(|| {
+            CliError::Server(ServerError::Runtime(
+                "healthcheck chunk size overflow".to_owned(),
+            ))
+        })?;
+        if end + 2 > raw_body.len() || &raw_body[end..end + 2] != b"\r\n" {
+            return Err(CliError::Server(ServerError::Runtime(
+                "healthcheck received incomplete chunk payload".to_owned(),
+            )));
+        }
+        out.extend_from_slice(&raw_body[pos..end]);
+        pos = end + 2;
+    }
+    Err(CliError::Server(ServerError::Runtime(
+        "healthcheck received unterminated chunked response".to_owned(),
+    )))
+}
+
+fn handle_healthcheck(
+    explicit_host: Option<&str>,
+    explicit_port: Option<u16>,
+    timeout_ms: u64,
+    explicit_config: Option<&Path>,
+    global: &GlobalOpts,
+) -> Result<CommandOutput, CliError> {
+    if !(MIN_HEALTHCHECK_TIMEOUT_MS..=MAX_HEALTHCHECK_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(CliError::InvalidInput(format!(
+            "--timeout-ms must be between {MIN_HEALTHCHECK_TIMEOUT_MS} and {MAX_HEALTHCHECK_TIMEOUT_MS}"
+        )));
+    }
+    let effective_port = match explicit_port {
+        Some(0) => {
+            return Err(CliError::InvalidInput(
+                "healthcheck --port must be between 1 and 65535".to_owned(),
+            ));
+        }
+        Some(p) => p,
+        None => {
+            let catalog_port = resolve_catalog_location(explicit_config, global)
+                .ok()
+                .and_then(|loc| load_catalog(&loc).ok())
+                .and_then(|cat| cat.port);
+            catalog_port.unwrap_or(DEFAULT_LOOPBACK_PORT)
+        }
+    };
+    let probe_host = explicit_host.unwrap_or(DEFAULT_LOOPBACK_HOST);
+    let addr = parse_loopback_bind_addr(probe_host, effective_port)?;
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(timeout_ms);
+    let remaining_or_timeout = || -> Result<Duration, CliError> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(CliError::Server(ServerError::Runtime(format!(
+                "healthcheck timed out after {timeout_ms}ms probing http://{addr}/api/v2/healthz"
+            ))));
+        }
+        Ok(rem)
+    };
+
+    let mut stream = TcpStream::connect_timeout(&addr, remaining_or_timeout()?).map_err(|err| {
+        CliError::Server(ServerError::Runtime(format!(
+            "healthcheck failed to connect to http://{addr}/api/v2/healthz: {}",
+            err.kind()
+        )))
+    })?;
+
+    // Send a minimal, credential-free HTTP/1.1 GET /api/v2/healthz request.
+    let request = format!(
+        "GET /api/v2/healthz HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .set_write_timeout(Some(remaining_or_timeout()?))
+        .map_err(CliError::Io)?;
+    stream.write_all(request.as_bytes()).map_err(|err| {
+        CliError::Server(ServerError::Runtime(format!(
+            "healthcheck failed writing request to http://{addr}/api/v2/healthz: {}",
+            err.kind()
+        )))
+    })?;
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        let rem = remaining_or_timeout()?;
+        stream.set_read_timeout(Some(rem)).map_err(CliError::Io)?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len().saturating_add(n) > MAX_HEALTHCHECK_RESPONSE_BYTES {
+                    return Err(CliError::Server(ServerError::Runtime(format!(
+                        "healthcheck response exceeded maximum size of {MAX_HEALTHCHECK_RESPONSE_BYTES} bytes"
+                    ))));
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(CliError::Server(ServerError::Runtime(format!(
+                    "healthcheck timed out after {timeout_ms}ms probing http://{addr}/api/v2/healthz"
+                ))));
+            }
+            Err(err) => {
+                return Err(CliError::Server(ServerError::Runtime(format!(
+                    "healthcheck failed reading response from http://{addr}/api/v2/healthz: {}",
+                    err.kind()
+                ))));
+            }
+        }
+    }
+
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(CliError::Server(ServerError::Runtime(
+            "healthcheck received malformed HTTP response without header separator".to_owned(),
+        )));
+    };
+    let header_text = String::from_utf8_lossy(&raw[..sep]);
+    let http_status = header_text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            CliError::Server(ServerError::Runtime(
+                "healthcheck received malformed HTTP status line".to_owned(),
+            ))
+        })?;
+    if http_status != 200 {
+        return Err(CliError::Server(ServerError::Runtime(format!(
+            "healthcheck endpoint returned HTTP {http_status} (expected 200)"
+        ))));
+    }
+
+    let body_bytes = decode_http_response_body(&header_text, &raw[sep + 4..])?;
+    let payload: serde_json::Value = serde_json::from_slice(&body_bytes).map_err(|_| {
+        CliError::Server(ServerError::Runtime(
+            "healthcheck response body is not valid JSON".to_owned(),
+        ))
+    })?;
+    if payload.get("status").and_then(serde_json::Value::as_str) != Some("ok") {
+        return Err(CliError::Server(ServerError::Runtime(
+            "healthcheck payload did not report status=\"ok\"".to_owned(),
+        )));
+    }
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let version = payload
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let uptime_ms = payload
+        .get("uptime_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let writable = payload
+        .get("writable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let enrolled_repos = payload
+        .get("enrolled_repos")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+
+    let text = format!(
+        "Healthy (HTTP 200, version={version}, uptime_ms={uptime_ms}, writable={writable}, enrolled_repos={enrolled_repos}, elapsed_ms={elapsed_ms})"
+    );
+    Ok(CommandOutput::ok(
+        text,
+        json!({
+            "healthy": true,
+            "status": "ok",
+            "http_status": http_status,
+            "port": effective_port,
+            "elapsed_ms": elapsed_ms,
+            "version": version,
+            "uptime_ms": uptime_ms,
+            "writable": writable,
+            "enrolled_repos": enrolled_repos,
+        }),
+    ))
 }
 
 async fn shutdown_signal() {

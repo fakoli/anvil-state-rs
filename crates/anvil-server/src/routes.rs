@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anvil_core::{
     ActorId, ClaimId, MAX_PRD_BYTES, PrdId, TaskId, TaskPriority, TaskStatus, Timestamp,
@@ -107,6 +107,7 @@ pub struct AppState {
     pub score_jobs: Arc<ScoreJobRegistry>,
     pub execution_runner: Arc<LocalExecutionRunner>,
     pub execution_path_override: Option<OsString>,
+    pub started_at: Instant,
 }
 
 impl AppState {
@@ -309,11 +310,12 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
     let max_body = state.max_body_bytes;
 
     Router::new()
-        // 1-9: Global, SSE, and dynamic workspace lifecycle endpoints
+        // 1-10: Global, health, SSE, and dynamic workspace lifecycle endpoints
         .route("/api/v2/catalog", get(get_catalog))
         .route("/api/v2/events", get(stream_events))
         .route("/api/v2/filesystem/browse", get(browse_filesystem))
         .route("/api/v2/harnesses", get(list_harnesses))
+        .route("/api/v2/healthz", get(get_healthz))
         .route("/api/v2/host", get(get_host_diagnostics))
         .route("/api/v2/hosts", get(list_hosts))
         .route("/api/v2/inbox", get(get_inbox))
@@ -709,6 +711,22 @@ async fn list_hosts(
 }
 
 const MAX_HOST_DIAGNOSTIC_SCORE_JOBS: usize = 32;
+
+async fn get_healthz(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    reject_any_query(&uri)?;
+    let uptime_ms = u64::try_from(state.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let enrolled_repos = state.workspaces.enrolled_repositories().len();
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_ms": uptime_ms,
+        "writable": state.security.allow_writes(),
+        "enrolled_repos": enrolled_repos,
+    })))
+}
 
 async fn get_host_diagnostics(
     State(state): State<Arc<AppState>>,
