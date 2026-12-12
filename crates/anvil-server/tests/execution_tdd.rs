@@ -2082,3 +2082,295 @@ async fn execution_tdd_http_fail_closed_readonly_403_disallowed_400_and_missing_
     assert!(diag.logs.iter().any(|l| l.action == "plan.unavailable"));
     assert!(diag.logs.iter().any(|l| l.action == "score.unavailable"));
 }
+
+#[tokio::test]
+async fn t013_execution_confirm_without_harness_binaries_returns_503_and_zero_task_mutations() {
+    let h = ExecHttpHarness::new(true);
+    let srv = h.build_server(true, Some(OsString::from("")));
+    let csrf = srv.csrf_token().expect("csrf").to_owned();
+    let router = srv.router();
+
+    let events_path = h.state_dir.join(anvil_store::EVENTS_LOG_FILENAME);
+    let events_hash_before =
+        anvil_core::sha256_hex(&std::fs::read(&events_path).expect("read events.jsonl before"));
+    let store_before = Store::open(&h.state_dir).expect("open store before");
+    let status_before = store_before.status().expect("status before");
+    let t1_before = store_before
+        .get_task(&TaskId::new("T001").expect("T001"))
+        .expect("get T001 before");
+    assert_eq!(t1_before.status.to_string(), "drafted");
+    assert_eq!(status_before.active_claim_count, 0);
+    drop(store_before);
+
+    let (_, snap): (_, RepositorySnapshotResponseV2) = decode_resp(
+        router
+            .clone()
+            .oneshot(http_get(&format!(
+                "/api/v2/repositories/{}/snapshot",
+                h.repo_id
+            )))
+            .await
+            .expect("snapshot"),
+    )
+    .await;
+    let t1_ver = snap.workflow["versions"]["default:T001"]
+        .as_str()
+        .expect("t1 version")
+        .to_owned();
+
+    // Every harness (`claude`, `codex`, `agy`, `pi`) plus default (`None`) MUST fail closed
+    // with HTTP 503 `harness_unavailable` and write ZERO task state mutations.
+    for provider in [Some("claude"), Some("codex"), Some("agy"), Some("pi"), None] {
+        let (prev_status, ep): (_, ExecutionPreviewResponseV2) = decode_resp(
+            router
+                .clone()
+                .oneshot(http_post_json(
+                    &format!("/api/v2/repositories/{}/execution/preview", h.repo_id),
+                    Some(&csrf),
+                    &ExecutionPreviewRequest {
+                        operation: ExecutionPreviewOperation::Run,
+                        prd_id: "default".to_owned(),
+                        task_id: "T001".to_owned(),
+                        task_version: t1_ver.clone(),
+                        prior_inspection_id: None,
+                        options: provider.map(|p| ExecutionOptions {
+                            provider: Some(p.to_owned()),
+                            model: None,
+                            thinking: None,
+                        }),
+                        wall_seconds: Some(15),
+                    },
+                ))
+                .await
+                .expect("preview"),
+        )
+        .await;
+        assert_eq!(
+            prev_status,
+            StatusCode::OK,
+            "preview failed for provider={provider:?}"
+        );
+
+        let (confirm_status, err): (_, ApiV2ErrorEnvelope) = decode_resp(
+            router
+                .clone()
+                .oneshot(http_post_json(
+                    &format!("/api/v2/repositories/{}/execution/confirm", h.repo_id),
+                    Some(&csrf),
+                    &ExecutionConfirmation {
+                        preview_id: ep.preview_id,
+                        confirmed: true,
+                    },
+                ))
+                .await
+                .expect("confirm"),
+        )
+        .await;
+        assert_eq!(
+            confirm_status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "expected 503 for provider={provider:?}"
+        );
+        assert_eq!(
+            err.error.code, "harness_unavailable",
+            "expected harness_unavailable for provider={provider:?}"
+        );
+
+        // Verify ZERO task state mutations after every rejected confirm!
+        let events_hash_after =
+            anvil_core::sha256_hex(&std::fs::read(&events_path).expect("read events.jsonl after"));
+        assert_eq!(
+            events_hash_after, events_hash_before,
+            "503 harness_unavailable must write 0 events (provider={provider:?})"
+        );
+        let store_after = Store::open(&h.state_dir).expect("open store after");
+        let status_after = store_after.status().expect("status after");
+        assert_eq!(status_after.last_event_seq, status_before.last_event_seq);
+        assert_eq!(status_after.active_claim_count, 0);
+        let t1_after = store_after
+            .get_task(&TaskId::new("T001").expect("T001"))
+            .expect("get T001 after");
+        assert_eq!(t1_after.status, t1_before.status);
+    }
+}
+
+#[tokio::test]
+async fn t013_snapshot_git_mount_diagnostics_report_ownership_and_unreachable_worktree_pointers_without_leaking_host_paths()
+ {
+    use anvil_protocol::v2::{MergeCheckResponseV2, TaskInspectionResponseV2};
+    use anvil_server::read_pool::ReadOnlyPool;
+    use anvil_server::snapshot::{
+        build_bounded_git_diff_with_git_bin, build_merge_check_with_git_bin,
+        diagnose_snapshot_git_mount_with_bin,
+    };
+
+    // 1. Mounted repo with an unreachable host-absolute `.git` worktree pointer.
+    let h = ExecHttpHarness::new(true);
+    let host_only_gitdir = "/Users/private-host-dev/work/secret-origin/.git/worktrees/container-wt";
+    std::fs::write(
+        h.repo_root.join(".git"),
+        format!("gitdir: {host_only_gitdir}\n"),
+    )
+    .expect("write host-absolute .git pointer");
+
+    let srv = h.build_server(false, Some(OsString::from("")));
+    let router = srv.router();
+
+    // Task inspection git_diff returns structured redacted diagnostic without panicking or leaking host paths.
+    let (insp_status, insp): (_, TaskInspectionResponseV2) = decode_resp(
+        router
+            .clone()
+            .oneshot(http_get(&format!(
+                "/api/v2/repositories/{}/tasks/default/T001/inspection",
+                h.repo_id
+            )))
+            .await
+            .expect("task inspect"),
+    )
+    .await;
+    assert_eq!(insp_status, StatusCode::OK);
+    assert!(!insp.git_diff.available);
+    let diff_reason = insp.git_diff.reason.as_deref().expect("git_diff reason");
+    assert!(
+        diff_reason.contains("git_worktree_pointer_unreachable"),
+        "expected git_worktree_pointer_unreachable diagnostic, got: {diff_reason}"
+    );
+    let insp_json = serde_json::to_string(&insp).expect("serialize inspection");
+    assert!(
+        !insp_json.contains("private-host-dev"),
+        "leaked host path: {insp_json}"
+    );
+    assert!(
+        !insp_json.contains("secret-origin"),
+        "leaked host repo: {insp_json}"
+    );
+
+    // Merge-check returns structured redacted diagnostic without panicking or leaking host paths.
+    let (mc_status, mc): (_, MergeCheckResponseV2) = decode_resp(
+        router
+            .clone()
+            .oneshot(http_get(&format!(
+                "/api/v2/repositories/{}/tasks/default/T001/merge-check",
+                h.repo_id
+            )))
+            .await
+            .expect("merge check"),
+    )
+    .await;
+    assert_eq!(mc_status, StatusCode::OK);
+    assert!(!mc.available);
+    assert_eq!(
+        mc.base_reason.as_deref(),
+        Some("git_worktree_pointer_unreachable")
+    );
+    let mc_reason = mc.reason.as_deref().expect("merge check reason");
+    assert!(
+        mc_reason.contains("git_worktree_pointer_unreachable"),
+        "expected git_worktree_pointer_unreachable, got: {mc_reason}"
+    );
+    let mc_json = serde_json::to_string(&mc).expect("serialize merge check");
+    assert!(
+        !mc_json.contains("private-host-dev"),
+        "leaked host path: {mc_json}"
+    );
+    assert!(
+        !mc_json.contains("secret-origin"),
+        "leaked host repo: {mc_json}"
+    );
+
+    // Host diagnostics surfaces the redacted mount warning without leaking host paths.
+    let (host_status, host_diag): (_, HostDiagnosticsResponseV2) = decode_resp(
+        router
+            .oneshot(http_get("/api/v2/host"))
+            .await
+            .expect("host diag"),
+    )
+    .await;
+    assert_eq!(host_status, StatusCode::OK);
+    assert!(
+        host_diag
+            .logs
+            .iter()
+            .any(|l| l.action == "git.mount.git_worktree_pointer_unreachable"),
+        "GET /api/v2/host must surface git.mount.git_worktree_pointer_unreachable warning"
+    );
+    let host_json = serde_json::to_string(&host_diag).expect("serialize host diag");
+    assert!(
+        !host_json.contains("private-host-dev"),
+        "leaked host path: {host_json}"
+    );
+    assert!(
+        !host_json.contains("secret-origin"),
+        "leaked host repo: {host_json}"
+    );
+
+    // 2. Simulated Git ownership error (`dubious ownership`) via stub git binary (no global PATH/Git mutation).
+    #[cfg(unix)]
+    {
+        let h_own = ExecHttpHarness::new(true);
+        std::fs::create_dir_all(h_own.repo_root.join(".git")).expect("create .git dir");
+        let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+        let stub_dir = TempDir::new().expect("stub dir");
+        let fake_git = write_mock_script(
+            stub_dir.path(),
+            "fake-ownership-git",
+            &format!(
+                "echo \"fatal: detected dubious ownership in repository at '/home/host-owner/private-repo'\" >&2\n\
+                 echo \"To add an exception for this directory, call:\" >&2\n\
+                 echo \"\\tgit config --global --add safe.directory /home/host-owner/private-repo\" >&2\n\
+                 echo \"secret={secret}\" >&2\n\
+                 exit 128"
+            ),
+        );
+
+        let diag = diagnose_snapshot_git_mount_with_bin(&h_own.repo_root, &fake_git)
+            .expect("must classify simulated dubious ownership");
+        assert_eq!(diag.code, "git_ownership_error");
+        assert!(!diag.format_reason().contains("host-owner"));
+        assert!(!diag.format_reason().contains("private-repo"));
+        assert!(!diag.format_reason().contains(secret));
+
+        let diff = build_bounded_git_diff_with_git_bin(
+            &h_own.repo_root,
+            &h_own.state_dir,
+            None,
+            None,
+            None,
+            true,
+            &fake_git,
+        );
+        assert!(!diff.available);
+        let reason = diff.reason.as_deref().expect("diff ownership reason");
+        assert!(
+            reason.contains("git_ownership_error"),
+            "expected git_ownership_error in diff reason, got: {reason}"
+        );
+        assert!(!reason.contains("host-owner"), "leaked host path: {reason}");
+        assert!(
+            !reason.contains("private-repo"),
+            "leaked host repo: {reason}"
+        );
+        assert!(!reason.contains(secret), "leaked secret: {reason}");
+
+        let pool = ReadOnlyPool::new(4);
+        let enrolled = EnrolledRepository::new(
+            "Ownership Fixture",
+            h_own.repo_root.clone(),
+            h_own.state_dir.clone(),
+            "ownership-fixture",
+        );
+        let mc_own = build_merge_check_with_git_bin(&pool, &enrolled, "default", "T001", &fake_git)
+            .await
+            .expect("merge check ownership diagnostic");
+        assert!(!mc_own.available);
+        assert_eq!(mc_own.base_reason.as_deref(), Some("git_ownership_error"));
+        let mc_own_reason = mc_own
+            .reason
+            .as_deref()
+            .expect("merge check ownership reason");
+        assert!(mc_own_reason.contains("git_ownership_error"));
+        assert!(!mc_own_reason.contains("host-owner"));
+        assert!(!mc_own_reason.contains("private-repo"));
+        assert!(!mc_own_reason.contains(secret));
+    }
+}
