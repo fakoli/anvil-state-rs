@@ -1923,23 +1923,18 @@ fn control_markdown(body: &str) -> std::borrow::Cow<'_, str> {
         ) {
             continue;
         }
-        let raw = &body[range.clone()];
-        let trimmed = raw.trim_start();
-        if !trimmed.starts_with("<!--") {
+        // A block event can include more comments and visible text on
+        // the closing line. Keep the line break outside the final comment.
+        let mut rest = body[range.clone()].trim_start();
+        if !rest.starts_with("<!--") {
             continue;
         }
-        let comment_start = range.end - trimmed.len();
-        // An HTML block may include the rest of its closing line.
-        let end = trimmed
-            .find("-->")
-            .map_or(range.end, |offset| comment_start + offset + 3);
-        text.push_str(&body[start..comment_start]);
-        text.extend(
-            body[comment_start..end]
-                .chars()
-                .filter(|c| matches!(c, '\r' | '\n')),
-        );
-        start = end;
+        text.push_str(&body[start..range.end - rest.len()]);
+        while rest.starts_with("<!--") {
+            rest = rest.split_once("-->").map_or("", |(_, tail)| tail);
+            start = range.end - rest.len();
+            rest = rest.trim_start_matches([' ', '\t']);
+        }
     }
     text.push_str(&body[start..]);
     text.into()
@@ -3744,16 +3739,31 @@ fn resolved_decision_ids(markdown: &str, decisions: &[String]) -> BTreeSet<Strin
         };
         let body = control_markdown(&markdown[section.end..end]);
         let mut quote_end = 0;
+        let mut at_item_start = false;
         for (event, range) in MdParser::new(&body).into_offset_iter() {
-            match event {
-                MdEvent::Start(Tag::BlockQuote(_)) => quote_end = quote_end.max(range.end),
-                MdEvent::Start(Tag::Item) if range.start >= quote_end => {
-                    if let Some(line) = body[range].lines().next() {
-                        ids.extend(extract_leading_decision_id(list_item_content(line)));
-                    }
-                }
-                _ => {}
+            if matches!(event, MdEvent::Start(Tag::BlockQuote(_))) {
+                quote_end = quote_end.max(range.end);
             }
+            // CommonMark emits a paragraph for loose lists, and goes directly
+            // to inline events for tight lists. Both skip empty marker lines.
+            let starts_text = matches!(event, MdEvent::Start(Tag::Paragraph))
+                || (at_item_start
+                    && matches!(
+                        event,
+                        MdEvent::Start(Tag::Strong) | MdEvent::Text(_) | MdEvent::Code(_)
+                    ));
+            if starts_text
+                && range.start >= quote_end
+                && let Some(line) = body[range.start..].lines().next()
+            {
+                ids.extend(extract_leading_decision_id(line));
+            }
+            // A bare nested '-' directly under prose can also be parsed as
+            // a Setext underline, followed by tight-list text.
+            at_item_start = matches!(
+                event,
+                MdEvent::Start(Tag::Item) | MdEvent::End(TagEnd::Heading(_))
+            );
         }
     }
     ids

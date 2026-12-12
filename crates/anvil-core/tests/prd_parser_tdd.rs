@@ -1846,10 +1846,24 @@ fn nested_resolutions_survive_packet_grouping_and_ignore_fenced_examples() {
   ```
 "
     );
-    for id in ["OQ001:", "<!-- rationale --> OQ001:"] {
-        let source = source.replace("OQ001: Keep", &format!("{id} Keep"));
-        for prefix in ["- Storage:\n  ", "- Storage:\n\n    ", "10. Storage:\n    "] {
-            let source = source.replace("- Storage:\n  ", prefix);
+    for (parent, padding) in [
+        ("- Storage:\n", "  "),
+        ("- Storage:\n\n", "    "),
+        ("10. Storage:\n", "    "),
+    ] {
+        for id in [
+            "OQ001:",
+            "<!-- rationale --> OQ001:",
+            "\nINDENT  OQ001:",
+            "<!-- first --> <!-- second --> OQ001:",
+            "<!-- rationale -->\nINDENT  OQ001:",
+            "<!-- a\nINDENT  b -->\nINDENT  **OQ001:**",
+        ] {
+            let id = id.replace("INDENT", padding);
+            let source = source.replace(
+                "- Storage:\n  - OQ001: Keep",
+                &format!("{parent}{padding}- {id} Keep"),
+            );
             let questions = extract_prd_decisions("PRD-default", &source);
             assert_eq!(
                 questions
@@ -1857,7 +1871,8 @@ fn nested_resolutions_survive_packet_grouping_and_ignore_fenced_examples() {
                     .iter()
                     .map(|item| item.id.as_str())
                     .collect::<Vec<_>>(),
-                ["OQ002"]
+                ["OQ002"],
+                "{source}"
             );
             assert!(
                 apply_prd_decision_resolution("PRD-default", &source, "OQ001", "Other answer")
