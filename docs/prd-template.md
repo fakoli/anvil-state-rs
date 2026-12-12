@@ -105,22 +105,21 @@ commit-pinned URL or record a SHA-256 digest of the referenced file.
 ## Try the worked examples
 
 For each example, create a new temporary directory outside existing projects.
-Enter that directory and copy one example into a new `draft.md`. Avoid
-linked worktrees, which can share their parent repository's state.
+Enter that directory and copy one example into a new `draft.md`. You can
+try the examples without creating a Git repository.
 
 Run the whole block together. It overrides inherited state settings, disables
 catalog enrollment and stops on any error, including an existing state
-directory or Git repository. It creates a standalone repository, saves the
+directory or Git repository. It initializes local Rust state, saves the
 **lean** example as a managed revision, assesses it and shows its source digest.
 
 ```sh
 (
   set -e
-  unset ANVIL_PRD GIT_DIR GIT_WORK_TREE
+  unset ANVIL_PRD
   export ANVIL_RS_STATE_DIR="$PWD/.anvil-rs" ANVIL_WEB_AUTO_ENROLL=0
   test ! -e .git
   mkdir -m 700 "$ANVIL_RS_STATE_DIR"
-  git init -q
   anvil-rs init --layout local
   anvil-rs prd parse --file draft.md
   anvil-rs prd assess --profile lean --json

@@ -1822,21 +1822,10 @@ fn split_shell_tokens(line: &str) -> Vec<String> {
     tokens
 }
 
-fn prd_guide_checkout() -> tempfile::TempDir {
+fn prd_guide_sandbox() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().join("home");
-    fs::create_dir(&home).unwrap();
-    assert!(
-        Command::new("git")
-            .env("HOME", home)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .args(["init", "-q"])
-            .arg(temp.path().join("repo"))
-            .status()
-            .unwrap()
-            .success()
-    );
+    fs::create_dir(temp.path().join("home")).unwrap();
+    fs::create_dir(temp.path().join("repo")).unwrap();
     temp
 }
 
@@ -1849,8 +1838,6 @@ fn run_prd_guide_command(temp: &tempfile::TempDir, args: &[&str]) -> Value {
         .env("ANVIL_RS_HOME", home.join(".anvil-rs"))
         .env("ANVIL_WEB_AUTO_ENROLL", "0")
         .env_remove("ANVIL_PRD")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .env_remove("ANVIL_RS_MOUNTINFO_PATH")
         .env("ANVIL_RS_STATE_DIR", temp.path().join("repo/.anvil-rs"));
     if !args.contains(&"--json") {
@@ -1879,11 +1866,10 @@ fn packaging_tdd_prd_guide_examples_parse_and_assess_without_findings() {
             r#"```sh
 (
   set -e
-  unset ANVIL_PRD GIT_DIR GIT_WORK_TREE
+  unset ANVIL_PRD
   export ANVIL_RS_STATE_DIR="$PWD/.anvil-rs" ANVIL_WEB_AUTO_ENROLL=0
   test ! -e .git
   mkdir -m 700 "$ANVIL_RS_STATE_DIR"
-  git init -q
   anvil-rs init --layout local"#
         ),
         "the example must isolate state and stop on failure before parsing"
@@ -1923,7 +1909,7 @@ fn packaging_tdd_prd_guide_examples_parse_and_assess_without_findings() {
     );
 
     // The scaffold is assessable even before init. Its prompts may still raise advisories.
-    let draft = prd_guide_checkout();
+    let draft = prd_guide_sandbox();
     let generated = run_prd_guide_command(&draft, template);
     let assessment = run_prd_guide_command(&draft, assess_file);
     assert_eq!(assessment["report"]["profile"], "rich");
@@ -1939,7 +1925,7 @@ fn packaging_tdd_prd_guide_examples_parse_and_assess_without_findings() {
             .unwrap_or_else(|| panic!("missing {profile} PRD example"));
         let (body, _) = rest.split_once("\n````\n").expect("unclosed PRD example");
         let markdown = format!("{body}\n");
-        let temp = prd_guide_checkout();
+        let temp = prd_guide_sandbox();
         let run = |args: &[&str]| run_prd_guide_command(&temp, args);
         fs::write(temp.path().join("repo/draft.md"), &markdown).unwrap();
         fs::create_dir(temp.path().join("repo/.anvil-rs")).unwrap();
@@ -1947,6 +1933,7 @@ fn packaging_tdd_prd_guide_examples_parse_and_assess_without_findings() {
         let parsed = run(parse);
         let assessed = run(&assess(profile));
         let shown = run(show);
+        assert!(!temp.path().join("repo/.git").exists());
         let digest = anvil_core::sha256_hex(markdown.as_bytes());
         for result in [&parsed, &assessed, &shown] {
             assert_eq!(result["source_sha256"], digest, "{profile}");
