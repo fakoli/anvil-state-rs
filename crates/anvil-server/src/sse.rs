@@ -266,6 +266,12 @@ fn run_watcher_loop(
         let state = scan_single_repo_frontier(&repo.id, &repo.state_dir);
         last_seen.insert(repo.id.clone(), FrontierSignature::from_state(&state));
     }
+    // A client can connect before this baseline exists. Without this, a write landing in between
+    // becomes the baseline and that client never hears about it. Subscribers drop repeats.
+    let _ = frontier_tx.send(FrontierNotification {
+        repository_id: None,
+        reason: "watcher_started".to_owned(),
+    });
 
     let mut next_periodic = Instant::now()
         .checked_add(rescan_interval)
