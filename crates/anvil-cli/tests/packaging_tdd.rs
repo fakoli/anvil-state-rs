@@ -375,6 +375,20 @@ fn ci_workflow_enforces_workspace_tests_clippy_and_dependency_policy_guards() {
         "ci.yml must trigger on pull_request"
     );
 
+    // Every main commit finishes its own run, while superseded pull-request runs are cancelled.
+    assert_eq!(
+        doc["concurrency"]["group"].as_str(),
+        Some(
+            "ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}"
+        ),
+        "ci.yml must group pull requests by ref and main pushes by commit"
+    );
+    assert_eq!(
+        doc["concurrency"]["cancel-in-progress"].as_str(),
+        Some("${{ github.event_name == 'pull_request' }}"),
+        "ci.yml must cancel only superseded pull-request runs"
+    );
+
     // Verify zero job-level permission escalation, persist-credentials: false on every checkout,
     // and zero expression injection in run blocks.
     let jobs = doc
@@ -501,6 +515,10 @@ fn ci_workflow_enforces_workspace_tests_clippy_and_dependency_policy_guards() {
             && release_slo_script
                 .contains("serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path"),
         "ci.yml release SLO step must run cold-start and 1,000-task snapshot SLOs single-threaded"
+    );
+    assert!(
+        release_slo_script.contains("--nocapture"),
+        "ci.yml release SLO step must print the measured latencies when it passes"
     );
     let tokens: Vec<&str> = debug_test_script.split_whitespace().collect();
     for pair in tokens.windows(2) {

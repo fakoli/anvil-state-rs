@@ -8,8 +8,10 @@ on:
 permissions:
   contents: read
 
+# A new push cancels older runs of the same pull request. Each main commit gets its own group,
+# because GitHub keeps only one queued run per group and would drop the commits in between.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -126,7 +128,7 @@ jobs:
           cargo test --locked --release -p anvil-cli -p anvil-server \
             --test cli_tdd --test mcp_cli_tdd --test serve_cli_tdd \
             --test server_tdd --test snapshot_perf_tdd -- \
-            --exact --test-threads=1 \
+            --exact --test-threads=1 --nocapture \
             cli_tdd_v02_parity_describe_cold_start_and_all_eight_capabilities_end_to_end \
             cli_tdd_batched_plan_score_review_tasks_1000_tasks_under_1000ms_and_replay_identical \
             mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
