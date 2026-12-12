@@ -1,0 +1,48 @@
+# Hardened local Docker/Podman Compose deployment for Anvil State RS (`v0.4 R005 / T014`).
+#
+# Defaults:
+# - Read-only root filesystem, non-root UID/GID 10001:10001, all capabilities dropped.
+# - Local container-owned named volume for `/var/lib/anvil` (SQLite WAL & settings).
+# - Read-only repository browse root at `/workspaces`.
+# - Loopback-only host port publishing (`127.0.0.1:8780:8780`).
+# - Read-only Web Workbench mode (for authenticated writes behind HTTPS, layer `deploy/compose.proxy.yml`).
+
+services:
+  anvil-web:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: ${ANVIL_IMAGE:-anvil-rs:local}
+    user: "10001:10001"
+    read_only: true
+    stop_signal: SIGTERM
+    stop_grace_period: 10s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    ports:
+      - "127.0.0.1:${ANVIL_WEB_PUBLIC_PORT:-8780}:8780"
+    environment:
+      HOME: /var/lib/anvil
+      ANVIL_RS_HOME: /var/lib/anvil
+      ANVIL_WEB_BROWSE_ROOT: /workspaces
+      ANVIL_WEB_PORT: "8780"
+      ANVIL_WEB_PUBLIC_PORT: "${ANVIL_WEB_PUBLIC_PORT:-8780}"
+    volumes:
+      - anvil-state:/var/lib/anvil
+      - "${ANVIL_WORKSPACES_DIR:-./workspaces}:/workspaces:ro"
+      # Optional read-only legacy Anvil home for explicit `anvil-rs import --source /host-anvil`:
+      # - "${ANVIL_LEGACY_HOME_DIR:-./legacy-anvil}:/host-anvil:ro"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/anvil-rs", "web", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  anvil-state:

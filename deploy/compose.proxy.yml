@@ -1,0 +1,59 @@
+# Authenticated writable HTTPS reverse-proxy overlay for `deploy/compose.yml` (`v0.4 R005 / T014`).
+#
+# Usage:
+#   docker compose -f deploy/compose.yml -f deploy/compose.proxy.yml up -d
+#
+# Place a TLS-terminating reverse proxy (Caddy, Nginx, Traefik, or host-side Tailscale Serve)
+# in front of `127.0.0.1:8780` forwarding `https://anvil.example.test`.
+#
+# API-key mode (default in this overlay):
+#   1. Create an owner-private key file (mode 0600, >=16 visible ASCII characters) at
+#      `./secrets/anvil-web-api-key.txt` (or set `ANVIL_WEB_API_KEY_HOST_FILE`).
+#   2. Set `ANVIL_WEB_ALLOWED_ORIGIN=https://anvil.example.test`.
+#
+# Trusted Tailscale Serve identity mode (alternative to API-key mode):
+#   Keep Tailscale enrollment outside this container image. Replace the auth flags below with:
+#     --auth-mode tailscale
+#     --allowed-origin https://anvil.example.test
+#     --trusted-proxy-ip <proxy-peer-ip>
+#     --tailscale-allowed-user alice@example.test
+#   Remove the `secrets:` block when using Tailscale identity mode. Tagged devices lacking user
+#   identity must use `--auth-mode api-key` explicitly.
+
+services:
+  anvil-web:
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Inherits loopback-only `127.0.0.1:${ANVIL_WEB_PUBLIC_PORT:-8780}:8780` from `deploy/compose.yml`.
+    command:
+      - web
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8780"
+      - --allow-non-loopback
+      - --browse-root
+      - /workspaces
+      - --allow-writes
+      - --actor
+      - "${ANVIL_ACTOR:-container-operator}"
+      - --auth-mode
+      - "${ANVIL_WEB_AUTH_MODE:-api-key}"
+      - --api-key-file
+      - /run/secrets/anvil_web_api_key
+      - --allowed-origin
+      - "${ANVIL_WEB_ALLOWED_ORIGIN:-https://anvil.example.test}"
+    secrets:
+      - source: anvil_web_api_key
+        target: anvil_web_api_key
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+
+secrets:
+  anvil_web_api_key:
+    file: "${ANVIL_WEB_API_KEY_HOST_FILE:-./secrets/anvil-web-api-key.txt}"
