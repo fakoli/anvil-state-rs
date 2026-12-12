@@ -243,6 +243,11 @@ impl StdioMcpProcess {
     }
 }
 
+/// Measured rounds per operation in the latency test. Nearest-rank p95 equals the slowest
+/// sample below 20 rounds, so one stall on a shared CI runner would fail the gate.
+/// 60 rounds tolerate 3 stalls per operation.
+const MEASURED_ROUNDS: usize = 60;
+
 fn percentile_ms(samples: &[Duration], pct: f64) -> f64 {
     assert!(!samples.is_empty());
     let mut sorted: Vec<f64> = samples.iter().map(|d| d.as_secs_f64() * 1000.0).collect();
@@ -513,10 +518,20 @@ fn mcp_stdio_honors_global_cli_flags_and_fails_closed_without_polluting_stdout()
 }
 
 #[test]
+fn latency_p95_ignores_one_stall_but_catches_sustained_slowness() {
+    let p95_with_stalls = |stalls: usize| {
+        let mut samples = vec![Duration::from_millis(5); MEASURED_ROUNDS];
+        samples[..stalls].fill(Duration::from_millis(200));
+        percentile_ms(&samples, 0.95)
+    };
+    assert!(p95_with_stalls(1) < 20.0);
+    assert!(p95_with_stalls(MEASURED_ROUNDS / 10) > 20.0);
+}
+
+#[test]
 fn mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95() {
     let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     const WARMUP_ROUNDS: usize = 1;
-    const MEASURED_ROUNDS: usize = 12;
     const TOTAL_TASKS: usize = WARMUP_ROUNDS + MEASURED_ROUNDS;
     let (_tmp, home, repo) = make_temp_workspace();
     let home_str = home.display().to_string();
@@ -666,7 +681,7 @@ fn mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95() {
         "warm stdio (ms): all_p95={p95_all:.2} status={p50_status:.2}/{p95_status:.2} claim={p50_claim:.2}/{p95_claim:.2} progress={p50_progress:.2}/{p95_progress:.2} submit={p50_submit:.2}/{p95_submit:.2}"
     );
 
-    // Combined p95 across all 48 warm calls (`status`, `claim`, `progress`, `submit`)
+    // Combined p95 across all warm calls (`status`, `claim`, `progress`, `submit`)
     // MUST stay strictly `<20 ms` in BOTH debug and release builds.
     assert!(
         p95_all < 20.0,
