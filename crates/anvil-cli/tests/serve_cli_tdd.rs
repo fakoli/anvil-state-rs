@@ -38,6 +38,8 @@ const HARNESS_ENV_KEYS: &[&str] = &[
     "ANVIL_WEB_API_KEY",
     "ANVIL_WEB_API_KEY_FILE",
     "ANVIL_WEB_API_KEY_ENV",
+    "ANVIL_WEB_TAILSCALE_ALLOWED_USERS",
+    "ANVIL_WEB_TRUSTED_PROXY_IPS",
     "TMPDIR",
     "TEMP",
     "TMP",
@@ -4133,4 +4135,302 @@ fn serve_cli_tdd_v04_t009_container_bearer_auth_file_env_zero_leak_and_writes() 
     assert_eq!(ok_env_host.status, 200);
     assert!(!String::from_utf8_lossy(&ok_env_host.body).contains(env_key));
     assert!(env_server.terminate_gracefully().success());
+}
+
+#[test]
+fn serve_cli_tdd_v04_t010_tailscale_serve_cli_startup_guards_trusted_ingress_and_tagged_clients() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let rust_home = tmp.path().join("rust-home");
+    let browse_root = tmp.path().join("workspaces");
+    let repo = browse_root.join("ts-repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&rust_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let st = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .expect("git init");
+    assert!(st.success());
+
+    let rust_home_s = rust_home.to_str().unwrap();
+    let browse_root_s = browse_root.to_str().unwrap();
+    let base_env = [("ANVIL_RS_HOME", rust_home_s)];
+
+    let (ok_init, init_j, _, err_init) = run_cli(
+        &repo,
+        &home,
+        &base_env,
+        &["--json", "init", "--name", "Tailscale Repo"],
+    );
+    assert!(ok_init, "init failed: {init_j} / {err_init}");
+
+    // 1. Fail-closed CLI startup checks for incomplete/unsafe Tailscale configs.
+    let bad_cli_cases: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "missing trusted-proxy-ip",
+            vec![
+                "--json",
+                "web",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "0",
+                "--allow-non-loopback",
+                "--browse-root",
+                browse_root_s,
+                "--auth-mode",
+                "tailscale",
+                "--allowed-origin",
+                "https://anvil.example.ts.net",
+                "--tailscale-allowed-user",
+                "alice@example.test",
+            ],
+        ),
+        (
+            "missing allowed-origin",
+            vec![
+                "--json",
+                "web",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "0",
+                "--allow-non-loopback",
+                "--browse-root",
+                browse_root_s,
+                "--auth-mode",
+                "tailscale",
+                "--trusted-proxy-ip",
+                "127.0.0.1",
+                "--tailscale-allowed-user",
+                "alice@example.test",
+            ],
+        ),
+        (
+            "wildcard tailscale-allowed-user",
+            vec![
+                "--json",
+                "web",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "0",
+                "--allow-non-loopback",
+                "--browse-root",
+                browse_root_s,
+                "--auth-mode",
+                "tailscale",
+                "--allowed-origin",
+                "https://anvil.example.ts.net",
+                "--trusted-proxy-ip",
+                "127.0.0.1",
+                "--tailscale-allowed-user",
+                "*",
+            ],
+        ),
+        (
+            "tag:ci in tailscale-allowed-user",
+            vec![
+                "--json",
+                "web",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "0",
+                "--allow-non-loopback",
+                "--browse-root",
+                browse_root_s,
+                "--auth-mode",
+                "tailscale",
+                "--allowed-origin",
+                "https://anvil.example.ts.net",
+                "--trusted-proxy-ip",
+                "127.0.0.1",
+                "--tailscale-allowed-user",
+                "tag:ci",
+            ],
+        ),
+        (
+            "unspecified 0.0.0.0 trusted-proxy-ip",
+            vec![
+                "--json",
+                "web",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "0",
+                "--allow-non-loopback",
+                "--browse-root",
+                browse_root_s,
+                "--auth-mode",
+                "tailscale",
+                "--allowed-origin",
+                "https://anvil.example.ts.net",
+                "--trusted-proxy-ip",
+                "0.0.0.0",
+                "--tailscale-allowed-user",
+                "alice@example.test",
+            ],
+        ),
+    ];
+    for (label, argv) in bad_cli_cases {
+        let (ok, j, _, _) = run_cli(&repo, &home, &base_env, &argv);
+        assert!(!ok, "Tailscale CLI guard {label:?} must fail closed: {j}");
+        assert_eq!(j["error"]["code"], "invalid_server_config");
+    }
+
+    // 2. Live writable Tailscale Serve server trusting `127.0.0.1` ingress for `alice@example.test`.
+    let (server, ready, _reader) = ServerGuard::spawn_with_env(
+        &repo,
+        &home,
+        &[
+            ("ANVIL_RS_HOME", rust_home_s),
+            ("ANVIL_WEB_ALLOW_NON_LOOPBACK", "1"),
+            ("ANVIL_WEB_BROWSE_ROOT", browse_root_s),
+            ("ANVIL_WEB_AUTH_MODE", "tailscale"),
+            (
+                "ANVIL_WEB_TAILSCALE_ALLOWED_USERS",
+                "alice@example.test,carol@example.test",
+            ),
+            ("ANVIL_WEB_TRUSTED_PROXY_IPS", "127.0.0.1"),
+        ],
+        &[
+            "--json",
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--allow-writes",
+            "--actor",
+            "ts-operator",
+            "--allowed-origin",
+            "https://anvil.example.ts.net",
+        ],
+    );
+    assert_eq!(ready["ok"], true);
+    assert_eq!(ready["data"]["auth_mode"], "tailscale");
+    assert_eq!(ready["data"]["allow_writes"], true);
+    let port = u16::try_from(ready["data"]["port"].as_u64().expect("port")).unwrap();
+
+    // Absent identity (tagged device) -> 401; denied user -> 403; direct loopback Host bypass -> 403.
+    let miss = http_request_custom(
+        port,
+        "GET",
+        "/api/v2/catalog",
+        "anvil.example.ts.net",
+        &[],
+        None,
+    );
+    assert_eq!(miss.status, 401);
+    let denied = http_request_custom(
+        port,
+        "GET",
+        "/api/v2/catalog",
+        "anvil.example.ts.net",
+        &[("Tailscale-User-Login", "bob@example.test")],
+        None,
+    );
+    assert_eq!(denied.status, 403);
+    let direct_host = format!("127.0.0.1:{port}");
+    let bypass = http_request_custom(
+        port,
+        "GET",
+        "/api/v2/catalog",
+        &direct_host,
+        &[("Tailscale-User-Login", "alice@example.test")],
+        None,
+    );
+    assert_eq!(bypass.status, 403);
+
+    // Allowed identity via trusted ingress succeeds on read + confirmed write.
+    let ok_cat = http_request_custom(
+        port,
+        "GET",
+        "/api/v2/catalog",
+        "anvil.example.ts.net",
+        &[("Tailscale-User-Login", "carol@example.test")],
+        None,
+    );
+    assert_eq!(ok_cat.status, 200);
+    let cat_j: Value = serde_json::from_slice(&ok_cat.body).unwrap();
+    let csrf = cat_j["csrf_token"].as_str().expect("csrf");
+
+    let settings_path = rust_home.join("web-settings.yaml");
+    let prev = http_request_custom(
+        port,
+        "POST",
+        "/api/v2/settings/preview",
+        "anvil.example.ts.net",
+        &[
+            ("Origin", "https://anvil.example.ts.net"),
+            ("Tailscale-User-Login", "alice@example.test"),
+            ("X-Anvil-CSRF", csrf),
+        ],
+        Some(r#"{"default_actor":"ts-cli-op","auto_expand":false}"#),
+    );
+    assert_eq!(prev.status, 200);
+    let prev_j: Value = serde_json::from_slice(&prev.body).unwrap();
+    let preview_id = prev_j["preview_id"].as_str().expect("preview_id");
+    let conf_body = serde_json::json!({
+        "preview_id": preview_id,
+        "confirmed": true
+    })
+    .to_string();
+    let conf = http_request_custom(
+        port,
+        "POST",
+        "/api/v2/settings/confirm",
+        "anvil.example.ts.net",
+        &[
+            ("Origin", "https://anvil.example.ts.net"),
+            ("Tailscale-User-Login", "alice@example.test"),
+            ("X-Anvil-CSRF", csrf),
+        ],
+        Some(&conf_body),
+    );
+    assert_eq!(conf.status, 200);
+    assert!(settings_path.is_file());
+    assert!(server.terminate_gracefully().success());
+
+    // 3. Live TCP peer exclusion: configure trusted proxy IP as `192.0.2.10` so connections from
+    //    `127.0.0.1` are untrusted direct ingress and MUST return 403 even with a forged identity header!
+    let (server2, ready2, _reader2) = ServerGuard::spawn_with_env(
+        &repo,
+        &home,
+        &[
+            ("ANVIL_RS_HOME", rust_home_s),
+            ("ANVIL_WEB_ALLOW_NON_LOOPBACK", "1"),
+            ("ANVIL_WEB_BROWSE_ROOT", browse_root_s),
+            ("ANVIL_WEB_AUTH_MODE", "tailscale"),
+            ("ANVIL_WEB_TAILSCALE_ALLOWED_USERS", "alice@example.test"),
+            ("ANVIL_WEB_TRUSTED_PROXY_IPS", "192.0.2.10"),
+        ],
+        &[
+            "--json",
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--allowed-origin",
+            "https://anvil.example.ts.net",
+        ],
+    );
+    let port2 = u16::try_from(ready2["data"]["port"].as_u64().expect("port2")).unwrap();
+    let untrusted_resp = http_request_custom(
+        port2,
+        "GET",
+        "/api/v2/catalog",
+        "anvil.example.ts.net",
+        &[("Tailscale-User-Login", "alice@example.test")],
+        None,
+    );
+    assert_eq!(
+        untrusted_resp.status, 403,
+        "untrusted TCP peer must receive 403 even with valid Host and forged Tailscale-User-Login"
+    );
+    assert!(server2.terminate_gracefully().success());
 }

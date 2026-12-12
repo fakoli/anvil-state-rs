@@ -30,9 +30,9 @@ use anvil_mcp::serve_catalog::{
 use anvil_server::settings::{WEB_SETTINGS_FILENAME, ensure_no_symlink_target};
 use anvil_server::{
     AnvilServer, DEFAULT_API_KEY_ENV, DEFAULT_LOOPBACK_HOST, DEFAULT_LOOPBACK_PORT,
-    EnrolledRepository, ParsedUpstreamOrigin, ServerConfig, ServerError, WebAuthMode,
-    is_strict_loopback_v4, load_api_key_from_env, load_api_key_from_file, parse_bind_addr,
-    validate_remote_host_id,
+    EnrolledRepository, ParsedUpstreamOrigin, ServerConfig, ServerError, TailscaleAuthConfig,
+    WebAuthMode, is_strict_loopback_v4, load_api_key_from_env, load_api_key_from_file,
+    parse_bind_addr, validate_remote_host_id,
 };
 use anvil_store::{LEGACY_ANVIL_STATE_DIRNAME, Store};
 use clap::{Args, Subcommand};
@@ -82,6 +82,22 @@ pub struct ServeArgs {
     /// Environment variable name holding the bearer API key (defaults to `ANVIL_WEB_API_KEY` when `--auth-mode api-key` is active).
     #[arg(long, env = "ANVIL_WEB_API_KEY_ENV")]
     pub api_key_env: Option<String>,
+
+    /// Explicitly allowlisted Tailscale Serve user login principal (repeatable or comma-separated via `ANVIL_WEB_TAILSCALE_ALLOWED_USERS`).
+    #[arg(
+        long = "tailscale-allowed-user",
+        env = "ANVIL_WEB_TAILSCALE_ALLOWED_USERS",
+        value_delimiter = ','
+    )]
+    pub tailscale_allowed_users: Vec<String>,
+
+    /// Concrete TCP peer IP address of trusted Tailscale Serve ingress (repeatable or comma-separated via `ANVIL_WEB_TRUSTED_PROXY_IPS`).
+    #[arg(
+        long = "trusted-proxy-ip",
+        env = "ANVIL_WEB_TRUSTED_PROXY_IPS",
+        value_delimiter = ','
+    )]
+    pub trusted_proxy_ips: Vec<String>,
 
     /// Owner-private JSON catalog file for enrolled repositories (defaults to `$ANVIL_RS_HOME/serve-catalog.json` or `~/.anvil-rs/serve-catalog.json`).
     #[arg(long)]
@@ -1153,6 +1169,14 @@ fn run_http_server(
         )));
     }
     let has_explicit_key_source = args.api_key_file.is_some() || args.api_key_env.is_some();
+    let has_explicit_tailscale_opts =
+        !args.tailscale_allowed_users.is_empty() || !args.trusted_proxy_ips.is_empty();
+    if has_explicit_key_source && has_explicit_tailscale_opts {
+        return Err(CliError::Server(ServerError::InvalidConfig(
+            "cannot combine API-key flags (--api-key-file/--api-key-env) with Tailscale flags (--tailscale-allowed-user/--trusted-proxy-ip)"
+                .to_owned(),
+        )));
+    }
     let auth_mode = match args.auth_mode.as_deref() {
         Some(raw) => {
             let parsed = WebAuthMode::parse(raw)?;
@@ -1162,9 +1186,16 @@ fn run_http_server(
                     parsed.as_str()
                 ))));
             }
+            if parsed != WebAuthMode::Tailscale && has_explicit_tailscale_opts {
+                return Err(CliError::Server(ServerError::InvalidConfig(format!(
+                    "--auth-mode {} cannot be combined with --tailscale-allowed-user or --trusted-proxy-ip",
+                    parsed.as_str()
+                ))));
+            }
             parsed
         }
         None if has_explicit_key_source => WebAuthMode::ApiKey,
+        None if has_explicit_tailscale_opts => WebAuthMode::Tailscale,
         None => WebAuthMode::None,
     };
     if args.public_port == Some(0) {
@@ -1181,7 +1212,7 @@ fn run_http_server(
     }
     if auth_mode != WebAuthMode::None && !auth_mode.is_implemented() {
         return Err(CliError::Server(ServerError::InvalidConfig(format!(
-            "authentication mode '{}' is not yet available in this build (runtime verification lands in T010); refusing startup fail-closed",
+            "authentication mode '{}' is not yet available in this build; refusing startup fail-closed",
             auth_mode.as_str()
         ))));
     }
@@ -1201,6 +1232,14 @@ fn run_http_server(
             let env_name = args.api_key_env.as_deref().unwrap_or(DEFAULT_API_KEY_ENV);
             Some(load_api_key_from_env(env_name)?)
         }
+    } else {
+        None
+    };
+    let tailscale_auth = if auth_mode == WebAuthMode::Tailscale {
+        Some(TailscaleAuthConfig::new(
+            &args.tailscale_allowed_users,
+            &args.trusted_proxy_ips,
+        )?)
     } else {
         None
     };
@@ -1248,6 +1287,7 @@ fn run_http_server(
     config.browse_root = browse_root.clone();
     config.auth_mode = auth_mode;
     config.api_key = api_key;
+    config.tailscale_auth = tailscale_auth;
     config.repositories = static_repos;
     config.catalog_path = Some(catalog_loc.path().to_path_buf());
     config.home_dir = catalog_loc.home_dir();

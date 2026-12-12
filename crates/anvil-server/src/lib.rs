@@ -41,8 +41,10 @@ pub use proxy::{
 use read_pool::ReadOnlyPool;
 use routes::{AppState, build_api_v2_router};
 pub use security::{
-    ApiKeySecret, DEFAULT_API_KEY_ENV, MAX_API_KEY_LEN, MIN_API_KEY_LEN, WebAuthMode,
-    load_api_key_from_env, load_api_key_from_file, validate_api_key_env_name,
+    ApiKeySecret, DEFAULT_API_KEY_ENV, MAX_API_KEY_LEN, MAX_TAILSCALE_ALLOWED_USERS,
+    MAX_TRUSTED_PROXY_IPS, MIN_API_KEY_LEN, TAILSCALE_USER_LOGIN_HEADER, TailscaleAuthConfig,
+    WebAuthMode, load_api_key_from_env, load_api_key_from_file, parse_trusted_proxy_ip,
+    validate_api_key_env_name, validate_tailscale_user_principal,
 };
 use security::{HostLogRing, PreviewStore, ScoreJobRegistry, SecurityPolicy};
 use snapshot::validate_repo_id;
@@ -220,6 +222,8 @@ pub struct ServerConfig {
     pub auth_mode: WebAuthMode,
     /// Validated bearer API key secret (required when `auth_mode == WebAuthMode::ApiKey`; redacted in `Debug`).
     pub api_key: Option<ApiKeySecret>,
+    /// Validated Tailscale Serve trusted-ingress allowlist config (required when `auth_mode == WebAuthMode::Tailscale`).
+    pub tailscale_auth: Option<TailscaleAuthConfig>,
     /// Local machine identity advertised in `/api/v2/catalog`, `/api/v2/hosts`, and `/api/v2/host`.
     pub machine: MachineIdentityV2,
     /// Enrolled local repositories.
@@ -276,6 +280,7 @@ impl ServerConfig {
             browse_root: None,
             auth_mode: WebAuthMode::None,
             api_key: None,
+            tailscale_auth: None,
             machine: MachineIdentityV2 {
                 id: "local-node".to_owned(),
                 label: "Local Anvil Node".to_owned(),
@@ -362,6 +367,25 @@ impl ServerConfig {
         if self.auth_mode != WebAuthMode::ApiKey && self.api_key.is_some() {
             return Err(ServerError::InvalidConfig(
                 "api_key can only be configured when auth_mode is api-key".to_owned(),
+            ));
+        }
+        if self.auth_mode == WebAuthMode::Tailscale {
+            let Some(ref ts) = self.tailscale_auth else {
+                return Err(ServerError::InvalidConfig(
+                    "tailscale authentication requires explicit --tailscale-allowed-user and --trusted-proxy-ip configuration"
+                        .to_owned(),
+                ));
+            };
+            ts.validate()?;
+            if self.allowed_https_origins.is_empty() {
+                return Err(ServerError::InvalidConfig(
+                    "tailscale authentication requires at least one explicit --allowed-origin https://<host>[:port]"
+                        .to_owned(),
+                ));
+            }
+        } else if self.tailscale_auth.is_some() {
+            return Err(ServerError::InvalidConfig(
+                "tailscale_auth can only be configured when auth_mode is tailscale".to_owned(),
             ));
         }
         if non_loopback_mode && self.allow_writes && self.auth_mode == WebAuthMode::None {
@@ -490,12 +514,13 @@ impl AnvilServer {
     /// Validate configuration, spawn the single-writer actor, and construct an [`AnvilServer`].
     pub fn new(config: ServerConfig) -> Result<Self, ServerError> {
         config.validate()?;
-        let security = Arc::new(SecurityPolicy::with_options(
+        let security = Arc::new(SecurityPolicy::with_auth(
             config.bind_addr.port(),
             config.public_port,
             &config.allowed_https_origins,
             config.allow_writes,
             config.api_key.as_ref(),
+            config.tailscale_auth.clone(),
         )?);
         let (frontier_tx, _) = broadcast::channel(128);
         let (shutdown_tx, _) = watch::channel(false);
@@ -676,7 +701,11 @@ impl BoundServer {
     /// Serve HTTP/SSE requests until stopped.
     pub async fn serve(self) -> Result<(), ServerError> {
         let router = build_api_v2_router(Arc::clone(&self.state));
-        axum::serve(self.listener, router).await?;
+        axum::serve(
+            self.listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await?;
         Ok(())
     }
 
@@ -690,12 +719,15 @@ impl BoundServer {
     {
         let shutdown_tx = self.state.shutdown_tx.clone();
         let router = build_api_v2_router(Arc::clone(&self.state));
-        axum::serve(self.listener, router)
-            .with_graceful_shutdown(async move {
-                signal.await;
-                let _ = shutdown_tx.send(true);
-            })
-            .await?;
+        axum::serve(
+            self.listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            signal.await;
+            let _ = shutdown_tx.send(true);
+        })
+        .await?;
         Ok(())
     }
 }
