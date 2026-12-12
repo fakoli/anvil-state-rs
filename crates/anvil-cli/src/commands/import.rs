@@ -20,7 +20,7 @@
 //! - **Canonical linked-worktree deduplication:** Multiple checkouts or linked Git worktrees of the
 //!   same repository collapse into a single canonical project entry.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -29,9 +29,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anvil_core::{
-    ActorId, ConfigLayer, ConfigLoadOptions, Event, EvidenceGatePolicy, MAX_CONFIG_BYTES,
-    MAX_PRD_BYTES, PrdId, ProjectId, StateLayout, Timestamp, YamlLimits, contains_secret_literal,
-    load_config, parse_bounded_yaml_default, parse_prd, redact_json_value, redact_text, sha256_hex,
+    ActorId, ClosureResolution, ConfigLayer, ConfigLoadOptions, Event, EvidenceGatePolicy,
+    MAX_CONFIG_BYTES, MAX_PRD_BYTES, MAX_TITLE_BYTES, PrdId, PrdStatus, ProjectId, StateLayout,
+    TaskId, TaskPriority, TaskStatus, Timestamp, VerificationContract, YamlLimits,
+    contains_secret_literal, load_config, normalize_conflict_path, parse_bounded_yaml_default,
+    parse_prd, redact_json_value, redact_text, sha256_hex,
 };
 use anvil_mcp::serve_catalog::{
     CatalogRemoteHostEntry, CatalogWorkspaceEntry, CatalogWorkspaceSource,
@@ -45,13 +47,16 @@ use anvil_server::settings::{
     reject_secret_or_control, save_global_settings,
 };
 use anvil_store::{
-    ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, EVENTS_LOG_FILENAME, LEGACY_ANVIL_STATE_DIRNAME,
-    MANAGED_PRDS_DIRNAME, ParsedPrdSyncMetadata, ReadOnlyStore, SCHEMA_VERSION,
-    SNAPSHOT_DB_FILENAME, SNAPSHOT_EVENTS_FILENAME, SNAPSHOT_MANIFEST_FILENAME,
+    ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, CreateTaskInput, EVENTS_LOG_FILENAME,
+    LEGACY_ANVIL_STATE_DIRNAME, MANAGED_PRDS_DIRNAME, ParsedPrdSyncMetadata, ReadOnlyStore,
+    SCHEMA_VERSION, SNAPSHOT_DB_FILENAME, SNAPSHOT_EVENTS_FILENAME, SNAPSHOT_MANIFEST_FILENAME,
     SNAPSHOT_MANIFEST_SCHEMA_VERSION, STATE_DB_FILENAME, Store, StoreError, canonicalize_repo_root,
+    normalize_conflict_group_id,
+    prd_store::read_python_v28_snapshot_readonly,
     resolve_rust_home_dir_from_env, resolve_workspace_paths_in_rust_home,
-    restore_from_snapshot_backup, snapshot::ActiveClaimBlocker, validate_direct_rust_state_dir,
-    verify_snapshot_backup, workspace_key_for_root,
+    restore_from_snapshot_backup,
+    snapshot::{ActiveClaimBlocker, ActiveClaimBlockerKind},
+    validate_direct_rust_state_dir, verify_snapshot_backup, workspace_key_for_root,
 };
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -76,6 +81,8 @@ pub const WORKSPACE_OWNER_MARKER_FILENAME: &str = "workspace-owner.json";
 pub const STAGE_MANIFEST_FILENAME: &str = "stage-manifest.json";
 /// Pinned schema version for `stage-manifest.json`.
 pub const STAGE_MANIFEST_VERSION: u32 = 1;
+/// Subdirectory inside a staged Rust state directory holding import provenance & attributed history (`T019`).
+pub const IMPORT_PROVENANCE_DIRNAME: &str = "import-provenance";
 
 const MAX_OWNER_MARKER_BYTES: usize = 4 * 1024;
 const MAX_WEB_JSON_BYTES: usize = 64 * 1024;
@@ -84,6 +91,7 @@ const MAX_EVENT_LINE_PROBE_BYTES: usize = 64 * 1024;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_STAGED_EVENTS_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STAGED_DB_BYTES: usize = 256 * 1024 * 1024;
+const MAX_STAGED_ARTIFACTS: usize = 128;
 const MAX_ACTIVE_CLAIM_BLOCKERS_REPORTED: usize = 32;
 const MAX_INVENTORY_ENTRIES: usize = 512;
 const MAX_PRDS_PER_PROJECT: usize = 256;
@@ -97,7 +105,7 @@ SELECTION:\n\
 MAPPING:\n\
   Use `--map-path <FROM=TO>` to remap host repository path prefixes recorded in a legacy home (for example `/host/repos=/workspaces`) onto mounted paths, `--target-root <DIR>` for standalone PRDs or unmapped state directories, and `--layout <home|local>` to target `$ANVIL_RS_HOME/workspaces/<key>/.anvil-rs` or `<repo>/.anvil-rs`. Linked Git worktrees collapse into their canonical main repository project.\n\n\
 STAGING, APPLY & REPLACEMENT:\n\
-  Preview is the default and writes zero files to source or destination paths. Pass `--stage` (optionally with `--stage-dir <DIR>`) to verify and stage supported native Rust `.anvil` state, native Rust snapshot backups, or standalone `.md` PRDs into an unactivated Rust staging directory with matching event/source digests, zero active claims, and zero changes to either legacy state or the final destination. Pass `--apply` (with `--config-only` or direct configuration file sources) to stage, verify, and write separate Rust configuration files (`config.yaml`, `web-settings.yaml`, `serve-catalog.json`); project-state cutover apply lands in T020. Existing Rust destinations are refused by default (identical config conversions are an idempotent no-op); pass `--replace` to preview replacement impact or create a verified destination backup before replacing together with `--apply`.";
+  Preview is the default and writes zero files to source or destination paths. Pass `--stage` (optionally with `--stage-dir <DIR>`) to verify and stage supported Python Anvil v28 snapshots (converted via native Rust state APIs with traceable provenance and attributed foreign history), prior native Rust `.anvil` state, native Rust snapshot backups, or standalone `.md` PRDs into an unactivated Rust staging directory with matching digests, zero active claims, and zero changes to either legacy state or the final destination. Pass `--apply` (with `--config-only` or direct configuration file sources) to stage, verify, and write separate Rust configuration files (`config.yaml`, `web-settings.yaml`, `serve-catalog.json`); project-state cutover apply lands in T020. Existing Rust destinations are refused by default (identical config conversions are an idempotent no-op); pass `--replace` to preview replacement impact or create a verified destination backup before replacing together with `--apply`.";
 
 /// Explicit one-way importer CLI arguments (`anvil-rs import --source ...`).
 #[derive(Debug, Args)]
@@ -127,7 +135,7 @@ pub struct ImportArgs {
     #[arg(long)]
     pub config_only: bool,
 
-    /// Stage supported native Rust state, snapshot backups, or standalone PRDs into an unactivated Rust staging directory without touching legacy state or the final destination.
+    /// Stage supported Python v28 snapshots, native Rust state, snapshot backups, or standalone PRDs into an unactivated Rust staging directory without touching legacy state or the final destination.
     #[arg(long)]
     pub stage: bool,
 
@@ -517,6 +525,67 @@ struct StagedPrdDigestRecord {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct ImportIdMappingRecord {
+    kind: &'static str,
+    source_id: String,
+    target_id: String,
+    changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConversionOutcomeEntry {
+    category: &'static str,
+    entity_kind: &'static str,
+    source_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_id: Option<String>,
+    code: &'static str,
+    detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StagedArtifactRecord {
+    source_rel_path: String,
+    staged_rel_path: String,
+    source_sha256: String,
+    staged_sha256: String,
+    digest_matched: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConversionReportSummary {
+    mapped_count: usize,
+    historical_count: usize,
+    archived_count: usize,
+    unsupported_count: usize,
+    missing_count: usize,
+    artifacts_count: usize,
+    changed_id_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConversionReport {
+    source_format: &'static str,
+    foreign_sqlite_installed_as_native: bool,
+    foreign_events_installed_as_native: bool,
+    activation_blocked: bool,
+    mapped: Vec<ConversionOutcomeEntry>,
+    historical: Vec<ConversionOutcomeEntry>,
+    archived: Vec<ConversionOutcomeEntry>,
+    unsupported: Vec<ConversionOutcomeEntry>,
+    missing: Vec<ConversionOutcomeEntry>,
+    artifacts: Vec<StagedArtifactRecord>,
+    config_staged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_source_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_staged_sha256: Option<String>,
+    summary: ConversionReportSummary,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct StagedStateOutcome {
     item_id: String,
     source_kind: SourceKind,
@@ -541,9 +610,19 @@ struct StagedStateOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     source_state_sha256: Option<String>,
     state_digest_matched: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_db_sha256: Option<String>,
+    foreign_sqlite_installed_as_native: bool,
+    foreign_events_installed_as_native: bool,
     active_claim_count: usize,
     conflict_lock_count: usize,
     prds: Vec<StagedPrdDigestRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    id_mappings: Vec<ImportIdMappingRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conversion_report: Option<ConversionReport>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4522,6 +4601,7 @@ struct StageFailure {
     code: &'static str,
     message: String,
     active_claim_blockers: Vec<ActiveClaimBlocker>,
+    conversion_report: Option<Box<ConversionReport>>,
 }
 
 impl StageFailure {
@@ -4530,6 +4610,7 @@ impl StageFailure {
             code,
             message: bound_redacted(message.as_ref()),
             active_claim_blockers: Vec::new(),
+            conversion_report: None,
         }
     }
 
@@ -4543,6 +4624,22 @@ impl StageFailure {
             code,
             message: bound_redacted(message.as_ref()),
             active_claim_blockers: blockers,
+            conversion_report: None,
+        }
+    }
+
+    fn with_report(
+        code: &'static str,
+        message: impl AsRef<str>,
+        mut blockers: Vec<ActiveClaimBlocker>,
+        report: ConversionReport,
+    ) -> Self {
+        blockers.truncate(MAX_ACTIVE_CLAIM_BLOCKERS_REPORTED);
+        Self {
+            code,
+            message: bound_redacted(message.as_ref()),
+            active_claim_blockers: blockers,
+            conversion_report: Some(Box::new(report)),
         }
     }
 }
@@ -4578,10 +4675,27 @@ fn stage_native_rust_and_prds(
         }
     }
 
+    let has_python_candidate = project_candidates
+        .iter()
+        .any(|c| c.detected_format == PinnedFormat::PythonAnvilV28);
+
     for item in &collector.missing_items {
+        // For Python v28 snapshots, PRD source bytes may reside in SQLite `prds.source_bytes`
+        // rather than on-disk `prds/*.md`, so defer `selected_prd_missing` to the authoritative
+        // SQLite reader in `stage_python_v28_state_item`.
+        if has_python_candidate && item.code == "selected_prd_missing" {
+            continue;
+        }
         failure_codes.insert(item.code.to_owned());
         if !failure_reasons.iter().any(|r| r == &item.message) {
             failure_reasons.push(item.message.clone());
+        }
+    }
+
+    for err in &collector.config_blocking_errors {
+        failure_codes.insert("invalid_project_config".to_owned());
+        if !failure_reasons.iter().any(|r| r == err) {
+            failure_reasons.push(err.clone());
         }
     }
 
@@ -4597,7 +4711,7 @@ fn stage_native_rust_and_prds(
     if project_candidates.is_empty() && prd_candidates.is_empty() {
         failure_codes.insert("no_stageable_sources".to_owned());
         failure_reasons.push(
-            "no stageable native Rust state, snapshot backup, or standalone PRD was selected; pass `--source <PATH>` for a supported native Rust checkpoint/state dir or `.md` PRD"
+            "no stageable Python v28 snapshot, native Rust state, snapshot backup, or standalone PRD was selected; pass `--source <PATH>` for a supported checkpoint/state dir or `.md` PRD"
                 .to_owned(),
         );
     }
@@ -4605,14 +4719,9 @@ fn stage_native_rust_and_prds(
     let mut seen_project_targets: BTreeSet<PathBuf> = BTreeSet::new();
     for cand in &project_candidates {
         match cand.detected_format {
-            PinnedFormat::RustSnapshotBackupV1 | PinnedFormat::RustV2State => {}
-            PinnedFormat::PythonAnvilV28 => {
-                failure_codes.insert("unsupported_staging_format".to_owned());
-                failure_reasons.push(bound_redacted(&format!(
-                    "Python Anvil v{PINNED_PYTHON_SCHEMA_VERSION} state conversion is not yet enabled in native Rust staging (scheduled for T019): {}",
-                    cand.source_state_dir.display()
-                )));
-            }
+            PinnedFormat::RustSnapshotBackupV1
+            | PinnedFormat::RustV2State
+            | PinnedFormat::PythonAnvilV28 => {}
             _ => {
                 failure_codes.insert("unsupported_source_format".to_owned());
                 failure_reasons.push(bound_redacted(&format!(
@@ -4974,6 +5083,17 @@ fn stage_native_rust_and_prds(
                 cand,
                 target_state_dir,
                 collector.prd_filter.as_deref(),
+                &collector.staged_configs,
+            ),
+            PinnedFormat::PythonAnvilV28 => stage_python_v28_state_item(
+                &item_id,
+                &item_dir,
+                cand,
+                target_state_dir,
+                collector.prd_filter.as_deref(),
+                &collector.staged_configs,
+                import_actor.clone(),
+                staged_at,
             ),
             _ => Err(StageFailure::new(
                 "unsupported_source_format",
@@ -5101,9 +5221,12 @@ fn stage_gate_error(failure: StageFailure, diagnostics: &[ImportDiagnostic]) -> 
         "wrote_any_files": false,
         "wrote_final_destination": false,
         "modified_source": false,
+        "foreign_sqlite_installed_as_native": false,
+        "foreign_events_installed_as_native": false,
         "codes": [failure.code],
         "reasons": [failure.message],
         "active_claim_blockers": failure.active_claim_blockers,
+        "conversion_report": failure.conversion_report,
         "diagnostics": diagnostics,
     }));
     CliError::GateRejected {
@@ -5260,9 +5383,15 @@ fn stage_snapshot_backup_item(
         state_sha256: snapshot.state_sha256,
         source_state_sha256: Some(manifest.state_sha256),
         state_digest_matched: true,
+        source_db_sha256: Some(manifest.db_sha256),
+        foreign_sqlite_installed_as_native: false,
+        foreign_events_installed_as_native: false,
         active_claim_count: snapshot.document.status.active_claim_count,
         conflict_lock_count: snapshot.document.status.conflict_lock_count,
         prds: prd_records,
+        provenance_path: None,
+        id_mappings: Vec::new(),
+        conversion_report: None,
     })
 }
 
@@ -5272,6 +5401,7 @@ fn stage_rust_v2_state_item(
     cand: &StagedProjectCandidate,
     target_state_dir: &Path,
     prd_filter: Option<&str>,
+    staged_configs: &BTreeMap<PathBuf, StagedConfigTarget>,
 ) -> Result<StagedStateOutcome, StageFailure> {
     let source_dir = &cand.source_state_dir;
     ensure_real_non_symlink_dir(source_dir, "native Rust state source")?;
@@ -5479,7 +5609,45 @@ fn stage_rust_v2_state_item(
     let prd_records =
         stage_matching_prd_files(source_dir, &staged_state_dir, &snapshot.document.prds, true)?;
 
+    // Stage optional validated project `config.yaml` and associated non-secret artifacts if present.
+    let (config_staged, config_source_sha256, config_staged_sha256) =
+        stage_optional_project_config_yaml(target_state_dir, &staged_state_dir, staged_configs)?;
+    let (staged_artifacts, artifact_issues) =
+        collect_and_stage_associated_artifacts(source_dir, &staged_state_dir, true)?;
+    if let Some(first_err) = artifact_issues.first() {
+        return Err(StageFailure::new(first_err.code, &first_err.detail));
+    }
+
     drop(store);
+
+    let conversion_report = if config_staged || !staged_artifacts.is_empty() {
+        Some(ConversionReport {
+            source_format: "rust_v2_state",
+            foreign_sqlite_installed_as_native: false,
+            foreign_events_installed_as_native: false,
+            activation_blocked: false,
+            mapped: Vec::new(),
+            historical: Vec::new(),
+            archived: Vec::new(),
+            unsupported: Vec::new(),
+            missing: Vec::new(),
+            artifacts: staged_artifacts.clone(),
+            config_staged,
+            config_source_sha256,
+            config_staged_sha256,
+            summary: ConversionReportSummary {
+                mapped_count: prd_records.len() + usize::from(config_staged),
+                historical_count: 0,
+                archived_count: 0,
+                unsupported_count: 0,
+                missing_count: 0,
+                artifacts_count: staged_artifacts.len(),
+                changed_id_count: 0,
+            },
+        })
+    } else {
+        None
+    };
 
     Ok(StagedStateOutcome {
         item_id: item_id.to_owned(),
@@ -5506,9 +5674,15 @@ fn stage_rust_v2_state_item(
         state_sha256: snapshot.state_sha256,
         source_state_sha256: verified_source_state_sha,
         state_digest_matched: true,
+        source_db_sha256: None,
+        foreign_sqlite_installed_as_native: false,
+        foreign_events_installed_as_native: false,
         active_claim_count: snapshot.document.status.active_claim_count,
         conflict_lock_count: snapshot.document.status.conflict_lock_count,
         prds: prd_records,
+        provenance_path: None,
+        id_mappings: Vec::new(),
+        conversion_report,
     })
 }
 
@@ -5661,10 +5835,2574 @@ fn stage_standalone_prd_item(
         state_sha256: snapshot.state_sha256,
         source_state_sha256: None,
         state_digest_matched: true,
+        source_db_sha256: None,
+        foreign_sqlite_installed_as_native: false,
+        foreign_events_installed_as_native: false,
         active_claim_count: 0,
         conflict_lock_count: 0,
         prds: vec![prd_record],
+        provenance_path: None,
+        id_mappings: Vec::new(),
+        conversion_report: None,
     })
+}
+
+struct PreparedPythonPrd {
+    raw_id: String,
+    target_id: PrdId,
+    source_status: String,
+    raw_bytes: Vec<u8>,
+    source_sha256: String,
+    parsed_title: String,
+    parsed_material_sha256: String,
+    metadata: ParsedPrdSyncMetadata,
+}
+
+struct PreparedPythonTask {
+    raw_id: String,
+    target_id: TaskId,
+    target_prd_id: PrdId,
+    source_status: String,
+    title: String,
+    description: String,
+    priority: TaskPriority,
+    acceptance_criteria: Vec<String>,
+    conflict_files: Vec<String>,
+    conflict_groups: Vec<String>,
+    depends_on: Vec<TaskId>,
+    verification_contract: VerificationContract,
+    closure: Option<(ClosureResolution, String)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_python_v28_state_item(
+    item_id: &str,
+    item_dir: &Path,
+    cand: &StagedProjectCandidate,
+    target_state_dir: &Path,
+    prd_filter: Option<&str>,
+    staged_configs: &BTreeMap<PathBuf, StagedConfigTarget>,
+    actor: ActorId,
+    now: Timestamp,
+) -> Result<StagedStateOutcome, StageFailure> {
+    let source_dir = &cand.source_state_dir;
+    ensure_real_non_symlink_dir(source_dir, "Python v28 state source")?;
+
+    // 1. Validate source `state.db` and sidecars strictly read-only without opening SQLite in `source_dir`.
+    let source_db_path = source_dir.join(STATE_DB_FILENAME);
+    match fs::symlink_metadata(&source_db_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StageFailure::new(
+                "missing_source_file",
+                format!(
+                    "Python v{PINNED_PYTHON_SCHEMA_VERSION} source {} is missing required `{STATE_DB_FILENAME}`",
+                    source_dir.display()
+                ),
+            ));
+        }
+        Err(err) => {
+            return Err(StageFailure::new(
+                "source_unreadable",
+                format!("unable to inspect `{STATE_DB_FILENAME}`: {err}"),
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(StageFailure::new(
+                "symlink_rejected",
+                format!(
+                    "refusing symlink or non-regular `{STATE_DB_FILENAME}` in {}",
+                    source_dir.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+    }
+
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar_os = source_db_path.as_os_str().to_os_string();
+        sidecar_os.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar_os);
+        match fs::symlink_metadata(&sidecar_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(StageFailure::new(
+                    "unverifiable_source_claims",
+                    format!(
+                        "unable to inspect SQLite sidecar {}: {err}",
+                        sidecar_path.display()
+                    ),
+                ));
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(StageFailure::new(
+                        "symlink_rejected",
+                        format!(
+                            "refusing symlink or non-regular SQLite sidecar {}",
+                            sidecar_path.display()
+                        ),
+                    ));
+                }
+                if suffix == "-wal" && meta.len() > 0 {
+                    return Err(StageFailure::new(
+                        "unverifiable_source_claims",
+                        format!(
+                            "Python source `{STATE_DB_FILENAME}` has an uncheckpointed `-wal` sidecar ({} bytes); stop active writers or checkpoint before staging",
+                            meta.len()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    let source_db_bytes = read_regular_file_bounded(&source_db_path, MAX_STAGED_DB_BYTES)
+        .map_err(|msg| StageFailure::new("source_unreadable", msg))?;
+    let source_db_sha256 = sha256_hex(&source_db_bytes);
+
+    // Hash optional foreign `events.jsonl` read-only for provenance ONLY (NEVER installed as native state!).
+    let source_events_path = source_dir.join(EVENTS_LOG_FILENAME);
+    let source_events_sha256 = match fs::symlink_metadata(&source_events_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(StageFailure::new(
+                "source_unreadable",
+                format!("unable to inspect foreign `{EVENTS_LOG_FILENAME}`: {err}"),
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(StageFailure::new(
+                    "symlink_rejected",
+                    format!(
+                        "refusing symlink or non-regular `{EVENTS_LOG_FILENAME}` in {}",
+                        source_dir.display()
+                    ),
+                ));
+            }
+            let raw = read_regular_file_bounded(&source_events_path, MAX_STAGED_EVENTS_BYTES)
+                .map_err(|msg| StageFailure::new("source_unreadable", msg))?;
+            Some(sha256_hex(&raw))
+        }
+    };
+
+    // Extract Python v28 snapshot from an isolated scratch copy (zero `-shm`/`-wal` on source!).
+    let scratch_py_dir = item_dir.join("scratch-py");
+    ensure_private_dir_all(&scratch_py_dir)
+        .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+    let scratch_db_path = scratch_py_dir.join(STATE_DB_FILENAME);
+    write_atomic_private_bytes(&scratch_db_path, &source_db_bytes)
+        .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+    let py_snap_res = read_python_v28_snapshot_readonly(&scratch_db_path);
+    let _ = fs::remove_dir_all(&scratch_py_dir);
+    let py_snap = py_snap_res.map_err(|err| {
+        map_store_error_to_stage_failure(
+            err,
+            "Python v28 state.db failed read-only schema/integrity verification",
+        )
+    })?;
+
+    // 2. Build conversion report accumulators, ID mappings, and attributed foreign history.
+    let mut id_mappings: Vec<ImportIdMappingRecord> = Vec::new();
+    let mut mapped_outcomes: Vec<ConversionOutcomeEntry> = Vec::new();
+    let mut historical_outcomes: Vec<ConversionOutcomeEntry> = Vec::new();
+    let mut archived_outcomes: Vec<ConversionOutcomeEntry> = Vec::new();
+    let mut unsupported_outcomes: Vec<ConversionOutcomeEntry> = Vec::new();
+    let mut missing_outcomes: Vec<ConversionOutcomeEntry> = Vec::new();
+    let mut claim_blockers: Vec<ActiveClaimBlocker> = Vec::new();
+    let mut historical_entries: Vec<Value> = Vec::new();
+    let mut archived_unknown_entries: Vec<Value> = Vec::new();
+
+    // 3. Map project identity (preserve representable ID, record changed ID).
+    let (target_project_id, project_name) = map_python_project_identity(
+        py_snap.project.as_ref(),
+        cand.target_workspace_key.as_deref(),
+        target_state_dir,
+        &mut id_mappings,
+        &mut mapped_outcomes,
+    )?;
+
+    // 4. Map all Python PRD IDs deterministically and apply optional `--prd` selection.
+    let mut raw_to_target_prd: BTreeMap<String, PrdId> = BTreeMap::new();
+    let mut used_target_prds: BTreeSet<String> = BTreeSet::new();
+    for prd in &py_snap.prds {
+        match map_python_prd_id(&prd.id, &mut used_target_prds) {
+            Ok((target_id, changed, reason)) => {
+                id_mappings.push(ImportIdMappingRecord {
+                    kind: "prd",
+                    source_id: redact_text(&prd.id),
+                    target_id: target_id.as_str().to_owned(),
+                    changed,
+                    reason,
+                });
+                raw_to_target_prd.insert(prd.id.clone(), target_id);
+            }
+            Err(msg) => {
+                unsupported_outcomes.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "prd",
+                    source_id: redact_text(&prd.id),
+                    target_id: None,
+                    code: "unsupported_mandatory_field",
+                    detail: bound_redacted(&msg),
+                });
+            }
+        }
+    }
+
+    let selected_prds: Vec<&anvil_store::prd_store::PythonPrdRecord> = if let Some(flt) = prd_filter
+    {
+        let matched: Vec<_> = py_snap
+            .prds
+            .iter()
+            .filter(|prd| {
+                let mapped_match = raw_to_target_prd
+                    .get(&prd.id)
+                    .is_some_and(|t| t.as_str() == flt);
+                let raw_match = prd.id == flt;
+                let norm_match = normalize_prd_input(&prd.id)
+                    .ok()
+                    .is_some_and(|n| n.as_str() == flt);
+                mapped_match || raw_match || norm_match
+            })
+            .collect();
+        if matched.is_empty() {
+            missing_outcomes.push(ConversionOutcomeEntry {
+                category: "missing",
+                entity_kind: "prd",
+                source_id: redact_text(flt),
+                target_id: None,
+                code: "selected_prd_missing",
+                detail: format!(
+                    "selected `--prd {}` was not found in Python v{PINNED_PYTHON_SCHEMA_VERSION} state.db",
+                    redact_text(flt)
+                ),
+            });
+        }
+        matched
+    } else {
+        if py_snap.prds.is_empty() {
+            missing_outcomes.push(ConversionOutcomeEntry {
+                category: "missing",
+                entity_kind: "prd",
+                source_id: "prds".to_owned(),
+                target_id: None,
+                code: "missing_required_artifact",
+                detail: "Python v28 state.db contains zero PRD rows".to_owned(),
+            });
+        }
+        py_snap.prds.iter().collect()
+    };
+
+    let selected_raw_prd_ids: BTreeSet<&str> =
+        selected_prds.iter().map(|p| p.id.as_str()).collect();
+
+    // 5. Active & unverifiable source claim checks across selected PRDs (PRD rev 9 Decision).
+    let all_task_prd_map: BTreeMap<&str, &str> = py_snap
+        .tasks
+        .iter()
+        .map(|t| (t.id.as_str(), t.prd_id.as_str()))
+        .collect();
+    let mut active_claimed_task_ids: BTreeSet<&str> = BTreeSet::new();
+
+    for claim in &py_snap.claims {
+        let task_prd = all_task_prd_map.get(claim.task_id.as_str()).copied();
+        let touches_selected = task_prd.is_none_or(|pid| selected_raw_prd_ids.contains(pid));
+        if !touches_selected {
+            continue;
+        }
+        let norm_claim_status = claim.status.trim().to_ascii_lowercase();
+        if norm_claim_status == "active" {
+            active_claimed_task_ids.insert(claim.task_id.as_str());
+            let prd_opt = task_prd.and_then(|pid| raw_to_target_prd.get(pid).cloned());
+            claim_blockers.push(ActiveClaimBlocker {
+                kind: ActiveClaimBlockerKind::TaskClaim,
+                claim_id: redact_text(&claim.id),
+                prd_id: prd_opt,
+                task_id: TaskId::new(&claim.task_id).ok(),
+                bundle_id: None,
+                holder: ActorId::new(&claim.claimed_by).ok(),
+                file_path: None,
+            });
+            unsupported_outcomes.push(ConversionOutcomeEntry {
+                category: "unsupported",
+                entity_kind: "claim",
+                source_id: redact_text(&claim.id),
+                target_id: None,
+                code: "active_source_claims",
+                detail: bound_redacted(&format!(
+                    "active Python task claim `{}` on task `{}` blocks staging; release or complete it first",
+                    claim.id, claim.task_id
+                )),
+            });
+        } else if matches!(
+            norm_claim_status.as_str(),
+            "released" | "force_released" | "expired" | "completed"
+        ) {
+            // Historical released/terminal claim -> attributed history ONLY (never a live Rust lease!).
+            historical_outcomes.push(ConversionOutcomeEntry {
+                category: "historical",
+                entity_kind: "claim",
+                source_id: redact_text(&claim.id),
+                target_id: None,
+                code: "foreign_claim_history",
+                detail: bound_redacted(&format!(
+                    "retained foreign {} claim `{}` for task `{}` as attributed history (zero live lease transferred)",
+                    claim.status, claim.id, claim.task_id
+                )),
+            });
+            historical_entries.push(redact_json_value(&json!({
+                "kind": "foreign_claim",
+                "source_format": "python_anvil_v28",
+                "claim_id": claim.id,
+                "task_id": claim.task_id,
+                "claimed_by": claim.claimed_by,
+                "status": claim.status,
+                "generation": claim.generation,
+                "created_at": claim.created_at,
+                "released_at": claim.released_at,
+                "release_reason": claim.release_reason,
+            })));
+        } else {
+            // Stale or unrecognized claim status MUST fail closed as unverifiable!
+            unsupported_outcomes.push(ConversionOutcomeEntry {
+                category: "unsupported",
+                entity_kind: "claim",
+                source_id: redact_text(&claim.id),
+                target_id: None,
+                code: "unverifiable_source_claims",
+                detail: bound_redacted(&format!(
+                    "Python task claim `{}` on task `{}` has non-terminal or unrecognized status `{}`; release or resolve it before staging",
+                    claim.id, claim.task_id, claim.status
+                )),
+            });
+        }
+    }
+
+    for bc in &py_snap.bundle_claims {
+        let touches_selected = bc
+            .prd_id
+            .as_deref()
+            .is_none_or(|pid| selected_raw_prd_ids.contains(pid));
+        if !touches_selected {
+            continue;
+        }
+        let norm_bc_status = bc.status.trim().to_ascii_lowercase();
+        if norm_bc_status == "active" {
+            let prd_opt = bc
+                .prd_id
+                .as_deref()
+                .and_then(|pid| raw_to_target_prd.get(pid).cloned());
+            claim_blockers.push(ActiveClaimBlocker {
+                kind: ActiveClaimBlockerKind::BundleClaim,
+                claim_id: redact_text(&bc.id),
+                prd_id: prd_opt,
+                task_id: None,
+                bundle_id: Some(redact_text(&bc.bundle_id)),
+                holder: ActorId::new(&bc.claimed_by).ok(),
+                file_path: None,
+            });
+            unsupported_outcomes.push(ConversionOutcomeEntry {
+                category: "unsupported",
+                entity_kind: "claim",
+                source_id: redact_text(&bc.id),
+                target_id: None,
+                code: "active_source_claims",
+                detail: bound_redacted(&format!(
+                    "active Python bundle claim `{}` on bundle `{}` blocks staging; release or complete it first",
+                    bc.id, bc.bundle_id
+                )),
+            });
+        } else if matches!(
+            norm_bc_status.as_str(),
+            "released" | "force_released" | "expired" | "completed"
+        ) {
+            historical_outcomes.push(ConversionOutcomeEntry {
+                category: "historical",
+                entity_kind: "claim",
+                source_id: redact_text(&bc.id),
+                target_id: None,
+                code: "foreign_bundle_claim_history",
+                detail: bound_redacted(&format!(
+                    "retained foreign {} bundle claim `{}` as attributed history",
+                    bc.status, bc.id
+                )),
+            });
+            historical_entries.push(redact_json_value(&json!({
+                "kind": "foreign_bundle_claim",
+                "source_format": "python_anvil_v28",
+                "bundle_claim_id": bc.id,
+                "bundle_id": bc.bundle_id,
+                "claimed_by": bc.claimed_by,
+                "status": bc.status,
+                "created_at": bc.created_at,
+                "released_at": bc.released_at,
+                "release_reason": bc.release_reason,
+            })));
+        } else {
+            unsupported_outcomes.push(ConversionOutcomeEntry {
+                category: "unsupported",
+                entity_kind: "claim",
+                source_id: redact_text(&bc.id),
+                target_id: None,
+                code: "unverifiable_source_claims",
+                detail: bound_redacted(&format!(
+                    "Python bundle claim `{}` on bundle `{}` has non-terminal or unrecognized status `{}`; release or resolve it before staging",
+                    bc.id, bc.bundle_id, bc.status
+                )),
+            });
+        }
+    }
+
+    // 6. Validate and prepare selected PRDs (exact source bytes + lean/rich Markdown parseability).
+    let mut prepared_prds: Vec<PreparedPythonPrd> = Vec::with_capacity(selected_prds.len());
+    for prd in &selected_prds {
+        let Some(target_prd_id) = raw_to_target_prd.get(&prd.id).cloned() else {
+            continue;
+        };
+
+        let norm_status = prd.status.trim().to_ascii_lowercase();
+        if !matches!(
+            norm_status.as_str(),
+            "draft" | "reviewed" | "approved" | "superseded" | "archived"
+        ) {
+            unsupported_outcomes.push(ConversionOutcomeEntry {
+                category: "unsupported",
+                entity_kind: "prd",
+                source_id: redact_text(&prd.id),
+                target_id: Some(target_prd_id.as_str().to_owned()),
+                code: "unsupported_mandatory_field",
+                detail: bound_redacted(&format!(
+                    "unsupported Python PRD status `{}` for `{}`",
+                    prd.status, prd.id
+                )),
+            });
+            continue;
+        }
+
+        if let Some(ref enc) = prd.source_encoding
+            && !enc.eq_ignore_ascii_case("utf-8")
+        {
+            unsupported_outcomes.push(ConversionOutcomeEntry {
+                category: "unsupported",
+                entity_kind: "prd",
+                source_id: redact_text(&prd.id),
+                target_id: Some(target_prd_id.as_str().to_owned()),
+                code: "unsupported_mandatory_field",
+                detail: bound_redacted(&format!(
+                    "unsupported PRD source_encoding `{enc}` for `{}` (only utf-8 is supported)",
+                    prd.id
+                )),
+            });
+            continue;
+        }
+
+        let raw_bytes = match resolve_python_prd_source_bytes(source_dir, prd, &target_prd_id) {
+            Ok(bytes) => bytes,
+            Err((code, msg)) => {
+                if code == "missing_required_artifact" {
+                    missing_outcomes.push(ConversionOutcomeEntry {
+                        category: "missing",
+                        entity_kind: "prd",
+                        source_id: redact_text(&prd.id),
+                        target_id: Some(target_prd_id.as_str().to_owned()),
+                        code,
+                        detail: bound_redacted(&msg),
+                    });
+                } else {
+                    unsupported_outcomes.push(ConversionOutcomeEntry {
+                        category: "unsupported",
+                        entity_kind: "prd",
+                        source_id: redact_text(&prd.id),
+                        target_id: Some(target_prd_id.as_str().to_owned()),
+                        code,
+                        detail: bound_redacted(&msg),
+                    });
+                }
+                continue;
+            }
+        };
+
+        let source_sha = sha256_hex(&raw_bytes);
+        let Ok(text) = std::str::from_utf8(&raw_bytes) else {
+            unsupported_outcomes.push(ConversionOutcomeEntry {
+                category: "unsupported",
+                entity_kind: "prd",
+                source_id: redact_text(&prd.id),
+                target_id: Some(target_prd_id.as_str().to_owned()),
+                code: "invalid_prd_markdown",
+                detail: bound_redacted(&format!(
+                    "PRD `{}` source bytes are not valid UTF-8",
+                    prd.id
+                )),
+            });
+            continue;
+        };
+
+        let parsed = match parse_prd(text) {
+            Ok(p) => p,
+            Err(err) => {
+                unsupported_outcomes.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "prd",
+                    source_id: redact_text(&prd.id),
+                    target_id: Some(target_prd_id.as_str().to_owned()),
+                    code: "invalid_prd_markdown",
+                    detail: bound_redacted(&format!(
+                        "PRD `{}` failed Rust Markdown parser validation ({} error(s))",
+                        prd.id,
+                        err.diagnostics.len()
+                    )),
+                });
+                continue;
+            }
+        };
+
+        let metadata = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
+        mapped_outcomes.push(ConversionOutcomeEntry {
+            category: "mapped",
+            entity_kind: "prd",
+            source_id: redact_text(&prd.id),
+            target_id: Some(target_prd_id.as_str().to_owned()),
+            code: "prd_mapped",
+            detail: bound_redacted(&format!(
+                "mapped PRD `{}` -> `{}` (sha256={}, {} requirement(s))",
+                prd.id,
+                target_prd_id.as_str(),
+                source_sha,
+                parsed.requirements.len()
+            )),
+        });
+
+        if norm_status == "approved" {
+            historical_outcomes.push(ConversionOutcomeEntry {
+                category: "historical",
+                entity_kind: "approval",
+                source_id: redact_text(&prd.id),
+                target_id: Some(target_prd_id.as_str().to_owned()),
+                code: "foreign_prd_approval",
+                detail: bound_redacted(&format!(
+                    "foreign Python PRD approval for `{}` retained as attributed history; staged as `reviewed` pending native Rust approval",
+                    prd.id
+                )),
+            });
+            historical_entries.push(redact_json_value(&json!({
+                "kind": "foreign_prd_approval",
+                "source_format": "python_anvil_v28",
+                "source_prd_id": prd.id,
+                "target_prd_id": target_prd_id.as_str(),
+                "source_status": prd.status,
+                "last_reviewed_by": prd.last_reviewed_by,
+                "last_reviewed_at": prd.last_reviewed_at,
+                "review_event_id": prd.review_event_id,
+                "source_sha256": source_sha,
+            })));
+        } else if matches!(norm_status.as_str(), "superseded" | "archived") {
+            historical_outcomes.push(ConversionOutcomeEntry {
+                category: "historical",
+                entity_kind: "prd",
+                source_id: redact_text(&prd.id),
+                target_id: Some(target_prd_id.as_str().to_owned()),
+                code: "foreign_prd_lifecycle_status",
+                detail: bound_redacted(&format!(
+                    "foreign Python PRD lifecycle status `{norm_status}` for `{}` retained as attributed history",
+                    prd.id
+                )),
+            });
+            historical_entries.push(redact_json_value(&json!({
+                "kind": "foreign_prd_lifecycle_status",
+                "source_format": "python_anvil_v28",
+                "source_prd_id": prd.id,
+                "target_prd_id": target_prd_id.as_str(),
+                "source_status": norm_status,
+            })));
+        }
+
+        prepared_prds.push(PreparedPythonPrd {
+            raw_id: prd.id.clone(),
+            target_id: target_prd_id,
+            source_status: norm_status,
+            raw_bytes,
+            source_sha256: source_sha,
+            parsed_title: parsed.title,
+            parsed_material_sha256: parsed.material_sha256,
+            metadata,
+        });
+    }
+
+    // 7. Select, map, and validate tasks belonging to selected PRDs + dependency closure.
+    let selected_tasks: Vec<&anvil_store::prd_store::PythonTaskRecord> = py_snap
+        .tasks
+        .iter()
+        .filter(|t| selected_raw_prd_ids.contains(t.prd_id.as_str()))
+        .collect();
+
+    let mut raw_to_target_task: BTreeMap<String, TaskId> = BTreeMap::new();
+    let mut used_target_tasks: BTreeSet<String> = BTreeSet::new();
+    for task in &selected_tasks {
+        let target_prd = raw_to_target_prd.get(&task.prd_id);
+        match map_python_task_id(&task.id, target_prd, &mut used_target_tasks) {
+            Ok((tid, changed, reason)) => {
+                id_mappings.push(ImportIdMappingRecord {
+                    kind: "task",
+                    source_id: redact_text(&task.id),
+                    target_id: tid.as_str().to_owned(),
+                    changed,
+                    reason,
+                });
+                raw_to_target_task.insert(task.id.clone(), tid);
+            }
+            Err(msg) => {
+                unsupported_outcomes.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "task",
+                    source_id: redact_text(&task.id),
+                    target_id: None,
+                    code: "unsupported_mandatory_field",
+                    detail: bound_redacted(&msg),
+                });
+            }
+        }
+    }
+
+    // Build conflict_groups membership map from `conflict_groups` table as well.
+    let mut extra_task_conflict_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for cg in &py_snap.conflict_groups {
+        if let Ok(tids) = serde_json::from_str::<Vec<String>>(&cg.task_ids_json) {
+            for tid in tids {
+                extra_task_conflict_groups
+                    .entry(tid)
+                    .or_default()
+                    .push(cg.id.clone());
+            }
+        }
+    }
+
+    let mut prepared_tasks: Vec<PreparedPythonTask> = Vec::with_capacity(selected_tasks.len());
+    for task in &selected_tasks {
+        let (Some(target_task_id), Some(target_prd_id)) = (
+            raw_to_target_task.get(&task.id).cloned(),
+            raw_to_target_prd.get(&task.prd_id).cloned(),
+        ) else {
+            continue;
+        };
+
+        let title = task.title.trim().to_owned();
+        if title.is_empty()
+            || title.len() > MAX_TITLE_BYTES
+            || title.chars().any(|c| c.is_control() || is_bidi_control(c))
+        {
+            unsupported_outcomes.push(ConversionOutcomeEntry {
+                category: "unsupported",
+                entity_kind: "task",
+                source_id: redact_text(&task.id),
+                target_id: Some(target_task_id.as_str().to_owned()),
+                code: "unsupported_mandatory_field",
+                detail: bound_redacted(&format!(
+                    "task `{}` has empty, oversized, or control-character title",
+                    task.id
+                )),
+            });
+            continue;
+        }
+
+        let norm_status = task.status.trim().to_ascii_lowercase();
+        match norm_status.as_str() {
+            "proposed" | "drafted" | "reviewed" | "ready" | "blocked" | "needs_review"
+            | "accepted" | "done" | "rejected" | "closed" => {}
+            "claimed" | "in_progress" => {
+                // Active claim rows were already checked above; if this specific task has no
+                // active claim row, report unverifiable claim state explicitly.
+                if !active_claimed_task_ids.contains(task.id.as_str()) {
+                    unsupported_outcomes.push(ConversionOutcomeEntry {
+                        category: "unsupported",
+                        entity_kind: "task",
+                        source_id: redact_text(&task.id),
+                        target_id: Some(target_task_id.as_str().to_owned()),
+                        code: "unverifiable_source_claims",
+                        detail: bound_redacted(&format!(
+                            "task `{}` has status `{norm_status}` without a verifiable active claim row",
+                            task.id
+                        )),
+                    });
+                }
+                continue;
+            }
+            _ => {
+                unsupported_outcomes.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "task",
+                    source_id: redact_text(&task.id),
+                    target_id: Some(target_task_id.as_str().to_owned()),
+                    code: "unsupported_mandatory_field",
+                    detail: bound_redacted(&format!(
+                        "unsupported Python task status `{}` for task `{}`",
+                        task.status, task.id
+                    )),
+                });
+                continue;
+            }
+        }
+
+        let priority = match parse_python_priority(&task.priority) {
+            Ok(p) => p,
+            Err(msg) => {
+                unsupported_outcomes.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "task",
+                    source_id: redact_text(&task.id),
+                    target_id: Some(target_task_id.as_str().to_owned()),
+                    code: "unsupported_mandatory_field",
+                    detail: bound_redacted(&msg),
+                });
+                continue;
+            }
+        };
+
+        let raw_deps: Vec<String> = match serde_json::from_str(&task.dependencies_json) {
+            Ok(v) => v,
+            Err(_) => {
+                unsupported_outcomes.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "task",
+                    source_id: redact_text(&task.id),
+                    target_id: Some(target_task_id.as_str().to_owned()),
+                    code: "unsupported_mandatory_field",
+                    detail: bound_redacted(&format!(
+                        "task `{}` has malformed `dependencies` JSON",
+                        task.id
+                    )),
+                });
+                continue;
+            }
+        };
+
+        let mut mapped_deps: Vec<TaskId> = Vec::with_capacity(raw_deps.len());
+        let mut dep_ok = true;
+        for dep_raw in &raw_deps {
+            if dep_raw == &task.id {
+                unsupported_outcomes.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "dependency",
+                    source_id: redact_text(&format!("{} -> {}", task.id, dep_raw)),
+                    target_id: Some(target_task_id.as_str().to_owned()),
+                    code: "self_dependency",
+                    detail: bound_redacted(&format!("task `{}` depends on itself", task.id)),
+                });
+                dep_ok = false;
+                continue;
+            }
+            if let Some(mapped_dep) = raw_to_target_task.get(dep_raw) {
+                if !mapped_deps.contains(mapped_dep) {
+                    mapped_deps.push(mapped_dep.clone());
+                }
+            } else if let Some(other_prd) = all_task_prd_map.get(dep_raw.as_str()) {
+                missing_outcomes.push(ConversionOutcomeEntry {
+                    category: "missing",
+                    entity_kind: "dependency",
+                    source_id: redact_text(dep_raw),
+                    target_id: Some(target_task_id.as_str().to_owned()),
+                    code: "outside_selection_dependency",
+                    detail: bound_redacted(&format!(
+                        "task `{}` depends on `{dep_raw}` from unselected PRD `{other_prd}`; incomplete dependency closure blocks activation",
+                        task.id
+                    )),
+                });
+                dep_ok = false;
+            } else {
+                missing_outcomes.push(ConversionOutcomeEntry {
+                    category: "missing",
+                    entity_kind: "dependency",
+                    source_id: redact_text(dep_raw),
+                    target_id: Some(target_task_id.as_str().to_owned()),
+                    code: "missing_dependency",
+                    detail: bound_redacted(&format!(
+                        "task `{}` references missing upstream dependency `{dep_raw}`",
+                        task.id
+                    )),
+                });
+                dep_ok = false;
+            }
+        }
+        if !dep_ok {
+            continue;
+        }
+
+        let acceptance_criteria: Vec<String> =
+            match serde_json::from_str(&task.acceptance_criteria_json) {
+                Ok(v) => v,
+                Err(_) => {
+                    unsupported_outcomes.push(ConversionOutcomeEntry {
+                        category: "unsupported",
+                        entity_kind: "task",
+                        source_id: redact_text(&task.id),
+                        target_id: Some(target_task_id.as_str().to_owned()),
+                        code: "unsupported_mandatory_field",
+                        detail: bound_redacted(&format!(
+                            "task `{}` has malformed `acceptance_criteria` JSON",
+                            task.id
+                        )),
+                    });
+                    continue;
+                }
+            };
+
+        let raw_likely_files: Vec<String> = match serde_json::from_str(&task.likely_files_json) {
+            Ok(v) => v,
+            Err(_) => {
+                unsupported_outcomes.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "task",
+                    source_id: redact_text(&task.id),
+                    target_id: Some(target_task_id.as_str().to_owned()),
+                    code: "unsupported_mandatory_field",
+                    detail: bound_redacted(&format!(
+                        "task `{}` has malformed `likely_files` JSON",
+                        task.id
+                    )),
+                });
+                continue;
+            }
+        };
+        let mut conflict_files: Vec<String> = Vec::new();
+        let mut files_ok = true;
+        for raw_file in &raw_likely_files {
+            let trimmed = raw_file.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match normalize_conflict_path(trimmed) {
+                Ok(norm) => {
+                    if !conflict_files.contains(&norm) {
+                        conflict_files.push(norm);
+                    }
+                }
+                Err(_) => {
+                    unsupported_outcomes.push(ConversionOutcomeEntry {
+                        category: "unsupported",
+                        entity_kind: "task",
+                        source_id: redact_text(&task.id),
+                        target_id: Some(target_task_id.as_str().to_owned()),
+                        code: "unsupported_mandatory_field",
+                        detail: bound_redacted(&format!(
+                            "task `{}` has unsafe or invalid likely_files path `{trimmed}`",
+                            task.id
+                        )),
+                    });
+                    files_ok = false;
+                }
+            }
+        }
+        if !files_ok {
+            continue;
+        }
+
+        let raw_cgs: Vec<String> = match serde_json::from_str(&task.conflict_groups_json) {
+            Ok(v) => v,
+            Err(_) => {
+                unsupported_outcomes.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "task",
+                    source_id: redact_text(&task.id),
+                    target_id: Some(target_task_id.as_str().to_owned()),
+                    code: "unsupported_mandatory_field",
+                    detail: bound_redacted(&format!(
+                        "task `{}` has malformed `conflict_groups` JSON",
+                        task.id
+                    )),
+                });
+                continue;
+            }
+        };
+        let mut conflict_groups: Vec<String> = Vec::new();
+        let combined_cgs = raw_cgs.into_iter().chain(
+            extra_task_conflict_groups
+                .get(&task.id)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        for cg_raw in combined_cgs {
+            let trimmed = cg_raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = normalize_conflict_group_id(trimmed).or_else(|_| {
+                let sanitized = sanitize_conflict_group_token(trimmed);
+                normalize_conflict_group_id(&sanitized)
+            });
+            if let Ok(norm) = normalized
+                && !conflict_groups.contains(&norm)
+            {
+                conflict_groups.push(norm);
+            }
+        }
+
+        let verification_val: Value = match serde_json::from_str(&task.verification_json) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => {
+                unsupported_outcomes.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "task",
+                    source_id: redact_text(&task.id),
+                    target_id: Some(target_task_id.as_str().to_owned()),
+                    code: "unsupported_mandatory_field",
+                    detail: bound_redacted(&format!(
+                        "task `{}` has malformed `verification` JSON object",
+                        task.id
+                    )),
+                });
+                continue;
+            }
+        };
+        let (verification_contract, ver_extra) =
+            parse_python_verification_contract(&task.id, &verification_val);
+        if let Some(extra_obj) = ver_extra {
+            if value_contains_secret_literal(&extra_obj) {
+                unsupported_outcomes.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "unknown_field",
+                    source_id: redact_text(&task.id),
+                    target_id: Some(target_task_id.as_str().to_owned()),
+                    code: "secret_in_unknown_field",
+                    detail: bound_redacted(&format!(
+                        "refusing to archive secret-bearing extra verification field on task `{}`",
+                        task.id
+                    )),
+                });
+                continue;
+            }
+            archived_outcomes.push(ConversionOutcomeEntry {
+                category: "archived",
+                entity_kind: "unknown_field",
+                source_id: redact_text(&format!("{}.verification", task.id)),
+                target_id: Some(target_task_id.as_str().to_owned()),
+                code: "unknown_field_archived",
+                detail: bound_redacted(&format!(
+                    "archived non-secret extra verification metadata for task `{}`",
+                    task.id
+                )),
+            });
+            archived_unknown_entries.push(redact_json_value(&json!({
+                "kind": "task_verification_extra",
+                "source_task_id": task.id,
+                "target_task_id": target_task_id.as_str(),
+                "fields": extra_obj,
+            })));
+        }
+
+        let closure = if norm_status == "closed" {
+            match parse_python_closure(
+                &task.id,
+                task.closure_json.as_deref(),
+                &raw_to_target_task,
+                &all_task_prd_map,
+            ) {
+                Ok(parsed_closure) => Some(parsed_closure),
+                Err((code, msg)) => {
+                    if matches!(code, "outside_selection_dependency" | "missing_dependency") {
+                        missing_outcomes.push(ConversionOutcomeEntry {
+                            category: "missing",
+                            entity_kind: "dependency",
+                            source_id: redact_text(&task.id),
+                            target_id: Some(target_task_id.as_str().to_owned()),
+                            code,
+                            detail: bound_redacted(&msg),
+                        });
+                    } else {
+                        unsupported_outcomes.push(ConversionOutcomeEntry {
+                            category: "unsupported",
+                            entity_kind: "task",
+                            source_id: redact_text(&task.id),
+                            target_id: Some(target_task_id.as_str().to_owned()),
+                            code,
+                            detail: bound_redacted(&msg),
+                        });
+                    }
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+
+        if matches!(norm_status.as_str(), "needs_review" | "accepted" | "done") {
+            historical_outcomes.push(ConversionOutcomeEntry {
+                category: "historical",
+                entity_kind: "approval",
+                source_id: redact_text(&task.id),
+                target_id: Some(target_task_id.as_str().to_owned()),
+                code: "foreign_task_proof_status",
+                detail: bound_redacted(&format!(
+                    "foreign Python task status `{norm_status}` for `{}` retained as attributed history rather than native Rust proof",
+                    task.id
+                )),
+            });
+            historical_entries.push(redact_json_value(&json!({
+                "kind": "foreign_task_status",
+                "source_format": "python_anvil_v28",
+                "source_task_id": task.id,
+                "target_task_id": target_task_id.as_str(),
+                "source_status": norm_status,
+                "updated_at": task.updated_at,
+            })));
+        } else if matches!(norm_status.as_str(), "blocked" | "rejected") {
+            historical_outcomes.push(ConversionOutcomeEntry {
+                category: "historical",
+                entity_kind: "task",
+                source_id: redact_text(&task.id),
+                target_id: Some(target_task_id.as_str().to_owned()),
+                code: "foreign_task_lifecycle_status",
+                detail: bound_redacted(&format!(
+                    "foreign Python task status `{norm_status}` for `{}` recorded in attributed history; staged as `drafted`",
+                    task.id
+                )),
+            });
+            historical_entries.push(redact_json_value(&json!({
+                "kind": "foreign_task_status",
+                "source_format": "python_anvil_v28",
+                "source_task_id": task.id,
+                "target_task_id": target_task_id.as_str(),
+                "source_status": norm_status,
+                "updated_at": task.updated_at,
+            })));
+        }
+
+        mapped_outcomes.push(ConversionOutcomeEntry {
+            category: "mapped",
+            entity_kind: "task",
+            source_id: redact_text(&task.id),
+            target_id: Some(target_task_id.as_str().to_owned()),
+            code: "task_mapped",
+            detail: bound_redacted(&format!(
+                "mapped task `{}` -> `{}` ({} dependency(ies), {} verification command(s))",
+                task.id,
+                target_task_id.as_str(),
+                mapped_deps.len(),
+                verification_contract.required_commands.len()
+            )),
+        });
+
+        prepared_tasks.push(PreparedPythonTask {
+            raw_id: task.id.clone(),
+            target_id: target_task_id,
+            target_prd_id,
+            source_status: norm_status,
+            title,
+            description: task.description.clone(),
+            priority,
+            acceptance_criteria,
+            conflict_files,
+            conflict_groups,
+            depends_on: mapped_deps,
+            verification_contract,
+            closure,
+        });
+    }
+
+    // Topological sort over prepared tasks to detect cycles before writing.
+    let ordered_tasks = match toposort_python_tasks(prepared_tasks) {
+        Ok(ordered) => ordered,
+        Err(cycle_ids) => {
+            unsupported_outcomes.push(ConversionOutcomeEntry {
+                category: "unsupported",
+                entity_kind: "dependency",
+                source_id: redact_text(&cycle_ids.join(", ")),
+                target_id: None,
+                code: "dependency_cycle",
+                detail: bound_redacted(&format!(
+                    "dependency cycle detected among tasks: {}",
+                    cycle_ids.join(", ")
+                )),
+            });
+            Vec::new()
+        }
+    };
+
+    // 8. Collect foreign evidence, reviews, decisions, and sync_mappings as attributed history ONLY.
+    let selected_raw_task_ids: BTreeSet<&str> =
+        selected_tasks.iter().map(|t| t.id.as_str()).collect();
+
+    for ev in &py_snap.evidence {
+        if !selected_raw_task_ids.contains(ev.task_id.as_str()) {
+            continue;
+        }
+        let target_tid = raw_to_target_task
+            .get(&ev.task_id)
+            .map(|t| t.as_str().to_owned());
+        historical_outcomes.push(ConversionOutcomeEntry {
+            category: "historical",
+            entity_kind: "evidence",
+            source_id: redact_text(&ev.id),
+            target_id: target_tid.clone(),
+            code: "foreign_evidence_record",
+            detail: bound_redacted(&format!(
+                "retained foreign Python evidence `{}` for task `{}` as attributed history (not native Rust proof)",
+                ev.id, ev.task_id
+            )),
+        });
+        historical_entries.push(redact_json_value(&json!({
+            "kind": "foreign_evidence",
+            "source_format": "python_anvil_v28",
+            "evidence_id": ev.id,
+            "source_task_id": ev.task_id,
+            "target_task_id": target_tid,
+            "source_claim_id": ev.claim_id,
+            "category": ev.category,
+            "submitted_by": ev.submitted_by,
+            "submitted_at": ev.submitted_at,
+            "pr_url": ev.pr_url,
+            "commit_sha": ev.commit_sha,
+            "commands_run": serde_json::from_str::<Value>(&ev.commands_run_json).unwrap_or(Value::Null),
+            "files_changed": serde_json::from_str::<Value>(&ev.files_changed_json).unwrap_or(Value::Null),
+            "proofs": serde_json::from_str::<Value>(&ev.proofs_json).unwrap_or(Value::Null),
+        })));
+    }
+
+    for rev in &py_snap.reviews {
+        let relevant = (rev.target_kind == "prd"
+            && selected_raw_prd_ids.contains(rev.target_id.as_str()))
+            || (rev.target_kind == "task"
+                && selected_raw_task_ids.contains(rev.target_id.as_str()));
+        if !relevant {
+            continue;
+        }
+        let target_mapped = if rev.target_kind == "prd" {
+            raw_to_target_prd
+                .get(&rev.target_id)
+                .map(|p| p.as_str().to_owned())
+        } else {
+            raw_to_target_task
+                .get(&rev.target_id)
+                .map(|t| t.as_str().to_owned())
+        };
+        historical_outcomes.push(ConversionOutcomeEntry {
+            category: "historical",
+            entity_kind: "review",
+            source_id: redact_text(&rev.id),
+            target_id: target_mapped.clone(),
+            code: "foreign_review_record",
+            detail: bound_redacted(&format!(
+                "retained foreign Python {} review `{}` (decision={}) as attributed history (not native proof)",
+                rev.target_kind, rev.id, rev.decision
+            )),
+        });
+        historical_entries.push(redact_json_value(&json!({
+            "kind": "foreign_review",
+            "source_format": "python_anvil_v28",
+            "review_id": rev.id,
+            "target_kind": rev.target_kind,
+            "source_target_id": rev.target_id,
+            "target_id": target_mapped,
+            "reviewed_by": rev.reviewed_by,
+            "decision": rev.decision,
+            "notes": rev.notes,
+            "rejection_category": rev.rejection_category,
+            "rejection_reason_code": rev.rejection_reason_code,
+            "supporting_evidence_digest": rev.supporting_evidence_digest,
+            "created_at": rev.created_at,
+        })));
+    }
+
+    for dec in &py_snap.decisions {
+        historical_outcomes.push(ConversionOutcomeEntry {
+            category: "historical",
+            entity_kind: "decision",
+            source_id: redact_text(&dec.id),
+            target_id: None,
+            code: "foreign_decision_record",
+            detail: bound_redacted(&format!(
+                "retained foreign Python architectural decision `{}` as attributed history",
+                dec.id
+            )),
+        });
+        historical_entries.push(redact_json_value(&json!({
+            "kind": "foreign_decision",
+            "source_format": "python_anvil_v28",
+            "decision_id": dec.id,
+            "title": dec.title,
+            "context": dec.context,
+            "decision": dec.decision,
+            "consequences": dec.consequences,
+            "created_at": dec.created_at,
+        })));
+    }
+
+    for sm in &py_snap.sync_mappings {
+        if !selected_raw_task_ids.contains(sm.task_id.as_str()) {
+            continue;
+        }
+        let target_tid = raw_to_target_task
+            .get(&sm.task_id)
+            .map(|t| t.as_str().to_owned());
+        historical_outcomes.push(ConversionOutcomeEntry {
+            category: "historical",
+            entity_kind: "sync_mapping",
+            source_id: redact_text(&format!("{}:{}", sm.external_system, sm.external_id)),
+            target_id: target_tid.clone(),
+            code: "foreign_sync_mapping",
+            detail: bound_redacted(&format!(
+                "retained foreign {} sync mapping `{}` for task `{}` as attributed history",
+                sm.external_system, sm.external_id, sm.task_id
+            )),
+        });
+        historical_entries.push(redact_json_value(&json!({
+            "kind": "foreign_sync_mapping",
+            "source_format": "python_anvil_v28",
+            "source_task_id": sm.task_id,
+            "target_task_id": target_tid,
+            "external_system": sm.external_system,
+            "external_id": sm.external_id,
+            "external_url": sm.external_url,
+            "sync_state": sm.sync_state,
+            "last_synced_at": sm.last_synced_at,
+        })));
+    }
+
+    // 9. Handle unknown tables & unknown columns (explicitly archive non-secret records; refuse secret-bearing ones).
+    for tbl in &py_snap.unknown_tables {
+        if is_sensitive_filename(tbl) {
+            unsupported_outcomes.push(ConversionOutcomeEntry {
+                category: "unsupported",
+                entity_kind: "unknown_table",
+                source_id: redact_text(tbl),
+                target_id: None,
+                code: "secret_in_unknown_field",
+                detail: bound_redacted(&format!(
+                    "refusing to archive sensitive unknown table `{tbl}`"
+                )),
+            });
+        } else {
+            archived_outcomes.push(ConversionOutcomeEntry {
+                category: "archived",
+                entity_kind: "unknown_table",
+                source_id: redact_text(tbl),
+                target_id: None,
+                code: "unknown_table_archived",
+                detail: bound_redacted(&format!(
+                    "archived metadata for unknown non-secret Python SQLite table `{tbl}`"
+                )),
+            });
+            archived_unknown_entries.push(redact_json_value(&json!({
+                "kind": "unknown_table",
+                "table": tbl,
+            })));
+        }
+    }
+
+    for col in &py_snap.unknown_columns {
+        if is_sensitive_filename(&col.column) {
+            unsupported_outcomes.push(ConversionOutcomeEntry {
+                category: "unsupported",
+                entity_kind: "unknown_column",
+                source_id: redact_text(&format!("{}.{}", col.table, col.column)),
+                target_id: None,
+                code: "secret_in_unknown_field",
+                detail: bound_redacted(&format!(
+                    "refusing to archive sensitive unknown column `{}.{}`",
+                    col.table, col.column
+                )),
+            });
+            continue;
+        }
+        let mut col_vals = Vec::new();
+        let mut has_secret = false;
+        for val in py_snap
+            .unknown_column_values
+            .iter()
+            .filter(|v| v.table == col.table && v.column == col.column)
+        {
+            if contains_secret_literal(&val.value) {
+                has_secret = true;
+                break;
+            }
+            col_vals.push(json!({
+                "row_id": redact_text(&val.row_id),
+                "value": redact_text(&val.value),
+            }));
+        }
+        if has_secret {
+            unsupported_outcomes.push(ConversionOutcomeEntry {
+                category: "unsupported",
+                entity_kind: "unknown_column",
+                source_id: redact_text(&format!("{}.{}", col.table, col.column)),
+                target_id: None,
+                code: "secret_in_unknown_field",
+                detail: bound_redacted(&format!(
+                    "refusing to archive secret literal found in unknown column `{}.{}`",
+                    col.table, col.column
+                )),
+            });
+        } else {
+            archived_outcomes.push(ConversionOutcomeEntry {
+                category: "archived",
+                entity_kind: "unknown_column",
+                source_id: redact_text(&format!("{}.{}", col.table, col.column)),
+                target_id: None,
+                code: "unknown_column_archived",
+                detail: bound_redacted(&format!(
+                    "archived {} non-secret value(s) from unknown column `{}.{}`",
+                    col_vals.len(),
+                    col.table,
+                    col.column
+                )),
+            });
+            archived_unknown_entries.push(redact_json_value(&json!({
+                "kind": "unknown_column",
+                "table": col.table,
+                "column": col.column,
+                "values": col_vals,
+            })));
+        }
+    }
+
+    // Pre-scan associated artifacts so any symlink/secret issue blocks BEFORE writing staged store.
+    let staged_state_dir = item_dir.join("state");
+    let (_, artifact_precheck_issues) =
+        collect_and_stage_associated_artifacts(source_dir, &staged_state_dir, false)?;
+    for issue in artifact_precheck_issues {
+        if issue.category == "missing" {
+            missing_outcomes.push(issue);
+        } else {
+            unsupported_outcomes.push(issue);
+        }
+    }
+
+    // 10. Check whether ANY unsupported mandatory field, missing required artifact, incomplete
+    //     dependency closure, or active/unverifiable claim blocks activation.
+    let changed_id_count = id_mappings.iter().filter(|m| m.changed).count();
+    let activation_blocked = !unsupported_outcomes.is_empty()
+        || !missing_outcomes.is_empty()
+        || !claim_blockers.is_empty();
+
+    if activation_blocked {
+        let primary_code = if !claim_blockers.is_empty() {
+            "active_source_claims"
+        } else if let Some(m) = missing_outcomes.first() {
+            m.code
+        } else if let Some(u) = unsupported_outcomes.first() {
+            u.code
+        } else {
+            "unsupported_mandatory_field"
+        };
+        let primary_msg = if !claim_blockers.is_empty() {
+            format!(
+                "refusing to stage Python v{PINNED_PYTHON_SCHEMA_VERSION} state with {} active claim blocker(s)",
+                claim_blockers.len()
+            )
+        } else if let Some(m) = missing_outcomes.first() {
+            m.detail.clone()
+        } else if let Some(u) = unsupported_outcomes.first() {
+            u.detail.clone()
+        } else {
+            "Python v28 conversion blocked activation".to_owned()
+        };
+
+        let report = ConversionReport {
+            source_format: "python_anvil_v28",
+            foreign_sqlite_installed_as_native: false,
+            foreign_events_installed_as_native: false,
+            activation_blocked: true,
+            summary: ConversionReportSummary {
+                mapped_count: mapped_outcomes.len(),
+                historical_count: historical_outcomes.len(),
+                archived_count: archived_outcomes.len(),
+                unsupported_count: unsupported_outcomes.len(),
+                missing_count: missing_outcomes.len(),
+                artifacts_count: 0,
+                changed_id_count,
+            },
+            mapped: mapped_outcomes,
+            historical: historical_outcomes,
+            archived: archived_outcomes,
+            unsupported: unsupported_outcomes,
+            missing: missing_outcomes,
+            artifacts: Vec::new(),
+            config_staged: false,
+            config_source_sha256: None,
+            config_staged_sha256: None,
+        };
+        return Err(StageFailure::with_report(
+            primary_code,
+            primary_msg,
+            claim_blockers,
+            report,
+        ));
+    }
+
+    // 11. Materialize a brand-new native Rust v2 store via Rust `Store` APIs ONLY.
+    ensure_private_dir_all(&staged_state_dir)
+        .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+    let store = Store::init(
+        &staged_state_dir,
+        target_project_id,
+        project_name,
+        actor.clone(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .map_err(|err| {
+        map_store_error_to_stage_failure(err, "failed to initialize native staged store")
+    })?;
+
+    let mut prd_records: Vec<StagedPrdDigestRecord> = Vec::with_capacity(prepared_prds.len());
+    for prd in &prepared_prds {
+        store
+            .sync_prd_bytes(
+                prd.target_id.clone(),
+                &prd.raw_bytes,
+                prd.metadata.clone(),
+                actor.clone(),
+                now,
+            )
+            .map_err(|err| {
+                map_store_error_to_stage_failure(err, "failed to sync converted Python PRD")
+            })?;
+        // Legal non-approval transition: `draft -> reviewed` for reviewed/approved foreign PRDs
+        // (NEVER forge native `Approved` from foreign Python approvals!).
+        if matches!(prd.source_status.as_str(), "reviewed" | "approved") {
+            store
+                .transition_prd(
+                    &prd.target_id,
+                    PrdStatus::Reviewed,
+                    None,
+                    None,
+                    actor.clone(),
+                    now,
+                )
+                .map_err(|err| {
+                    map_store_error_to_stage_failure(
+                        err,
+                        "failed to transition converted PRD to reviewed",
+                    )
+                })?;
+        }
+
+        let staged_prd_path = staged_state_dir
+            .join(MANAGED_PRDS_DIRNAME)
+            .join(format!("{}.md", prd.target_id.as_str()));
+        let staged_prd_bytes = read_regular_file_bounded(&staged_prd_path, MAX_PRD_BYTES)
+            .map_err(|msg| StageFailure::new("staging_io_error", msg))?;
+        let staged_prd_sha = sha256_hex(&staged_prd_bytes);
+        if staged_prd_sha != prd.source_sha256 {
+            return Err(StageFailure::new(
+                "source_digest_mismatch",
+                format!(
+                    "staged PRD `{}` digest disagreed with Python source bytes",
+                    prd.raw_id
+                ),
+            ));
+        }
+
+        prd_records.push(StagedPrdDigestRecord {
+            prd_id: prd.target_id.as_str().to_owned(),
+            title: redact_text(&prd.parsed_title),
+            revision: 1,
+            source_sha256: prd.source_sha256.clone(),
+            staged_sha256: Some(staged_prd_sha),
+            material_sha256: Some(prd.parsed_material_sha256.clone()),
+            source_file_staged: true,
+            digest_matched: true,
+        });
+    }
+
+    for task in &ordered_tasks {
+        store
+            .create_task_with_metadata(
+                CreateTaskInput {
+                    task_id: task.target_id.clone(),
+                    prd_id: task.target_prd_id.clone(),
+                    title: task.title.clone(),
+                    acceptance_criteria: task.acceptance_criteria.clone(),
+                    conflict_files: task.conflict_files.clone(),
+                    conflict_groups: task.conflict_groups.clone(),
+                    depends_on: task.depends_on.clone(),
+                    verification_contract: task.verification_contract.clone(),
+                },
+                task.description.clone(),
+                task.priority,
+                actor.clone(),
+                now,
+            )
+            .map_err(|err| {
+                map_store_error_to_stage_failure(
+                    err,
+                    &format!("failed to create converted task `{}`", task.raw_id),
+                )
+            })?;
+
+        if task.source_status == "closed"
+            && let Some((ref resolution, ref reason)) = task.closure
+        {
+            store
+                .close_task_with_resolution(
+                    &task.target_id,
+                    resolution.clone(),
+                    reason.clone(),
+                    actor.clone(),
+                    now,
+                )
+                .map_err(|err| {
+                    map_store_error_to_stage_failure(
+                        err,
+                        &format!("failed to close converted task `{}`", task.raw_id),
+                    )
+                })?;
+        } else if matches!(
+            task.source_status.as_str(),
+            "reviewed" | "ready" | "needs_review" | "accepted" | "done"
+        ) && !task.acceptance_criteria.is_empty()
+        {
+            store
+                .transition_task(
+                    &task.target_id,
+                    TaskStatus::Reviewed,
+                    None,
+                    actor.clone(),
+                    now,
+                )
+                .map_err(|err| {
+                    map_store_error_to_stage_failure(
+                        err,
+                        &format!(
+                            "failed to transition converted task `{}` to reviewed",
+                            task.raw_id
+                        ),
+                    )
+                })?;
+        }
+    }
+
+    // 12. Stage validated project `config.yaml` meaning and associated non-secret artifacts.
+    let (config_staged, config_source_sha256, config_staged_sha256) =
+        stage_optional_project_config_yaml(target_state_dir, &staged_state_dir, staged_configs)?;
+    if config_staged {
+        mapped_outcomes.push(ConversionOutcomeEntry {
+            category: "mapped",
+            entity_kind: "config",
+            source_id: "config.yaml".to_owned(),
+            target_id: Some("config.yaml".to_owned()),
+            code: "config_transformed",
+            detail: "transformed non-secret project CLI config.yaml into staged Rust state"
+                .to_owned(),
+        });
+    }
+
+    let (staged_artifacts, write_artifact_issues) =
+        collect_and_stage_associated_artifacts(source_dir, &staged_state_dir, true)?;
+    if let Some(first_issue) = write_artifact_issues.first() {
+        return Err(StageFailure::new(first_issue.code, &first_issue.detail));
+    }
+
+    // 13. Verify native Rust staged state invariants (zero live claims, zero foreign proof rows,
+    //     zero foreign SQLite/event bytes installed as native state, exact replay equivalence).
+    let snapshot = store
+        .canonical_snapshot()
+        .map_err(|err| map_store_error_to_stage_failure(err, "staged snapshot read failed"))?;
+    if let Err(blockers) = snapshot.verify_quiescent_for_import(None) {
+        return Err(StageFailure::with_blockers(
+            "active_source_claims",
+            "unexpected active claim in newly converted Rust store",
+            blockers,
+        ));
+    }
+    if !snapshot.document.evidence_records.is_empty() {
+        return Err(StageFailure::new(
+            "foreign_proof_contamination",
+            "converted Rust store unexpectedly contained native proof rows",
+        ));
+    }
+
+    let staged_events_bytes = read_regular_file_bounded(
+        &staged_state_dir.join(EVENTS_LOG_FILENAME),
+        MAX_STAGED_EVENTS_BYTES,
+    )
+    .map_err(|msg| StageFailure::new("staging_io_error", msg))?;
+    let staged_events_sha = sha256_hex(&staged_events_bytes);
+    if source_events_sha256.as_deref() == Some(staged_events_sha.as_str()) {
+        return Err(StageFailure::new(
+            "foreign_events_installed",
+            "foreign events.jsonl bytes must never be installed as native Rust state",
+        ));
+    }
+
+    drop(store);
+
+    let staged_db_bytes = read_regular_file_bounded(
+        &staged_state_dir.join(STATE_DB_FILENAME),
+        MAX_STAGED_DB_BYTES,
+    )
+    .map_err(|msg| StageFailure::new("staging_io_error", msg))?;
+    if sha256_hex(&staged_db_bytes) == source_db_sha256 {
+        return Err(StageFailure::new(
+            "foreign_sqlite_installed",
+            "foreign SQLite bytes must never be installed as native Rust state",
+        ));
+    }
+
+    let equiv = {
+        let mut ro = ReadOnlyStore::open(&staged_state_dir).map_err(|err| {
+            map_store_error_to_stage_failure(
+                err,
+                "converted Rust store read-only verification failed",
+            )
+        })?;
+        ro.verify_replay_equivalence_readonly().map_err(|err| {
+            map_store_error_to_stage_failure(err, "converted Rust store replay verification failed")
+        })?
+    };
+    if !equiv.matches || equiv.replayed_state_sha256 != snapshot.state_sha256 {
+        return Err(StageFailure::new(
+            "unverifiable_source_claims",
+            "converted Rust store failed replay equivalence verification",
+        ));
+    }
+
+    // 14. Persist traceable provenance bundle (`provenance.json`, `history.json`, optional `archived-unknown.json`).
+    let provenance_dir = staged_state_dir.join(IMPORT_PROVENANCE_DIRNAME);
+    ensure_private_dir_all(&provenance_dir)
+        .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+
+    let history_doc = redact_json_value(&json!({
+        "schema_version": 1,
+        "source_format": "python_anvil_v28",
+        "source_db_sha256": source_db_sha256,
+        "source_events_sha256": source_events_sha256,
+        "foreign_event_count": py_snap.foreign_event_count,
+        "authoritative_native_proof": false,
+        "entries": historical_entries,
+    }));
+    let mut history_bytes = serde_json::to_vec_pretty(&history_doc)
+        .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+    history_bytes.push(b'\n');
+    let history_path = provenance_dir.join("history.json");
+    write_atomic_private_bytes(&history_path, &history_bytes)
+        .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+
+    let archived_path_str = if !archived_unknown_entries.is_empty() {
+        let archived_doc = redact_json_value(&json!({
+            "schema_version": 1,
+            "source_format": "python_anvil_v28",
+            "source_db_sha256": source_db_sha256,
+            "entries": archived_unknown_entries,
+        }));
+        let mut archived_bytes = serde_json::to_vec_pretty(&archived_doc)
+            .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+        archived_bytes.push(b'\n');
+        let archived_path = provenance_dir.join("archived-unknown.json");
+        write_atomic_private_bytes(&archived_path, &archived_bytes)
+            .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+        Some(redact_text(&archived_path.display().to_string()))
+    } else {
+        None
+    };
+
+    let conversion_report = ConversionReport {
+        source_format: "python_anvil_v28",
+        foreign_sqlite_installed_as_native: false,
+        foreign_events_installed_as_native: false,
+        activation_blocked: false,
+        summary: ConversionReportSummary {
+            mapped_count: mapped_outcomes.len(),
+            historical_count: historical_outcomes.len(),
+            archived_count: archived_outcomes.len(),
+            unsupported_count: 0,
+            missing_count: 0,
+            artifacts_count: staged_artifacts.len(),
+            changed_id_count,
+        },
+        mapped: mapped_outcomes,
+        historical: historical_outcomes,
+        archived: archived_outcomes,
+        unsupported: Vec::new(),
+        missing: Vec::new(),
+        artifacts: staged_artifacts,
+        config_staged,
+        config_source_sha256,
+        config_staged_sha256,
+    };
+
+    let provenance_doc = redact_json_value(&json!({
+        "schema_version": 1,
+        "source_format": "python_anvil_v28",
+        "source_schema_version": py_snap.schema_version,
+        "source_path": source_dir.display().to_string(),
+        "source_db_sha256": source_db_sha256,
+        "source_events_sha256": source_events_sha256,
+        "foreign_event_count": py_snap.foreign_event_count,
+        "foreign_sqlite_installed_as_native": false,
+        "foreign_events_installed_as_native": false,
+        "staged_at": now.to_string(),
+        "staged_events_sha256": staged_events_sha,
+        "staged_state_sha256": snapshot.state_sha256,
+        "history_path": history_path.display().to_string(),
+        "archived_unknown_path": archived_path_str,
+        "id_mappings": id_mappings,
+        "conversion_report": conversion_report,
+    }));
+    let mut provenance_bytes = serde_json::to_vec_pretty(&provenance_doc)
+        .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+    provenance_bytes.push(b'\n');
+    let provenance_path = provenance_dir.join("provenance.json");
+    write_atomic_private_bytes(&provenance_path, &provenance_bytes)
+        .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+
+    Ok(StagedStateOutcome {
+        item_id: item_id.to_owned(),
+        source_kind: SourceKind::StateDir,
+        detected_format: PinnedFormat::PythonAnvilV28,
+        source_path: redact_text(&source_dir.display().to_string()),
+        target_workspace_key: cand.target_workspace_key.clone(),
+        target_state_dir: redact_text(&target_state_dir.display().to_string()),
+        target_exists: cand.target_exists,
+        requires_replace_on_apply: cand.target_exists,
+        staged_state_dir: redact_text(&staged_state_dir.display().to_string()),
+        project_id: snapshot.document.status.project_id.as_str().to_owned(),
+        events_count: equiv.events_replayed,
+        last_event_seq: snapshot.document.status.last_event_seq,
+        last_event_id: snapshot
+            .document
+            .status
+            .last_event_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        events_sha256: staged_events_sha,
+        source_events_sha256,
+        events_digest_matched: true,
+        state_sha256: snapshot.state_sha256,
+        source_state_sha256: None,
+        state_digest_matched: true,
+        source_db_sha256: Some(source_db_sha256),
+        foreign_sqlite_installed_as_native: false,
+        foreign_events_installed_as_native: false,
+        active_claim_count: 0,
+        conflict_lock_count: 0,
+        prds: prd_records,
+        provenance_path: Some(redact_text(&provenance_path.display().to_string())),
+        id_mappings,
+        conversion_report: Some(conversion_report),
+    })
+}
+
+fn map_python_project_identity(
+    project: Option<&anvil_store::prd_store::PythonProjectRecord>,
+    workspace_key: Option<&str>,
+    target_state_dir: &Path,
+    id_mappings: &mut Vec<ImportIdMappingRecord>,
+    mapped_outcomes: &mut Vec<ConversionOutcomeEntry>,
+) -> Result<(ProjectId, String), StageFailure> {
+    if let Some(proj) = project {
+        let name = if proj.name.trim().is_empty() {
+            proj.id.clone()
+        } else {
+            proj.name.trim().to_owned()
+        };
+        if let Ok(pid) = ProjectId::new(proj.id.clone()) {
+            id_mappings.push(ImportIdMappingRecord {
+                kind: "project",
+                source_id: redact_text(&proj.id),
+                target_id: pid.as_str().to_owned(),
+                changed: false,
+                reason: None,
+            });
+            mapped_outcomes.push(ConversionOutcomeEntry {
+                category: "mapped",
+                entity_kind: "project",
+                source_id: redact_text(&proj.id),
+                target_id: Some(pid.as_str().to_owned()),
+                code: "project_mapped",
+                detail: "preserved native-representable Python project ID".to_owned(),
+            });
+            return Ok((pid, name));
+        }
+
+        let (pid, _) = derive_staged_project_identity(Some(&proj.id), target_state_dir)?;
+        id_mappings.push(ImportIdMappingRecord {
+            kind: "project",
+            source_id: redact_text(&proj.id),
+            target_id: pid.as_str().to_owned(),
+            changed: true,
+            reason: Some("normalized_non_representable_project_id".to_owned()),
+        });
+        mapped_outcomes.push(ConversionOutcomeEntry {
+            category: "mapped",
+            entity_kind: "project",
+            source_id: redact_text(&proj.id),
+            target_id: Some(pid.as_str().to_owned()),
+            code: "project_id_remapped",
+            detail: bound_redacted(&format!(
+                "remapped Python project ID `{}` -> `{}`",
+                proj.id,
+                pid.as_str()
+            )),
+        });
+        return Ok((pid, name));
+    }
+
+    let (pid, name) = derive_staged_project_identity(workspace_key, target_state_dir)?;
+    id_mappings.push(ImportIdMappingRecord {
+        kind: "project",
+        source_id: "(implicit)".to_owned(),
+        target_id: pid.as_str().to_owned(),
+        changed: true,
+        reason: Some("derived_from_target_workspace".to_owned()),
+    });
+    Ok((pid, name))
+}
+
+fn sanitize_ascii_id_slug(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    if trimmed.is_empty() {
+        "imported".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn map_python_prd_id(
+    raw: &str,
+    used: &mut BTreeSet<String>,
+) -> Result<(PrdId, bool, Option<String>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || is_bidi_control(c))
+    {
+        return Err(format!("invalid Python PRD ID `{}`", redact_text(raw)));
+    }
+    if let Ok(direct) = PrdId::new(trimmed.to_owned())
+        && used.insert(direct.as_str().to_owned())
+    {
+        return Ok((direct, false, None));
+    }
+
+    let stripped = trimmed
+        .strip_prefix("PRD-")
+        .or_else(|| trimmed.strip_prefix("prd-"))
+        .unwrap_or(trimmed);
+    let slug = sanitize_ascii_id_slug(stripped, 50);
+    let base = format!("PRD-{slug}");
+    let candidate = if used.insert(base.clone()) {
+        base
+    } else {
+        let digest = sha256_hex(trimmed.as_bytes());
+        let suffix = digest.get(..8).unwrap_or("00000000");
+        let short_slug = sanitize_ascii_id_slug(stripped, 40);
+        let dedup = format!("PRD-{short_slug}-{suffix}");
+        if !used.insert(dedup.clone()) {
+            return Err(format!(
+                "duplicate or colliding Python PRD ID `{}`",
+                redact_text(raw)
+            ));
+        }
+        dedup
+    };
+    let prd_id = PrdId::new(candidate)
+        .map_err(|e| format!("unable to map Python PRD ID `{}`: {e}", redact_text(raw)))?;
+    let changed = prd_id.as_str() != raw;
+    let reason = changed.then(|| "normalized_to_rust_prd_id".to_owned());
+    Ok((prd_id, changed, reason))
+}
+
+fn map_python_task_id(
+    raw: &str,
+    target_prd: Option<&PrdId>,
+    used: &mut BTreeSet<String>,
+) -> Result<(TaskId, bool, Option<String>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || is_bidi_control(c))
+    {
+        return Err(format!("invalid Python task ID `{}`", redact_text(raw)));
+    }
+    if let Ok(direct) = TaskId::new(trimmed.to_owned())
+        && used.insert(direct.as_str().to_owned())
+    {
+        return Ok((direct, false, None));
+    }
+
+    let (raw_prefix, raw_bare) = match trimmed.split_once(':') {
+        Some((p, b)) => (Some(p), b),
+        None => (None, trimmed),
+    };
+    let norm_bare = normalize_python_bare_task_id(raw_bare)?;
+    let candidate_str = match raw_prefix {
+        Some(prefix) => {
+            let clean_prefix = sanitize_ascii_id_slug(prefix, 60);
+            format!("{clean_prefix}:{norm_bare}")
+        }
+        None => norm_bare,
+    };
+
+    let final_str = if used.insert(candidate_str.clone()) {
+        candidate_str
+    } else if let Some(prd) = target_prd {
+        let bare_only = candidate_str
+            .split_once(':')
+            .map_or(candidate_str.as_str(), |(_, b)| b);
+        let qual = format!("{}:{bare_only}", prd.as_str());
+        if !used.insert(qual.clone()) {
+            return Err(format!(
+                "colliding Python task ID `{}` after normalization",
+                redact_text(raw)
+            ));
+        }
+        qual
+    } else {
+        return Err(format!(
+            "colliding Python task ID `{}` after normalization",
+            redact_text(raw)
+        ));
+    };
+
+    let tid = TaskId::new(final_str)
+        .map_err(|e| format!("unable to map Python task ID `{}`: {e}", redact_text(raw)))?;
+    let changed = tid.as_str() != raw;
+    let reason = changed.then(|| "normalized_non_representable_task_id".to_owned());
+    Ok((tid, changed, reason))
+}
+
+fn normalize_python_bare_task_id(raw: &str) -> Result<String, String> {
+    if TaskId::new(raw.to_owned()).is_ok() {
+        return Ok(raw.to_owned());
+    }
+    let upper = raw.trim().to_ascii_uppercase();
+    let rest = upper
+        .strip_prefix("TASK-")
+        .or_else(|| upper.strip_prefix("TASK_"))
+        .or_else(|| upper.strip_prefix('T'))
+        .ok_or_else(|| format!("unmappable Python task ID `{}`", redact_text(raw)))?;
+    let mut parts = rest.split('.');
+    let root = parts
+        .next()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.len() <= 9)
+        .ok_or_else(|| format!("unmappable Python task ID `{}`", redact_text(raw)))?;
+    let padded_root = if root.len() < 3 {
+        format!("{root:0>3}")
+    } else {
+        root.to_owned()
+    };
+    let mut out = format!("T{padded_root}");
+    for (idx, seg) in parts.enumerate() {
+        if idx >= 4 || seg.is_empty() || seg.len() > 4 || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("unmappable Python task ID `{}`", redact_text(raw)));
+        }
+        out.push('.');
+        out.push_str(seg);
+    }
+    Ok(out)
+}
+
+fn parse_python_priority(raw: &str) -> Result<TaskPriority, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "critical" => Ok(TaskPriority::Critical),
+        "high" => Ok(TaskPriority::High),
+        "medium" => Ok(TaskPriority::Medium),
+        "low" => Ok(TaskPriority::Low),
+        other => Err(format!(
+            "unsupported Python task priority `{}`",
+            redact_text(other)
+        )),
+    }
+}
+
+fn parse_python_verification_contract(
+    _task_id: &str,
+    val: &Value,
+) -> (VerificationContract, Option<Value>) {
+    let mut commands: Vec<String> = Vec::new();
+    let mut extra_map = serde_json::Map::new();
+
+    if let Some(obj) = val.as_object() {
+        if let Some(cmds) = obj.get("commands").and_then(Value::as_array) {
+            for c in cmds {
+                if let Some(s) = c.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && !commands.iter().any(|existing| existing == trimmed) {
+                        commands.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(proofs) = obj.get("required_proofs").and_then(Value::as_array) {
+            for p in proofs {
+                if p.get("kind").and_then(Value::as_str) == Some("command")
+                    && let Some(cmd) = p.get("command").and_then(Value::as_str)
+                {
+                    let trimmed = cmd.trim();
+                    if !trimmed.is_empty() && !commands.iter().any(|existing| existing == trimmed) {
+                        commands.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        for (k, v) in obj {
+            if k == "commands" {
+                continue;
+            }
+            let is_empty_default = match v {
+                Value::Null => true,
+                Value::Array(a) => a.is_empty(),
+                Value::Object(m) => m.is_empty(),
+                _ => false,
+            };
+            if !is_empty_default {
+                extra_map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    let contract = VerificationContract {
+        required_commands: commands,
+        ..VerificationContract::default()
+    };
+    let extra = if extra_map.is_empty() {
+        None
+    } else {
+        Some(Value::Object(extra_map))
+    };
+    (contract, extra)
+}
+
+fn parse_python_closure(
+    source_task_id: &str,
+    closure_json: Option<&str>,
+    raw_to_target_task: &BTreeMap<String, TaskId>,
+    all_task_prd_map: &BTreeMap<&str, &str>,
+) -> Result<(ClosureResolution, String), (&'static str, String)> {
+    let raw = closure_json.map(str::trim).unwrap_or_default();
+    if raw.is_empty() {
+        return Err((
+            "unsupported_mandatory_field",
+            format!(
+                "closed Python task `{source_task_id}` is missing mandatory `closure` disposition JSON"
+            ),
+        ));
+    }
+    let val: Value = serde_json::from_str(raw).map_err(|_| {
+        (
+            "unsupported_mandatory_field",
+            format!("closed Python task `{source_task_id}` has malformed `closure` JSON"),
+        )
+    })?;
+    let Some(obj) = val.as_object() else {
+        return Err((
+            "unsupported_mandatory_field",
+            format!("closed Python task `{source_task_id}` `closure` must be a JSON object"),
+        ));
+    };
+    let Some(res_str) = obj
+        .get("resolution")
+        .or_else(|| obj.get("kind"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    else {
+        return Err((
+            "unsupported_mandatory_field",
+            format!(
+                "closed Python task `{source_task_id}` `closure` is missing a `resolution` field"
+            ),
+        ));
+    };
+    let reason = obj
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Imported closed task disposition")
+        .to_owned();
+    let resolution = match res_str.as_str() {
+        "cancelled" | "canceled" => ClosureResolution::Cancelled,
+        "wont_do" | "won't_do" | "wontdo" => ClosureResolution::WontDo,
+        "obsolete" => ClosureResolution::Obsolete,
+        "cannot_reproduce" => ClosureResolution::CannotReproduce,
+        "duplicate" => {
+            let Some(dup_raw) = obj
+                .get("duplicate_of")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err((
+                    "unsupported_mandatory_field",
+                    format!(
+                        "closed duplicate task `{source_task_id}` is missing required `duplicate_of` target"
+                    ),
+                ));
+            };
+            if dup_raw == source_task_id {
+                return Err((
+                    "unsupported_mandatory_field",
+                    format!(
+                        "closed duplicate task `{source_task_id}` cannot reference itself as `duplicate_of`"
+                    ),
+                ));
+            }
+            if let Some(dup_id) = raw_to_target_task.get(dup_raw) {
+                ClosureResolution::Duplicate {
+                    duplicate_of: dup_id.clone(),
+                }
+            } else if let Some(other_prd) = all_task_prd_map.get(dup_raw) {
+                return Err((
+                    "outside_selection_dependency",
+                    format!(
+                        "closed duplicate task `{source_task_id}` references `duplicate_of` task `{dup_raw}` from unselected PRD `{other_prd}`; incomplete selection closure blocks activation"
+                    ),
+                ));
+            } else {
+                return Err((
+                    "missing_dependency",
+                    format!(
+                        "closed duplicate task `{source_task_id}` references nonexistent `duplicate_of` task `{dup_raw}`"
+                    ),
+                ));
+            }
+        }
+        other => {
+            return Err((
+                "unsupported_mandatory_field",
+                format!(
+                    "closed Python task `{source_task_id}` has unsupported closure resolution `{}`",
+                    redact_text(other)
+                ),
+            ));
+        }
+    };
+    Ok((resolution, reason))
+}
+
+fn sanitize_conflict_group_token(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':') {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+        if out.len() >= 120 {
+            break;
+        }
+    }
+    out
+}
+
+fn toposort_python_tasks(
+    tasks: Vec<PreparedPythonTask>,
+) -> Result<Vec<PreparedPythonTask>, Vec<String>> {
+    let present_ids: BTreeSet<TaskId> = tasks.iter().map(|t| t.target_id.clone()).collect();
+    let mut by_id: BTreeMap<TaskId, PreparedPythonTask> = BTreeMap::new();
+    let mut in_degree: BTreeMap<TaskId, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<TaskId, Vec<TaskId>> = BTreeMap::new();
+
+    for t in tasks {
+        let tid = t.target_id.clone();
+        let mut deg = 0usize;
+        for dep in &t.depends_on {
+            // Only count edges to tasks that survived per-task validation; otherwise an
+            // invalid upstream task would trigger a spurious `dependency_cycle`.
+            if present_ids.contains(dep) {
+                deg += 1;
+                dependents.entry(dep.clone()).or_default().push(tid.clone());
+            }
+        }
+        in_degree.insert(tid.clone(), deg);
+        by_id.insert(tid, t);
+    }
+
+    let mut ready: VecDeque<TaskId> = in_degree
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut ordered: Vec<PreparedPythonTask> = Vec::with_capacity(by_id.len());
+
+    while let Some(next_id) = ready.pop_front() {
+        if let Some(task) = by_id.remove(&next_id) {
+            ordered.push(task);
+        }
+        if let Some(children) = dependents.get(&next_id) {
+            for child in children {
+                if let Some(deg) = in_degree.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.push_back(child.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if !by_id.is_empty() {
+        let remaining: Vec<String> = by_id.values().map(|t| t.raw_id.clone()).collect();
+        return Err(remaining);
+    }
+    Ok(ordered)
+}
+
+fn resolve_python_prd_source_bytes(
+    source_dir: &Path,
+    prd: &anvil_store::prd_store::PythonPrdRecord,
+    target_prd_id: &PrdId,
+) -> Result<Vec<u8>, (&'static str, String)> {
+    // 1. Prefer verified `source_bytes` BLOB stored inside Python v28 `prds` table when present.
+    if prd.content_available
+        && let Some(ref blob) = prd.source_bytes
+        && !blob.is_empty()
+    {
+        if let Some(ref expected) = prd.source_sha256 {
+            let actual = sha256_hex(blob);
+            if actual != *expected {
+                return Err((
+                    "source_digest_mismatch",
+                    format!(
+                        "Python PRD `{}` DB source_bytes SHA-256 ({actual}) disagreed with recorded source_sha256 ({expected})",
+                        prd.id
+                    ),
+                ));
+            }
+        }
+        return Ok(blob.clone());
+    }
+
+    // 2. Fallback to safe non-symlink on-disk PRD Markdown under `<source_dir>/prds/` or `<source_dir>/prd.md`.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let prds_dir = source_dir.join(MANAGED_PRDS_DIRNAME);
+    match fs::symlink_metadata(&prds_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err((
+                "symlink_rejected",
+                format!(
+                    "refusing symlink or non-directory `{MANAGED_PRDS_DIRNAME}` in {}",
+                    source_dir.display()
+                ),
+            ));
+        }
+        Ok(_) => {
+            if !prd.id.contains('/') && !prd.id.contains('\\') && !prd.id.contains("..") {
+                candidates.push(prds_dir.join(format!("{}.md", prd.id)));
+            }
+            candidates.push(prds_dir.join(format!("{}.md", target_prd_id.as_str())));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err((
+                "source_unreadable",
+                format!("unable to inspect `{MANAGED_PRDS_DIRNAME}`: {err}"),
+            ));
+        }
+    }
+    if prd.is_default || prd.id == "default" {
+        candidates.push(source_dir.join("prd.md"));
+    }
+
+    for path in candidates {
+        match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err((
+                    "source_unreadable",
+                    format!("unable to inspect PRD file {}: {err}", path.display()),
+                ));
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err((
+                        "symlink_rejected",
+                        format!(
+                            "refusing symlink or non-regular PRD file {}",
+                            path.display()
+                        ),
+                    ));
+                }
+                let raw = read_regular_file_bounded(&path, MAX_PRD_BYTES)
+                    .map_err(|msg| ("source_unreadable", msg))?;
+                if let Some(ref expected) = prd.source_sha256 {
+                    let actual = sha256_hex(&raw);
+                    if actual != *expected {
+                        return Err((
+                            "source_digest_mismatch",
+                            format!(
+                                "PRD file {} SHA-256 ({actual}) disagreed with Python DB source_sha256 ({expected})",
+                                path.display()
+                            ),
+                        ));
+                    }
+                }
+                return Ok(raw);
+            }
+        }
+    }
+
+    Err((
+        "missing_required_artifact",
+        format!(
+            "selected Python PRD `{}` has neither SQLite `source_bytes` nor a matching on-disk Markdown file",
+            prd.id
+        ),
+    ))
+}
+
+fn stage_optional_project_config_yaml(
+    target_state_dir: &Path,
+    staged_state_dir: &Path,
+    staged_configs: &BTreeMap<PathBuf, StagedConfigTarget>,
+) -> Result<(bool, Option<String>, Option<String>), StageFailure> {
+    let dest_key = target_state_dir.join("config.yaml");
+    let Some(staged_cfg) = staged_configs.get(&dest_key) else {
+        return Ok((false, None, None));
+    };
+    let StagedConfigPayload::CliYaml {
+        ref rendered_yaml, ..
+    } = staged_cfg.payload
+    else {
+        return Ok((false, None, None));
+    };
+    let staged_cfg_path = staged_state_dir.join("config.yaml");
+    write_atomic_private_bytes(&staged_cfg_path, rendered_yaml.as_bytes())
+        .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+    let staged_sha = sha256_hex(rendered_yaml.as_bytes());
+    let src_sha = staged_cfg.source_sha256s.first().cloned();
+    Ok((true, src_sha, Some(staged_sha)))
+}
+
+fn collect_and_stage_associated_artifacts(
+    source_dir: &Path,
+    staged_state_dir: &Path,
+    write_files: bool,
+) -> Result<(Vec<StagedArtifactRecord>, Vec<ConversionOutcomeEntry>), StageFailure> {
+    let mut records: Vec<StagedArtifactRecord> = Vec::new();
+    let mut issues: Vec<ConversionOutcomeEntry> = Vec::new();
+    let mut seen_artifacts: usize = 0;
+    let artifacts_root = staged_state_dir
+        .join(IMPORT_PROVENANCE_DIRNAME)
+        .join("artifacts");
+
+    for subdir in ["decisions", "packets", "artifacts"] {
+        let src_sub = source_dir.join(subdir);
+        match fs::symlink_metadata(&src_sub) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                issues.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "artifact",
+                    source_id: subdir.to_owned(),
+                    target_id: None,
+                    code: "source_unreadable",
+                    detail: bound_redacted(&format!(
+                        "unable to inspect artifact directory `{subdir}`: {err}"
+                    )),
+                });
+                continue;
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                issues.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "artifact",
+                    source_id: subdir.to_owned(),
+                    target_id: None,
+                    code: "symlink_rejected",
+                    detail: bound_redacted(&format!(
+                        "refusing symlink or non-directory artifact path `{subdir}`"
+                    )),
+                });
+                continue;
+            }
+            Ok(_) => {}
+        }
+
+        let entries = match fs::read_dir(&src_sub) {
+            Ok(rd) => rd,
+            Err(err) => {
+                issues.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "artifact",
+                    source_id: subdir.to_owned(),
+                    target_id: None,
+                    code: "source_unreadable",
+                    detail: bound_redacted(&format!(
+                        "unable to list artifact directory `{subdir}`: {err}"
+                    )),
+                });
+                continue;
+            }
+        };
+
+        let mut names: Vec<(String, PathBuf)> = Vec::new();
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    issues.push(ConversionOutcomeEntry {
+                        category: "unsupported",
+                        entity_kind: "artifact",
+                        source_id: subdir.to_owned(),
+                        target_id: None,
+                        code: "source_unreadable",
+                        detail: bound_redacted(&format!(
+                            "error reading entry in artifact directory `{subdir}`: {err}"
+                        )),
+                    });
+                    continue;
+                }
+            };
+            let raw_os_name = entry.file_name();
+            let Some(name) = raw_os_name.to_str().map(str::to_owned) else {
+                issues.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "artifact",
+                    source_id: format!("{subdir}/<non-utf8>"),
+                    target_id: None,
+                    code: "unsafe_artifact_filename",
+                    detail: bound_redacted(&format!(
+                        "refusing non-UTF-8 artifact filename in `{subdir}`"
+                    )),
+                });
+                continue;
+            };
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains('/')
+                || name.contains('\\')
+                || name.chars().any(|c| c.is_control() || is_bidi_control(c))
+            {
+                issues.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "artifact",
+                    source_id: format!("{subdir}/{}", redact_text(&name)),
+                    target_id: None,
+                    code: "unsafe_artifact_filename",
+                    detail: bound_redacted(&format!(
+                        "refusing unsafe artifact filename in `{subdir}`"
+                    )),
+                });
+                continue;
+            }
+            names.push((name, entry.path()));
+        }
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, path) in names {
+            if seen_artifacts >= MAX_STAGED_ARTIFACTS {
+                issues.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "artifact",
+                    source_id: format!("{subdir}/{name}"),
+                    target_id: None,
+                    code: "artifact_limit_exceeded",
+                    detail: format!(
+                        "associated artifact count exceeded maximum bound of {MAX_STAGED_ARTIFACTS}"
+                    ),
+                });
+                break;
+            }
+            if is_sensitive_filename(&name) {
+                continue;
+            }
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(err) => {
+                    issues.push(ConversionOutcomeEntry {
+                        category: "unsupported",
+                        entity_kind: "artifact",
+                        source_id: format!("{subdir}/{name}"),
+                        target_id: None,
+                        code: "source_unreadable",
+                        detail: bound_redacted(&format!(
+                            "unable to inspect artifact `{subdir}/{name}`: {err}"
+                        )),
+                    });
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() {
+                issues.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "artifact",
+                    source_id: format!("{subdir}/{name}"),
+                    target_id: None,
+                    code: "symlink_rejected",
+                    detail: bound_redacted(&format!(
+                        "refusing symlinked associated artifact `{subdir}/{name}`"
+                    )),
+                });
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let raw = match read_regular_file_bounded(&path, MAX_PRD_BYTES) {
+                Ok(b) => b,
+                Err(msg) => {
+                    issues.push(ConversionOutcomeEntry {
+                        category: "unsupported",
+                        entity_kind: "artifact",
+                        source_id: format!("{subdir}/{name}"),
+                        target_id: None,
+                        code: "source_unreadable",
+                        detail: bound_redacted(&msg),
+                    });
+                    continue;
+                }
+            };
+            let lossy_text = String::from_utf8_lossy(&raw);
+            if contains_secret_literal(&lossy_text) {
+                issues.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "artifact",
+                    source_id: format!("{subdir}/{name}"),
+                    target_id: None,
+                    code: "secret_in_artifact",
+                    detail: bound_redacted(&format!(
+                        "refusing to copy associated artifact `{subdir}/{name}` containing a secret literal"
+                    )),
+                });
+                continue;
+            }
+
+            let src_sha = sha256_hex(&raw);
+            let rel_src = format!("{subdir}/{name}");
+            let rel_staged = format!("{IMPORT_PROVENANCE_DIRNAME}/artifacts/{subdir}/{name}");
+            seen_artifacts += 1;
+            if write_files {
+                let dst = artifacts_root.join(subdir).join(&name);
+                write_atomic_private_bytes(&dst, &raw)
+                    .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+                let verify = read_regular_file_bounded(&dst, MAX_PRD_BYTES)
+                    .map_err(|msg| StageFailure::new("staging_io_error", msg))?;
+                let staged_sha = sha256_hex(&verify);
+                if staged_sha != src_sha {
+                    return Err(StageFailure::new(
+                        "source_digest_mismatch",
+                        format!("staged artifact `{rel_src}` digest verification failed"),
+                    ));
+                }
+                records.push(StagedArtifactRecord {
+                    source_rel_path: rel_src,
+                    staged_rel_path: rel_staged,
+                    source_sha256: src_sha,
+                    staged_sha256: staged_sha,
+                    digest_matched: true,
+                });
+            }
+        }
+    }
+
+    Ok((records, issues))
 }
 
 fn stage_matching_prd_files(

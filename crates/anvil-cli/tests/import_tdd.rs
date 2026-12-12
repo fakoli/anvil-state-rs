@@ -3300,6 +3300,7 @@ fn import_stage_rejects_overlap_unsupported_snapshot_version_missing_source_file
     );
     assert!(nonempty_stage.join("existing.txt").is_file());
 
+    // Synthetic header-only Python v28 `state.db` (missing required v28 tables) must fail closed!
     let py_src = tmp.path().join("python-v28-src");
     fs::create_dir_all(&py_src).expect("mkdir py_src");
     write_synthetic_sqlite_db(&py_src.join("state.db"), 28);
@@ -3316,13 +3317,16 @@ fn import_stage_rejects_overlap_unsupported_snapshot_version_missing_source_file
             "--json",
         ],
     );
-    assert!(!ok_py, "Python v28 staging must fail closed until T019");
+    assert!(
+        !ok_py,
+        "header-only synthetic Python v28 DB missing required tables must fail closed"
+    );
     assert!(
         py_json["error"]["details"]["codes"]
             .as_array()
             .expect("codes")
             .iter()
-            .any(|c| c == "unsupported_staging_format")
+            .any(|c| c == "unverifiable_source_claims")
     );
 
     // Legacy `.anvil` path for `--stage-dir` must be refused.
@@ -3387,4 +3391,930 @@ fn import_stage_rejects_overlap_unsupported_snapshot_version_missing_source_file
 
     // Final destination remained 100% byte-identical across ALL failure scenarios!
     assert_eq!(dest_before, snapshot_tree_hashes(&sentinel_dest));
+}
+
+fn fixture_import_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("import")
+}
+
+/// Build an authentic Python Anvil v28 SQLite `state.db` using the pinned schema fixture
+/// and the test runner's `python3` stdlib `sqlite3` (zero extra Rust crate dependencies).
+fn build_python_v28_db_from_sql(db_path: &Path, extra_sql: &str, blob_bindings: &[(&str, &[u8])]) {
+    let schema_path = fixture_import_dir().join("python-v28-schema.sql");
+    let script = r#"
+import json, sqlite3, sys
+db_path, schema_path, extra_sql, blobs_json = sys.argv[1:5]
+conn = sqlite3.connect(db_path)
+with open(schema_path, "r", encoding="utf-8") as f:
+    conn.executescript(f.read())
+if extra_sql.strip():
+    conn.executescript(extra_sql)
+for prd_id, hex_bytes in json.loads(blobs_json):
+    raw = bytes.fromhex(hex_bytes)
+    conn.execute("UPDATE prds SET source_bytes = ?, source_size_bytes = ?, content_available = 1 WHERE id = ?", (raw, len(raw), prd_id))
+conn.commit()
+conn.close()
+"#;
+    let encoded_blobs: Vec<(String, String)> = blob_bindings
+        .iter()
+        .map(|(prd_id, bytes)| {
+            let mut hex = String::with_capacity(bytes.len() * 2);
+            for b in *bytes {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            ((*prd_id).to_owned(), hex)
+        })
+        .collect();
+    let blobs_json = serde_json::to_string(&encoded_blobs).expect("serialize blobs");
+    let out = Command::new("python3")
+        .args([
+            "-c",
+            script,
+            db_path.to_str().expect("utf8"),
+            schema_path.to_str().expect("utf8"),
+            extra_sql,
+            &blobs_json,
+        ])
+        .output()
+        .expect("spawn python3 sqlite3 builder");
+    assert!(
+        out.status.success(),
+        "python3 sqlite3 builder failed: {} / {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn import_convert_python_v28_fixture_preserves_lean_rich_prds_tasks_deps_config_artifacts_and_provenance()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("home");
+    let rs_home = tmp.path().join("anvil-rs-home");
+    let repo = tmp.path().join("py-legacy-repo");
+    fs::create_dir_all(&user_home).expect("mkdir home");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+
+    let lean_bytes = fs::read(fixture_import_dir().join("lean-prd.md")).expect("read lean prd");
+    let rich_bytes =
+        fs::read(fixture_import_dir().join("rich-fragment-prd.md")).expect("read rich prd");
+    let lean_sha = sha256_hex(&lean_bytes);
+    let rich_sha = sha256_hex(&rich_bytes);
+
+    let legacy_dir = repo.join(LEGACY_ANVIL_STATE_DIRNAME);
+    fs::create_dir_all(legacy_dir.join("prds")).expect("mkdir legacy prds");
+    fs::create_dir_all(legacy_dir.join("decisions")).expect("mkdir decisions");
+
+    // Rich PRD on disk; lean PRD stored as SQLite `source_bytes` BLOB!
+    fs::write(
+        legacy_dir.join("prds").join("v0.4-rich-demo.md"),
+        &rich_bytes,
+    )
+    .expect("write rich prd");
+    fs::write(
+        legacy_dir.join("config.yaml"),
+        "default_lease_secs: 2400\nmax_claim_age_secs: 7200\n",
+    )
+    .expect("write project config.yaml");
+    let adr_body = "# ADR-001\n\nAdopt isolated Rust `.anvil-rs` namespace.\n";
+    let adr_sha = sha256_hex(adr_body.as_bytes());
+    fs::write(legacy_dir.join("decisions").join("ADR-001.md"), adr_body).expect("write ADR");
+    let foreign_events_body = "{\"id\":\"E000001\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"actor\":\"py-cli\",\"action\":\"project.initialized\",\"target_kind\":\"project\",\"target_id\":\"My Legacy Project\",\"payload_json\":\"{}\",\"seq\":1}\n";
+    let foreign_events_sha = sha256_hex(foreign_events_body.as_bytes());
+    fs::write(legacy_dir.join("events.jsonl"), foreign_events_body).expect("write foreign events");
+
+    let sql = format!(
+        r#"
+ALTER TABLE prds ADD COLUMN legacy_tag TEXT;
+CREATE TABLE custom_notes (id TEXT PRIMARY KEY, body TEXT);
+INSERT INTO custom_notes VALUES ('N1', 'non-secret note');
+
+INSERT INTO projects (id, name, description, created_at, updated_at)
+VALUES ('My Legacy Project', 'My Legacy Project', 'Pinned Python v28 fixture', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at, legacy_tag)
+VALUES
+  ('default', 'My Legacy Project', 'Lean Fixture PRD', 'reviewed', 'Lean summary', 1, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'lean-tag'),
+  ('v0.4-rich-demo', 'My Legacy Project', 'Rich Fragment Fixture PRD', 'approved', 'Rich summary', 0, 2, '{rich_sha}', 'utf-8', 'available', 0, '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z', 'rich-tag');
+
+UPDATE prds SET last_reviewed_by = 'human-lead', last_reviewed_at = '2026-12-02T00:00:00Z', review_event_id = 'E000010' WHERE id = 'v0.4-rich-demo';
+
+INSERT INTO features (id, prd_id, title, description, status)
+VALUES ('v0.4-rich-demo:F001', 'v0.4-rich-demo', 'Pinned Python v28 Conversion', 'Convert fixtures', 'approved');
+
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, closure, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES
+  ('T001', 'v0.4-rich-demo:F001', 'v0.4-rich-demo', 'Convert base PRD and core task', 'Base task description', 'done', NULL, 'high', 'feature', '[]', '["CG-import-core"]', '{{}}', '["Native Rust store built via Store APIs"]', '[]', '{{"commands":["cargo test --locked -p anvil-cli --test import_tdd"],"manual_steps":["Inspect provenance.json"]}}', '["src/lib.rs","src/convert.rs"]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z'),
+  ('v0.4-rich-demo:T002', 'v0.4-rich-demo:F001', 'v0.4-rich-demo', 'Convert dependent follow-up task', 'Follow-up description', 'ready', NULL, 'medium', 'feature', '["T001"]', '[]', '{{}}', '["Upstream dependency preserved"]', '[]', '{{"commands":["cargo test --locked -p anvil-cli --test import_tdd"]}}', '["src/provenance.rs"]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z'),
+  ('T003', 'v0.4-rich-demo:F001', 'v0.4-rich-demo', 'Retired legacy task', 'Closed task', 'closed', '{{"resolution":"obsolete","reason":"Superseded by v0.4"}}', 'low', 'feature', '[]', '[]', '{{}}', '["Closed cleanly"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z');
+
+INSERT INTO claims (id, task_id, claimed_by, claim_type, status, session_id, generation, created_at, lease_expires_at, last_heartbeat_at, released_at, release_reason)
+VALUES ('C99990001', 'T001', 'py-agent-1', 'task', 'released', 'secret-session-token-must-not-transfer', 1, '2026-12-01T01:00:00Z', '2026-12-01T05:00:00Z', '2026-12-01T02:00:00Z', '2026-12-01T02:30:00Z', 'completed');
+
+INSERT INTO evidence (id, task_id, claim_id, commands_run, files_changed, pr_url, commit_sha, proofs, category, submitted_at, submitted_by)
+VALUES ('EV0001', 'T001', 'C99990001', '["pytest -q"]', '["src/lib.rs"]', 'https://example.test/pr/1', 'abc1234', '[{{"kind":"command","command":"pytest -q","exit_code":0}}]', 'completion', '2026-12-01T02:25:00Z', 'py-agent-1');
+
+INSERT INTO reviews (id, target_kind, target_id, reviewed_by, decision, notes, created_at)
+VALUES ('REV0001', 'task', 'T001', 'human-reviewer', 'approved', 'LGTM in Python', '2026-12-01T02:29:00Z');
+
+INSERT INTO decisions (id, title, context, decision, consequences, created_at, related_tasks, related_features)
+VALUES ('DEC001', 'One-way import', 'Need isolation', 'Use explicit importer', 'Independent authority', '2026-12-01T00:30:00Z', '["T001"]', '["v0.4-rich-demo:F001"]');
+
+INSERT INTO sync_mappings (task_id, external_system, external_id, external_url, last_synced_at, sync_state, prd_id, entity_kind)
+VALUES ('T001', 'github', '42', 'https://example.test/issues/42', '2026-12-02T00:00:00Z', 'in_sync', 'v0.4-rich-demo', 'task');
+
+INSERT INTO events (id, timestamp, actor, action, target_kind, target_id, payload_json, seq)
+VALUES ('E000001', '2026-12-01T00:00:00Z', 'py-cli', 'project.initialized', 'project', 'My Legacy Project', '{{}}', 1);
+"#
+    );
+    let source_db_path = legacy_dir.join("state.db");
+    build_python_v28_db_from_sql(&source_db_path, &sql, &[("default", &lean_bytes)]);
+    let source_db_sha = sha256_hex(&fs::read(&source_db_path).expect("read source db"));
+
+    let legacy_before = snapshot_tree_hashes(&legacy_dir);
+    let canonical_repo = fs::canonicalize(&repo).expect("canon repo");
+    let expected_dest = rs_home
+        .join("workspaces")
+        .join(workspace_key_for_root(&canonical_repo))
+        .join(ANVIL_STATE_DIRNAME);
+
+    let stage_dir = tmp.path().join("stage-py-v28");
+    let (ok, json_out, stdout, stderr) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            repo.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_dir.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        ok,
+        "Python v28 conversion staging failed: {stdout} / {stderr}"
+    );
+    assert_eq!(json_out["ok"], json!(true));
+    assert_eq!(json_out["data"]["mode"], json!("stage"));
+    assert_eq!(json_out["data"]["activated"], json!(false));
+    assert_eq!(json_out["data"]["wrote_final_destination"], json!(false));
+    assert_eq!(json_out["data"]["modified_source"], json!(false));
+    assert_eq!(json_out["data"]["active_claim_count"], json!(0));
+    assert_eq!(json_out["data"]["conflict_lock_count"], json!(0));
+
+    let item = &json_out["data"]["staged_items"][0];
+    assert_eq!(item["detected_format"], json!("python_anvil_v28"));
+    assert_eq!(item["source_db_sha256"], json!(source_db_sha));
+    assert_eq!(item["source_events_sha256"], json!(foreign_events_sha));
+    assert_eq!(item["foreign_sqlite_installed_as_native"], json!(false));
+    assert_eq!(item["foreign_events_installed_as_native"], json!(false));
+    assert_eq!(item["project_id"], json!("my-legacy-project"));
+
+    // Verify ID mappings preserve representable IDs (`T001`, `T003`) and record changed IDs.
+    let mappings = item["id_mappings"].as_array().expect("id_mappings");
+    assert!(mappings.iter().any(|m| {
+        m["kind"] == "project"
+            && m["source_id"] == "My Legacy Project"
+            && m["target_id"] == "my-legacy-project"
+            && m["changed"] == json!(true)
+    }));
+    assert!(mappings.iter().any(|m| {
+        m["kind"] == "prd"
+            && m["source_id"] == "default"
+            && m["target_id"] == "PRD-default"
+            && m["changed"] == json!(true)
+    }));
+    assert!(mappings.iter().any(|m| {
+        m["kind"] == "prd"
+            && m["source_id"] == "v0.4-rich-demo"
+            && m["target_id"] == "PRD-v0-4-rich-demo"
+            && m["changed"] == json!(true)
+    }));
+    assert!(mappings.iter().any(|m| {
+        m["kind"] == "task"
+            && m["source_id"] == "T001"
+            && m["target_id"] == "T001"
+            && m["changed"] == json!(false)
+    }));
+    assert!(mappings.iter().any(|m| {
+        m["kind"] == "task"
+            && m["source_id"] == "v0.4-rich-demo:T002"
+            && m["target_id"] == "v0-4-rich-demo:T002"
+            && m["changed"] == json!(true)
+    }));
+
+    // Verify conversion report covers mapped, historical, archived, config, and artifacts!
+    let report = &item["conversion_report"];
+    assert_eq!(report["activation_blocked"], json!(false));
+    assert_eq!(report["foreign_sqlite_installed_as_native"], json!(false));
+    assert_eq!(report["foreign_events_installed_as_native"], json!(false));
+    assert_eq!(report["config_staged"], json!(true));
+    assert_eq!(report["summary"]["unsupported_count"], json!(0));
+    assert_eq!(report["summary"]["missing_count"], json!(0));
+    assert!(report["summary"]["mapped_count"].as_u64().expect("u64") >= 6);
+    assert!(report["summary"]["historical_count"].as_u64().expect("u64") >= 6);
+    assert!(report["summary"]["archived_count"].as_u64().expect("u64") >= 3);
+    assert_eq!(report["summary"]["artifacts_count"], json!(1));
+    assert_eq!(report["artifacts"][0]["source_sha256"], json!(adr_sha));
+    assert_eq!(report["artifacts"][0]["staged_sha256"], json!(adr_sha));
+    assert_eq!(report["artifacts"][0]["digest_matched"], json!(true));
+
+    // Open staged Rust v2 store and prove native Rust API materialization, zero foreign proofs,
+    // exact PRD byte survival, and lean + rich Markdown parseability!
+    let staged_state = PathBuf::from(item["staged_state_dir"].as_str().expect("str"));
+    assert_ne!(
+        sha256_hex(&fs::read(staged_state.join("state.db")).expect("read staged db")),
+        source_db_sha,
+        "foreign SQLite bytes must never be installed as native Rust state.db"
+    );
+    assert_ne!(
+        sha256_hex(&fs::read(staged_state.join("events.jsonl")).expect("read staged events")),
+        foreign_events_sha,
+        "foreign events.jsonl bytes must never be installed as native Rust events.jsonl"
+    );
+
+    let mut ro = ReadOnlyStore::open(&staged_state).expect("open converted native Rust store");
+    let eq = ro
+        .verify_replay_equivalence_readonly()
+        .expect("replay equiv");
+    assert!(
+        eq.matches,
+        "converted store must pass replay_from_empty equivalence"
+    );
+    let snap = ro.canonical_snapshot().expect("canonical snapshot");
+    assert_eq!(snap.document.status.schema_version, 2);
+    assert_eq!(snap.document.status.active_claim_count, 0);
+    assert_eq!(snap.document.status.conflict_lock_count, 0);
+    assert!(
+        snap.document.evidence_records.is_empty(),
+        "foreign Python evidence must NOT be forged as native Rust proof records"
+    );
+    assert!(
+        snap.document.claims.is_empty(),
+        "foreign Python claims/sessions must NOT become native Rust claims"
+    );
+
+    // Both lean and rich PRDs survived byte-for-byte and re-parse cleanly with `parse_prd`!
+    let staged_lean_bytes =
+        fs::read(staged_state.join("prds").join("PRD-default.md")).expect("read staged lean prd");
+    let staged_rich_bytes = fs::read(staged_state.join("prds").join("PRD-v0-4-rich-demo.md"))
+        .expect("read staged rich prd");
+    assert_eq!(sha256_hex(&staged_lean_bytes), lean_sha);
+    assert_eq!(sha256_hex(&staged_rich_bytes), rich_sha);
+    let parsed_lean = parse_prd(std::str::from_utf8(&staged_lean_bytes).expect("utf8"))
+        .expect("imported lean PRD must remain parseable");
+    assert_eq!(parsed_lean.requirements.len(), 2);
+    let parsed_rich = parse_prd(std::str::from_utf8(&staged_rich_bytes).expect("utf8"))
+        .expect("imported rich Markdown fragment PRD must remain parseable");
+    assert_eq!(parsed_rich.requirements.len(), 2);
+    assert_eq!(parsed_rich.tasks.len(), 2);
+
+    // Foreign-approved PRD staged as `Reviewed` (not forged `Approved`); `T001` staged as `Reviewed`
+    // (not forged `Done`), `v0-4-rich-demo:T002` preserves `depends_on == [T001]`, `T003` is `Closed`!
+    let rich_prd_view = snap
+        .document
+        .prds
+        .iter()
+        .find(|p| p.prd_id.as_str() == "PRD-v0-4-rich-demo")
+        .expect("rich prd view");
+    assert_eq!(rich_prd_view.status, PrdStatus::Reviewed);
+    let t1 = snap
+        .document
+        .tasks
+        .iter()
+        .find(|t| t.task_id.as_str() == "T001")
+        .expect("T001");
+    assert_eq!(t1.status, TaskStatus::Reviewed);
+    assert_eq!(
+        t1.verification_contract.required_commands,
+        vec!["cargo test --locked -p anvil-cli --test import_tdd".to_owned()]
+    );
+    let t2 = snap
+        .document
+        .tasks
+        .iter()
+        .find(|t| t.task_id.as_str() == "v0-4-rich-demo:T002")
+        .expect("T002");
+    assert_eq!(t2.depends_on, vec![TaskId::new("T001").expect("T001")]);
+    let t3 = snap
+        .document
+        .tasks
+        .iter()
+        .find(|t| t.task_id.as_str() == "T003")
+        .expect("T003");
+    assert_eq!(t3.status, TaskStatus::Closed);
+
+    // Verify staged config.yaml, associated artifact, provenance.json, history.json, archived-unknown.json!
+    let staged_cfg = fs::read_to_string(staged_state.join("config.yaml")).expect("read staged cfg");
+    assert!(staged_cfg.contains("default_lease_secs: 2400"));
+    assert_eq!(
+        sha256_hex(
+            &fs::read(
+                staged_state
+                    .join("import-provenance")
+                    .join("artifacts")
+                    .join("decisions")
+                    .join("ADR-001.md")
+            )
+            .expect("read staged ADR")
+        ),
+        adr_sha
+    );
+    let history_raw =
+        fs::read_to_string(staged_state.join("import-provenance").join("history.json"))
+            .expect("read history.json");
+    assert!(history_raw.contains("\"authoritative_native_proof\": false"));
+    assert!(history_raw.contains("foreign_evidence"));
+    assert!(history_raw.contains("foreign_review"));
+    assert!(history_raw.contains("foreign_prd_approval"));
+    assert!(!history_raw.contains("secret-session-token-must-not-transfer"));
+    let archived_raw = fs::read_to_string(
+        staged_state
+            .join("import-provenance")
+            .join("archived-unknown.json"),
+    )
+    .expect("read archived-unknown.json");
+    assert!(archived_raw.contains("custom_notes"));
+    assert!(archived_raw.contains("legacy_tag"));
+    assert!(archived_raw.contains("Inspect provenance.json"));
+
+    // Legacy Python source and final destination are 100% byte-identical / untouched!
+    assert_eq!(legacy_before, snapshot_tree_hashes(&legacy_dir));
+    assert!(!expected_dest.exists());
+}
+
+#[test]
+fn import_convert_python_v28_blocks_outside_selection_deps_missing_artifacts_unsupported_fields_active_claims_and_secrets()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("home");
+    let rs_home = tmp.path().join("anvil-rs-home");
+    fs::create_dir_all(&user_home).expect("mkdir home");
+
+    let lean_bytes = fs::read(fixture_import_dir().join("lean-prd.md")).expect("read lean prd");
+    let lean_sha = sha256_hex(&lean_bytes);
+    let dest = tmp.path().join("protected-py-dest");
+    fs::create_dir_all(&dest).expect("mkdir dest");
+    fs::write(dest.join("keep.txt"), "untouched\n").expect("write sentinel");
+    let dest_before = snapshot_tree_hashes(&dest);
+
+    // 1. Outside-selection dependency (`PRD-target` task depends on unselected `PRD-other` task)
+    //    AND active claim isolation (unselected `PRD-other` has an active claim, `PRD-clean` has none!).
+    let dep_src = tmp.path().join("py-outside-dep");
+    fs::create_dir_all(&dep_src).expect("mkdir dep_src");
+    let dep_sql = format!(
+        r#"
+INSERT INTO projects VALUES ('dep-demo', 'Dep Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES
+  ('PRD-other', 'dep-demo', 'Other PRD', 'reviewed', 'Other', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('PRD-target', 'dep-demo', 'Target PRD', 'reviewed', 'Target', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('PRD-clean', 'dep-demo', 'Clean PRD', 'reviewed', 'Clean', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO features VALUES
+  ('F-other', 'PRD-other', 'Other F', 'Desc', 'proposed', '[]', '[]'),
+  ('F-target', 'PRD-target', 'Target F', 'Desc', 'proposed', '[]', '[]'),
+  ('F-clean', 'PRD-clean', 'Clean F', 'Desc', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES
+  ('T001', 'F-other', 'PRD-other', 'Upstream task', 'Desc', 'claimed', 'high', 'feature', '[]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('T002', 'F-target', 'PRD-target', 'Dependent task', 'Desc', 'drafted', 'high', 'feature', '["T001"]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('T003', 'F-clean', 'PRD-clean', 'Independent task', 'Desc', 'drafted', 'medium', 'feature', '[]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO claims (id, task_id, claimed_by, claim_type, status, generation, created_at, lease_expires_at, last_heartbeat_at)
+VALUES ('C10000001', 'T001', 'py-worker', 'task', 'active', 1, '2026-12-01T00:00:00Z', '2026-12-01T04:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &dep_src.join("state.db"),
+        &dep_sql,
+        &[
+            ("PRD-other", &lean_bytes),
+            ("PRD-target", &lean_bytes),
+            ("PRD-clean", &lean_bytes),
+        ],
+    );
+    let dep_src_before = snapshot_tree_hashes(&dep_src);
+
+    // 1a. Selecting `--prd PRD-target` blocks due to outside-selection dependency `T001`!
+    let stage_dep = tmp.path().join("stage-outside-dep");
+    let (ok_dep, dep_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            dep_src.to_str().expect("utf8"),
+            "--prd",
+            "PRD-target",
+            "--stage",
+            "--stage-dir",
+            stage_dep.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_dep,
+        "outside-selection dependency must block activation"
+    );
+    assert_eq!(
+        dep_json["error"]["details"]["conversion_report"]["activation_blocked"],
+        json!(true)
+    );
+    assert_eq!(
+        dep_json["error"]["details"]["conversion_report"]["foreign_sqlite_installed_as_native"],
+        json!(false)
+    );
+    assert!(
+        dep_json["error"]["details"]["conversion_report"]["missing"]
+            .as_array()
+            .expect("missing")
+            .iter()
+            .any(|m| m["code"] == "outside_selection_dependency"),
+        "expected outside_selection_dependency in conversion_report.missing: {dep_json}"
+    );
+    assert!(!stage_dep.exists());
+
+    // 1b. Selecting `--prd PRD-other` blocks due to active claim `C10000001`!
+    let stage_act = tmp.path().join("stage-other-active");
+    let (ok_act, act_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            dep_src.to_str().expect("utf8"),
+            "--prd",
+            "PRD-other",
+            "--stage",
+            "--stage-dir",
+            stage_act.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_act,
+        "active claim on selected PRD-other must block staging"
+    );
+    assert!(
+        act_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "active_source_claims")
+    );
+    assert!(!stage_act.exists());
+
+    // 1c. Selecting `--prd PRD-clean` (dependency-complete, zero active claims) SUCCEEDS!
+    let stage_clean = tmp.path().join("stage-clean-prd");
+    let (ok_clean, clean_json, c_out, c_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            dep_src.to_str().expect("utf8"),
+            "--prd",
+            "PRD-clean",
+            "--stage",
+            "--stage-dir",
+            stage_clean.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        ok_clean,
+        "dependency-complete PRD-clean must succeed: {c_out} / {c_err}"
+    );
+    assert_eq!(clean_json["data"]["active_claim_count"], json!(0));
+    assert_eq!(dep_src_before, snapshot_tree_hashes(&dep_src));
+
+    // 2. Missing required PRD artifact + unsupported mandatory field + foreign review reported together!
+    let bad_src = tmp.path().join("py-missing-and-unsupported");
+    fs::create_dir_all(&bad_src).expect("mkdir bad_src");
+    let bad_sql = format!(
+        r#"
+INSERT INTO projects VALUES ('bad-demo', 'Bad Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES
+  ('PRD-missing', 'bad-demo', 'Missing Artifact PRD', 'draft', 'No bytes', 0, 1, NULL, 'utf-8', 'legacy_unbound', 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('PRD-ok', 'bad-demo', 'Lean Fixture PRD', 'reviewed', 'Has bytes', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO features VALUES ('F1', 'PRD-ok', 'Feature', 'Desc', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES ('T001', 'F1', 'PRD-ok', 'Bad status task', 'Desc', 'teleporting', 'high', 'feature', '[]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO reviews (id, target_kind, target_id, reviewed_by, decision, notes, created_at)
+VALUES ('REV9', 'prd', 'PRD-ok', 'reviewer', 'approved', 'Foreign review', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &bad_src.join("state.db"),
+        &bad_sql,
+        &[("PRD-ok", &lean_bytes)],
+    );
+    let stage_bad = tmp.path().join("stage-bad-py");
+    let (ok_bad, bad_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            bad_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_bad.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_bad,
+        "missing artifact and unsupported mandatory field must block"
+    );
+    let bad_rep = &bad_json["error"]["details"]["conversion_report"];
+    assert_eq!(bad_rep["activation_blocked"], json!(true));
+    assert!(
+        bad_rep["mapped"]
+            .as_array()
+            .expect("mapped")
+            .iter()
+            .any(|m| m["code"] == "prd_mapped")
+    );
+    assert!(
+        bad_rep["historical"]
+            .as_array()
+            .expect("hist")
+            .iter()
+            .any(|h| h["code"] == "foreign_review_record")
+    );
+    assert!(
+        bad_rep["missing"]
+            .as_array()
+            .expect("miss")
+            .iter()
+            .any(|m| m["code"] == "missing_required_artifact")
+    );
+    assert!(
+        bad_rep["unsupported"]
+            .as_array()
+            .expect("unsup")
+            .iter()
+            .any(|u| u["code"] == "unsupported_mandatory_field")
+    );
+    assert!(!stage_bad.exists());
+
+    // 3. Secret literal inside an unknown column must refuse archiving and block activation!
+    let sec_src = tmp.path().join("py-secret-col");
+    fs::create_dir_all(&sec_src).expect("mkdir sec_src");
+    let synthetic_secret_val = ["sk", "ant", "api03", "T019SYNTHETICSECRET1234567890"].join("-");
+    let sec_sql = format!(
+        r#"
+ALTER TABLE prds ADD COLUMN custom_note TEXT;
+INSERT INTO projects VALUES ('sec-demo', 'Sec Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at, custom_note)
+VALUES ('PRD-sec', 'sec-demo', 'Lean Fixture PRD', 'draft', 'Has secret col', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '{synthetic_secret_val}');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &sec_src.join("state.db"),
+        &sec_sql,
+        &[("PRD-sec", &lean_bytes)],
+    );
+    let stage_sec = tmp.path().join("stage-sec-col");
+    let (ok_sec, sec_json, sec_out, sec_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            sec_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_sec.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_sec, "secret literal in unknown column must fail closed");
+    assert!(
+        sec_json["error"]["details"]["conversion_report"]["unsupported"]
+            .as_array()
+            .expect("unsup")
+            .iter()
+            .any(|u| u["code"] == "secret_in_unknown_field")
+    );
+    assert!(!sec_out.contains(&synthetic_secret_val));
+    assert!(!sec_err.contains(&synthetic_secret_val));
+    assert!(!stage_sec.exists());
+
+    // 4. Regression tests for #659:
+    // 4a. Closed task with missing closure JSON must fail with `unsupported_mandatory_field`
+    //     (never silently reopened as `drafted`), AND upstream validation failure must NOT
+    //     emit a spurious `dependency_cycle` on downstream tasks!
+    let closed_bad_src = tmp.path().join("py-closed-bad-and-downstream");
+    fs::create_dir_all(&closed_bad_src).expect("mkdir closed_bad_src");
+    let closed_bad_sql = format!(
+        r#"
+INSERT INTO projects VALUES ('closed-demo', 'Closed Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES ('PRD-closed', 'closed-demo', 'Lean Fixture PRD', 'reviewed', 'Closed test', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO features VALUES ('F1', 'PRD-closed', 'Feature', 'Desc', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, closure, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES
+  ('T001', 'F1', 'PRD-closed', 'Closed without closure json', 'Desc', 'closed', NULL, 'high', 'feature', '[]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('T002', 'F1', 'PRD-closed', 'Downstream task', 'Desc', 'drafted', NULL, 'medium', 'feature', '["T001"]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &closed_bad_src.join("state.db"),
+        &closed_bad_sql,
+        &[("PRD-closed", &lean_bytes)],
+    );
+    let stage_cb = tmp.path().join("stage-closed-bad");
+    let (ok_cb, cb_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            closed_bad_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_cb.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_cb, "closed task missing closure JSON must fail closed");
+    let cb_unsup = cb_json["error"]["details"]["conversion_report"]["unsupported"]
+        .as_array()
+        .expect("unsupported");
+    assert!(
+        cb_unsup
+            .iter()
+            .any(|u| u["code"] == "unsupported_mandatory_field"),
+        "expected unsupported_mandatory_field for closed task without closure JSON: {cb_json}"
+    );
+    assert!(
+        !cb_unsup.iter().any(|u| u["code"] == "dependency_cycle"),
+        "upstream validation failure must NOT emit a spurious dependency_cycle: {cb_json}"
+    );
+    assert!(!stage_cb.exists());
+
+    // 4b. Closed duplicate task referencing `duplicate_of` in an unselected PRD must report
+    //     `outside_selection_dependency` in `conversion_report.missing` and block activation!
+    let dup_outside_src = tmp.path().join("py-dup-outside");
+    fs::create_dir_all(&dup_outside_src).expect("mkdir dup_outside_src");
+    let dup_outside_sql = format!(
+        r#"
+INSERT INTO projects VALUES ('dup-demo', 'Dup Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES
+  ('PRD-unselected', 'dup-demo', 'Lean Fixture PRD', 'reviewed', 'Other', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('PRD-selected', 'dup-demo', 'Lean Fixture PRD', 'reviewed', 'Selected', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO features VALUES
+  ('F-un', 'PRD-unselected', 'F1', 'Desc', 'proposed', '[]', '[]'),
+  ('F-sel', 'PRD-selected', 'F2', 'Desc', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, closure, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES
+  ('T001', 'F-un', 'PRD-unselected', 'Surviving task in unselected PRD', 'Desc', 'drafted', NULL, 'high', 'feature', '[]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('T002', 'F-sel', 'PRD-selected', 'Duplicate task', 'Desc', 'closed', '{{"resolution":"duplicate","duplicate_of":"T001","reason":"Same work"}}', 'medium', 'feature', '[]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &dup_outside_src.join("state.db"),
+        &dup_outside_sql,
+        &[
+            ("PRD-unselected", &lean_bytes),
+            ("PRD-selected", &lean_bytes),
+        ],
+    );
+    let stage_do = tmp.path().join("stage-dup-outside");
+    let (ok_do, do_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            dup_outside_src.to_str().expect("utf8"),
+            "--prd",
+            "PRD-selected",
+            "--stage",
+            "--stage-dir",
+            stage_do.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_do,
+        "closed duplicate_of in unselected PRD must block activation"
+    );
+    assert!(
+        do_json["error"]["details"]["conversion_report"]["missing"]
+            .as_array()
+            .expect("missing")
+            .iter()
+            .any(|m| m["code"] == "outside_selection_dependency"),
+        "expected outside_selection_dependency for unselected duplicate_of: {do_json}"
+    );
+    assert!(!stage_do.exists());
+
+    // 5. Security regressions for #661:
+    // 5a. Non-SQL-ident unknown column name (`"bad-col"`) must fail closed (never silently archived
+    //     without secret scanning).
+    let bad_col_src = tmp.path().join("py-bad-col-ident");
+    fs::create_dir_all(&bad_col_src).expect("mkdir bad_col_src");
+    let bad_col_sql = format!(
+        r#"
+ALTER TABLE prds ADD COLUMN "bad-col" TEXT;
+INSERT INTO projects VALUES ('badcol-demo', 'BadCol Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at, "bad-col")
+VALUES ('PRD-bc', 'badcol-demo', 'Lean Fixture PRD', 'draft', 'Bad col', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'val');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &bad_col_src.join("state.db"),
+        &bad_col_sql,
+        &[("PRD-bc", &lean_bytes)],
+    );
+    let stage_bc = tmp.path().join("stage-bad-col");
+    let (ok_bc, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            bad_col_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_bc.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_bc,
+        "uninspectable non-SQL-ident unknown column must fail closed"
+    );
+    assert!(!stage_bc.exists());
+
+    // 5b. Oversized unknown column value (> 16 KiB) must fail closed.
+    let big_val_src = tmp.path().join("py-big-unknown-val");
+    fs::create_dir_all(&big_val_src).expect("mkdir big_val_src");
+    let big_val = "A".repeat(20_000);
+    let big_val_sql = format!(
+        r#"
+ALTER TABLE prds ADD COLUMN extra_blob TEXT;
+INSERT INTO projects VALUES ('bigval-demo', 'BigVal Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at, extra_blob)
+VALUES ('PRD-bv', 'bigval-demo', 'Lean Fixture PRD', 'draft', 'Big val', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '{big_val}');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &big_val_src.join("state.db"),
+        &big_val_sql,
+        &[("PRD-bv", &lean_bytes)],
+    );
+    let stage_bv = tmp.path().join("stage-big-val");
+    let (ok_bv, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            big_val_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_bv.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_bv, "oversized unknown column value must fail closed");
+    assert!(!stage_bv.exists());
+
+    // 5c. Non-terminal (`stale`) or unrecognized `claims.status` must fail closed with
+    //     `unverifiable_source_claims` (never silently treated as benign historical claim).
+    let stale_claim_src = tmp.path().join("py-stale-claim");
+    fs::create_dir_all(&stale_claim_src).expect("mkdir stale_claim_src");
+    let stale_claim_sql = format!(
+        r#"
+INSERT INTO projects VALUES ('stale-demo', 'Stale Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES ('PRD-stale', 'stale-demo', 'Lean Fixture PRD', 'reviewed', 'Stale', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO features VALUES ('F1', 'PRD-stale', 'F1', 'Desc', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES ('T001', 'F1', 'PRD-stale', 'Task', 'Desc', 'drafted', 'high', 'feature', '[]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO claims (id, task_id, claimed_by, claim_type, status, generation, created_at, lease_expires_at, last_heartbeat_at)
+VALUES ('C88880001', 'T001', 'py-worker', 'task', 'stale', 1, '2026-12-01T00:00:00Z', '2026-12-01T04:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &stale_claim_src.join("state.db"),
+        &stale_claim_sql,
+        &[("PRD-stale", &lean_bytes)],
+    );
+    let stage_sc = tmp.path().join("stage-stale-claim");
+    let (ok_sc, sc_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            stale_claim_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_sc.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_sc,
+        "stale claim status must fail closed as unverifiable"
+    );
+    assert!(
+        sc_json["error"]["details"]["conversion_report"]["unsupported"]
+            .as_array()
+            .expect("unsupported")
+            .iter()
+            .any(|u| u["code"] == "unverifiable_source_claims"),
+        "expected unverifiable_source_claims for stale claim: {sc_json}"
+    );
+    assert!(!stage_sc.exists());
+
+    // 5d. Non-UTF-8 artifact containing an ASCII secret literal must be caught (no UTF-8 bypass!).
+    let bin_sec_src = tmp.path().join("py-nonutf8-secret-artifact");
+    fs::create_dir_all(bin_sec_src.join("artifacts")).expect("mkdir artifacts");
+    let bin_sec_sql = format!(
+        r#"
+INSERT INTO projects VALUES ('binsec-demo', 'BinSec Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES ('PRD-bs', 'binsec-demo', 'Lean Fixture PRD', 'draft', 'BinSec', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &bin_sec_src.join("state.db"),
+        &bin_sec_sql,
+        &[("PRD-bs", &lean_bytes)],
+    );
+    let mut non_utf8_payload = vec![0xffu8, 0xfe, 0x00, b'\n'];
+    non_utf8_payload.extend_from_slice(synthetic_secret_val.as_bytes());
+    non_utf8_payload.push(b'\n');
+    fs::write(
+        bin_sec_src.join("artifacts").join("dump.bin"),
+        &non_utf8_payload,
+    )
+    .expect("write non-utf8 secret artifact");
+    let stage_bs = tmp.path().join("stage-nonutf8-sec");
+    let (ok_bs, bs_json, bs_out, bs_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            bin_sec_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_bs.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_bs,
+        "non-UTF-8 artifact containing ASCII secret must fail closed"
+    );
+    assert!(
+        bs_json["error"]["details"]["conversion_report"]["unsupported"]
+            .as_array()
+            .expect("unsupported")
+            .iter()
+            .any(|u| u["code"] == "secret_in_artifact"),
+        "expected secret_in_artifact for non-UTF-8 secret artifact: {bs_json}"
+    );
+    assert!(!bs_out.contains(&synthetic_secret_val));
+    assert!(!bs_err.contains(&synthetic_secret_val));
+    assert!(!stage_bs.exists());
+
+    // Final destination remained 100% byte-identical across ALL failure scenarios!
+    assert_eq!(dest_before, snapshot_tree_hashes(&dest));
 }
