@@ -393,7 +393,15 @@ fn run_cli_with_env(
     envs: &[(&str, &str)],
     args: &[&str],
 ) -> (bool, Value, String, String) {
-    let mut cmd = anvil_bin();
+    run_cli_command_with_env(anvil_bin(), cwd, envs, args)
+}
+
+fn run_cli_command_with_env(
+    mut cmd: Command,
+    cwd: Option<&Path>,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> (bool, Value, String, String) {
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -3059,6 +3067,192 @@ Produce worktree-local source and JSON artifact.
         "apply in linked worktree with worktree-local artifact must succeed: {app_json} / {err}"
     );
     assert_eq!(app_json["data"]["task_status"], "done");
+}
+
+#[test]
+fn cli_pre_rich_checkpoint_recovers_matching_sources_without_touching_upgraded_workspace() {
+    exercise_checkpoint_recovery(None);
+}
+
+#[test]
+#[ignore = "requires a trusted v0.3 executable at V03, see docs/prd-template.md"]
+fn cli_pinned_v03_checkpoint_recovery() {
+    let binary = std::env::var_os("V03").expect("set V03 to the pinned v0.3 binary");
+    let path = Path::new(&binary);
+    assert!(path.is_absolute() && path.is_file());
+    exercise_checkpoint_recovery(Some(path));
+}
+
+fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
+    use anvil_core::{PrdId, parse_prd, sha256_hex};
+    use anvil_store::Store;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    fn file_hashes(root: &Path) -> BTreeMap<PathBuf, String> {
+        let mut hashes = BTreeMap::new();
+        for entry in fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                hashes.extend(file_hashes(&path));
+            } else {
+                let digest = sha256_hex(&fs::read(&path).unwrap());
+                hashes.insert(path, digest);
+            }
+        }
+        hashes
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    let recovery_repo = temp.path().join("recovery");
+    fs::create_dir(&home).unwrap();
+    for dir in [&repo, &recovery_repo] {
+        assert!(
+            Command::new("git")
+                .current_dir(temp.path())
+                .env("HOME", &home)
+                .args(["init", "--quiet"])
+                .arg(dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let current = Path::new(env!("CARGO_BIN_EXE_anvil-rs"));
+    let checkpoint_reader = pinned_reader.unwrap_or(current);
+    let invoke = |binary: &Path, state: &Path, args: &[&str]| {
+        let mut command = vec!["--state-dir", state.to_str().unwrap(), "--json"];
+        command.extend_from_slice(args);
+        run_cli_command_with_env(
+            Command::new(binary),
+            Some(state.parent().unwrap()),
+            &[("HOME", home.to_str().unwrap())],
+            &command,
+        )
+    };
+    let checked = |binary: &Path, state: &Path, args: &[&str]| {
+        let (ok, result, _, err) = invoke(binary, state, args);
+        assert!(ok, "{args:?} failed: {result} / {err}");
+        result["data"].clone()
+    };
+    let run = |state: &Path, args: &[&str]| checked(current, state, args);
+    let checkpoint = |state: &Path, args: &[&str]| checked(checkpoint_reader, state, args);
+    let events = |state: &Path| fs::read_to_string(state.join("events.jsonl")).unwrap();
+    let digest = |state: &Path| {
+        run(state, &["snapshot", "state"])["state_sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let state = repo.join(".anvil-rs");
+    let source = repo.join("prd.md");
+    let parse = ["prd", "parse", "--file", source.to_str().unwrap()];
+    let lean = sample_prd_markdown("Checkpoint");
+    fs::write(&source, &lean).unwrap();
+    checkpoint(&state, &["init"]);
+    let parsed = checkpoint(&state, &parse);
+    let managed = Path::new(parsed["managed_prd_path"].as_str().unwrap());
+    let lean_events = events(&state);
+    assert!(!lean_events.contains("rich_context"));
+    let lean_digest = checkpoint(&state, &["snapshot", "state"])["state_sha256"].clone();
+
+    // A snapshot covers the event log and database. Archive the matching Markdown separately.
+    let backup = temp.path().join("checkpoint");
+    let backup_path = backup.to_str().unwrap();
+    let archived = temp.path().join("PRD-default.md");
+    fs::copy(managed, &archived).unwrap();
+    assert_eq!(
+        sha256_hex(&fs::read(&archived).unwrap()),
+        parsed["source_sha256"]
+    );
+    let created = checkpoint(&state, &["snapshot", "create", "--out", backup_path]);
+    let manifest = &checkpoint(&state, &["snapshot", "verify", backup_path])["manifest"];
+    assert_eq!(manifest, &created["manifest"]);
+    assert_eq!(
+        manifest["events_sha256"],
+        sha256_hex(lean_events.as_bytes())
+    );
+    assert_eq!(manifest["state_sha256"], lean_digest);
+    assert_eq!(run(&state, &["replay"])["state_sha256"], lean_digest);
+    assert_eq!(events(&state), lean_events);
+    let original = run(&state, &["prd", "show"]);
+
+    let rich = format!("{lean}\n## Architecture & Technical Constraints\nKeep writes atomic.\n");
+    fs::write(&source, &rich).unwrap();
+    assert_eq!(run(&state, &parse)["revision"], 2);
+    let upgraded_digest = digest(&state);
+    assert_ne!(upgraded_digest, lean_digest);
+    assert_eq!(run(&state, &["replay"])["state_sha256"], upgraded_digest);
+    let expected = parse_prd(&rich).unwrap();
+    assert!(!expected.rich_context.is_empty());
+    let lineage = Store::open(&state)
+        .unwrap()
+        .get_prd_lineage(&PrdId::new("PRD-default").unwrap())
+        .unwrap();
+    assert_eq!(
+        lineage.current_rich_context(&expected.source_sha256),
+        Some(&expected.rich_context)
+    );
+    assert!(events(&state).starts_with(&lean_events));
+    assert_eq!(fs::read(managed).unwrap(), rich.as_bytes());
+    if let Some(reader) = pinned_reader {
+        let newer = temp.path().join("rich-backup");
+        let target = recovery_repo.join("unsupported");
+        run(
+            &state,
+            &["snapshot", "create", "--out", newer.to_str().unwrap()],
+        );
+        let (ok, _, out, err) = invoke(
+            reader,
+            &target,
+            &[
+                "snapshot",
+                "restore",
+                newer.to_str().unwrap(),
+                "--target-state-dir",
+                target.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            !ok && format!("{out}{err}").contains("rich_context"),
+            "expected v0.3 to reject rich events: {out} / {err}"
+        );
+    }
+    let before_recovery = file_hashes(&repo);
+
+    // Recover only the checkpoint into a fresh directory, never downgrade the upgraded log.
+    let restored = recovery_repo.join("recovered");
+    let report = checkpoint(
+        &restored,
+        &[
+            "snapshot",
+            "restore",
+            backup_path,
+            "--target-state-dir",
+            restored.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(report["matched_backup_db_snapshot"], true);
+    assert_eq!(report["state_sha256"], lean_digest);
+    assert_eq!(events(&restored), lean_events);
+    assert_eq!(
+        checkpoint(&restored, &["snapshot", "state"])["state_sha256"],
+        lean_digest
+    );
+    let recovered_source = restored.join("prds/PRD-default.md");
+    fs::create_dir_all(recovered_source.parent().unwrap()).unwrap();
+    fs::copy(&archived, &recovered_source).unwrap();
+    let recovered = checkpoint(&restored, &["prd", "show"]);
+    assert_eq!(recovered["lineage"], original["lineage"]);
+    assert_eq!(
+        sha256_hex(&fs::read(&recovered_source).unwrap()),
+        recovered["lineage"]["current"]["source_sha256"]
+    );
+    assert_eq!(fs::read(&recovered_source).unwrap(), lean.as_bytes());
+    assert_eq!(file_hashes(&repo), before_recovery);
 }
 
 #[test]

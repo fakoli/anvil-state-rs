@@ -1398,8 +1398,8 @@ async fn read_prd_inbox(server: &AnvilServer) -> InboxResponseV2 {
     inbox
 }
 
-// Wait for the writer's second descriptor on our temporary state.lock.
-// It opens the lock after reading the source, just before the status transition.
+// The writer opens state.lock read-write after checking the source, just before
+// the status transition. Our lock and the frontier scanner open it read-only.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn rich_prd_document_review_rechecks_source_after_status_transition() {
@@ -1428,6 +1428,8 @@ async fn rich_prd_document_review_rechecks_source_after_status_transition() {
     let lock_path = h.state_dir.join("state.lock");
     let lock = std::fs::File::open(&lock_path).expect("state.lock");
     lock.lock().expect("hold writer");
+    // A frontier scan can also hold an open, read-only descriptor during confirmation.
+    let _frontier_reader = std::fs::File::open(&lock_path).expect("concurrent reader");
     let confirm = post_json_req(
         &format!("{uri}/actions/confirm"),
         csrf,
@@ -1436,13 +1438,24 @@ async fn rich_prd_document_review_rechecks_source_after_status_transition() {
     let pending = tokio::spawn(server.router().oneshot(confirm));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let lock_handles = std::fs::read_dir("/proc/self/fd")
+            let writer_waiting = std::fs::read_dir("/proc/self/fd")
                 .expect("test process descriptors")
                 .flatten()
-                .filter_map(|entry| std::fs::read_link(entry.path()).ok())
-                .filter(|target| target == &lock_path)
-                .count();
-            if lock_handles >= 2 {
+                .any(|entry| {
+                    if std::fs::read_link(entry.path()).as_ref().ok() != Some(&lock_path) {
+                        return false;
+                    }
+                    let info = Path::new("/proc/self/fdinfo").join(entry.file_name());
+                    let Ok(details) = std::fs::read_to_string(info) else {
+                        return false; // Descriptor closed during the scan.
+                    };
+                    details
+                        .lines()
+                        .find_map(|line| line.strip_prefix("flags:"))
+                        .and_then(|flags| i32::from_str_radix(flags.trim(), 8).ok())
+                        .is_some_and(|flags| flags & libc::O_ACCMODE == libc::O_RDWR)
+                });
+            if writer_waiting {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
