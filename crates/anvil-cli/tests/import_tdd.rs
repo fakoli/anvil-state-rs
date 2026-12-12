@@ -4133,6 +4133,188 @@ VALUES
     );
     assert!(!stage_do.exists());
 
+    // 5. Security regressions for #661:
+    // 5a. Non-SQL-ident unknown column name (`"bad-col"`) must fail closed (never silently archived
+    //     without secret scanning).
+    let bad_col_src = tmp.path().join("py-bad-col-ident");
+    fs::create_dir_all(&bad_col_src).expect("mkdir bad_col_src");
+    let bad_col_sql = format!(
+        r#"
+ALTER TABLE prds ADD COLUMN "bad-col" TEXT;
+INSERT INTO projects VALUES ('badcol-demo', 'BadCol Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at, "bad-col")
+VALUES ('PRD-bc', 'badcol-demo', 'Lean Fixture PRD', 'draft', 'Bad col', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'val');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &bad_col_src.join("state.db"),
+        &bad_col_sql,
+        &[("PRD-bc", &lean_bytes)],
+    );
+    let stage_bc = tmp.path().join("stage-bad-col");
+    let (ok_bc, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            bad_col_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_bc.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_bc,
+        "uninspectable non-SQL-ident unknown column must fail closed"
+    );
+    assert!(!stage_bc.exists());
+
+    // 5b. Oversized unknown column value (> 16 KiB) must fail closed.
+    let big_val_src = tmp.path().join("py-big-unknown-val");
+    fs::create_dir_all(&big_val_src).expect("mkdir big_val_src");
+    let big_val = "A".repeat(20_000);
+    let big_val_sql = format!(
+        r#"
+ALTER TABLE prds ADD COLUMN extra_blob TEXT;
+INSERT INTO projects VALUES ('bigval-demo', 'BigVal Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at, extra_blob)
+VALUES ('PRD-bv', 'bigval-demo', 'Lean Fixture PRD', 'draft', 'Big val', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '{big_val}');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &big_val_src.join("state.db"),
+        &big_val_sql,
+        &[("PRD-bv", &lean_bytes)],
+    );
+    let stage_bv = tmp.path().join("stage-big-val");
+    let (ok_bv, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            big_val_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_bv.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_bv, "oversized unknown column value must fail closed");
+    assert!(!stage_bv.exists());
+
+    // 5c. Non-terminal (`stale`) or unrecognized `claims.status` must fail closed with
+    //     `unverifiable_source_claims` (never silently treated as benign historical claim).
+    let stale_claim_src = tmp.path().join("py-stale-claim");
+    fs::create_dir_all(&stale_claim_src).expect("mkdir stale_claim_src");
+    let stale_claim_sql = format!(
+        r#"
+INSERT INTO projects VALUES ('stale-demo', 'Stale Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES ('PRD-stale', 'stale-demo', 'Lean Fixture PRD', 'reviewed', 'Stale', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO features VALUES ('F1', 'PRD-stale', 'F1', 'Desc', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES ('T001', 'F1', 'PRD-stale', 'Task', 'Desc', 'drafted', 'high', 'feature', '[]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO claims (id, task_id, claimed_by, claim_type, status, generation, created_at, lease_expires_at, last_heartbeat_at)
+VALUES ('C88880001', 'T001', 'py-worker', 'task', 'stale', 1, '2026-12-01T00:00:00Z', '2026-12-01T04:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &stale_claim_src.join("state.db"),
+        &stale_claim_sql,
+        &[("PRD-stale", &lean_bytes)],
+    );
+    let stage_sc = tmp.path().join("stage-stale-claim");
+    let (ok_sc, sc_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            stale_claim_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_sc.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_sc,
+        "stale claim status must fail closed as unverifiable"
+    );
+    assert!(
+        sc_json["error"]["details"]["conversion_report"]["unsupported"]
+            .as_array()
+            .expect("unsupported")
+            .iter()
+            .any(|u| u["code"] == "unverifiable_source_claims"),
+        "expected unverifiable_source_claims for stale claim: {sc_json}"
+    );
+    assert!(!stage_sc.exists());
+
+    // 5d. Non-UTF-8 artifact containing an ASCII secret literal must be caught (no UTF-8 bypass!).
+    let bin_sec_src = tmp.path().join("py-nonutf8-secret-artifact");
+    fs::create_dir_all(bin_sec_src.join("artifacts")).expect("mkdir artifacts");
+    let bin_sec_sql = format!(
+        r#"
+INSERT INTO projects VALUES ('binsec-demo', 'BinSec Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES ('PRD-bs', 'binsec-demo', 'Lean Fixture PRD', 'draft', 'BinSec', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &bin_sec_src.join("state.db"),
+        &bin_sec_sql,
+        &[("PRD-bs", &lean_bytes)],
+    );
+    let mut non_utf8_payload = vec![0xffu8, 0xfe, 0x00, b'\n'];
+    non_utf8_payload.extend_from_slice(synthetic_secret_val.as_bytes());
+    non_utf8_payload.push(b'\n');
+    fs::write(
+        bin_sec_src.join("artifacts").join("dump.bin"),
+        &non_utf8_payload,
+    )
+    .expect("write non-utf8 secret artifact");
+    let stage_bs = tmp.path().join("stage-nonutf8-sec");
+    let (ok_bs, bs_json, bs_out, bs_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            bin_sec_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_bs.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_bs,
+        "non-UTF-8 artifact containing ASCII secret must fail closed"
+    );
+    assert!(
+        bs_json["error"]["details"]["conversion_report"]["unsupported"]
+            .as_array()
+            .expect("unsupported")
+            .iter()
+            .any(|u| u["code"] == "secret_in_artifact"),
+        "expected secret_in_artifact for non-UTF-8 secret artifact: {bs_json}"
+    );
+    assert!(!bs_out.contains(&synthetic_secret_val));
+    assert!(!bs_err.contains(&synthetic_secret_val));
+    assert!(!stage_bs.exists());
+
     // Final destination remained 100% byte-identical across ALL failure scenarios!
     assert_eq!(dest_before, snapshot_tree_hashes(&dest));
 }

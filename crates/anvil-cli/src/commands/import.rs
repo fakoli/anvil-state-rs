@@ -6111,7 +6111,8 @@ fn stage_python_v28_state_item(
         if !touches_selected {
             continue;
         }
-        if claim.status.eq_ignore_ascii_case("active") {
+        let norm_claim_status = claim.status.trim().to_ascii_lowercase();
+        if norm_claim_status == "active" {
             active_claimed_task_ids.insert(claim.task_id.as_str());
             let prd_opt = task_prd.and_then(|pid| raw_to_target_prd.get(pid).cloned());
             claim_blockers.push(ActiveClaimBlocker {
@@ -6134,8 +6135,11 @@ fn stage_python_v28_state_item(
                     claim.id, claim.task_id
                 )),
             });
-        } else {
-            // Historical released/expired claim -> attributed history ONLY (never a live Rust lease!).
+        } else if matches!(
+            norm_claim_status.as_str(),
+            "released" | "force_released" | "expired" | "completed"
+        ) {
+            // Historical released/terminal claim -> attributed history ONLY (never a live Rust lease!).
             historical_outcomes.push(ConversionOutcomeEntry {
                 category: "historical",
                 entity_kind: "claim",
@@ -6159,6 +6163,19 @@ fn stage_python_v28_state_item(
                 "released_at": claim.released_at,
                 "release_reason": claim.release_reason,
             })));
+        } else {
+            // Stale or unrecognized claim status MUST fail closed as unverifiable!
+            unsupported_outcomes.push(ConversionOutcomeEntry {
+                category: "unsupported",
+                entity_kind: "claim",
+                source_id: redact_text(&claim.id),
+                target_id: None,
+                code: "unverifiable_source_claims",
+                detail: bound_redacted(&format!(
+                    "Python task claim `{}` on task `{}` has non-terminal or unrecognized status `{}`; release or resolve it before staging",
+                    claim.id, claim.task_id, claim.status
+                )),
+            });
         }
     }
 
@@ -6170,7 +6187,8 @@ fn stage_python_v28_state_item(
         if !touches_selected {
             continue;
         }
-        if bc.status.eq_ignore_ascii_case("active") {
+        let norm_bc_status = bc.status.trim().to_ascii_lowercase();
+        if norm_bc_status == "active" {
             let prd_opt = bc
                 .prd_id
                 .as_deref()
@@ -6195,7 +6213,10 @@ fn stage_python_v28_state_item(
                     bc.id, bc.bundle_id
                 )),
             });
-        } else {
+        } else if matches!(
+            norm_bc_status.as_str(),
+            "released" | "force_released" | "expired" | "completed"
+        ) {
             historical_outcomes.push(ConversionOutcomeEntry {
                 category: "historical",
                 entity_kind: "claim",
@@ -6218,6 +6239,18 @@ fn stage_python_v28_state_item(
                 "released_at": bc.released_at,
                 "release_reason": bc.release_reason,
             })));
+        } else {
+            unsupported_outcomes.push(ConversionOutcomeEntry {
+                category: "unsupported",
+                entity_kind: "claim",
+                source_id: redact_text(&bc.id),
+                target_id: None,
+                code: "unverifiable_source_claims",
+                detail: bound_redacted(&format!(
+                    "Python bundle claim `{}` on bundle `{}` has non-terminal or unrecognized status `{}`; release or resolve it before staging",
+                    bc.id, bc.bundle_id, bc.status
+                )),
+            });
         }
     }
 
@@ -7354,8 +7387,11 @@ fn stage_python_v28_state_item(
         });
     }
 
-    let (staged_artifacts, _) =
+    let (staged_artifacts, write_artifact_issues) =
         collect_and_stage_associated_artifacts(source_dir, &staged_state_dir, true)?;
+    if let Some(first_issue) = write_artifact_issues.first() {
+        return Err(StageFailure::new(first_issue.code, &first_issue.detail));
+    }
 
     // 13. Verify native Rust staged state invariants (zero live claims, zero foreign proof rows,
     //     zero foreign SQLite/event bytes installed as native state, exact replay equivalence).
@@ -8205,10 +8241,59 @@ fn collect_and_stage_associated_artifacts(
             }
         };
 
-        let mut names: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-            .collect();
+        let mut names: Vec<(String, PathBuf)> = Vec::new();
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    issues.push(ConversionOutcomeEntry {
+                        category: "unsupported",
+                        entity_kind: "artifact",
+                        source_id: subdir.to_owned(),
+                        target_id: None,
+                        code: "source_unreadable",
+                        detail: bound_redacted(&format!(
+                            "error reading entry in artifact directory `{subdir}`: {err}"
+                        )),
+                    });
+                    continue;
+                }
+            };
+            let raw_os_name = entry.file_name();
+            let Some(name) = raw_os_name.to_str().map(str::to_owned) else {
+                issues.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "artifact",
+                    source_id: format!("{subdir}/<non-utf8>"),
+                    target_id: None,
+                    code: "unsafe_artifact_filename",
+                    detail: bound_redacted(&format!(
+                        "refusing non-UTF-8 artifact filename in `{subdir}`"
+                    )),
+                });
+                continue;
+            };
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains('/')
+                || name.contains('\\')
+                || name.chars().any(|c| c.is_control() || is_bidi_control(c))
+            {
+                issues.push(ConversionOutcomeEntry {
+                    category: "unsupported",
+                    entity_kind: "artifact",
+                    source_id: format!("{subdir}/{}", redact_text(&name)),
+                    target_id: None,
+                    code: "unsafe_artifact_filename",
+                    detail: bound_redacted(&format!(
+                        "refusing unsafe artifact filename in `{subdir}`"
+                    )),
+                });
+                continue;
+            }
+            names.push((name, entry.path()));
+        }
         names.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (name, path) in names {
@@ -8274,9 +8359,8 @@ fn collect_and_stage_associated_artifacts(
                     continue;
                 }
             };
-            if let Ok(text) = std::str::from_utf8(&raw)
-                && contains_secret_literal(text)
-            {
+            let lossy_text = String::from_utf8_lossy(&raw);
+            if contains_secret_literal(&lossy_text) {
                 issues.push(ConversionOutcomeEntry {
                     category: "unsupported",
                     entity_kind: "artifact",

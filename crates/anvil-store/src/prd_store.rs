@@ -1623,6 +1623,8 @@ const MAX_PYTHON_IMPORT_TASKS: usize = 4_096;
 const MAX_PYTHON_IMPORT_RECORDS: usize = 8_192;
 const MAX_PYTHON_IMPORT_AUX_RECORDS: usize = 2_048;
 const MAX_PYTHON_ARCHIVED_EXTRAS: usize = 256;
+const MAX_PYTHON_UNKNOWN_VALUE_BYTES: usize = 16 * 1024;
+const MAX_PYTHON_UNKNOWN_TOTAL_BYTES: usize = 512 * 1024;
 
 const PINNED_PYTHON_V28_TABLES: &[&str] = &[
     "projects",
@@ -2041,6 +2043,7 @@ pub fn read_python_v28_snapshot_readonly(
 
     let mut unknown_columns = Vec::new();
     let mut unknown_column_values = Vec::new();
+    let mut unknown_values_total_bytes: usize = 0;
     for (table, expected_cols) in [
         ("projects", PINNED_PYTHON_PROJECTS_COLS),
         ("prds", PINNED_PYTHON_PRDS_COLS),
@@ -2055,6 +2058,7 @@ pub fn read_python_v28_snapshot_readonly(
             expected_cols,
             &mut unknown_columns,
             &mut unknown_column_values,
+            &mut unknown_values_total_bytes,
         )?;
     }
 
@@ -2453,6 +2457,7 @@ fn inspect_python_table_unknown_columns(
     expected_cols: &[&str],
     unknown_columns: &mut Vec<PythonUnknownColumn>,
     unknown_column_values: &mut Vec<PythonUnknownColumnValue>,
+    total_bytes: &mut usize,
 ) -> Result<(), StoreError> {
     let expected: BTreeSet<&str> = expected_cols.iter().copied().collect();
     let sql = format!("PRAGMA table_info({table});");
@@ -2465,28 +2470,61 @@ fn inspect_python_table_unknown_columns(
         if expected.contains(col.as_str()) {
             continue;
         }
+        if !is_safe_sql_ident(&col) {
+            return Err(StoreError::InvalidSchema(format!(
+                "Python table `{table}` contains uninspectable unknown column name `{}`",
+                redact_text(&col)
+            )));
+        }
         unknown_columns.push(PythonUnknownColumn {
             table: table.to_owned(),
             column: col.clone(),
         });
-        if is_safe_sql_ident(&col) && unknown_column_values.len() < MAX_PYTHON_ARCHIVED_EXTRAS {
-            let remaining = MAX_PYTHON_ARCHIVED_EXTRAS - unknown_column_values.len();
-            let q = format!(
-                "SELECT CAST(id AS TEXT), CAST(\"{col}\" AS TEXT) FROM {table} WHERE \"{col}\" IS NOT NULL ORDER BY id LIMIT ?1"
-            );
-            let mut val_stmt = conn.prepare(&q)?;
-            let rows = val_stmt.query_map([i64::try_from(remaining).unwrap_or(64)], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for r in rows {
-                let (row_id, value) = r?;
-                unknown_column_values.push(PythonUnknownColumnValue {
-                    table: table.to_owned(),
-                    column: col.clone(),
-                    row_id,
-                    value,
-                });
+
+        let remaining = MAX_PYTHON_ARCHIVED_EXTRAS.saturating_sub(unknown_column_values.len());
+        let query_limit = i64::try_from(remaining.saturating_add(1)).unwrap_or(257);
+        let max_val_bytes_i64 = i64::try_from(MAX_PYTHON_UNKNOWN_VALUE_BYTES).unwrap_or(16_384);
+        let q = format!(
+            "SELECT CAST(id AS TEXT), LENGTH(CAST(\"{col}\" AS BLOB)), \
+                    CASE WHEN LENGTH(CAST(\"{col}\" AS BLOB)) <= ?1 THEN CAST(\"{col}\" AS TEXT) ELSE NULL END \
+             FROM {table} WHERE \"{col}\" IS NOT NULL ORDER BY id LIMIT ?2"
+        );
+        let mut val_stmt = conn.prepare(&q)?;
+        let rows = val_stmt.query_map(params![max_val_bytes_i64, query_limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for r in rows {
+            let (row_id, byte_len_i64, maybe_val) = r?;
+            if unknown_column_values.len() >= MAX_PYTHON_ARCHIVED_EXTRAS {
+                return Err(StoreError::InvalidSchema(format!(
+                    "Python table `{table}` unknown column `{col}` exceeds bounded archive row cap ({MAX_PYTHON_ARCHIVED_EXTRAS})"
+                )));
             }
+            let byte_len = usize::try_from(byte_len_i64).unwrap_or(usize::MAX);
+            if byte_len > MAX_PYTHON_UNKNOWN_VALUE_BYTES {
+                return Err(StoreError::InvalidSchema(format!(
+                    "Python table `{table}` unknown column `{col}` value exceeds maximum bounded size ({MAX_PYTHON_UNKNOWN_VALUE_BYTES} bytes)"
+                )));
+            }
+            let value = maybe_val.unwrap_or_default();
+            if value.len() > MAX_PYTHON_UNKNOWN_VALUE_BYTES
+                || total_bytes.saturating_add(value.len()) > MAX_PYTHON_UNKNOWN_TOTAL_BYTES
+            {
+                return Err(StoreError::InvalidSchema(format!(
+                    "Python table `{table}` unknown column `{col}` exceeds total archived byte budget ({MAX_PYTHON_UNKNOWN_TOTAL_BYTES} bytes)"
+                )));
+            }
+            *total_bytes = total_bytes.saturating_add(value.len());
+            unknown_column_values.push(PythonUnknownColumnValue {
+                table: table.to_owned(),
+                column: col.clone(),
+                row_id,
+                value,
+            });
         }
     }
     Ok(())
