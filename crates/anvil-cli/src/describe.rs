@@ -34,6 +34,8 @@ struct FlagSpec {
     global: bool,
     required: bool,
     positional: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    possible_values: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     help: Option<String>,
 }
@@ -185,6 +187,15 @@ fn extract_flags(cmd: &Command, only_global: bool) -> Vec<FlagSpec> {
             global: arg.is_global_set(),
             required: arg.is_required_set(),
             positional: arg.is_positional(),
+            possible_values: if arg.get_action().takes_values() {
+                arg.get_possible_values()
+                    .iter()
+                    .filter(|value| !value.is_hide_set())
+                    .map(|value| value.get_name().to_owned())
+                    .collect()
+            } else {
+                Vec::new()
+            },
             help: arg.get_help().map(ToString::to_string),
         });
     }
