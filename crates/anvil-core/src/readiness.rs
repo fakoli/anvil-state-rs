@@ -4,10 +4,54 @@
 //! and source-anchored — they never mutate state or block lifecycle gates.
 
 use std::collections::BTreeSet;
+use std::fmt;
+use std::str::FromStr;
 
+use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
-use crate::prd_parser::ParsedPrd;
+use crate::prd_parser::{ParsedPrd, RichSectionKind};
+
+/// Advisory checks are selected explicitly, never inferred from the PRD ID.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReadinessProfile {
+    /// Preserve the original checks on lean fields only.
+    Lean,
+    /// Use supporting evidence from the optional sections when present.
+    #[default]
+    Standard,
+    /// Also ask for measurable targets, controls and release guidance.
+    Rich,
+}
+
+/// A profile flag must name one of the documented profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("expected a readiness profile of lean, standard or rich")]
+pub struct ReadinessProfileError;
+
+impl FromStr for ReadinessProfile {
+    type Err = ReadinessProfileError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "lean" => Ok(Self::Lean),
+            "standard" => Ok(Self::Standard),
+            "rich" => Ok(Self::Rich),
+            _ => Err(ReadinessProfileError),
+        }
+    }
+}
+
+impl fmt::Display for ReadinessProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Lean => "lean",
+            Self::Standard => "standard",
+            Self::Rich => "rich",
+        })
+    }
+}
 
 /// Severity of an advisory behavioural readiness finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -44,6 +88,12 @@ pub struct ReadinessFinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadinessReport {
+    /// Selected checks. Historical reports had no profile field.
+    #[serde(default)]
+    pub profile: ReadinessProfile,
+    /// Recognized rich headings, in document order, whether completed or not.
+    #[serde(default)]
+    pub rich_sections_present: Vec<RichSectionKind>,
     /// Findings in deterministic rule order.
     pub findings: Vec<ReadinessFinding>,
     /// Count of `Warning` findings.
@@ -217,9 +267,24 @@ const BOUNDARY_WORDS: &[&str] = &[
 /// Run pure, deterministic, read-only advisory behavioural readiness checks on a parsed PRD.
 #[must_use]
 pub fn assess_behavioral_readiness(prd: &ParsedPrd) -> ReadinessReport {
-    let mut findings = Vec::new();
+    assess_behavioral_readiness_with_profile(prd, ReadinessProfile::default())
+}
 
-    if !contains_any_word(&prd.summary, ACTOR_WORDS) {
+/// Assess a PRD without accessing state, changing the source or enforcing a gate.
+#[must_use]
+pub fn assess_behavioral_readiness_with_profile(
+    prd: &ParsedPrd,
+    profile: ReadinessProfile,
+) -> ReadinessReport {
+    let mut findings = Vec::new();
+    let rich_sections_present: Vec<_> = prd.rich_context.sections.iter().map(|s| s.kind).collect();
+    let has_edge_cases = profile != ReadinessProfile::Lean
+        && !decision_text(prd, RichSectionKind::EdgeCases).is_empty();
+
+    if !contains_any_word(&prd.summary, ACTOR_WORDS)
+        && (profile == ReadinessProfile::Lean
+            || decision_text(prd, RichSectionKind::TargetUsers).is_empty())
+    {
         findings.push(ReadinessFinding {
             id: "BR-001".to_owned(),
             category: "user_context".to_owned(),
@@ -318,7 +383,7 @@ pub fn assess_behavioral_readiness(prd: &ParsedPrd) -> ReadinessReport {
         }
     }
 
-    if !prd.acceptance_criteria.is_empty() {
+    if !has_edge_cases && !prd.acceptance_criteria.is_empty() {
         let joined = prd.acceptance_criteria.join(" ");
         if !contains_any_word(&joined, BOUNDARY_WORDS) {
             findings.push(ReadinessFinding {
@@ -384,6 +449,23 @@ pub fn assess_behavioral_readiness(prd: &ParsedPrd) -> ReadinessReport {
         }
     }
 
+    if profile != ReadinessProfile::Lean {
+        let constraints = decision_text(prd, RichSectionKind::Architecture);
+        if rich_sections_present.contains(&RichSectionKind::Architecture) && constraints.is_empty()
+        {
+            findings.push(advisory(
+                "BR-CONSTRAINTS",
+                "constraint_hygiene",
+                "## Architecture & Technical Constraints",
+                "The constraints section has no concrete guidance.",
+                "What must the implementation preserve or prohibit?",
+            ));
+        }
+        if profile == ReadinessProfile::Rich {
+            assess_rich_sections(prd, &constraints, has_edge_cases, &mut findings);
+        }
+    }
+
     let warning_count = findings
         .iter()
         .filter(|f| f.severity == ReadinessSeverity::Warning)
@@ -394,6 +476,8 @@ pub fn assess_behavioral_readiness(prd: &ParsedPrd) -> ReadinessReport {
         .count();
 
     ReadinessReport {
+        profile,
+        rich_sections_present,
         findings,
         warning_count,
         info_count,
@@ -414,4 +498,242 @@ fn contains_any_word(text: &str, words: &[&str]) -> bool {
         }
     }
     false
+}
+
+fn advisory(
+    id: &str,
+    category: &str,
+    location: &str,
+    message: &str,
+    challenge: &str,
+) -> ReadinessFinding {
+    ReadinessFinding {
+        id: id.to_owned(),
+        category: category.to_owned(),
+        severity: ReadinessSeverity::Warning,
+        location: location.to_owned(),
+        line: None,
+        message: message.to_owned(),
+        challenge_question: challenge.to_owned(),
+    }
+}
+
+fn assess_rich_sections(
+    prd: &ParsedPrd,
+    constraints: &str,
+    has_edge_cases: bool,
+    findings: &mut Vec<ReadinessFinding>,
+) {
+    let metrics = decision_text(prd, RichSectionKind::SuccessMetrics);
+    // A percentile name such as p95 is not by itself a target.
+    if !metrics
+        .lines()
+        .map(|line| label_value(line).unwrap_or(line))
+        .flat_map(|value| value.split(|c: char| !(c.is_alphanumeric() || c == '.')))
+        .any(|word| word == "zero" || word.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        findings.push(advisory(
+            "BR-RICH-KPI",
+            "measurable_outcome",
+            "## Success Metrics & KPIs",
+            "No measurable success target is stated.",
+            "Which metric, target value and measurement window establish success?",
+        ));
+    }
+
+    let security = [
+        "security",
+        "access",
+        "authentication",
+        "authorization",
+        "permissions",
+        "privacy",
+        "encrypt",
+        "encryption",
+    ];
+    let migration = [
+        "migration",
+        "migrations",
+        "migrate",
+        "upgrade",
+        "backfill",
+        "compatibility",
+        "legacy",
+    ];
+    if !contains_any_word(constraints, &security) || !contains_any_word(constraints, &migration) {
+        findings.push(advisory(
+            "BR-RICH-CONSTRAINTS",
+            "technical_constraints",
+            "## Architecture & Technical Constraints",
+            "Security or migration guidance is missing.",
+            "What access rules apply and how will existing data be preserved during upgrade?",
+        ));
+    }
+
+    if !has_edge_cases {
+        findings.push(advisory(
+            "BR-RICH-EDGE",
+            "boundary_coverage",
+            "## Edge Cases & Failure Modes",
+            "No edge case or failure response is documented.",
+            "How should the product respond to invalid input or a dependency failure?",
+        ));
+    }
+
+    let rollout = decision_text(prd, RichSectionKind::Rollout);
+    let deployment = [
+        "rollout",
+        "roll-out",
+        "deploy",
+        "deployment",
+        "canary",
+        "pilot",
+        "enable",
+    ];
+    let recovery = ["rollback", "roll-back", "revert", "restore", "disable"];
+    if !(contains_any_word(&rollout, &deployment) || rollout.contains("roll out"))
+        || !(contains_any_word(&rollout, &recovery) || rollout.contains("roll back"))
+    {
+        findings.push(advisory(
+            "BR-RICH-ROLLOUT",
+            "rollout_and_rollback",
+            "## Rollout, Observability & Rollback",
+            "Rollout or rollback guidance is missing.",
+            "How will this ship, what will you monitor and how will you revert it?",
+        ));
+    }
+}
+
+/// Collect authored prose without counting example code, link URLs, markup
+/// or targeting metadata (such as R001) as evidence of a product decision.
+fn decision_text(prd: &ParsedPrd, kind: RichSectionKind) -> String {
+    let mut decisions = String::new();
+    let Some(section) = prd
+        .rich_context
+        .sections
+        .iter()
+        .find(|section| section.kind == kind)
+    else {
+        return decisions;
+    };
+    for block in &section.blocks {
+        let mut body = String::new();
+        let mut skip_text = false;
+        let mut has_heading = false;
+        // A definition outside this block is invisible to the local Markdown
+        // parser. Resolve only labels that the full document recognized.
+        let external_label = |link: pulldown_cmark::BrokenLink<'_>| {
+            prd.rich_reference_labels
+                .contains(link.reference.as_ref())
+                .then(|| ("".into(), "".into()))
+        };
+        for event in Parser::new_with_broken_link_callback(
+            &block.markdown,
+            pulldown_cmark::Options::empty(),
+            Some(external_label),
+        ) {
+            match event {
+                Event::Start(Tag::Heading { .. }) if body.is_empty() => has_heading = true,
+                Event::Start(
+                    Tag::CodeBlock(_)
+                    | Tag::Link {
+                        link_type: LinkType::Autolink | LinkType::Email,
+                        ..
+                    },
+                ) => skip_text = true,
+                Event::End(TagEnd::CodeBlock | TagEnd::Link) => skip_text = false,
+                Event::Text(text) if !skip_text => body.push_str(&text),
+                // Retain inline identifiers and targets, but do not interpret
+                // code syntax (JSON arrays, generic types) as prompt delimiters.
+                Event::Code(text) if !skip_text => {
+                    body.push_str(&text.replace(['[', '<', '{', ':'], " "));
+                }
+                Event::SoftBreak | Event::HardBreak => body.push('\n'),
+                Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::Heading(_)) => {
+                    body.push_str("\n\n");
+                }
+                _ => {}
+            }
+        }
+        body.make_ascii_lowercase();
+        let mut paragraphs = body.split("\n\n");
+        let heading = if has_heading { paragraphs.next() } else { None };
+        let start = decisions.len();
+        for paragraph in paragraphs {
+            // A label starts a new answer even without a blank line. Ordinary
+            // line wrapping stays with its prompt (including "TODO:").
+            let mut answer = String::new();
+            for line in paragraph.lines().map(str::trim) {
+                if is_scope_metadata(line) {
+                    continue;
+                }
+                if UNFINISHED.contains(&line.trim_end_matches(':')) {
+                    // A standalone marker introduces all following lines in
+                    // this paragraph, even if several have their own labels.
+                    append_decision(&mut decisions, &answer);
+                    answer.clear();
+                    break;
+                }
+                if label_value(line).is_some() {
+                    append_decision(&mut decisions, &answer);
+                    answer.clear();
+                }
+                if !answer.is_empty() {
+                    answer.push(' ');
+                }
+                answer.push_str(line);
+            }
+            append_decision(&mut decisions, &answer);
+        }
+        // H3s such as "Migration" can label a decision, but never supply one.
+        if let Some(title) = heading
+            && decisions.len() > start
+            && matches!(
+                kind,
+                RichSectionKind::Architecture | RichSectionKind::Rollout
+            )
+        {
+            decisions.push_str(title);
+            decisions.push('\n');
+        }
+    }
+    decisions
+}
+
+fn is_scope_metadata(text: &str) -> bool {
+    let Some((label, _)) = text.split_once(':') else {
+        return false;
+    };
+    let label = label.trim_matches('*');
+    label.eq_ignore_ascii_case("required") || label.eq_ignore_ascii_case("requirements")
+}
+
+fn label_value(line: &str) -> Option<&str> {
+    let (label, value) = line.split_once(':')?;
+    (!label.is_empty()
+        && label
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '&')))
+    .then(|| value.trim())
+}
+
+const UNFINISHED: &[&str] = &["todo", "tbd", "tbc", "fixme", "placeholder"];
+
+fn append_decision(decisions: &mut String, line: &str) {
+    let value = label_value(line).unwrap_or(line);
+    let prompt = ["describe ", "specify ", "enter ", "define ", "fill in "];
+    if !value.chars().any(char::is_alphanumeric)
+        || value.ends_with(['?', ':'])
+        || contains_any_word(line, UNFINISHED)
+        || prompt.iter().any(|prefix| value.starts_with(prefix))
+        || value.contains("{{")
+        || value
+            .split(['[', '<'])
+            .skip(1)
+            .any(|rest| rest.starts_with(char::is_alphabetic))
+    {
+        return;
+    }
+    decisions.push_str(line);
+    decisions.push('\n');
 }

@@ -1382,3 +1382,487 @@ proptest! {
         }
     }
 }
+
+const READINESS_PRD: &str = "# Project: Saved drafts
+
+## Summary
+Save drafts before publishing.
+
+## Goals
+- Save drafts.
+
+## Non-Goals
+- Sending notifications.
+
+## Requirements
+- R001: Editors save a draft.
+
+## Acceptance Criteria
+- The draft is visible after a save.
+
+## Risks
+- Long drafts may take more time to save.
+";
+
+const READINESS_CONTEXT: &str = "
+## Target Users & User Journeys
+- Editors revise a draft before publishing it.
+
+## Edge Cases & Failure Modes
+- When offline, keep the unsaved draft until connectivity returns.
+";
+
+#[test]
+fn default_readiness_considers_journeys_and_failure_modes_without_repeating_them() {
+    use anvil_core::{assess_behavioral_readiness, parse_prd};
+
+    let without_context = assess_behavioral_readiness(&parse_prd(READINESS_PRD).unwrap());
+    let ids: Vec<_> = without_context
+        .findings
+        .iter()
+        .map(|finding| finding.id.as_str())
+        .collect();
+    assert_eq!(ids, ["BR-001", "BR-AC-BOUNDARY"]);
+
+    let parsed = parse_prd(&format!("{READINESS_PRD}{READINESS_CONTEXT}")).unwrap();
+    let report = assess_behavioral_readiness(&parsed);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn readiness_profiles_are_explicit_and_lean_keeps_the_original_rules() {
+    use anvil_core::{
+        ReadinessProfile, ReadinessProfileError, ReadinessReport, RichSectionKind,
+        assess_behavioral_readiness, assess_behavioral_readiness_with_profile, parse_prd,
+    };
+
+    for profile in [
+        ReadinessProfile::Lean,
+        ReadinessProfile::Standard,
+        ReadinessProfile::Rich,
+    ] {
+        assert_eq!(profile.to_string().parse(), Ok(profile));
+        assert_eq!(serde_json::to_value(profile).unwrap(), profile.to_string());
+    }
+    assert_eq!(
+        "release".parse::<ReadinessProfile>(),
+        Err(ReadinessProfileError)
+    );
+    assert_eq!(ReadinessProfile::default(), ReadinessProfile::Standard);
+
+    let source = format!("{READINESS_PRD}{READINESS_CONTEXT}");
+    let parsed = parse_prd(&source).unwrap();
+    let standard = assess_behavioral_readiness(&parsed);
+    assert_eq!(
+        standard,
+        assess_behavioral_readiness_with_profile(&parsed, ReadinessProfile::Standard)
+    );
+    assert_eq!(standard.profile, ReadinessProfile::Standard);
+    assert_eq!(
+        standard.rich_sections_present,
+        [RichSectionKind::TargetUsers, RichSectionKind::EdgeCases]
+    );
+    let versioned = parse_prd(&source.replace("Saved drafts", "v0.4 Saved drafts")).unwrap();
+    assert_eq!(standard, assess_behavioral_readiness(&versioned));
+
+    let lean = assess_behavioral_readiness_with_profile(&parsed, ReadinessProfile::Lean);
+    assert_eq!(
+        lean.findings,
+        assess_behavioral_readiness(&parse_prd(READINESS_PRD).unwrap()).findings
+    );
+    let minimal = parse_prd("# Project: Save\n## Summary\nEditors save.\n## Goals\n- Save.\n## Requirements\n- R001: Editors save.\n").unwrap();
+    let mut legacy = serde_json::to_value(assess_behavioral_readiness_with_profile(
+        &minimal,
+        ReadinessProfile::Lean,
+    ))
+    .unwrap();
+    assert_eq!(legacy["profile"], "lean");
+    assert_eq!(legacy["rich_sections_present"], serde_json::json!([]));
+    legacy.as_object_mut().unwrap().remove("profile");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("rich_sections_present");
+    assert_eq!(
+        serde_json::from_value::<ReadinessReport>(legacy).unwrap(),
+        assess_behavioral_readiness(&minimal)
+    );
+}
+
+#[test]
+fn rich_advisories_require_product_decisions_instead_of_template_or_metadata_tokens() {
+    use anvil_core::{ReadinessProfile, assess_behavioral_readiness_with_profile, parse_prd};
+
+    let template = r#"
+## Target Users & Journeys
+TODO: Which operators need this?
+
+## Success Metrics & KPIs
+### p95
+**Requirements:** R001
+**Required:** true
+- [Specify the target, e.g. 99%]
+- TODO: p95 under 2 seconds
+<!-- target 90% -->
+```json
+{"value": "30%"}
+```
+
+## Architecture & Technical Constraints
+- Security: TBD
+- Migration: TODO
+
+## Edge Cases & Failure Modes
+Describe how to handle errors.
+
+## Rollout, Observability & Rollback
+- Rollout: [fill in]
+- Rollback: <describe when to revert>
+"#;
+    for body in ["", template] {
+        let parsed = parse_prd(&format!("{READINESS_PRD}{body}")).unwrap();
+        let report = assess_behavioral_readiness_with_profile(&parsed, ReadinessProfile::Rich);
+        let ids: Vec<_> = report
+            .findings
+            .iter()
+            .map(|finding| finding.id.as_str())
+            .collect();
+        for expected in [
+            "BR-001",
+            "BR-AC-BOUNDARY",
+            "BR-RICH-KPI",
+            "BR-RICH-CONSTRAINTS",
+            "BR-RICH-EDGE",
+            "BR-RICH-ROLLOUT",
+        ] {
+            assert!(ids.contains(&expected), "{expected} missing from {ids:?}");
+        }
+        assert!(report.advisory_only);
+        assert_eq!(
+            report.warning_count + report.info_count,
+            report.findings.len()
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| !finding.location.is_empty()
+                    && !finding.message.is_empty()
+                    && !finding.challenge_question.is_empty())
+        );
+    }
+    let draft = parse_prd(&format!("{READINESS_PRD}{template}")).unwrap();
+    let standard = anvil_core::assess_behavioral_readiness(&draft);
+    assert!(
+        standard
+            .findings
+            .iter()
+            .any(|finding| finding.id == "BR-CONSTRAINTS")
+    );
+    assert!(
+        standard
+            .findings
+            .iter()
+            .all(|finding| !finding.id.starts_with("BR-RICH-"))
+    );
+}
+
+#[test]
+fn rich_readiness_checks_targets_constraints_and_both_sides_of_a_rollout() {
+    use anvil_core::{ReadinessProfile, assess_behavioral_readiness_with_profile, parse_prd};
+
+    let source = format!(
+        "{READINESS_PRD}{READINESS_CONTEXT}
+## Success Metrics & KPIs
+- Draft saves complete in under 500 ms at p95.
+
+## Architecture, Security & Migration Constraints
+- Security: enforce owner-only access.
+- Migration: preserve existing drafts during the upgrade.
+
+## Rollout, Observability & Rollback
+- Rollout: enable for the beta cohort and monitor save errors.
+- Rollback: restore the previous reader if drafts disappear.
+"
+    );
+    let assess = |source: &str| {
+        assess_behavioral_readiness_with_profile(
+            &parse_prd(source).unwrap(),
+            ReadinessProfile::Rich,
+        )
+    };
+    let complete = assess(&source);
+    assert!(complete.findings.is_empty(), "{:?}", complete.findings);
+    assert_eq!(complete, assess(&source));
+
+    for (remove, expected) in [
+        ("500 ms", "BR-RICH-KPI"),
+        (
+            "Security: enforce owner-only access.",
+            "BR-RICH-CONSTRAINTS",
+        ),
+        (
+            "Migration: preserve existing drafts during the upgrade.",
+            "BR-RICH-CONSTRAINTS",
+        ),
+        (
+            "Rollout: enable for the beta cohort and monitor save errors.",
+            "BR-RICH-ROLLOUT",
+        ),
+        (
+            "Rollback: restore the previous reader if drafts disappear.",
+            "BR-RICH-ROLLOUT",
+        ),
+    ] {
+        let report = assess(&source.replace(remove, "TODO"));
+        assert!(
+            report.findings.iter().any(|finding| finding.id == expected),
+            "{remove}"
+        );
+    }
+}
+
+#[test]
+fn rich_readiness_uses_subsection_labels_only_with_completed_content() {
+    use anvil_core::{ReadinessProfile, assess_behavioral_readiness_with_profile, parse_prd};
+
+    let completed = format!(
+        "{READINESS_PRD}{READINESS_CONTEXT}
+## Success Metrics & KPIs
+### Completion rate
+99%
+
+## Architecture & Technical Constraints
+### Security
+Require a signed request.
+### Migration
+Backfill in batches.
+
+## Rollout, Observability & Rollback
+### Rollout
+Start with two teams.
+### Rollback
+Return to the old writer if failures increase.
+"
+    );
+    let assess = |body: &str| {
+        assess_behavioral_readiness_with_profile(&parse_prd(body).unwrap(), ReadinessProfile::Rich)
+    };
+    assert!(assess(&completed).findings.is_empty());
+    let incomplete = completed
+        .replace("99%", "Measure p95 latency in v0.4.")
+        .replace("Backfill in batches.", "Migration: [describe constraints]")
+        .replace(
+            "Return to the old writer if failures increase.",
+            "Rollback: [add plan]",
+        );
+    let report = assess(&incomplete);
+    let ids: Vec<_> = report
+        .findings
+        .iter()
+        .map(|finding| finding.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["BR-RICH-KPI", "BR-RICH-CONSTRAINTS", "BR-RICH-ROLLOUT"]
+    );
+}
+
+#[test]
+fn readiness_uses_markdown_paragraphs_but_keeps_h3_metadata_separate() {
+    use anvil_core::{ReadinessProfile, assess_behavioral_readiness_with_profile, parse_prd};
+
+    let assess = |context: &str| {
+        let parsed = parse_prd(&format!("{READINESS_PRD}{context}")).unwrap();
+        assess_behavioral_readiness_with_profile(&parsed, ReadinessProfile::Rich)
+    };
+    let wrapped = "
+## Success Metrics & KPIs
+- TODO: specify a target of
+  99%
+
+## Architecture & Technical Constraints
+### Storage
+**Requirements:** R001
+**Required:** true
+Security:
+Restrict writes to the owner.
+
+Migration:
+Copy old drafts on first read.
+
+## Edge Cases & Failure Modes
+TODO:
+Report the missing draft.
+";
+    let joined = wrapped
+        .replace("of\n  99%", "of 99%")
+        .replace("Security:\n", "Security: ")
+        .replace("Migration:\n", "Migration: ")
+        .replace("TODO:\n", "TODO: ");
+    let report = assess(wrapped);
+    assert_eq!(report, assess(&joined));
+    let ids: Vec<_> = report
+        .findings
+        .iter()
+        .map(|finding| finding.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "BR-001",
+            "BR-AC-BOUNDARY",
+            "BR-RICH-KPI",
+            "BR-RICH-EDGE",
+            "BR-RICH-ROLLOUT"
+        ]
+    );
+}
+
+#[test]
+fn separate_labels_in_one_paragraph_cannot_hide_unfinished_decisions() {
+    use anvil_core::{ReadinessProfile, assess_behavioral_readiness_with_profile, parse_prd};
+
+    for separator in ["\n", "  \n"] {
+        let source = format!(
+            "{READINESS_PRD}
+## Success Metrics & KPIs
+Metric: draft completion.{separator}Target: [Specify 99% or other target]
+## Architecture & Technical Constraints
+Security: restrict writes to owners.{separator}Migration: [describe the plan]
+## Rollout, Observability & Rollback
+Rollout: enable a pilot.{separator}Rollback: [add plan]
+"
+        );
+        let report = assess_behavioral_readiness_with_profile(
+            &parse_prd(&source).unwrap(),
+            ReadinessProfile::Rich,
+        );
+        for id in ["BR-RICH-KPI", "BR-RICH-CONSTRAINTS", "BR-RICH-ROLLOUT"] {
+            assert!(
+                report.findings.iter().any(|finding| finding.id == id),
+                "missing {id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rich_evidence_distinguishes_filled_labels_from_prompts_and_links() {
+    use anvil_core::{ReadinessProfile, assess_behavioral_readiness_with_profile, parse_prd};
+    let assess = |context: &str| {
+        let parsed = parse_prd(&format!("{READINESS_PRD}{context}")).unwrap();
+        assess_behavioral_readiness_with_profile(&parsed, ReadinessProfile::Rich)
+            .findings
+            .into_iter()
+            .map(|finding| finding.id)
+            .collect::<Vec<_>>()
+    };
+    let empty = assess("");
+    for context in [
+        "
+## Success Metrics & KPIs
+TODO:
+Metric: completion
+Target: 99%
+",
+        "
+## Success Metrics & KPIs
+KPI 1: Improve save performance.
+## Architecture & Technical Constraints
+Security:
+Migration: backfill drafts.
+## Rollout, Observability & Rollback
+Rollout:
+Rollback: restore the old reader.
+",
+        "
+## Target Users & Journeys
+The [role] should [describe journey].
+## Success Metrics & KPIs
+Target: <fill in 99%>.
+## Architecture & Technical Constraints
+Security: {{policy}}
+Migration: {{plan}}
+## Edge Cases & Failure Modes
+If [condition], [response].
+",
+        "
+## Target Users & Journeys
+<https://example.test/users>
+## Success Metrics & KPIs
+<https://example.test/reports/2026>
+## Architecture & Technical Constraints
+<https://example.test/security/migration>
+## Edge Cases & Failure Modes
+<https://example.test/errors>
+## Rollout, Observability & Rollback
+<https://example.test/rollout/rollback>
+",
+    ] {
+        let actual = assess(context);
+        for id in &empty {
+            assert!(actual.contains(id), "missing {id} for {context}");
+        }
+    }
+    assert!(
+        !assess(
+            r#"
+## Architecture & Technical Constraints
+Security: require signed tokens with `{"roles": ["editor"]}`.
+Migration: backfill drafts.
+"#
+        )
+        .iter()
+        .any(|id| id == "BR-RICH-CONSTRAINTS")
+    );
+}
+
+#[test]
+fn cross_block_reference_labels_and_inline_code_are_not_unfinished_prompts() {
+    use anvil_core::{ReadinessProfile, assess_behavioral_readiness_with_profile, parse_prd};
+    let source = format!(
+        r#"{READINESS_PRD}
+## Target Users & Journeys
+Editors follow [the guide][help].
+## Edge Cases & Failure Modes
+On error show [the guide][help].
+## Architecture & Technical Constraints
+Security: enforce `{{"flags": [true]}}`.
+Migration: backfill drafts.
+### References
+[help]: docs/help.md
+"#
+    );
+    for reference_heading in ["### References", "## References"] {
+        let source = source.replace("### References", reference_heading);
+        for link in ["[the guide][help]", "[help][]", "[help]"] {
+            let document = source.replace("[the guide][help]", link);
+            let assess = |input: &str| {
+                assess_behavioral_readiness_with_profile(
+                    &parse_prd(input).unwrap(),
+                    ReadinessProfile::Rich,
+                )
+                .findings
+                .into_iter()
+                .map(|finding| finding.id)
+                .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                assess(&document),
+                ["BR-RICH-KPI", "BR-RICH-ROLLOUT"],
+                "{link}"
+            );
+            let mixed = document.replace("Editors", "[role]\n\nEditors");
+            assert_eq!(assess(&mixed), assess(&document));
+            let parsed = parse_prd(&mixed).unwrap();
+            let restored = serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
+            assert_eq!(parsed, restored);
+            assert!(
+                assess(&document.replace("Editors", "[role]"))
+                    .iter()
+                    .any(|id| id == "BR-001")
+            );
+        }
+    }
+}
