@@ -3,12 +3,17 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::fmt;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anvil_core::Timestamp;
+use anvil_core::{Timestamp, sha256_hex};
 use anvil_protocol::v2::{
     API_V2_VERSION, BundleCreatePreviewRequestV2, ExecutionOperation, ExecutionOptions,
     HarnessBillingModeV2, HarnessCapabilityV2, HarnessIdV2, HarnessesResponseV2, HostLogEntryV2,
@@ -17,14 +22,22 @@ use anvil_protocol::v2::{
 };
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, Method, Request, header};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use tokio::sync::Semaphore;
 
 use crate::error::{ApiError, ServerError, apply_security_headers, sanitize_message};
 use crate::execution::LocalHarnessCli;
-use crate::settings::StoredGlobalSettings;
+use crate::settings::{StoredGlobalSettings, ensure_no_symlink_target};
+
+/// Default environment variable consulted when `--auth-mode api-key` is used without `--api-key-file` or `--api-key-env`.
+pub const DEFAULT_API_KEY_ENV: &str = "ANVIL_WEB_API_KEY";
+/// Minimum permitted bearer API key length in visible ASCII bytes.
+pub const MIN_API_KEY_LEN: usize = 16;
+/// Maximum permitted bearer API key length in visible ASCII bytes.
+pub const MAX_API_KEY_LEN: usize = 512;
+const MAX_API_KEY_FILE_BYTES: usize = 4096;
 
 const MAX_HOST_LOGS: usize = 256;
 const MAX_SCORE_JOBS_PER_REPO: usize = 128;
@@ -97,12 +110,179 @@ impl WebAuthMode {
 
     /// Whether runtime request verification for this mode is implemented in the current build.
     ///
-    /// In `T002`, `ApiKey` and `Tailscale` fail closed at startup until `T009` and `T010` wire
-    /// full request verification.
+    /// `ApiKey` is enforced in `T009`; `Tailscale` fails closed until `T010` lands trusted ingress verification.
     #[must_use]
     pub const fn is_implemented(self) -> bool {
-        matches!(self, Self::None)
+        matches!(self, Self::None | Self::ApiKey)
     }
+}
+
+/// Validated bearer API key secret with redacted [`fmt::Debug`] and zero-on-drop buffer cleanup.
+#[derive(Clone)]
+pub struct ApiKeySecret(Vec<u8>);
+
+impl ApiKeySecret {
+    /// Validate and wrap a bearer API key (`16..=512` visible non-whitespace ASCII bytes).
+    ///
+    /// Never echoes the attempted secret in any error message.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, ServerError> {
+        let s = raw.as_ref();
+        if s.len() < MIN_API_KEY_LEN || s.len() > MAX_API_KEY_LEN {
+            return Err(ServerError::InvalidConfig(format!(
+                "API key must be between {MIN_API_KEY_LEN} and {MAX_API_KEY_LEN} visible ASCII characters"
+            )));
+        }
+        if !s.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(ServerError::InvalidConfig(
+                "API key must contain only visible non-whitespace ASCII characters".to_owned(),
+            ));
+        }
+        Ok(Self(s.as_bytes().to_vec()))
+    }
+
+    /// Compute the fixed-size 64-byte ASCII hex SHA-256 digest for constant-time comparison.
+    #[must_use]
+    pub fn sha256_hex_bytes(&self) -> [u8; 64] {
+        let hex_str = sha256_hex(&self.0);
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&hex_str.as_bytes()[..64]);
+        out
+    }
+}
+
+impl Drop for ApiKeySecret {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+impl fmt::Debug for ApiKeySecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ApiKeySecret([REDACTED])")
+    }
+}
+
+/// Validate an API key environment variable name (`^[A-Z_][A-Z0-9_]{0,127}$`).
+pub fn validate_api_key_env_name(name: &str) -> Result<&str, ServerError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || is_bidi_control(c))
+    {
+        return Err(ServerError::InvalidConfig(
+            "api_key_env variable name is empty, too long, or contains invalid characters"
+                .to_owned(),
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    let valid_first = bytes[0].is_ascii_uppercase() || bytes[0] == b'_';
+    let valid_rest = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
+    if !valid_first || !valid_rest {
+        return Err(ServerError::InvalidConfig(
+            "api_key_env must match ^[A-Z_][A-Z0-9_]*$".to_owned(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Load a bearer API key from a protected owner-private file (`O_NOFOLLOW`, `0600`/`0400` on Unix).
+///
+/// Rejects symlinks, symlinked ancestors, non-regular files, group/world-accessible permissions,
+/// oversized files, invalid UTF-8, or malformed keys without ever leaking file contents.
+pub fn load_api_key_from_file(path: &Path) -> Result<ApiKeySecret, ServerError> {
+    ensure_no_symlink_target(path).map_err(|e| ServerError::InvalidConfig(e.message))?;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+
+    let mut file = opts.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return ServerError::InvalidConfig(
+                "refusing to read symlinked api_key_file".to_owned(),
+            );
+        }
+        if err.kind() == ErrorKind::NotFound {
+            return ServerError::InvalidConfig("configured api_key_file does not exist".to_owned());
+        }
+        ServerError::InvalidConfig(format!(
+            "failed to open configured api_key_file: {}",
+            err.kind()
+        ))
+    })?;
+
+    let meta = file.metadata().map_err(|err| {
+        ServerError::InvalidConfig(format!("failed to stat api_key_file: {}", err.kind()))
+    })?;
+    if !meta.is_file() {
+        return Err(ServerError::InvalidConfig(
+            "api_key_file must be a regular file".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(ServerError::InvalidConfig(format!(
+                "api_key_file must have owner-private permissions (mode 0600 or 0400; found {mode:04o})"
+            )));
+        }
+    }
+    if meta.len() > MAX_API_KEY_FILE_BYTES as u64 {
+        return Err(ServerError::InvalidConfig(format!(
+            "api_key_file exceeds maximum allowed size of {MAX_API_KEY_FILE_BYTES} bytes"
+        )));
+    }
+
+    let mut buf = Vec::with_capacity(
+        usize::try_from(meta.len())
+            .unwrap_or(0)
+            .min(MAX_API_KEY_FILE_BYTES),
+    );
+    Read::by_ref(&mut file)
+        .take((MAX_API_KEY_FILE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            ServerError::InvalidConfig(format!("failed to read api_key_file: {}", err.kind()))
+        })?;
+    if buf.len() > MAX_API_KEY_FILE_BYTES {
+        buf.fill(0);
+        return Err(ServerError::InvalidConfig(format!(
+            "api_key_file exceeds maximum allowed size of {MAX_API_KEY_FILE_BYTES} bytes"
+        )));
+    }
+    let text = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(err) => {
+            let mut bytes = err.into_bytes();
+            bytes.fill(0);
+            return Err(ServerError::InvalidConfig(
+                "api_key_file is not valid UTF-8".to_owned(),
+            ));
+        }
+    };
+    let trimmed_eol = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text);
+    ApiKeySecret::new(trimmed_eol)
+}
+
+/// Load a bearer API key from a validated environment variable name (never echoing the value).
+pub fn load_api_key_from_env(var_name: &str) -> Result<ApiKeySecret, ServerError> {
+    let valid_name = validate_api_key_env_name(var_name)?;
+    let raw = std::env::var(valid_name).map_err(|_| {
+        ServerError::InvalidConfig(format!(
+            "required API key environment variable {valid_name} is not set or not valid UTF-8"
+        ))
+    })?;
+    ApiKeySecret::new(raw)
 }
 
 fn is_bidi_control(c: char) -> bool {
@@ -198,7 +378,7 @@ fn validate_authority_host_port(authority: &str) -> Result<(&str, Option<u16>), 
     Ok((host, port))
 }
 
-/// Runtime origin, Host, and CSRF enforcement state shared across middleware and handlers.
+/// Runtime origin, Host, bearer-auth, and CSRF enforcement state shared across middleware and handlers.
 #[derive(Debug)]
 pub struct SecurityPolicy {
     bound_port: Arc<AtomicU16>,
@@ -206,6 +386,7 @@ pub struct SecurityPolicy {
     allowed_https_origins: Vec<(String, String)>,
     allow_writes: bool,
     csrf_token: Option<String>,
+    api_key_sha256: Option<[u8; 64]>,
 }
 
 impl SecurityPolicy {
@@ -215,7 +396,7 @@ impl SecurityPolicy {
         raw_https_origins: &[String],
         allow_writes: bool,
     ) -> Result<Self, ServerError> {
-        Self::with_public_port(initial_port, None, raw_https_origins, allow_writes)
+        Self::with_options(initial_port, None, raw_https_origins, allow_writes, None)
     }
 
     /// Construct and validate a [`SecurityPolicy`] with an optional explicit container
@@ -225,6 +406,26 @@ impl SecurityPolicy {
         public_port: Option<u16>,
         raw_https_origins: &[String],
         allow_writes: bool,
+    ) -> Result<Self, ServerError> {
+        Self::with_options(
+            initial_port,
+            public_port,
+            raw_https_origins,
+            allow_writes,
+            None,
+        )
+    }
+
+    /// Construct and validate a [`SecurityPolicy`] with optional `public_port` and bearer API key.
+    ///
+    /// Stores only the 64-byte SHA-256 hex digest of `api_key` so plaintext bearer tokens are never
+    /// retained inside request-handling state.
+    pub fn with_options(
+        initial_port: u16,
+        public_port: Option<u16>,
+        raw_https_origins: &[String],
+        allow_writes: bool,
+        api_key: Option<&ApiKeySecret>,
     ) -> Result<Self, ServerError> {
         if public_port == Some(0) {
             return Err(ServerError::InvalidConfig(
@@ -240,13 +441,21 @@ impl SecurityPolicy {
         } else {
             None
         };
+        let api_key_sha256 = api_key.map(ApiKeySecret::sha256_hex_bytes);
         Ok(Self {
             bound_port: Arc::new(AtomicU16::new(initial_port)),
             public_port,
             allowed_https_origins: parsed_origins,
             allow_writes,
             csrf_token,
+            api_key_sha256,
         })
+    }
+
+    /// Return whether bearer API key authentication is active.
+    #[must_use]
+    pub const fn requires_api_key(&self) -> bool {
+        self.api_key_sha256.is_some()
     }
 
     /// Update the live bound port after `TcpListener::bind(...)`.
@@ -336,21 +545,33 @@ impl SecurityPolicy {
         None
     }
 
-    /// Enforce Host, Origin, Sec-Fetch-Site, write-enablement, and CSRF checks.
+    /// Enforce Host, Origin, Sec-Fetch-Site, bearer-auth, write-enablement, and CSRF checks.
     pub fn check_request(&self, method: &Method, headers: &HeaderMap) -> Result<(), ApiError> {
-        self.check_request_for_path(method, "/api/v2/", headers)
+        self.check_request_for_uri(method, "/api/v2/", None, headers)
     }
 
-    /// Enforce Host, Origin, Sec-Fetch-Site, write-enablement, and path-aware CSRF checks.
-    ///
-    /// For local `/api/v2/*` mutations, `X-Anvil-CSRF` must match this server's session token in
-    /// constant time. For gateway-proxied `/hosts/*` mutations, this server still enforces exact
-    /// local `Host`, `Origin`, `Sec-Fetch-Site`, and `allow_writes`, plus a single visible-ASCII
-    /// `X-Anvil-CSRF` header that is forwarded to the target remote host for constant-time check.
+    /// Enforce Host, Origin, Sec-Fetch-Site, bearer-auth, write-enablement, and path-aware CSRF checks.
     pub fn check_request_for_path(
         &self,
         method: &Method,
         path: &str,
+        headers: &HeaderMap,
+    ) -> Result<(), ApiError> {
+        self.check_request_for_uri(method, path, None, headers)
+    }
+
+    /// Enforce Host, Origin, Sec-Fetch-Site, bearer-auth (with query-token refusal and strict
+    /// public-route allowlist), write-enablement, and path-aware CSRF checks.
+    ///
+    /// For local `/api/v2/*` mutations, `X-Anvil-CSRF` must match this server's session token in
+    /// constant time. For gateway-proxied `/hosts/*` mutations, this server still enforces exact
+    /// local `Host`, `Origin`, `Sec-Fetch-Site`, bearer auth, and `allow_writes`, plus a single
+    /// visible-ASCII `X-Anvil-CSRF` header that is forwarded to the target remote host.
+    pub fn check_request_for_uri(
+        &self,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
         headers: &HeaderMap,
     ) -> Result<(), ApiError> {
         // 1. Single valid Host header.
@@ -412,8 +633,32 @@ impl SecurityPolicy {
             None
         };
 
-        // 4. Mutating HTTP methods require write mode, matching Origin, and CSRF header.
         let is_safe_method = *method == Method::GET || *method == Method::HEAD;
+
+        // 4. Bearer API-key authentication when enabled (`T009`):
+        //    Only static Web UI bootstrap (`GET`/`HEAD` outside `/api*` and `/hosts*`) and minimal
+        //    health (`GET`/`HEAD /api/v2/healthz`) remain public. Tokens in URL query strings are
+        //    always rejected fail-closed.
+        if let Some(expected_digest) = self.api_key_sha256.as_ref() {
+            if query.is_some_and(query_contains_forbidden_auth_param) {
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "API credentials must be provided via Authorization: Bearer header, never in URL query parameters.",
+                ));
+            }
+            let is_api_or_proxy = path == "/api"
+                || path.starts_with("/api/")
+                || path == "/hosts"
+                || path.starts_with("/hosts/");
+            let is_public_health = is_safe_method && path == "/api/v2/healthz";
+            let is_public_static = is_safe_method && !is_api_or_proxy;
+            if !(is_public_health || is_public_static) {
+                verify_bearer_authorization(headers, expected_digest)?;
+            }
+        }
+
+        // 5. Mutating HTTP methods require write mode, matching Origin, and CSRF header.
         if !is_safe_method {
             let Some(origin_auth) = parsed_origin_authority else {
                 return Err(ApiError::forbidden(
@@ -464,6 +709,64 @@ impl SecurityPolicy {
     }
 }
 
+fn query_contains_forbidden_auth_param(query: &str) -> bool {
+    query.split('&').any(|pair| {
+        let key = pair.split('=').next().unwrap_or("").trim();
+        matches!(
+            key.to_ascii_lowercase().as_str(),
+            "token" | "api_key" | "apikey" | "key" | "authorization" | "bearer" | "access_token"
+        )
+    })
+}
+
+fn verify_bearer_authorization(
+    headers: &HeaderMap,
+    expected_digest: &[u8; 64],
+) -> Result<(), ApiError> {
+    let auth_headers: Vec<_> = headers.get_all(header::AUTHORIZATION).iter().collect();
+    if auth_headers.len() != 1 {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Missing or duplicate Authorization header.",
+        ));
+    }
+    let raw = auth_headers[0].to_str().map_err(|_| {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Malformed Authorization header.",
+        )
+    })?;
+    let Some((scheme, token)) = raw.split_once(' ') else {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Authorization header must use Bearer authentication.",
+        ));
+    };
+    if !scheme.eq_ignore_ascii_case("bearer")
+        || token.len() < MIN_API_KEY_LEN
+        || token.len() > MAX_API_KEY_LEN
+        || !token.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Invalid bearer authentication token.",
+        ));
+    }
+    let provided_digest = sha256_hex(token.as_bytes());
+    if !constant_time_eq(provided_digest.as_bytes(), expected_digest) {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Invalid bearer authentication token.",
+        ));
+    }
+    Ok(())
+}
+
 /// Axum middleware enforcing [`SecurityPolicy`] pre-dispatch and stamping security headers.
 pub async fn security_middleware(
     State(policy): State<Arc<SecurityPolicy>>,
@@ -471,8 +774,19 @@ pub async fn security_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_owned();
-    if let Err(api_err) = policy.check_request_for_path(req.method(), &path, req.headers()) {
-        return api_err.into_response();
+    let query = req.uri().query().map(ToOwned::to_owned);
+    if let Err(api_err) =
+        policy.check_request_for_uri(req.method(), &path, query.as_deref(), req.headers())
+    {
+        let needs_www_auth = api_err.status == StatusCode::UNAUTHORIZED;
+        let mut resp = api_err.into_response();
+        if needs_www_auth {
+            resp.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"anvil\""),
+            );
+        }
+        return resp;
     }
     let is_api_path = path == "/api"
         || path.starts_with("/api/")

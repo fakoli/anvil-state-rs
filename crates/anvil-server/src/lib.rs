@@ -40,7 +40,10 @@ pub use proxy::{
 };
 use read_pool::ReadOnlyPool;
 use routes::{AppState, build_api_v2_router};
-pub use security::WebAuthMode;
+pub use security::{
+    ApiKeySecret, DEFAULT_API_KEY_ENV, MAX_API_KEY_LEN, MIN_API_KEY_LEN, WebAuthMode,
+    load_api_key_from_env, load_api_key_from_file, validate_api_key_env_name,
+};
 use security::{HostLogRing, PreviewStore, ScoreJobRegistry, SecurityPolicy};
 use snapshot::validate_repo_id;
 pub use sse::{
@@ -215,6 +218,8 @@ pub struct ServerConfig {
     pub browse_root: Option<PathBuf>,
     /// Explicit authentication mode for non-loopback operation (`None`, `ApiKey`, `Tailscale`).
     pub auth_mode: WebAuthMode,
+    /// Validated bearer API key secret (required when `auth_mode == WebAuthMode::ApiKey`; redacted in `Debug`).
+    pub api_key: Option<ApiKeySecret>,
     /// Local machine identity advertised in `/api/v2/catalog`, `/api/v2/hosts`, and `/api/v2/host`.
     pub machine: MachineIdentityV2,
     /// Enrolled local repositories.
@@ -270,6 +275,7 @@ impl ServerConfig {
             public_port: None,
             browse_root: None,
             auth_mode: WebAuthMode::None,
+            api_key: None,
             machine: MachineIdentityV2 {
                 id: "local-node".to_owned(),
                 label: "Local Anvil Node".to_owned(),
@@ -343,9 +349,20 @@ impl ServerConfig {
         }
         if self.auth_mode != WebAuthMode::None && !self.auth_mode.is_implemented() {
             return Err(ServerError::InvalidConfig(format!(
-                "authentication mode '{}' is not yet available in this build (runtime verification lands in T009/T010); refusing startup fail-closed",
+                "authentication mode '{}' is not yet available in this build (runtime verification lands in T010); refusing startup fail-closed",
                 self.auth_mode.as_str()
             )));
+        }
+        if self.auth_mode == WebAuthMode::ApiKey && self.api_key.is_none() {
+            return Err(ServerError::InvalidConfig(
+                "api-key authentication requires a configured bearer key (--api-key-file or environment variable)"
+                    .to_owned(),
+            ));
+        }
+        if self.auth_mode != WebAuthMode::ApiKey && self.api_key.is_some() {
+            return Err(ServerError::InvalidConfig(
+                "api_key can only be configured when auth_mode is api-key".to_owned(),
+            ));
         }
         if non_loopback_mode && self.allow_writes && self.auth_mode == WebAuthMode::None {
             return Err(ServerError::InvalidConfig(
@@ -473,11 +490,12 @@ impl AnvilServer {
     /// Validate configuration, spawn the single-writer actor, and construct an [`AnvilServer`].
     pub fn new(config: ServerConfig) -> Result<Self, ServerError> {
         config.validate()?;
-        let security = Arc::new(SecurityPolicy::with_public_port(
+        let security = Arc::new(SecurityPolicy::with_options(
             config.bind_addr.port(),
             config.public_port,
             &config.allowed_https_origins,
             config.allow_writes,
+            config.api_key.as_ref(),
         )?);
         let (frontier_tx, _) = broadcast::channel(128);
         let (shutdown_tx, _) = watch::channel(false);

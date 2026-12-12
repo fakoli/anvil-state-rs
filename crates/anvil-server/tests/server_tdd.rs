@@ -4130,3 +4130,383 @@ async fn server_tdd_v04_t002_container_bind_opt_in_public_port_host_origin_and_a
         );
     }
 }
+
+#[tokio::test]
+async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_zero_leak() {
+    use anvil_server::{
+        ApiKeySecret, ServerError, WebAuthMode, load_api_key_from_file, parse_bind_addr,
+    };
+    use std::net::Ipv4Addr;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let browse_root = tmp.path().join("workspaces");
+    std::fs::create_dir_all(&browse_root).expect("mkdir workspaces");
+    let settings_path = tmp.path().join("web-settings.yaml");
+    let bearer_key = "anvil-t009-secret-bearer-token-9f8e7d6c5b4a";
+    let key_file = tmp.path().join("api-key.secret");
+    std::fs::write(&key_file, format!("{bearer_key}\n")).expect("write key file");
+
+    // 1. Protected file loader enforces owner-private mode (Unix), rejects symlinks & short keys,
+    //    and redacts Debug output so literal tokens never leak.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+        let err_wide = load_api_key_from_file(&key_file).unwrap_err().to_string();
+        assert!(
+            !err_wide.contains(bearer_key),
+            "permission error must never echo bearer token"
+        );
+
+        let sym_key = tmp.path().join("sym-key.secret");
+        symlink(&key_file, &sym_key).expect("symlink key");
+        assert!(matches!(
+            load_api_key_from_file(&sym_key),
+            Err(ServerError::InvalidConfig(_))
+        ));
+
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+    }
+
+    let loaded_secret = load_api_key_from_file(&key_file).expect("load 0600 key file");
+    assert!(
+        !format!("{loaded_secret:?}").contains(bearer_key),
+        "ApiKeySecret Debug must be redacted"
+    );
+    assert!(ApiKeySecret::new("too-short").is_err());
+    assert!(ApiKeySecret::new("contains spaces inside key value").is_err());
+
+    // 2. Live writable opt-in container server with `--public-port 18780` + bearer auth.
+    let mut cfg = ServerConfig::loopback(settings_path.clone());
+    cfg.bind_addr = parse_bind_addr("0.0.0.0", 0, true).expect("parse 0.0.0.0");
+    cfg.allow_non_loopback = true;
+    cfg.browse_root = Some(browse_root);
+    cfg.public_port = Some(18780);
+    cfg.allow_writes = true;
+    cfg.actor = Some(ActorId::new("container-op").expect("actor"));
+    cfg.auth_mode = WebAuthMode::ApiKey;
+    cfg.api_key = Some(loaded_secret);
+    cfg.enable_fs_watcher = false;
+    assert!(
+        !format!("{cfg:?}").contains(bearer_key),
+        "ServerConfig Debug must never leak literal bearer token"
+    );
+
+    let server = AnvilServer::new(cfg).expect("authenticated container server");
+    let bound = server.bind().await.expect("bind 0.0.0.0:0");
+    let bound_port = bound.local_addr().port();
+    let csrf = bound.csrf_token().expect("csrf token").to_owned();
+    let router = bound.router();
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        let _ = bound
+            .serve_with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let get_req_with = |uri: &str, host: &str, auth: Option<&str>| {
+        let mut b = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(header::HOST, host);
+        if let Some(a) = auth {
+            b = b.header(header::AUTHORIZATION, a);
+        }
+        b.body(Body::empty()).expect("req")
+    };
+
+    let valid_auth = format!("Bearer {bearer_key}");
+
+    // Static bootstrap `/` remains public with valid remapped Host, but forged Host still returns 403.
+    let root_resp = router
+        .clone()
+        .oneshot(get_req_with("/", "127.0.0.1:18780", None))
+        .await
+        .expect("GET /");
+    assert_eq!(root_resp.status(), StatusCode::OK);
+    let root_forged = router
+        .clone()
+        .oneshot(get_req_with("/", "evil.example.test", Some(&valid_auth)))
+        .await
+        .expect("forged /");
+    assert_eq!(root_forged.status(), StatusCode::FORBIDDEN);
+
+    // AC1 & AC3: API reads require valid Bearer; forged Host -> 403; missing/wrong/query-string -> 401.
+    for uri in ["/api/v2/catalog", "/api/v2/host", "/api/v2/settings"] {
+        let miss = router
+            .clone()
+            .oneshot(get_req_with(uri, "127.0.0.1:18780", None))
+            .await
+            .expect("missing auth");
+        assert_eq!(
+            miss.status(),
+            StatusCode::UNAUTHORIZED,
+            "{uri} missing auth must 401"
+        );
+        assert!(miss.headers().contains_key(header::WWW_AUTHENTICATE));
+
+        let wrong = router
+            .clone()
+            .oneshot(get_req_with(
+                uri,
+                "127.0.0.1:18780",
+                Some("Bearer wrong-token-0000000000000000"),
+            ))
+            .await
+            .expect("wrong auth");
+        assert_eq!(
+            wrong.status(),
+            StatusCode::UNAUTHORIZED,
+            "{uri} wrong auth must 401"
+        );
+
+        let query_smuggle = router
+            .clone()
+            .oneshot(get_req_with(
+                &format!("{uri}?token={bearer_key}"),
+                "127.0.0.1:18780",
+                Some(&valid_auth),
+            ))
+            .await
+            .expect("query smuggle");
+        assert_eq!(
+            query_smuggle.status(),
+            StatusCode::UNAUTHORIZED,
+            "{uri}?token=... must fail closed with 401 even when Authorization header is present"
+        );
+
+        let forged = router
+            .clone()
+            .oneshot(get_req_with(uri, "evil.example.test", Some(&valid_auth)))
+            .await
+            .expect("forged host");
+        assert_eq!(
+            forged.status(),
+            StatusCode::FORBIDDEN,
+            "{uri} forged host must 403"
+        );
+
+        let ok_resp = router
+            .clone()
+            .oneshot(get_req_with(uri, "127.0.0.1:18780", Some(&valid_auth)))
+            .await
+            .expect("valid auth");
+        assert_eq!(
+            ok_resp.status(),
+            StatusCode::OK,
+            "{uri} valid auth must 200"
+        );
+        let body_bytes = axum::body::to_bytes(ok_resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body bytes");
+        let body_text = String::from_utf8_lossy(&body_bytes);
+        assert!(
+            !body_text.contains(bearer_key),
+            "AC2: {uri} response must contain 0 literal bearer token strings"
+        );
+    }
+
+    // AC3: Writes without or with wrong Bearer return 401 with zero mutations; valid Bearer without CSRF returns 403;
+    //      valid Bearer + Host + Origin + CSRF succeeds and writes settings without leaking token.
+    let post_settings = |uri: &str, body_str: &str, auth: Option<&str>, csrf_hdr: Option<&str>| {
+        let mut b = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:18780")
+            .header(header::ORIGIN, "http://127.0.0.1:18780")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(a) = auth {
+            b = b.header(header::AUTHORIZATION, a);
+        }
+        if let Some(c) = csrf_hdr {
+            b = b.header("X-Anvil-CSRF", c);
+        }
+        b.body(Body::from(body_str.to_owned())).expect("post req")
+    };
+
+    let preview_payload = r#"{"default_actor":"auth-op","auto_expand":false}"#;
+    let unauth_write = router
+        .clone()
+        .oneshot(post_settings(
+            "/api/v2/settings/preview",
+            preview_payload,
+            None,
+            Some(&csrf),
+        ))
+        .await
+        .expect("unauth write");
+    assert_eq!(unauth_write.status(), StatusCode::UNAUTHORIZED);
+    assert!(!settings_path.exists());
+
+    let wrong_key_write = router
+        .clone()
+        .oneshot(post_settings(
+            "/api/v2/settings/preview",
+            preview_payload,
+            Some("Bearer wrong-token-0000000000000000"),
+            Some(&csrf),
+        ))
+        .await
+        .expect("wrong key write");
+    assert_eq!(wrong_key_write.status(), StatusCode::UNAUTHORIZED);
+    assert!(!settings_path.exists());
+
+    let no_csrf_write = router
+        .clone()
+        .oneshot(post_settings(
+            "/api/v2/settings/preview",
+            preview_payload,
+            Some(&valid_auth),
+            None,
+        ))
+        .await
+        .expect("no csrf write");
+    assert_eq!(no_csrf_write.status(), StatusCode::FORBIDDEN);
+    assert!(!settings_path.exists());
+
+    let prev_resp = router
+        .clone()
+        .oneshot(post_settings(
+            "/api/v2/settings/preview",
+            preview_payload,
+            Some(&valid_auth),
+            Some(&csrf),
+        ))
+        .await
+        .expect("valid preview");
+    assert_eq!(prev_resp.status(), StatusCode::OK);
+    let prev_bytes = axum::body::to_bytes(prev_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("prev bytes");
+    let prev_j: serde_json::Value = serde_json::from_slice(&prev_bytes).expect("prev json");
+    let preview_id = prev_j["preview_id"].as_str().expect("preview_id");
+
+    let conf_payload = serde_json::json!({
+        "preview_id": preview_id,
+        "confirmed": true
+    })
+    .to_string();
+    let conf_resp = router
+        .clone()
+        .oneshot(post_settings(
+            "/api/v2/settings/confirm",
+            &conf_payload,
+            Some(&valid_auth),
+            Some(&csrf),
+        ))
+        .await
+        .expect("valid confirm");
+    assert_eq!(conf_resp.status(), StatusCode::OK);
+    let conf_bytes = axum::body::to_bytes(conf_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("conf bytes");
+    assert!(
+        !String::from_utf8_lossy(&conf_bytes).contains(bearer_key),
+        "settings confirm response must never contain bearer token"
+    );
+    assert!(settings_path.is_file());
+    assert!(
+        !std::fs::read_to_string(&settings_path)
+            .expect("read settings")
+            .contains(bearer_key)
+    );
+
+    // AC3: Live SSE `/api/v2/events` over TCP requires Bearer auth (401 without / wrong / query-string)
+    //      and streams `event: hello` with valid Bearer + remapped Host.
+    let sse_addr = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, bound_port));
+    for (req_path, auth_hdr) in [
+        ("/api/v2/events", None),
+        (
+            "/api/v2/events",
+            Some("Bearer wrong-token-0000000000000000"),
+        ),
+        (
+            &format!("/api/v2/events?token={bearer_key}"),
+            Some(valid_auth.as_str()),
+        ),
+    ] {
+        let mut s = tokio::net::TcpStream::connect(sse_addr)
+            .await
+            .expect("connect");
+        let mut raw = format!("GET {req_path} HTTP/1.1\r\nHost: 127.0.0.1:18780\r\n");
+        if let Some(a) = auth_hdr {
+            raw.push_str(&format!("Authorization: {a}\r\n"));
+        }
+        raw.push_str("Accept: text/event-stream\r\nConnection: close\r\n\r\n");
+        tokio::io::AsyncWriteExt::write_all(&mut s, raw.as_bytes())
+            .await
+            .expect("write");
+        let mut buf = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf)
+            .await
+            .expect("read");
+        let head = String::from_utf8_lossy(&buf);
+        assert!(
+            head.starts_with("HTTP/1.1 401"),
+            "SSE {req_path:?} auth={auth_hdr:?} must return 401, got: {head:?}"
+        );
+    }
+
+    let mut authed_sse = tokio::net::TcpStream::connect(sse_addr)
+        .await
+        .expect("connect authed sse");
+    let sse_req = format!(
+        "GET /api/v2/events HTTP/1.1\r\nHost: 127.0.0.1:18780\r\nAuthorization: {valid_auth}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n"
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut authed_sse, sse_req.as_bytes())
+        .await
+        .expect("write authed sse");
+    let mut reader = tokio::io::BufReader::new(authed_sse);
+    let mut status_line = String::new();
+    tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut status_line)
+        .await
+        .expect("status line");
+    assert!(
+        status_line.contains("200"),
+        "authenticated SSE must return 200, got: {status_line:?}"
+    );
+    loop {
+        let mut line = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+            .await
+            .expect("hdr");
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+    }
+    let mut ev_name = String::new();
+    let mut ev_data = String::new();
+    let mut chunk_buf = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout_at(
+            deadline,
+            tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line),
+        )
+        .await
+        .expect("sse read timeout")
+        .expect("sse read line");
+        assert!(n > 0, "SSE closed before hello frame");
+        chunk_buf.push_str(&line);
+        if let Some(ev) = line.strip_prefix("event:") {
+            ev_name = ev.trim().to_owned();
+        } else if let Some(d) = line.strip_prefix("data:") {
+            ev_data.push_str(d.trim());
+        } else if (line == "\r\n" || line == "\n") && !ev_name.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(ev_name, "hello");
+    assert!(!ev_data.contains(bearer_key));
+    assert!(!chunk_buf.contains(bearer_key));
+
+    drop(reader);
+    let _ = shutdown_tx.send(());
+    let _ = srv_handle.await;
+}

@@ -29,9 +29,10 @@ use anvil_mcp::serve_catalog::{
 };
 use anvil_server::settings::{WEB_SETTINGS_FILENAME, ensure_no_symlink_target};
 use anvil_server::{
-    AnvilServer, DEFAULT_LOOPBACK_HOST, DEFAULT_LOOPBACK_PORT, EnrolledRepository,
-    ParsedUpstreamOrigin, ServerConfig, ServerError, WebAuthMode, is_strict_loopback_v4,
-    parse_bind_addr, validate_remote_host_id,
+    AnvilServer, DEFAULT_API_KEY_ENV, DEFAULT_LOOPBACK_HOST, DEFAULT_LOOPBACK_PORT,
+    EnrolledRepository, ParsedUpstreamOrigin, ServerConfig, ServerError, WebAuthMode,
+    is_strict_loopback_v4, load_api_key_from_env, load_api_key_from_file, parse_bind_addr,
+    validate_remote_host_id,
 };
 use anvil_store::{LEGACY_ANVIL_STATE_DIRNAME, Store};
 use clap::{Args, Subcommand};
@@ -73,6 +74,14 @@ pub struct ServeArgs {
     /// Explicit authentication mode for non-loopback operation (`none`, `api-key`, `tailscale`).
     #[arg(long, env = "ANVIL_WEB_AUTH_MODE")]
     pub auth_mode: Option<String>,
+
+    /// Path to an owner-private (`0600`/`0400`) bearer API key file (implies `--auth-mode api-key` when `--auth-mode` is omitted).
+    #[arg(long, env = "ANVIL_WEB_API_KEY_FILE")]
+    pub api_key_file: Option<PathBuf>,
+
+    /// Environment variable name holding the bearer API key (defaults to `ANVIL_WEB_API_KEY` when `--auth-mode api-key` is active).
+    #[arg(long, env = "ANVIL_WEB_API_KEY_ENV")]
+    pub api_key_env: Option<String>,
 
     /// Owner-private JSON catalog file for enrolled repositories (defaults to `$ANVIL_RS_HOME/serve-catalog.json` or `~/.anvil-rs/serve-catalog.json`).
     #[arg(long)]
@@ -1138,8 +1147,24 @@ fn run_http_server(
         args.allow_non_loopback,
     )?;
     let non_loopback_mode = args.allow_non_loopback || !is_strict_loopback_v4(probe_bind_addr);
+    if args.api_key_file.is_some() && args.api_key_env.is_some() {
+        return Err(CliError::Server(ServerError::InvalidConfig(
+            "specify either --api-key-file or --api-key-env, not both".to_owned(),
+        )));
+    }
+    let has_explicit_key_source = args.api_key_file.is_some() || args.api_key_env.is_some();
     let auth_mode = match args.auth_mode.as_deref() {
-        Some(raw) => WebAuthMode::parse(raw)?,
+        Some(raw) => {
+            let parsed = WebAuthMode::parse(raw)?;
+            if parsed != WebAuthMode::ApiKey && has_explicit_key_source {
+                return Err(CliError::Server(ServerError::InvalidConfig(format!(
+                    "--auth-mode {} cannot be combined with --api-key-file or --api-key-env",
+                    parsed.as_str()
+                ))));
+            }
+            parsed
+        }
+        None if has_explicit_key_source => WebAuthMode::ApiKey,
         None => WebAuthMode::None,
     };
     if args.public_port == Some(0) {
@@ -1156,7 +1181,7 @@ fn run_http_server(
     }
     if auth_mode != WebAuthMode::None && !auth_mode.is_implemented() {
         return Err(CliError::Server(ServerError::InvalidConfig(format!(
-            "authentication mode '{}' is not yet available in this build (runtime verification lands in T009/T010); refusing startup fail-closed",
+            "authentication mode '{}' is not yet available in this build (runtime verification lands in T010); refusing startup fail-closed",
             auth_mode.as_str()
         ))));
     }
@@ -1166,6 +1191,19 @@ fn run_http_server(
                 .to_owned(),
         )));
     }
+    let api_key = if auth_mode == WebAuthMode::ApiKey {
+        if let Some(ref raw_key_file) = args.api_key_file {
+            validate_safe_path_chars(raw_key_file, "--api-key-file")?;
+            let abs = absolutize_path(raw_key_file, global.cwd.as_deref())?;
+            validate_safe_path_chars(&abs, "--api-key-file")?;
+            Some(load_api_key_from_file(&abs)?)
+        } else {
+            let env_name = args.api_key_env.as_deref().unwrap_or(DEFAULT_API_KEY_ENV);
+            Some(load_api_key_from_env(env_name)?)
+        }
+    } else {
+        None
+    };
 
     // 2. Enforce explicit actor identity whenever write mode is requested.
     let actor = if args.allow_writes {
@@ -1209,6 +1247,7 @@ fn run_http_server(
     config.public_port = args.public_port;
     config.browse_root = browse_root.clone();
     config.auth_mode = auth_mode;
+    config.api_key = api_key;
     config.repositories = static_repos;
     config.catalog_path = Some(catalog_loc.path().to_path_buf());
     config.home_dir = catalog_loc.home_dir();

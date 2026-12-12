@@ -35,6 +35,9 @@ const HARNESS_ENV_KEYS: &[&str] = &[
     "ANVIL_WEB_PUBLIC_PORT",
     "ANVIL_WEB_BROWSE_ROOT",
     "ANVIL_WEB_AUTH_MODE",
+    "ANVIL_WEB_API_KEY",
+    "ANVIL_WEB_API_KEY_FILE",
+    "ANVIL_WEB_API_KEY_ENV",
     "TMPDIR",
     "TEMP",
     "TMP",
@@ -3771,4 +3774,363 @@ fn serve_cli_tdd_v04_t002_opt_in_container_binding_public_port_origins_and_auth_
         exit_status.success(),
         "container-bound server must drain cleanly on SIGTERM: {exit_status:?}"
     );
+}
+
+fn http_request_custom(
+    connect_port: u16,
+    method: &str,
+    path: &str,
+    host_header: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> HttpResp {
+    let mut stream = TcpStream::connect(("127.0.0.1", connect_port)).expect("connect 127.0.0.1");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\n");
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+    if let Some(b) = body {
+        req.push_str(b);
+    }
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header separator");
+    let header_text = String::from_utf8_lossy(&raw[..sep]).into_owned();
+    let status = header_text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("HTTP status code");
+    let resp_body = decode_http_body(&header_text, &raw[sep + 4..]);
+    HttpResp {
+        status,
+        headers: header_text,
+        body: resp_body,
+    }
+}
+
+#[test]
+fn serve_cli_tdd_v04_t009_container_bearer_auth_file_env_zero_leak_and_writes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let rust_home = tmp.path().join("rust-home");
+    let browse_root = tmp.path().join("workspaces");
+    let repo = browse_root.join("authed-repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&rust_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let st = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .expect("git init");
+    assert!(st.success());
+
+    let rust_home_s = rust_home.to_str().unwrap();
+    let browse_root_s = browse_root.to_str().unwrap();
+    let base_env = [("ANVIL_RS_HOME", rust_home_s)];
+
+    let (ok_init, init_j, _, err_init) = run_cli(
+        &repo,
+        &home,
+        &base_env,
+        &["--json", "init", "--name", "Authed Repo"],
+    );
+    assert!(ok_init, "init failed: {init_j} / {err_init}");
+
+    let bearer_key = "anvil-cli-t009-bearer-secret-a1b2c3d4e5f6";
+    let key_file = tmp.path().join("anvil-web.key");
+    fs::write(&key_file, format!("{bearer_key}\n")).unwrap();
+    let key_file_s = key_file.to_str().unwrap();
+
+    // 1. Fail-closed startup checks: wide permissions, conflicting flags, mode mismatch, missing env.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let (ok_wide, wide_j, _, wide_err) = run_cli(
+            &repo,
+            &home,
+            &base_env,
+            &[
+                "--json",
+                "web",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "0",
+                "--allow-non-loopback",
+                "--browse-root",
+                browse_root_s,
+                "--allow-writes",
+                "--actor",
+                "container-op",
+                "--api-key-file",
+                key_file_s,
+            ],
+        );
+        assert!(!ok_wide, "0644 api-key-file must fail closed: {wide_j}");
+        assert_eq!(wide_j["error"]["code"], "invalid_server_config");
+        assert!(!wide_j.to_string().contains(bearer_key));
+        assert!(!wide_err.contains(bearer_key));
+        fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let (ok_both, both_j, _, _) = run_cli(
+        &repo,
+        &home,
+        &base_env,
+        &[
+            "--json",
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--allow-non-loopback",
+            "--browse-root",
+            browse_root_s,
+            "--api-key-file",
+            key_file_s,
+            "--api-key-env",
+            "ANVIL_WEB_API_KEY",
+        ],
+    );
+    assert!(
+        !ok_both,
+        "both --api-key-file and --api-key-env must fail closed: {both_j}"
+    );
+    assert_eq!(both_j["error"]["code"], "invalid_server_config");
+
+    let (ok_none_mix, none_mix_j, _, _) = run_cli(
+        &repo,
+        &home,
+        &base_env,
+        &[
+            "--json",
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--allow-non-loopback",
+            "--browse-root",
+            browse_root_s,
+            "--auth-mode",
+            "none",
+            "--api-key-file",
+            key_file_s,
+        ],
+    );
+    assert!(
+        !ok_none_mix,
+        "--auth-mode none + --api-key-file must fail closed: {none_mix_j}"
+    );
+    assert_eq!(none_mix_j["error"]["code"], "invalid_server_config");
+
+    // 2. Live writable container server using `--api-key-file` + `--public-port 18780`.
+    let (mut server, ready, _reader) = ServerGuard::spawn_with_env(
+        &repo,
+        &home,
+        &[
+            ("ANVIL_RS_HOME", rust_home_s),
+            ("ANVIL_WEB_ALLOW_NON_LOOPBACK", "1"),
+            ("ANVIL_WEB_PUBLIC_PORT", "18780"),
+            ("ANVIL_WEB_BROWSE_ROOT", browse_root_s),
+            ("ANVIL_WEB_API_KEY_FILE", key_file_s),
+        ],
+        &[
+            "--json",
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--allow-writes",
+            "--actor",
+            "container-op",
+        ],
+    );
+    assert_eq!(ready["ok"], true);
+    assert_eq!(ready["data"]["host"], "0.0.0.0");
+    assert_eq!(ready["data"]["public_port"], 18780);
+    assert_eq!(ready["data"]["auth_mode"], "api-key");
+    assert_eq!(ready["data"]["allow_writes"], true);
+    assert!(
+        !ready.to_string().contains(bearer_key),
+        "AC2: readiness stdout JSON must contain 0 literal bearer tokens"
+    );
+    let bound_port = u16::try_from(ready["data"]["port"].as_u64().expect("port")).unwrap();
+    let valid_auth = format!("Bearer {bearer_key}");
+
+    // AC1: Missing/wrong token -> 401; forged Host -> 403; valid remapped Host + Bearer -> 200.
+    let miss_cat = http_request_custom(
+        bound_port,
+        "GET",
+        "/api/v2/catalog",
+        "127.0.0.1:18780",
+        &[],
+        None,
+    );
+    assert_eq!(miss_cat.status, 401);
+    let bad_cat = http_request_custom(
+        bound_port,
+        "GET",
+        "/api/v2/catalog",
+        "127.0.0.1:18780",
+        &[("Authorization", "Bearer wrong-token-1111111111111111")],
+        None,
+    );
+    assert_eq!(bad_cat.status, 401);
+    let forged_cat = http_request_custom(
+        bound_port,
+        "GET",
+        "/api/v2/catalog",
+        "evil.example.test",
+        &[("Authorization", &valid_auth)],
+        None,
+    );
+    assert_eq!(forged_cat.status, 403);
+    let ok_cat = http_request_custom(
+        bound_port,
+        "GET",
+        "/api/v2/catalog",
+        "127.0.0.1:18780",
+        &[("Authorization", &valid_auth)],
+        None,
+    );
+    assert_eq!(ok_cat.status, 200);
+    let cat_j: Value = serde_json::from_slice(&ok_cat.body).unwrap();
+    let csrf = cat_j["csrf_token"].as_str().expect("csrf_token");
+
+    // AC2: `GET /api/v2/host` succeeds with valid Bearer and leaks 0 literal bearer token strings.
+    let ok_host = http_request_custom(
+        bound_port,
+        "GET",
+        "/api/v2/host",
+        "127.0.0.1:18780",
+        &[("Authorization", &valid_auth)],
+        None,
+    );
+    assert_eq!(ok_host.status, 200);
+    assert!(
+        !String::from_utf8_lossy(&ok_host.body).contains(bearer_key),
+        "AC2: GET /api/v2/host must contain 0 literal bearer token strings"
+    );
+
+    // AC3: Unauthenticated write -> 401 + zero mutation; authenticated preview+confirm -> 200.
+    let settings_path = rust_home.join("web-settings.yaml");
+    let preview_body = r#"{"default_actor":"cli-authed-op","auto_expand":false}"#;
+    let unauth_prev = http_request_custom(
+        bound_port,
+        "POST",
+        "/api/v2/settings/preview",
+        "127.0.0.1:18780",
+        &[("Origin", "http://127.0.0.1:18780"), ("X-Anvil-CSRF", csrf)],
+        Some(preview_body),
+    );
+    assert_eq!(unauth_prev.status, 401);
+    assert!(!settings_path.exists());
+
+    let ok_prev = http_request_custom(
+        bound_port,
+        "POST",
+        "/api/v2/settings/preview",
+        "127.0.0.1:18780",
+        &[
+            ("Origin", "http://127.0.0.1:18780"),
+            ("Authorization", &valid_auth),
+            ("X-Anvil-CSRF", csrf),
+        ],
+        Some(preview_body),
+    );
+    assert_eq!(ok_prev.status, 200);
+    let prev_j: Value = serde_json::from_slice(&ok_prev.body).unwrap();
+    let preview_id = prev_j["preview_id"].as_str().expect("preview_id");
+    let confirm_body = serde_json::json!({
+        "preview_id": preview_id,
+        "confirmed": true
+    })
+    .to_string();
+    let ok_conf = http_request_custom(
+        bound_port,
+        "POST",
+        "/api/v2/settings/confirm",
+        "127.0.0.1:18780",
+        &[
+            ("Origin", "http://127.0.0.1:18780"),
+            ("Authorization", &valid_auth),
+            ("X-Anvil-CSRF", csrf),
+        ],
+        Some(&confirm_body),
+    );
+    assert_eq!(ok_conf.status, 200);
+    assert!(settings_path.is_file());
+
+    // Capture stderr after graceful shutdown and assert 0 literal bearer token strings.
+    let stderr_handle = server.child.stderr.take().expect("stderr");
+    let exit_status = server.terminate_gracefully();
+    assert!(exit_status.success());
+    let mut stderr_text = String::new();
+    BufReader::new(stderr_handle)
+        .read_to_string(&mut stderr_text)
+        .unwrap();
+    assert!(
+        !stderr_text.contains(bearer_key),
+        "AC2: stderr must contain 0 literal bearer token strings"
+    );
+
+    // 3. Also verify environment-variable key loading (`--auth-mode api-key` + `ANVIL_WEB_API_KEY`).
+    let env_key = "anvil-env-t009-bearer-secret-998877665544";
+    let (env_server, env_ready, _env_reader) = ServerGuard::spawn_with_env(
+        &repo,
+        &home,
+        &[
+            ("ANVIL_RS_HOME", rust_home_s),
+            ("ANVIL_WEB_ALLOW_NON_LOOPBACK", "1"),
+            ("ANVIL_WEB_BROWSE_ROOT", browse_root_s),
+            ("ANVIL_WEB_AUTH_MODE", "api-key"),
+            ("ANVIL_WEB_API_KEY", env_key),
+        ],
+        &[
+            "--json",
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--public-port",
+            "18780",
+        ],
+    );
+    assert_eq!(env_ready["data"]["auth_mode"], "api-key");
+    assert!(!env_ready.to_string().contains(env_key));
+    let env_port = u16::try_from(env_ready["data"]["port"].as_u64().expect("port")).unwrap();
+    let ok_env_host = http_request_custom(
+        env_port,
+        "GET",
+        "/api/v2/host",
+        "127.0.0.1:18780",
+        &[("Authorization", &format!("Bearer {env_key}"))],
+        None,
+    );
+    assert_eq!(ok_env_host.status, 200);
+    assert!(!String::from_utf8_lossy(&ok_env_host.body).contains(env_key));
+    assert!(env_server.terminate_gracefully().success());
 }
