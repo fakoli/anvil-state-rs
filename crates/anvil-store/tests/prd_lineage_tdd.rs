@@ -168,6 +168,8 @@ mod rich_revisions {
 
     const FRAGMENT: &str = "\n## Architecture & Technical Constraints\n\n### Layout\n**Requirements:** R001\n\n```text\nsrc/\n  api/\n```\n[Design](docs/design.md)\n";
 
+    const ROLLOUT: &str = "\n## Rollout, Observability & Rollback\n### Layout\n**Requirements:** R001\n**Required:** true\n\n[Design [v1]](docs/layout.md)\n";
+
     fn fixture() -> (tempfile::TempDir, Store, PrdId, Timestamp) {
         let dir = tempfile::tempdir().unwrap();
         let at = ts("2026-12-08T10:00:00Z");
@@ -320,14 +322,39 @@ mod rich_revisions {
     }
 
     #[test]
+    fn replay_accepts_assets_defined_outside_their_block() {
+        let (dir, store, id, at) = fixture();
+        let lean = sample_prd_markdown("Demo", &[("R001", "Ship.")]);
+        let source = format!(
+            "{lean}\n[external]: docs/external.md\n{ROLLOUT}\n[prose] [Details][layout] [external] [Icon [v1]](icon.png)\n\n### More\n[layout]: docs/layout.png\n"
+        );
+        sync(&store, &id, at, &source);
+        fs::remove_file(store.managed_prd_path(&id)).unwrap();
+        let (replayed, _) = Store::replay_from_empty(dir.path()).unwrap();
+        let lineage = replayed.get_prd_lineage(&id).unwrap();
+        let context = lineage
+            .current_rich_context(&sha256_hex(source.as_bytes()))
+            .unwrap();
+        assert_eq!(
+            context.sections[0].blocks[0].asset_references,
+            [
+                "docs/layout.md",
+                "docs/layout.png",
+                "docs/external.md",
+                "icon.png"
+            ]
+        );
+    }
+
+    #[test]
     fn replay_refuses_invalid_rich_context_before_publishing_any_rows() {
         use anvil_core::{Event, EventPayload};
         use anvil_store::EventLogCorruptionKind;
         let (dir, store, id, at) = fixture();
-        let lean = sample_prd_markdown("Demo", &[("R001", "Ship.")]);
+        let lean = sample_prd_markdown("Demo", &[("R001", "Ship."), ("R002", "Verify.")]);
         sync(&store, &id, at, &lean);
         let prefix = fs::read(store.events_log_path()).unwrap();
-        let outcome = sync(&store, &id, at, &format!("{lean}{FRAGMENT}"));
+        let outcome = sync(&store, &id, at, &format!("{lean}{ROLLOUT}"));
         let event = outcome.event().unwrap();
         let before = store.canonical_snapshot().unwrap().state_sha256;
 
@@ -335,6 +362,9 @@ mod rich_revisions {
             |section| section.blocks[0].markdown = "x".repeat(32 * 1024 + 1),
             |section| section.blocks[0].markdown.push('\u{202e}'),
             |section| section.blocks[0].required = false,
+            |section| section.blocks[0].requirement_ids[0] = "R002".to_owned(),
+            |section| section.blocks[0].asset_references.clear(),
+            |section| section.blocks[0].asset_references[0] = "docs/other.md".to_owned(),
             |section| section.blocks[0].requirement_ids[0] = "R999".to_owned(),
             |section| section.blocks[0].asset_references[0] = "../outside".to_owned(),
             |section| section.heading = "Edge Cases & Failure Modes".to_owned(),
@@ -392,6 +422,15 @@ mod rich_revisions {
         );
         let mut invalid = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
         invalid.rich_context.sections[0].blocks[0].required = false;
+        assert!(
+            store
+                .sync_prd_bytes(id.clone(), rich.as_bytes(), invalid, actor("operator"), at)
+                .is_err()
+        );
+        let mut invalid = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
+        invalid.rich_context.sections[0].blocks[0]
+            .asset_references
+            .clear();
         assert!(
             store
                 .sync_prd_bytes(id.clone(), rich.as_bytes(), invalid, actor("operator"), at)

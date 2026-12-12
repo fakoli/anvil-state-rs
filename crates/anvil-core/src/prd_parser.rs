@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use pulldown_cmark::{Event as MdEvent, HeadingLevel, Parser as MdParser, Tag, TagEnd};
+use pulldown_cmark::{
+    CowStr, Event as MdEvent, HeadingLevel, LinkType, Parser as MdParser, Tag, TagEnd,
+};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_saphyr::granit_parser::{
@@ -487,8 +489,8 @@ impl PrdRichContext {
         self.sections.is_empty()
     }
 
-    /// Recheck storage invariants on typed context without reparsing Markdown
-    /// or consulting managed files. Replay has only the content event.
+    /// Check typed context against the stored fragments and declared requirements.
+    /// Replay has only the content event, never the complete managed source.
     pub fn validate_for_storage<'a>(
         &self,
         requirement_ids: impl Iterator<Item = &'a str>,
@@ -496,7 +498,7 @@ impl PrdRichContext {
         if self.is_empty() {
             return Ok(());
         }
-        let known: BTreeSet<_> = requirement_ids.collect();
+        let known = requirement_ids.map(str::to_owned).collect();
         for (index, section) in self.sections.iter().enumerate() {
             if self.sections[..index]
                 .iter()
@@ -518,22 +520,13 @@ impl PrdRichContext {
                 {
                     return Err("Invalid or oversized rich PRD content");
                 }
-                if (section.kind == RichSectionKind::Architecture && !block.required)
-                    || block.requirement_ids.iter().map(String::len).sum::<usize>()
-                        > block.markdown.len()
-                    || block
-                        .requirement_ids
-                        .iter()
-                        .any(|id| !is_strict_req_id(id) || !known.contains(id.as_str()))
-                {
-                    return Err("Invalid rich PRD scope or required marker");
-                }
                 for destination in &block.asset_references {
                     asset_bytes += destination.len();
                     if asset_bytes > MAX_RICH_SECTION_BYTES || !is_safe_rich_asset(destination) {
                         return Err("Invalid or oversized rich PRD asset reference");
                     }
                 }
+                block.validate_annotations(section.kind, &known)?;
             }
         }
         Ok(())
@@ -891,6 +884,142 @@ fn has_unsafe_rich_controls(body: &str) -> bool {
         .any(|c| !matches!(c, '\r' | '\n' | '\t') && is_unsafe_control_or_format_char(c))
 }
 
+enum RichAnnotation<'a> {
+    Asset(LinkType, CowStr<'a>),
+    Metadata,
+    MalformedAsset,
+}
+
+/// Use the same CommonMark events for initial parsing and stored fragment
+/// validation. Only the full document can resolve all reference definitions.
+fn rich_annotations<'a>(
+    markdown: &'a str,
+    line_starts: &'a [usize],
+    mut unresolved_shortcuts: Option<&'a mut usize>,
+) -> impl Iterator<Item = (usize, usize, RichAnnotation<'a>)> {
+    let mut in_code = false;
+    let missing_reference = move |link: pulldown_cmark::BrokenLink<'_>| {
+        // Never resolve an unknown shortcut here. Treating [v1] as a link
+        // would hide the outer inline destination in [Design [v1]](doc.md).
+        if link.link_type == LinkType::Shortcut
+            && let Some(count) = unresolved_shortcuts.as_deref_mut()
+        {
+            *count += 1;
+        }
+        matches!(link.link_type, LinkType::Reference | LinkType::Collapsed)
+            .then(|| ("".into(), "".into()))
+    };
+    MdParser::new_with_broken_link_callback(
+        markdown,
+        pulldown_cmark::Options::empty(),
+        Some(missing_reference),
+    )
+    .into_offset_iter()
+    .filter_map(move |(event, range)| {
+        let offset = range.start;
+        let line = byte_offset_to_line(line_starts, offset);
+        let prefix = || markdown[line_starts[line - 1]..offset].trim_end_matches([' ', '\t']);
+        let annotation = match event {
+            MdEvent::Start(Tag::CodeBlock(_)) => {
+                in_code = true;
+                return None;
+            }
+            MdEvent::End(TagEnd::CodeBlock) => {
+                in_code = false;
+                return None;
+            }
+            _ if in_code => return None,
+            MdEvent::Start(
+                Tag::Link {
+                    link_type,
+                    dest_url,
+                    ..
+                }
+                | Tag::Image {
+                    link_type,
+                    dest_url,
+                    ..
+                },
+            ) => RichAnnotation::Asset(link_type, dest_url),
+            // Missing closing markers are plain text in CommonMark.
+            MdEvent::Start(Tag::Strong) | MdEvent::Text(_)
+                if markdown[offset..].starts_with("**")
+                    && (prefix().is_empty() || prefix().ends_with('\r')) =>
+            {
+                RichAnnotation::Metadata
+            }
+            // CommonMark emits a literal closing bracket instead of a link
+            // event for e.g. [design](docs/unescaped space.png).
+            MdEvent::Text(text)
+                if text.as_ref() == "]"
+                    && markdown[offset..].starts_with("](")
+                    && prefix().rsplit_once('[').is_some_and(|(before, label)| {
+                        !before.ends_with('\\') && !label.contains(']')
+                    }) =>
+            {
+                RichAnnotation::MalformedAsset
+            }
+            _ => return None,
+        };
+        Some((offset, line, annotation))
+    })
+}
+
+impl RichBlock {
+    fn validate_annotations(
+        &self,
+        kind: RichSectionKind,
+        known_req_ids: &BTreeSet<String>,
+    ) -> Result<(), &'static str> {
+        let markdown = &self.markdown;
+        let line_starts = compute_line_starts(markdown);
+        let headings = extract_root_atx_headings(markdown, &line_starts);
+        let mut metadata = RichMetadata {
+            next: headings
+                .first()
+                .filter(|heading| heading.level == 3 && markdown[..heading.start].trim().is_empty())
+                .map(|heading| heading.end),
+            ..Default::default()
+        };
+        let mut diags = DiagCollector::default();
+        let mut assets = self.asset_references.iter();
+        let mut unresolved_shortcuts = 0;
+        let mut unmatched_assets = 0;
+        for (offset, line, annotation) in
+            rich_annotations(markdown, &line_starts, Some(&mut unresolved_shortcuts))
+        {
+            match annotation {
+                RichAnnotation::Metadata => {
+                    metadata.parse_field(markdown, offset, line, known_req_ids, &mut diags)
+                }
+                RichAnnotation::MalformedAsset => return Err("Malformed rich PRD asset reference"),
+                // Reference definitions may be outside this block. Each explicit
+                // reference needs a destination, but a bare [label] may be prose.
+                RichAnnotation::Asset(
+                    LinkType::Inline | LinkType::Autolink | LinkType::Email,
+                    destination,
+                ) => {
+                    unmatched_assets += assets
+                        .position(|asset| asset == destination.as_ref())
+                        .ok_or("Rich PRD inline asset does not match Markdown")?;
+                }
+                RichAnnotation::Asset(_, _) => {
+                    assets.next().ok_or("Missing rich PRD asset reference")?;
+                }
+            }
+        }
+        if unmatched_assets + assets.len() > unresolved_shortcuts
+            || !diags.is_empty()
+            || self.requirement_ids != metadata.requirement_ids
+            || self.required
+                != (kind == RichSectionKind::Architecture || metadata.required == Some(true))
+        {
+            return Err("Rich PRD annotations do not match Markdown");
+        }
+        Ok(())
+    }
+}
+
 fn parse_rich_context(
     markdown: &str,
     sections: &[(RichSectionKind, &[RootHeading], usize)],
@@ -902,31 +1031,7 @@ fn parse_rich_context(
     if sections.is_empty() {
         return rich;
     }
-    // Resolve references in the full document, even when a definition occurs in
-    // another block. CommonMark excludes code, comments and escaped markers.
-    let mut in_code = false;
-    // Surface unresolved explicit references as empty destinations, without
-    // interpreting ordinary bracketed prose as a broken shortcut link.
-    let missing_reference = |link: pulldown_cmark::BrokenLink<'_>| {
-        use pulldown_cmark::LinkType;
-        matches!(link.link_type, LinkType::Reference | LinkType::Collapsed)
-            .then(|| ("".into(), "".into()))
-    };
-    let mut annotations = MdParser::new_with_broken_link_callback(
-        markdown,
-        pulldown_cmark::Options::empty(),
-        Some(missing_reference),
-    )
-    .into_offset_iter()
-    .filter(|(event, _)| {
-        match event {
-            MdEvent::Start(Tag::CodeBlock(_)) => in_code = true,
-            MdEvent::End(TagEnd::CodeBlock) => in_code = false,
-            _ => {}
-        }
-        !in_code
-    })
-    .peekable();
+    let mut annotations = rich_annotations(markdown, line_starts, None).peekable();
     // CommonMark offsets omit up to three leading spaces on an ATX heading.
     // Preserve them even in Markdown with bare CR line endings.
     let heading_start = |offset: usize| {
@@ -984,15 +1089,14 @@ fn parse_rich_context(
                 next: (heading.level == 3).then_some(heading.end),
                 ..Default::default()
             };
-            while let Some((event, range)) = annotations.next_if(|(_, range)| range.start < stop) {
-                let offset = range.start;
+            while let Some((offset, line, annotation)) =
+                annotations.next_if(|(offset, _, _)| *offset < stop)
+            {
                 if offset < start {
                     continue;
                 }
-                let line = byte_offset_to_line(line_starts, offset);
-                let prefix = markdown[line_starts[line - 1]..offset].trim_end_matches([' ', '\t']);
-                match event {
-                    MdEvent::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                match annotation {
+                    RichAnnotation::Asset(_, dest_url) => {
                         asset_bytes += dest_url.len();
                         if asset_bytes > MAX_RICH_SECTION_BYTES {
                             diags.push(
@@ -1014,30 +1118,15 @@ fn parse_rich_context(
                             );
                         }
                     }
-                    // Missing closing markers are plain text in CommonMark.
-                    MdEvent::Start(Tag::Strong) | MdEvent::Text(_)
-                        if (prefix.is_empty() || prefix.ends_with('\r'))
-                            && markdown[offset..].starts_with("**") =>
-                    {
-                        metadata.parse_field(markdown, offset, line, known_req_ids, diags);
+                    RichAnnotation::Metadata => {
+                        metadata.parse_field(markdown, offset, line, known_req_ids, diags)
                     }
-                    // CommonMark emits a literal closing bracket instead of a link
-                    // event for e.g. [design](docs/unescaped space.png).
-                    MdEvent::Text(text)
-                        if text.as_ref() == "]"
-                            && markdown[offset..].starts_with("](")
-                            && prefix.rsplit_once('[').is_some_and(|(before, label)| {
-                                !before.ends_with('\\') && !label.contains(']')
-                            }) =>
-                    {
-                        diags.push(
-                            &h2.text,
-                            line,
-                            PrdErrorCode::MalformedField,
-                            "Malformed inline asset reference.",
-                        );
-                    }
-                    _ => {}
+                    RichAnnotation::MalformedAsset => diags.push(
+                        &h2.text,
+                        line,
+                        PrdErrorCode::MalformedField,
+                        "Malformed inline asset reference.",
+                    ),
                 }
             }
             blocks.push(RichBlock {
