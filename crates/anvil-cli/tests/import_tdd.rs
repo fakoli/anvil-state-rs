@@ -1447,3 +1447,750 @@ fn import_preview_confines_catalog_hints_rejects_nested_and_target_symlinks_and_
     );
     assert!(!direct_dest.exists());
 }
+
+#[test]
+fn import_config_transform_web_only_cli_only_separate_files_and_idempotent_noop() {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("user-home");
+    fs::create_dir_all(&user_home).expect("mkdir user_home");
+
+    // 1. Web-only legacy `config.yaml` -> converts ONLY into `$ANVIL_RS_HOME/web-settings.yaml`
+    //    (leaving `config.yaml` untouched, preserving source bytes, idempotent on second run).
+    let legacy_web_dir = tmp.path().join("legacy-web-only");
+    fs::create_dir_all(&legacy_web_dir).expect("mkdir legacy_web_dir");
+    let web_only_cfg = legacy_web_dir.join("config.yaml");
+    fs::write(
+        &web_only_cfg,
+        "llm_provider: anthropic\nauto_expand: true\ndefault_actor: ops-bot\ncustom_api_key_env: ANVIL_T017_UNSET_WEB_KEY\n",
+    )
+    .expect("write web-only config.yaml");
+    let before_web_sha = sha256_hex(&fs::read(&web_only_cfg).expect("read web-only"));
+    let rs_home_a = tmp.path().join("rs-home-web-only");
+
+    let (ok_w1, w1_json, w1_out, w1_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home_a)],
+        &[
+            "import",
+            "--source",
+            web_only_cfg.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(ok_w1, "web-only config apply failed: {w1_out} / {w1_err}");
+    assert_eq!(w1_json["data"]["mode"], json!("apply"));
+    assert_eq!(w1_json["data"]["wrote_any_files"], json!(true));
+    assert_eq!(w1_json["data"]["all_noop"], json!(false));
+    assert_eq!(
+        w1_json["data"]["config_conversions"][0]["outcome"],
+        json!("written")
+    );
+    assert!(
+        rs_home_a.join("web-settings.yaml").is_file(),
+        "web-only config.yaml must write web-settings.yaml"
+    );
+    assert!(
+        !rs_home_a.join("config.yaml").exists(),
+        "web-only config.yaml must not create CLI config.yaml"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(rs_home_a.join("web-settings.yaml"))
+            .expect("stat web-settings.yaml")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "web-settings.yaml must be mode 0600");
+    }
+    assert!(
+        w1_json["data"]["unresolved_secret_setup"]
+            .as_array()
+            .expect("unresolved_secret_setup")
+            .iter()
+            .any(
+                |s| s["env_var"].as_str() == Some("ANVIL_T017_UNSET_WEB_KEY")
+                    && s["resolved"] == json!(false)
+            ),
+        "unresolved custom_api_key_env must be reported: {w1_json:#?}"
+    );
+    assert_eq!(
+        before_web_sha,
+        sha256_hex(&fs::read(&web_only_cfg).expect("read web-only after")),
+        "source config.yaml bytes must be preserved"
+    );
+
+    // Second identical conversion MUST be an idempotent no-op!
+    let dest_sha_before =
+        sha256_hex(&fs::read(rs_home_a.join("web-settings.yaml")).expect("read dest web-settings"));
+    let (ok_w2, w2_json, w2_out, w2_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home_a)],
+        &[
+            "import",
+            "--source",
+            web_only_cfg.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        ok_w2,
+        "second identical conversion failed: {w2_out} / {w2_err}"
+    );
+    assert_eq!(w2_json["data"]["wrote_any_files"], json!(false));
+    assert_eq!(w2_json["data"]["all_noop"], json!(true));
+    assert_eq!(
+        w2_json["data"]["config_conversions"][0]["outcome"],
+        json!("unchanged")
+    );
+    assert_eq!(
+        dest_sha_before,
+        sha256_hex(&fs::read(rs_home_a.join("web-settings.yaml")).expect("read dest after noop"))
+    );
+
+    // 2. CLI-only `config.yaml` with declared path references (`keys_dir` in legacy `.anvil`,
+    //    `trust_list_path` remapped via `--map-path`) and `api_key_env` reference.
+    let legacy_cli_dir = tmp.path().join("legacy-cli-only");
+    fs::create_dir_all(&legacy_cli_dir).expect("mkdir legacy_cli_dir");
+    let cli_only_cfg = legacy_cli_dir.join("config.yaml");
+    let remapped_trust_target = tmp.path().join("rust-trust");
+    fs::write(
+        &cli_only_cfg,
+        "default_lease_secs: 7200\n\
+         worktree_isolation: require\n\
+         merge_check: strict\n\
+         keys_dir: /host/old/.anvil/keys\n\
+         trust_list_path: /host/trust/trusted-keys.json\n\
+         api_key_env: ANVIL_T017_UNSET_CLI_KEY\n",
+    )
+    .expect("write cli-only config.yaml");
+    let before_cli_sha = sha256_hex(&fs::read(&cli_only_cfg).expect("read cli-only"));
+    let rs_home_b = tmp.path().join("rs-home-cli-only");
+    let map_trust = format!("/host/trust={}", remapped_trust_target.display());
+
+    let (ok_c1, c1_json, c1_out, c1_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home_b)],
+        &[
+            "import",
+            "--source",
+            cli_only_cfg.to_str().expect("utf8"),
+            "--map-path",
+            &map_trust,
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(ok_c1, "cli-only config apply failed: {c1_out} / {c1_err}");
+    assert!(rs_home_b.join("config.yaml").is_file());
+    assert!(!rs_home_b.join("web-settings.yaml").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(rs_home_b.join("config.yaml"))
+            .expect("stat config.yaml")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "config.yaml must be mode 0600");
+    }
+    let converted_cli_text =
+        fs::read_to_string(rs_home_b.join("config.yaml")).expect("read converted config.yaml");
+    assert!(
+        !converted_cli_text.contains(".anvil"),
+        "converted Rust config.yaml must strip legacy `.anvil` keys_dir: {converted_cli_text}"
+    );
+    assert!(
+        converted_cli_text.contains(
+            &remapped_trust_target
+                .join("trusted-keys.json")
+                .display()
+                .to_string()
+        ),
+        "trust_list_path must be remapped via --map-path: {converted_cli_text}"
+    );
+    assert!(
+        c1_json["data"]["remapped_references"]
+            .as_array()
+            .expect("remapped_references")
+            .iter()
+            .any(|r| r["field"] == json!("keys_dir")
+                && r["status"] == json!("stripped_legacy_reference")),
+        "keys_dir strip must be recorded: {c1_json:#?}"
+    );
+    assert!(
+        c1_json["data"]["unresolved_secret_setup"]
+            .as_array()
+            .expect("unresolved")
+            .iter()
+            .any(|s| s["env_var"] == json!("ANVIL_T017_UNSET_CLI_KEY")),
+        "unset api_key_env must require explicit setup: {c1_json:#?}"
+    );
+    assert_eq!(
+        before_cli_sha,
+        sha256_hex(&fs::read(&cli_only_cfg).expect("read cli-only after"))
+    );
+
+    // Verify converted Rust `config.yaml` works cleanly with `anvil-rs init`, `status`, and `doctor`!
+    let verify_repo = tmp.path().join("verify-cli-cfg-repo");
+    fs::create_dir_all(&verify_repo).expect("mkdir verify_repo");
+    let (ok_init, _, io, ie) = run_cli_with_env(
+        Some(&verify_repo),
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home_b)],
+        &["init", "--name", "Verify Cfg", "--json"],
+    );
+    assert!(
+        ok_init,
+        "init with converted config.yaml failed: {io} / {ie}"
+    );
+    let (ok_st, _, so, se) = run_cli_with_env(
+        Some(&verify_repo),
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home_b)],
+        &["status", "--json"],
+    );
+    assert!(
+        ok_st,
+        "status with converted config.yaml failed: {so} / {se}"
+    );
+    let (ok_doc, _, do_, de) = run_cli_with_env(
+        Some(&verify_repo),
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home_b)],
+        &["doctor", "--json"],
+    );
+    assert!(
+        ok_doc,
+        "doctor with converted config.yaml failed: {do_} / {de}"
+    );
+
+    // Second identical CLI conversion -> no-op!
+    let (ok_c2, c2_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home_b)],
+        &[
+            "import",
+            "--source",
+            cli_only_cfg.to_str().expect("utf8"),
+            "--map-path",
+            &map_trust,
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(ok_c2);
+    assert_eq!(c2_json["data"]["all_noop"], json!(true));
+    assert_eq!(c2_json["data"]["wrote_any_files"], json!(false));
+
+    // 3. Legacy home with BOTH valid separate YAML files + `web/config.json` (`anvil.web.config.v1`)
+    //    + sensitive files (`.env`, `keys/ed25519.pem`, `account.json`) that MUST NOT be copied.
+    let legacy_home = tmp.path().join("legacy-home-full-cfg");
+    fs::create_dir_all(legacy_home.join("web")).expect("mkdir web");
+    fs::create_dir_all(legacy_home.join("workspaces")).expect("mkdir workspaces");
+    fs::create_dir_all(legacy_home.join("keys")).expect("mkdir keys");
+    let container_ws = tmp.path().join("container-ws");
+    let (svc_main, svc_wt) = init_git_repo_with_linked_worktree(&container_ws, "app-svc");
+
+    fs::write(
+        legacy_home.join("config.yaml"),
+        "default_lease_secs: 10800\nstate_layout: home\n",
+    )
+    .expect("write home cli config.yaml");
+    fs::write(
+        legacy_home.join("web-settings.yaml"),
+        "default_actor: web-ops\nauto_expand: false\n",
+    )
+    .expect("write home web-settings.yaml");
+    fs::write(
+        legacy_home.join("web").join("config.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_id": "anvil.web.config.v1",
+            "port": 8791,
+            "allowed_https_origins": ["https://anvil.example.test"],
+            "remote_hosts": [
+                {
+                    "id": "node-b",
+                    "label": "Node B",
+                    "base_url": "https://node-b.example.test:8780"
+                }
+            ],
+            "repositories": [
+                {
+                    "id": "111111111111111111111111",
+                    "label": "App Svc",
+                    "root": "/host/ws/app-svc",
+                    "project_id": "app-svc",
+                    "expected_schema_version": 28
+                },
+                {
+                    "id": "222222222222222222222222",
+                    "label": "App Svc Worktree",
+                    "root": "/host/ws/app-svc-wt1",
+                    "project_id": "app-svc",
+                    "expected_schema_version": 28
+                }
+            ]
+        }))
+        .expect("json"),
+    )
+    .expect("write web/config.json");
+    fs::write(legacy_home.join(".env"), "TOP_SECRET=DO_NOT_COPY\n").expect("write .env");
+    fs::write(legacy_home.join("account.json"), "{\"session\":\"nope\"}\n")
+        .expect("write account.json");
+    fs::write(
+        legacy_home.join("keys").join("ed25519.pem"),
+        "PRIVATE_KEY_DO_NOT_COPY\n",
+    )
+    .expect("write pem");
+
+    let before_home_tree = snapshot_tree_hashes(&legacy_home);
+    let rs_home_c = tmp.path().join("rs-home-separate");
+    let map_ws = format!(
+        "/host/ws={}",
+        fs::canonicalize(&container_ws).expect("canon ws").display()
+    );
+
+    let (ok_sep, sep_json, sep_out, sep_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home_c)],
+        &[
+            "import",
+            "--source",
+            legacy_home.to_str().expect("utf8"),
+            "--map-path",
+            &map_ws,
+            "--config-only",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        ok_sep,
+        "separate config apply failed: {sep_out} / {sep_err}"
+    );
+    assert_eq!(sep_json["data"]["summary"]["written_count"], json!(3));
+    assert!(rs_home_c.join("config.yaml").is_file());
+    assert!(rs_home_c.join("web-settings.yaml").is_file());
+    assert!(rs_home_c.join("serve-catalog.json").is_file());
+    assert!(!rs_home_c.join(".env").exists());
+    assert!(!rs_home_c.join("account.json").exists());
+    assert!(!rs_home_c.join("keys").exists());
+    assert!(!sep_out.contains("DO_NOT_COPY") && !sep_err.contains("DO_NOT_COPY"));
+
+    // Verify converted serve-catalog.json v2 has remapped repo_root, `.anvil-rs` state_dir,
+    // deduplicated worktree (1 repo, not 2!), and mapped remote_hosts[].url!
+    let cat_val: Value = serde_json::from_str(
+        &fs::read_to_string(rs_home_c.join("serve-catalog.json")).expect("read serve-catalog"),
+    )
+    .expect("parse serve-catalog");
+    assert_eq!(cat_val["schema_version"], json!(2));
+    assert_eq!(cat_val["port"], json!(8791));
+    assert_eq!(
+        cat_val["remote_hosts"][0]["url"],
+        json!("https://node-b.example.test:8780")
+    );
+    let cat_repos = cat_val["repositories"].as_array().expect("repos");
+    assert_eq!(
+        cat_repos.len(),
+        1,
+        "linked worktree in web/config.json must deduplicate into 1 catalog repo: {cat_repos:#?}"
+    );
+    assert_eq!(
+        cat_repos[0]["repo_root"].as_str(),
+        Some(svc_main.to_str().expect("utf8"))
+    );
+    assert!(
+        cat_repos[0]["state_dir"]
+            .as_str()
+            .is_some_and(|s| s.ends_with(".anvil-rs") && !s.contains("/.anvil/")),
+        "catalog state_dir must target isolated `.anvil-rs`: {cat_repos:#?}"
+    );
+    let _ = svc_wt;
+
+    // Source legacy home is byte-exact unchanged!
+    assert_eq!(before_home_tree, snapshot_tree_hashes(&legacy_home));
+
+    // Re-running `--config-only --apply` is a 100% no-op!
+    let (ok_sep2, sep2_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home_c)],
+        &[
+            "import",
+            "--source",
+            legacy_home.to_str().expect("utf8"),
+            "--map-path",
+            &map_ws,
+            "--config-only",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(ok_sep2);
+    assert_eq!(sep2_json["data"]["all_noop"], json!(true));
+    assert_eq!(sep2_json["data"]["summary"]["unchanged_count"], json!(3));
+}
+
+#[test]
+fn import_config_transform_conflicts_replace_backup_mixed_unknown_secret_and_malformed_fail_closed()
+{
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("user-home");
+    fs::create_dir_all(&user_home).expect("mkdir user_home");
+
+    // 1. Conflicting values: two sources mapping to `web-settings.yaml` with different values!
+    let conflict_home = tmp.path().join("conflict-home");
+    fs::create_dir_all(&conflict_home).expect("mkdir conflict_home");
+    let c_web1 = conflict_home.join("config.yaml");
+    let c_web2 = conflict_home.join("web-settings.yaml");
+    fs::write(&c_web1, "default_actor: actor-a\n").expect("write c_web1");
+    fs::write(&c_web2, "default_actor: actor-b\n").expect("write c_web2");
+    let rs_conflict = tmp.path().join("rs-conflict");
+
+    let (ok_conf, conf_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_conflict)],
+        &[
+            "import",
+            "--source",
+            c_web1.to_str().expect("utf8"),
+            "--source",
+            c_web2.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(!ok_conf, "conflicting config sources must fail closed");
+    assert_eq!(conf_json["ok"], json!(false));
+    assert!(!rs_conflict.exists(), "failed apply must create zero files");
+
+    // 2. Existing destination with DIFFERENT values: refused without `--replace`,
+    //    backed up & replaced with `--replace --apply`.
+    let rs_replace = tmp.path().join("rs-replace");
+    let (ok_init_w, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_replace)],
+        &[
+            "import",
+            "--source",
+            c_web1.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(ok_init_w);
+    let prev_bytes = fs::read(rs_replace.join("web-settings.yaml")).expect("read prev");
+    let prev_sha = sha256_hex(&prev_bytes);
+
+    // Without `--replace`: MUST fail non-zero and leave previous destination untouched!
+    let (ok_no_rep, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_replace)],
+        &[
+            "import",
+            "--source",
+            c_web2.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_no_rep,
+        "differing destination without --replace must fail"
+    );
+    assert_eq!(
+        prev_sha,
+        sha256_hex(&fs::read(rs_replace.join("web-settings.yaml")).expect("read still prev"))
+    );
+
+    // With `--replace --apply`: backs up previous file byte-for-byte and replaces atomically!
+    let (ok_rep, rep_json, rep_out, rep_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_replace)],
+        &[
+            "import",
+            "--source",
+            c_web2.to_str().expect("utf8"),
+            "--replace",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(ok_rep, "--replace --apply failed: {rep_out} / {rep_err}");
+    assert_eq!(
+        rep_json["data"]["config_conversions"][0]["outcome"],
+        json!("replaced")
+    );
+    let backup_path = PathBuf::from(
+        rep_json["data"]["config_conversions"][0]["backup_path"]
+            .as_str()
+            .expect("backup_path"),
+    );
+    assert!(backup_path.is_file(), "backup file must exist");
+    assert_eq!(
+        prev_sha,
+        sha256_hex(&fs::read(&backup_path).expect("read backup")),
+        "backup must preserve previous destination bytes exactly"
+    );
+    let replaced_text =
+        fs::read_to_string(rs_replace.join("web-settings.yaml")).expect("read replaced");
+    assert!(replaced_text.contains("actor-b"));
+
+    // 3. Mixed CLI+Web, ambiguous overlapping key, unknown schema, literal secret, malformed YAML,
+    //    and direct sensitive `.env` MUST ALL exit non-zero with ZERO destination files written
+    //    and ZERO secret/content leakage!
+    let secret_lit = "sk-ant-api03-T017-FORBIDDEN-SECRET-LITERAL-999999";
+    let cases: [(&str, &str); 6] = [
+        (
+            "mixed.yaml",
+            "default_lease_secs: 3600\ndefault_actor: mixed-actor\n",
+        ),
+        ("ambiguous.yaml", "auto_expand_threshold: 4\n"),
+        ("unknown.yaml", "totally_unknown_key: 123\n"),
+        ("secret.yaml", &format!("default_actor: \"{secret_lit}\"\n")),
+        ("malformed.yaml", "default_lease_secs: [unclosed\n"),
+        ("anchor-bomb.yaml", "a: &a [1, 2]\nb: *a\n"),
+    ];
+    for (fname, body) in cases {
+        let case_dir = tmp.path().join(format!("case-{fname}"));
+        let rs_case = tmp.path().join(format!("rs-{fname}"));
+        fs::create_dir_all(&case_dir).expect("mkdir case");
+        let fpath = case_dir.join(fname);
+        fs::write(&fpath, body).expect("write case");
+        let before_src_sha = sha256_hex(&fs::read(&fpath).expect("read case"));
+
+        let (ok, json_out, stdout, stderr) = run_cli_with_env(
+            None,
+            &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_case)],
+            &[
+                "import",
+                "--source",
+                fpath.to_str().expect("utf8"),
+                "--apply",
+                "--json",
+            ],
+        );
+        assert!(
+            !ok,
+            "invalid config case `{fname}` must fail non-zero: {stdout} / {stderr}"
+        );
+        assert_eq!(json_out["ok"], json!(false));
+        assert!(
+            !rs_case.exists(),
+            "failed case `{fname}` must not create destination home"
+        );
+        assert!(
+            !stdout.contains(secret_lit) && !stderr.contains(secret_lit),
+            "case `{fname}` leaked secret literal!"
+        );
+        assert_eq!(
+            before_src_sha,
+            sha256_hex(&fs::read(&fpath).expect("read case after"))
+        );
+    }
+
+    // 4. All-or-nothing atomicity: valid CLI config + malformed Web config in one `--apply` -> ZERO files written!
+    let atomic_dir = tmp.path().join("atomic-all-or-nothing");
+    let rs_atomic = tmp.path().join("rs-atomic");
+    fs::create_dir_all(&atomic_dir).expect("mkdir atomic");
+    let good_cli = atomic_dir.join("config.yaml");
+    let bad_web = atomic_dir.join("web-settings.yaml");
+    fs::write(&good_cli, "default_lease_secs: 3600\n").expect("write good_cli");
+    fs::write(&bad_web, "unknown_bad_key: true\n").expect("write bad_web");
+    let (ok_atom, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_atomic)],
+        &[
+            "import",
+            "--source",
+            good_cli.to_str().expect("utf8"),
+            "--source",
+            bad_web.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_atom,
+        "partial invalid config batch must fail atomically"
+    );
+    assert!(
+        !rs_atomic.exists(),
+        "atomic failure must write zero destination files"
+    );
+
+    // 5. Direct `.env` file with `--apply` is refused and never copied!
+    let env_file = tmp.path().join(".env");
+    let rs_env = tmp.path().join("rs-env");
+    fs::write(&env_file, "API_TOKEN=NEVER_COPY\n").expect("write .env");
+    let (ok_env, _, env_out, env_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_env)],
+        &[
+            "import",
+            "--source",
+            env_file.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(!ok_env);
+    assert!(!rs_env.exists());
+    assert!(!env_out.contains("NEVER_COPY") && !env_err.contains("NEVER_COPY"));
+
+    // 6. Secret-bearing JSON config (`web/config.json` & `serve-catalog.json`) MUST fail closed
+    //    on `--apply` even when paired with a valid sibling CLI `config.yaml` (all-or-nothing!).
+    let json_sec_home = tmp.path().join("json-secret-home");
+    let rs_json_sec = tmp.path().join("rs-json-secret");
+    fs::create_dir_all(json_sec_home.join("web")).expect("mkdir web");
+    fs::write(
+        json_sec_home.join("config.yaml"),
+        "default_lease_secs: 3600\n",
+    )
+    .expect("write sibling valid config.yaml");
+    fs::write(
+        json_sec_home.join("web").join("config.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_id": "anvil.web.config.v1",
+            "port": 8780,
+            "remote_hosts": [{
+                "id": "bad-node",
+                "label": secret_lit,
+                "base_url": "https://node.example.test:8780"
+            }]
+        }))
+        .expect("json"),
+    )
+    .expect("write secret web/config.json");
+
+    let (ok_jsec, jsec_json, jsec_out, jsec_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_json_sec)],
+        &[
+            "import",
+            "--source",
+            json_sec_home.to_str().expect("utf8"),
+            "--config-only",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_jsec,
+        "secret-bearing web/config.json must fail closed on --apply: {jsec_out} / {jsec_err}"
+    );
+    assert_eq!(jsec_json["ok"], json!(false));
+    assert!(
+        !rs_json_sec.exists(),
+        "secret-bearing JSON config must abort sibling config.yaml write atomically"
+    );
+    assert!(!jsec_out.contains(secret_lit) && !jsec_err.contains(secret_lit));
+
+    // 7. Pre-validated `StoredGlobalSettings` invariant violation (`score_ceiling: 99`, forbidden
+    //    `llm_model` prefix, non-HTTPS `custom_base_url`) MUST abort multi-file `--apply` BEFORE
+    //    writing sibling valid `config.yaml`!
+    for (label, bad_web_body) in [
+        ("bad-ceiling", "score_ceiling: 99\n"),
+        (
+            "bad-model-prefix",
+            "llm_model: \"https://evil.example.test/m\"\n",
+        ),
+        (
+            "bad-http-url",
+            "custom_base_url: \"http://remote.example.test:8080\"\n",
+        ),
+        ("lowercase-env", "custom_api_key_env: \"lowercase_key\"\n"),
+    ] {
+        let inv_dir = tmp.path().join(format!("inv-{label}"));
+        let rs_inv = tmp.path().join(format!("rs-inv-{label}"));
+        fs::create_dir_all(&inv_dir).expect("mkdir inv_dir");
+        let valid_cli = inv_dir.join("config.yaml");
+        let invalid_web = inv_dir.join("web-settings.yaml");
+        fs::write(&valid_cli, "default_lease_secs: 3600\n").expect("write valid_cli");
+        fs::write(&invalid_web, bad_web_body).expect("write invalid_web");
+
+        let (ok_inv, inv_json, inv_out, inv_err) = run_cli_with_env(
+            None,
+            &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_inv)],
+            &[
+                "import",
+                "--source",
+                valid_cli.to_str().expect("utf8"),
+                "--source",
+                invalid_web.to_str().expect("utf8"),
+                "--apply",
+                "--json",
+            ],
+        );
+        assert!(
+            !ok_inv,
+            "invalid web settings `{label}` must fail closed before writing sibling config.yaml: {inv_out} / {inv_err}"
+        );
+        assert_eq!(inv_json["ok"], json!(false));
+        assert!(
+            !rs_inv.exists(),
+            "all-or-nothing batch `{label}` must write zero destination files"
+        );
+    }
+
+    // 8. Semantic CLI invariant failure (`default_lease_secs: 0`) must also fail in staging
+    //    before writing sibling valid `web-settings.yaml`!
+    let bad_cli_dir = tmp.path().join("inv-bad-cli");
+    let rs_bad_cli = tmp.path().join("rs-inv-bad-cli");
+    fs::create_dir_all(&bad_cli_dir).expect("mkdir bad_cli_dir");
+    fs::write(bad_cli_dir.join("config.yaml"), "default_lease_secs: 0\n").expect("write bad cli");
+    fs::write(
+        bad_cli_dir.join("web-settings.yaml"),
+        "default_actor: valid-actor\n",
+    )
+    .expect("write valid web");
+    let (ok_bcli, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_bad_cli)],
+        &[
+            "import",
+            "--source",
+            bad_cli_dir.join("config.yaml").to_str().expect("utf8"),
+            "--source",
+            bad_cli_dir
+                .join("web-settings.yaml")
+                .to_str()
+                .expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(!ok_bcli, "default_lease_secs=0 must fail pre-write staging");
+    assert!(!rs_bad_cli.exists());
+
+    // 9. Direct state directory with `--config-only --state-dir --apply` converts `<state_dir>/config.yaml`
+    //    (including empty nested `evidence_gate: {}` round-trip!).
+    let direct_src = tmp.path().join("direct-state-src");
+    let direct_dst = tmp.path().join("direct-state-dst");
+    fs::create_dir_all(&direct_src).expect("mkdir direct_src");
+    write_synthetic_sqlite_db(&direct_src.join("state.db"), 28);
+    fs::write(
+        direct_src.join("config.yaml"),
+        "default_lease_secs: 3600\nevidence_gate: {}\n",
+    )
+    .expect("write direct config.yaml");
+    let (ok_ds, ds_json, ds_out, ds_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_bad_cli)],
+        &[
+            "import",
+            "--state-dir",
+            direct_dst.to_str().expect("utf8"),
+            "--source",
+            direct_src.to_str().expect("utf8"),
+            "--config-only",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        ok_ds,
+        "direct state --config-only --apply failed: {ds_out} / {ds_err}"
+    );
+    assert_eq!(ds_json["data"]["summary"]["written_count"], json!(1));
+    assert!(direct_dst.join("config.yaml").is_file());
+}
