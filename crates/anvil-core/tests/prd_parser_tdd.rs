@@ -1722,3 +1722,78 @@ fn rich_metadata_adjacent_values_and_https_paths_preserve_scope() {
     assert!(block.required);
     assert_eq!(block.asset_references, ["https://example.test/docs:alpha"]);
 }
+
+#[test]
+fn packet_controls_keep_wrapped_qualifiers_and_nested_fragments_once() {
+    let controls = r#"
+## Non-Goals
+
+- Replicate data
+  to a remote service.
+- Export user files
+without explicit consent.
+
+<!-- skipped -->
+```markdown
+- This example is not a control.
+```
+
+## Decisions
+
+- D007: Permit access only
+  to the owner.
+
+  Keep the following layout:
+
+  ```text
+  output/
+    draft
+  ```
+  - Preserve indentation.
+- D008: Sync explicitly.
+"#;
+    for separator in ["\n", "\r\n"] {
+        let source = format!("{LEAN_SPEC}{controls}").replace('\n', separator);
+        let parsed = parse_prd(&source).unwrap();
+        assert_eq!(
+            parsed.non_goals,
+            [
+                format!("Replicate data{separator}  to a remote service."),
+                format!("Export user files{separator}without explicit consent.")
+            ]
+        );
+        let start = source.find("D007:").unwrap();
+        let end = source.find("- D008:").unwrap();
+        assert_eq!(
+            parsed.decisions,
+            [source[start..end].trim_end(), "D008: Sync explicitly."]
+        );
+    }
+}
+
+#[test]
+fn packet_controls_accept_prose_and_numbered_items_but_ignore_empty_sections() {
+    let source = format!(
+        "{LEAN_SPEC}
+## Decisions
+D003: Keep drafts local.
+
+1. D004: Use atomic writes.
+2. D005: Keep the
+   previous version.
+
+## Non-Goals
+None declared.
+"
+    );
+    let parsed = parse_prd(&source).unwrap();
+    assert_eq!(
+        parsed.decisions,
+        [
+            "D003: Keep drafts local.",
+            "D004: Use atomic writes.",
+            "D005: Keep the\n   previous version."
+        ]
+    );
+    assert!(parsed.non_goals.is_empty());
+}

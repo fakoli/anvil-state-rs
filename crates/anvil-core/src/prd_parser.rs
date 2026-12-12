@@ -1871,10 +1871,45 @@ fn parse_optional_bullet_section(
         return Vec::new();
     };
     let body = strip_html_comments_preserving_lines(&markdown[start..end]);
+    if matches!(key, "decisions" | "non-goals") {
+        return packet_controls(&body);
+    }
     extract_bullets(&body)
         .into_iter()
         .map(|(_, text)| text)
         .collect()
+}
+
+// A mandatory control is one complete Markdown item or standalone paragraph.
+// Slice the source so wrapping, nested lists and fenced layouts survive verbatim.
+fn packet_controls(body: &str) -> Vec<String> {
+    let mut controls = Vec::new();
+    let mut covered_until = 0;
+    for (event, range) in MdParser::new(body).into_offset_iter() {
+        if range.start < covered_until {
+            continue;
+        }
+        let text = match event {
+            MdEvent::Start(Tag::Item) => {
+                covered_until = range.end;
+                let Some((_, content)) = body[range].trim_start().split_once(char::is_whitespace)
+                else {
+                    continue;
+                };
+                content.trim()
+            }
+            MdEvent::Start(Tag::Paragraph) => body[range].trim(),
+            MdEvent::Start(Tag::BlockQuote(_)) => {
+                covered_until = range.end;
+                continue;
+            }
+            _ => continue,
+        };
+        if !text.is_empty() && !is_none_placeholder(text) {
+            controls.push(text.to_owned());
+        }
+    }
+    controls
 }
 
 fn extract_bullets(body: &str) -> Vec<(usize, String)> {
