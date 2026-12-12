@@ -55,6 +55,7 @@ import { SettingsModal } from "./components/SettingsModal";
 import { SplitPane } from "./components/SplitPane";
 import { TaskEditor } from "./components/TaskEditor";
 import {
+  DEFAULT_HOST_ID,
   getActiveHost,
   loadHostStore,
   mergeGatewayHosts,
@@ -159,6 +160,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
 
   const activeHost = useMemo(() => getActiveHost(hostStore), [hostStore]);
   const activeHostToken = hostTokens[activeHost.id] ?? null;
+  const localHostToken = hostTokens[DEFAULT_HOST_ID] ?? null;
 
   const client = useMemo(() => {
     if (providedClient && !hasSwitchedHost) {
@@ -237,6 +239,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     bundles?: string;
     conflicts?: string;
   }>({});
+  const [catalogAuthError, setCatalogAuthError] = useState<boolean>(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const [bundlesAfterCursor, setBundlesAfterCursor] = useState<string | undefined>(undefined);
 
@@ -349,6 +352,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           return;
         }
         setCatalog(nextCatalog);
+        setCatalogAuthError(false);
         setSelectedRepoId((current) => {
           const preferred = pendingSelectRepoIdRef.current;
           const nextId = resolveSelectedRepoId(nextCatalog, current, preferred);
@@ -366,6 +370,9 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         ) {
           return;
         }
+        const isAuthFailure =
+          err instanceof ApiV2ClientError && (err.status === 401 || err.status === 403);
+        setCatalogAuthError(isAuthFailure);
         const message = formatError(err, "Failed to load Anvil catalog.");
         setErrors((prev) => ({ ...prev, catalog: message }));
         return;
@@ -383,6 +390,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     const controller = new AbortController();
     const originClient = new AnvilApiClient({
       baseUrl: "",
+      bearerToken: localHostToken,
       fetchImpl: providedClient?.getFetchImpl(),
     });
     void originClient
@@ -410,7 +418,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         // Optional gateway discovery; standalone/older controllers omit /api/v2/hosts.
       });
     return () => controller.abort();
-  }, [providedClient]);
+  }, [providedClient, localHostToken]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -764,10 +772,24 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   }, [client, selectedRepoId, hasRunningScoreJob, upsertScoreJob]);
 
   const eventsUrl = useMemo(() => client.getEventsUrl(), [client]);
+  const openEventsStream = useMemo<UseFrontierEventsOptions["openStream"]>(() => {
+    if (createEventSource) {
+      return undefined;
+    }
+    return (signal) => client.openEventsStream(undefined, { signal });
+  }, [client, createEventSource]);
   const frontier = useFrontierEvents({
     eventsUrl,
     enabled: catalog !== null,
+    openStream: openEventsStream,
     createEventSource,
+    onAuthError: (err) => {
+      setCatalogAuthError(true);
+      setErrors((prev) => ({
+        ...prev,
+        catalog: formatError(err, "Authentication failed for live event stream."),
+      }));
+    },
     onFrontier: (event, meta) => {
       setFrontierLog((prev) => [event, ...prev].slice(0, 30));
       const nextSigs: Record<string, string> = {};
@@ -874,9 +896,21 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           return;
         }
         setCatalog(nextCatalog);
+        setCatalogAuthError(false);
         setErrors((prev) => (prev.catalog === undefined ? prev : { ...prev, catalog: undefined }));
       })
-      .catch(() => {
+      .catch((err) => {
+        if (
+          seq === bootstrapSeqRef.current &&
+          err instanceof ApiV2ClientError &&
+          (err.status === 401 || err.status === 403)
+        ) {
+          setCatalogAuthError(true);
+          setErrors((prev) => ({
+            ...prev,
+            catalog: formatError(err, "Authentication required."),
+          }));
+        }
         // Keep active view visible; refreshTick below also retries snapshot/inbox.
       });
     setRefreshTick((count) => count + 1);
@@ -904,6 +938,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   useEffect(() => {
     if (
       catalog === null ||
+      catalogAuthError ||
       (frontier.status !== "reconnecting" && frontier.status !== "offline")
     ) {
       return;
@@ -912,7 +947,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       handleManualRefresh();
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [catalog, frontier.status, handleManualRefresh]);
+  }, [catalog, catalogAuthError, frontier.status, handleManualRefresh]);
 
   const repositories = catalog?.repositories ?? [];
   const selectedRepo = repositories.find((repo) => repo.id === selectedRepoId) ?? null;
@@ -970,6 +1005,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     setMergeCheckLoadingByTaskKey({});
     setMergeCheckErrorByTaskKey({});
     setErrors({});
+    setCatalogAuthError(false);
     setNoticeBanner(null);
     setPendingModal(null);
     setModalBusy(false);
@@ -2862,7 +2898,16 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
 
         {errorMessage && (
           <div className="status-banner" role="alert">
-            {errorMessage}
+            <span>{errorMessage}</span>
+            {catalogAuthError && (
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setHostManagerOpen(true)}
+              >
+                Configure Host Auth
+              </button>
+            )}
           </div>
         )}
         {noticeBanner && (

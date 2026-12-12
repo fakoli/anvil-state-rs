@@ -1060,4 +1060,176 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
     expect(screen.queryByText("Primary Local Task")).toBeNull();
     expect(sources.some((s) => s.url === "/hosts/companion-node/api/v2/events")).toBe(true);
   });
+
+  it("connects in-memory key entry directly to authenticated fetch SSE without query or storage leaks", async () => {
+    const validKey = "anvil-v04-t011-unit-secret-key-9876543210";
+    const encoder = new TextEncoder();
+    const seenEventRequests: Array<{ url: string; auth: string | null }> = [];
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const auth = headers["Authorization"] ?? null;
+
+      expect(url).not.toContain(validKey);
+      if (url.includes("/api/v2/events")) {
+        seenEventRequests.push({ url, auth });
+        if (auth !== `Bearer ${validKey}`) {
+          return jsonResponse(
+            { ok: false, error: { code: "unauthorized", message: "Missing bearer token." } },
+            401,
+          );
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+            controller.enqueue(
+              encoder.encode(
+                `event: hello\ndata: ${JSON.stringify({
+                  api_version: "2.0",
+                  observed_at: "2026-12-12T00:00:00Z",
+                  repositories: [
+                    {
+                      repository_id: REPO_A_ID,
+                      available: true,
+                      event_count: 1,
+                      frontier_sha256: "c".repeat(64),
+                      size_bytes: 256,
+                    },
+                  ],
+                })}\n\n`,
+              ),
+            );
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+
+      if (auth !== `Bearer ${validKey}`) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: { code: "unauthorized", message: "Missing or duplicate Authorization header." },
+          },
+          401,
+        );
+      }
+
+      if (url.endsWith("/api/v2/hosts")) {
+        return jsonResponse({
+          schema_id: "anvil.api.v2.hosts",
+          local: { id: "local", label: "Local Controller" },
+          remote_hosts: [],
+        });
+      }
+      if (url.endsWith("/api/v2/catalog")) {
+        return jsonResponse({
+          api_version: "2.0",
+          machine: { id: "local", kind: "local", label: "container-node" },
+          repositories: [
+            {
+              id: REPO_A_ID,
+              label: "Protected Repo",
+              project_id: "protected",
+              expected_schema_version: 28,
+              native_writer: true,
+              writable: true,
+            },
+          ],
+          workflow: { enabled: true, actor: "operator", reason: null },
+          csrf_token: "csrf-auth-sse",
+        });
+      }
+      if (url.endsWith(`/api/v2/repositories/${REPO_A_ID}/snapshot`)) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-12T00:00:00Z",
+          machine: { id: "local", kind: "local", label: "container-node" },
+          repository: {
+            id: REPO_A_ID,
+            label: "Protected Repo",
+            project_id: "protected",
+            expected_schema_version: 28,
+            native_writer: true,
+            writable: true,
+          },
+          snapshot: {
+            payload: {
+              project: { name: "Protected Repo", id: "protected" },
+              prds: [{ id: "default", title: "Default PRD", status: "approved", revision: 1 }],
+              tasks: [
+                {
+                  id: "T001",
+                  prd_id: "default",
+                  title: "Authenticated SSE Task",
+                  status: "ready",
+                  priority: "high",
+                  revision: 1,
+                },
+              ],
+            },
+          },
+          workflow: { enabled: true, actor: "operator", reason: null },
+        });
+      }
+      if (url.endsWith("/api/v2/inbox")) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-12T00:00:00Z",
+          summary: {
+            repositories_total: 1,
+            repositories_ok: 1,
+            repositories_failed: 0,
+            needs_review_count: 0,
+            decision_count: 0,
+          },
+          tasks: [],
+          decisions: [],
+          repository_errors: [],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const { unmount } = render(<App client={new AnvilApiClient({ fetchImpl: fetchMock })} />);
+
+    // Initial unauthenticated load shows 401 alert + Configure Host Auth button, and does NOT open SSE.
+    const authBtn = await screen.findByRole("button", { name: "Configure Host Auth" });
+    expect(seenEventRequests).toHaveLength(0);
+
+    fireEvent.click(authBtn);
+    const dialog = await screen.findByRole("dialog", { name: /Manage Workbench Host Profiles/i });
+    const localRow = dialog.querySelector('[data-host-id="local-controller"]') as HTMLElement;
+    fireEvent.click(within(localRow).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(dialog).getByLabelText(/Bearer Token/i), {
+      target: { value: validKey },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save Changes" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close host manager" }));
+
+    // Catalog, snapshot, and authenticated fetch SSE connect via Authorization header only.
+    await screen.findByText("Authenticated SSE Task");
+    await screen.findByText("Frontier: connected");
+    expect(seenEventRequests).toHaveLength(1);
+    expect(seenEventRequests[0]?.auth).toBe(`Bearer ${validKey}`);
+    expect(seenEventRequests[0]?.url).toMatch(/\/api\/v2\/events$/);
+
+    // Key is never persisted to localStorage or sessionStorage.
+    expect(window.localStorage.getItem(HOSTS_STORAGE_KEY) ?? "").not.toContain(validKey);
+    expect(JSON.stringify(window.localStorage)).not.toContain(validKey);
+    expect(JSON.stringify(window.sessionStorage)).not.toContain(validKey);
+
+    unmount();
+    if (streamController) {
+      try {
+        (streamController as ReadableStreamDefaultController<Uint8Array>).close();
+      } catch {
+        // Stream already cancelled by unmount.
+      }
+    }
+  });
 });
