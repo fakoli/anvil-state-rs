@@ -2,6 +2,12 @@
 
 Clean-slate Rust 2024 implementation of the **Anvil State** event-sourced project-state engine (MSRV `1.89`, `resolver = "3"`, `unsafe_code = "forbid"`).
 
+## Delivery principle
+
+Keep verified work moving. Coordinate conflicting changes, let independent tasks proceed in parallel and interrupt the owner only for decisions that need their authority. Every accepted task still needs evidence.
+
+The [architecture guide](docs/architecture.md) explains how claims, approvals and proof work together. It also describes a [proposed closing procedure](docs/architecture.md#proposed-closing-procedure) for finding defects across completed tasks.
+
 ## Workspace Layout
 
 - `crates/anvil-core`: Pure domain engine — zero-cost validated newtype IDs and conflict-path normalization, strongly typed `#[serde(deny_unknown_fields)]` models with strict RFC 3339 `Z` timestamps, pure state transitions with strict evidence gating ON by default, single canonical UTF-8 JSON encoder + NUL-delimited domain-separated SHA-256 hashing, Ed25519 `0600` PKCS#8 PEM (`O_NOFOLLOW`) signing + `verify_strict` + fail-closed trust lists, and bounded subprocess verification (`verify`).
