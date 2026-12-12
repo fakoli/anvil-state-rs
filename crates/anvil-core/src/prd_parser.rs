@@ -410,6 +410,84 @@ pub struct ParsedTask {
     pub line: usize,
 }
 
+/// Maximum raw body and, separately, expanded asset reference bytes per rich section.
+pub const MAX_RICH_SECTION_BYTES: usize = 32 * 1024;
+
+/// A rich H2 and its aliases share one identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RichSectionKind {
+    /// Problem statement and motivation.
+    ProblemStatement,
+    /// Target users and journeys.
+    TargetUsers,
+    /// Success metrics and KPIs.
+    SuccessMetrics,
+    /// Mandatory architecture, security and migration constraints.
+    Architecture,
+    /// Edge cases and failure modes.
+    EdgeCases,
+    /// Rollout, observability and rollback.
+    Rollout,
+}
+
+impl RichSectionKind {
+    fn from_heading(name: &str) -> Option<Self> {
+        match name {
+            "problem statement" | "problem statement & why now" => Some(Self::ProblemStatement),
+            "target users & journeys" | "target users & user journeys" => Some(Self::TargetUsers),
+            "success metrics & kpis" => Some(Self::SuccessMetrics),
+            "architecture & technical constraints"
+            | "architecture, security & migration constraints" => Some(Self::Architecture),
+            "edge cases & failure modes" => Some(Self::EdgeCases),
+            "rollout, observability & rollback" => Some(Self::Rollout),
+            _ => None,
+        }
+    }
+}
+
+/// Global section preamble or one H3 subsection, including its original Markdown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RichBlock {
+    /// Exact Markdown, including any H3 heading, metadata and line endings.
+    pub markdown: String,
+    /// An empty list means the block applies to all requirements.
+    pub requirement_ids: Vec<String>,
+    /// True for all architecture blocks and other explicitly required blocks.
+    pub required: bool,
+    /// Resolved Markdown destinations only. No asset is loaded.
+    pub asset_references: Vec<String>,
+}
+
+/// One optional rich H2 section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RichSection {
+    /// Canonical section identity.
+    pub kind: RichSectionKind,
+    /// Original H2 title, preserving any alias.
+    pub heading: String,
+    /// Global preamble, if present, followed by H3 subsections.
+    pub blocks: Vec<RichBlock>,
+}
+
+/// Sections and their blocks retain document order for deterministic packet selection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdRichContext {
+    /// At most one occurrence of each section kind.
+    pub sections: Vec<RichSection>,
+}
+
+impl PrdRichContext {
+    /// Whether this PRD has no rich sections.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sections.is_empty()
+    }
+}
+
 /// Complete deterministic parse output of a CommonMark PRD document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -441,6 +519,9 @@ pub struct ParsedPrd {
     pub features: Vec<ParsedFeature>,
     /// Parsed task blocks.
     pub tasks: Vec<ParsedTask>,
+    /// Omitted for lean PRDs to retain their existing wire format.
+    #[serde(default, skip_serializing_if = "PrdRichContext::is_empty")]
+    pub rich_context: PrdRichContext,
     /// Exact SHA-256 of raw UTF-8 source markdown.
     pub source_sha256: String,
     /// Title-invariant SHA-256 replacing only the first root-level ATX H1 title with a fixed sentinel.
@@ -560,6 +641,7 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         .collect();
 
     let mut sections: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+    let mut rich_headings = Vec::new();
     for (pos, &heading_idx) in h2_indices.iter().enumerate() {
         let h2 = &headings[heading_idx];
         let norm_name = normalize_section_name(&h2.text);
@@ -577,6 +659,19 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
                 format!("Duplicate H2 section '## {}'", h2.text),
             );
             continue;
+        }
+        if let Some(kind) = RichSectionKind::from_heading(&norm_name) {
+            if rich_headings.iter().any(|&(seen, _, _)| seen == kind) {
+                diags.push(
+                    &h2.text,
+                    h2.line,
+                    PrdErrorCode::DuplicateId,
+                    "Duplicate rich section under another heading alias.",
+                );
+                continue;
+            }
+            let next = h2_indices.get(pos + 1).copied().unwrap_or(headings.len());
+            rich_headings.push((kind, &headings[heading_idx..next], body_end));
         }
         sections.insert(norm_name, (h2.line, body_start, body_end));
     }
@@ -631,6 +726,14 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         Vec::new()
     };
     let known_req_ids: BTreeSet<String> = requirements.iter().map(|r| r.id.clone()).collect();
+
+    let rich_context = parse_rich_context(
+        markdown,
+        &rich_headings,
+        &line_starts,
+        &known_req_ids,
+        &mut diags,
+    );
 
     // 7. Parse Typed A### Assumptions (single-line fields, bounds, unknown req refs)
     let assumptions = if let Some(&(_line, start, end)) = sections.get("assumptions") {
@@ -708,8 +811,301 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         assumptions,
         features,
         tasks,
+        rich_context,
         source_sha256,
         material_sha256,
+    })
+}
+
+fn parse_rich_context(
+    markdown: &str,
+    sections: &[(RichSectionKind, &[RootHeading], usize)],
+    line_starts: &[usize],
+    known_req_ids: &BTreeSet<String>,
+    diags: &mut DiagCollector,
+) -> PrdRichContext {
+    let mut rich = PrdRichContext::default();
+    if sections.is_empty() {
+        return rich;
+    }
+    // Resolve references in the full document, even when a definition occurs in
+    // another block. CommonMark excludes code, comments and escaped markers.
+    let mut annotations = MdParser::new(markdown).into_offset_iter().peekable();
+    // CommonMark offsets omit up to three leading spaces on an ATX heading.
+    // Preserve them even in Markdown with bare CR line endings.
+    let heading_start = |offset: usize| {
+        markdown[..offset]
+            .rfind(['\r', '\n'])
+            .map_or(0, |pos| pos + 1)
+    };
+    for &(kind, headings, end) in sections {
+        let h2 = &headings[0];
+        let end = if end < markdown.len() {
+            heading_start(end)
+        } else {
+            end
+        };
+        let body = &markdown[h2.end..end];
+        if body.len() > MAX_RICH_SECTION_BYTES {
+            diags.push(
+                &h2.text,
+                h2.line,
+                PrdErrorCode::InputTooLarge,
+                "Rich section exceeds 32 KiB.",
+            );
+            continue;
+        }
+        if body
+            .chars()
+            .any(|c| !matches!(c, '\r' | '\n' | '\t') && is_unsafe_control_or_format_char(c))
+        {
+            diags.push(
+                &h2.text,
+                h2.line,
+                PrdErrorCode::UnsafeControlChar,
+                "Rich section contains forbidden control or format characters.",
+            );
+            continue;
+        }
+        let mut asset_bytes = 0;
+        let mut blocks = Vec::new();
+        let mut boundaries = headings
+            .iter()
+            .filter(|h| matches!(h.level, 2 | 3))
+            .peekable();
+        while let Some(heading) = boundaries.next() {
+            let start = if heading.level == 2 {
+                heading.end
+            } else {
+                heading_start(heading.start)
+            };
+            let stop = boundaries
+                .peek()
+                .map_or(end, |next| heading_start(next.start));
+            let raw = &markdown[start..stop];
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let mut asset_references = Vec::new();
+            let mut metadata = RichMetadata {
+                next: (heading.level == 3).then_some(heading.end),
+                ..Default::default()
+            };
+            while let Some((event, range)) = annotations.next_if(|(_, range)| range.start < stop) {
+                let offset = range.start;
+                if offset < start {
+                    continue;
+                }
+                let line = byte_offset_to_line(line_starts, offset);
+                let prefix = markdown[line_starts[line - 1]..offset].trim_end_matches([' ', '\t']);
+                match event {
+                    MdEvent::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                        asset_bytes += dest_url.len();
+                        if asset_bytes > MAX_RICH_SECTION_BYTES {
+                            diags.push(
+                                &h2.text,
+                                line,
+                                PrdErrorCode::InputTooLarge,
+                                "Expanded asset references exceed 32 KiB.",
+                            );
+                            break;
+                        }
+                        if is_safe_rich_asset(&dest_url) {
+                            asset_references.push(dest_url.into_string());
+                        } else {
+                            diags.push(
+                                &h2.text,
+                                line,
+                                PrdErrorCode::MalformedField,
+                                "Expected a repository-relative asset path or HTTPS link.",
+                            );
+                        }
+                    }
+                    MdEvent::Start(Tag::Strong) if prefix.is_empty() || prefix.ends_with('\r') => {
+                        metadata.parse_field(markdown, offset, line, known_req_ids, diags);
+                    }
+                    // CommonMark emits a literal closing bracket instead of a link
+                    // event for e.g. [design](docs/unescaped space.png).
+                    MdEvent::Text(text)
+                        if text.as_ref() == "]"
+                            && markdown[offset..].starts_with("](")
+                            && prefix.rsplit_once('[').is_some_and(|(before, label)| {
+                                !before.ends_with('\\') && !label.contains(']')
+                            }) =>
+                    {
+                        diags.push(
+                            &h2.text,
+                            line,
+                            PrdErrorCode::MalformedField,
+                            "Malformed inline asset reference.",
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            blocks.push(RichBlock {
+                markdown: raw.to_owned(),
+                requirement_ids: metadata.requirement_ids,
+                required: kind == RichSectionKind::Architecture || metadata.required == Some(true),
+                asset_references,
+            });
+        }
+        rich.sections.push(RichSection {
+            kind,
+            heading: h2.text.clone(),
+            blocks,
+        });
+    }
+    rich
+}
+
+#[derive(Default)]
+struct RichMetadata {
+    next: Option<usize>,
+    requirement_ids: Vec<String>,
+    required: Option<bool>,
+}
+
+impl RichMetadata {
+    fn parse_field(
+        &mut self,
+        markdown: &str,
+        offset: usize,
+        line: usize,
+        known_req_ids: &BTreeSet<String>,
+        diags: &mut DiagCollector,
+    ) {
+        let field = markdown[offset..]
+            .split(['\n', '\r'])
+            .next()
+            .unwrap_or_default();
+        let requirements = strip_bold_field(field, "Requirements");
+        let required = strip_bold_field(field, "Required");
+        if requirements.is_none() && required.is_none() {
+            if field.starts_with("**Requirements**") || field.starts_with("**Required**") {
+                diags.push(
+                    "rich context",
+                    line,
+                    PrdErrorCode::MalformedField,
+                    "Missing colon in scope metadata.",
+                );
+            }
+            return;
+        }
+        let gap = self.next.and_then(|start| markdown.get(start..offset));
+        if !gap.is_some_and(|text| text.trim().is_empty()) {
+            diags.push(
+                "rich context",
+                line,
+                PrdErrorCode::MalformedField,
+                "Expected scope metadata immediately after an H3 heading.",
+            );
+            return;
+        }
+        self.next = Some(offset + field.len());
+        if let Some(value) = requirements {
+            if !self.requirement_ids.is_empty() || value.split(',').any(|id| id.trim().is_empty()) {
+                diags.push(
+                    "rich context",
+                    line,
+                    PrdErrorCode::MalformedField,
+                    "Expected one non-empty list of requirement IDs.",
+                );
+            } else {
+                self.requirement_ids =
+                    parse_req_ref_list(value, "rich context", line, known_req_ids, diags);
+            }
+        } else if let Some(value) = required {
+            if self.required.is_some() || !matches!(value, "true" | "false") {
+                diags.push(
+                    "rich context",
+                    line,
+                    PrdErrorCode::MalformedField,
+                    "Expected one **Required:** true or false marker.",
+                );
+            } else {
+                self.required = Some(value == "true");
+            }
+        }
+    }
+}
+
+/// Validate a CommonMark destination without resolving or fetching it.
+/// Keep the original spelling in the block. Only inspect the decoded path for
+/// traversal, so an escaped space in a file name stays intact in the source.
+fn is_safe_rich_asset(destination: &str) -> bool {
+    if destination
+        .chars()
+        .any(|ch| ch.is_whitespace() || is_unsafe_control_or_format_char(ch))
+        || destination.contains('\\')
+    {
+        return false;
+    }
+    let location = destination.split(['?', '#']).next().unwrap_or_default();
+    let path = if let Some((scheme, rest)) = location.split_once("://") {
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if !scheme.eq_ignore_ascii_case("https") || !valid_asset_authority(authority) {
+            return false;
+        }
+        path
+    } else {
+        if location.is_empty() || location.starts_with('/') || location.contains(':') {
+            return false;
+        }
+        location
+    };
+
+    for segment in path.split('/') {
+        let mut decoded = Vec::with_capacity(segment.len());
+        let mut bytes = segment.bytes();
+        while let Some(byte) = bytes.next() {
+            if byte != b'%' {
+                decoded.push(byte);
+                continue;
+            }
+            let mut digit = || bytes.next().and_then(|b| char::from(b).to_digit(16));
+            let (Some(high), Some(low)) = (digit(), digit()) else {
+                return false;
+            };
+            decoded.push((high * 16 + low) as u8);
+        }
+        let Ok(name) = std::str::from_utf8(&decoded) else {
+            return false;
+        };
+        if name == ".."
+            || name.contains(['/', '\\', ':', '%'])
+            || name.chars().any(is_unsafe_control_or_format_char)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_asset_authority(authority: &str) -> bool {
+    if authority.starts_with('[') {
+        return authority.parse::<std::net::SocketAddrV6>().is_ok()
+            || authority
+                .strip_prefix('[')
+                .and_then(|host| host.strip_suffix(']'))
+                .is_some_and(|host| host.parse::<std::net::Ipv6Addr>().is_ok());
+    }
+    let host = if let Some((host, port)) = authority.split_once(':') {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return false;
+        }
+        host
+    } else {
+        authority
+    };
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|ch| ch.is_alphanumeric() || ch == '-')
     })
 }
 

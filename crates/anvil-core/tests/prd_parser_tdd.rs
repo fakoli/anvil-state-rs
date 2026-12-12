@@ -1472,3 +1472,212 @@ proptest! {
         prop_assert_eq!(ha, hb);
     }
 }
+
+const LEAN_SPEC: &str = "# Project: Editor\n\n## Summary\nOperators edit specs.\n\n## Goals\n- Save drafts.\n\n## Requirements\n- R001: Save.\n- R002: Preview.\n";
+
+#[test]
+fn rich_sections_reject_duplicate_aliases_controls_and_excess_bytes_with_bounded_errors() {
+    let metrics = format!(
+        "{LEAN_SPEC}\n## Success Metrics & KPIs\n{}",
+        "é".repeat(16_384)
+    );
+    parse_prd(&metrics).expect("exactly 32 KiB of UTF-8 is allowed");
+    let too_large = parse_prd(&format!("{metrics}a")).unwrap_err();
+    assert_eq!(too_large.diagnostics[0].code, PrdErrorCode::InputTooLarge);
+    for (invalid, code) in [
+        (
+            "## Problem Statement\nFirst\n## Problem Statement & Why Now\nSecond",
+            PrdErrorCode::DuplicateId,
+        ),
+        (
+            "## Target Users & Journeys\nOperator\u{202e} role",
+            PrdErrorCode::UnsafeControlChar,
+        ),
+        (
+            "## Edge Cases & Failure Modes\nReject \0 bytes",
+            PrdErrorCode::UnsafeControlChar,
+        ),
+        (
+            "## Rollout, Observability & Rollback\nDeployment\u{85}",
+            PrdErrorCode::UnsafeControlChar,
+        ),
+    ] {
+        let source = format!("{LEAN_SPEC}\n{invalid}");
+        let error = parse_prd(&source).expect_err("invalid rich section must fail");
+        assert_eq!(error.diagnostics[0].code, code);
+        assert!(error.diagnostics.len() <= anvil_core::MAX_DIAGNOSTICS);
+        for diagnostic in &error.diagnostics {
+            assert!(diagnostic.message.chars().count() <= anvil_core::MAX_DIAGNOSTIC_MESSAGE_CHARS);
+        }
+    }
+}
+
+#[test]
+fn lean_prds_keep_their_original_hashes_and_wire_shape() {
+    let lean = parse_prd(LEAN_SPEC).unwrap();
+    assert!(lean.rich_context.is_empty());
+    assert_eq!(
+        lean.source_sha256,
+        "25b5491167ccb2ca1d62866a44cca49c129b733986fd469088201039f5173113"
+    );
+    assert_eq!(
+        lean.material_sha256,
+        "031d6209f4509cc951ae5c43f1d1961dc7de541ea0bf157f2e7dd422b429495c"
+    );
+    let wire = serde_json::to_value(&lean).unwrap();
+    assert!(wire.get("rich_context").is_none());
+    assert_eq!(
+        serde_json::from_value::<anvil_core::ParsedPrd>(wire).unwrap(),
+        lean
+    );
+}
+
+#[test]
+fn rich_sections_round_trip_in_source_order_with_scoped_and_global_fragments() {
+    use anvil_core::prd_parser::RichSectionKind;
+
+    let tree = "### Layout\r\n**Requirements:** R001, R002\r\n\r\n**Required:** true\r\n\r\n\
+        ```text\r\napp/\r\n\tassets/  \r\n    preview.png\r\n## Tasks\r\n### Not a block\r\n```\r\n";
+    let design = r#"### Preview
+**Requirements:** R002
+
+![Mockup](docs/preview%20v1.png) [Design](https://example.test/ui?v=1#layout)
+
+~~~mermaid
+graph LR
+  Draft --> Preview
+~~~
+```json
+{"example": "[literal](../not-an-asset)"}
+```
+"#;
+    let markdown = format!(
+        "{LEAN_SPEC}
+## Target Users & User Journeys
+- Operators preview changes.
+## Problem Statement & Why Now
+Drafts disappear.
+## Success Metrics & KPIs
+- 99% saved.
+## Architecture, Security & Migration Constraints
+Keep existing storage.
+### Writes
+**Requirements:** R001
+
+Use atomic writes.
+## Edge Cases & Failure Modes
+Report write errors.
+## Rollout, Observability & Rollback
+Ship incrementally.
+{tree}{design}### Monitor
+Watch failures.
+"
+    );
+    let parsed = parse_prd(&markdown).unwrap();
+    let encoded = canonical_json_bytes(&parsed).unwrap();
+    let restored: anvil_core::ParsedPrd = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(restored, parsed);
+    assert_eq!(restored.requirements.len(), 2);
+    assert!(restored.tasks.is_empty());
+    let sections = &restored.rich_context.sections;
+    let kinds: Vec<_> = sections.iter().map(|section| section.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            RichSectionKind::TargetUsers,
+            RichSectionKind::ProblemStatement,
+            RichSectionKind::SuccessMetrics,
+            RichSectionKind::Architecture,
+            RichSectionKind::EdgeCases,
+            RichSectionKind::Rollout
+        ]
+    );
+    assert_eq!(sections[1].heading, "Problem Statement & Why Now");
+    let constraints = &sections[3].blocks;
+    assert_eq!(constraints.len(), 2);
+    assert!(constraints.iter().all(|block| block.required));
+    assert!(constraints[0].requirement_ids.is_empty());
+    assert_eq!(constraints[1].requirement_ids, ["R001"]);
+
+    let rollout = &sections[5].blocks;
+    assert_eq!(rollout.len(), 4);
+    assert!(!rollout[0].required);
+    assert!(rollout[1].required);
+    assert_eq!(rollout[1].requirement_ids, ["R001", "R002"]);
+    assert_eq!(rollout[1].markdown, tree);
+    assert_eq!(rollout[2].markdown, design);
+    assert_eq!(rollout[2].requirement_ids, ["R002"]);
+    assert!(!rollout[2].required);
+    assert_eq!(
+        rollout[2].asset_references,
+        [
+            "docs/preview%20v1.png",
+            "https://example.test/ui?v=1#layout"
+        ]
+    );
+    assert!(rollout[3].requirement_ids.is_empty());
+}
+
+#[test]
+fn rich_metadata_cannot_silently_broaden_scope_or_drop_required_context() {
+    for invalid in [
+        "**Requirements** R001",
+        "**Requirements:** R003",
+        "**Requirements:** R001,,R002",
+        "**Requirements:** R001a",
+        "**Requirements:**",
+        "**Requirements:** R001\n**Requirements:** R002",
+        "**Required:** sometimes",
+        "Already inside prose.\n\n**Requirements:** R002",
+    ] {
+        let markdown = format!(
+            "{LEAN_SPEC}\n## Target Users & Journeys\n### Operators\n{invalid}\n\nPreview.\n"
+        );
+        assert!(parse_prd(&markdown).is_err(), "accepted {invalid:?}");
+    }
+}
+
+#[test]
+fn rich_assets_allow_only_repository_relative_paths_and_well_formed_https_references() {
+    for invalid in [
+        "[asset](docs/broken link.png)",
+        "[asset](   )",
+        "[asset](../private.md)",
+        "![asset](docs/%2e%2e/private.png)",
+        "[asset](/absolute/path)",
+        "[asset](//example.test/path)",
+        "[asset](file:///asset)",
+        "[asset](javascript:alert(1))",
+        "[asset](https:///no-host)",
+        "[asset](https://bad..example.test/path)",
+        "[asset](https://example.test:invalid/path)",
+        "[asset](https://user:pass@example.test/path)",
+        "![diagram][ref]\n\n[ref]: ../diagram.svg",
+    ] {
+        let markdown = format!("{LEAN_SPEC}\n## Architecture & Technical Constraints\n{invalid}\n");
+        assert!(parse_prd(&markdown).is_err(), "accepted {invalid:?}");
+    }
+}
+
+#[test]
+fn short_reference_links_cannot_expand_past_the_section_budget() {
+    let destination = "a".repeat(1024);
+    let links = "[asset][ref] ".repeat(33);
+    let markdown =
+        format!("{LEAN_SPEC}\n## Problem Statement\n{links}\n\n[ref]: docs/{destination}\n");
+    let error = parse_prd(&markdown).unwrap_err();
+    assert_eq!(error.diagnostics[0].code, PrdErrorCode::InputTooLarge);
+}
+
+#[test]
+fn indented_rich_headings_preserve_their_leading_spaces_and_line_endings() {
+    for newline in ["\r\n", "\r"] {
+        let block = "  ### Operators\n**Requirements:** R001\n\nChange.\n".replace('\n', newline);
+        let source = format!("{LEAN_SPEC}\n## Problem Statement{newline}{block}");
+        let parsed = parse_prd(&source).unwrap();
+        let blocks = &parsed.rich_context.sections[0].blocks;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].markdown, block);
+        assert_eq!(blocks[0].requirement_ids, ["R001"]);
+    }
+}
