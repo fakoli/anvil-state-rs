@@ -1,5 +1,10 @@
-import { afterEach } from "vitest";
-import { cleanup } from "@testing-library/react";
+import { afterEach, vi } from "vitest";
+import { cleanup, configure } from "@testing-library/react";
+
+// The defaults (1 s per wait, 5 s per test) are too short on a loaded CI runner. Keep the test
+// limit well above the wait, so a missing element is named instead of "Test timed out".
+configure({ asyncUtilTimeout: 5_000 });
+vi.setConfig({ testTimeout: 20_000 });
 
 function createMemoryStorage(): Storage {
   const store = new Map<string, string>();

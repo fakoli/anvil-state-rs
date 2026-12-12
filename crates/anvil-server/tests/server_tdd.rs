@@ -682,6 +682,72 @@ async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state
     }
 }
 
+/// Return the next SSE `data:` line, or `None` if none arrives within `wait`.
+async fn sse_data_within(client: &mut SseClient, wait: Duration) -> Option<String> {
+    tokio::time::timeout(wait, async {
+        loop {
+            let mut line = String::new();
+            client.reader.read_line(&mut line).await.expect("read sse");
+            if line.starts_with("data:") {
+                return line;
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+#[tokio::test]
+async fn server_tdd_sse_reports_a_slow_write_once_after_it_finishes() {
+    let seeded = SeededRepo::new("slow-write-repo", "slow-write-proj");
+    let settings_dir = TempDir::new().expect("settings tmp");
+    let mut cfg = ServerConfig::loopback(settings_dir.path().join("settings.yaml"));
+    cfg.repositories = vec![seeded.enrolled.clone()];
+    cfg.enable_fs_watcher = true;
+    cfg.watcher_debounce = Duration::from_millis(20);
+    cfg.frontier_rescan_interval = Duration::from_millis(50);
+    let bound = AnvilServer::new(cfg)
+        .expect("build server")
+        .bind_loopback()
+        .await
+        .expect("bind");
+    let addr = bound.local_addr();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let _ = bound
+            .serve_with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let mut sse = connect_sse(addr, "/api/v2/events").await;
+    let (_, hello) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
+    let count0 = hello.repositories[0].event_count.expect("hello count");
+
+    // Replay a write that stalls between its synced log append and its database commit.
+    let lock = std::fs::File::open(seeded.state_dir.join("state.lock")).expect("open state.lock");
+    lock.lock().expect("hold state.lock");
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(seeded.state_dir.join("events.jsonl"))
+        .expect("open events.jsonl");
+    std::io::Write::write_all(&mut log, b"{}\n").expect("append event");
+    let early = sse_data_within(&mut sse, Duration::from_millis(300)).await;
+    assert_eq!(early, None, "sent an update before the write finished");
+    std::fs::write(seeded.state_dir.join("state.db-wal"), b"committed").expect("commit database");
+    lock.unlock().expect("release state.lock");
+
+    let (event, update) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
+    assert_eq!(event, "frontier");
+    assert_eq!(update.repositories[0].event_count, Some(count0 + 1));
+    let repeat = sse_data_within(&mut sse, Duration::from_millis(350)).await;
+    assert_eq!(repeat, None, "sent the same write twice");
+
+    let _ = shutdown_tx.send(());
+    let _ = server.await;
+}
+
 #[tokio::test]
 async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_and_traversal_guards()
 {

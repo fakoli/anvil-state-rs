@@ -2681,7 +2681,7 @@ fn write_atomic_file_under(
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                fs::create_dir(&parent)?;
+                create_dir_if_missing(&parent)?;
                 let created_meta = fs::symlink_metadata(&parent)?;
                 if created_meta.file_type().is_symlink() || !created_meta.is_dir() {
                     return Err(CliError::InvalidInput(format!(
@@ -2812,6 +2812,15 @@ struct InstallLockGuard {
     _file: File,
 }
 
+/// Create `path`, accepting a directory that a concurrent process created first.
+/// Callers must still reject symlinks and non-directories afterwards.
+fn create_dir_if_missing(path: &Path) -> std::io::Result<()> {
+    match fs::create_dir(path) {
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
+}
+
 fn acquire_install_lock(home_dir: &Path) -> Result<InstallLockGuard, CliError> {
     let anvil_dir = home_dir.join(".anvil");
     match fs::symlink_metadata(&anvil_dir) {
@@ -2824,7 +2833,7 @@ fn acquire_install_lock(home_dir: &Path) -> Result<InstallLockGuard, CliError> {
             }
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            fs::create_dir(&anvil_dir)?;
+            create_dir_if_missing(&anvil_dir)?;
             let meta = fs::symlink_metadata(&anvil_dir)?;
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(CliError::InvalidInput(format!(
@@ -3307,5 +3316,49 @@ mod tests {
             format!("    {INSTRUCTION_BLOCK_BEGIN}\n    body\n    {INSTRUCTION_BLOCK_END}\n");
         assert!(splice_instruction_block(Some(&indented), "x").is_err());
         assert!(strip_instruction_block(&indented).is_err());
+    }
+
+    #[test]
+    fn install_lock_survives_concurrent_first_time_installs() -> Result<(), CliError> {
+        for _ in 0..200 {
+            let home = tempfile::tempdir()?;
+            let start = std::sync::Barrier::new(8);
+            thread::scope(|scope| {
+                let installs: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            acquire_install_lock(home.path()).map(drop)
+                        })
+                    })
+                    .collect();
+                installs.into_iter().try_for_each(|install| {
+                    install
+                        .join()
+                        .unwrap_or_else(|p| std::panic::resume_unwind(p))
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_lock_refuses_symlinked_or_non_directory_anvil_home() -> Result<(), CliError> {
+        let tmp = tempfile::tempdir()?;
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside)?;
+
+        let linked_home = tmp.path().join("linked");
+        fs::create_dir(&linked_home)?;
+        std::os::unix::fs::symlink(&outside, linked_home.join(".anvil"))?;
+        assert!(acquire_install_lock(&linked_home).is_err());
+        assert_eq!(fs::read_dir(&outside)?.count(), 0);
+
+        let file_home = tmp.path().join("file");
+        fs::create_dir(&file_home)?;
+        fs::write(file_home.join(".anvil"), "not a directory")?;
+        assert!(acquire_install_lock(&file_home).is_err());
+        Ok(())
     }
 }

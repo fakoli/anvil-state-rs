@@ -1,4 +1,4 @@
-//! Zero-N+1 bulk SQL read projections, CAS digest helpers, and lock-free frontier scanning
+//! Zero-N+1 bulk SQL read projections, CAS digest helpers, and frontier scanning
 //! for Anvil API v2 (`R022`, `A003`, `T017.2`).
 //!
 //! Every read projection runs inside a single consistent `BEGIN` transaction on the bounded
@@ -6,7 +6,7 @@
 //! or spawning CLI subprocesses.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::OpenOptions;
+use std::fs::{OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -35,7 +35,9 @@ use anvil_protocol::v2::{
     RepositorySummaryV2, ScoreJobStateV2, ScoreJobStatusV2, TaskEditabilityV2,
     TaskInspectionResponseV2,
 };
-use anvil_store::{EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME};
+use anvil_store::{
+    EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME, STATE_LOCK_FILENAME,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -49,6 +51,8 @@ use crate::settings::ensure_no_symlink_under;
 const BUNDLES_PAGE_LIMIT: usize = 50;
 const FRONTIER_FULL_HASH_MAX_BYTES: u64 = 33_554_432;
 const FRONTIER_TAIL_HASH_BYTES: usize = 65_536;
+/// Longest a frontier scan waits for an in-progress write before reporting what it sees.
+const WRITER_WAIT_MAX: Duration = Duration::from_secs(1);
 const MAX_GIT_DIFF_PATCH_BYTES: usize = 65_536;
 const GIT_DIFF_REDACT_LOOKAHEAD_BYTES: usize = 4_096;
 const MAX_GIT_DIFF_NUMSTAT_BYTES: usize = 262_144;
@@ -5177,7 +5181,9 @@ pub async fn build_bundles(
     .await
 }
 
-/// Lock-free scan of `events.jsonl` across target enrolled repositories for `/api/v2/events`.
+/// Scan `events.jsonl` across target enrolled repositories for `/api/v2/events`.
+///
+/// Repositories are scanned in turn, and each may wait up to one second for a writer.
 pub async fn scan_frontier(
     repositories: Vec<EnrolledRepository>,
     filter_repo_id: Option<String>,
@@ -5255,6 +5261,31 @@ pub(crate) fn compute_state_revision_tag(state_dir: &Path) -> Option<String> {
     Some(hex_digest.chars().take(16).collect())
 }
 
+/// Wait until no writer holds `state.lock`, or until [`WRITER_WAIT_MAX`].
+///
+/// A write syncs `events.jsonl`, commits SQLite, and checkpoints the WAL under one lock. Scanning
+/// in between reports the new event before the database has it, then reports it again afterwards.
+// Note: the probe holds a shared lock for microseconds, so it can collide with the importer's
+// `try_lock`. Switch to a check that takes no lock if that ever shows up.
+fn wait_for_writer(state_dir: &Path) {
+    if ensure_no_symlink_under(state_dir, Path::new(STATE_LOCK_FILENAME)).is_err() {
+        return;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let Ok(lock) = opts.open(state_dir.join(STATE_LOCK_FILENAME)) else {
+        return;
+    };
+    let started = Instant::now();
+    while matches!(lock.try_lock_shared(), Err(TryLockError::WouldBlock))
+        && started.elapsed() < WRITER_WAIT_MAX
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> FrontierRepoStateV2 {
     let unavailable = |size_bytes: Option<u64>| FrontierRepoStateV2 {
         repository_id: repo_id.to_owned(),
@@ -5268,6 +5299,7 @@ pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> Fron
     if ensure_no_symlink_under(state_dir, Path::new(EVENTS_LOG_FILENAME)).is_err() {
         return unavailable(None);
     }
+    wait_for_writer(state_dir);
     let events_path = state_dir.join(EVENTS_LOG_FILENAME);
 
     let mut opts = OpenOptions::new();
