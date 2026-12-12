@@ -10,8 +10,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anvil_core::sha256_hex;
-use anvil_store::{ANVIL_STATE_DIRNAME, LEGACY_ANVIL_STATE_DIRNAME, workspace_key_for_root};
+use anvil_core::{
+    ActorId, BundleReviewPolicy, ClaimId, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, TaskId,
+    TaskStatus, Timestamp, VerificationContract, parse_prd, sha256_hex,
+};
+use anvil_store::{
+    ANVIL_STATE_DIRNAME, ClaimBundleInput, ClaimIdentity, ClaimTaskInput, CreateBundleInput,
+    CreateTaskInput, LEGACY_ANVIL_STATE_DIRNAME, ParsedPrdSyncMetadata, ReadOnlyStore,
+    SNAPSHOT_DB_FILENAME, SNAPSHOT_EVENTS_FILENAME, SNAPSHOT_MANIFEST_FILENAME, Store,
+    workspace_key_for_root,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -2193,4 +2201,1190 @@ fn import_config_transform_conflicts_replace_backup_mixed_unknown_secret_and_mal
     );
     assert_eq!(ds_json["data"]["summary"]["written_count"], json!(1));
     assert!(direct_dst.join("config.yaml").is_file());
+}
+
+fn sample_t018_prd_markdown(title: &str) -> String {
+    format!(
+        "# {title}\n\n\
+## Summary\n\n\
+Stage native Rust checkpoints and standalone PRDs safely.\n\n\
+## Goals\n\n\
+- Preserve native event hashes and source PRD digests.\n\n\
+## Requirements\n\n\
+- R001: Preserve native event hashes and source PRD digests.\n\
+- R002: Reject active claims and unsafe overlap before apply.\n\n\
+## Features\n\n\
+### F001: Native Rust import staging\n\n\
+Stage checkpoints and PRDs into an unactivated directory.\n\n\
+**Requirements:** R001, R002\n\n\
+## Tasks\n\n\
+### T001: Verify staged snapshot\n\n\
+**Feature:** F001\n\
+**Priority:** high\n\
+**Likely files:** src/lib.rs\n\n\
+Verify staged checkpoint digests and quiescence.\n\n\
+**Acceptance criteria:**\n\n\
+- When staging runs, then event and source digests match.\n\n\
+**Verification:**\n\n\
+- `cargo test --locked -p anvil-store`\n"
+    )
+}
+
+fn build_native_rust_state_fixture(
+    state_dir: &Path,
+    prd_id_raw: &str,
+    keep_active_claim: bool,
+    keep_active_bundle_claim: bool,
+) -> (Store, String) {
+    let ts = Timestamp::parse_rfc3339_z("2026-12-10T01:00:00Z").expect("ts");
+    let actor = ActorId::new("fixture-builder").expect("actor");
+    let project_id = ProjectId::new("native-demo").expect("project_id");
+    let store = Store::init(
+        state_dir,
+        project_id,
+        "Native Demo".to_owned(),
+        actor.clone(),
+        ts,
+        EvidenceGatePolicy::default(),
+    )
+    .expect("init native rust store");
+
+    let prd_md = sample_t018_prd_markdown("Native Demo PRD");
+    let parsed = parse_prd(&prd_md).expect("parse sample prd");
+    let prd_id = PrdId::new(prd_id_raw).expect("prd_id");
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            prd_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            actor.clone(),
+            ts,
+        )
+        .expect("sync prd bytes");
+    store
+        .transition_prd(&prd_id, PrdStatus::Reviewed, None, None, actor.clone(), ts)
+        .expect("review prd");
+    let approval = anvil_core::ApprovalAuthority::HumanConfirmed {
+        approver: actor.clone(),
+        confirmed: true,
+    };
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&approval),
+            actor.clone(),
+            ts,
+        )
+        .expect("approve prd");
+
+    let task_id = TaskId::new("T001").expect("task_id");
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: task_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Verify staged snapshot".to_owned(),
+                acceptance_criteria: vec!["Digest matches".to_owned()],
+                verification_contract: VerificationContract {
+                    required_commands: vec!["cargo test --locked -p anvil-store".to_owned()],
+                    ..VerificationContract::default()
+                },
+                depends_on: Vec::new(),
+                conflict_files: vec!["src/lib.rs".to_owned()],
+                conflict_groups: Vec::new(),
+            },
+            actor.clone(),
+            ts,
+        )
+        .expect("create task");
+
+    store
+        .transition_task(&task_id, TaskStatus::Reviewed, None, actor.clone(), ts)
+        .expect("review task");
+    store
+        .transition_task(&task_id, TaskStatus::Ready, None, actor.clone(), ts)
+        .expect("mark task ready");
+
+    if keep_active_bundle_claim {
+        store
+            .create_bundle(CreateBundleInput {
+                bundle_id: "B001".to_owned(),
+                prd_id: prd_id.clone(),
+                coordinator: actor.clone(),
+                member_task_ids: vec![task_id.clone()],
+                review_policy: BundleReviewPolicy::default(),
+                replaces_bundle_id: None,
+                actor: actor.clone(),
+                now: ts,
+            })
+            .expect("create bundle");
+        store
+            .claim_bundle(ClaimBundleInput {
+                bundle_id: "B001".to_owned(),
+                bundle_claim_id: "BCLM-001".to_owned(),
+                actor,
+                lease_ttl_secs: 3600,
+                max_claim_age_secs: 7200,
+                identity: ClaimIdentity::default(),
+                now: ts,
+            })
+            .expect("claim bundle");
+    } else {
+        let claim_id = ClaimId::new("CLM-0001").expect("claim_id");
+        store
+            .claim_task(ClaimTaskInput {
+                task_id: task_id.clone(),
+                claim_id: claim_id.clone(),
+                holder: actor.clone(),
+                lease_ttl_secs: 3600,
+                max_claim_age_secs: 7200,
+                identity: ClaimIdentity::default(),
+                now: ts,
+            })
+            .expect("claim task");
+        if !keep_active_claim {
+            store
+                .release_claim(&claim_id, "quiesce before staging", actor, ts)
+                .expect("release claim");
+        }
+    }
+
+    (store, prd_md)
+}
+
+#[test]
+fn import_stage_native_snapshot_backup_and_prior_rust_state_preserves_hashes_and_leaves_source_and_dest_untouched()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("home");
+    let rs_home = tmp.path().join("anvil-rs-home");
+    let repo = tmp.path().join("demo-repo");
+    fs::create_dir_all(&user_home).expect("mkdir home");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+
+    // 1. Build a quiescent prior native Rust `.anvil` state inside `<repo>/.anvil`
+    //    (with a released historical claim and managed PRD file).
+    let legacy_rust_dir = repo.join(LEGACY_ANVIL_STATE_DIRNAME);
+    let (store, prd_md) =
+        build_native_rust_state_fixture(&legacy_rust_dir, "PRD-alpha", false, false);
+    let orig_snapshot = store.canonical_snapshot().expect("orig snapshot");
+    let orig_events_sha =
+        sha256_hex(&fs::read(legacy_rust_dir.join("events.jsonl")).expect("read events"));
+    let orig_prd_sha = sha256_hex(prd_md.as_bytes());
+
+    // 2. Create a verified online snapshot backup (standard output without `prds/`).
+    let backup_dir = tmp.path().join("backup-v1");
+    let backup_ts = Timestamp::parse_rfc3339_z("2026-12-10T02:00:00Z").expect("ts");
+    let backup_report = store
+        .create_online_snapshot_backup(&backup_dir, backup_ts)
+        .expect("create online snapshot backup");
+    assert_eq!(backup_report.manifest.events_sha256, orig_events_sha);
+    assert_eq!(
+        backup_report.manifest.state_sha256,
+        orig_snapshot.state_sha256
+    );
+
+    // Also create a backup copy that bundles matching `prds/PRD-alpha.md`.
+    let backup_with_prds = tmp.path().join("backup-v1-with-prds");
+    fs::create_dir_all(backup_with_prds.join("prds")).expect("mkdir backup prds");
+    for name in [
+        SNAPSHOT_DB_FILENAME,
+        SNAPSHOT_EVENTS_FILENAME,
+        SNAPSHOT_MANIFEST_FILENAME,
+    ] {
+        fs::copy(backup_dir.join(name), backup_with_prds.join(name)).expect("copy backup file");
+    }
+    fs::write(
+        backup_with_prds.join("prds").join("PRD-alpha.md"),
+        prd_md.as_bytes(),
+    )
+    .expect("write backup prd");
+
+    let canonical_repo = fs::canonicalize(&repo).expect("canon repo");
+    let expected_dest = rs_home
+        .join("workspaces")
+        .join(workspace_key_for_root(&canonical_repo))
+        .join(ANVIL_STATE_DIRNAME);
+
+    let legacy_before = snapshot_tree_hashes(&legacy_rust_dir);
+    let backup_before = snapshot_tree_hashes(&backup_dir);
+    let backup_prds_before = snapshot_tree_hashes(&backup_with_prds);
+
+    // 3. Stage the standard online snapshot backup (default auto stage dir under `$ANVIL_RS_HOME/.import-staging/`).
+    let (ok_bak, bak_json, bak_out, bak_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            backup_dir.to_str().expect("utf8"),
+            "--target-root",
+            repo.to_str().expect("utf8"),
+            "--stage",
+            "--json",
+        ],
+    );
+    assert!(
+        ok_bak,
+        "snapshot backup staging failed: {bak_out} / {bak_err}"
+    );
+    assert_eq!(bak_json["ok"], json!(true));
+    assert_eq!(bak_json["data"]["mode"], json!("stage"));
+    assert_eq!(bak_json["data"]["activated"], json!(false));
+    assert_eq!(bak_json["data"]["wrote_final_destination"], json!(false));
+    assert_eq!(bak_json["data"]["modified_source"], json!(false));
+    assert_eq!(bak_json["data"]["active_claim_count"], json!(0));
+    assert_eq!(bak_json["data"]["conflict_lock_count"], json!(0));
+    assert_eq!(
+        bak_json["data"]["summary"]["all_digests_matched"],
+        json!(true)
+    );
+
+    let bak_item = &bak_json["data"]["staged_items"][0];
+    assert_eq!(
+        bak_item["detected_format"],
+        json!("rust_snapshot_backup_v1")
+    );
+    assert_eq!(bak_item["events_sha256"], json!(orig_events_sha));
+    assert_eq!(bak_item["source_events_sha256"], json!(orig_events_sha));
+    assert_eq!(bak_item["events_digest_matched"], json!(true));
+    assert_eq!(bak_item["state_sha256"], json!(orig_snapshot.state_sha256));
+    assert_eq!(
+        bak_item["source_state_sha256"],
+        json!(orig_snapshot.state_sha256)
+    );
+    assert_eq!(bak_item["state_digest_matched"], json!(true));
+    assert_eq!(bak_item["active_claim_count"], json!(0));
+    assert_eq!(bak_item["prds"][0]["prd_id"], json!("PRD-alpha"));
+    assert_eq!(bak_item["prds"][0]["source_sha256"], json!(orig_prd_sha));
+    assert_eq!(bak_item["prds"][0]["source_file_staged"], json!(false));
+
+    // Verify staged store is readable, replay-equivalent, and quiescent on disk.
+    let staged_bak_state = PathBuf::from(bak_item["staged_state_dir"].as_str().expect("str"));
+    let mut ro_bak = ReadOnlyStore::open(&staged_bak_state).expect("open staged backup store");
+    let eq_bak = ro_bak
+        .verify_replay_equivalence_readonly()
+        .expect("replay equiv");
+    assert!(eq_bak.matches);
+    assert_eq!(eq_bak.replayed_state_sha256, orig_snapshot.state_sha256);
+    assert_eq!(ro_bak.status().expect("status").active_claim_count, 0);
+
+    // Neither source backup nor final destination changed!
+    assert_eq!(backup_before, snapshot_tree_hashes(&backup_dir));
+    assert!(
+        !expected_dest.exists(),
+        "final destination must not be created before apply"
+    );
+
+    // 4. Stage the snapshot backup WITH bundled `prds/` into an explicit `--stage-dir`.
+    let explicit_stage_bak = tmp.path().join("stage-bak-prds");
+    let (ok_bp, bp_json, bp_out, bp_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            backup_with_prds.to_str().expect("utf8"),
+            "--target-root",
+            repo.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            explicit_stage_bak.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        ok_bp,
+        "backup-with-prds staging failed: {bp_out} / {bp_err}"
+    );
+    let bp_item = &bp_json["data"]["staged_items"][0];
+    assert_eq!(bp_item["prds"][0]["source_file_staged"], json!(true));
+    assert_eq!(bp_item["prds"][0]["staged_sha256"], json!(orig_prd_sha));
+    assert_eq!(bp_item["prds"][0]["digest_matched"], json!(true));
+    assert_eq!(backup_prds_before, snapshot_tree_hashes(&backup_with_prds));
+    assert!(!expected_dest.exists());
+
+    // 5. Stage the prior native Rust `<repo>/.anvil` state directory directly via `--source <repo>`
+    //    while an existing destination already holds a sentinel file — proving neither legacy state
+    //    nor the existing final destination changes by a single byte!
+    fs::create_dir_all(&expected_dest).expect("mkdir existing dest");
+    fs::write(
+        expected_dest.join("config.yaml"),
+        "default_lease_secs: 1800\n",
+    )
+    .expect("write existing dest sentinel");
+    let dest_before = snapshot_tree_hashes(&expected_dest);
+
+    let explicit_stage_rust = tmp.path().join("stage-native-rust");
+    let (ok_rs, rs_json, rs_out, rs_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            repo.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            explicit_stage_rust.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        ok_rs,
+        "prior native Rust staging failed: {rs_out} / {rs_err}"
+    );
+    assert_eq!(rs_json["data"]["activated"], json!(false));
+    assert_eq!(rs_json["data"]["active_claim_count"], json!(0));
+    let rs_item = &rs_json["data"]["staged_items"][0];
+    assert_eq!(rs_item["detected_format"], json!("rust_v2_state"));
+    assert_eq!(rs_item["events_sha256"], json!(orig_events_sha));
+    assert_eq!(rs_item["source_events_sha256"], json!(orig_events_sha));
+    assert_eq!(rs_item["events_digest_matched"], json!(true));
+    assert_eq!(rs_item["state_sha256"], json!(orig_snapshot.state_sha256));
+    assert_eq!(
+        rs_item["source_state_sha256"],
+        json!(orig_snapshot.state_sha256)
+    );
+    assert_eq!(rs_item["state_digest_matched"], json!(true));
+    assert_eq!(rs_item["target_exists"], json!(true));
+    assert_eq!(rs_item["requires_replace_on_apply"], json!(true));
+    assert_eq!(rs_item["prds"][0]["prd_id"], json!("PRD-alpha"));
+    assert_eq!(rs_item["prds"][0]["source_sha256"], json!(orig_prd_sha));
+    assert_eq!(rs_item["prds"][0]["staged_sha256"], json!(orig_prd_sha));
+    assert_eq!(rs_item["prds"][0]["source_file_staged"], json!(true));
+    assert_eq!(rs_item["prds"][0]["digest_matched"], json!(true));
+
+    // Verify staged manifest file permissions (`0600`) on Unix and staged PRD byte parity.
+    let manifest_path = explicit_stage_rust.join("stage-manifest.json");
+    assert!(manifest_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&manifest_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "stage-manifest.json must be 0600");
+    }
+    let staged_rust_dir = PathBuf::from(rs_item["staged_state_dir"].as_str().expect("str"));
+    assert_eq!(
+        sha256_hex(
+            &fs::read(staged_rust_dir.join("prds").join("PRD-alpha.md")).expect("read staged prd")
+        ),
+        orig_prd_sha
+    );
+    assert_eq!(
+        sha256_hex(&fs::read(staged_rust_dir.join("events.jsonl")).expect("read staged events")),
+        orig_events_sha
+    );
+
+    // Byte-exact invariance of BOTH legacy `<repo>/.anvil` (zero `-shm`/`-wal`!) and existing final destination!
+    assert_eq!(legacy_before, snapshot_tree_hashes(&legacy_rust_dir));
+    assert_eq!(dest_before, snapshot_tree_hashes(&expected_dest));
+}
+
+#[test]
+fn import_stage_standalone_prd_preserves_source_digest_and_leaves_source_and_dest_untouched() {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("home");
+    let rs_home = tmp.path().join("anvil-rs-home");
+    let repo = tmp.path().join("prd-repo");
+    fs::create_dir_all(&user_home).expect("mkdir home");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+
+    let prd_path = tmp.path().join("standalone-spec.md");
+    let prd_body = sample_t018_prd_markdown("Standalone Spec PRD");
+    let expected_sha = sha256_hex(prd_body.as_bytes());
+    fs::write(&prd_path, prd_body.as_bytes()).expect("write standalone prd");
+
+    let canonical_repo = fs::canonicalize(&repo).expect("canon repo");
+    let expected_dest = rs_home
+        .join("workspaces")
+        .join(workspace_key_for_root(&canonical_repo))
+        .join(ANVIL_STATE_DIRNAME);
+
+    let stage_dir = tmp.path().join("stage-standalone");
+    let (ok, json_out, stdout, stderr) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            prd_path.to_str().expect("utf8"),
+            "--target-root",
+            repo.to_str().expect("utf8"),
+            "--prd",
+            "custom",
+            "--stage",
+            "--stage-dir",
+            stage_dir.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(ok, "standalone PRD staging failed: {stdout} / {stderr}");
+    assert_eq!(json_out["ok"], json!(true));
+    assert_eq!(json_out["data"]["mode"], json!("stage"));
+    assert_eq!(json_out["data"]["activated"], json!(false));
+    assert_eq!(json_out["data"]["wrote_final_destination"], json!(false));
+    assert_eq!(json_out["data"]["modified_source"], json!(false));
+    assert_eq!(json_out["data"]["active_claim_count"], json!(0));
+    assert_eq!(json_out["data"]["conflict_lock_count"], json!(0));
+    assert_eq!(
+        json_out["data"]["summary"]["standalone_prd_count"],
+        json!(1)
+    );
+    assert_eq!(
+        json_out["data"]["summary"]["all_digests_matched"],
+        json!(true)
+    );
+
+    let item = &json_out["data"]["staged_items"][0];
+    assert_eq!(item["detected_format"], json!("standalone_prd_markdown_v1"));
+    assert_eq!(item["events_digest_matched"], json!(true));
+    assert_eq!(item["state_digest_matched"], json!(true));
+    assert_eq!(item["prds"][0]["prd_id"], json!("PRD-custom"));
+    assert_eq!(item["prds"][0]["source_sha256"], json!(expected_sha));
+    assert_eq!(item["prds"][0]["staged_sha256"], json!(expected_sha));
+    assert_eq!(item["prds"][0]["source_file_staged"], json!(true));
+    assert_eq!(item["prds"][0]["digest_matched"], json!(true));
+
+    let staged_state = PathBuf::from(item["staged_state_dir"].as_str().expect("str"));
+    let mut ro = ReadOnlyStore::open(&staged_state).expect("open staged prd store");
+    let eq = ro
+        .verify_replay_equivalence_readonly()
+        .expect("replay equiv");
+    assert!(eq.matches);
+    let prds = ro.list_prds().expect("list prds");
+    assert_eq!(prds.len(), 1);
+    assert_eq!(prds[0].prd_id.as_str(), "PRD-custom");
+    assert_eq!(prds[0].content_sha256, expected_sha);
+    assert_eq!(ro.status().expect("status").active_claim_count, 0);
+    assert_eq!(
+        sha256_hex(
+            &fs::read(staged_state.join("prds").join("PRD-custom.md")).expect("read staged prd")
+        ),
+        expected_sha
+    );
+
+    // Original PRD and final destination untouched!
+    assert_eq!(
+        sha256_hex(&fs::read(&prd_path).expect("read orig")),
+        expected_sha
+    );
+    assert!(
+        !expected_dest.exists(),
+        "final destination must remain untouched before apply"
+    );
+}
+
+#[test]
+fn import_stage_rejects_active_claims_active_bundle_claims_and_unverifiable_source_claims() {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("home");
+    let rs_home = tmp.path().join("anvil-rs-home");
+    fs::create_dir_all(&user_home).expect("mkdir home");
+
+    // 1. Active task claim in prior native Rust `.anvil` state -> rejected + staging cleaned up!
+    let repo_active = tmp.path().join("repo-active-claim");
+    fs::create_dir_all(&repo_active).expect("mkdir repo_active");
+    let legacy_active = repo_active.join(LEGACY_ANVIL_STATE_DIRNAME);
+    let (active_store, _) =
+        build_native_rust_state_fixture(&legacy_active, "PRD-alpha", true, false);
+    let active_src_before = snapshot_tree_hashes(&legacy_active);
+    let dest_active = tmp.path().join("dest-active");
+    let stage_active = tmp.path().join("stage-active");
+
+    let (ok_act, act_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_active.to_str().expect("utf8"),
+            "--source",
+            legacy_active.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_active.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_act, "active source task claim must be rejected");
+    assert_eq!(act_json["ok"], json!(false));
+    assert!(
+        act_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "active_source_claims"),
+        "expected active_source_claims code, got {act_json}"
+    );
+    assert!(
+        act_json["error"]["details"]["active_claim_blockers"]
+            .as_array()
+            .expect("blockers")
+            .iter()
+            .any(|b| b["kind"] == "task_claim"),
+        "expected task_claim blocker, got {act_json}"
+    );
+    assert!(
+        !stage_active.exists(),
+        "failed staging must clean up stage dir"
+    );
+    assert!(!dest_active.exists(), "destination must remain untouched");
+    assert_eq!(active_src_before, snapshot_tree_hashes(&legacy_active));
+
+    // 2. Active task claim inside a verified online snapshot backup -> rejected!
+    let backup_active = tmp.path().join("backup-active-claim");
+    active_store
+        .create_online_snapshot_backup(
+            &backup_active,
+            Timestamp::parse_rfc3339_z("2026-12-10T02:00:00Z").expect("ts"),
+        )
+        .expect("backup active store");
+    let stage_bak_active = tmp.path().join("stage-bak-active");
+    let (ok_ba, ba_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_active.to_str().expect("utf8"),
+            "--source",
+            backup_active.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_bak_active.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_ba, "snapshot backup with active claim must be rejected");
+    assert!(
+        ba_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "active_source_claims")
+    );
+    assert!(!stage_bak_active.exists());
+    assert!(!dest_active.exists());
+
+    // 3. Active bundle claim in prior native Rust `.anvil` state -> rejected!
+    let legacy_bundle = tmp.path().join("legacy-active-bundle");
+    let (_bundle_store, _) =
+        build_native_rust_state_fixture(&legacy_bundle, "PRD-alpha", false, true);
+    let stage_bundle = tmp.path().join("stage-active-bundle");
+    let (ok_bc, bc_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_active.to_str().expect("utf8"),
+            "--source",
+            legacy_bundle.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_bundle.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_bc, "active bundle claim must be rejected");
+    assert!(
+        bc_json["error"]["details"]["active_claim_blockers"]
+            .as_array()
+            .expect("blockers")
+            .iter()
+            .any(|b| b["kind"] == "bundle_claim"),
+        "expected bundle_claim blocker, got {bc_json}"
+    );
+    assert!(!stage_bundle.exists());
+    assert!(!dest_active.exists());
+
+    // 4. Unverifiable claims: non-empty `state.db-wal` sidecar (non-quiescent source DB).
+    let legacy_wal = tmp.path().join("legacy-wal");
+    let _ = build_native_rust_state_fixture(&legacy_wal, "PRD-alpha", false, false);
+    fs::write(
+        legacy_wal.join("state.db-wal"),
+        b"uncheckpointed-wal-frames",
+    )
+    .expect("write wal");
+    let stage_wal = tmp.path().join("stage-wal");
+    let (ok_wal, wal_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_active.to_str().expect("utf8"),
+            "--source",
+            legacy_wal.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_wal.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_wal, "non-empty state.db-wal must fail closed");
+    assert!(
+        wal_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "unverifiable_source_claims"),
+        "expected unverifiable_source_claims code, got {wal_json}"
+    );
+    assert!(!stage_wal.exists());
+    assert!(!dest_active.exists());
+
+    // 5. Unverifiable claims: `state.db` diverges from `events.jsonl` (swap in active-claim DB!).
+    let legacy_diverged = tmp.path().join("legacy-diverged");
+    let _ = build_native_rust_state_fixture(&legacy_diverged, "PRD-alpha", false, false);
+    fs::copy(
+        legacy_active.join("state.db"),
+        legacy_diverged.join("state.db"),
+    )
+    .expect("swap diverged state.db");
+    let diverged_before = snapshot_tree_hashes(&legacy_diverged);
+    let stage_div = tmp.path().join("stage-diverged");
+    let (ok_div, div_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_active.to_str().expect("utf8"),
+            "--source",
+            legacy_diverged.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_div.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_div,
+        "diverged state.db vs events.jsonl must fail closed"
+    );
+    assert!(
+        div_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "unverifiable_source_claims"),
+        "expected unverifiable_source_claims code, got {div_json}"
+    );
+    assert!(!stage_div.exists());
+    assert!(!dest_active.exists());
+    assert_eq!(diverged_before, snapshot_tree_hashes(&legacy_diverged));
+
+    // 6. Unverifiable claims: corrupted hash chain on line 2 of `events.jsonl`.
+    let legacy_corrupt = tmp.path().join("legacy-corrupt-chain");
+    let _ = build_native_rust_state_fixture(&legacy_corrupt, "PRD-alpha", false, false);
+    let events_raw = fs::read_to_string(legacy_corrupt.join("events.jsonl")).expect("read events");
+    let mut lines: Vec<String> = events_raw.lines().map(str::to_owned).collect();
+    assert!(lines.len() >= 2);
+    lines[1] = lines[1].replace("Native Demo PRD", "Tampered PRD");
+    fs::write(
+        legacy_corrupt.join("events.jsonl"),
+        format!("{}\n", lines.join("\n")),
+    )
+    .expect("write tampered events");
+    let stage_corrupt = tmp.path().join("stage-corrupt");
+    let (ok_cor, cor_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_active.to_str().expect("utf8"),
+            "--source",
+            legacy_corrupt.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_corrupt.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_cor, "broken events.jsonl hash chain must fail closed");
+    assert!(
+        cor_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "unverifiable_source_claims"),
+        "expected unverifiable_source_claims code, got {cor_json}"
+    );
+    assert!(!stage_corrupt.exists());
+    assert!(!dest_active.exists());
+}
+
+#[test]
+fn import_stage_rejects_overlap_unsupported_snapshot_version_missing_source_files_and_unsafe_paths()
+{
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("home");
+    let rs_home = tmp.path().join("anvil-rs-home");
+    fs::create_dir_all(&user_home).expect("mkdir home");
+
+    // Prepare a valid quiescent native Rust state and online snapshot backup.
+    let valid_src = tmp.path().join("valid-native-src");
+    let (store, _) = build_native_rust_state_fixture(&valid_src, "PRD-alpha", false, false);
+    let valid_backup = tmp.path().join("valid-backup");
+    store
+        .create_online_snapshot_backup(
+            &valid_backup,
+            Timestamp::parse_rfc3339_z("2026-12-10T02:00:00Z").expect("ts"),
+        )
+        .expect("create backup");
+
+    let sentinel_dest = tmp.path().join("protected-dest");
+    fs::create_dir_all(&sentinel_dest).expect("mkdir sentinel_dest");
+    fs::write(sentinel_dest.join("sentinel.txt"), "do-not-touch\n").expect("write sentinel");
+    let dest_before = snapshot_tree_hashes(&sentinel_dest);
+
+    // 1. Source/destination overlap (exact & nested & stage-dir overlap & standalone PRD overlap).
+    let (ok_ov1, ov1_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            valid_src.to_str().expect("utf8"),
+            "--source",
+            valid_src.to_str().expect("utf8"),
+            "--stage",
+            "--json",
+        ],
+    );
+    assert!(!ok_ov1, "exact source/destination overlap must fail closed");
+    assert!(
+        ov1_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "source_target_overlap"),
+        "expected source_target_overlap, got {ov1_json}"
+    );
+
+    let nested_dest = valid_src.join("nested-target");
+    let (ok_ov2, ov2_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            nested_dest.to_str().expect("utf8"),
+            "--source",
+            valid_src.to_str().expect("utf8"),
+            "--stage",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_ov2,
+        "nested source/destination overlap must fail closed"
+    );
+    assert!(
+        ov2_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "source_target_overlap")
+    );
+    assert!(!nested_dest.exists());
+
+    // Stage-dir overlapping final destination must fail closed without touching destination!
+    let (ok_ov3, ov3_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            sentinel_dest.to_str().expect("utf8"),
+            "--source",
+            valid_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            sentinel_dest.join("sub-stage").to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_ov3, "stage-dir inside destination must fail closed");
+    assert!(
+        ov3_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "source_target_overlap")
+    );
+    assert_eq!(dest_before, snapshot_tree_hashes(&sentinel_dest));
+
+    // Standalone PRD overlapping destination state dir must fail closed!
+    let prd_in_dest_dir = tmp.path().join("prd-overlap-dest");
+    fs::create_dir_all(prd_in_dest_dir.join("prds")).expect("mkdir prds");
+    let prd_in_dest = prd_in_dest_dir.join("prds").join("PRD-overlap.md");
+    fs::write(&prd_in_dest, sample_t018_prd_markdown("Overlap PRD")).expect("write prd");
+    let prd_overlap_before = snapshot_tree_hashes(&prd_in_dest_dir);
+    let (ok_ov4, ov4_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            prd_in_dest_dir.to_str().expect("utf8"),
+            "--source",
+            prd_in_dest.to_str().expect("utf8"),
+            "--stage",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_ov4,
+        "standalone PRD overlapping target state dir must fail closed"
+    );
+    assert!(
+        ov4_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "source_target_overlap")
+    );
+    assert_eq!(prd_overlap_before, snapshot_tree_hashes(&prd_in_dest_dir));
+
+    // 2. Unsupported snapshot version (`manifest_version: 99`).
+    let bad_ver_backup = tmp.path().join("bad-ver-backup");
+    fs::create_dir_all(&bad_ver_backup).expect("mkdir bad_ver_backup");
+    fs::copy(
+        valid_backup.join("snapshot.db"),
+        bad_ver_backup.join("snapshot.db"),
+    )
+    .expect("copy db");
+    fs::copy(
+        valid_backup.join("events.jsonl"),
+        bad_ver_backup.join("events.jsonl"),
+    )
+    .expect("copy events");
+    let manifest_raw =
+        fs::read_to_string(valid_backup.join(SNAPSHOT_MANIFEST_FILENAME)).expect("read manifest");
+    fs::write(
+        bad_ver_backup.join(SNAPSHOT_MANIFEST_FILENAME),
+        manifest_raw.replace("\"manifest_version\":1", "\"manifest_version\":99"),
+    )
+    .expect("write bad manifest");
+    let stage_bad_ver = tmp.path().join("stage-bad-ver");
+    let (ok_bv, bv_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            sentinel_dest.to_str().expect("utf8"),
+            "--source",
+            bad_ver_backup.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_bad_ver.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_bv,
+        "unsupported snapshot manifest_version must fail closed"
+    );
+    assert!(
+        bv_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "unsupported_snapshot_version"),
+        "expected unsupported_snapshot_version, got {bv_json}"
+    );
+    assert!(!stage_bad_ver.exists());
+    assert_eq!(dest_before, snapshot_tree_hashes(&sentinel_dest));
+
+    // 3. Missing source files:
+    // 3a. Native Rust state dir with `state.db` ONLY and missing `events.jsonl`.
+    let missing_events_dir = tmp.path().join("missing-events-src");
+    fs::create_dir_all(&missing_events_dir).expect("mkdir missing_events");
+    fs::copy(
+        valid_src.join("state.db"),
+        missing_events_dir.join("state.db"),
+    )
+    .expect("copy state.db");
+    let stage_me = tmp.path().join("stage-missing-events");
+    let (ok_me, me_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            sentinel_dest.to_str().expect("utf8"),
+            "--source",
+            missing_events_dir.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_me.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_me,
+        "native Rust state missing events.jsonl must fail closed"
+    );
+    assert!(
+        me_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "missing_source_file"),
+        "expected missing_source_file, got {me_json}"
+    );
+    assert!(!stage_me.exists());
+
+    // 3b. Native Rust state dir missing its managed `prds/PRD-alpha.md` source file.
+    let missing_prd_src = tmp.path().join("missing-prd-src");
+    let _ = build_native_rust_state_fixture(&missing_prd_src, "PRD-alpha", false, false);
+    fs::remove_file(missing_prd_src.join("prds").join("PRD-alpha.md")).expect("remove prd");
+    let stage_mp = tmp.path().join("stage-missing-prd");
+    let (ok_mp, mp_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            sentinel_dest.to_str().expect("utf8"),
+            "--source",
+            missing_prd_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_mp.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_mp, "missing managed PRD source file must fail closed");
+    assert!(
+        mp_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "missing_source_file"),
+        "expected missing_source_file, got {mp_json}"
+    );
+    assert!(!stage_mp.exists());
+
+    // 3c. Native Rust state dir with tampered `prds/PRD-alpha.md` (digest mismatch vs event log).
+    let tampered_prd_src = tmp.path().join("tampered-prd-src");
+    let _ = build_native_rust_state_fixture(&tampered_prd_src, "PRD-alpha", false, false);
+    fs::write(
+        tampered_prd_src.join("prds").join("PRD-alpha.md"),
+        sample_t018_prd_markdown("Tampered Content"),
+    )
+    .expect("overwrite prd");
+    let stage_tp = tmp.path().join("stage-tampered-prd");
+    let (ok_tp, tp_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            sentinel_dest.to_str().expect("utf8"),
+            "--source",
+            tampered_prd_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_tp.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_tp, "tampered PRD source file must fail closed");
+    assert!(
+        tp_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "source_digest_mismatch"),
+        "expected source_digest_mismatch, got {tp_json}"
+    );
+    assert!(!stage_tp.exists());
+
+    // 3d. Snapshot backup missing `snapshot.db`.
+    let missing_db_backup = tmp.path().join("missing-db-backup");
+    fs::create_dir_all(&missing_db_backup).expect("mkdir missing_db_backup");
+    fs::copy(
+        valid_backup.join(SNAPSHOT_MANIFEST_FILENAME),
+        missing_db_backup.join(SNAPSHOT_MANIFEST_FILENAME),
+    )
+    .expect("copy manifest");
+    fs::copy(
+        valid_backup.join("events.jsonl"),
+        missing_db_backup.join("events.jsonl"),
+    )
+    .expect("copy events");
+    let (ok_mdb, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            sentinel_dest.to_str().expect("utf8"),
+            "--source",
+            missing_db_backup.to_str().expect("utf8"),
+            "--stage",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_mdb,
+        "snapshot backup missing snapshot.db must fail closed"
+    );
+
+    // 4. Flag & path safety: `--stage --apply`, `--stage-dir` without `--stage`, non-empty `--stage-dir`,
+    //    legacy `.anvil` `--stage-dir`, and Python v28 source (deferred to T019).
+    let (ok_sa, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            valid_src.to_str().expect("utf8"),
+            "--stage",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(!ok_sa, "--stage --apply must be rejected");
+
+    let (ok_sd_only, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            valid_src.to_str().expect("utf8"),
+            "--stage-dir",
+            tmp.path().join("unused-stage").to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_sd_only, "--stage-dir without --stage must be rejected");
+
+    let nonempty_stage = tmp.path().join("nonempty-stage");
+    fs::create_dir_all(&nonempty_stage).expect("mkdir nonempty");
+    fs::write(nonempty_stage.join("existing.txt"), "keep\n").expect("write existing");
+    let (ok_ne, ne_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            sentinel_dest.to_str().expect("utf8"),
+            "--source",
+            valid_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            nonempty_stage.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_ne, "non-empty --stage-dir must be rejected");
+    assert!(
+        ne_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "stage_dir_not_empty")
+    );
+    assert!(nonempty_stage.join("existing.txt").is_file());
+
+    let py_src = tmp.path().join("python-v28-src");
+    fs::create_dir_all(&py_src).expect("mkdir py_src");
+    write_synthetic_sqlite_db(&py_src.join("state.db"), 28);
+    let (ok_py, py_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            sentinel_dest.to_str().expect("utf8"),
+            "--source",
+            py_src.to_str().expect("utf8"),
+            "--stage",
+            "--json",
+        ],
+    );
+    assert!(!ok_py, "Python v28 staging must fail closed until T019");
+    assert!(
+        py_json["error"]["details"]["codes"]
+            .as_array()
+            .expect("codes")
+            .iter()
+            .any(|c| c == "unsupported_staging_format")
+    );
+
+    // Legacy `.anvil` path for `--stage-dir` must be refused.
+    let legacy_stage_dir = tmp.path().join(".anvil").join("stage");
+    let (ok_lsd, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            sentinel_dest.to_str().expect("utf8"),
+            "--source",
+            valid_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            legacy_stage_dir.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_lsd, "legacy `.anvil` --stage-dir must fail closed");
+    assert!(!legacy_stage_dir.exists());
+
+    // Symlinked `--stage-dir` must be refused on Unix without following it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_outside = tmp.path().join("symlink-stage-target");
+        fs::create_dir_all(&real_outside).expect("mkdir real_outside");
+        let symlink_stage = tmp.path().join("symlink-stage");
+        symlink(&real_outside, &symlink_stage).expect("create symlink");
+        let (ok_sym, sym_json, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+            &[
+                "import",
+                "--state-dir",
+                sentinel_dest.to_str().expect("utf8"),
+                "--source",
+                valid_src.to_str().expect("utf8"),
+                "--stage",
+                "--stage-dir",
+                symlink_stage.to_str().expect("utf8"),
+                "--json",
+            ],
+        );
+        assert!(!ok_sym, "symlinked --stage-dir must fail closed");
+        assert!(
+            sym_json["error"]["details"]["codes"]
+                .as_array()
+                .expect("codes")
+                .iter()
+                .any(|c| c == "symlink_rejected")
+        );
+        assert!(
+            fs::read_dir(&real_outside)
+                .expect("read_dir")
+                .next()
+                .is_none(),
+            "symlink target directory must remain completely empty"
+        );
+    }
+
+    // Final destination remained 100% byte-identical across ALL failure scenarios!
+    assert_eq!(dest_before, snapshot_tree_hashes(&sentinel_dest));
 }

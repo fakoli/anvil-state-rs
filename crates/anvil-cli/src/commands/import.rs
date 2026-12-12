@@ -29,9 +29,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anvil_core::{
-    ActorId, ConfigLayer, ConfigLoadOptions, Event, MAX_CONFIG_BYTES, MAX_PRD_BYTES, StateLayout,
-    YamlLimits, contains_secret_literal, load_config, parse_bounded_yaml_default, parse_prd,
-    redact_json_value, redact_text, sha256_hex,
+    ActorId, ConfigLayer, ConfigLoadOptions, Event, EvidenceGatePolicy, MAX_CONFIG_BYTES,
+    MAX_PRD_BYTES, PrdId, ProjectId, StateLayout, Timestamp, YamlLimits, contains_secret_literal,
+    load_config, parse_bounded_yaml_default, parse_prd, redact_json_value, redact_text, sha256_hex,
 };
 use anvil_mcp::serve_catalog::{
     CatalogRemoteHostEntry, CatalogWorkspaceEntry, CatalogWorkspaceSource,
@@ -46,17 +46,21 @@ use anvil_server::settings::{
 };
 use anvil_store::{
     ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, EVENTS_LOG_FILENAME, LEGACY_ANVIL_STATE_DIRNAME,
-    MANAGED_PRDS_DIRNAME, SCHEMA_VERSION, SNAPSHOT_DB_FILENAME, SNAPSHOT_EVENTS_FILENAME,
-    SNAPSHOT_MANIFEST_FILENAME, SNAPSHOT_MANIFEST_SCHEMA_VERSION, STATE_DB_FILENAME,
-    canonicalize_repo_root, resolve_rust_home_dir_from_env, resolve_workspace_paths_in_rust_home,
-    validate_direct_rust_state_dir, workspace_key_for_root,
+    MANAGED_PRDS_DIRNAME, ParsedPrdSyncMetadata, ReadOnlyStore, SCHEMA_VERSION,
+    SNAPSHOT_DB_FILENAME, SNAPSHOT_EVENTS_FILENAME, SNAPSHOT_MANIFEST_FILENAME,
+    SNAPSHOT_MANIFEST_SCHEMA_VERSION, STATE_DB_FILENAME, Store, StoreError, canonicalize_repo_root,
+    resolve_rust_home_dir_from_env, resolve_workspace_paths_in_rust_home,
+    restore_from_snapshot_backup, snapshot::ActiveClaimBlocker, validate_direct_rust_state_dir,
+    verify_snapshot_backup, workspace_key_for_root,
 };
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::commands::{CommandOutput, LayoutArg};
-use crate::workspace::{CliError, GlobalOpts, normalize_prd_input, resolve_cli_rust_home_dir};
+use crate::workspace::{
+    CliError, GlobalOpts, normalize_prd_input, resolve_actor, resolve_cli_rust_home_dir,
+};
 
 static CONFIG_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -68,25 +72,32 @@ pub const PINNED_WEB_WORKSPACES_SCHEMA_ID: &str = "anvil.web.workspaces.v1";
 pub const PINNED_WEB_CONFIG_SCHEMA_ID: &str = "anvil.web.config.v1";
 /// Pinned legacy workspace-owner marker filename.
 pub const WORKSPACE_OWNER_MARKER_FILENAME: &str = "workspace-owner.json";
+/// Canonical manifest written inside an unactivated staging directory (`T018`).
+pub const STAGE_MANIFEST_FILENAME: &str = "stage-manifest.json";
+/// Pinned schema version for `stage-manifest.json`.
+pub const STAGE_MANIFEST_VERSION: u32 = 1;
 
 const MAX_OWNER_MARKER_BYTES: usize = 4 * 1024;
 const MAX_WEB_JSON_BYTES: usize = 64 * 1024;
 const MAX_SERVE_CATALOG_BYTES: usize = 1024 * 1024;
 const MAX_EVENT_LINE_PROBE_BYTES: usize = 64 * 1024;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_STAGED_EVENTS_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STAGED_DB_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ACTIVE_CLAIM_BLOCKERS_REPORTED: usize = 32;
 const MAX_INVENTORY_ENTRIES: usize = 512;
 const MAX_PRDS_PER_PROJECT: usize = 256;
 const MAX_DIAGNOSTICS: usize = 128;
 const MAX_DIAGNOSTIC_MSG_BYTES: usize = 512;
 
-/// Long help text documenting selection, mapping, apply, and replacement for `anvil-rs import --help`.
+/// Long help text documenting selection, mapping, staging, apply, and replacement for `anvil-rs import --help`.
 pub const IMPORT_LONG_ABOUT: &str = "Explicit one-way importer from legacy `.anvil` homes, project-local `.anvil` states, native Rust snapshot backups, configuration files, or standalone PRD Markdown files into isolated Rust `.anvil-rs` state.\n\n\
 SELECTION:\n\
   Pass one or more `--source <PATH>` targets (legacy home directory such as `~/.anvil` or `/host-anvil`, repository root, direct `.anvil` state directory, snapshot backup directory, configuration file such as `config.yaml`/`web-settings.yaml`/`web/config.json`/`serve-catalog.json`, or standalone `.md` PRD file). Use `--project <FILTER>` to narrow a home inventory to selected workspace keys, project IDs, or repository paths, `--prd <ID>` to scope PRDs, and `--config-only` to limit selection to configuration files. Unrelated directories are never scanned.\n\n\
 MAPPING:\n\
   Use `--map-path <FROM=TO>` to remap host repository path prefixes recorded in a legacy home (for example `/host/repos=/workspaces`) onto mounted paths, `--target-root <DIR>` for standalone PRDs or unmapped state directories, and `--layout <home|local>` to target `$ANVIL_RS_HOME/workspaces/<key>/.anvil-rs` or `<repo>/.anvil-rs`. Linked Git worktrees collapse into their canonical main repository project.\n\n\
-APPLY & REPLACEMENT:\n\
-  Preview is the default and writes zero files to source or destination paths. Pass `--apply` (with `--config-only` or direct configuration file sources) to stage, verify, and write separate Rust configuration files (`config.yaml`, `web-settings.yaml`, `serve-catalog.json`); project-state apply remains gated until staged state conversion lands. Existing Rust destinations are refused by default (identical conversions are an idempotent no-op); pass `--replace` to preview replacement impact or create a verified destination backup before replacing together with `--apply`.";
+STAGING, APPLY & REPLACEMENT:\n\
+  Preview is the default and writes zero files to source or destination paths. Pass `--stage` (optionally with `--stage-dir <DIR>`) to verify and stage supported native Rust `.anvil` state, native Rust snapshot backups, or standalone `.md` PRDs into an unactivated Rust staging directory with matching event/source digests, zero active claims, and zero changes to either legacy state or the final destination. Pass `--apply` (with `--config-only` or direct configuration file sources) to stage, verify, and write separate Rust configuration files (`config.yaml`, `web-settings.yaml`, `serve-catalog.json`); project-state cutover apply lands in T020. Existing Rust destinations are refused by default (identical config conversions are an idempotent no-op); pass `--replace` to preview replacement impact or create a verified destination backup before replacing together with `--apply`.";
 
 /// Explicit one-way importer CLI arguments (`anvil-rs import --source ...`).
 #[derive(Debug, Args)]
@@ -116,7 +127,15 @@ pub struct ImportArgs {
     #[arg(long)]
     pub config_only: bool,
 
-    /// Explicitly apply staged import into isolated Rust state (preview is default; enabled for configuration conversion, project state conversion follows in T018-T020).
+    /// Stage supported native Rust state, snapshot backups, or standalone PRDs into an unactivated Rust staging directory without touching legacy state or the final destination.
+    #[arg(long)]
+    pub stage: bool,
+
+    /// Optional explicit unactivated staging directory path (requires `--stage`; must not overlap source or destination).
+    #[arg(long = "stage-dir", value_name = "DIR")]
+    pub stage_dir: Option<PathBuf>,
+
+    /// Explicitly apply staged import into isolated Rust state (preview is default; enabled for configuration conversion, project state cutover apply follows in T020).
     #[arg(long)]
     pub apply: bool,
 
@@ -462,6 +481,83 @@ struct BackupManifestProbe {
     schema_version: u32,
 }
 
+#[derive(Debug, Clone)]
+struct StagedProjectCandidate {
+    source_state_dir: PathBuf,
+    target_workspace_key: Option<String>,
+    target_state_dir: Option<PathBuf>,
+    detected_format: PinnedFormat,
+    target_exists: bool,
+    status: MappingStatus,
+}
+
+#[derive(Debug, Clone)]
+struct StagedPrdCandidate {
+    source_path: PathBuf,
+    prd_id: String,
+    source_sha256: String,
+    target_workspace_key: Option<String>,
+    target_state_dir: Option<PathBuf>,
+    target_exists: bool,
+    status: MappingStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StagedPrdDigestRecord {
+    prd_id: String,
+    title: String,
+    revision: u64,
+    source_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    staged_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    material_sha256: Option<String>,
+    source_file_staged: bool,
+    digest_matched: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StagedStateOutcome {
+    item_id: String,
+    source_kind: SourceKind,
+    detected_format: PinnedFormat,
+    source_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_workspace_key: Option<String>,
+    target_state_dir: String,
+    target_exists: bool,
+    requires_replace_on_apply: bool,
+    staged_state_dir: String,
+    project_id: String,
+    events_count: u64,
+    last_event_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_event_id: Option<String>,
+    events_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_events_sha256: Option<String>,
+    events_digest_matched: bool,
+    state_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_state_sha256: Option<String>,
+    state_digest_matched: bool,
+    active_claim_count: usize,
+    conflict_lock_count: usize,
+    prds: Vec<StagedPrdDigestRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StageManifestDocument {
+    stage_version: u32,
+    stage_id: String,
+    staged_at: String,
+    activated: bool,
+    layout: StateLayout,
+    active_claim_count: usize,
+    conflict_lock_count: usize,
+    items: Vec<StagedStateOutcome>,
+}
+
 struct PreviewCollector {
     layout: StateLayout,
     rust_home: Option<PathBuf>,
@@ -475,7 +571,9 @@ struct PreviewCollector {
     sources: Vec<SourceInspectionEntry>,
     /// Keyed by canonical grouping identity (`repo:<canon>` or `unmapped:<path>`).
     projects: BTreeMap<String, ProjectMappingEntry>,
+    staged_project_candidates: BTreeMap<String, StagedProjectCandidate>,
     standalone_prds: Vec<StandalonePrdMappingEntry>,
+    staged_prd_candidates: Vec<StagedPrdCandidate>,
     configs: Vec<ConfigInventoryEntry>,
     staged_configs: BTreeMap<PathBuf, StagedConfigTarget>,
     remapped_references: Vec<RemappedReferenceEntry>,
@@ -607,9 +705,26 @@ impl PreviewCollector {
     }
 }
 
-/// Dispatch `anvil-rs import --source ...` (read-only preview by default; staged config
-/// conversion enabled for `--apply` in `T017`, project state apply follows in `T018`–`T020`).
+/// Dispatch `anvil-rs import --source ...` (read-only preview by default; `--stage` stages
+/// native Rust state, snapshot backups, and standalone PRDs into an unactivated destination;
+/// `--apply` applies configuration conversion, with project cutover apply landing in `T020`).
 pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOutput, CliError> {
+    if args.stage && args.apply {
+        return Err(CliError::InvalidInput(
+            "cannot combine `--stage` and `--apply`; pass `--stage` to verify into an unactivated staging directory or `--apply` to commit".to_owned(),
+        ));
+    }
+    if args.stage_dir.is_some() && !args.stage {
+        return Err(CliError::InvalidInput(
+            "`--stage-dir` requires `--stage`".to_owned(),
+        ));
+    }
+    if args.stage && args.config_only {
+        return Err(CliError::InvalidInput(
+            "`--stage` stages project state and standalone PRDs; use `--config-only --apply` or preview for configuration files".to_owned(),
+        ));
+    }
+
     let process_cwd = std::env::current_dir()?;
     let working_dir = match global.cwd {
         Some(ref p) => {
@@ -621,6 +736,28 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
             }
         }
         None => process_cwd,
+    };
+
+    // Validate optional `--stage-dir` syntax & ancestor safety early (before touching disk).
+    let explicit_stage_dir = match args.stage_dir {
+        Some(ref raw) => {
+            validate_cli_path_syntax(raw, "--stage-dir")?;
+            let resolved = if raw.is_absolute() {
+                raw.clone()
+            } else {
+                working_dir.join(raw)
+            };
+            if path_has_legacy_dot_anvil_component(&resolved) {
+                return Err(CliError::InvalidStateRoot(format!(
+                    "refusing legacy `.anvil` path for `--stage-dir`: {}",
+                    resolved.display()
+                )));
+            }
+            validate_no_symlink_ancestors(&resolved, "--stage-dir")
+                .map_err(CliError::InvalidStateRoot)?;
+            Some(resolved)
+        }
+        None => None,
     };
 
     // 2. Parse & validate explicit `--map-path` prefix rules.
@@ -714,7 +851,9 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
         replace_requested: args.replace,
         sources: Vec::new(),
         projects: BTreeMap::new(),
+        staged_project_candidates: BTreeMap::new(),
         standalone_prds: Vec::new(),
+        staged_prd_candidates: Vec::new(),
         configs: Vec::new(),
         staged_configs: BTreeMap::new(),
         remapped_references: Vec::new(),
@@ -748,6 +887,9 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
                 .diagnostics
                 .push("multiple projects cannot target a single `--state-dir`".to_owned());
         }
+        for candidate in collector.staged_project_candidates.values_mut() {
+            candidate.status = MappingStatus::Ambiguous;
+        }
         collector.push_diagnostic(
             DiagnosticSeverity::Error,
             "ambiguous_direct_state_dir",
@@ -757,9 +899,21 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
         );
     }
 
+    // If `--stage` was requested, verify and stage supported native Rust state, snapshot
+    // backups, or standalone PRDs into an unactivated staging directory (`T018`) without
+    // modifying either the legacy source or the final destination.
+    if args.stage {
+        return stage_native_rust_and_prds(
+            collector,
+            &resolved_sources,
+            explicit_stage_dir,
+            global,
+        );
+    }
+
     // If `--apply` was requested, apply staged configuration conversion when eligible;
     // fail closed before creating/mutating any file if project-state apply is requested
-    // (pending T018-T020) or if any selected config has ambiguity, conflict, secret literal,
+    // (pending T020) or if any selected config has ambiguity, conflict, secret literal,
     // or unsupported/malformed schema.
     if args.apply {
         return apply_staged_config_conversion(collector);
@@ -839,6 +993,7 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
     let data = redact_json_value(&json!({
         "mode": "preview",
         "apply_enabled": false,
+        "stage_enabled": true,
         "config_apply_enabled": true,
         "replace_requested": collector.replace_requested,
         "wrote_any_files": false,
@@ -1219,9 +1374,35 @@ fn inspect_file_source(collector: &mut PreviewCollector, file_path: &Path, worki
     };
 
     let target_state_dir = resolve_target_state_dir_for_standalone_prd(collector, working_dir);
+    let target_workspace_key = if collector.direct_state_dir.is_none() {
+        let repo_candidate = collector.target_root.as_deref().unwrap_or(working_dir);
+        canonicalize_repo_root(repo_candidate)
+            .ok()
+            .map(|c| workspace_key_for_root(&c))
+    } else {
+        collector
+            .target_root
+            .as_deref()
+            .and_then(|r| canonicalize_repo_root(r).ok())
+            .map(|c| workspace_key_for_root(&c))
+    };
     let (target_managed_prd_path, target_exists, conflict, status) = match target_state_dir {
         Ok(ref st_dir) => {
-            if let Err(msg) = validate_target_prds_dir_safe(st_dir) {
+            if paths_overlap(file_path, st_dir) {
+                let msg = format!(
+                    "standalone PRD source {} overlaps target Rust state directory {}",
+                    file_path.display(),
+                    st_dir.display()
+                );
+                collector.push_diagnostic(
+                    DiagnosticSeverity::Error,
+                    "source_target_overlap",
+                    Some(file_path),
+                    Some(st_dir),
+                    &msg,
+                );
+                (None, false, None, MappingStatus::Blocked)
+            } else if let Err(msg) = validate_target_prds_dir_safe(st_dir) {
                 collector.push_diagnostic(
                     DiagnosticSeverity::Error,
                     "unsafe_target_path",
@@ -1280,11 +1461,24 @@ fn inspect_file_source(collector: &mut PreviewCollector, file_path: &Path, worki
         }
     };
 
+    let source_sha256 = sha256_hex(&raw_bytes);
+    let target_state_dir_ok = target_state_dir.ok();
+
     collector.sources.push(SourceInspectionEntry {
         source_path: source_str.clone(),
         source_kind: SourceKind::StandalonePrd,
         status: "inspected",
         detail: Some("pinned standalone PRD Markdown".to_owned()),
+    });
+
+    collector.staged_prd_candidates.push(StagedPrdCandidate {
+        source_path: file_path.to_path_buf(),
+        prd_id: prd_id_raw.clone(),
+        source_sha256: source_sha256.clone(),
+        target_workspace_key,
+        target_state_dir: target_state_dir_ok.clone(),
+        target_exists,
+        status,
     });
 
     collector.standalone_prds.push(StandalonePrdMappingEntry {
@@ -1293,9 +1487,9 @@ fn inspect_file_source(collector: &mut PreviewCollector, file_path: &Path, worki
         title: Some(redact_text(&parsed.title)),
         requirement_count: parsed.requirements.len(),
         task_count: parsed.tasks.len(),
-        source_sha256: Some(sha256_hex(&raw_bytes)),
+        source_sha256: Some(source_sha256),
         detected_format: PinnedFormat::StandalonePrdMarkdownV1,
-        target_state_dir: target_state_dir.ok().map(|p| p.display().to_string()),
+        target_state_dir: target_state_dir_ok.map(|p| p.display().to_string()),
         target_managed_prd_path,
         target_exists,
         conflict,
@@ -1949,6 +2143,9 @@ fn register_project_candidate(collector: &mut PreviewCollector, input: ProjectCa
                 );
                 existing.status = MappingStatus::Ambiguous;
                 existing.diagnostics.push(bound_redacted(&msg));
+                if let Some(cand) = collector.staged_project_candidates.get_mut(&group_key) {
+                    cand.status = MappingStatus::Ambiguous;
+                }
                 collector.push_ambiguous(new_src, "ambiguous_multiple_sources", &msg);
             }
         }
@@ -2095,6 +2292,18 @@ fn register_project_candidate(collector: &mut PreviewCollector, input: ProjectCa
     if let Some(ref alias) = input.linked_worktree_source {
         linked_worktree_sources.push(redact_text(&alias.display().to_string()));
     }
+
+    collector.staged_project_candidates.insert(
+        group_key.clone(),
+        StagedProjectCandidate {
+            source_state_dir: src_state_dir.clone(),
+            target_workspace_key: target_workspace_key.clone(),
+            target_state_dir: target_state_dir.clone(),
+            detected_format: probe.format,
+            target_exists,
+            status,
+        },
+    );
 
     collector.projects.insert(
         group_key.clone(),
@@ -4016,7 +4225,7 @@ fn apply_staged_config_conversion(collector: PreviewCollector) -> Result<Command
 
     if !collector.config_only && has_non_config_items {
         return Err(CliError::InvalidInput(
-            "project and standalone PRD `--apply` is disabled until staged state conversion (T018-T020) lands; pass `--config-only --apply` to apply configuration conversions only, or omit `--apply` for preview".to_owned(),
+            "project and standalone PRD `--apply` cutover is disabled until T020 lands; pass `--stage` to verify and stage native Rust state or standalone PRDs into an unactivated directory, `--config-only --apply` to apply configuration conversions only, or omit `--apply` for preview".to_owned(),
         ));
     }
 
@@ -4281,6 +4490,1456 @@ fn apply_staged_config_conversion(collector: PreviewCollector) -> Result<Command
     );
 
     Ok(CommandOutput::ok(text, data))
+}
+
+struct StageCleanupGuard {
+    stage_root: PathBuf,
+    created_stage_root: bool,
+    armed: bool,
+}
+
+impl StageCleanupGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StageCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if self.created_stage_root {
+            let _ = fs::remove_dir_all(&self.stage_root);
+        } else {
+            let _ = fs::remove_dir_all(self.stage_root.join("items"));
+            let _ = fs::remove_file(self.stage_root.join(STAGE_MANIFEST_FILENAME));
+        }
+    }
+}
+
+struct StageFailure {
+    code: &'static str,
+    message: String,
+    active_claim_blockers: Vec<ActiveClaimBlocker>,
+}
+
+impl StageFailure {
+    fn new(code: &'static str, message: impl AsRef<str>) -> Self {
+        Self {
+            code,
+            message: bound_redacted(message.as_ref()),
+            active_claim_blockers: Vec::new(),
+        }
+    }
+
+    fn with_blockers(
+        code: &'static str,
+        message: impl AsRef<str>,
+        mut blockers: Vec<ActiveClaimBlocker>,
+    ) -> Self {
+        blockers.truncate(MAX_ACTIVE_CLAIM_BLOCKERS_REPORTED);
+        Self {
+            code,
+            message: bound_redacted(message.as_ref()),
+            active_claim_blockers: blockers,
+        }
+    }
+}
+
+fn stage_native_rust_and_prds(
+    collector: PreviewCollector,
+    raw_sources: &[PathBuf],
+    explicit_stage_dir: Option<PathBuf>,
+    global: &GlobalOpts,
+) -> Result<CommandOutput, CliError> {
+    let project_candidates: Vec<StagedProjectCandidate> = collector
+        .staged_project_candidates
+        .values()
+        .cloned()
+        .collect();
+    let prd_candidates: Vec<StagedPrdCandidate> = collector.staged_prd_candidates.clone();
+
+    // 1. Pre-flight fail-closed checks (zero bytes written anywhere if any check fails).
+    let mut failure_reasons: Vec<String> = Vec::new();
+    let mut failure_codes: BTreeSet<String> = BTreeSet::new();
+
+    if collector.direct_sensitive_selected {
+        failure_codes.insert("sensitive_file_excluded".to_owned());
+        failure_reasons.push(
+            "refusing to stage sensitive credential, key, account, or `.env` file".to_owned(),
+        );
+    }
+
+    for item in &collector.unsupported_items {
+        failure_codes.insert(item.code.to_owned());
+        if !failure_reasons.iter().any(|r| r == &item.message) {
+            failure_reasons.push(item.message.clone());
+        }
+    }
+
+    for item in &collector.missing_items {
+        failure_codes.insert(item.code.to_owned());
+        if !failure_reasons.iter().any(|r| r == &item.message) {
+            failure_reasons.push(item.message.clone());
+        }
+    }
+
+    for diag in &collector.diagnostics {
+        if diag.severity == DiagnosticSeverity::Error {
+            failure_codes.insert(diag.code.clone());
+            if !failure_reasons.iter().any(|r| r == &diag.message) {
+                failure_reasons.push(diag.message.clone());
+            }
+        }
+    }
+
+    if project_candidates.is_empty() && prd_candidates.is_empty() {
+        failure_codes.insert("no_stageable_sources".to_owned());
+        failure_reasons.push(
+            "no stageable native Rust state, snapshot backup, or standalone PRD was selected; pass `--source <PATH>` for a supported native Rust checkpoint/state dir or `.md` PRD"
+                .to_owned(),
+        );
+    }
+
+    let mut seen_project_targets: BTreeSet<PathBuf> = BTreeSet::new();
+    for cand in &project_candidates {
+        match cand.detected_format {
+            PinnedFormat::RustSnapshotBackupV1 | PinnedFormat::RustV2State => {}
+            PinnedFormat::PythonAnvilV28 => {
+                failure_codes.insert("unsupported_staging_format".to_owned());
+                failure_reasons.push(bound_redacted(&format!(
+                    "Python Anvil v{PINNED_PYTHON_SCHEMA_VERSION} state conversion is not yet enabled in native Rust staging (scheduled for T019): {}",
+                    cand.source_state_dir.display()
+                )));
+            }
+            _ => {
+                failure_codes.insert("unsupported_source_format".to_owned());
+                failure_reasons.push(bound_redacted(&format!(
+                    "source {} has unsupported or invalid format for staging",
+                    cand.source_state_dir.display()
+                )));
+            }
+        }
+
+        if matches!(
+            cand.status,
+            MappingStatus::Blocked
+                | MappingStatus::Ambiguous
+                | MappingStatus::Unsupported
+                | MappingStatus::Missing
+        ) {
+            failure_codes.insert("candidate_blocked".to_owned());
+            let msg = bound_redacted(&format!(
+                "source {} is blocked or ambiguous and cannot be staged",
+                cand.source_state_dir.display()
+            ));
+            if !failure_reasons.iter().any(|r| r == &msg) {
+                failure_reasons.push(msg);
+            }
+        }
+
+        match cand.target_state_dir {
+            Some(ref tgt) => {
+                if path_has_legacy_dot_anvil_component(tgt) {
+                    failure_codes.insert("unsafe_target_path".to_owned());
+                    failure_reasons.push(bound_redacted(&format!(
+                        "refusing legacy `.anvil` destination path: {}",
+                        tgt.display()
+                    )));
+                }
+                if let Err(msg) = validate_no_symlink_ancestors(tgt, "target state directory") {
+                    failure_codes.insert("unsafe_target_path".to_owned());
+                    failure_reasons.push(bound_redacted(&msg));
+                }
+                if paths_overlap(&cand.source_state_dir, tgt) {
+                    failure_codes.insert("source_target_overlap".to_owned());
+                    let msg = bound_redacted(&format!(
+                        "source state directory {} overlaps target Rust state directory {}",
+                        cand.source_state_dir.display(),
+                        tgt.display()
+                    ));
+                    if !failure_reasons.iter().any(|r| r == &msg) {
+                        failure_reasons.push(msg);
+                    }
+                }
+                let norm_tgt = normalize_target_key(tgt);
+                if !seen_project_targets.insert(norm_tgt) {
+                    failure_codes.insert("duplicate_target_destination".to_owned());
+                    failure_reasons.push(bound_redacted(&format!(
+                        "multiple selected project sources target the same destination {}",
+                        tgt.display()
+                    )));
+                }
+            }
+            None => {
+                failure_codes.insert("target_resolution_failed".to_owned());
+                let msg = bound_redacted(&format!(
+                    "source {} has no resolved target Rust destination; pass `--target-root <DIR>` or `--state-dir <DIR>`",
+                    cand.source_state_dir.display()
+                ));
+                if !failure_reasons.iter().any(|r| r == &msg) {
+                    failure_reasons.push(msg);
+                }
+            }
+        }
+    }
+
+    let mut seen_prd_targets: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+    for cand in &prd_candidates {
+        if matches!(
+            cand.status,
+            MappingStatus::Blocked
+                | MappingStatus::Ambiguous
+                | MappingStatus::Unsupported
+                | MappingStatus::Missing
+        ) {
+            failure_codes.insert("candidate_blocked".to_owned());
+            let msg = bound_redacted(&format!(
+                "standalone PRD {} is blocked and cannot be staged",
+                cand.source_path.display()
+            ));
+            if !failure_reasons.iter().any(|r| r == &msg) {
+                failure_reasons.push(msg);
+            }
+        }
+        match cand.target_state_dir {
+            Some(ref tgt) => {
+                if path_has_legacy_dot_anvil_component(tgt) {
+                    failure_codes.insert("unsafe_target_path".to_owned());
+                    failure_reasons.push(bound_redacted(&format!(
+                        "refusing legacy `.anvil` destination path: {}",
+                        tgt.display()
+                    )));
+                }
+                if let Err(msg) = validate_target_prds_dir_safe(tgt) {
+                    failure_codes.insert("unsafe_target_path".to_owned());
+                    failure_reasons.push(bound_redacted(&msg));
+                }
+                if paths_overlap(&cand.source_path, tgt) {
+                    failure_codes.insert("source_target_overlap".to_owned());
+                    let msg = bound_redacted(&format!(
+                        "standalone PRD source {} overlaps target Rust state directory {}",
+                        cand.source_path.display(),
+                        tgt.display()
+                    ));
+                    if !failure_reasons.iter().any(|r| r == &msg) {
+                        failure_reasons.push(msg);
+                    }
+                }
+                let norm_tgt = normalize_target_key(tgt);
+                if seen_project_targets.contains(&norm_tgt) {
+                    failure_codes.insert("ambiguous_mixed_target".to_owned());
+                    failure_reasons.push(bound_redacted(&format!(
+                        "cannot stage both a project state and a standalone PRD for the same destination {} in one operation",
+                        tgt.display()
+                    )));
+                }
+                if !seen_prd_targets.insert((norm_tgt, cand.prd_id.clone())) {
+                    failure_codes.insert("duplicate_prd_target".to_owned());
+                    failure_reasons.push(bound_redacted(&format!(
+                        "multiple standalone PRDs target the same PRD ID `{}` at {}",
+                        cand.prd_id,
+                        tgt.display()
+                    )));
+                }
+            }
+            None => {
+                failure_codes.insert("target_resolution_failed".to_owned());
+                let msg = bound_redacted(&format!(
+                    "standalone PRD {} has no resolved target Rust destination; pass `--target-root <DIR>` or `--state-dir <DIR>`",
+                    cand.source_path.display()
+                ));
+                if !failure_reasons.iter().any(|r| r == &msg) {
+                    failure_reasons.push(msg);
+                }
+            }
+        }
+    }
+
+    // Resolve and validate the isolated unactivated staging root BEFORE creating anything.
+    let seq = CONFIG_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ts_now = chrono::Utc::now().timestamp();
+    let stage_id = format!("stage-{ts_now}-{}-{seq}", std::process::id());
+    let resolved_stage_root = match explicit_stage_dir {
+        Some(dir) => Some(dir),
+        None => match resolve_default_stage_root(
+            &collector,
+            &project_candidates,
+            &prd_candidates,
+            &stage_id,
+        ) {
+            Ok(dir) => Some(dir),
+            Err(msg) => {
+                failure_codes.insert("stage_dir_unavailable".to_owned());
+                failure_reasons.push(bound_redacted(&msg));
+                None
+            }
+        },
+    };
+
+    let mut stage_root_preexisted = false;
+    if let Some(ref stage_root) = resolved_stage_root {
+        if path_has_legacy_dot_anvil_component(stage_root) {
+            failure_codes.insert("unsafe_stage_dir".to_owned());
+            failure_reasons.push(bound_redacted(&format!(
+                "refusing legacy `.anvil` path for staging directory: {}",
+                stage_root.display()
+            )));
+        }
+        if let Err(msg) = validate_no_symlink_ancestors(stage_root, "staging directory") {
+            failure_codes.insert("symlink_rejected".to_owned());
+            failure_reasons.push(bound_redacted(&msg));
+        }
+
+        match fs::symlink_metadata(stage_root) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    failure_codes.insert("symlink_rejected".to_owned());
+                    failure_reasons.push(bound_redacted(&format!(
+                        "refusing symlink or non-directory staging path: {}",
+                        stage_root.display()
+                    )));
+                } else {
+                    stage_root_preexisted = true;
+                    match fs::read_dir(stage_root) {
+                        Ok(mut entries) => {
+                            if entries.next().is_some() {
+                                failure_codes.insert("stage_dir_not_empty".to_owned());
+                                failure_reasons.push(bound_redacted(&format!(
+                                    "staging directory {} already exists and is not empty; choose a fresh `--stage-dir`",
+                                    stage_root.display()
+                                )));
+                            }
+                        }
+                        Err(err) => {
+                            failure_codes.insert("stage_dir_unreadable".to_owned());
+                            failure_reasons.push(bound_redacted(&format!(
+                                "unable to inspect staging directory {}: {err}",
+                                stage_root.display()
+                            )));
+                        }
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                failure_codes.insert("stage_dir_unreadable".to_owned());
+                failure_reasons.push(bound_redacted(&format!(
+                    "unable to inspect staging directory {}: {err}",
+                    stage_root.display()
+                )));
+            }
+        }
+
+        // Reject ANY overlap between `stage_root` and any source or final destination.
+        for src in raw_sources {
+            if paths_overlap(stage_root, src) {
+                failure_codes.insert("source_target_overlap".to_owned());
+                failure_reasons.push(bound_redacted(&format!(
+                    "staging directory {} overlaps selected source {}",
+                    stage_root.display(),
+                    src.display()
+                )));
+            }
+        }
+        for cand in &project_candidates {
+            if paths_overlap(stage_root, &cand.source_state_dir) {
+                failure_codes.insert("source_target_overlap".to_owned());
+                failure_reasons.push(bound_redacted(&format!(
+                    "staging directory {} overlaps source state directory {}",
+                    stage_root.display(),
+                    cand.source_state_dir.display()
+                )));
+            }
+            if let Some(ref tgt) = cand.target_state_dir
+                && paths_overlap(stage_root, tgt)
+            {
+                failure_codes.insert("source_target_overlap".to_owned());
+                failure_reasons.push(bound_redacted(&format!(
+                    "staging directory {} overlaps final target destination {}",
+                    stage_root.display(),
+                    tgt.display()
+                )));
+            }
+        }
+        for cand in &prd_candidates {
+            if paths_overlap(stage_root, &cand.source_path) {
+                failure_codes.insert("source_target_overlap".to_owned());
+                failure_reasons.push(bound_redacted(&format!(
+                    "staging directory {} overlaps standalone PRD source {}",
+                    stage_root.display(),
+                    cand.source_path.display()
+                )));
+            }
+            if let Some(ref tgt) = cand.target_state_dir
+                && paths_overlap(stage_root, tgt)
+            {
+                failure_codes.insert("source_target_overlap".to_owned());
+                failure_reasons.push(bound_redacted(&format!(
+                    "staging directory {} overlaps final target destination {}",
+                    stage_root.display(),
+                    tgt.display()
+                )));
+            }
+        }
+    }
+
+    if !failure_reasons.is_empty() {
+        let codes_vec: Vec<String> = failure_codes.into_iter().collect();
+        let details = redact_json_value(&json!({
+            "mode": "stage",
+            "activated": false,
+            "wrote_any_files": false,
+            "wrote_final_destination": false,
+            "modified_source": false,
+            "codes": codes_vec,
+            "reasons": failure_reasons,
+            "diagnostics": collector.diagnostics,
+        }));
+        return Err(CliError::GateRejected {
+            message: format!(
+                "import staging refused with {} blocking error(s); source and destination untouched",
+                failure_reasons.len()
+            ),
+            details,
+        });
+    }
+
+    let Some(stage_root) = resolved_stage_root else {
+        return Err(stage_gate_error(
+            StageFailure::new(
+                "stage_dir_unavailable",
+                "unable to resolve staging directory",
+            ),
+            &collector.diagnostics,
+        ));
+    };
+
+    // 2. Create isolated unactivated staging root with automatic cleanup on any failure.
+    if !stage_root_preexisted {
+        ensure_private_dir_all(&stage_root)?;
+    }
+    if let Err(failure) = ensure_real_non_symlink_dir(&stage_root, "staging directory") {
+        if !stage_root_preexisted {
+            let _ = fs::remove_dir_all(&stage_root);
+        }
+        return Err(stage_gate_error(failure, &collector.diagnostics));
+    }
+    let mut cleanup = StageCleanupGuard {
+        stage_root: stage_root.clone(),
+        created_stage_root: !stage_root_preexisted,
+        armed: true,
+    };
+    let items_root = stage_root.join("items");
+    ensure_private_dir_all(&items_root)?;
+    if let Err(failure) = ensure_real_non_symlink_dir(&items_root, "staging items directory") {
+        return Err(stage_gate_error(failure, &collector.diagnostics));
+    }
+
+    let import_actor = resolve_actor(global.actor.as_deref(), "cli:import")?;
+    let staged_at = Timestamp::now();
+    let mut staged_items: Vec<StagedStateOutcome> =
+        Vec::with_capacity(project_candidates.len() + prd_candidates.len());
+    let mut item_counter: usize = 0;
+
+    // 3. Stage each native Rust project / snapshot backup candidate.
+    for cand in &project_candidates {
+        item_counter += 1;
+        let item_id = format!("item-{item_counter:03}");
+        let item_dir = items_root.join(&item_id);
+        ensure_private_dir_all(&item_dir)?;
+
+        let Some(ref target_state_dir) = cand.target_state_dir else {
+            return Err(stage_gate_error(
+                StageFailure::new(
+                    "target_resolution_failed",
+                    "missing resolved target state dir",
+                ),
+                &collector.diagnostics,
+            ));
+        };
+
+        let result = match cand.detected_format {
+            PinnedFormat::RustSnapshotBackupV1 => stage_snapshot_backup_item(
+                &item_id,
+                &item_dir,
+                cand,
+                target_state_dir,
+                collector.prd_filter.as_deref(),
+            ),
+            PinnedFormat::RustV2State => stage_rust_v2_state_item(
+                &item_id,
+                &item_dir,
+                cand,
+                target_state_dir,
+                collector.prd_filter.as_deref(),
+            ),
+            _ => Err(StageFailure::new(
+                "unsupported_source_format",
+                format!(
+                    "unsupported staging format for {}",
+                    cand.source_state_dir.display()
+                ),
+            )),
+        };
+
+        match result {
+            Ok(outcome) => staged_items.push(outcome),
+            Err(failure) => return Err(stage_gate_error(failure, &collector.diagnostics)),
+        }
+    }
+
+    // 4. Stage each standalone PRD Markdown candidate into its own isolated unactivated Rust store.
+    for cand in &prd_candidates {
+        item_counter += 1;
+        let item_id = format!("item-{item_counter:03}");
+        let item_dir = items_root.join(&item_id);
+        ensure_private_dir_all(&item_dir)?;
+
+        let Some(ref target_state_dir) = cand.target_state_dir else {
+            return Err(stage_gate_error(
+                StageFailure::new(
+                    "target_resolution_failed",
+                    "missing resolved target state dir",
+                ),
+                &collector.diagnostics,
+            ));
+        };
+
+        match stage_standalone_prd_item(
+            &item_id,
+            &item_dir,
+            cand,
+            target_state_dir,
+            import_actor.clone(),
+            staged_at,
+        ) {
+            Ok(outcome) => staged_items.push(outcome),
+            Err(failure) => return Err(stage_gate_error(failure, &collector.diagnostics)),
+        }
+    }
+
+    // 5. Write canonical `stage-manifest.json` (`0600` atomic `O_NOFOLLOW`), disarm cleanup guard.
+    let total_active_claims: usize = staged_items.iter().map(|i| i.active_claim_count).sum();
+    let total_conflict_locks: usize = staged_items.iter().map(|i| i.conflict_lock_count).sum();
+    if total_active_claims != 0 || total_conflict_locks != 0 {
+        return Err(stage_gate_error(
+            StageFailure::new(
+                "active_source_claims",
+                "staged output unexpectedly reported non-zero active claims or conflict locks",
+            ),
+            &collector.diagnostics,
+        ));
+    }
+
+    let manifest = StageManifestDocument {
+        stage_version: STAGE_MANIFEST_VERSION,
+        stage_id: stage_id.clone(),
+        staged_at: staged_at.to_string(),
+        activated: false,
+        layout: collector.layout,
+        active_claim_count: 0,
+        conflict_lock_count: 0,
+        items: staged_items.clone(),
+    };
+    let manifest_path = stage_root.join(STAGE_MANIFEST_FILENAME);
+    let mut manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|err| CliError::InvalidInput(bound_redacted(&err.to_string())))?;
+    manifest_bytes.push(b'\n');
+    write_atomic_private_bytes(&manifest_path, &manifest_bytes)?;
+    let manifest_sha256 = sha256_hex(&manifest_bytes);
+
+    cleanup.disarm();
+
+    let all_digests_matched = staged_items.iter().all(|item| {
+        item.events_digest_matched
+            && item.state_digest_matched
+            && item.prds.iter().all(|p| p.digest_matched)
+    });
+
+    let data = redact_json_value(&json!({
+        "mode": "stage",
+        "stage_version": STAGE_MANIFEST_VERSION,
+        "stage_id": stage_id,
+        "stage_dir": stage_root.display().to_string(),
+        "manifest_path": manifest_path.display().to_string(),
+        "manifest_sha256": manifest_sha256,
+        "activated": false,
+        "wrote_final_destination": false,
+        "modified_source": false,
+        "active_claim_count": 0,
+        "conflict_lock_count": 0,
+        "layout": collector.layout,
+        "staged_items": staged_items,
+        "diagnostics": collector.diagnostics,
+        "summary": {
+            "staged_count": staged_items.len(),
+            "project_count": project_candidates.len(),
+            "standalone_prd_count": prd_candidates.len(),
+            "active_claim_count": 0,
+            "conflict_lock_count": 0,
+            "all_digests_matched": all_digests_matched,
+        },
+    }));
+
+    let text = format!(
+        "Import staged (unactivated, 0 live claims, destination untouched): {} item(s) ({} project(s), {} standalone PRD(s)) at {}",
+        staged_items.len(),
+        project_candidates.len(),
+        prd_candidates.len(),
+        redact_text(&stage_root.display().to_string()),
+    );
+
+    Ok(CommandOutput::ok(text, data))
+}
+
+fn stage_gate_error(failure: StageFailure, diagnostics: &[ImportDiagnostic]) -> CliError {
+    let details = redact_json_value(&json!({
+        "mode": "stage",
+        "activated": false,
+        "wrote_any_files": false,
+        "wrote_final_destination": false,
+        "modified_source": false,
+        "codes": [failure.code],
+        "reasons": [failure.message],
+        "active_claim_blockers": failure.active_claim_blockers,
+        "diagnostics": diagnostics,
+    }));
+    CliError::GateRejected {
+        message: format!(
+            "import staging failed ({}): {}",
+            failure.code, failure.message
+        ),
+        details,
+    }
+}
+
+fn resolve_default_stage_root(
+    collector: &PreviewCollector,
+    project_candidates: &[StagedProjectCandidate],
+    prd_candidates: &[StagedPrdCandidate],
+    stage_id: &str,
+) -> Result<PathBuf, String> {
+    if let Some(ref rh) = collector.rust_home {
+        return Ok(rh.join(".import-staging").join(stage_id));
+    }
+    let first_target = project_candidates
+        .iter()
+        .find_map(|c| c.target_state_dir.as_deref())
+        .or_else(|| {
+            prd_candidates
+                .iter()
+                .find_map(|c| c.target_state_dir.as_deref())
+        });
+    let Some(parent) = first_target.and_then(Path::parent) else {
+        return Err(
+            "unable to resolve default staging directory; set `ANVIL_RS_HOME` or pass `--stage-dir <DIR>`"
+                .to_owned(),
+        );
+    };
+    Ok(parent.join(".import-staging").join(stage_id))
+}
+
+fn normalize_target_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| strip_trailing_separators(path))
+}
+
+fn stage_snapshot_backup_item(
+    item_id: &str,
+    item_dir: &Path,
+    cand: &StagedProjectCandidate,
+    target_state_dir: &Path,
+    prd_filter: Option<&str>,
+) -> Result<StagedStateOutcome, StageFailure> {
+    let source_dir = &cand.source_state_dir;
+    ensure_real_non_symlink_dir(source_dir, "snapshot backup source")?;
+
+    let manifest = verify_snapshot_backup(source_dir).map_err(|err| {
+        map_store_error_to_stage_failure(err, "snapshot backup verification failed")
+    })?;
+
+    let staged_state_dir = item_dir.join("state");
+    let (store, restore_report) = restore_from_snapshot_backup(source_dir, &staged_state_dir)
+        .map_err(|err| {
+            map_store_error_to_stage_failure(err, "snapshot backup restore into staging failed")
+        })?;
+
+    if !restore_report.matched_backup_db_snapshot
+        || restore_report.state_sha256 != manifest.state_sha256
+    {
+        return Err(StageFailure::new(
+            "unverifiable_source_claims",
+            "staged snapshot restore canonical state_sha256 disagreed with backup manifest",
+        ));
+    }
+
+    let staged_events_bytes = read_regular_file_bounded(
+        &staged_state_dir.join(EVENTS_LOG_FILENAME),
+        MAX_STAGED_EVENTS_BYTES,
+    )
+    .map_err(|msg| StageFailure::new("unverifiable_source_claims", msg))?;
+    let staged_events_sha = sha256_hex(&staged_events_bytes);
+    if staged_events_sha != manifest.events_sha256 {
+        return Err(StageFailure::new(
+            "source_digest_mismatch",
+            "staged snapshot events.jsonl digest did not match backup manifest",
+        ));
+    }
+
+    let snapshot = store
+        .canonical_snapshot()
+        .map_err(|err| map_store_error_to_stage_failure(err, "staged snapshot read failed"))?;
+    if snapshot.state_sha256 != manifest.state_sha256
+        || snapshot.document.status.last_event_seq != manifest.last_event_seq
+        || snapshot.document.status.last_event_id != manifest.last_event_id
+    {
+        return Err(StageFailure::new(
+            "unverifiable_source_claims",
+            "staged snapshot head metadata disagreed with verified backup manifest",
+        ));
+    }
+
+    if let Err(blockers) = snapshot.verify_quiescent_for_import(None) {
+        return Err(StageFailure::with_blockers(
+            "active_source_claims",
+            format!(
+                "refusing to stage snapshot backup with {} active claim/lock blocker(s); release or expire live claims first",
+                blockers.len()
+            ),
+            blockers,
+        ));
+    }
+
+    if let Some(flt) = prd_filter
+        && !snapshot
+            .document
+            .prds
+            .iter()
+            .any(|p| p.prd_id.as_str() == flt)
+    {
+        return Err(StageFailure::new(
+            "selected_prd_missing",
+            format!("selected `--prd {flt}` was not present in verified snapshot backup"),
+        ));
+    }
+
+    // If the snapshot backup directory includes `prds/`, verify and copy matching PRD files;
+    // standard `Store::create_online_snapshot_backup` outputs do not bundle `prds/`.
+    let prd_records = stage_matching_prd_files(
+        source_dir,
+        &staged_state_dir,
+        &snapshot.document.prds,
+        false,
+    )?;
+
+    drop(store);
+
+    Ok(StagedStateOutcome {
+        item_id: item_id.to_owned(),
+        source_kind: SourceKind::SnapshotBackup,
+        detected_format: PinnedFormat::RustSnapshotBackupV1,
+        source_path: redact_text(&source_dir.display().to_string()),
+        target_workspace_key: cand.target_workspace_key.clone(),
+        target_state_dir: redact_text(&target_state_dir.display().to_string()),
+        target_exists: cand.target_exists,
+        requires_replace_on_apply: cand.target_exists,
+        staged_state_dir: redact_text(&staged_state_dir.display().to_string()),
+        project_id: snapshot.document.status.project_id.as_str().to_owned(),
+        events_count: manifest.events_count,
+        last_event_seq: snapshot.document.status.last_event_seq,
+        last_event_id: snapshot
+            .document
+            .status
+            .last_event_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        events_sha256: staged_events_sha,
+        source_events_sha256: Some(manifest.events_sha256),
+        events_digest_matched: true,
+        state_sha256: snapshot.state_sha256,
+        source_state_sha256: Some(manifest.state_sha256),
+        state_digest_matched: true,
+        active_claim_count: snapshot.document.status.active_claim_count,
+        conflict_lock_count: snapshot.document.status.conflict_lock_count,
+        prds: prd_records,
+    })
+}
+
+fn stage_rust_v2_state_item(
+    item_id: &str,
+    item_dir: &Path,
+    cand: &StagedProjectCandidate,
+    target_state_dir: &Path,
+    prd_filter: Option<&str>,
+) -> Result<StagedStateOutcome, StageFailure> {
+    let source_dir = &cand.source_state_dir;
+    ensure_real_non_symlink_dir(source_dir, "native Rust state source")?;
+
+    let source_events_path = source_dir.join(EVENTS_LOG_FILENAME);
+    match fs::symlink_metadata(&source_events_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StageFailure::new(
+                "missing_source_file",
+                format!(
+                    "native Rust state source {} is missing required `{EVENTS_LOG_FILENAME}`",
+                    source_dir.display()
+                ),
+            ));
+        }
+        Err(err) => {
+            return Err(StageFailure::new(
+                "source_unreadable",
+                format!(
+                    "unable to inspect `{EVENTS_LOG_FILENAME}` in {}: {err}",
+                    source_dir.display()
+                ),
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(StageFailure::new(
+                "symlink_rejected",
+                format!(
+                    "refusing symlink or non-regular `{EVENTS_LOG_FILENAME}` in {}",
+                    source_dir.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+    }
+
+    let source_events_bytes =
+        read_regular_file_bounded(&source_events_path, MAX_STAGED_EVENTS_BYTES)
+            .map_err(|msg| StageFailure::new("source_unreadable", msg))?;
+    let source_events_sha = sha256_hex(&source_events_bytes);
+
+    // Reject symlinked sidecars and non-empty `-wal` (indicates active writer or uncheckpointed
+    // source DB whose live claims cannot be verified safely without touching the source dir).
+    let source_db_path = source_dir.join(STATE_DB_FILENAME);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar_os = source_db_path.as_os_str().to_os_string();
+        sidecar_os.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar_os);
+        match fs::symlink_metadata(&sidecar_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(StageFailure::new(
+                    "unverifiable_source_claims",
+                    format!(
+                        "unable to inspect SQLite sidecar {}: {err}",
+                        sidecar_path.display()
+                    ),
+                ));
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(StageFailure::new(
+                        "symlink_rejected",
+                        format!(
+                            "refusing symlink or non-regular SQLite sidecar {}",
+                            sidecar_path.display()
+                        ),
+                    ));
+                }
+                if suffix == "-wal" && meta.len() > 0 {
+                    return Err(StageFailure::new(
+                        "unverifiable_source_claims",
+                        format!(
+                            "source `{STATE_DB_FILENAME}` has an uncheckpointed `-wal` sidecar ({} bytes); stop active writers or create a verified snapshot backup before staging",
+                            meta.len()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    // If `state.db` exists on source, copy it into an isolated scratch directory (ZERO SQLite
+    // open or `-shm` creation on `source_dir`!) and verify exact replay equivalence against
+    // `events.jsonl` before accepting the source state as verifiable.
+    let mut verified_source_state_sha: Option<String> = None;
+    match fs::symlink_metadata(&source_db_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(StageFailure::new(
+                "unverifiable_source_claims",
+                format!("unable to inspect `{STATE_DB_FILENAME}`: {err}"),
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(StageFailure::new(
+                    "symlink_rejected",
+                    format!(
+                        "refusing symlink or non-regular `{STATE_DB_FILENAME}` in {}",
+                        source_dir.display()
+                    ),
+                ));
+            }
+            let db_bytes = read_regular_file_bounded(&source_db_path, MAX_STAGED_DB_BYTES)
+                .map_err(|msg| StageFailure::new("unverifiable_source_claims", msg))?;
+            let scratch_verify_dir = item_dir.join("scratch-verify");
+            ensure_private_dir_all(&scratch_verify_dir)
+                .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+            write_atomic_private_bytes(
+                &scratch_verify_dir.join(EVENTS_LOG_FILENAME),
+                &source_events_bytes,
+            )
+            .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+            write_atomic_private_bytes(&scratch_verify_dir.join(STATE_DB_FILENAME), &db_bytes)
+                .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+
+            let equiv_res = (|| -> Result<anvil_store::ReplayEquivalenceReport, StoreError> {
+                let mut ro = ReadOnlyStore::open(&scratch_verify_dir)?;
+                ro.verify_replay_equivalence_readonly()
+            })();
+            let _ = fs::remove_dir_all(&scratch_verify_dir);
+
+            let equiv = equiv_res.map_err(|err| {
+                map_store_error_to_stage_failure(
+                    err,
+                    "source state.db failed read-only replay equivalence verification",
+                )
+            })?;
+            if !equiv.matches {
+                return Err(StageFailure::new(
+                    "unverifiable_source_claims",
+                    "source `state.db` diverges from `events.jsonl` replay; source claims and state cannot be verified",
+                ));
+            }
+            verified_source_state_sha = Some(equiv.live_state_sha256);
+        }
+    }
+
+    // Stage `events.jsonl` into the fresh unactivated staging directory and replay from empty.
+    let staged_state_dir = item_dir.join("state");
+    ensure_private_dir_all(&staged_state_dir)
+        .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+    let staged_events_path = staged_state_dir.join(EVENTS_LOG_FILENAME);
+    write_atomic_private_bytes(&staged_events_path, &source_events_bytes)
+        .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+
+    let (store, replay_report) = Store::replay_from_empty(&staged_state_dir).map_err(|err| {
+        map_store_error_to_stage_failure(
+            err,
+            "native Rust events.jsonl failed hash-chain verification or replay",
+        )
+    })?;
+
+    let snapshot = store
+        .canonical_snapshot()
+        .map_err(|err| map_store_error_to_stage_failure(err, "staged snapshot read failed"))?;
+
+    if let Some(ref expected_state_sha) = verified_source_state_sha
+        && snapshot.state_sha256 != *expected_state_sha
+    {
+        return Err(StageFailure::new(
+            "unverifiable_source_claims",
+            "replayed staged state_sha256 disagreed with verified source state.db snapshot",
+        ));
+    }
+
+    let staged_events_verify =
+        read_regular_file_bounded(&staged_events_path, MAX_STAGED_EVENTS_BYTES)
+            .map_err(|msg| StageFailure::new("staging_io_error", msg))?;
+    let staged_events_sha = sha256_hex(&staged_events_verify);
+    if staged_events_sha != source_events_sha {
+        return Err(StageFailure::new(
+            "source_digest_mismatch",
+            "staged events.jsonl digest did not match source events.jsonl",
+        ));
+    }
+
+    if let Err(blockers) = snapshot.verify_quiescent_for_import(None) {
+        return Err(StageFailure::with_blockers(
+            "active_source_claims",
+            format!(
+                "refusing to stage native Rust state with {} active claim/lock blocker(s); release or expire live claims first",
+                blockers.len()
+            ),
+            blockers,
+        ));
+    }
+
+    if let Some(flt) = prd_filter
+        && !snapshot
+            .document
+            .prds
+            .iter()
+            .any(|p| p.prd_id.as_str() == flt)
+    {
+        return Err(StageFailure::new(
+            "selected_prd_missing",
+            format!("selected `--prd {flt}` was not present in native Rust state"),
+        ));
+    }
+
+    // For prior native Rust `.anvil` state dirs, require matching managed PRD source files
+    // for every PRD recorded in the verified snapshot (catching missing or tampered PRD files).
+    let prd_records =
+        stage_matching_prd_files(source_dir, &staged_state_dir, &snapshot.document.prds, true)?;
+
+    drop(store);
+
+    Ok(StagedStateOutcome {
+        item_id: item_id.to_owned(),
+        source_kind: SourceKind::StateDir,
+        detected_format: PinnedFormat::RustV2State,
+        source_path: redact_text(&source_dir.display().to_string()),
+        target_workspace_key: cand.target_workspace_key.clone(),
+        target_state_dir: redact_text(&target_state_dir.display().to_string()),
+        target_exists: cand.target_exists,
+        requires_replace_on_apply: cand.target_exists,
+        staged_state_dir: redact_text(&staged_state_dir.display().to_string()),
+        project_id: snapshot.document.status.project_id.as_str().to_owned(),
+        events_count: replay_report.events_replayed,
+        last_event_seq: snapshot.document.status.last_event_seq,
+        last_event_id: snapshot
+            .document
+            .status
+            .last_event_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        events_sha256: staged_events_sha,
+        source_events_sha256: Some(source_events_sha),
+        events_digest_matched: true,
+        state_sha256: snapshot.state_sha256,
+        source_state_sha256: verified_source_state_sha,
+        state_digest_matched: true,
+        active_claim_count: snapshot.document.status.active_claim_count,
+        conflict_lock_count: snapshot.document.status.conflict_lock_count,
+        prds: prd_records,
+    })
+}
+
+fn stage_standalone_prd_item(
+    item_id: &str,
+    item_dir: &Path,
+    cand: &StagedPrdCandidate,
+    target_state_dir: &Path,
+    actor: ActorId,
+    now: Timestamp,
+) -> Result<StagedStateOutcome, StageFailure> {
+    let raw_bytes = read_regular_file_bounded(&cand.source_path, MAX_PRD_BYTES).map_err(|msg| {
+        if fs::symlink_metadata(&cand.source_path)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            StageFailure::new("missing_source_file", msg)
+        } else {
+            StageFailure::new("source_unreadable", msg)
+        }
+    })?;
+    let actual_sha = sha256_hex(&raw_bytes);
+    if actual_sha != cand.source_sha256 {
+        return Err(StageFailure::new(
+            "source_digest_mismatch",
+            "standalone PRD file changed during staging (digest mismatch)",
+        ));
+    }
+
+    let text = std::str::from_utf8(&raw_bytes).map_err(|_| {
+        StageFailure::new(
+            "invalid_standalone_prd",
+            "standalone PRD file is not valid UTF-8",
+        )
+    })?;
+    let parsed = parse_prd(text).map_err(|err| {
+        StageFailure::new(
+            "invalid_standalone_prd",
+            format!(
+                "standalone PRD failed pinned Markdown parse ({} error(s))",
+                err.diagnostics.len()
+            ),
+        )
+    })?;
+
+    let prd_id = PrdId::new(cand.prd_id.clone())
+        .map_err(|err| StageFailure::new("invalid_prd_id", err.to_string()))?;
+    let metadata = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
+
+    let (project_id, project_name) =
+        derive_staged_project_identity(cand.target_workspace_key.as_deref(), target_state_dir)?;
+    let staged_state_dir = item_dir.join("state");
+    ensure_private_dir_all(&staged_state_dir)
+        .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+
+    let store = Store::init(
+        &staged_state_dir,
+        project_id,
+        project_name,
+        actor.clone(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .map_err(|err| map_store_error_to_stage_failure(err, "failed to initialize staged store"))?;
+
+    store
+        .sync_prd_bytes(prd_id.clone(), &raw_bytes, metadata, actor, now)
+        .map_err(|err| map_store_error_to_stage_failure(err, "failed to sync standalone PRD"))?;
+
+    let snapshot = store
+        .canonical_snapshot()
+        .map_err(|err| map_store_error_to_stage_failure(err, "staged snapshot read failed"))?;
+    if let Err(blockers) = snapshot.verify_quiescent_for_import(None) {
+        return Err(StageFailure::with_blockers(
+            "active_source_claims",
+            "unexpected active claim in newly staged standalone PRD store",
+            blockers,
+        ));
+    }
+
+    let staged_prd_path = staged_state_dir
+        .join(MANAGED_PRDS_DIRNAME)
+        .join(format!("{}.md", prd_id.as_str()));
+    let staged_prd_bytes = read_regular_file_bounded(&staged_prd_path, MAX_PRD_BYTES)
+        .map_err(|msg| StageFailure::new("staging_io_error", msg))?;
+    let staged_prd_sha = sha256_hex(&staged_prd_bytes);
+    if staged_prd_sha != actual_sha {
+        return Err(StageFailure::new(
+            "source_digest_mismatch",
+            "staged standalone PRD digest did not match source file",
+        ));
+    }
+
+    let staged_events_bytes = read_regular_file_bounded(
+        &staged_state_dir.join(EVENTS_LOG_FILENAME),
+        MAX_STAGED_EVENTS_BYTES,
+    )
+    .map_err(|msg| StageFailure::new("staging_io_error", msg))?;
+    let staged_events_sha = sha256_hex(&staged_events_bytes);
+
+    drop(store);
+
+    let equiv = {
+        let mut ro = ReadOnlyStore::open(&staged_state_dir).map_err(|err| {
+            map_store_error_to_stage_failure(err, "staged store read-only verification failed")
+        })?;
+        ro.verify_replay_equivalence_readonly().map_err(|err| {
+            map_store_error_to_stage_failure(err, "staged store replay verification failed")
+        })?
+    };
+    if !equiv.matches || equiv.replayed_state_sha256 != snapshot.state_sha256 {
+        return Err(StageFailure::new(
+            "unverifiable_source_claims",
+            "staged standalone PRD store failed replay equivalence verification",
+        ));
+    }
+
+    let prd_record = StagedPrdDigestRecord {
+        prd_id: prd_id.as_str().to_owned(),
+        title: redact_text(&parsed.title),
+        revision: 1,
+        source_sha256: actual_sha,
+        staged_sha256: Some(staged_prd_sha),
+        material_sha256: Some(parsed.material_sha256),
+        source_file_staged: true,
+        digest_matched: true,
+    };
+
+    Ok(StagedStateOutcome {
+        item_id: item_id.to_owned(),
+        source_kind: SourceKind::StandalonePrd,
+        detected_format: PinnedFormat::StandalonePrdMarkdownV1,
+        source_path: redact_text(&cand.source_path.display().to_string()),
+        target_workspace_key: cand.target_workspace_key.clone(),
+        target_state_dir: redact_text(&target_state_dir.display().to_string()),
+        target_exists: cand.target_exists,
+        requires_replace_on_apply: cand.target_exists,
+        staged_state_dir: redact_text(&staged_state_dir.display().to_string()),
+        project_id: snapshot.document.status.project_id.as_str().to_owned(),
+        events_count: equiv.events_replayed,
+        last_event_seq: snapshot.document.status.last_event_seq,
+        last_event_id: snapshot
+            .document
+            .status
+            .last_event_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        events_sha256: staged_events_sha,
+        source_events_sha256: None,
+        events_digest_matched: true,
+        state_sha256: snapshot.state_sha256,
+        source_state_sha256: None,
+        state_digest_matched: true,
+        active_claim_count: 0,
+        conflict_lock_count: 0,
+        prds: vec![prd_record],
+    })
+}
+
+fn stage_matching_prd_files(
+    source_dir: &Path,
+    staged_state_dir: &Path,
+    prds: &[anvil_store::PrdView],
+    require_source_files: bool,
+) -> Result<Vec<StagedPrdDigestRecord>, StageFailure> {
+    if prds.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let source_prds_dir = source_dir.join(MANAGED_PRDS_DIRNAME);
+    let has_prds_dir = match fs::symlink_metadata(&source_prds_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(StageFailure::new(
+                "source_unreadable",
+                format!(
+                    "unable to inspect `{MANAGED_PRDS_DIRNAME}` directory in {}: {err}",
+                    source_dir.display()
+                ),
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(StageFailure::new(
+                    "symlink_rejected",
+                    format!(
+                        "refusing symlink or non-directory `{MANAGED_PRDS_DIRNAME}` in {}",
+                        source_dir.display()
+                    ),
+                ));
+            }
+            true
+        }
+    };
+
+    if !has_prds_dir {
+        if require_source_files {
+            return Err(StageFailure::new(
+                "missing_source_file",
+                format!(
+                    "native Rust state source {} records {} PRD(s) but is missing `{MANAGED_PRDS_DIRNAME}/`",
+                    source_dir.display(),
+                    prds.len()
+                ),
+            ));
+        }
+        return Ok(prds
+            .iter()
+            .map(|prd| StagedPrdDigestRecord {
+                prd_id: prd.prd_id.as_str().to_owned(),
+                title: redact_text(&prd.title),
+                revision: prd.revision,
+                source_sha256: prd.content_sha256.clone(),
+                staged_sha256: None,
+                material_sha256: prd.material_sha256.clone(),
+                source_file_staged: false,
+                digest_matched: true,
+            })
+            .collect());
+    }
+
+    let staged_prds_dir = staged_state_dir.join(MANAGED_PRDS_DIRNAME);
+    ensure_private_dir_all(&staged_prds_dir)
+        .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+
+    let mut records = Vec::with_capacity(prds.len());
+    for prd in prds {
+        let filename = format!("{}.md", prd.prd_id.as_str());
+        let src_prd_path = source_prds_dir.join(&filename);
+        match fs::symlink_metadata(&src_prd_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StageFailure::new(
+                    "missing_source_file",
+                    format!(
+                        "missing managed PRD source file `{MANAGED_PRDS_DIRNAME}/{filename}` in {}",
+                        source_dir.display()
+                    ),
+                ));
+            }
+            Err(err) => {
+                return Err(StageFailure::new(
+                    "source_unreadable",
+                    format!("unable to inspect PRD source `{filename}`: {err}"),
+                ));
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(StageFailure::new(
+                    "symlink_rejected",
+                    format!(
+                        "refusing symlink or non-regular PRD source `{MANAGED_PRDS_DIRNAME}/{filename}` in {}",
+                        source_dir.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+        }
+
+        let raw = read_regular_file_bounded(&src_prd_path, MAX_PRD_BYTES)
+            .map_err(|msg| StageFailure::new("source_unreadable", msg))?;
+        let actual_sha = sha256_hex(&raw);
+        if actual_sha != prd.content_sha256 {
+            return Err(StageFailure::new(
+                "source_digest_mismatch",
+                format!(
+                    "PRD source `{MANAGED_PRDS_DIRNAME}/{filename}` SHA-256 ({actual_sha}) disagreed with verified event-log digest ({})",
+                    prd.content_sha256
+                ),
+            ));
+        }
+
+        let dst_prd_path = staged_prds_dir.join(&filename);
+        write_atomic_private_bytes(&dst_prd_path, &raw)
+            .map_err(|err| StageFailure::new("staging_io_error", err.to_string()))?;
+        let verify_bytes = read_regular_file_bounded(&dst_prd_path, MAX_PRD_BYTES)
+            .map_err(|msg| StageFailure::new("staging_io_error", msg))?;
+        let staged_sha = sha256_hex(&verify_bytes);
+        if staged_sha != prd.content_sha256 {
+            return Err(StageFailure::new(
+                "source_digest_mismatch",
+                format!("staged PRD `{filename}` digest verification failed"),
+            ));
+        }
+
+        records.push(StagedPrdDigestRecord {
+            prd_id: prd.prd_id.as_str().to_owned(),
+            title: redact_text(&prd.title),
+            revision: prd.revision,
+            source_sha256: prd.content_sha256.clone(),
+            staged_sha256: Some(staged_sha),
+            material_sha256: prd.material_sha256.clone(),
+            source_file_staged: true,
+            digest_matched: true,
+        });
+    }
+
+    Ok(records)
+}
+
+fn ensure_real_non_symlink_dir(path: &Path, label: &str) -> Result<(), StageFailure> {
+    validate_no_symlink_ancestors(path, label)
+        .map_err(|msg| StageFailure::new("symlink_rejected", msg))?;
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            StageFailure::new(
+                "missing_source_file",
+                format!("{label} does not exist: {}", path.display()),
+            )
+        } else {
+            StageFailure::new(
+                "source_unreadable",
+                format!("unable to inspect {label} {}: {err}", path.display()),
+            )
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(StageFailure::new(
+            "symlink_rejected",
+            format!(
+                "refusing symlink or non-directory {label}: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn map_store_error_to_stage_failure(err: StoreError, context: &str) -> StageFailure {
+    let code = match &err {
+        StoreError::UnsupportedSchemaVersion { .. } => "unsupported_snapshot_version",
+        StoreError::InvalidSchema(msg) if msg.contains("manifest_version") => {
+            "unsupported_snapshot_version"
+        }
+        StoreError::NotFound { .. } | StoreError::NotInitialized(_) => "missing_source_file",
+        StoreError::CorruptEventLog { .. }
+        | StoreError::InvalidSchema(_)
+        | StoreError::Sqlite(_) => "unverifiable_source_claims",
+        _ => "staging_verification_failed",
+    };
+    StageFailure::new(code, format!("{context}: {err}"))
+}
+
+fn derive_staged_project_identity(
+    workspace_key: Option<&str>,
+    target_state_dir: &Path,
+) -> Result<(ProjectId, String), StageFailure> {
+    let raw_name = workspace_key
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            target_state_dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "staged-project".to_owned());
+
+    let mut slug = String::new();
+    for ch in raw_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if (ch == '-' || ch == '_' || ch == ' ') && !slug.ends_with('-') && !slug.is_empty()
+        {
+            slug.push('-');
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let candidate = if trimmed.is_empty() {
+        "staged-project".to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    let project_id = ProjectId::new(candidate)
+        .or_else(|_| ProjectId::new("staged-project"))
+        .map_err(|err| StageFailure::new("invalid_project_id", err.to_string()))?;
+    Ok((project_id, raw_name))
+}
+
+fn write_atomic_private_bytes(dest_path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    ensure_no_symlink_target(dest_path)
+        .map_err(|e| CliError::InvalidStateRoot(bound_redacted(&e.message)))?;
+    let parent = dest_path.parent().ok_or_else(|| {
+        CliError::InvalidStateRoot("staged file path has no parent directory".to_owned())
+    })?;
+    ensure_private_dir_all(parent)?;
+    ensure_no_symlink_target(dest_path)
+        .map_err(|e| CliError::InvalidStateRoot(bound_redacted(&e.message)))?;
+    if let Ok(meta) = fs::symlink_metadata(dest_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(CliError::InvalidStateRoot(format!(
+            "refusing to overwrite symlink or non-regular staged file: {}",
+            dest_path.display()
+        )));
+    }
+
+    let seq = CONFIG_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("staged");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+
+    let mut tmp = opts.open(&tmp_path)?;
+    let res = (|| -> std::io::Result<()> {
+        tmp.write_all(bytes)?;
+        tmp.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp);
+    if let Err(err) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::Io(err));
+    }
+    if let Err(err) = fs::rename(&tmp_path, dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::Io(err));
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 fn render_config_layer_yaml(layer: &ConfigLayer) -> Result<String, String> {
@@ -5445,9 +7104,32 @@ fn validate_no_symlink_ancestors(path: &Path, label: &str) -> Result<(), String>
     Ok(())
 }
 
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    let cleaned = strip_trailing_separators(path);
+    if let Ok(canon) = fs::canonicalize(&cleaned) {
+        return canon;
+    }
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = cleaned.as_path();
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            missing_tail.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for seg in missing_tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        cursor = parent;
+    }
+    cleaned
+}
+
 fn paths_overlap(a: &Path, b: &Path) -> bool {
-    let ca = fs::canonicalize(a).unwrap_or_else(|_| strip_trailing_separators(a));
-    let cb = fs::canonicalize(b).unwrap_or_else(|_| strip_trailing_separators(b));
+    let ca = canonicalize_existing_prefix(a);
+    let cb = canonicalize_existing_prefix(b);
     ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca)
 }
 

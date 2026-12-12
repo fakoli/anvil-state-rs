@@ -1,6 +1,6 @@
 //! Read models and zero-skip-list canonical state snapshot types for `replay_from_empty()` equivalence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anvil_core::{
     ActorId, ClaimId, ClaimStatus, ClosureResolution, EventId, EvidenceGatePolicy, PrdId,
@@ -497,4 +497,419 @@ pub struct ReplayReport {
     pub last_event_id: Option<EventId>,
     /// Resulting canonical state SHA-256 digest.
     pub state_sha256: String,
+}
+
+/// Kind of active lease, lock, or counter mismatch that blocks quiescent import staging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveClaimBlockerKind {
+    /// Active task claim lease (`claims.status == active`).
+    TaskClaim,
+    /// Task row carrying an `active_claim_id` not backed by an active claim row.
+    TaskActiveClaimPointer,
+    /// Active execution bundle claim lease (`bundle_claims.status == active`).
+    BundleClaim,
+    /// Bundle row carrying an `active_claim_id` not backed by an active bundle claim row.
+    BundleActiveClaimPointer,
+    /// Active cross-PRD file or conflict-group lock (`conflict_locks`).
+    ConflictLock,
+    /// Inconsistent `ProjectStatus` active claim or conflict lock counter.
+    StatusCounterMismatch,
+}
+
+/// Bounded diagnostic describing one active lease or lock preventing quiescent staging.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveClaimBlocker {
+    /// Category of blocking active claim/lock.
+    pub kind: ActiveClaimBlockerKind,
+    /// Blocking claim or lock identifier.
+    pub claim_id: String,
+    /// Owning PRD identifier, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prd_id: Option<PrdId>,
+    /// Target task identifier, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    /// Target execution bundle identifier, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    /// Lease holder actor identifier, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<ActorId>,
+    /// Locked file path or conflict-group token, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+}
+
+impl CanonicalStateSnapshot {
+    /// Collect all active task claims, active bundle claims, dangling active pointers,
+    /// conflict locks, and status counter inconsistencies that violate quiescent staging.
+    ///
+    /// When `prd_filter` is `None`, checks the entire project snapshot (required whenever
+    /// preserving a whole-project native `events.jsonl` so zero live claims exist anywhere
+    /// in the staged store). When `prd_filter` is `Some(prd)`, includes blockers belonging
+    /// to `prd` plus any unmapped bundle claims whose PRD ownership cannot be proved disjoint.
+    #[must_use]
+    pub fn active_claim_blockers(&self, prd_filter: Option<&PrdId>) -> Vec<ActiveClaimBlocker> {
+        let mut blockers = Vec::new();
+        let mut active_task_claim_ids: BTreeSet<String> = BTreeSet::new();
+        let mut total_active_task_claims: usize = 0;
+
+        for claim in &self.document.claims {
+            if claim.status == ClaimStatus::Active {
+                total_active_task_claims += 1;
+                active_task_claim_ids.insert(claim.claim_id.as_str().to_owned());
+                if prd_filter.is_none_or(|flt| flt == &claim.prd_id) {
+                    blockers.push(ActiveClaimBlocker {
+                        kind: ActiveClaimBlockerKind::TaskClaim,
+                        claim_id: claim.claim_id.as_str().to_owned(),
+                        prd_id: Some(claim.prd_id.clone()),
+                        task_id: Some(claim.task_id.clone()),
+                        bundle_id: None,
+                        holder: Some(claim.holder.clone()),
+                        file_path: None,
+                    });
+                }
+            }
+        }
+
+        for task in &self.document.tasks {
+            if let Some(ref cid) = task.active_claim_id
+                && !active_task_claim_ids.contains(cid.as_str())
+                && prd_filter.is_none_or(|flt| flt == &task.prd_id)
+            {
+                blockers.push(ActiveClaimBlocker {
+                    kind: ActiveClaimBlockerKind::TaskActiveClaimPointer,
+                    claim_id: cid.as_str().to_owned(),
+                    prd_id: Some(task.prd_id.clone()),
+                    task_id: Some(task.task_id.clone()),
+                    bundle_id: None,
+                    holder: None,
+                    file_path: None,
+                });
+            }
+        }
+
+        let bundle_prds: BTreeMap<&str, &PrdId> = self
+            .document
+            .bundles
+            .iter()
+            .map(|b| (b.bundle_id.as_str(), &b.prd_id))
+            .collect();
+
+        let mut active_bundle_claim_ids: BTreeSet<String> = BTreeSet::new();
+        for bc in &self.document.bundle_claims {
+            if bc.status == ClaimStatus::Active {
+                active_bundle_claim_ids.insert(bc.bundle_claim_id.clone());
+                let prd_opt = bundle_prds.get(bc.bundle_id.as_str()).copied();
+                let matches_scope = match (prd_filter, prd_opt) {
+                    (None, _) => true,
+                    (Some(flt), Some(prd)) => flt == prd,
+                    // Fail closed if an active bundle claim references an unknown bundle.
+                    (Some(_), None) => true,
+                };
+                if matches_scope {
+                    blockers.push(ActiveClaimBlocker {
+                        kind: ActiveClaimBlockerKind::BundleClaim,
+                        claim_id: bc.bundle_claim_id.clone(),
+                        prd_id: prd_opt.cloned(),
+                        task_id: None,
+                        bundle_id: Some(bc.bundle_id.clone()),
+                        holder: Some(bc.holder.clone()),
+                        file_path: None,
+                    });
+                }
+            }
+        }
+
+        for bundle in &self.document.bundles {
+            if let Some(ref bc_id) = bundle.active_claim_id
+                && !active_bundle_claim_ids.contains(bc_id.as_str())
+                && prd_filter.is_none_or(|flt| flt == &bundle.prd_id)
+            {
+                blockers.push(ActiveClaimBlocker {
+                    kind: ActiveClaimBlockerKind::BundleActiveClaimPointer,
+                    claim_id: bc_id.clone(),
+                    prd_id: Some(bundle.prd_id.clone()),
+                    task_id: None,
+                    bundle_id: Some(bundle.bundle_id.clone()),
+                    holder: None,
+                    file_path: None,
+                });
+            }
+        }
+
+        for lock in &self.document.conflict_locks {
+            if prd_filter.is_none_or(|flt| flt == &lock.prd_id) {
+                blockers.push(ActiveClaimBlocker {
+                    kind: ActiveClaimBlockerKind::ConflictLock,
+                    claim_id: lock.claim_id.as_str().to_owned(),
+                    prd_id: Some(lock.prd_id.clone()),
+                    task_id: Some(lock.task_id.clone()),
+                    bundle_id: None,
+                    holder: None,
+                    file_path: Some(lock.file_path.clone()),
+                });
+            }
+        }
+
+        if prd_filter.is_none()
+            && (self.document.status.active_claim_count != total_active_task_claims
+                || self.document.status.conflict_lock_count != self.document.conflict_locks.len())
+        {
+            blockers.push(ActiveClaimBlocker {
+                kind: ActiveClaimBlockerKind::StatusCounterMismatch,
+                claim_id: format!(
+                    "status(active_claims={},conflict_locks={})!=rows(active_claims={},conflict_locks={})",
+                    self.document.status.active_claim_count,
+                    self.document.status.conflict_lock_count,
+                    total_active_task_claims,
+                    self.document.conflict_locks.len()
+                ),
+                prd_id: None,
+                task_id: None,
+                bundle_id: None,
+                holder: None,
+                file_path: None,
+            });
+        }
+
+        blockers
+    }
+
+    /// Verify that this canonical snapshot has zero active claims, active bundle claims,
+    /// active claim pointers, conflict locks, or counter mismatches for safe import staging.
+    pub fn verify_quiescent_for_import(
+        &self,
+        prd_filter: Option<&PrdId>,
+    ) -> Result<(), Vec<ActiveClaimBlocker>> {
+        let blockers = self.active_claim_blockers(prd_filter);
+        if blockers.is_empty() {
+            Ok(())
+        } else {
+            Err(blockers)
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn ts() -> Timestamp {
+        Timestamp::parse_rfc3339_z("2026-12-10T00:00:00Z").expect("valid timestamp")
+    }
+
+    fn base_snapshot() -> CanonicalStateSnapshot {
+        let project_id = ProjectId::new("demo-proj").expect("valid project_id");
+        let doc = CanonicalStateDocument {
+            status: ProjectStatus {
+                project_id,
+                name: "Demo".to_owned(),
+                policy: EvidenceGatePolicy::default(),
+                schema_version: 2,
+                last_event_seq: 1,
+                last_event_id: None,
+                prd_count: 1,
+                task_count: 1,
+                active_claim_count: 0,
+                conflict_lock_count: 0,
+            },
+            meta: BTreeMap::new(),
+            prds: Vec::new(),
+            prd_revisions: Vec::new(),
+            prd_requirements: Vec::new(),
+            tasks: Vec::new(),
+            claims: Vec::new(),
+            conflict_locks: Vec::new(),
+            progress_entries: Vec::new(),
+            evidence_records: Vec::new(),
+            evidence_attempts: Vec::new(),
+            events_index: Vec::new(),
+            bundles: Vec::new(),
+            bundle_claims: Vec::new(),
+            bundle_members: Vec::new(),
+            bundle_review_verdicts: Vec::new(),
+        };
+        CanonicalStateSnapshot {
+            document: doc,
+            canonical_json: "{}".to_owned(),
+            state_sha256: "0".repeat(64),
+        }
+    }
+
+    #[test]
+    fn quiescent_snapshot_with_released_claims_passes() {
+        let mut snap = base_snapshot();
+        snap.document.claims.push(ClaimView {
+            claim_id: ClaimId::new("CLM-0001").expect("claim"),
+            task_id: TaskId::new("T001").expect("task"),
+            prd_id: PrdId::new("PRD-alpha").expect("prd"),
+            holder: ActorId::new("agent-1").expect("actor"),
+            status: ClaimStatus::Released,
+            generation: 1,
+            bundle_claim_id: None,
+            harness_name: None,
+            session_id: None,
+            session_tag: None,
+            worktree_kind: None,
+            branch: None,
+            claimed_at: ts(),
+            lease_expires_at: ts(),
+            max_expires_at: ts(),
+            last_progress_seq: 1,
+            last_renewed_progress_seq: 1,
+            renewed_count: 0,
+            conflict_files: Vec::new(),
+            conflict_groups: Vec::new(),
+            updated_at: ts(),
+        });
+        assert!(snap.verify_quiescent_for_import(None).is_ok());
+    }
+
+    #[test]
+    fn active_task_claim_blocks_unscoped_and_matching_prd() {
+        let mut snap = base_snapshot();
+        let prd_alpha = PrdId::new("PRD-alpha").expect("prd");
+        let prd_beta = PrdId::new("PRD-beta").expect("prd");
+        snap.document.status.active_claim_count = 1;
+        snap.document.claims.push(ClaimView {
+            claim_id: ClaimId::new("CLM-0002").expect("claim"),
+            task_id: TaskId::new("T001").expect("task"),
+            prd_id: prd_alpha.clone(),
+            holder: ActorId::new("agent-1").expect("actor"),
+            status: ClaimStatus::Active,
+            generation: 1,
+            bundle_claim_id: None,
+            harness_name: None,
+            session_id: None,
+            session_tag: None,
+            worktree_kind: None,
+            branch: None,
+            claimed_at: ts(),
+            lease_expires_at: ts(),
+            max_expires_at: ts(),
+            last_progress_seq: 1,
+            last_renewed_progress_seq: 1,
+            renewed_count: 0,
+            conflict_files: Vec::new(),
+            conflict_groups: Vec::new(),
+            updated_at: ts(),
+        });
+
+        let err = snap
+            .verify_quiescent_for_import(None)
+            .expect_err("must block unscoped");
+        assert_eq!(err.len(), 1);
+        assert_eq!(err[0].kind, ActiveClaimBlockerKind::TaskClaim);
+        assert_eq!(err[0].claim_id, "CLM-0002");
+
+        let scoped_err = snap
+            .verify_quiescent_for_import(Some(&prd_alpha))
+            .expect_err("must block matching PRD");
+        assert_eq!(scoped_err.len(), 1);
+        assert!(snap.verify_quiescent_for_import(Some(&prd_beta)).is_ok());
+    }
+
+    #[test]
+    fn active_bundle_claim_and_conflict_lock_and_counter_mismatch_block() {
+        let mut snap = base_snapshot();
+        let prd_alpha = PrdId::new("PRD-alpha").expect("prd");
+        snap.document.bundles.push(BundleView {
+            bundle_id: "B001".to_owned(),
+            prd_id: prd_alpha.clone(),
+            coordinator: ActorId::new("coord").expect("actor"),
+            status: "claimed".to_owned(),
+            superseded_by: None,
+            active_claim_id: Some("BC001".to_owned()),
+            review_policy_json: "{}".to_owned(),
+            checkpoint_json: None,
+            created_at: ts(),
+            updated_at: ts(),
+        });
+        snap.document.bundle_claims.push(BundleClaimView {
+            bundle_claim_id: "BC001".to_owned(),
+            bundle_id: "B001".to_owned(),
+            holder: ActorId::new("coord").expect("actor"),
+            status: ClaimStatus::Active,
+            claimed_at: ts(),
+            lease_expires_at: ts(),
+            max_expires_at: ts(),
+            updated_at: ts(),
+        });
+        snap.document.conflict_locks.push(ConflictLockView {
+            file_path: "src/lib.rs".to_owned(),
+            claim_id: ClaimId::new("CLM-0003").expect("claim"),
+            task_id: TaskId::new("T002").expect("task"),
+            prd_id: prd_alpha,
+        });
+        // Intentionally leave `status.conflict_lock_count == 0` to verify counter mismatch check.
+        let err = snap
+            .verify_quiescent_for_import(None)
+            .expect_err("must block active bundle claim, conflict lock, and counter mismatch");
+        assert!(
+            err.iter()
+                .any(|b| b.kind == ActiveClaimBlockerKind::BundleClaim && b.claim_id == "BC001")
+        );
+        assert!(
+            err.iter()
+                .any(|b| b.kind == ActiveClaimBlockerKind::ConflictLock
+                    && b.file_path.as_deref() == Some("src/lib.rs"))
+        );
+        assert!(
+            err.iter()
+                .any(|b| b.kind == ActiveClaimBlockerKind::StatusCounterMismatch)
+        );
+    }
+
+    #[test]
+    fn orphaned_active_claim_pointers_block_fail_closed() {
+        let mut snap = base_snapshot();
+        let prd_alpha = PrdId::new("PRD-alpha").expect("prd");
+        snap.document.tasks.push(TaskView {
+            task_id: TaskId::new("T009").expect("task"),
+            prd_id: prd_alpha.clone(),
+            title: "Orphaned".to_owned(),
+            description: String::new(),
+            priority: TaskPriority::Medium,
+            revision: 1,
+            status: TaskStatus::InProgress,
+            acceptance_criteria: Vec::new(),
+            verification_contract: VerificationContract::default(),
+            depends_on: Vec::new(),
+            conflict_files: Vec::new(),
+            conflict_groups: Vec::new(),
+            active_claim_id: Some(ClaimId::new("CLM-0004").expect("claim")),
+            block_reason: None,
+            closure_resolution: None,
+            created_at: ts(),
+            updated_at: ts(),
+        });
+        snap.document.bundles.push(BundleView {
+            bundle_id: "B009".to_owned(),
+            prd_id: prd_alpha,
+            coordinator: ActorId::new("coord").expect("actor"),
+            status: "claimed".to_owned(),
+            superseded_by: None,
+            active_claim_id: Some("BC999".to_owned()),
+            review_policy_json: "{}".to_owned(),
+            checkpoint_json: None,
+            created_at: ts(),
+            updated_at: ts(),
+        });
+
+        let err = snap
+            .verify_quiescent_for_import(None)
+            .expect_err("orphaned pointers must block");
+        assert!(
+            err.iter()
+                .any(|b| b.kind == ActiveClaimBlockerKind::TaskActiveClaimPointer
+                    && b.claim_id == "CLM-0004")
+        );
+        assert!(err.iter().any(
+            |b| b.kind == ActiveClaimBlockerKind::BundleActiveClaimPointer && b.claim_id == "BC999"
+        ));
+    }
 }
