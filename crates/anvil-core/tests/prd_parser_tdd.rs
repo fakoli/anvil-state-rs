@@ -1849,6 +1849,8 @@ fn nested_resolutions_survive_packet_grouping_and_ignore_fenced_examples() {
     for (parent, padding) in [
         ("- Storage:\n", "  "),
         ("- Storage:\n\n", "    "),
+        ("- Storage:\n", "    "),
+        ("- Storage:\n", "     "),
         ("10. Storage:\n", "    "),
     ] {
         for id in [
@@ -1856,13 +1858,21 @@ fn nested_resolutions_survive_packet_grouping_and_ignore_fenced_examples() {
             "<!-- rationale --> OQ001:",
             "\nINDENT  OQ001:",
             "<!-- first --> <!-- second --> OQ001:",
+            "<!-- first -->\nINDENT  <!-- second -->\nINDENT  OQ001:",
             "<!-- rationale -->\nINDENT  OQ001:",
             "<!-- a\nINDENT  b -->\nINDENT  **OQ001:**",
         ] {
+            // A bare dash after prose is a Setext underline. Start a
+            // separate paragraph so this fixture actually exercises a list.
+            let gap = if id.starts_with('\n') && !parent.ends_with("\n\n") {
+                "\n"
+            } else {
+                ""
+            };
             let id = id.replace("INDENT", padding);
             let source = source.replace(
                 "- Storage:\n  - OQ001: Keep",
-                &format!("{parent}{padding}- {id} Keep"),
+                &format!("{parent}{gap}{padding}- {id} Keep"),
             );
             let questions = extract_prd_decisions("PRD-default", &source);
             assert_eq!(

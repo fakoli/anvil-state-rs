@@ -3737,33 +3737,43 @@ fn resolved_decision_ids(markdown: &str, decisions: &[String]) -> BTreeSet<Strin
         else {
             continue;
         };
-        let body = control_markdown(&markdown[section.end..end]);
+        // Identify list structure before removing comments. A marker with
+        // its comment erased can otherwise turn into a Setext underline.
+        let body = &markdown[section.end..end];
         let mut quote_end = 0;
         let mut at_item_start = false;
-        for (event, range) in MdParser::new(&body).into_offset_iter() {
-            if matches!(event, MdEvent::Start(Tag::BlockQuote(_))) {
-                quote_end = quote_end.max(range.end);
+        for (event, range) in MdParser::new(body).into_offset_iter() {
+            if range.start < quote_end {
+                continue;
             }
-            // CommonMark emits a paragraph for loose lists, and goes directly
-            // to inline events for tight lists. Both skip empty marker lines.
-            let starts_text = matches!(event, MdEvent::Start(Tag::Paragraph))
-                || (at_item_start
-                    && matches!(
-                        event,
-                        MdEvent::Start(Tag::Strong) | MdEvent::Text(_) | MdEvent::Code(_)
-                    ));
-            if starts_text
-                && range.start >= quote_end
-                && let Some(line) = body[range.start..].lines().next()
-            {
-                ids.extend(extract_leading_decision_id(line));
+            match event {
+                MdEvent::Start(Tag::BlockQuote(_)) => quote_end = range.end,
+                MdEvent::Start(Tag::Item) | MdEvent::End(TagEnd::Heading(_)) => {
+                    at_item_start = true;
+                    continue;
+                }
+                MdEvent::Start(Tag::HtmlBlock) if at_item_start => {
+                    let visible = control_markdown(&body[range]);
+                    ids.extend(extract_leading_decision_id(&visible));
+                    at_item_start = visible.trim().is_empty();
+                    continue;
+                }
+                MdEvent::Html(_) | MdEvent::End(TagEnd::HtmlBlock) => continue,
+                // Loose lists emit paragraphs. Tight lists go straight to
+                // inline events after the marker (or after comment blocks).
+                MdEvent::Start(Tag::Paragraph) => {
+                    ids.extend(extract_leading_decision_id(&control_markdown(&body[range])));
+                }
+                MdEvent::Start(Tag::Strong) | MdEvent::Text(_) | MdEvent::Code(_)
+                    if at_item_start =>
+                {
+                    if let Some(line) = body[range.start..].lines().next() {
+                        ids.extend(extract_leading_decision_id(line));
+                    }
+                }
+                _ => {}
             }
-            // A bare nested '-' directly under prose can also be parsed as
-            // a Setext underline, followed by tight-list text.
-            at_item_start = matches!(
-                event,
-                MdEvent::Start(Tag::Item) | MdEvent::End(TagEnd::Heading(_))
-            );
+            at_item_start = false;
         }
     }
     ids
