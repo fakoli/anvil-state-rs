@@ -22,7 +22,7 @@ use anvil_core::{
     MIN_DELEGATED_REVIEW_RECEIPTS, ParsedPrd, PrdId, PrdStatus, ProofId, ScoringInput, TaskId,
     TaskStatus, Timestamp, TrustList, VerificationContract, YamlLimits, apply_dependency_edits,
     load_config_layer_from_path, load_or_create_signer, normalize_conflict_path, parse_prd,
-    score_task, sha256_hex, sign_acceptance_proof,
+    score_task, sign_acceptance_proof,
 };
 use anvil_protocol::v2::{
     API_V2_VERSION, ActionOutcomeV2, BundleCheckpointOutcomeV2, BundleClaimOutcomeV2,
@@ -56,7 +56,7 @@ use crate::settings::{
 };
 use crate::snapshot::{
     apply_prd_decision_resolution, compute_selection_digest, compute_snapshot_digest_in_conn,
-    compute_task_version, extract_prd_decisions, normalize_prd_id, read_managed_prd_markdown,
+    compute_task_version, normalize_prd_id, project_prd_document, read_managed_prd_markdown,
     task_id_matches, validate_task_id_param,
 };
 use crate::{EnrolledRepository, FrontierNotification};
@@ -1614,48 +1614,35 @@ fn build_prd_response_from_store(
     let prd = store
         .get_prd(prd_id)
         .map_err(|e| map_store_error(&e, &forbidden))?;
-    let markdown = read_managed_prd_markdown(&repo.state_dir, prd.prd_id.as_str())?;
-    let (
-        content_available,
-        source_digest,
-        source_size_bytes,
-        decisions,
-        counts_by_kind,
-        parse_warnings,
-    ) = if let Some(ref md) = markdown {
-        let digest = sha256_hex(md.as_bytes());
-        let size = u64::try_from(md.len()).unwrap_or(u64::MAX);
-        let (decs, counts, warns) = extract_prd_decisions(prd.prd_id.as_str(), md);
-        (true, Some(digest), Some(size), decs, counts, warns)
-    } else {
-        (
-            false,
-            None,
-            None,
-            Vec::new(),
-            std::collections::BTreeMap::new(),
-            Vec::new(),
-        )
-    };
-    Ok(PrdDocumentResponseV2 {
-        api_version: API_V2_VERSION.to_owned(),
-        repository_id: repo.id.clone(),
-        prd_id: prd.prd_id.to_string(),
-        title: prd.title,
-        status: prd.status.to_string(),
-        revision: prd.revision,
-        is_default: prd.prd_id.as_str() == "PRD-default" || prd.prd_id.as_str() == "default",
-        content_available,
-        source_digest,
-        content_digest: Some(prd.content_sha256),
-        source_size_bytes,
-        markdown,
-        decisions,
-        counts_by_kind,
-        rich_context: None,
-        readiness: None,
-        parse_warnings,
-    })
+    project_prd_document(
+        repo,
+        prd.prd_id.to_string(),
+        prd.title,
+        prd.status.to_string(),
+        prd.revision,
+        prd.content_sha256,
+    )
+}
+
+fn check_prd_revision(
+    repo: &EnrolledRepository,
+    store: &Store,
+    prd_id: &PrdId,
+    expected_revision: u64,
+    expected_source_digest: Option<&str>,
+) -> Result<PrdDocumentResponseV2, ApiError> {
+    let current = build_prd_response_from_store(repo, store, prd_id)?;
+    if current.revision != expected_revision
+        || expected_source_digest
+            .is_some_and(|digest| current.content_digest.as_deref() != Some(digest))
+        || (current.source_digest.is_some() && current.source_digest != current.content_digest)
+    {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "PRD revision or content changed since read. Refresh and retry.",
+        ));
+    }
+    Ok(current)
 }
 
 fn exec_confirm_prd_create(
@@ -1698,21 +1685,21 @@ fn exec_revise_prd(
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
     let pid = normalize_prd_id(prd_id)?;
-    let current = store
-        .get_prd(&pid)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-    if current.revision != expected_revision {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "PRD revision changed since read. Refresh and retry.",
-        ));
-    }
-    if let Some(exp_digest) = expected_source_digest
-        && current.content_sha256 != exp_digest
+    let current = check_prd_revision(
+        repo,
+        &store,
+        &pid,
+        expected_revision,
+        expected_source_digest,
+    )?;
+    // A deliberate replacement with the original digest can repair a withheld
+    // document. A blind save or a masked buffer must not replace the source.
+    if !current.content_available
+        && (expected_source_digest.is_none() || markdown.contains(anvil_core::REDACTED))
     {
         return Err(ApiError::conflict(
-            "stale_state",
-            "PRD content digest changed since read. Refresh and retry.",
+            "content_unavailable",
+            "Replacing unavailable PRD content requires its digest and unredacted source.",
         ));
     }
     let parsed =
@@ -1747,15 +1734,13 @@ fn exec_confirm_prd_action(
     }
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
     let pid = normalize_prd_id(prd_id)?;
-    let current = store
-        .get_prd(&pid)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-    if current.revision != expected_revision || current.content_sha256 != expected_source_sha256 {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "PRD revision or content changed since preview.",
-        ));
-    }
+    let current = check_prd_revision(
+        repo,
+        &store,
+        &pid,
+        expected_revision,
+        Some(expected_source_sha256),
+    )?;
 
     let now = Timestamp::now();
     match action {
@@ -1783,8 +1768,7 @@ fn exec_confirm_prd_action(
                     "resolution text is required to resolve a PRD decision.",
                 ));
             };
-            let Some(existing_md) = read_managed_prd_markdown(&repo.state_dir, pid.as_str())?
-            else {
+            let Some(existing_md) = current.markdown else {
                 return Err(ApiError::conflict(
                     "content_unavailable",
                     "Managed PRD markdown is unavailable.",

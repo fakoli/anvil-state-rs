@@ -17,8 +17,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anvil_core::{
-    ClosureResolution, MAX_PRD_BYTES, PrdDecisionError, PrdId, TaskPriority, TaskStatus, Timestamp,
-    VerificationContract, parse_prd, redact_text, sha256_hex,
+    ClosureResolution, MAX_PRD_BYTES, ParsedPrd, PrdDecisionError, PrdId, ReadinessProfile,
+    TaskPriority, TaskStatus, Timestamp, VerificationContract,
+    assess_behavioral_readiness_with_profile, extract_prd_decisions_from_parsed, parse_prd,
+    redact_text, sha256_hex,
 };
 use anvil_git::{
     GitMountDiagnostic, GitRepo, classify_git_stderr_diagnostic, inspect_git_mount_health,
@@ -31,8 +33,8 @@ use anvil_protocol::v2::{
     InboxTaskItemV2, MachineIdentityV2, MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2,
     MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2, MergeCheckSiblingSkippedV2,
     MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2,
-    PrdDecisionItemV2, PrdDocumentResponseV2, RepositorySnapshotResponseV2, RepositorySourceV2,
-    RepositorySummaryV2, ScoreJobStateV2, ScoreJobStatusV2, TaskEditabilityV2,
+    PrdDecisionItemV2, PrdDocumentResponseV2, PrdReadinessV2, RepositorySnapshotResponseV2,
+    RepositorySourceV2, RepositorySummaryV2, ScoreJobStateV2, ScoreJobStatusV2, TaskEditabilityV2,
     TaskInspectionResponseV2,
 };
 use anvil_store::{
@@ -2612,14 +2614,72 @@ pub fn read_managed_prd_markdown(
 }
 
 /// Extract open inline `[NEEDS DECISION]` markers and `## Open Questions` items from
-/// PRD markdown via shared [`anvil_core::extract_prd_decisions`], excluding any decision
+/// PRD markdown via [`extract_prd_decisions_from_parsed`], excluding any decision
 /// IDs already recorded under `## Decisions`.
 #[must_use]
 pub fn extract_prd_decisions(
     prd_id: &str,
     markdown: &str,
 ) -> (Vec<PrdDecisionItemV2>, BTreeMap<String, u64>, Vec<String>) {
-    let report = anvil_core::extract_prd_decisions(prd_id, markdown);
+    match inspect_prd(prd_id, markdown, &[]) {
+        Ok(source) => (source.decisions, source.counts_by_kind, Vec::new()),
+        Err(warnings) => (Vec::new(), BTreeMap::new(), warnings),
+    }
+}
+
+struct PrdInspection {
+    parsed: ParsedPrd,
+    decisions: Vec<PrdDecisionItemV2>,
+    counts_by_kind: BTreeMap<String, u64>,
+}
+
+// A redacted editor buffer could be saved over the original. Withhold the entire
+// source and its derivatives instead. Check resolved destinations independently:
+// Markdown entities may obscure a sensitive key in the original source.
+fn inspect_prd(
+    prd_id: &str,
+    markdown: &str,
+    forbidden: &[&Path],
+) -> Result<PrdInspection, Vec<String>> {
+    let needs_redaction = |text: &str| scrub_untruncated(text, forbidden) != text;
+    let redacted = || vec!["PRD content unavailable because it requires redaction.".to_owned()];
+    if needs_redaction(markdown) {
+        return Err(redacted());
+    }
+    let parsed = parse_prd(markdown).map_err(|err| {
+        err.diagnostics
+            .into_iter()
+            .take(10)
+            .map(|diagnostic| {
+                sanitize_message(
+                    &format!("line {}: {}", diagnostic.line, diagnostic.message),
+                    forbidden,
+                )
+            })
+            .collect::<Vec<_>>()
+    })?;
+    for section in &parsed.rich_context.sections {
+        for block in &section.blocks {
+            if needs_redaction(&block.markdown)
+                || block
+                    .asset_references
+                    .iter()
+                    .any(|target| needs_redaction(target))
+            {
+                return Err(redacted());
+            }
+        }
+    }
+    // Removing comments and joining lines can reveal a literal only in the
+    // extracted decision text, even when the raw paragraph looks safe.
+    let report = extract_prd_decisions_from_parsed(prd_id, markdown, &parsed);
+    if report.decisions.iter().any(|item| {
+        needs_redaction(&item.location)
+            || needs_redaction(&item.text)
+            || needs_redaction(&item.context_paragraph)
+    }) {
+        return Err(redacted());
+    }
     let decisions = report
         .decisions
         .into_iter()
@@ -2633,7 +2693,11 @@ pub fn extract_prd_decisions(
             prd_ref: item.prd_ref,
         })
         .collect();
-    (decisions, report.counts_by_kind, report.parse_warnings)
+    Ok(PrdInspection {
+        parsed,
+        decisions,
+        counts_by_kind: report.counts_by_kind,
+    })
 }
 
 /// Fence-aware PRD decision resolver delegating to shared
@@ -2698,44 +2762,122 @@ pub async fn build_prd_document(
             ));
         };
 
-        let markdown = read_managed_prd_markdown(&repo_clone.state_dir, &stored_prd_id)?;
-        let (
-            content_available,
-            source_digest,
-            source_size_bytes,
-            decisions,
-            counts_by_kind,
-            parse_warnings,
-        ) = if let Some(ref md) = markdown {
-            let digest = sha256_hex(md.as_bytes());
-            let size = u64::try_from(md.len()).unwrap_or(u64::MAX);
-            let (decs, counts, warns) = extract_prd_decisions(&stored_prd_id, md);
-            (true, Some(digest), Some(size), decs, counts, warns)
-        } else {
-            (false, None, None, Vec::new(), BTreeMap::new(), Vec::new())
-        };
-
-        Ok(PrdDocumentResponseV2 {
-            api_version: API_V2_VERSION.to_owned(),
-            repository_id: repo_clone.id,
-            prd_id: stored_prd_id.clone(),
+        project_prd_document(
+            &repo_clone,
+            stored_prd_id,
             title,
             status,
-            revision: u64::try_from(rev).unwrap_or(1),
-            is_default: stored_prd_id == "PRD-default" || stored_prd_id == "default",
-            content_available,
-            source_digest,
-            content_digest: Some(content_sha256),
-            source_size_bytes,
-            markdown,
-            decisions,
-            counts_by_kind,
-            rich_context: None,
-            readiness: None,
-            parse_warnings,
-        })
+            u64::try_from(rev).map_err(|_| {
+                ApiError::bad_gateway("invalid_revision", "Invalid PRD revision.", &forbidden)
+            })?,
+            content_sha256,
+        )
     })
     .await
+}
+
+/// GET and write confirmations derive all fields from the same managed bytes,
+/// after checking the digest against the repository's current revision.
+pub(crate) fn project_prd_document(
+    repo: &EnrolledRepository,
+    prd_id: String,
+    title: String,
+    status: String,
+    revision: u64,
+    content_digest: String,
+) -> Result<PrdDocumentResponseV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let mut document = PrdDocumentResponseV2 {
+        api_version: API_V2_VERSION.to_owned(),
+        repository_id: repo.id.clone(),
+        is_default: prd_id == "PRD-default" || prd_id == "default",
+        prd_id,
+        title: sanitize_message(&title, &forbidden),
+        status,
+        revision,
+        content_available: false,
+        source_digest: None,
+        content_digest: Some(content_digest),
+        source_size_bytes: None,
+        markdown: None,
+        decisions: Vec::new(),
+        counts_by_kind: BTreeMap::new(),
+        rich_context: None,
+        readiness: None,
+        parse_warnings: Vec::new(),
+    };
+
+    let Some(markdown) = read_managed_prd_markdown(&repo.state_dir, &document.prd_id)? else {
+        return Ok(document);
+    };
+    document.source_digest = Some(sha256_hex(markdown.as_bytes()));
+    document.source_size_bytes = Some(markdown.len() as u64);
+    if document.source_digest != document.content_digest {
+        document.parse_warnings.push(
+            "Managed PRD source differs from the stored revision. Synchronize and refresh."
+                .to_owned(),
+        );
+        return Ok(document);
+    }
+    let source = match inspect_prd(&document.prd_id, &markdown, &forbidden) {
+        Ok(source) => source,
+        Err(warnings) => {
+            document.parse_warnings = warnings;
+            return Ok(document);
+        }
+    };
+
+    let parsed = source.parsed;
+    document.decisions = source.decisions;
+    document.counts_by_kind = source.counts_by_kind;
+    document.markdown = Some(markdown);
+    document.content_available = true;
+    if !parsed.rich_context.is_empty() {
+        let findings =
+            |profile| assess_behavioral_readiness_with_profile(&parsed, profile).findings;
+        document.readiness = Some(PrdReadinessV2 {
+            lean: findings(ReadinessProfile::Lean),
+            standard: findings(ReadinessProfile::Standard),
+            rich: findings(ReadinessProfile::Rich),
+        });
+        document.rich_context = Some(parsed.rich_context);
+    }
+
+    // Repeated decision paragraphs and per-profile findings can exceed the
+    // transport limit even when the source itself fits. Count without buffering.
+    if serde_json::to_writer(
+        PrdResponseBudget(crate::MAX_PROXY_RESPONSE_BYTES),
+        &document,
+    )
+    .is_err()
+    {
+        document.content_available = false;
+        document.markdown = None;
+        document.decisions.clear();
+        document.counts_by_kind.clear();
+        document.rich_context = None;
+        document.readiness = None;
+        document.parse_warnings.push(
+            "PRD content unavailable because the response exceeds the size limit.".to_owned(),
+        );
+    }
+    Ok(document)
+}
+
+struct PrdResponseBudget(usize);
+
+impl std::io::Write for PrdResponseBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or(std::io::ErrorKind::FileTooLarge)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Build [`InboxResponseV2`] across all enrolled repositories, isolating any per-repository errors.

@@ -577,6 +577,7 @@ async fn read_endpoints_match_frozen_protocol_dtos_and_security_headers() {
     assert_eq!(status, StatusCode::OK);
     assert!(prd_doc.content_available);
     assert!(prd_doc.is_default);
+    assert!(prd_doc.rich_context.is_none() && prd_doc.readiness.is_none());
 
     let (status, bundles): (_, BundlesResponseV2) = read_json(
         router
@@ -1232,6 +1233,217 @@ async fn refuses_secret_literals_and_enforces_cas_on_settings_writes() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
+}
+
+async fn request_prd_document(
+    server: &AnvilServer,
+    request: Request<Body>,
+) -> PrdDocumentResponseV2 {
+    let (status, document) = read_json(server.router().oneshot(request).await.expect("PRD")).await;
+    assert_eq!(status, StatusCode::OK);
+    document
+}
+
+async fn create_prd_document(
+    server: &AnvilServer,
+    repository_id: &str,
+    prd_id: &str,
+    markdown: &str,
+) -> PrdDocumentResponseV2 {
+    let csrf = server.csrf_token().expect("csrf");
+    let create = format!("/api/v2/repositories/{repository_id}/prds/create");
+    let (status, preview): (_, PreviewResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{create}/preview"),
+                csrf,
+                &PrdCreatePreviewRequestV2 {
+                    prd_id: prd_id.to_owned(),
+                    title: None,
+                    summary: None,
+                    markdown: Some(markdown.to_owned()),
+                },
+            ))
+            .await
+            .expect("preview"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    request_prd_document(
+        server,
+        post_json_req(
+            &format!("{create}/confirm"),
+            csrf,
+            &PrdCreateConfirmRequestV2 {
+                preview_id: preview.preview_id,
+                confirmed: true,
+            },
+        ),
+    )
+    .await
+}
+
+fn revise_prd_request(
+    server: &AnvilServer,
+    uri: &str,
+    current: &PrdDocumentResponseV2,
+    markdown: String,
+) -> Request<Body> {
+    post_json_req(
+        &format!("{uri}/revise"),
+        server.csrf_token().expect("csrf"),
+        &PrdReviseRequestV2 {
+            expected_revision: current.revision,
+            expected_source_digest: current.source_digest.clone(),
+            markdown,
+        },
+    )
+}
+
+fn assert_rich_document(document: &PrdDocumentResponseV2, source: &str) {
+    use anvil_core::{ReadinessProfile, assess_behavioral_readiness_with_profile};
+
+    let parsed = parse_prd(source).expect("rich PRD");
+    assert!(document.content_available);
+    assert_eq!(document.markdown.as_deref(), Some(source));
+    assert_eq!(document.source_digest.as_ref(), Some(&parsed.source_sha256));
+    assert_eq!(document.content_digest, document.source_digest);
+    assert_eq!(document.rich_context.as_ref(), Some(&parsed.rich_context));
+    let readiness = document.readiness.as_ref().expect("profile findings");
+    for (profile, actual) in [
+        (ReadinessProfile::Lean, &readiness.lean),
+        (ReadinessProfile::Standard, &readiness.standard),
+        (ReadinessProfile::Rich, &readiness.rich),
+    ] {
+        assert_eq!(
+            *actual,
+            assess_behavioral_readiness_with_profile(&parsed, profile).findings
+        );
+    }
+}
+
+#[tokio::test]
+async fn rich_prd_document_tracks_managed_source_across_create_revise_and_read() {
+    let h = TestHarness::new();
+    let server = h.build_server(true);
+    let uri = format!("/api/v2/repositories/{}/prds/design", h.repo_id);
+    let source = format!(
+        "{SAMPLE_PRD_MD}\n## Target Users & Journeys\n\nOperators inspect a plan.\n\n## Architecture & Technical Constraints\n\n### Layout\n**Requirements:** R001\n\n```text\nsrc/\n  view.rs\n```\n[View][design]\n\n## Notes\n[design]: docs/view.svg\n"
+    );
+    let created = create_prd_document(&server, &h.repo_id, "design", &source).await;
+    assert_rich_document(&created, &source);
+    assert_eq!(request_prd_document(&server, get_req(&uri)).await, created);
+
+    let edited = source.replace("Target Users & Journeys", "Problem Statement");
+    let revised = request_prd_document(
+        &server,
+        revise_prd_request(&server, &uri, &created, edited.clone()),
+    )
+    .await;
+    assert_eq!(revised.revision, 2);
+    assert_rich_document(&revised, &edited);
+    assert_ne!(created.readiness, revised.readiness);
+    assert_eq!(request_prd_document(&server, get_req(&uri)).await, revised);
+
+    let managed = h.state_dir.join("prds/PRD-design.md");
+    std::fs::write(&managed, &source).expect("external edit");
+    let stale = request_prd_document(&server, get_req(&uri)).await;
+    assert_eq!(stale.content_digest, revised.content_digest);
+    assert_eq!(stale.source_digest, created.content_digest);
+    assert!(!stale.content_available && stale.markdown.is_none());
+    assert!(stale.rich_context.is_none() && stale.readiness.is_none());
+    assert!(!stale.parse_warnings.is_empty());
+    let stale_write = revise_prd_request(&server, &uri, &revised, edited);
+    let response = server
+        .router()
+        .oneshot(stale_write)
+        .await
+        .expect("stale save");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read_to_string(&managed).expect("managed"), source);
+
+    std::fs::remove_file(managed).expect("missing source");
+    let missing = request_prd_document(&server, get_req(&uri)).await;
+    assert!(!missing.content_available && missing.source_digest.is_none());
+    assert!(missing.rich_context.is_none() && missing.readiness.is_none());
+}
+
+#[tokio::test]
+async fn rich_prd_document_bounds_expanded_decision_context() {
+    let h = TestHarness::new();
+    let server = h.build_server(true);
+    // Each marker carries its surrounding paragraph, even though the source fits in 32 KiB.
+    let paragraph = "[NEEDS DECISION] ".repeat(1100);
+    assert!(paragraph.len() * 1100 > anvil_server::MAX_PROXY_RESPONSE_BYTES);
+    let source = format!("{SAMPLE_PRD_MD}\n## Problem Statement\n\n{paragraph}\n");
+    let document = create_prd_document(&server, &h.repo_id, "expanded", &source).await;
+    assert!(!document.content_available && document.markdown.is_none());
+    assert!(document.decisions.is_empty() && document.rich_context.is_none());
+    assert_eq!(document.parse_warnings.len(), 1);
+    assert!(document.parse_warnings[0].len() <= 512);
+}
+
+#[tokio::test]
+async fn rich_prd_document_withholds_sensitive_markdown_decisions_and_resolved_links() {
+    let h = TestHarness::new();
+    let server = h.build_server(true);
+    for (id, narrative) in [
+        (
+            "plain",
+            "token=synthetic_test_value [NEEDS DECISION: Should it ship?]",
+        ),
+        (
+            "decision",
+            "[NEEDS DECISION] tok<!-- split -->en=synthetic_test_value",
+        ),
+        (
+            "resolved",
+            "[view][design]\n\n## Notes\n[design]: https://example.test/map?tok&#101;n=synthetic_test_value",
+        ),
+    ] {
+        let source = format!("{SAMPLE_PRD_MD}\n## Problem Statement\n\n{narrative}\n");
+        let created = create_prd_document(&server, &h.repo_id, id, &source).await;
+        let uri = format!("/api/v2/repositories/{}/prds/{id}", h.repo_id);
+        let fetched = request_prd_document(&server, get_req(&uri)).await;
+        assert_eq!(fetched, created);
+        assert!(
+            !serde_json::to_string(&fetched)
+                .expect("JSON")
+                .contains("synthetic_test_value")
+        );
+        assert!(!fetched.content_available && fetched.markdown.is_none());
+        assert!(
+            fetched.decisions.is_empty()
+                && fetched.rich_context.is_none()
+                && fetched.readiness.is_none()
+        );
+        assert_eq!(fetched.parse_warnings.len(), 1);
+        assert!(fetched.parse_warnings[0].len() <= 512);
+
+        let masked = source.replace("synthetic_test_value", anvil_core::REDACTED);
+        let save = revise_prd_request(&server, &uri, &fetched, masked);
+        let response = server.router().oneshot(save).await.expect("redacted save");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            std::fs::read_to_string(h.state_dir.join(format!("prds/PRD-{id}.md")))
+                .expect("managed"),
+            source
+        );
+        let mut blind = fetched.clone();
+        blind.source_digest = None;
+        let save = revise_prd_request(&server, &uri, &blind, SAMPLE_PRD_MD.to_owned());
+        let response = server.router().oneshot(save).await.expect("blind save");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        // A deliberate full replacement using the original digest can repair the document.
+        let repaired = request_prd_document(
+            &server,
+            revise_prd_request(&server, &uri, &fetched, SAMPLE_PRD_MD.to_owned()),
+        )
+        .await;
+        assert_eq!(repaired.markdown.as_deref(), Some(SAMPLE_PRD_MD));
+        assert!(repaired.rich_context.is_none() && repaired.readiness.is_none());
+    }
 }
 
 #[tokio::test]
