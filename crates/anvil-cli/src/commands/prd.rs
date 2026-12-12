@@ -294,10 +294,7 @@ pub(crate) fn resolve_prd_source_file(
 
 fn prd_parse_error_to_cli(err: PrdParseError) -> CliError {
     let count = err.diagnostics.len();
-    let summary = err
-        .diagnostics
-        .first()
-        .map_or_else(|| err.to_string(), |d| d.message.clone());
+    let summary = err.summary();
     let diagnostics = serde_json::to_value(&err.diagnostics).unwrap_or(Value::Null);
     CliError::PrdParseFailed {
         count,
@@ -350,39 +347,19 @@ fn resolve_scoped_prd_source_file(
     prd_id: &PrdId,
     explicit: Option<&Path>,
 ) -> Result<PathBuf, CliError> {
-    if let Some(p) = explicit {
-        return Ok(if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            ws.working_dir.join(p)
-        });
-    }
-    if let Ok(dir_meta) = fs::symlink_metadata(&ws.managed_prds_dir)
-        && (dir_meta.file_type().is_symlink() || !dir_meta.is_dir())
-    {
-        return Err(CliError::InvalidInput(format!(
-            "refusing to read managed PRD through symlink or non-directory path: {}",
-            ws.managed_prds_dir.display()
-        )));
-    }
-    let managed = ws.managed_prd_path(prd_id);
-    if fs::symlink_metadata(&managed).is_ok() {
-        return Ok(managed);
-    }
-    if is_default_prd(prd_id) {
-        let checkout_prd = ws.checkout_root.join("prd.md");
-        if fs::symlink_metadata(&checkout_prd).is_ok() {
-            return Ok(checkout_prd);
-        }
-        let repo_prd = ws.repo_root.join("prd.md");
-        if fs::symlink_metadata(&repo_prd).is_ok() {
-            return Ok(repo_prd);
-        }
-    }
-    Err(CliError::NotFound(format!(
-        "PRD source file not found for {prd_id} at {}; run `anvil-rs prd parse` or pass --file <path>",
-        managed.display()
-    )))
+    anvil_mcp::tools::scoped_prd_source(
+        prd_id,
+        explicit,
+        &ws.working_dir,
+        &ws.managed_prds_dir,
+        &ws.checkout_root,
+        &ws.repo_root,
+    )
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidInput => CliError::InvalidInput(error.to_string()),
+        std::io::ErrorKind::NotFound => CliError::NotFound(error.to_string()),
+        _ => CliError::Io(error),
+    })
 }
 
 /// Read and parse a PRD Markdown file once (`MAX_PRD_BYTES`, `O_NOFOLLOW | O_NONBLOCK`) so
@@ -535,27 +512,11 @@ pub(super) fn handle_assess(
     global: &GlobalOpts,
     ws: &ResolvedWorkspace,
 ) -> Result<(String, Value), CliError> {
-    let store = Store::open(&ws.state_dir)?;
-    let requested = id.as_deref().or(global.prd.as_deref());
-    let mut prd_id = match requested {
+    let prd_id = match id.as_deref().or(global.prd.as_deref()) {
         Some(raw) => normalize_prd_input(raw)?,
-        None => match resolve_target_prd(&store, None) {
-            Ok(existing) => existing,
-            Err(CliError::NotFound(_) | CliError::AmbiguousPrd { .. }) => {
-                PrdId::new("PRD-default")?
-            }
-            Err(err) => return Err(err),
-        },
+        None => anvil_mcp::tools::implicit_assessment_prd(&ws.state_dir, file.as_deref())?,
     };
-    let source_path = match resolve_scoped_prd_source_file(ws, &prd_id, file.as_deref()) {
-        // A checkout draft can still be assessed when the only registered PRD
-        // has lost its source. Never label the draft as that named PRD.
-        Err(CliError::NotFound(_)) if requested.is_none() && !is_default_prd(&prd_id) => {
-            prd_id = PrdId::new("PRD-default")?;
-            resolve_scoped_prd_source_file(ws, &prd_id, None)?
-        }
-        result => result?,
-    };
+    let source_path = resolve_scoped_prd_source_file(ws, &prd_id, file.as_deref())?;
     let (_, parsed) = read_and_parse_prd_file(&source_path)?;
     let report = assess_behavioral_readiness_with_profile(&parsed, profile);
     let mut lines = vec![format!(
@@ -852,21 +813,7 @@ pub fn handle_prd(
                 read_bounded_utf8_with_limit(&managed_path, MAX_PRD_BYTES)
                     .ok()
                     .and_then(|source| lineage.current_rich_context(&sha256_hex(source.as_bytes())))
-                    .filter(|context| {
-                        // A Markdown entity may hide a sensitive key from the raw
-                        // text scrubber. Its definition can be in a different block.
-                        context
-                            .sections
-                            .iter()
-                            .flat_map(|section| &section.blocks)
-                            .all(|block| {
-                                !contains_secret_literal(&block.markdown)
-                                    && !block
-                                        .asset_references
-                                        .iter()
-                                        .any(|target| contains_secret_literal(target))
-                            })
-                    })
+                    .and_then(anvil_core::PrdRichContext::for_display)
                     .cloned()
             } else {
                 None
