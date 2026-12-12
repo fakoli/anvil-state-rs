@@ -385,13 +385,38 @@ pub(crate) fn env_home_dir() -> Result<PathBuf, CliError> {
         })
 }
 
+/// Reject Unicode BiDi formatting/override characters that can disguise paths or filenames.
+pub(crate) fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn contains_unsafe_control_or_bidi(path: &Path) -> bool {
+    path.to_string_lossy()
+        .chars()
+        .any(|c| c.is_control() || is_bidi_control(c))
+}
+
+fn validate_cli_path_chars(path: &Path, label: &str) -> Result<(), CliError> {
+    if contains_unsafe_control_or_bidi(path) {
+        return Err(CliError::InvalidStateRoot(bound_error_message(&format!(
+            "rejected control_characters in {label}: path cannot contain control or bidi characters"
+        ))));
+    }
+    Ok(())
+}
+
 /// Resolve and validate the isolated Rust home root (`ANVIL_RS_HOME` > `$HOME/.anvil-rs`).
 ///
 /// Never reads legacy `ANVIL_HOME` or `ANVIL_ROOT`, and maps validation failures to bounded
 /// `CliError::InvalidStateRoot`.
 pub(crate) fn resolve_cli_rust_home_dir() -> Result<PathBuf, CliError> {
-    resolve_rust_home_dir_from_env()
-        .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))
+    let dir = resolve_rust_home_dir_from_env()
+        .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
+    validate_cli_path_chars(&dir, ANVIL_RS_HOME_ENV)?;
+    Ok(dir)
 }
 
 /// Optional Rust home resolution for config loading:
@@ -401,7 +426,10 @@ pub(crate) fn resolve_cli_rust_home_dir() -> Result<PathBuf, CliError> {
 fn resolve_optional_rust_home_for_config() -> Result<Option<PathBuf>, CliError> {
     let explicit_set = std::env::var_os(ANVIL_RS_HOME_ENV).is_some_and(|v| !v.is_empty());
     match resolve_rust_home_dir_from_env() {
-        Ok(dir) => Ok(Some(dir)),
+        Ok(dir) => {
+            validate_cli_path_chars(&dir, ANVIL_RS_HOME_ENV)?;
+            Ok(Some(dir))
+        }
         Err(StoreError::Io(err)) if !explicit_set && err.kind() == std::io::ErrorKind::NotFound => {
             Ok(None)
         }
@@ -411,7 +439,7 @@ fn resolve_optional_rust_home_for_config() -> Result<Option<PathBuf>, CliError> 
     }
 }
 
-fn bound_error_message(raw: &str) -> String {
+pub(crate) fn bound_error_message(raw: &str) -> String {
     const MAX_LEN: usize = 512;
     let redacted = redact_text(raw);
     if redacted.len() <= MAX_LEN {
@@ -486,11 +514,13 @@ pub fn resolve_workspace(
 
     // Priority 1: Explicit `--state-dir` / `ANVIL_RS_STATE_DIR` (validated direct Rust state dir).
     if let Some(ref explicit_state) = opts.state_dir {
+        validate_cli_path_chars(explicit_state, "state_dir")?;
         let candidate = if explicit_state.is_absolute() {
             explicit_state.clone()
         } else {
             working_dir.join(explicit_state)
         };
+        validate_cli_path_chars(&candidate, "state_dir")?;
         let state_dir = validate_direct_rust_state_dir(&candidate)
             .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
         let checkout_root = fs::canonicalize(&working_dir).unwrap_or_else(|_| working_dir.clone());
@@ -586,11 +616,13 @@ fn resolve_workspace_with_default_config(opts: &GlobalOpts) -> Result<ResolvedWo
         None => process_cwd,
     };
     if let Some(ref explicit_state) = opts.state_dir {
+        validate_cli_path_chars(explicit_state, "state_dir")?;
         let candidate = if explicit_state.is_absolute() {
             explicit_state.clone()
         } else {
             working_dir.join(explicit_state)
         };
+        validate_cli_path_chars(&candidate, "state_dir")?;
         let state_dir = validate_direct_rust_state_dir(&candidate)
             .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
         let checkout_root = fs::canonicalize(&working_dir).unwrap_or_else(|_| working_dir.clone());

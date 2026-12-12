@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
 
+/// Default filename for Web UI settings under the isolated Rust home (`$ANVIL_RS_HOME/web-settings.yaml`).
+pub const WEB_SETTINGS_FILENAME: &str = "web-settings.yaml";
+
 const FORBIDDEN_MODEL_PREFIXES: &[&str] = &[
     "gemini-api:",
     "blade:",
@@ -137,10 +140,26 @@ impl StoredGlobalSettings {
     }
 }
 
-/// Refuse symlink traversal on the target path and all existing ancestor directories
-/// (allowing only standard depth-1 Unix OS root symlinks such as `/var -> /private/var`,
-/// `/tmp -> /private/tmp`, and `/etc -> /private/etc`).
+/// Refuse empty/control-char paths, `..` traversal, and symlink traversal on the target path
+/// and all existing ancestor directories (allowing only standard depth-1 Unix OS root symlinks
+/// such as `/var -> /private/var`, `/tmp -> /private/tmp`, and `/etc -> /private/etc`).
 pub fn ensure_no_symlink_target(target: &Path) -> Result<(), ApiError> {
+    let raw_text = target.to_string_lossy();
+    if raw_text.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_path",
+            "Configuration or state path cannot be empty.",
+        ));
+    }
+    if raw_text
+        .chars()
+        .any(|c| c.is_control() || is_bidi_control(c))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_path",
+            "Configuration or state path cannot contain control characters.",
+        ));
+    }
     if target
         .components()
         .any(|c| matches!(c, Component::ParentDir))
@@ -181,6 +200,12 @@ pub fn ensure_no_symlink_target(target: &Path) -> Result<(), ApiError> {
                     } else {
                         "Refusing to traverse symlinked ancestor configuration directory."
                     },
+                ));
+            }
+            Ok(meta) if !is_final && !meta.is_dir() => {
+                return Err(ApiError::bad_request(
+                    "invalid_path",
+                    "Refusing to traverse non-directory ancestor configuration path.",
                 ));
             }
             Ok(_) => {}
@@ -375,7 +400,7 @@ pub fn save_global_settings(path: &Path, settings: &StoredGlobalSettings) -> Res
         ".{}.tmp.{}",
         path.file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("config.yaml"),
+            .unwrap_or(WEB_SETTINGS_FILENAME),
         hex::encode(rand_bytes)
     );
     let tmp_path = parent.join(tmp_name);
