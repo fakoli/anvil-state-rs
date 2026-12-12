@@ -524,14 +524,14 @@ fn import_preview_inventories_home_local_conflicts_worktrees_and_never_mutates_o
     );
     assert_eq!(beta_entry["conflict"]["replace_requested"], json!(false));
 
-    // Verify `gamma`: explicitly selected project-local state mapped cleanly.
+    // Verify `gamma`: explicitly selected project-local state mapped cleanly with canonical PRD ID.
     let gamma_entry = projects
         .iter()
         .find(|p| p["repo_root"].as_str() == Some(gamma_canon.to_str().expect("utf8")))
         .expect("gamma project missing");
     assert_eq!(gamma_entry["detected_format"], json!("python_anvil_v28"));
     assert_eq!(gamma_entry["status"], json!("mapped"));
-    assert_eq!(gamma_entry["discovered_prds"], json!(["v1-local"]));
+    assert_eq!(gamma_entry["discovered_prds"], json!(["PRD-v1-local"]));
 
     // Verify `orphan-no-owner`: ambiguous unmapped home workspace.
     let orphan_entry = projects
@@ -1015,4 +1015,435 @@ fn import_preview_rejects_symlinks_without_following_or_writing() {
         0
     );
     assert!(!rs_home.exists());
+}
+
+#[test]
+fn import_preview_prd_filter_matches_legacy_root_prd_md_and_unprefixed_stems() {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("user-home");
+    let rs_home = tmp.path().join("rs-home");
+    fs::create_dir_all(&user_home).expect("mkdir user_home");
+
+    let repo = tmp.path().join("legacy-py-prds");
+    let state = repo.join(LEGACY_ANVIL_STATE_DIRNAME);
+    fs::create_dir_all(state.join("prds")).expect("mkdir prds");
+    write_synthetic_sqlite_db(&state.join("state.db"), 28);
+    // Legacy Python root `prd.md` + unprefixed `prds/auth.md`.
+    fs::write(state.join("prd.md"), valid_sample_prd("Root Default")).expect("write prd.md");
+    fs::write(
+        state.join("prds").join("auth.md"),
+        valid_sample_prd("Auth Unprefixed"),
+    )
+    .expect("write auth.md");
+
+    // 1. `--prd default` matches legacy root `prd.md` -> `PRD-default` with zero missing diagnostics.
+    let (ok_def, def_json, def_out, def_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            repo.to_str().expect("utf8"),
+            "--prd",
+            "default",
+            "--json",
+        ],
+    );
+    assert!(ok_def, "prd default preview failed: {def_out} / {def_err}");
+    assert_eq!(
+        def_json["data"]["projects"][0]["discovered_prds"],
+        json!(["PRD-default"])
+    );
+    assert_eq!(
+        def_json["data"]["missing_items"]
+            .as_array()
+            .expect("missing")
+            .len(),
+        0
+    );
+
+    // 2. `--prd auth` matches unprefixed `prds/auth.md` -> `PRD-auth`.
+    let (ok_auth, auth_json, auth_out, auth_err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            repo.to_str().expect("utf8"),
+            "--prd",
+            "auth",
+            "--json",
+        ],
+    );
+    assert!(ok_auth, "prd auth preview failed: {auth_out} / {auth_err}");
+    assert_eq!(
+        auth_json["data"]["projects"][0]["discovered_prds"],
+        json!(["PRD-auth"])
+    );
+    assert_eq!(
+        auth_json["data"]["missing_items"]
+            .as_array()
+            .expect("missing")
+            .len(),
+        0
+    );
+
+    // 3. `--prd nonexistent` reports `selected_prd_missing`.
+    let (ok_miss, miss_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            repo.to_str().expect("utf8"),
+            "--prd",
+            "nonexistent",
+            "--json",
+        ],
+    );
+    assert!(ok_miss);
+    assert!(
+        miss_json["data"]["missing_items"]
+            .as_array()
+            .expect("missing")
+            .iter()
+            .any(|m| m["code"].as_str() == Some("selected_prd_missing"))
+    );
+    assert!(!rs_home.exists());
+}
+
+#[test]
+fn import_preview_dual_local_dot_anvil_on_linked_worktree_reports_ambiguous_not_mapped() {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("user-home");
+    let rs_home = tmp.path().join("rs-home");
+    let repos_dir = tmp.path().join("repos");
+    fs::create_dir_all(&user_home).expect("mkdir user_home");
+    fs::create_dir_all(&repos_dir).expect("mkdir repos");
+
+    let (main_repo, wt_repo) = init_git_repo_with_linked_worktree(&repos_dir, "dual-local");
+    let main_state = main_repo.join(LEGACY_ANVIL_STATE_DIRNAME);
+    let wt_state = wt_repo.join(LEGACY_ANVIL_STATE_DIRNAME);
+    fs::create_dir_all(&main_state).expect("mkdir main state");
+    fs::create_dir_all(&wt_state).expect("mkdir wt state");
+    write_synthetic_sqlite_db(&main_state.join("state.db"), 28);
+    write_synthetic_sqlite_db(&wt_state.join("state.db"), 28);
+
+    let (ok, payload, out, err) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            wt_repo.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(ok, "dual-local preview failed: {out} / {err}");
+    let projects = payload["data"]["projects"].as_array().expect("projects");
+    assert_eq!(projects.len(), 1);
+    assert_eq!(
+        projects[0]["status"],
+        json!("ambiguous"),
+        "dual local `.anvil/` across main & worktree must be ambiguous, never mapped: {projects:#?}"
+    );
+    assert_eq!(payload["data"]["summary"]["mapped_projects"], json!(0));
+    assert!(
+        payload["data"]["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|d| d["code"].as_str() == Some("ambiguous_multiple_sources"))
+    );
+    assert!(!rs_home.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn import_preview_confines_catalog_hints_rejects_nested_and_target_symlinks_and_maps_direct_config()
+{
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("user-home");
+    let rs_home = tmp.path().join("rs-home");
+    fs::create_dir_all(&user_home).expect("mkdir user_home");
+
+    // 1. Out-of-scope `serve-catalog.json` `state_dir` hint MUST be rejected without probing!
+    let outside_dir = tmp.path().join("outside-secret-dir");
+    fs::create_dir_all(&outside_dir).expect("mkdir outside");
+    write_synthetic_sqlite_db(&outside_dir.join("state.db"), 28);
+    let cat_home = tmp.path().join("catalog-home");
+    fs::create_dir_all(cat_home.join("workspaces")).expect("mkdir cat_home");
+    let scoped_repo = tmp.path().join("scoped-repo");
+    fs::create_dir_all(&scoped_repo).expect("mkdir scoped_repo");
+    let cat_doc = json!({
+        "schema_version": 2,
+        "repositories": [{
+            "id": "dddddddddddddddddddddddd",
+            "label": "Escaping Hint",
+            "project_id": "scoped",
+            "repo_root": fs::canonicalize(&scoped_repo).expect("canon").display().to_string(),
+            "state_dir": fs::canonicalize(&outside_dir).expect("canon").display().to_string(),
+            "source": "config"
+        }]
+    });
+    fs::write(
+        cat_home.join("serve-catalog.json"),
+        serde_json::to_string_pretty(&cat_doc).expect("json"),
+    )
+    .expect("write serve-catalog.json");
+
+    let (ok_cat, cat_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            cat_home.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(ok_cat);
+    assert_eq!(
+        cat_json["data"]["projects"]
+            .as_array()
+            .expect("projects")
+            .len(),
+        0,
+        "out-of-scope state_dir hint must not be admitted as a project"
+    );
+    assert!(
+        cat_json["data"]["diagnostics"]
+            .as_array()
+            .expect("diags")
+            .iter()
+            .any(|d| d["code"].as_str() == Some("out_of_scope_state_dir_hint")),
+        "expected out_of_scope_state_dir_hint: {:#?}",
+        cat_json["data"]["diagnostics"]
+    );
+
+    // 2. Symlinked `<repo>/.anvil` MUST be rejected BEFORE reading `.env` or `config.yaml` inside it!
+    let symlink_target_dir = tmp.path().join("symlink-target-state");
+    fs::create_dir_all(&symlink_target_dir).expect("mkdir target state");
+    fs::write(symlink_target_dir.join(".env"), "SECRET=NEVER\n").expect("write .env");
+    fs::write(
+        symlink_target_dir.join("config.yaml"),
+        "default_lease_secs: 3600\n",
+    )
+    .expect("write config.yaml");
+    write_synthetic_sqlite_db(&symlink_target_dir.join("state.db"), 28);
+
+    let sym_repo = tmp.path().join("repo-with-symlink-anvil");
+    fs::create_dir_all(sym_repo.join(".git")).expect("mkdir .git");
+    symlink(
+        &symlink_target_dir,
+        sym_repo.join(LEGACY_ANVIL_STATE_DIRNAME),
+    )
+    .expect("symlink .anvil");
+
+    let (ok_sym_repo, sym_repo_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            sym_repo.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(ok_sym_repo);
+    assert_eq!(
+        sym_repo_json["data"]["excluded_sensitive"]
+            .as_array()
+            .expect("excluded")
+            .len(),
+        0,
+        "symlinked .anvil must not be read_dir-enumerated"
+    );
+    assert_eq!(
+        sym_repo_json["data"]["configs"]
+            .as_array()
+            .expect("configs")
+            .len(),
+        0,
+        "symlinked .anvil config.yaml must not be read"
+    );
+    assert!(
+        sym_repo_json["data"]["diagnostics"]
+            .as_array()
+            .expect("diags")
+            .iter()
+            .any(|d| d["code"].as_str() == Some("symlink_rejected"))
+    );
+
+    // 3. Symlinked `<home>/workspaces/<k>/.anvil` AND symlinked `<home>/web` AND symlinked registry `repo_root`.
+    let sym_home = tmp.path().join("home-with-symlinks");
+    fs::create_dir_all(sym_home.join("workspaces").join("ws-sym")).expect("mkdir ws-sym");
+    symlink(
+        &symlink_target_dir,
+        sym_home
+            .join("workspaces")
+            .join("ws-sym")
+            .join(LEGACY_ANVIL_STATE_DIRNAME),
+    )
+    .expect("symlink ws .anvil");
+    let fake_web_dir = tmp.path().join("fake-web-dir");
+    fs::create_dir_all(&fake_web_dir).expect("mkdir fake-web");
+    symlink(&fake_web_dir, sym_home.join("web")).expect("symlink web");
+
+    let (ok_sym_home, sym_home_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            sym_home.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(ok_sym_home);
+    let sym_home_diags = sym_home_json["data"]["diagnostics"]
+        .as_array()
+        .expect("diags");
+    assert!(
+        sym_home_diags
+            .iter()
+            .filter(|d| d["code"].as_str() == Some("symlink_rejected"))
+            .count()
+            >= 2,
+        "expected symlink_rejected for both home/web and home/workspaces/ws-sym/.anvil: {sym_home_diags:#?}"
+    );
+
+    // 4. Symlinked target `<rs_home>/workspaces/<key>` when repo is not mounted locally -> `unsafe_target_path`.
+    let unmounted_home = tmp.path().join("unmounted-home");
+    let ghost_repo = Path::new("/unmounted/host/repo-sym-target");
+    let ghost_key = workspace_key_for_root(ghost_repo);
+    let ghost_py_key = python_workspace_key(ghost_repo);
+    let ghost_src_state = unmounted_home
+        .join("workspaces")
+        .join(&ghost_py_key)
+        .join(LEGACY_ANVIL_STATE_DIRNAME);
+    fs::create_dir_all(&ghost_src_state).expect("mkdir ghost_src_state");
+    write_synthetic_sqlite_db(&ghost_src_state.join("state.db"), 28);
+    fs::create_dir_all(unmounted_home.join("web")).expect("mkdir web");
+    fs::write(
+        unmounted_home.join("web").join("workspaces.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_id": "anvil.web.workspaces.v1",
+            "repositories": [{
+                "id": "eeeeeeeeeeeeeeeeeeeeeeee",
+                "label": "Unmounted",
+                "root": ghost_repo.display().to_string(),
+                "project_id": "unmounted",
+                "expected_schema_version": 28,
+                "source": "web_ui"
+            }]
+        }))
+        .expect("json"),
+    )
+    .expect("write workspaces.json");
+
+    let rs_home_sym = tmp.path().join("rs-home-with-sym-ws");
+    fs::create_dir_all(rs_home_sym.join("workspaces")).expect("mkdir rs_home_sym workspaces");
+    let decoy_dir = tmp.path().join("decoy-target");
+    fs::create_dir_all(&decoy_dir).expect("mkdir decoy");
+    symlink(&decoy_dir, rs_home_sym.join("workspaces").join(&ghost_key))
+        .expect("symlink target ws dir");
+
+    let (ok_tgt_sym, tgt_sym_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home_sym)],
+        &[
+            "import",
+            "--source",
+            unmounted_home.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(ok_tgt_sym);
+    assert_eq!(
+        tgt_sym_json["data"]["projects"][0]["status"],
+        json!("blocked")
+    );
+    assert!(
+        tgt_sym_json["data"]["diagnostics"]
+            .as_array()
+            .expect("diags")
+            .iter()
+            .any(|d| d["code"].as_str() == Some("unsafe_target_path"))
+    );
+
+    // 5. Symlinked target `<state_dir>/prds` on standalone PRD (home layout!) -> `unsafe_target_path` + `blocked`.
+    let prd_file = tmp.path().join("standalone.md");
+    fs::write(&prd_file, valid_sample_prd("Symlink Prds Target")).expect("write prd");
+    let home_prd_target_repo = tmp.path().join("home-prd-target-repo");
+    fs::create_dir_all(&home_prd_target_repo).expect("mkdir home_prd_target_repo");
+    let home_prd_canon = fs::canonicalize(&home_prd_target_repo).expect("canon repo");
+    let home_prd_key = workspace_key_for_root(&home_prd_canon);
+    let rs_home_sym_prds = tmp.path().join("rs-home-sym-prds");
+    let target_st_dir = rs_home_sym_prds
+        .join("workspaces")
+        .join(&home_prd_key)
+        .join(ANVIL_STATE_DIRNAME);
+    fs::create_dir_all(&target_st_dir).expect("mkdir target_st_dir");
+    let outside_prds = tmp.path().join("outside-prds");
+    fs::create_dir_all(&outside_prds).expect("mkdir outside-prds");
+    symlink(&outside_prds, target_st_dir.join("prds")).expect("symlink prds");
+
+    let (ok_prd_sym, prd_sym_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home_sym_prds)],
+        &[
+            "import",
+            "--target-root",
+            home_prd_canon.to_str().expect("utf8"),
+            "--source",
+            prd_file.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(ok_prd_sym);
+    assert_eq!(
+        prd_sym_json["data"]["standalone_prds"][0]["status"],
+        json!("blocked")
+    );
+    assert!(
+        prd_sym_json["data"]["diagnostics"]
+            .as_array()
+            .expect("diags")
+            .iter()
+            .any(|d| d["code"].as_str() == Some("unsafe_target_path"))
+    );
+
+    // 6. Direct `--state-dir` maps project-scoped `config.yaml` to `<direct_state_dir>/config.yaml`.
+    let proj_cfg_repo = tmp.path().join("proj-direct-cfg");
+    let proj_cfg_state = proj_cfg_repo.join(LEGACY_ANVIL_STATE_DIRNAME);
+    fs::create_dir_all(&proj_cfg_state).expect("mkdir proj_cfg_state");
+    write_synthetic_sqlite_db(&proj_cfg_state.join("state.db"), 28);
+    fs::write(
+        proj_cfg_state.join("config.yaml"),
+        "default_lease_secs: 3600\n",
+    )
+    .expect("write config.yaml");
+    let direct_dest = tmp.path().join("explicit-rust-dest");
+
+    let (ok_direct_cfg, direct_cfg_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            direct_dest.to_str().expect("utf8"),
+            "--source",
+            proj_cfg_repo.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(ok_direct_cfg);
+    assert_eq!(
+        direct_cfg_json["data"]["configs"][0]["target_path"].as_str(),
+        Some(direct_dest.join("config.yaml").to_str().expect("utf8"))
+    );
+    assert!(!direct_dest.exists());
 }

@@ -1039,40 +1039,51 @@ fn inspect_file_source(collector: &mut PreviewCollector, file_path: &Path, worki
     let target_state_dir = resolve_target_state_dir_for_standalone_prd(collector, working_dir);
     let (target_managed_prd_path, target_exists, conflict, status) = match target_state_dir {
         Ok(ref st_dir) => {
-            let managed = st_dir
-                .join(MANAGED_PRDS_DIRNAME)
-                .join(format!("{prd_id_raw}.md"));
-            let exists = fs::symlink_metadata(&managed).is_ok();
-            if exists {
-                let conflict_info = TargetConflictInfo {
-                    kind: "target_prd_already_exists",
-                    replace_requested: collector.replace_requested,
-                    existing_entries: vec![format!("{MANAGED_PRDS_DIRNAME}/{prd_id_raw}.md")],
-                    existing_prds: vec![prd_id_raw.clone()],
-                    remediation: if collector.replace_requested {
-                        "replacement previewed; explicit `--replace --apply` will back up existing target before replacing once apply is enabled".to_owned()
-                    } else {
-                        "existing Rust managed PRD would be overwritten; pass `--replace` to preview replacement or choose another `--prd` ID".to_owned()
-                    },
-                };
-                let st = if collector.replace_requested {
-                    MappingStatus::ReplacePreview
-                } else {
-                    MappingStatus::Conflict
-                };
-                (
-                    Some(managed.display().to_string()),
-                    true,
-                    Some(conflict_info),
-                    st,
-                )
+            if let Err(msg) = validate_target_prds_dir_safe(st_dir) {
+                collector.push_diagnostic(
+                    DiagnosticSeverity::Error,
+                    "unsafe_target_path",
+                    Some(file_path),
+                    Some(st_dir),
+                    &msg,
+                );
+                (None, true, None, MappingStatus::Blocked)
             } else {
-                (
-                    Some(managed.display().to_string()),
-                    false,
-                    None,
-                    MappingStatus::Mapped,
-                )
+                let managed = st_dir
+                    .join(MANAGED_PRDS_DIRNAME)
+                    .join(format!("{prd_id_raw}.md"));
+                let exists = fs::symlink_metadata(&managed).is_ok();
+                if exists {
+                    let conflict_info = TargetConflictInfo {
+                        kind: "target_prd_already_exists",
+                        replace_requested: collector.replace_requested,
+                        existing_entries: vec![format!("{MANAGED_PRDS_DIRNAME}/{prd_id_raw}.md")],
+                        existing_prds: vec![prd_id_raw.clone()],
+                        remediation: if collector.replace_requested {
+                            "replacement previewed; explicit `--replace --apply` will back up existing target before replacing once apply is enabled".to_owned()
+                        } else {
+                            "existing Rust managed PRD would be overwritten; pass `--replace` to preview replacement or choose another `--prd` ID".to_owned()
+                        },
+                    };
+                    let st = if collector.replace_requested {
+                        MappingStatus::ReplacePreview
+                    } else {
+                        MappingStatus::Conflict
+                    };
+                    (
+                        Some(managed.display().to_string()),
+                        true,
+                        Some(conflict_info),
+                        st,
+                    )
+                } else {
+                    (
+                        Some(managed.display().to_string()),
+                        false,
+                        None,
+                        MappingStatus::Mapped,
+                    )
+                }
             }
         }
         Err(ref msg) => {
@@ -1207,15 +1218,28 @@ fn inspect_home_source(collector: &mut PreviewCollector, home_dir: &Path) {
         let mapped_from = was_remapped.then(|| rec.repo_root_raw.clone());
 
         // Resolve canonical repo root if present on disk (collapses linked git worktrees!).
+        // Resolve canonical repo root if present on disk (rejecting symlinks, collapsing linked git worktrees).
         let (canonical_repo, linked_worktree_alias, repo_exists_on_disk) =
-            resolve_candidate_repo_identity(&mapped_root);
+            match resolve_candidate_repo_identity(&mapped_root) {
+                CandidateRepoIdentity::Resolved {
+                    canonical_repo,
+                    linked_worktree_alias,
+                    exists_on_disk,
+                } => (canonical_repo, linked_worktree_alias, exists_on_disk),
+                CandidateRepoIdentity::SymlinkRejected(msg) => {
+                    collector.push_unsupported(&mapped_root, "symlink_rejected", &msg);
+                    continue;
+                }
+            };
 
-        // Locate matching state directory inside `<home>/workspaces/` (or explicit state_dir_hint).
+        // Locate matching state directory inside `<home>/workspaces/` (or confined state_dir_hint).
         let reverse_host_roots = collector.reverse_path_mapping(&canonical_repo);
-        let matched_state_dir = find_home_state_dir_for_record(
+        let lookup = find_home_state_dir_for_record(
+            home_dir,
             &rec,
             &mapped_root,
             &canonical_repo,
+            repo_exists_on_disk,
             &reverse_host_roots,
             &disk_workspaces,
             &mut matched_disk_keys,
@@ -1232,32 +1256,39 @@ fn inspect_home_source(collector: &mut PreviewCollector, home_dir: &Path) {
             continue;
         }
 
-        if let Some(state_dir) = matched_state_dir {
-            register_project_candidate(
-                collector,
-                ProjectCandidateInput {
-                    origin: rec.origin.to_owned(),
-                    canonical_repo_root: Some(canonical_repo),
-                    mapped_from_repo_root: mapped_from,
-                    linked_worktree_source: linked_worktree_alias,
-                    repo_exists_on_disk,
-                    source_state_dir: Some(state_dir),
-                    project_id: rec.project_id,
-                    label: rec.label,
-                },
-            );
-        } else {
-            // Registered workspace whose state directory is missing on disk.
-            collector.push_missing(
-                &mapped_root,
-                "registered_workspace_state_missing",
-                format!(
-                    "registered workspace '{}' ({}) has no matching state directory in {}",
-                    rec.label.as_deref().unwrap_or(&target_key),
-                    mapped_root.display(),
-                    home_dir.display()
-                ),
-            );
+        match lookup {
+            HomeStateLookup::Found(state_dir) => {
+                register_project_candidate(
+                    collector,
+                    ProjectCandidateInput {
+                        origin: rec.origin.to_owned(),
+                        canonical_repo_root: Some(canonical_repo),
+                        mapped_from_repo_root: mapped_from,
+                        linked_worktree_source: linked_worktree_alias,
+                        repo_exists_on_disk,
+                        source_state_dir: Some(state_dir),
+                        project_id: rec.project_id,
+                        label: rec.label,
+                        force_ambiguous: None,
+                    },
+                );
+            }
+            HomeStateLookup::Rejected(code, bad_path, msg) => {
+                collector.push_unsupported(&bad_path, code, &msg);
+            }
+            HomeStateLookup::Missing => {
+                // Registered workspace whose state directory is missing on disk.
+                collector.push_missing(
+                    &mapped_root,
+                    "registered_workspace_state_missing",
+                    format!(
+                        "registered workspace '{}' ({}) has no matching state directory in {}",
+                        rec.label.as_deref().unwrap_or(&target_key),
+                        mapped_root.display(),
+                        home_dir.display()
+                    ),
+                );
+            }
         }
     }
 
@@ -1267,19 +1298,34 @@ fn inspect_home_source(collector: &mut PreviewCollector, home_dir: &Path) {
             continue;
         }
 
-        let state_dir = locate_state_dir_in_home_workspace(ws_dir);
-        let Some(state_dir) = state_dir else {
-            if collector.matches_project_filter(None, None, None, None, Some(dir_name)) {
-                collector.push_unsupported(
-                    ws_dir,
-                    "unsupported_source_format",
-                    format!(
-                        "home workspace directory {} contains no `.anvil` state directory",
-                        ws_dir.display()
-                    ),
-                );
+        let state_dir = match locate_state_dir_in_home_workspace(ws_dir) {
+            LocatedHomeState::Found(st) => st,
+            LocatedHomeState::SymlinkRejected(bad_path) => {
+                if collector.matches_project_filter(None, None, None, None, Some(dir_name)) {
+                    collector.push_unsupported(
+                        &bad_path,
+                        "symlink_rejected",
+                        format!(
+                            "refusing symlinked or non-directory home workspace state path: {}",
+                            bad_path.display()
+                        ),
+                    );
+                }
+                continue;
             }
-            continue;
+            LocatedHomeState::Missing => {
+                if collector.matches_project_filter(None, None, None, None, Some(dir_name)) {
+                    collector.push_unsupported(
+                        ws_dir,
+                        "unsupported_source_format",
+                        format!(
+                            "home workspace directory {} contains no `.anvil` state directory",
+                            ws_dir.display()
+                        ),
+                    );
+                }
+                continue;
+            }
         };
 
         // Check `workspace-owner.json` (pinned v1 marker) to see if canonical root is bound.
@@ -1288,7 +1334,17 @@ fn inspect_home_source(collector: &mut PreviewCollector, home_dir: &Path) {
                 let (mapped_root, was_remapped) = collector.apply_path_mapping(&raw_owner_root);
                 let mapped_from = was_remapped.then_some(raw_owner_root);
                 let (canonical_repo, linked_worktree_alias, repo_exists_on_disk) =
-                    resolve_candidate_repo_identity(&mapped_root);
+                    match resolve_candidate_repo_identity(&mapped_root) {
+                        CandidateRepoIdentity::Resolved {
+                            canonical_repo,
+                            linked_worktree_alias,
+                            exists_on_disk,
+                        } => (canonical_repo, linked_worktree_alias, exists_on_disk),
+                        CandidateRepoIdentity::SymlinkRejected(msg) => {
+                            collector.push_unsupported(&mapped_root, "symlink_rejected", &msg);
+                            continue;
+                        }
+                    };
                 let target_key = workspace_key_for_root(&canonical_repo);
 
                 if !collector.matches_project_filter(
@@ -1312,6 +1368,7 @@ fn inspect_home_source(collector: &mut PreviewCollector, home_dir: &Path) {
                         source_state_dir: Some(state_dir),
                         project_id: None,
                         label: Some(dir_name.clone()),
+                        force_ambiguous: None,
                     },
                 );
             }
@@ -1369,7 +1426,17 @@ fn inspect_home_source(collector: &mut PreviewCollector, home_dir: &Path) {
 
 fn inspect_project_repo_source(collector: &mut PreviewCollector, repo_path: &Path) {
     let (canonical_repo, linked_worktree_alias, repo_exists_on_disk) =
-        resolve_candidate_repo_identity(repo_path);
+        match resolve_candidate_repo_identity(repo_path) {
+            CandidateRepoIdentity::Resolved {
+                canonical_repo,
+                linked_worktree_alias,
+                exists_on_disk,
+            } => (canonical_repo, linked_worktree_alias, exists_on_disk),
+            CandidateRepoIdentity::SymlinkRejected(msg) => {
+                collector.push_unsupported(repo_path, "symlink_rejected", &msg);
+                return;
+            }
+        };
     let target_key = workspace_key_for_root(&canonical_repo);
 
     if !collector.matches_project_filter(
@@ -1384,11 +1451,44 @@ fn inspect_project_repo_source(collector: &mut PreviewCollector, repo_path: &Pat
 
     let checkout_legacy = repo_path.join(LEGACY_ANVIL_STATE_DIRNAME);
     let main_legacy = canonical_repo.join(LEGACY_ANVIL_STATE_DIRNAME);
-    let checkout_has_legacy = fs::symlink_metadata(&checkout_legacy).is_ok();
-    let main_has_legacy =
-        checkout_legacy != main_legacy && fs::symlink_metadata(&main_legacy).is_ok();
 
-    let source_state_dir = if checkout_has_legacy && main_has_legacy {
+    // Reject symlinked or non-directory `.anvil` state dirs BEFORE reading/enumerating inside them!
+    let checkout_has_legacy = match check_optional_non_symlink_dir(&checkout_legacy) {
+        OptionalDirCheck::Dir => true,
+        OptionalDirCheck::Missing => false,
+        OptionalDirCheck::SymlinkOrNonDir => {
+            collector.push_unsupported(
+                &checkout_legacy,
+                "symlink_rejected",
+                format!(
+                    "refusing symlinked or non-directory project state path: {}",
+                    checkout_legacy.display()
+                ),
+            );
+            return;
+        }
+    };
+    let main_has_legacy = if checkout_legacy == main_legacy {
+        false
+    } else {
+        match check_optional_non_symlink_dir(&main_legacy) {
+            OptionalDirCheck::Dir => true,
+            OptionalDirCheck::Missing => false,
+            OptionalDirCheck::SymlinkOrNonDir => {
+                collector.push_unsupported(
+                    &main_legacy,
+                    "symlink_rejected",
+                    format!(
+                        "refusing symlinked or non-directory project state path: {}",
+                        main_legacy.display()
+                    ),
+                );
+                return;
+            }
+        }
+    };
+
+    let (source_state_dir, force_ambiguous) = if checkout_has_legacy && main_has_legacy {
         // Both linked worktree and main checkout hold separate local `.anvil/` directories -> ambiguous!
         let msg = format!(
             "linked worktree {} and main repository {} both contain local `.anvil/` directories; select the authoritative `.anvil` state directory explicitly",
@@ -1396,13 +1496,13 @@ fn inspect_project_repo_source(collector: &mut PreviewCollector, repo_path: &Pat
             canonical_repo.display()
         );
         collector.push_ambiguous(repo_path, "ambiguous_multiple_sources", &msg);
-        Some(checkout_legacy)
+        (Some(checkout_legacy), Some(msg))
     } else if checkout_has_legacy {
-        Some(checkout_legacy)
+        (Some(checkout_legacy), None)
     } else if main_has_legacy {
-        Some(main_legacy)
+        (Some(main_legacy), None)
     } else {
-        None
+        (None, None)
     };
 
     if let Some(ref st) = source_state_dir {
@@ -1450,6 +1550,7 @@ fn inspect_project_repo_source(collector: &mut PreviewCollector, repo_path: &Pat
             source_state_dir,
             project_id: None,
             label: None,
+            force_ambiguous,
         },
     );
 }
@@ -1495,7 +1596,17 @@ fn inspect_direct_state_source(
 
     if let Some(repo_candidate) = inferred_repo {
         let (canonical_repo, linked_worktree_alias, repo_exists_on_disk) =
-            resolve_candidate_repo_identity(&repo_candidate);
+            match resolve_candidate_repo_identity(&repo_candidate) {
+                CandidateRepoIdentity::Resolved {
+                    canonical_repo,
+                    linked_worktree_alias,
+                    exists_on_disk,
+                } => (canonical_repo, linked_worktree_alias, exists_on_disk),
+                CandidateRepoIdentity::SymlinkRejected(msg) => {
+                    collector.push_unsupported(&repo_candidate, "symlink_rejected", &msg);
+                    return;
+                }
+            };
         inspect_project_config_candidate(collector, state_dir, &canonical_repo);
         register_project_candidate(
             collector,
@@ -1508,6 +1619,7 @@ fn inspect_direct_state_source(
                 source_state_dir: Some(state_dir.to_path_buf()),
                 project_id: None,
                 label: None,
+                force_ambiguous: None,
             },
         );
         return;
@@ -1532,6 +1644,7 @@ fn inspect_direct_state_source(
                         .unwrap_or("direct-source")
                         .to_owned(),
                 ),
+                force_ambiguous: None,
             },
         );
         return;
@@ -1582,6 +1695,7 @@ struct ProjectCandidateInput {
     source_state_dir: Option<PathBuf>,
     project_id: Option<String>,
     label: Option<String>,
+    force_ambiguous: Option<String>,
 }
 
 fn register_project_candidate(collector: &mut PreviewCollector, input: ProjectCandidateInput) {
@@ -1657,6 +1771,10 @@ fn register_project_candidate(collector: &mut PreviewCollector, input: ProjectCa
 
     let mut entry_diags: Vec<String> = Vec::new();
     let mut has_blocking_error = false;
+
+    if let Some(ref amb_msg) = input.force_ambiguous {
+        entry_diags.push(bound_redacted(amb_msg));
+    }
 
     for (sev, code, msg) in &probe.diagnostics {
         if *sev == DiagnosticSeverity::Error {
@@ -1757,19 +1875,23 @@ fn register_project_candidate(collector: &mut PreviewCollector, input: ProjectCa
         probe.prds
     };
 
-    let status = match probe.format {
-        PinnedFormat::Ambiguous => MappingStatus::Ambiguous,
-        PinnedFormat::Unsupported | PinnedFormat::Corrupt => MappingStatus::Unsupported,
-        PinnedFormat::Missing => MappingStatus::Missing,
-        _ if has_blocking_error || target_state_dir.is_none() => MappingStatus::Blocked,
-        _ if conflict.is_some() => {
-            if collector.replace_requested {
-                MappingStatus::ReplacePreview
-            } else {
-                MappingStatus::Conflict
+    let status = if input.force_ambiguous.is_some() {
+        MappingStatus::Ambiguous
+    } else {
+        match probe.format {
+            PinnedFormat::Ambiguous => MappingStatus::Ambiguous,
+            PinnedFormat::Unsupported | PinnedFormat::Corrupt => MappingStatus::Unsupported,
+            PinnedFormat::Missing => MappingStatus::Missing,
+            _ if has_blocking_error || target_state_dir.is_none() => MappingStatus::Blocked,
+            _ if conflict.is_some() => {
+                if collector.replace_requested {
+                    MappingStatus::ReplacePreview
+                } else {
+                    MappingStatus::Conflict
+                }
             }
+            _ => MappingStatus::Mapped,
         }
-        _ => MappingStatus::Mapped,
     };
 
     let mut linked_worktree_sources = Vec::new();
@@ -1932,6 +2054,9 @@ fn inspect_target_state_conflict(
     target_state_dir: &Path,
     replace_requested: bool,
 ) -> (bool, Option<TargetConflictInfo>, Option<String>) {
+    if let Err(msg) = validate_no_symlink_ancestors(target_state_dir, "target state directory") {
+        return (true, None, Some(msg));
+    }
     match fs::symlink_metadata(target_state_dir) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, None, None),
         Err(err) => (
@@ -2677,20 +2802,24 @@ fn classify_config_file(
     let target_path = match classification {
         ConfigClassification::RustCliConfigYaml => {
             if scope == "project" {
-                project_repo_root.and_then(|repo| {
-                    let key = workspace_key_for_root(repo);
-                    match collector.layout {
-                        StateLayout::Home => collector.rust_home.as_ref().map(|rh| {
-                            rh.join("workspaces")
-                                .join(key)
-                                .join(ANVIL_STATE_DIRNAME)
-                                .join("config.yaml")
-                        }),
-                        StateLayout::Local => {
-                            Some(repo.join(ANVIL_STATE_DIRNAME).join("config.yaml"))
+                if let Some(ref direct) = collector.direct_state_dir {
+                    Some(direct.join("config.yaml"))
+                } else {
+                    project_repo_root.and_then(|repo| {
+                        let key = workspace_key_for_root(repo);
+                        match collector.layout {
+                            StateLayout::Home => collector.rust_home.as_ref().map(|rh| {
+                                rh.join("workspaces")
+                                    .join(key)
+                                    .join(ANVIL_STATE_DIRNAME)
+                                    .join("config.yaml")
+                            }),
+                            StateLayout::Local => {
+                                Some(repo.join(ANVIL_STATE_DIRNAME).join("config.yaml"))
+                            }
                         }
-                    }
-                })
+                    })
+                }
             } else {
                 collector
                     .rust_home
@@ -2977,26 +3106,139 @@ fn load_serve_catalog_registry(home_dir: &Path, out: &mut Vec<HomeRegistryRecord
     }
 }
 
+enum HomeStateLookup {
+    Found(PathBuf),
+    Rejected(&'static str, PathBuf, String),
+    Missing,
+}
+
+enum LocatedHomeState {
+    Found(PathBuf),
+    SymlinkRejected(PathBuf),
+    Missing,
+}
+
+enum OptionalDirCheck {
+    Dir,
+    Missing,
+    SymlinkOrNonDir,
+}
+
+fn check_optional_non_symlink_dir(path: &Path) -> OptionalDirCheck {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => OptionalDirCheck::Missing,
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => OptionalDirCheck::Dir,
+        _ => OptionalDirCheck::SymlinkOrNonDir,
+    }
+}
+
+fn validate_target_prds_dir_safe(st_dir: &Path) -> Result<(), String> {
+    validate_no_symlink_ancestors(st_dir, "target state directory")?;
+    match check_optional_non_symlink_dir(st_dir) {
+        OptionalDirCheck::SymlinkOrNonDir => {
+            return Err(format!(
+                "refusing symlink or non-directory target state path: {}",
+                st_dir.display()
+            ));
+        }
+        OptionalDirCheck::Missing => return Ok(()),
+        OptionalDirCheck::Dir => {}
+    }
+    let prds_dir = st_dir.join(MANAGED_PRDS_DIRNAME);
+    if matches!(
+        check_optional_non_symlink_dir(&prds_dir),
+        OptionalDirCheck::SymlinkOrNonDir
+    ) {
+        return Err(format!(
+            "refusing symlink or non-directory target managed prds directory: {}",
+            prds_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn find_home_state_dir_for_record(
+    home_dir: &Path,
     rec: &HomeRegistryRecord,
     mapped_root: &Path,
     canonical_repo: &Path,
+    repo_exists_on_disk: bool,
     reverse_host_roots: &[PathBuf],
     disk_workspaces: &BTreeMap<String, PathBuf>,
     matched_disk_keys: &mut BTreeSet<String>,
-) -> Option<PathBuf> {
-    // 1. Direct state_dir hint from serve-catalog.json (when existing on disk).
-    if let Some(ref hint) = rec.state_dir_hint
-        && fs::symlink_metadata(hint).is_ok()
-    {
-        for (dir_name, ws_dir) in disk_workspaces {
-            if let Some(st) = locate_state_dir_in_home_workspace(ws_dir)
-                && st == *hint
-            {
-                matched_disk_keys.insert(dir_name.clone());
+) -> HomeStateLookup {
+    // 1. Direct state_dir hint from serve-catalog.json: must be symlink-free AND strictly confined
+    //    within `home_dir` or `canonical_repo` (never probe arbitrary out-of-scope filesystem paths!).
+    if let Some(ref hint) = rec.state_dir_hint {
+        if let Err(msg) = validate_no_symlink_ancestors(hint, "catalog state_dir") {
+            return HomeStateLookup::Rejected("symlink_rejected", hint.clone(), msg);
+        }
+        match check_optional_non_symlink_dir(hint) {
+            OptionalDirCheck::SymlinkOrNonDir => {
+                return HomeStateLookup::Rejected(
+                    "symlink_rejected",
+                    hint.clone(),
+                    format!(
+                        "refusing symlinked or non-directory catalog `state_dir`: {}",
+                        hint.display()
+                    ),
+                );
+            }
+            OptionalDirCheck::Dir => {
+                let Ok(hint_canon) = fs::canonicalize(hint) else {
+                    return HomeStateLookup::Rejected(
+                        "out_of_scope_state_dir_hint",
+                        hint.clone(),
+                        format!(
+                            "refusing unverifiable catalog `state_dir`: {}",
+                            hint.display()
+                        ),
+                    );
+                };
+                let within_home = fs::canonicalize(home_dir)
+                    .ok()
+                    .is_some_and(|hc| hint_canon == hc || hint_canon.starts_with(&hc));
+                let within_repo = repo_exists_on_disk
+                    && fs::canonicalize(canonical_repo)
+                        .ok()
+                        .is_some_and(|rc| hint_canon == rc || hint_canon.starts_with(&rc));
+                if !within_home && !within_repo {
+                    return HomeStateLookup::Rejected(
+                        "out_of_scope_state_dir_hint",
+                        hint.clone(),
+                        format!(
+                            "refusing out-of-scope `serve-catalog.json` `state_dir` outside selected home/repo: {}",
+                            hint.display()
+                        ),
+                    );
+                }
+                for (dir_name, ws_dir) in disk_workspaces {
+                    if let LocatedHomeState::Found(st) = locate_state_dir_in_home_workspace(ws_dir)
+                        && fs::canonicalize(&st).ok().as_ref() == Some(&hint_canon)
+                    {
+                        matched_disk_keys.insert(dir_name.clone());
+                    }
+                }
+                return HomeStateLookup::Found(hint.clone());
+            }
+            OptionalDirCheck::Missing => {
+                // Non-existent hint still cannot silently target outside scope if caller expects fallback;
+                // fall through only when hint sits within the selected home or repo, otherwise reject.
+                let lex_within_home = hint.starts_with(home_dir);
+                let lex_within_repo = hint.starts_with(canonical_repo);
+                if !lex_within_home && !lex_within_repo {
+                    return HomeStateLookup::Rejected(
+                        "out_of_scope_state_dir_hint",
+                        hint.clone(),
+                        format!(
+                            "refusing out-of-scope `serve-catalog.json` `state_dir` outside selected home/repo: {}",
+                            hint.display()
+                        ),
+                    );
+                }
             }
         }
-        return Some(hint.clone());
     }
 
     // 2. Match against candidate keys (Python key and Rust key for raw, mapped, canonical,
@@ -3011,49 +3253,78 @@ fn find_home_state_dir_for_record(
     }
 
     for key in &candidate_keys {
-        if let Some(ws_dir) = disk_workspaces.get(key)
-            && let Some(st) = locate_state_dir_in_home_workspace(ws_dir)
-        {
-            matched_disk_keys.insert(key.clone());
-            return Some(st);
+        if let Some(ws_dir) = disk_workspaces.get(key) {
+            match locate_state_dir_in_home_workspace(ws_dir) {
+                LocatedHomeState::Found(st) => {
+                    matched_disk_keys.insert(key.clone());
+                    return HomeStateLookup::Found(st);
+                }
+                LocatedHomeState::SymlinkRejected(bad) => {
+                    matched_disk_keys.insert(key.clone());
+                    return HomeStateLookup::Rejected(
+                        "symlink_rejected",
+                        bad.clone(),
+                        format!(
+                            "refusing symlinked or non-directory workspace state path: {}",
+                            bad.display()
+                        ),
+                    );
+                }
+                LocatedHomeState::Missing => {}
+            }
         }
     }
 
     // 3. Match bare-name workspace directory ONLY when explicitly bound by `workspace-owner.json`.
     for (dir_name, ws_dir) in disk_workspaces {
-        if let Some(st) = locate_state_dir_in_home_workspace(ws_dir)
+        if let LocatedHomeState::Found(st) = locate_state_dir_in_home_workspace(ws_dir)
             && let OwnerMarkerOutcome::Valid(owner_root) = read_workspace_owner_marker(&st)
             && (owner_root == rec.repo_root_raw
                 || owner_root == mapped_root
                 || owner_root == canonical_repo)
         {
             matched_disk_keys.insert(dir_name.clone());
-            return Some(st);
+            return HomeStateLookup::Found(st);
         }
     }
 
     // 4. Fallback: project-local `.anvil` inside the mapped/canonical repo root.
     let local_legacy = canonical_repo.join(LEGACY_ANVIL_STATE_DIRNAME);
-    if fs::symlink_metadata(&local_legacy).is_ok() {
-        return Some(local_legacy);
+    match check_optional_non_symlink_dir(&local_legacy) {
+        OptionalDirCheck::Dir => return HomeStateLookup::Found(local_legacy),
+        OptionalDirCheck::SymlinkOrNonDir => {
+            return HomeStateLookup::Rejected(
+                "symlink_rejected",
+                local_legacy.clone(),
+                format!(
+                    "refusing symlinked or non-directory project state path: {}",
+                    local_legacy.display()
+                ),
+            );
+        }
+        OptionalDirCheck::Missing => {}
     }
 
-    None
+    HomeStateLookup::Missing
 }
 
-fn locate_state_dir_in_home_workspace(ws_dir: &Path) -> Option<PathBuf> {
+fn locate_state_dir_in_home_workspace(ws_dir: &Path) -> LocatedHomeState {
     let legacy = ws_dir.join(LEGACY_ANVIL_STATE_DIRNAME);
-    if fs::symlink_metadata(&legacy).is_ok() {
-        return Some(legacy);
+    match check_optional_non_symlink_dir(&legacy) {
+        OptionalDirCheck::Dir => return LocatedHomeState::Found(legacy),
+        OptionalDirCheck::SymlinkOrNonDir => return LocatedHomeState::SymlinkRejected(legacy),
+        OptionalDirCheck::Missing => {}
     }
     let rust = ws_dir.join(ANVIL_STATE_DIRNAME);
-    if fs::symlink_metadata(&rust).is_ok() {
-        return Some(rust);
+    match check_optional_non_symlink_dir(&rust) {
+        OptionalDirCheck::Dir => return LocatedHomeState::Found(rust),
+        OptionalDirCheck::SymlinkOrNonDir => return LocatedHomeState::SymlinkRejected(rust),
+        OptionalDirCheck::Missing => {}
     }
     if has_any_direct_state_file(ws_dir) {
-        return Some(ws_dir.to_path_buf());
+        return LocatedHomeState::Found(ws_dir.to_path_buf());
     }
-    None
+    LocatedHomeState::Missing
 }
 
 /// Exact Python `_workspace_key(root)` algorithm (`anvil/cli/_helpers.py`) for correlating
@@ -3126,47 +3397,93 @@ fn read_workspace_owner_marker(state_dir: &Path) -> OwnerMarkerOutcome {
     OwnerMarkerOutcome::Valid(root)
 }
 
-fn resolve_candidate_repo_identity(path: &Path) -> (PathBuf, Option<PathBuf>, bool) {
-    if !path.is_dir() {
-        return (path.to_path_buf(), None, false);
+enum CandidateRepoIdentity {
+    Resolved {
+        canonical_repo: PathBuf,
+        linked_worktree_alias: Option<PathBuf>,
+        exists_on_disk: bool,
+    },
+    SymlinkRejected(String),
+}
+
+fn resolve_candidate_repo_identity(path: &Path) -> CandidateRepoIdentity {
+    if let Err(msg) = validate_no_symlink_ancestors(path, "repository root") {
+        return CandidateRepoIdentity::SymlinkRejected(msg);
+    }
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return CandidateRepoIdentity::Resolved {
+                canonical_repo: path.to_path_buf(),
+                linked_worktree_alias: None,
+                exists_on_disk: false,
+            };
+        }
+        Err(err) => {
+            return CandidateRepoIdentity::SymlinkRejected(format!(
+                "unable to inspect repository root {}: {err}",
+                path.display()
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return CandidateRepoIdentity::SymlinkRejected(format!(
+                    "refusing symlinked or non-directory repository root: {}",
+                    path.display()
+                ));
+            }
+        }
     }
     let Ok(checkout_canon) = fs::canonicalize(path) else {
-        return (path.to_path_buf(), None, false);
+        return CandidateRepoIdentity::Resolved {
+            canonical_repo: path.to_path_buf(),
+            linked_worktree_alias: None,
+            exists_on_disk: false,
+        };
     };
     let Ok(repo_canon) = canonicalize_repo_root(&checkout_canon) else {
-        return (checkout_canon, None, true);
+        return CandidateRepoIdentity::Resolved {
+            canonical_repo: checkout_canon,
+            linked_worktree_alias: None,
+            exists_on_disk: true,
+        };
     };
     let linked_alias = (repo_canon != checkout_canon).then_some(checkout_canon);
-    (repo_canon, linked_alias, true)
+    CandidateRepoIdentity::Resolved {
+        canonical_repo: repo_canon,
+        linked_worktree_alias: linked_alias,
+        exists_on_disk: true,
+    }
 }
 
 fn list_managed_prds_readonly(state_dir: &Path) -> Vec<String> {
-    let prds_dir = state_dir.join(MANAGED_PRDS_DIRNAME);
-    let Ok(meta) = fs::symlink_metadata(&prds_dir) else {
-        return Vec::new();
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Vec::new();
+    let mut prds = BTreeSet::new();
+
+    // Legacy Python root `<state_dir>/prd.md` maps canonically to `PRD-default`.
+    if is_regular_non_symlink_file(&state_dir.join("prd.md")) {
+        prds.insert("PRD-default".to_owned());
     }
-    let Ok(entries) = fs::read_dir(&prds_dir) else {
-        return Vec::new();
-    };
-    let mut prds = Vec::new();
-    for entry in entries.flatten().take(MAX_PRDS_PER_PROJECT) {
-        let p = entry.path();
-        if let Ok(m) = fs::symlink_metadata(&p)
-            && !m.file_type().is_symlink()
-            && m.is_file()
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-        {
-            prds.push(stem.to_owned());
+
+    let prds_dir = state_dir.join(MANAGED_PRDS_DIRNAME);
+    if is_non_symlink_dir(&prds_dir)
+        && let Ok(entries) = fs::read_dir(&prds_dir)
+    {
+        for entry in entries.flatten().take(MAX_PRDS_PER_PROJECT) {
+            let p = entry.path();
+            if is_regular_non_symlink_file(&p)
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            {
+                let canonical = normalize_prd_input(stem)
+                    .map(|id| id.as_str().to_owned())
+                    .unwrap_or_else(|_| stem.to_owned());
+                prds.insert(canonical);
+            }
         }
     }
-    prds.sort();
-    prds
+
+    prds.into_iter().collect()
 }
 
 fn record_sensitive_entries_in_dir(collector: &mut PreviewCollector, dir: &Path) {
@@ -3216,9 +3533,12 @@ fn has_any_direct_state_file(dir: &Path) -> bool {
 }
 
 fn has_any_home_marker(dir: &Path) -> bool {
+    let web_dir = dir.join("web");
+    let has_safe_web_registry = is_non_symlink_dir(&web_dir)
+        && (fs::symlink_metadata(web_dir.join("workspaces.json")).is_ok()
+            || fs::symlink_metadata(web_dir.join("config.json")).is_ok());
     fs::symlink_metadata(dir.join("workspaces")).is_ok()
-        || fs::symlink_metadata(dir.join("web").join("workspaces.json")).is_ok()
-        || fs::symlink_metadata(dir.join("web").join("config.json")).is_ok()
+        || has_safe_web_registry
         || fs::symlink_metadata(dir.join("serve-catalog.json")).is_ok()
 }
 
