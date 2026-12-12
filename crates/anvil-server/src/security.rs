@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
+use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ use anvil_protocol::v2::{
     ScoreJobStateV2, ScoreJobStatusV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
 };
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -38,6 +39,13 @@ pub const MIN_API_KEY_LEN: usize = 16;
 /// Maximum permitted bearer API key length in visible ASCII bytes.
 pub const MAX_API_KEY_LEN: usize = 512;
 const MAX_API_KEY_FILE_BYTES: usize = 4096;
+/// HTTP request header populated by trusted Tailscale Serve ingress with the authenticated user login.
+pub const TAILSCALE_USER_LOGIN_HEADER: &str = "tailscale-user-login";
+/// Maximum permitted entries in the Tailscale Serve principal allowlist.
+pub const MAX_TAILSCALE_ALLOWED_USERS: usize = 64;
+/// Maximum permitted entries in the Tailscale Serve trusted proxy peer IP allowlist.
+pub const MAX_TRUSTED_PROXY_IPS: usize = 8;
+const MAX_TAILSCALE_PRINCIPAL_LEN: usize = 256;
 
 const MAX_HOST_LOGS: usize = 256;
 const MAX_SCORE_JOBS_PER_REPO: usize = 128;
@@ -109,11 +117,175 @@ impl WebAuthMode {
     }
 
     /// Whether runtime request verification for this mode is implemented in the current build.
-    ///
-    /// `ApiKey` is enforced in `T009`; `Tailscale` fails closed until `T010` lands trusted ingress verification.
     #[must_use]
     pub const fn is_implemented(self) -> bool {
-        matches!(self, Self::None | Self::ApiKey)
+        matches!(self, Self::None | Self::ApiKey | Self::Tailscale)
+    }
+}
+
+/// Validate and normalize an explicit Tailscale Serve user login principal (for example `alice@example.test`).
+///
+/// Rejects empty values, wildcards (`*`), whitespace/control/BiDi characters, commas, and
+/// non-user tagged-device identifiers (`tagged-devices`, `tag:*`).
+pub fn validate_tailscale_user_principal(raw: &str) -> Result<String, ServerError> {
+    if raw.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+        return Err(ServerError::InvalidConfig(
+            "tailscale allowed user contains disallowed control characters".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_TAILSCALE_PRINCIPAL_LEN
+        || trimmed.contains('*')
+        || trimmed.contains(',')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(ServerError::InvalidConfig(format!(
+            "invalid tailscale allowed user principal {:?}: wildcards, commas, and whitespace are forbidden",
+            anvil_core::redact_text(trimmed)
+        )));
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if normalized == "tagged-devices" || normalized.starts_with("tag:") {
+        return Err(ServerError::InvalidConfig(format!(
+            "tailscale allowed user principal {:?} is a tagged-device identity; use --auth-mode api-key explicitly for tagged clients",
+            anvil_core::redact_text(trimmed)
+        )));
+    }
+    if !normalized.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(ServerError::InvalidConfig(
+            "tailscale allowed user principal must contain only visible ASCII characters"
+                .to_owned(),
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Parse and validate a concrete trusted Tailscale Serve proxy peer IP address (never `0.0.0.0` or `::`).
+pub fn parse_trusted_proxy_ip(raw: &str) -> Result<IpAddr, ServerError> {
+    if raw.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+        return Err(ServerError::InvalidConfig(
+            "trusted_proxy_ip contains disallowed control characters".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    let parsed: IpAddr = trimmed.parse().map_err(|_| {
+        ServerError::InvalidConfig(format!(
+            "trusted_proxy_ip {:?} must be a concrete IP address literal (wildcards and CIDRs are forbidden)",
+            anvil_core::redact_text(trimmed)
+        ))
+    })?;
+    let canonical = parsed.to_canonical();
+    if canonical.is_unspecified() {
+        return Err(ServerError::InvalidConfig(
+            "trusted_proxy_ip cannot be an unspecified wildcard address (0.0.0.0 or ::)".to_owned(),
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Validated Tailscale Serve trusted-ingress authentication configuration (`T010`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailscaleAuthConfig {
+    /// Canonical lowercase allowlisted Tailscale user logins (`1..=64`).
+    allowed_users: Vec<String>,
+    /// Canonical concrete TCP peer IP addresses trusted to assert `Tailscale-User-Login` (`1..=8`).
+    trusted_proxy_ips: Vec<IpAddr>,
+}
+
+impl TailscaleAuthConfig {
+    /// Construct and validate a [`TailscaleAuthConfig`] from raw user principals and trusted proxy IP strings.
+    pub fn new(raw_users: &[String], raw_proxy_ips: &[String]) -> Result<Self, ServerError> {
+        let mut allowed_users = Vec::with_capacity(raw_users.len());
+        for raw in raw_users {
+            let principal = validate_tailscale_user_principal(raw)?;
+            if !allowed_users.contains(&principal) {
+                allowed_users.push(principal);
+            }
+        }
+        let mut trusted_proxy_ips = Vec::with_capacity(raw_proxy_ips.len());
+        for raw in raw_proxy_ips {
+            let ip = parse_trusted_proxy_ip(raw)?;
+            if !trusted_proxy_ips.contains(&ip) {
+                trusted_proxy_ips.push(ip);
+            }
+        }
+        let cfg = Self {
+            allowed_users,
+            trusted_proxy_ips,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Re-verify non-empty and bounded allowlist/proxy invariants.
+    pub fn validate(&self) -> Result<(), ServerError> {
+        if self.allowed_users.is_empty() {
+            return Err(ServerError::InvalidConfig(
+                "tailscale authentication requires at least one explicit --tailscale-allowed-user principal"
+                    .to_owned(),
+            ));
+        }
+        if self.allowed_users.len() > MAX_TAILSCALE_ALLOWED_USERS {
+            return Err(ServerError::InvalidConfig(format!(
+                "tailscale allowed users cannot exceed {MAX_TAILSCALE_ALLOWED_USERS} entries"
+            )));
+        }
+        for user in &self.allowed_users {
+            let _ = validate_tailscale_user_principal(user)?;
+        }
+        if self.trusted_proxy_ips.is_empty() {
+            return Err(ServerError::InvalidConfig(
+                "tailscale authentication requires at least one explicit --trusted-proxy-ip address"
+                    .to_owned(),
+            ));
+        }
+        if self.trusted_proxy_ips.len() > MAX_TRUSTED_PROXY_IPS {
+            return Err(ServerError::InvalidConfig(format!(
+                "trusted_proxy_ips cannot exceed {MAX_TRUSTED_PROXY_IPS} entries"
+            )));
+        }
+        for ip in &self.trusted_proxy_ips {
+            if ip.to_canonical().is_unspecified() {
+                return Err(ServerError::InvalidConfig(
+                    "trusted_proxy_ip cannot be an unspecified wildcard address".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Return whether a TCP peer IP address is explicitly listed as trusted Tailscale Serve ingress.
+    #[must_use]
+    pub fn is_trusted_proxy_ip(&self, peer_ip: IpAddr) -> bool {
+        let canonical = peer_ip.to_canonical();
+        self.trusted_proxy_ips.contains(&canonical)
+    }
+
+    /// Constant-time check against the explicit lowercase principal allowlist.
+    #[must_use]
+    pub fn is_allowed_user(&self, normalized_login: &str) -> bool {
+        let mut matched = false;
+        let provided_digest = sha256_hex(normalized_login.as_bytes());
+        for allowed in &self.allowed_users {
+            let allowed_digest = sha256_hex(allowed.as_bytes());
+            if constant_time_eq(provided_digest.as_bytes(), allowed_digest.as_bytes()) {
+                matched = true;
+            }
+        }
+        matched
+    }
+
+    /// Return the configured canonical allowlisted user principals.
+    #[must_use]
+    pub fn allowed_users(&self) -> &[String] {
+        &self.allowed_users
+    }
+
+    /// Return the configured canonical trusted proxy peer IP addresses.
+    #[must_use]
+    pub fn trusted_proxy_ips(&self) -> &[IpAddr] {
+        &self.trusted_proxy_ips
     }
 }
 
@@ -378,7 +550,7 @@ fn validate_authority_host_port(authority: &str) -> Result<(&str, Option<u16>), 
     Ok((host, port))
 }
 
-/// Runtime origin, Host, bearer-auth, and CSRF enforcement state shared across middleware and handlers.
+/// Runtime origin, Host, bearer/Tailscale auth, and CSRF enforcement state shared across middleware and handlers.
 #[derive(Debug)]
 pub struct SecurityPolicy {
     bound_port: Arc<AtomicU16>,
@@ -387,6 +559,7 @@ pub struct SecurityPolicy {
     allow_writes: bool,
     csrf_token: Option<String>,
     api_key_sha256: Option<[u8; 64]>,
+    tailscale_auth: Option<TailscaleAuthConfig>,
 }
 
 impl SecurityPolicy {
@@ -396,7 +569,14 @@ impl SecurityPolicy {
         raw_https_origins: &[String],
         allow_writes: bool,
     ) -> Result<Self, ServerError> {
-        Self::with_options(initial_port, None, raw_https_origins, allow_writes, None)
+        Self::with_auth(
+            initial_port,
+            None,
+            raw_https_origins,
+            allow_writes,
+            None,
+            None,
+        )
     }
 
     /// Construct and validate a [`SecurityPolicy`] with an optional explicit container
@@ -407,11 +587,12 @@ impl SecurityPolicy {
         raw_https_origins: &[String],
         allow_writes: bool,
     ) -> Result<Self, ServerError> {
-        Self::with_options(
+        Self::with_auth(
             initial_port,
             public_port,
             raw_https_origins,
             allow_writes,
+            None,
             None,
         )
     }
@@ -427,14 +608,48 @@ impl SecurityPolicy {
         allow_writes: bool,
         api_key: Option<&ApiKeySecret>,
     ) -> Result<Self, ServerError> {
+        Self::with_auth(
+            initial_port,
+            public_port,
+            raw_https_origins,
+            allow_writes,
+            api_key,
+            None,
+        )
+    }
+
+    /// Construct and validate a [`SecurityPolicy`] with optional `public_port`, bearer API key,
+    /// or trusted Tailscale Serve identity configuration (mutually exclusive).
+    pub fn with_auth(
+        initial_port: u16,
+        public_port: Option<u16>,
+        raw_https_origins: &[String],
+        allow_writes: bool,
+        api_key: Option<&ApiKeySecret>,
+        tailscale_auth: Option<TailscaleAuthConfig>,
+    ) -> Result<Self, ServerError> {
         if public_port == Some(0) {
             return Err(ServerError::InvalidConfig(
                 "public_port must be between 1 and 65535".to_owned(),
             ));
         }
+        if api_key.is_some() && tailscale_auth.is_some() {
+            return Err(ServerError::InvalidConfig(
+                "api_key and tailscale_auth cannot be enabled simultaneously".to_owned(),
+            ));
+        }
         let mut parsed_origins = Vec::with_capacity(raw_https_origins.len());
         for raw in raw_https_origins {
             parsed_origins.push(validate_https_origin(raw)?);
+        }
+        if let Some(ref ts) = tailscale_auth {
+            ts.validate()?;
+            if parsed_origins.is_empty() {
+                return Err(ServerError::InvalidConfig(
+                    "tailscale authentication requires at least one explicit --allowed-origin https://<host>[:port]"
+                        .to_owned(),
+                ));
+            }
         }
         let csrf_token = if allow_writes {
             Some(generate_hex_token(32)?)
@@ -449,6 +664,7 @@ impl SecurityPolicy {
             allow_writes,
             csrf_token,
             api_key_sha256,
+            tailscale_auth,
         })
     }
 
@@ -456,6 +672,12 @@ impl SecurityPolicy {
     #[must_use]
     pub const fn requires_api_key(&self) -> bool {
         self.api_key_sha256.is_some()
+    }
+
+    /// Return whether trusted Tailscale Serve identity authentication is active.
+    #[must_use]
+    pub const fn requires_tailscale_auth(&self) -> bool {
+        self.tailscale_auth.is_some()
     }
 
     /// Update the live bound port after `TcpListener::bind(...)`.
@@ -560,19 +782,31 @@ impl SecurityPolicy {
         self.check_request_for_uri(method, path, None, headers)
     }
 
-    /// Enforce Host, Origin, Sec-Fetch-Site, bearer-auth (with query-token refusal and strict
-    /// public-route allowlist), write-enablement, and path-aware CSRF checks.
-    ///
-    /// For local `/api/v2/*` mutations, `X-Anvil-CSRF` must match this server's session token in
-    /// constant time. For gateway-proxied `/hosts/*` mutations, this server still enforces exact
-    /// local `Host`, `Origin`, `Sec-Fetch-Site`, bearer auth, and `allow_writes`, plus a single
-    /// visible-ASCII `X-Anvil-CSRF` header that is forwarded to the target remote host.
+    /// Enforce Host, Origin, Sec-Fetch-Site, auth, write-enablement, and path-aware CSRF checks.
     pub fn check_request_for_uri(
         &self,
         method: &Method,
         path: &str,
         query: Option<&str>,
         headers: &HeaderMap,
+    ) -> Result<(), ApiError> {
+        self.check_request_for_uri_with_peer(method, path, query, headers, None)
+    }
+
+    /// Enforce Host, Origin, Sec-Fetch-Site, peer-verified auth (`ApiKey` or `Tailscale` Serve
+    /// trusted ingress), write-enablement, and path-aware CSRF checks.
+    ///
+    /// For local `/api/v2/*` mutations, `X-Anvil-CSRF` must match this server's session token in
+    /// constant time. For gateway-proxied `/hosts/*` mutations, this server still enforces exact
+    /// local `Host`, `Origin`, `Sec-Fetch-Site`, auth, and `allow_writes`, plus a single
+    /// visible-ASCII `X-Anvil-CSRF` header that is forwarded to the target remote host.
+    pub fn check_request_for_uri_with_peer(
+        &self,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+        peer_addr: Option<SocketAddr>,
     ) -> Result<(), ApiError> {
         // 1. Single valid Host header.
         let hosts: Vec<_> = headers.get_all(header::HOST).iter().collect();
@@ -634,11 +868,17 @@ impl SecurityPolicy {
         };
 
         let is_safe_method = *method == Method::GET || *method == Method::HEAD;
+        let is_api_or_proxy = path == "/api"
+            || path.starts_with("/api/")
+            || path == "/hosts"
+            || path.starts_with("/hosts/");
+        let is_public_health = is_safe_method && path == "/api/v2/healthz";
+        let is_public_static = is_safe_method && !is_api_or_proxy;
 
-        // 4. Bearer API-key authentication when enabled (`T009`):
-        //    Only static Web UI bootstrap (`GET`/`HEAD` outside `/api*` and `/hosts*`) and minimal
-        //    health (`GET`/`HEAD /api/v2/healthz`) remain public. Tokens in URL query strings are
-        //    always rejected fail-closed.
+        // 4a. Bearer API-key authentication when enabled (`T009`):
+        //     Only static Web UI bootstrap (`GET`/`HEAD` outside `/api*` and `/hosts*`) and minimal
+        //     health (`GET`/`HEAD /api/v2/healthz`) remain public. Tokens in URL query strings are
+        //     always rejected fail-closed.
         if let Some(expected_digest) = self.api_key_sha256.as_ref() {
             if query.is_some_and(query_contains_forbidden_auth_param) {
                 return Err(ApiError::new(
@@ -647,14 +887,50 @@ impl SecurityPolicy {
                     "API credentials must be provided via Authorization: Bearer header, never in URL query parameters.",
                 ));
             }
-            let is_api_or_proxy = path == "/api"
-                || path.starts_with("/api/")
-                || path == "/hosts"
-                || path.starts_with("/hosts/");
-            let is_public_health = is_safe_method && path == "/api/v2/healthz";
-            let is_public_static = is_safe_method && !is_api_or_proxy;
             if !(is_public_health || is_public_static) {
                 verify_bearer_authorization(headers, expected_digest)?;
+            }
+        }
+
+        // 4b. Trusted Tailscale Serve identity ingress when enabled (`T010`):
+        //     Excludes direct untrusted backend ingress (both untrusted peer IP and direct
+        //     loopback Host bypass) and requires a single allowlisted `Tailscale-User-Login`
+        //     principal for all API/SSE/proxy routes. Only `GET`/`HEAD /api/v2/healthz` remains
+        //     reachable locally without Serve identity headers.
+        if let Some(ts_cfg) = self.tailscale_auth.as_ref() {
+            if query.is_some_and(query_contains_forbidden_auth_param) {
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Credentials must never be passed in URL query parameters.",
+                ));
+            }
+            if !is_public_health {
+                let Some(peer) = peer_addr else {
+                    return Err(ApiError::forbidden(
+                        "untrusted_ingress",
+                        "Tailscale Serve authentication requires verified trusted proxy peer ingress.",
+                    ));
+                };
+                if !ts_cfg.is_trusted_proxy_ip(peer.ip()) {
+                    return Err(ApiError::forbidden(
+                        "untrusted_ingress",
+                        "Direct untrusted backend ingress is forbidden in Tailscale Serve mode.",
+                    ));
+                }
+                let is_configured_https_host = self
+                    .allowed_https_origins
+                    .iter()
+                    .any(|(_, allowed_auth)| allowed_auth == host);
+                if !is_configured_https_host {
+                    return Err(ApiError::forbidden(
+                        "untrusted_ingress",
+                        "Tailscale Serve requests must arrive through a configured HTTPS Serve host.",
+                    ));
+                }
+                if !is_public_static {
+                    verify_tailscale_serve_identity(headers, ts_cfg)?;
+                }
             }
         }
 
@@ -767,6 +1043,67 @@ fn verify_bearer_authorization(
     Ok(())
 }
 
+fn verify_tailscale_serve_identity(
+    headers: &HeaderMap,
+    ts_cfg: &TailscaleAuthConfig,
+) -> Result<(), ApiError> {
+    let login_headers: Vec<_> = headers
+        .get_all(TAILSCALE_USER_LOGIN_HEADER)
+        .iter()
+        .collect();
+    if login_headers.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Missing Tailscale Serve user identity (tagged clients must use explicitly configured API-key mode).",
+        ));
+    }
+    if login_headers.len() > 1 {
+        return Err(ApiError::forbidden(
+            "invalid_identity",
+            "Duplicate Tailscale-User-Login headers are forbidden.",
+        ));
+    }
+    let raw_login = login_headers[0].to_str().map_err(|_| {
+        ApiError::forbidden("invalid_identity", "Malformed Tailscale-User-Login header.")
+    })?;
+    let trimmed = raw_login.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Empty Tailscale Serve user identity (tagged clients must use explicitly configured API-key mode).",
+        ));
+    }
+    if trimmed.len() > MAX_TAILSCALE_PRINCIPAL_LEN
+        || trimmed.contains(',')
+        || trimmed.contains('*')
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_bidi_control(c))
+        || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(ApiError::forbidden(
+            "invalid_identity",
+            "Tailscale-User-Login header contains invalid characters.",
+        ));
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if normalized == "tagged-devices" || normalized.starts_with("tag:") {
+        return Err(ApiError::forbidden(
+            "forbidden_identity",
+            "Tagged-device traffic has no user identity; configure API-key mode explicitly for tagged clients.",
+        ));
+    }
+    if !ts_cfg.is_allowed_user(&normalized) {
+        return Err(ApiError::forbidden(
+            "forbidden_identity",
+            "Authenticated Tailscale principal is not in the explicit allowlist.",
+        ));
+    }
+    Ok(())
+}
+
 /// Axum middleware enforcing [`SecurityPolicy`] pre-dispatch and stamping security headers.
 pub async fn security_middleware(
     State(policy): State<Arc<SecurityPolicy>>,
@@ -775,10 +1112,19 @@ pub async fn security_middleware(
 ) -> Response {
     let path = req.uri().path().to_owned();
     let query = req.uri().query().map(ToOwned::to_owned);
-    if let Err(api_err) =
-        policy.check_request_for_uri(req.method(), &path, query.as_deref(), req.headers())
-    {
-        let needs_www_auth = api_err.status == StatusCode::UNAUTHORIZED;
+    let peer_addr = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    if let Err(api_err) = policy.check_request_for_uri_with_peer(
+        req.method(),
+        &path,
+        query.as_deref(),
+        req.headers(),
+        peer_addr,
+    ) {
+        let needs_www_auth =
+            api_err.status == StatusCode::UNAUTHORIZED && policy.requires_api_key();
         let mut resp = api_err.into_response();
         if needs_www_auth {
             resp.headers_mut().insert(

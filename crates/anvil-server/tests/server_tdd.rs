@@ -4510,3 +4510,498 @@ async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_z
     let _ = shutdown_tx.send(());
     let _ = srv_handle.await;
 }
+
+#[tokio::test]
+async fn server_tdd_v04_t010_tailscale_serve_trusted_ingress_allowlist_tagged_clients_and_key_path()
+{
+    use anvil_server::{
+        ApiKeySecret, ServerError, TAILSCALE_USER_LOGIN_HEADER, TailscaleAuthConfig, WebAuthMode,
+        parse_bind_addr,
+    };
+    use axum::extract::ConnectInfo;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let browse_root = tmp.path().join("workspaces");
+    std::fs::create_dir_all(&browse_root).expect("mkdir workspaces");
+    let settings_path_ts = tmp.path().join("web-settings-ts.yaml");
+    let settings_path_key = tmp.path().join("web-settings-key.yaml");
+
+    // 1. Fail-closed config validation: empty/wildcard/tag allowlists, unspecified proxy IPs,
+    //    missing HTTPS origin, and mixed auth configs must all fail closed before bind.
+    assert!(TailscaleAuthConfig::new(&[], &["127.0.0.1".to_owned()]).is_err());
+    assert!(TailscaleAuthConfig::new(&["*".to_owned()], &["127.0.0.1".to_owned()]).is_err());
+    assert!(TailscaleAuthConfig::new(&["tag:ci".to_owned()], &["127.0.0.1".to_owned()]).is_err());
+    assert!(
+        TailscaleAuthConfig::new(&["tagged-devices".to_owned()], &["127.0.0.1".to_owned()])
+            .is_err()
+    );
+    assert!(TailscaleAuthConfig::new(&["alice@example.test".to_owned()], &[]).is_err());
+    assert!(
+        TailscaleAuthConfig::new(&["alice@example.test".to_owned()], &["0.0.0.0".to_owned()])
+            .is_err()
+    );
+    assert!(
+        TailscaleAuthConfig::new(&["alice@example.test".to_owned()], &["::".to_owned()]).is_err()
+    );
+    assert!(
+        TailscaleAuthConfig::new(
+            &["alice@example.test".to_owned()],
+            &["127.0.0.1/32".to_owned()],
+        )
+        .is_err()
+    );
+
+    let ts_cfg = TailscaleAuthConfig::new(
+        &["Alice@Example.Test".to_owned()],
+        &["127.0.0.1".to_owned()],
+    )
+    .expect("valid tailscale config");
+
+    // Missing allowed_https_origins fails closed in Tailscale mode.
+    let mut missing_origin_cfg = ServerConfig::loopback(settings_path_ts.clone());
+    missing_origin_cfg.bind_addr = parse_bind_addr("0.0.0.0", 0, true).expect("bind");
+    missing_origin_cfg.allow_non_loopback = true;
+    missing_origin_cfg.browse_root = Some(browse_root.clone());
+    missing_origin_cfg.allow_writes = true;
+    missing_origin_cfg.actor = Some(ActorId::new("ts-op").expect("actor"));
+    missing_origin_cfg.auth_mode = WebAuthMode::Tailscale;
+    missing_origin_cfg.tailscale_auth = Some(ts_cfg.clone());
+    assert!(matches!(
+        missing_origin_cfg.validate(),
+        Err(ServerError::InvalidConfig(_))
+    ));
+
+    // 2. AC1: Valid writable Tailscale Serve server (`127.0.0.1` trusted ingress, explicit origin & allowlist).
+    let mut valid_ts = missing_origin_cfg;
+    valid_ts.allowed_https_origins = vec!["https://anvil.example.ts.net".to_owned()];
+    valid_ts.enable_fs_watcher = false;
+
+    let server = AnvilServer::new(valid_ts).expect("tailscale server");
+    let bound = server.bind().await.expect("bind 0.0.0.0:0");
+    let bound_port = bound.local_addr().port();
+    let csrf = bound.csrf_token().expect("csrf").to_owned();
+    let router = bound.router();
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        let _ = bound
+            .serve_with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let trusted_peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 54321));
+    let mapped_v6_trusted_peer =
+        SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 54322);
+    let untrusted_peer = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 50), 54323));
+    let untrusted_v6_peer = SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9)),
+        54324,
+    );
+
+    let make_req = |method: Method,
+                    uri: &str,
+                    host: &str,
+                    origin: Option<&str>,
+                    login: Option<&str>,
+                    peer: Option<SocketAddr>,
+                    csrf_hdr: Option<&str>,
+                    body_str: Option<&str>| {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, host);
+        if let Some(o) = origin {
+            b = b.header(header::ORIGIN, o);
+        }
+        if let Some(l) = login {
+            b = b.header(TAILSCALE_USER_LOGIN_HEADER, l);
+        }
+        if let Some(c) = csrf_hdr {
+            b = b.header("X-Anvil-CSRF", c);
+        }
+        if body_str.is_some() {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+        }
+        let mut req = b
+            .body(body_str.map_or_else(Body::empty, |s| Body::from(s.to_owned())))
+            .expect("req");
+        if let Some(p) = peer {
+            req.extensions_mut().insert(ConnectInfo(p));
+        }
+        req
+    };
+
+    // Allowed identity via trusted ingress (both IPv4 and IPv4-mapped IPv6) succeeds on reads.
+    for peer in [trusted_peer, mapped_v6_trusted_peer] {
+        for uri in ["/api/v2/catalog", "/api/v2/host", "/api/v2/settings"] {
+            let resp = router
+                .clone()
+                .oneshot(make_req(
+                    Method::GET,
+                    uri,
+                    "anvil.example.ts.net",
+                    None,
+                    Some("alice@example.test"),
+                    Some(peer),
+                    None,
+                    None,
+                ))
+                .await
+                .expect("allowed read");
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "{uri} via {peer} must return 200"
+            );
+        }
+    }
+
+    // Absent identity, empty identity, denied identity, tagged-device identity, untrusted peer IP,
+    // missing ConnectInfo, and direct loopback Host bypass ALL return 401/403 with zero mutations.
+    let direct_host = format!("127.0.0.1:{bound_port}");
+    type RejectedReadCase<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        Option<SocketAddr>,
+        StatusCode,
+    );
+    let rejected_reads: Vec<RejectedReadCase<'_>> = vec![
+        (
+            "absent identity (tagged device)",
+            "anvil.example.ts.net",
+            None,
+            Some(trusted_peer),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "empty identity",
+            "anvil.example.ts.net",
+            Some("   "),
+            Some(trusted_peer),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "tagged-devices sentinel",
+            "anvil.example.ts.net",
+            Some("tagged-devices"),
+            Some(trusted_peer),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "tag:ci identity",
+            "anvil.example.ts.net",
+            Some("tag:ci"),
+            Some(trusted_peer),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "denied user not in allowlist",
+            "anvil.example.ts.net",
+            Some("bob@example.test"),
+            Some(trusted_peer),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "direct untrusted IPv4 peer with forged header",
+            "anvil.example.ts.net",
+            Some("alice@example.test"),
+            Some(untrusted_peer),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "direct untrusted IPv6 peer with forged header",
+            "anvil.example.ts.net",
+            Some("alice@example.test"),
+            Some(untrusted_v6_peer),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "missing ConnectInfo transport metadata",
+            "anvil.example.ts.net",
+            Some("alice@example.test"),
+            None,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "direct loopback Host bypass with forged header",
+            direct_host.as_str(),
+            Some("alice@example.test"),
+            Some(trusted_peer),
+            StatusCode::FORBIDDEN,
+        ),
+    ];
+    for (label, host, login, peer, expected_status) in rejected_reads {
+        let resp = router
+            .clone()
+            .oneshot(make_req(
+                Method::GET,
+                "/api/v2/catalog",
+                host,
+                None,
+                login,
+                peer,
+                None,
+                None,
+            ))
+            .await
+            .expect("rejected read");
+        assert_eq!(
+            resp.status(),
+            expected_status,
+            "case {label:?} must return {expected_status}, got {}",
+            resp.status()
+        );
+    }
+
+    // Duplicate `Tailscale-User-Login` headers fail closed with 403.
+    let mut dup_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v2/catalog")
+        .header(header::HOST, "anvil.example.ts.net")
+        .header(TAILSCALE_USER_LOGIN_HEADER, "alice@example.test")
+        .header(TAILSCALE_USER_LOGIN_HEADER, "bob@example.test")
+        .body(Body::empty())
+        .expect("dup req");
+    dup_req.extensions_mut().insert(ConnectInfo(trusted_peer));
+    assert_eq!(
+        router.clone().oneshot(dup_req).await.expect("dup").status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Denied / untrusted / absent writes produce ZERO mutations on disk.
+    let preview_body = r#"{"default_actor":"ts-authed-op","auto_expand":false}"#;
+    for (login, peer, expected) in [
+        (None, Some(trusted_peer), StatusCode::UNAUTHORIZED),
+        (
+            Some("bob@example.test"),
+            Some(trusted_peer),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Some("alice@example.test"),
+            Some(untrusted_peer),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Some("tagged-devices"),
+            Some(trusted_peer),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(make_req(
+                Method::POST,
+                "/api/v2/settings/preview",
+                "anvil.example.ts.net",
+                Some("https://anvil.example.ts.net"),
+                login,
+                peer,
+                Some(&csrf),
+                Some(preview_body),
+            ))
+            .await
+            .expect("rejected write");
+        assert_eq!(resp.status(), expected);
+        assert!(!settings_path_ts.exists());
+    }
+
+    // Allowed identity write with valid Origin + CSRF succeeds (`200`) and persists settings.
+    let prev_resp = router
+        .clone()
+        .oneshot(make_req(
+            Method::POST,
+            "/api/v2/settings/preview",
+            "anvil.example.ts.net",
+            Some("https://anvil.example.ts.net"),
+            Some("alice@example.test"),
+            Some(trusted_peer),
+            Some(&csrf),
+            Some(preview_body),
+        ))
+        .await
+        .expect("ts preview");
+    assert_eq!(prev_resp.status(), StatusCode::OK);
+    let prev_bytes = axum::body::to_bytes(prev_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("prev bytes");
+    let prev_j: serde_json::Value = serde_json::from_slice(&prev_bytes).expect("prev json");
+    let preview_id = prev_j["preview_id"].as_str().expect("preview_id");
+    let conf_body = serde_json::json!({
+        "preview_id": preview_id,
+        "confirmed": true
+    })
+    .to_string();
+    let conf_resp = router
+        .clone()
+        .oneshot(make_req(
+            Method::POST,
+            "/api/v2/settings/confirm",
+            "anvil.example.ts.net",
+            Some("https://anvil.example.ts.net"),
+            Some("alice@example.test"),
+            Some(trusted_peer),
+            Some(&csrf),
+            Some(&conf_body),
+        ))
+        .await
+        .expect("ts confirm");
+    assert_eq!(conf_resp.status(), StatusCode::OK);
+    assert!(settings_path_ts.is_file());
+
+    // Live TCP SSE (`into_make_service_with_connect_info` populates `127.0.0.1` peer automatically):
+    // Absent identity -> 401; denied -> 403; allowed -> 200 + `event: hello`.
+    let tcp_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, bound_port));
+    for (login_hdr, expected_prefix) in [
+        (None, "HTTP/1.1 401"),
+        (Some("bob@example.test"), "HTTP/1.1 403"),
+        (Some("tagged-devices"), "HTTP/1.1 403"),
+    ] {
+        let mut s = tokio::net::TcpStream::connect(tcp_addr)
+            .await
+            .expect("connect");
+        let mut raw = "GET /api/v2/events HTTP/1.1\r\nHost: anvil.example.ts.net\r\n".to_owned();
+        if let Some(l) = login_hdr {
+            raw.push_str(&format!("Tailscale-User-Login: {l}\r\n"));
+        }
+        raw.push_str("Accept: text/event-stream\r\nConnection: close\r\n\r\n");
+        tokio::io::AsyncWriteExt::write_all(&mut s, raw.as_bytes())
+            .await
+            .expect("write");
+        let mut buf = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf)
+            .await
+            .expect("read");
+        let head = String::from_utf8_lossy(&buf);
+        assert!(
+            head.starts_with(expected_prefix),
+            "SSE login={login_hdr:?} expected {expected_prefix}, got: {head:?}"
+        );
+    }
+
+    let mut authed_sse = tokio::net::TcpStream::connect(tcp_addr)
+        .await
+        .expect("connect authed sse");
+    let sse_req = "GET /api/v2/events HTTP/1.1\r\nHost: anvil.example.ts.net\r\nTailscale-User-Login: alice@example.test\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n";
+    tokio::io::AsyncWriteExt::write_all(&mut authed_sse, sse_req.as_bytes())
+        .await
+        .expect("write sse");
+    let mut reader = tokio::io::BufReader::new(authed_sse);
+    let mut status_line = String::new();
+    tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut status_line)
+        .await
+        .expect("status");
+    assert!(
+        status_line.contains("200"),
+        "SSE allowed identity must 200: {status_line:?}"
+    );
+    loop {
+        let mut line = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+            .await
+            .expect("hdr");
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+    }
+    let mut ev_name = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout_at(
+            deadline,
+            tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line),
+        )
+        .await
+        .expect("sse timeout")
+        .expect("sse line");
+        assert!(n > 0);
+        if let Some(ev) = line.strip_prefix("event:") {
+            ev_name = ev.trim().to_owned();
+        } else if (line == "\r\n" || line == "\n") && !ev_name.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(ev_name, "hello");
+    drop(reader);
+    let _ = shutdown_tx.send(());
+    let _ = srv_handle.await;
+
+    // 3. AC2: Tagged-device traffic (no user identity) on explicitly configured `api-key` mode
+    //    returns 401 without/wrong key (even if forged Tailscale header is present — zero silent
+    //    downgrade!) and 200 ONLY with a valid bearer key.
+    let tagged_key = "anvil-t010-tagged-client-key-0123456789abcdef";
+    let mut key_cfg = ServerConfig::loopback(settings_path_key);
+    key_cfg.bind_addr = parse_bind_addr("0.0.0.0", 0, true).expect("bind");
+    key_cfg.allow_non_loopback = true;
+    key_cfg.browse_root = Some(browse_root);
+    key_cfg.allowed_https_origins = vec!["https://anvil.example.ts.net".to_owned()];
+    key_cfg.allow_writes = true;
+    key_cfg.actor = Some(ActorId::new("tagged-op").expect("actor"));
+    key_cfg.auth_mode = WebAuthMode::ApiKey;
+    key_cfg.api_key = Some(ApiKeySecret::new(tagged_key).expect("key"));
+    key_cfg.enable_fs_watcher = false;
+    let key_server = AnvilServer::new(key_cfg).expect("key server");
+    let key_router = key_server.router();
+
+    // Missing key (even with forged Tailscale-User-Login) -> 401.
+    let forged_ts_on_key = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v2/catalog")
+        .header(header::HOST, "anvil.example.ts.net")
+        .header(TAILSCALE_USER_LOGIN_HEADER, "alice@example.test")
+        .body(Body::empty())
+        .expect("req");
+    assert_eq!(
+        key_router
+            .clone()
+            .oneshot(forged_ts_on_key)
+            .await
+            .expect("resp")
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Wrong key -> 401.
+    let wrong_key_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v2/catalog")
+        .header(header::HOST, "anvil.example.ts.net")
+        .header(
+            header::AUTHORIZATION,
+            "Bearer wrong-tagged-key-000000000000",
+        )
+        .body(Body::empty())
+        .expect("req");
+    assert_eq!(
+        key_router
+            .clone()
+            .oneshot(wrong_key_req)
+            .await
+            .expect("resp")
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Valid key without user identity (tagged client) -> 200.
+    let valid_key_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v2/catalog")
+        .header(header::HOST, "anvil.example.ts.net")
+        .header(header::AUTHORIZATION, format!("Bearer {tagged_key}"))
+        .body(Body::empty())
+        .expect("req");
+    assert_eq!(
+        key_router
+            .clone()
+            .oneshot(valid_key_req)
+            .await
+            .expect("resp")
+            .status(),
+        StatusCode::OK
+    );
+}
