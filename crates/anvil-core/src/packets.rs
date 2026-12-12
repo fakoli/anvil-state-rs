@@ -623,7 +623,7 @@ pub fn render_work_packet_with_prd(
             }
             let mandatory = block.required || section.kind == RichSectionKind::Architecture;
             let mut fragment = block.markdown.clone();
-            let mut has_external_reference = false;
+            let mut local_references = 0;
             // A reference-style link can be defined outside the selected block.
             // Carry its destination without pulling unrelated sections into scope.
             let mut carried = BTreeSet::new();
@@ -632,10 +632,14 @@ pub fn render_work_packet_with_prd(
                     if let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) =
                         event
                     {
+                        local_references += 1;
                         carried.insert(dest_url.into_string());
                     }
                 }
             }
+            // An external reference can share an inline destination past the
+            // cut. Compare occurrences before deduplicating target paths.
+            let mut has_external_reference = local_references != block.asset_references.len();
             for destination in &block.asset_references {
                 if unsafe_instruction(destination) {
                     if mandatory {

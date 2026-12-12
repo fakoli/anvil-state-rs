@@ -4518,6 +4518,11 @@ mod packet_context {
         let packet = render_work_packet_with_prd(&input, &prd).unwrap();
         assert!(!packet.markdown.contains("[diagram][ref]"));
         assert_eq!(packet.json.omitted_optional_items, 1);
+        let shared = source.replace("### Other", "[same](https://example.test/path)\n### Other");
+        let prd = parse_prd(&shared).unwrap();
+        let packet = render_work_packet_with_prd(&input, &prd).unwrap();
+        assert!(!packet.markdown.contains("[diagram][ref]"));
+        assert_eq!(packet.json.omitted_optional_items, 1);
         let required = source
             .replace("Problem Statement", "Architecture & Technical Constraints")
             .replace(
