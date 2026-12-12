@@ -2621,23 +2621,33 @@ pub fn inspect_python_v28_claims_immutable(
         };
     }
 
-    // Check `-wal` sidecar strictly read-only BEFORE opening `immutable=1`.
-    let mut wal_os = db_path.as_os_str().to_os_string();
-    wal_os.push("-wal");
-    let wal_path = PathBuf::from(wal_os);
-    if let Ok(wal_meta) = fs::symlink_metadata(&wal_path) {
-        if wal_meta.file_type().is_symlink() || !wal_meta.is_file() {
-            return SourceClaimPreviewStatus::Unverifiable {
-                reason: "refusing symlink or non-regular state.db-wal sidecar".to_owned(),
-            };
-        }
-        if wal_meta.len() > 0 {
-            return SourceClaimPreviewStatus::Unverifiable {
-                reason: format!(
-                    "source state.db has an uncheckpointed -wal sidecar ({} bytes); claims cannot be verified",
-                    wal_meta.len()
-                ),
-            };
+    // Check `-wal` and `-shm` sidecars strictly read-only BEFORE opening `immutable=1`.
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar_os = db_path.as_os_str().to_os_string();
+        sidecar_os.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar_os);
+        match fs::symlink_metadata(&sidecar_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!("unable to stat SQLite {suffix} sidecar: {err}"),
+                };
+            }
+            Ok(sidecar_meta) => {
+                if sidecar_meta.file_type().is_symlink() || !sidecar_meta.is_file() {
+                    return SourceClaimPreviewStatus::Unverifiable {
+                        reason: format!("refusing symlink or non-regular state.db{suffix} sidecar"),
+                    };
+                }
+                if suffix == "-wal" && sidecar_meta.len() > 0 {
+                    return SourceClaimPreviewStatus::Unverifiable {
+                        reason: format!(
+                            "source state.db has an uncheckpointed -wal sidecar ({} bytes); claims cannot be verified",
+                            sidecar_meta.len()
+                        ),
+                    };
+                }
+            }
         }
     }
 
@@ -2655,28 +2665,58 @@ pub fn inspect_python_v28_claims_immutable(
     };
     let _ = conn.pragma_update(None, "query_only", "ON");
 
-    let has_claims_table: bool = conn
+    let table_count: i64 = match conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+        [],
+        |row| row.get(0),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            return SourceClaimPreviewStatus::Unverifiable {
+                reason: format!("unable to inspect Python sqlite_master table list: {err}"),
+            };
+        }
+    };
+    if table_count == 0 {
+        return SourceClaimPreviewStatus::Clear;
+    }
+
+    let has_claims_table = match conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claims'",
             [],
             |_| Ok(true),
         )
         .optional()
-        .ok()
-        .flatten()
-        .unwrap_or(false);
-    let has_tasks_table: bool = conn
+    {
+        Ok(Some(true)) => true,
+        Ok(_) => false,
+        Err(err) => {
+            return SourceClaimPreviewStatus::Unverifiable {
+                reason: format!("unable to inspect Python sqlite_master for claims table: {err}"),
+            };
+        }
+    };
+    let has_tasks_table = match conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'",
             [],
             |_| Ok(true),
         )
         .optional()
-        .ok()
-        .flatten()
-        .unwrap_or(false);
+    {
+        Ok(Some(true)) => true,
+        Ok(_) => false,
+        Err(err) => {
+            return SourceClaimPreviewStatus::Unverifiable {
+                reason: format!("unable to inspect Python sqlite_master for tasks table: {err}"),
+            };
+        }
+    };
     if !has_claims_table || !has_tasks_table {
-        return SourceClaimPreviewStatus::Clear;
+        return SourceClaimPreviewStatus::Unverifiable {
+            reason: "Python state.db has partial schema missing required `claims` or `tasks` table; claims cannot be verified".to_owned(),
+        };
     }
 
     let matches_prd_scope = |raw_prd: Option<&str>| -> bool {
@@ -2700,20 +2740,49 @@ pub fn inspect_python_v28_claims_immutable(
     let mut blockers: Vec<ActiveClaimBlocker> = Vec::new();
     let mut active_task_ids: BTreeSet<String> = BTreeSet::new();
 
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT c.id, c.task_id, t.prd_id, c.claimed_by, c.status \
-         FROM claims c LEFT JOIN tasks t ON t.id = c.task_id \
-         ORDER BY c.id LIMIT 4096",
-    ) && let Ok(rows) = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-        ))
-    }) {
+    const CLAIMS_PREVIEW_CAP: usize = 4096;
+    const BUNDLE_CLAIMS_PREVIEW_CAP: usize = 2048;
+    const ACTIVE_TASKS_PREVIEW_CAP: usize = 256;
+
+    {
+        let mut stmt = match conn.prepare(
+            "SELECT c.id, c.task_id, t.prd_id, c.claimed_by, c.status \
+             FROM claims c LEFT JOIN tasks t ON t.id = c.task_id \
+             ORDER BY c.id LIMIT 4097",
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!("unable to prepare Python claims preview query: {err}"),
+                };
+            }
+        };
+        let rows = match stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        }) {
+            Ok(r) => r,
+            Err(err) => {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!("unable to execute Python claims preview query: {err}"),
+                };
+            }
+        };
+        let mut seen_claims: usize = 0;
         for r in rows {
+            seen_claims = seen_claims.saturating_add(1);
+            if seen_claims > CLAIMS_PREVIEW_CAP {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!(
+                        "Python claims table exceeds preview inspection cap of {CLAIMS_PREVIEW_CAP} rows"
+                    ),
+                };
+            }
             let Ok((cid, tid, pid, holder, status)) = r else {
                 return SourceClaimPreviewStatus::Unverifiable {
                     reason: "corrupt claims row in Python state.db".to_owned(),
@@ -2749,23 +2818,38 @@ pub fn inspect_python_v28_claims_immutable(
         }
     }
 
-    let has_bundle_claims: bool = conn
+    let has_bundle_claims = match conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_claims'",
             [],
             |_| Ok(true),
         )
         .optional()
-        .ok()
-        .flatten()
-        .unwrap_or(false);
-    if has_bundle_claims
-        && let Ok(mut stmt) = conn.prepare(
+    {
+        Ok(Some(true)) => true,
+        Ok(_) => false,
+        Err(err) => {
+            return SourceClaimPreviewStatus::Unverifiable {
+                reason: format!(
+                    "unable to inspect Python sqlite_master for bundle_claims table: {err}"
+                ),
+            };
+        }
+    };
+    if has_bundle_claims {
+        let mut stmt = match conn.prepare(
             "SELECT bc.id, bc.bundle_id, eb.prd_id, bc.claimed_by, bc.status \
              FROM bundle_claims bc LEFT JOIN execution_bundles eb ON eb.id = bc.bundle_id \
-             ORDER BY bc.id LIMIT 2048",
-        )
-        && let Ok(rows) = stmt.query_map([], |row| {
+             ORDER BY bc.id LIMIT 2049",
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!("unable to prepare Python bundle_claims preview query: {err}"),
+                };
+            }
+        };
+        let rows = match stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -2773,9 +2857,24 @@ pub fn inspect_python_v28_claims_immutable(
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
             ))
-        })
-    {
+        }) {
+            Ok(r) => r,
+            Err(err) => {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!("unable to execute Python bundle_claims preview query: {err}"),
+                };
+            }
+        };
+        let mut seen_bundle_claims: usize = 0;
         for r in rows {
+            seen_bundle_claims = seen_bundle_claims.saturating_add(1);
+            if seen_bundle_claims > BUNDLE_CLAIMS_PREVIEW_CAP {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!(
+                        "Python bundle_claims table exceeds preview inspection cap of {BUNDLE_CLAIMS_PREVIEW_CAP} rows"
+                    ),
+                };
+            }
             let Ok((bcid, bid, pid, holder, status)) = r else {
                 return SourceClaimPreviewStatus::Unverifiable {
                     reason: "corrupt bundle_claims row in Python state.db".to_owned(),
@@ -2814,18 +2913,45 @@ pub fn inspect_python_v28_claims_immutable(
         return SourceClaimPreviewStatus::Blocked { blockers };
     }
 
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT id, prd_id, status FROM tasks WHERE lower(status) IN ('claimed', 'in_progress') ORDER BY id LIMIT 256",
-    ) && let Ok(rows) = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    }) {
+    {
+        let mut stmt = match conn.prepare(
+            "SELECT id, prd_id, status FROM tasks WHERE lower(status) IN ('claimed', 'in_progress') ORDER BY id LIMIT 257",
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!("unable to prepare Python active-tasks preview query: {err}"),
+                };
+            }
+        };
+        let rows = match stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        }) {
+            Ok(r) => r,
+            Err(err) => {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!("unable to execute Python active-tasks preview query: {err}"),
+                };
+            }
+        };
+        let mut seen_active_tasks: usize = 0;
         for r in rows {
+            seen_active_tasks = seen_active_tasks.saturating_add(1);
+            if seen_active_tasks > ACTIVE_TASKS_PREVIEW_CAP {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!(
+                        "Python active tasks exceed preview inspection cap of {ACTIVE_TASKS_PREVIEW_CAP} rows"
+                    ),
+                };
+            }
             let Ok((tid, pid, status)) = r else {
-                continue;
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: "corrupt tasks row in Python state.db".to_owned(),
+                };
             };
             if matches_prd_scope(Some(&pid)) && !active_task_ids.contains(&tid) {
                 return SourceClaimPreviewStatus::Unverifiable {

@@ -54,8 +54,8 @@ fn run_cli_with_env(
     (out.status.success(), parsed, stdout, stderr)
 }
 
-/// Build a synthetic 4096-byte SQLite 3 file header stamped with `PRAGMA user_version = ver`
-/// without opening SQLite or creating `-shm`/`-wal` sidecars.
+/// Build a synthetic 4096-byte valid empty SQLite 3 database file (0 tables) stamped with
+/// `PRAGMA user_version = ver` without opening SQLite or creating `-shm`/`-wal` sidecars.
 fn write_synthetic_sqlite_db(path: &Path, user_version: u32) {
     let mut page = vec![0u8; 4096];
     page[0..16].copy_from_slice(b"SQLite format 3\0");
@@ -67,7 +67,13 @@ fn write_synthetic_sqlite_db(path: &Path, user_version: u32) {
     page[21] = 64;
     page[22] = 32;
     page[23] = 32;
+    // Database size in pages = 1 (bytes 28..32) and UTF-8 encoding = 1 (bytes 56..60).
+    page[28..32].copy_from_slice(&1u32.to_be_bytes());
+    page[56..60].copy_from_slice(&1u32.to_be_bytes());
     page[60..64].copy_from_slice(&user_version.to_be_bytes());
+    // Valid empty leaf table B-tree header for `sqlite_master` starting at offset 100.
+    page[100] = 0x0d;
+    page[105..107].copy_from_slice(&4096u16.to_be_bytes());
     fs::write(path, &page).expect("write synthetic sqlite db");
 }
 
@@ -5635,5 +5641,242 @@ VALUES ('C77770001', 'T001', 'legacy-session-agent', 'task', 'active', 1, '2026-
         dest_before_legacy_edit,
         snapshot_tree_hashes(&dest_active),
         "legacy edits and claims must never alter imported Rust files or claims"
+    );
+}
+
+#[test]
+fn import_apply_and_preview_fail_closed_on_unreadable_dest_file_cap_partial_schema_shm_symlink_and_claim_cap()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("home");
+    let rs_home = tmp.path().join("rs-home");
+    let py_src = tmp.path().join("py-src");
+    fs::create_dir_all(&user_home).expect("mkdir home");
+    fs::create_dir_all(&py_src).expect("mkdir py_src");
+
+    let lean_bytes = fs::read(fixture_import_dir().join("lean-prd.md")).expect("read lean prd");
+    let lean_sha = sha256_hex(&lean_bytes);
+    let valid_sql = format!(
+        r#"
+INSERT INTO projects VALUES ('sec-demo', 'Sec Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES ('PRD-sec', 'sec-demo', 'Lean Fixture PRD', 'approved', 'Sec', 1, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &py_src.join("state.db"),
+        &valid_sql,
+        &[("PRD-sec", &lean_bytes)],
+    );
+
+    // 1. Regression for #684/#685 (1): Unreadable non-empty target directory MUST fail closed
+    //    and never be treated as empty (bypassing `--replace`, CAS, and backup).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let unreadable_dest = tmp.path().join("unreadable-dest");
+        fs::create_dir_all(&unreadable_dest).expect("mkdir unreadable_dest");
+        fs::write(unreadable_dest.join("sentinel.txt"), b"must survive").expect("write sentinel");
+        fs::set_permissions(&unreadable_dest, fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        let (ok_unr, j_unr, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+            &[
+                "import",
+                "--state-dir",
+                unreadable_dest.to_str().expect("utf8"),
+                "--source",
+                py_src.to_str().expect("utf8"),
+                "--apply",
+                "--json",
+            ],
+        );
+        // Restore mode immediately so assertions and TempDir cleanup succeed!
+        fs::set_permissions(&unreadable_dest, fs::Permissions::from_mode(0o700))
+            .expect("chmod 700");
+
+        assert!(
+            !ok_unr,
+            "unreadable destination directory must fail closed on --apply: {j_unr}"
+        );
+        assert_eq!(
+            fs::read(unreadable_dest.join("sentinel.txt")).expect("sentinel survives"),
+            b"must survive",
+            "unreadable destination must never be overwritten or moved aside"
+        );
+    }
+
+    // 2. Regression for #684/#685 (2): Target directory exceeding `MAX_INVENTORY_ENTRIES` (512)
+    //    files MUST fail closed on BOTH preview and `--replace --apply` (never silently truncate).
+    let overflow_dest = tmp.path().join("overflow-dest");
+    let (ok_seed, _, out_seed, err_seed) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            overflow_dest.to_str().expect("utf8"),
+            "--source",
+            py_src.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        ok_seed,
+        "seed overflow dest failed: {out_seed} / {err_seed}"
+    );
+    let extra_dir = overflow_dest.join("artifacts");
+    fs::create_dir_all(&extra_dir).expect("mkdir artifacts");
+    for i in 0..520 {
+        fs::write(extra_dir.join(format!("f-{i:04}.txt")), b"x").expect("write extra file");
+    }
+    let (ok_ov_prev, j_ov_prev, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            overflow_dest.to_str().expect("utf8"),
+            "--source",
+            py_src.to_str().expect("utf8"),
+            "--replace",
+            "--json",
+        ],
+    );
+    assert!(ok_ov_prev);
+    assert_eq!(
+        j_ov_prev["data"]["projects"][0]["status"],
+        json!("blocked"),
+        "preview must fail closed when target exceeds bounded file cap: {j_ov_prev}"
+    );
+
+    let (ok_ov_rep, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            overflow_dest.to_str().expect("utf8"),
+            "--source",
+            py_src.to_str().expect("utf8"),
+            "--replace",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_ov_rep,
+        "--replace --apply must fail closed rather than silently dropping files over cap"
+    );
+    assert!(
+        extra_dir.join("f-0519.txt").is_file(),
+        "overflow destination must remain untouched"
+    );
+
+    // 3. Regression for #684/#685 (4a): Partial Python schema (tables present, `claims` dropped)
+    //    MUST report `blocked` (`unverifiable_source_claims`) in preview (never `Clear`).
+    let partial_src = tmp.path().join("py-partial-schema");
+    fs::create_dir_all(&partial_src).expect("mkdir partial_src");
+    build_python_v28_db_from_sql(
+        &partial_src.join("state.db"),
+        &valid_sql,
+        &[("PRD-sec", &lean_bytes)],
+    );
+    exec_python_sqlite_sql(&partial_src.join("state.db"), "DROP TABLE claims;");
+    let dummy_dest = tmp.path().join("dummy-dest");
+    let (ok_part, j_part, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dummy_dest.to_str().expect("utf8"),
+            "--source",
+            partial_src.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(ok_part);
+    assert_eq!(
+        j_part["data"]["projects"][0]["status"],
+        json!("blocked"),
+        "partial schema missing claims table must block preview: {j_part}"
+    );
+
+    // 4. Regression for #684/#685 (4b): Symlinked `state.db-shm` sidecar MUST block preview.
+    #[cfg(unix)]
+    {
+        let shm_src = tmp.path().join("py-shm-symlink");
+        fs::create_dir_all(&shm_src).expect("mkdir shm_src");
+        build_python_v28_db_from_sql(
+            &shm_src.join("state.db"),
+            &valid_sql,
+            &[("PRD-sec", &lean_bytes)],
+        );
+        let outside = tmp.path().join("outside-shm.bin");
+        fs::write(&outside, b"").expect("write outside");
+        std::os::unix::fs::symlink(&outside, shm_src.join("state.db-shm"))
+            .expect("symlink state.db-shm");
+
+        let (ok_shm, j_shm, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+            &[
+                "import",
+                "--state-dir",
+                dummy_dest.to_str().expect("utf8"),
+                "--source",
+                shm_src.to_str().expect("utf8"),
+                "--json",
+            ],
+        );
+        assert!(ok_shm);
+        assert_eq!(
+            j_shm["data"]["projects"][0]["status"],
+            json!("blocked"),
+            "symlinked state.db-shm must block preview: {j_shm}"
+        );
+    }
+
+    // 5. Regression for #684/#685 (4c): Claims table exceeding preview cap (`> 4096` rows)
+    //    MUST return `blocked` (`unverifiable_source_claims`), never silently truncate to `Clear`.
+    let big_claims_src = tmp.path().join("py-big-claims");
+    fs::create_dir_all(&big_claims_src).expect("mkdir big_claims_src");
+    build_python_v28_db_from_sql(
+        &big_claims_src.join("state.db"),
+        &valid_sql,
+        &[("PRD-sec", &lean_bytes)],
+    );
+    let insert_many_sql = r#"
+INSERT INTO features VALUES ('F1', 'PRD-sec', 'F1', 'Desc', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES ('T001', 'F1', 'PRD-sec', 'Task', 'Desc', 'ready', 'high', 'feature', '[]', '[]', '{}', '["AC"]', '[]', '{"commands":["cargo test -q"]}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 4100)
+INSERT INTO claims (id, task_id, claimed_by, claim_type, status, generation, created_at, lease_expires_at, last_heartbeat_at)
+SELECT printf('C%08d', x), 'T001', 'hist-worker', 'task', 'released', x, '2026-12-01T00:00:00Z', '2026-12-01T01:00:00Z', '2026-12-01T00:00:00Z'
+FROM cnt;
+"#;
+    exec_python_sqlite_sql(&big_claims_src.join("state.db"), insert_many_sql);
+
+    let (ok_cap, j_cap, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dummy_dest.to_str().expect("utf8"),
+            "--source",
+            big_claims_src.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(ok_cap);
+    assert_eq!(
+        j_cap["data"]["projects"][0]["status"],
+        json!("blocked"),
+        "claims table exceeding 4096 rows must fail closed as unverifiable in preview: {j_cap}"
     );
 }

@@ -2878,7 +2878,10 @@ fn collect_target_relative_artifacts(
                 stack.push((path, rel));
             } else if meta.is_file() {
                 if all_files.len() >= MAX_INVENTORY_ENTRIES {
-                    break;
+                    return Err(format!(
+                        "target state directory {} exceeds maximum bounded file count of {MAX_INVENTORY_ENTRIES} files; refusing truncated inventory/backup",
+                        target_state_dir.display()
+                    ));
                 }
                 let is_core = matches!(
                     rel.as_str(),
@@ -7774,10 +7777,45 @@ fn commit_staged_state_to_destination(
 
     if target_exists_now {
         // Empty directory with zero entries can be replaced cleanly if `--expected-revision` wasn't set.
-        let is_empty_dir = fs::read_dir(target_state_dir)
-            .ok()
-            .and_then(|mut it| it.next())
-            .is_none();
+        // Fail closed on `PermissionDenied` or any directory enumeration error (never treat unreadable as empty!).
+        let is_empty_dir = match fs::read_dir(target_state_dir) {
+            Ok(mut it) => match it.next() {
+                None => true,
+                Some(Ok(_)) => false,
+                Some(Err(err)) => {
+                    return refused_project_outcome(
+                        spec.item_id,
+                        spec.project_key,
+                        spec.source_kind,
+                        spec.detected_format,
+                        spec.source_path,
+                        Some(target_state_dir),
+                        "target_unreadable",
+                        format!(
+                            "unable to enumerate destination {}: {err}",
+                            target_state_dir.display()
+                        ),
+                        recovery.as_str(),
+                    );
+                }
+            },
+            Err(err) => {
+                return refused_project_outcome(
+                    spec.item_id,
+                    spec.project_key,
+                    spec.source_kind,
+                    spec.detected_format,
+                    spec.source_path,
+                    Some(target_state_dir),
+                    "target_unreadable",
+                    format!(
+                        "unable to read destination {}: {err}",
+                        target_state_dir.display()
+                    ),
+                    recovery.as_str(),
+                );
+            }
+        };
 
         if !is_empty_dir {
             // 1. Exclude active destination writers (`state.lock` non-blocking + non-empty `-wal`).
@@ -8134,6 +8172,9 @@ fn commit_staged_state_to_destination(
     }
 
     // 11. Perform the atomic unit swap (never merging event histories!).
+    // Keep `held_dest_state_lock` held across renames on Unix so no concurrent Rust writer can
+    // acquire the old destination lock and commit unbacked-up writes during the swap window.
+    #[cfg(windows)]
     drop(held_dest_state_lock);
     let old_dir = target_parent.join(format!(
         ".{target_name}.old.{}.{swap_seq}",
@@ -8160,8 +8201,47 @@ fn commit_staged_state_to_destination(
 
     if let Err(err) = fs::rename(&sibling_staged, target_state_dir) {
         if moved_old {
-            let _ = fs::rename(&old_dir, target_state_dir);
+            if fs::rename(&old_dir, target_state_dir).is_ok() {
+                let _ = fs::remove_file(&txn_path);
+                sync_parent_dir(&target_parent);
+            } else {
+                // Rollback failed: preserve `txn_path` on disk so retry recovers from verified backup!
+                sync_parent_dir(&target_parent);
+                return AppliedProjectOutcome {
+                    item_id: spec.item_id.to_owned(),
+                    project_key: spec.project_key.map(str::to_owned),
+                    source_kind: spec.source_kind,
+                    detected_format: spec.detected_format,
+                    source_path: redact_text(&spec.source_path.display().to_string()),
+                    target_state_dir: Some(redact_text(&target_state_dir.display().to_string())),
+                    outcome: "failed",
+                    wrote: false,
+                    no_op: false,
+                    error_code: Some("atomic_swap_rollback_failed".to_owned()),
+                    reason: Some(bound_redacted(&format!(
+                        "atomic swap failed ({err}) and rollback could not restore prior destination; transaction journal preserved for backup recovery"
+                    ))),
+                    project_id: Some(staged.project_id),
+                    state_sha256: None,
+                    events_sha256: None,
+                    last_event_seq: None,
+                    last_event_id: None,
+                    receipt_path: None,
+                    receipt_import_id: None,
+                    backup_dir: backup_dir
+                        .as_ref()
+                        .map(|p| redact_text(&p.display().to_string())),
+                    backup_manifest_sha256: backup_manifest_sha,
+                    recovery_action: recovery.as_str(),
+                    removed_on_replace: Vec::new(),
+                    active_claim_blockers: Vec::new(),
+                    conversion_report: staged.conversion_report,
+                };
+            }
+        } else {
+            // Fresh import failed before mutating `target_state_dir`; safe to remove journal.
             let _ = fs::remove_file(&txn_path);
+            sync_parent_dir(&target_parent);
         }
         return refused_project_outcome(
             spec.item_id,
@@ -8188,12 +8268,18 @@ fn commit_staged_state_to_destination(
             ".{target_name}.broken.{}.{swap_seq}",
             std::process::id()
         ));
-        let _ = fs::rename(target_state_dir, &broken_path);
-        if moved_old {
-            let _ = fs::rename(&old_dir, target_state_dir);
+        let moved_broken = fs::rename(target_state_dir, &broken_path).is_ok();
+        let rollback_ok = if moved_old {
+            moved_broken && fs::rename(&old_dir, target_state_dir).is_ok()
+        } else {
+            moved_broken
+        };
+        if moved_broken {
+            let _ = fs::remove_dir_all(&broken_path);
         }
-        let _ = fs::remove_dir_all(&broken_path);
-        let _ = fs::remove_file(&txn_path);
+        if rollback_ok {
+            let _ = fs::remove_file(&txn_path);
+        }
         sync_parent_dir(&target_parent);
         return AppliedProjectOutcome {
             item_id: spec.item_id.to_owned(),
@@ -8206,9 +8292,13 @@ fn commit_staged_state_to_destination(
             wrote: false,
             no_op: false,
             error_code: Some("post_apply_verification_failed".to_owned()),
-            reason: Some(bound_redacted(&format!(
-                "post-activation verification failed (rolled back): {msg}"
-            ))),
+            reason: Some(bound_redacted(&if rollback_ok {
+                format!("post-activation verification failed (rolled back): {msg}")
+            } else {
+                format!(
+                    "post-activation verification failed and rollback was incomplete (transaction journal preserved for backup recovery): {msg}"
+                )
+            })),
             project_id: Some(staged.project_id),
             state_sha256: None,
             events_sha256: None,
@@ -8227,6 +8317,8 @@ fn commit_staged_state_to_destination(
         };
     }
 
+    #[cfg(not(windows))]
+    drop(held_dest_state_lock);
     if moved_old {
         let _ = fs::remove_dir_all(&old_dir);
     }
