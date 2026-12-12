@@ -644,6 +644,21 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
     let mut rich_headings = Vec::new();
     for (pos, &heading_idx) in h2_indices.iter().enumerate() {
         let h2 = &headings[heading_idx];
+        // Reject controls before normalization. An invisible character must
+        // not turn a required section into an unrecognized heading.
+        if h2
+            .text
+            .chars()
+            .any(|c| c != '\t' && is_unsafe_control_or_format_char(c))
+        {
+            diags.push(
+                "heading",
+                h2.line,
+                PrdErrorCode::UnsafeControlChar,
+                "Section heading contains forbidden control or format characters.",
+            );
+            continue;
+        }
         let norm_name = normalize_section_name(&h2.text);
         let body_start = h2.end;
         let body_end = if let Some(&next_h2_idx) = h2_indices.get(pos + 1) {
@@ -877,7 +892,7 @@ fn parse_rich_context(
             );
             continue;
         }
-        if markdown[h2.start..end]
+        if body
             .chars()
             .any(|c| !matches!(c, '\r' | '\n' | '\t') && is_unsafe_control_or_format_char(c))
         {

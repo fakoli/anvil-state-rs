@@ -1490,6 +1490,10 @@ fn rich_sections_reject_duplicate_aliases_controls_and_excess_bytes_with_bounded
             PrdErrorCode::DuplicateId,
         ),
         (
+            "## Problem Statement\u{202e}\nPrevent a silent drop.",
+            PrdErrorCode::UnsafeControlChar,
+        ),
+        (
             "## Problem Statement\u{85}\nKeep this clean.",
             PrdErrorCode::UnsafeControlChar,
         ),
