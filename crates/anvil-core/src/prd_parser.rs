@@ -486,6 +486,124 @@ impl PrdRichContext {
     pub fn is_empty(&self) -> bool {
         self.sections.is_empty()
     }
+
+    /// Validate a self-contained rich document without an external source.
+    pub fn validate_for_storage<'a>(
+        &self,
+        requirement_ids: impl Iterator<Item = &'a str>,
+    ) -> Result<(), &'static str> {
+        self.validate_for_replay(requirement_ids, &BTreeMap::new())
+    }
+
+    /// Capture only references whose effective target would be missing or
+    /// different when parsing the stored fragments without the rest of the PRD.
+    pub fn validate_for_sync<'a>(
+        &self,
+        requirement_ids: impl Iterator<Item = &'a str>,
+        source: &str,
+    ) -> Result<BTreeMap<String, String>, &'static str> {
+        // A matching source digest alone cannot bind separately supplied
+        // annotations to that source. Check only its rich sections.
+        if source.len() > MAX_PRD_BYTES {
+            return Err("Oversized PRD source");
+        }
+        let known = requirement_ids.map(str::to_owned).collect();
+        self.check_markdown(source, &known, |_| None)?;
+        let document = std::cell::OnceCell::new();
+        self.check_fragments(&known, |label| {
+            let parser = document.get_or_init(|| MdParser::new(source));
+            let destination = &parser.reference_definitions().get(label)?.dest;
+            (destination.len() <= MAX_RICH_SECTION_BYTES).then(|| destination.to_string())
+        })
+    }
+
+    /// Re-derive annotations with the effective bindings from the source event.
+    pub fn validate_for_replay<'a>(
+        &self,
+        requirement_ids: impl Iterator<Item = &'a str>,
+        external: &BTreeMap<String, String>,
+    ) -> Result<(), &'static str> {
+        let known = requirement_ids.map(str::to_owned).collect();
+        let used = self.check_fragments(&known, |label| {
+            external
+                .get(label)
+                .filter(|value| value.len() <= MAX_RICH_SECTION_BYTES)
+                .cloned()
+        })?;
+        if &used != external {
+            return Err("Unused rich PRD reference binding");
+        }
+        Ok(())
+    }
+
+    fn check_fragments(
+        &self,
+        known: &BTreeSet<String>,
+        resolve: impl Fn(&str) -> Option<String>,
+    ) -> Result<BTreeMap<String, String>, &'static str> {
+        if self.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        // Preserve the document order. Parsing blocks in isolation can change
+        // which target wins, e.g. [Design [v1]](doc.md) with [v1] defined later.
+        let mut markdown = String::new();
+        for (index, section) in self.sections.iter().enumerate() {
+            if self.sections[..index]
+                .iter()
+                .any(|prior| prior.kind == section.kind)
+                || markdown.len() + section.heading.len() + 4 > MAX_PRD_BYTES
+                || has_unsafe_heading_controls(&section.heading)
+                || RichSectionKind::from_heading(&normalize_section_name(&section.heading))
+                    != Some(section.kind)
+            {
+                return Err("Invalid or duplicate rich PRD heading");
+            }
+            markdown.push_str("## ");
+            markdown.push_str(&section.heading);
+            markdown.push('\n');
+            let start = markdown.len();
+            for block in &section.blocks {
+                if markdown.len() - start + block.markdown.len() > MAX_RICH_SECTION_BYTES
+                    || markdown.len() + block.markdown.len() > MAX_PRD_BYTES
+                    || block.markdown.trim().is_empty()
+                {
+                    return Err("Invalid or oversized rich PRD content");
+                }
+                markdown.push_str(&block.markdown);
+            }
+        }
+        self.check_markdown(&markdown, known, resolve)
+    }
+
+    fn check_markdown(
+        &self,
+        markdown: &str,
+        known: &BTreeSet<String>,
+        resolve: impl Fn(&str) -> Option<String>,
+    ) -> Result<BTreeMap<String, String>, &'static str> {
+        let line_starts = compute_line_starts(markdown);
+        let headings = extract_root_atx_headings(markdown, &line_starts);
+        let sections: Vec<_> = h2_section_ranges(&headings, markdown.len())
+            .into_iter()
+            .filter_map(|(group, end)| {
+                let kind = RichSectionKind::from_heading(&normalize_section_name(&group[0].text))?;
+                Some((kind, group, end))
+            })
+            .collect();
+        let mut diags = DiagCollector::default();
+        let (parsed, used) = parse_rich_context(
+            markdown,
+            &sections,
+            &line_starts,
+            known,
+            &mut diags,
+            resolve,
+        );
+        if !diags.is_empty() || &parsed != self {
+            return Err("Rich PRD annotations do not match Markdown");
+        }
+        Ok(used)
+    }
 }
 
 /// Complete deterministic parse output of a CommonMark PRD document.
@@ -634,23 +752,13 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
     };
 
     // 2. Partition document into root-level H2 sections
-    let h2_indices: Vec<usize> = headings
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, h)| (h.level == 2).then_some(idx))
-        .collect();
-
     let mut sections: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
     let mut rich_headings = Vec::new();
-    for (pos, &heading_idx) in h2_indices.iter().enumerate() {
-        let h2 = &headings[heading_idx];
+    for (group, body_end) in h2_section_ranges(&headings, markdown.len()) {
+        let h2 = &group[0];
         // Reject controls before normalization. An invisible character must
         // not turn a required section into an unrecognized heading.
-        if h2
-            .text
-            .chars()
-            .any(|c| c != '\t' && is_unsafe_control_or_format_char(c))
-        {
+        if has_unsafe_heading_controls(&h2.text) {
             diags.push(
                 "heading",
                 h2.line,
@@ -661,11 +769,6 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         }
         let norm_name = normalize_section_name(&h2.text);
         let body_start = h2.end;
-        let body_end = if let Some(&next_h2_idx) = h2_indices.get(pos + 1) {
-            headings[next_h2_idx].start
-        } else {
-            markdown.len()
-        };
         if sections.contains_key(&norm_name) {
             diags.push(
                 &h2.text,
@@ -685,8 +788,7 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
                 );
                 continue;
             }
-            let next = h2_indices.get(pos + 1).copied().unwrap_or(headings.len());
-            rich_headings.push((kind, &headings[heading_idx..next], body_end));
+            rich_headings.push((kind, group, body_end));
         }
         sections.insert(norm_name, (h2.line, body_start, body_end));
     }
@@ -742,12 +844,13 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
     };
     let known_req_ids: BTreeSet<String> = requirements.iter().map(|r| r.id.clone()).collect();
 
-    let rich_context = parse_rich_context(
+    let (rich_context, _) = parse_rich_context(
         markdown,
         &rich_headings,
         &line_starts,
         &known_req_ids,
         &mut diags,
+        |_| None,
     );
 
     // 7. Parse Typed A### Assumptions (single-line fields, bounds, unknown req refs)
@@ -832,16 +935,50 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
     })
 }
 
+/// Group each root H2 with its subordinate headings and exclusive body end.
+fn h2_section_ranges(
+    headings: &[RootHeading],
+    document_end: usize,
+) -> Vec<(&[RootHeading], usize)> {
+    let mut starts = headings
+        .iter()
+        .enumerate()
+        .filter_map(|(index, heading)| (heading.level == 2).then_some(index))
+        .peekable();
+    let mut ranges = Vec::new();
+    while let Some(start) = starts.next() {
+        let next = starts.peek().copied().unwrap_or(headings.len());
+        let end = headings
+            .get(next)
+            .map_or(document_end, |heading| heading.start);
+        ranges.push((&headings[start..next], end));
+    }
+    ranges
+}
+
+fn has_unsafe_heading_controls(heading: &str) -> bool {
+    heading
+        .chars()
+        .any(|c| c != '\t' && is_unsafe_control_or_format_char(c))
+}
+
+fn has_unsafe_rich_controls(body: &str) -> bool {
+    body.chars()
+        .any(|c| !matches!(c, '\r' | '\n' | '\t') && is_unsafe_control_or_format_char(c))
+}
+
 fn parse_rich_context(
     markdown: &str,
     sections: &[(RichSectionKind, &[RootHeading], usize)],
     line_starts: &[usize],
     known_req_ids: &BTreeSet<String>,
     diags: &mut DiagCollector,
-) -> PrdRichContext {
+    resolve: impl Fn(&str) -> Option<String>,
+) -> (PrdRichContext, BTreeMap<String, String>) {
     let mut rich = PrdRichContext::default();
+    let mut bindings = BTreeMap::new();
     if sections.is_empty() {
-        return rich;
+        return (rich, bindings);
     }
     // Resolve references in the full document, even when a definition occurs in
     // another block. CommonMark excludes code, comments and escaped markers.
@@ -850,8 +987,9 @@ fn parse_rich_context(
     // interpreting ordinary bracketed prose as a broken shortcut link.
     let missing_reference = |link: pulldown_cmark::BrokenLink<'_>| {
         use pulldown_cmark::LinkType;
-        matches!(link.link_type, LinkType::Reference | LinkType::Collapsed)
-            .then(|| ("".into(), "".into()))
+        (matches!(link.link_type, LinkType::Reference | LinkType::Collapsed)
+            || resolve(&link.reference).is_some())
+        .then(|| ("".into(), "".into()))
     };
     let mut annotations = MdParser::new_with_broken_link_callback(
         markdown,
@@ -892,10 +1030,7 @@ fn parse_rich_context(
             );
             continue;
         }
-        if body
-            .chars()
-            .any(|c| !matches!(c, '\r' | '\n' | '\t') && is_unsafe_control_or_format_char(c))
-        {
+        if has_unsafe_rich_controls(body) {
             diags.push(
                 &h2.text,
                 h2.line,
@@ -936,7 +1071,25 @@ fn parse_rich_context(
                 let line = byte_offset_to_line(line_starts, offset);
                 let prefix = markdown[line_starts[line - 1]..offset].trim_end_matches([' ', '\t']);
                 match event {
-                    MdEvent::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                    MdEvent::Start(
+                        Tag::Link {
+                            id, mut dest_url, ..
+                        }
+                        | Tag::Image {
+                            id, mut dest_url, ..
+                        },
+                    ) => {
+                        // The first definition in the PRD wins. An earlier external
+                        // definition can shadow a local one, so the broken-link
+                        // callback alone cannot restore full-document precedence.
+                        // Inline links have no reference ID and cannot be overridden.
+                        if !id.is_empty()
+                            && let Some(target) = resolve(&id)
+                            && target != dest_url.as_ref()
+                        {
+                            bindings.insert(id.into_string(), target.clone());
+                            dest_url = target.into();
+                        }
                         asset_bytes += dest_url.len();
                         if asset_bytes > MAX_RICH_SECTION_BYTES {
                             diags.push(
@@ -997,7 +1150,7 @@ fn parse_rich_context(
             blocks,
         });
     }
-    rich
+    (rich, bindings)
 }
 
 #[derive(Default)]

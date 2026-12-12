@@ -236,6 +236,8 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 title: "Core".to_owned(),
                 source_sha256: sha256_hex(b"prd-v1"),
                 material_sha256: sha256_hex(b"mat-v1"),
+                rich_context: Default::default(),
+                rich_reference_bindings: Default::default(),
                 requirements: vec![PrdRequirementRecord {
                     requirement_id: "R001".to_owned(),
                     text: "Deterministic parsing".to_owned(),
@@ -250,6 +252,8 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 revision: 2,
                 source_sha256: sha256_hex(b"prd-v2"),
                 material_sha256: sha256_hex(b"mat-v2"),
+                rich_context: Default::default(),
+                rich_reference_bindings: Default::default(),
                 requirements: vec![PrdRequirementRecord {
                     requirement_id: "R001".to_owned(),
                     text: "Deterministic parsing v2".to_owned(),

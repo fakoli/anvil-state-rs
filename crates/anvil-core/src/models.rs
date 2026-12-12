@@ -13,7 +13,7 @@ use crate::canonical::{
 };
 use crate::error::{CanonicalJsonError, CoreError};
 use crate::ids::{ActorId, ClaimId, EventId, PrdId, ProjectId, ProofId, TaskId};
-use crate::prd_parser::TaskPriority;
+use crate::prd_parser::{PrdRichContext, TaskPriority};
 use crate::time::Timestamp;
 use crate::transitions::ClosureResolution;
 
@@ -917,6 +917,12 @@ pub struct PrdParsedData {
     /// Initial requirement records declared at revision `1`.
     #[serde(default)]
     pub requirements: Vec<PrdRequirementRecord>,
+    /// Rich Markdown for this source revision. Omitted to preserve lean event IDs.
+    #[serde(default, skip_serializing_if = "PrdRichContext::is_empty")]
+    pub rich_context: PrdRichContext,
+    /// Only references defined outside the stored fragments, for replay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rich_reference_bindings: BTreeMap<String, String>,
 }
 
 /// Payload for `prd_revised` (non-destructive revision bump, draft demotion, and requirement supersession).
@@ -936,6 +942,12 @@ pub struct PrdRevisedData {
     /// Complete active requirement set declared at this revision.
     #[serde(default)]
     pub requirements: Vec<PrdRequirementRecord>,
+    /// Rich Markdown for this source revision. Omitted to preserve lean event IDs.
+    #[serde(default, skip_serializing_if = "PrdRichContext::is_empty")]
+    pub rich_context: PrdRichContext,
+    /// Only references defined outside the stored fragments, for replay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rich_reference_bindings: BTreeMap<String, String>,
 }
 
 /// Payload for `evidence_attempt_recorded` (lossless retention of unbounded passing and failing

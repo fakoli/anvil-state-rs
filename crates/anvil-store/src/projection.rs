@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use anvil_core::prd_parser::PrdRichContext;
 use anvil_core::{
     AcceptanceProof, ActorId, BundleCheckpointState, BundleDeliveryStage, BundleReviewPolicy,
     BundleStatus, ClaimId, ClaimStatus, ClosureResolution, DOMAIN_STATE_SNAPSHOT, Event, EventId,
@@ -125,6 +126,32 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             kind: EventLogCorruptionKind::InvalidGenesis,
             reason: format!("duplicate project_initialized at seq {}", event.seq),
         });
+    }
+
+    let rich_metadata = match &event.payload {
+        EventPayload::PrdParsed(data) => Some((
+            &data.rich_context,
+            &data.requirements,
+            &data.rich_reference_bindings,
+        )),
+        EventPayload::PrdRevised(data) => Some((
+            &data.rich_context,
+            &data.requirements,
+            &data.rich_reference_bindings,
+        )),
+        _ => None,
+    };
+    if let Some((context, requirements, bindings)) = rich_metadata {
+        context
+            .validate_for_replay(
+                requirements.iter().map(|req| req.requirement_id.as_str()),
+                bindings,
+            )
+            .map_err(|reason| StoreError::CorruptEventLog {
+                line: 0,
+                kind: EventLogCorruptionKind::ProjectionInvariant,
+                reason: reason.to_owned(),
+            })?;
     }
 
     let ts_str = event.timestamp.to_rfc3339_z();
@@ -2453,69 +2480,58 @@ pub(crate) fn list_prds(conn: &Connection) -> Result<Vec<PrdView>, StoreError> {
     Ok(out)
 }
 
+fn decode_rich_context(json: Option<String>) -> Result<PrdRichContext, StoreError> {
+    match json {
+        None => Ok(PrdRichContext::default()),
+        Some(json) => Ok(serde_json::from_str(&json)?),
+    }
+}
+
+/// Compare against the current content event without loading all prior revisions.
+pub(crate) fn load_prd_rich_context(
+    conn: &Connection,
+    content_event_id: Option<&EventId>,
+) -> Result<PrdRichContext, StoreError> {
+    let Some(event_id) = content_event_id else {
+        return Ok(PrdRichContext::default());
+    };
+    let json = conn.query_row(
+        "SELECT json_extract(payload_json, '$.data.rich_context') FROM events_index WHERE event_id = ?1",
+        [event_id.as_str()],
+        |row| row.get(0),
+    )?;
+    decode_rich_context(json)
+}
+
 pub(crate) fn list_prd_revisions(
     conn: &Connection,
     prd_id: Option<&PrdId>,
 ) -> Result<Vec<PrdRevisionView>, StoreError> {
-    let mut out = Vec::new();
-    match prd_id {
-        Some(pid) => {
-            let mut stmt = conn.prepare(
-                "SELECT prd_id, revision, title, source_sha256, material_sha256,
-                        content_event_id, recorded_at
-                 FROM prd_revisions
-                 WHERE prd_id = ?1
-                 ORDER BY revision ASC",
-            )?;
-            let rows = stmt.query_map(params![pid.as_str()], read_raw_prd_revision_row)?;
-            for row in rows {
-                out.push(decode_prd_revision_row(row?)?);
-            }
-        }
-        None => {
-            let mut stmt = conn.prepare(
-                "SELECT prd_id, revision, title, source_sha256, material_sha256,
-                        content_event_id, recorded_at
-                 FROM prd_revisions
-                 ORDER BY prd_id ASC, revision ASC",
-            )?;
-            let rows = stmt.query_map([], read_raw_prd_revision_row)?;
-            for row in rows {
-                out.push(decode_prd_revision_row(row?)?);
-            }
-        }
+    // The revision's foreign key already pins its immutable source event.
+    // Read rich context there rather than duplicating it in another column
+    // or requiring a schema change for existing v2 databases.
+    let mut stmt = conn.prepare(
+        "SELECT prd_id, revision, title, source_sha256, material_sha256,
+                content_event_id, recorded_at, json_extract(payload_json, '$.data.rich_context')
+         FROM prd_revisions JOIN events_index ON event_id = content_event_id
+         WHERE ?1 IS NULL OR prd_id = ?1
+         ORDER BY prd_id ASC, revision ASC",
+    )?;
+    let mut rows = stmt.query(params![prd_id.map(PrdId::as_str)])?;
+    let mut revisions = Vec::new();
+    while let Some(row) = rows.next()? {
+        revisions.push(PrdRevisionView {
+            prd_id: PrdId::new(row.get::<_, String>(0)?)?,
+            revision: decode_non_negative_u64(row.get(1)?, "prd_revisions.revision")?,
+            title: row.get(2)?,
+            source_sha256: row.get(3)?,
+            material_sha256: row.get(4)?,
+            content_event_id: EventId::new(row.get::<_, String>(5)?)?,
+            recorded_at: Timestamp::parse_rfc3339_z(&row.get::<_, String>(6)?)?,
+            rich_context: decode_rich_context(row.get(7)?)?,
+        });
     }
-    Ok(out)
-}
-
-#[allow(clippy::type_complexity)]
-fn read_raw_prd_revision_row(
-    r: &Row<'_>,
-) -> rusqlite::Result<(String, i64, String, String, Option<String>, String, String)> {
-    Ok((
-        r.get(0)?,
-        r.get(1)?,
-        r.get(2)?,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
-        r.get(6)?,
-    ))
-}
-
-#[allow(clippy::type_complexity)]
-fn decode_prd_revision_row(
-    row: (String, i64, String, String, Option<String>, String, String),
-) -> Result<PrdRevisionView, StoreError> {
-    Ok(PrdRevisionView {
-        prd_id: PrdId::new(row.0)?,
-        revision: decode_non_negative_u64(row.1, "prd_revisions.revision")?,
-        title: row.2,
-        source_sha256: row.3,
-        material_sha256: row.4,
-        content_event_id: EventId::new(row.5)?,
-        recorded_at: Timestamp::parse_rfc3339_z(&row.6)?,
-    })
+    Ok(revisions)
 }
 
 pub(crate) fn list_prd_requirements(
