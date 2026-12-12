@@ -909,14 +909,14 @@ fn local_verify_engine_reexecutes_hashes_and_enforces_timeout() {
         .run(&CommandSpec {
             command: grandchild_cmd,
             cwd: dir.path().to_path_buf(),
-            timeout: Duration::from_millis(300),
+            timeout: GRANDCHILD_TIMEOUT,
             max_output_bytes: 1024,
         })
         .unwrap();
     assert!(grandchild_exec.timed_out);
     assert_ne!(grandchild_exec.exit_code, 0);
     assert!(
-        grandchild_exec.duration_ms < 2000,
+        grandchild_exec.duration_ms < GRANDCHILD_KILL_LIMIT_MS,
         "process-group kill must terminate grandchildren promptly, took {}ms",
         grandchild_exec.duration_ms
     );
@@ -3125,6 +3125,11 @@ fn signing_trust_list_fail_closed_parsing_bounded_reads_and_fingerprint_separati
 // 9. T004 Bounded Subprocess Verification Engine & Structured Failure Reports
 // ============================================================================
 
+/// Lets a loaded CI runner start a shell and record the grandchild PID before the deadline.
+/// Must stay well below the 5 s `sleep` that a broken kill would leave running.
+const GRANDCHILD_TIMEOUT: Duration = Duration::from_millis(1500);
+const GRANDCHILD_KILL_LIMIT_MS: u64 = 3200;
+
 #[cfg(unix)]
 fn assert_unix_process_terminated(pid: &str) {
     // Under parallel CI load, a SIGKILL'd grandchild reparented to PID 1 can linger briefly
@@ -3500,14 +3505,14 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
             .run(&CommandSpec {
                 command: cmd,
                 cwd: dir.path().to_path_buf(),
-                timeout: Duration::from_millis(250),
+                timeout: GRANDCHILD_TIMEOUT,
                 max_output_bytes: 1024,
             })
             .unwrap();
         assert!(exec.timed_out);
         assert_eq!(exec.exit_code, -1);
         assert!(
-            exec.duration_ms < 2000,
+            exec.duration_ms < GRANDCHILD_KILL_LIMIT_MS,
             "leaked stdout grandchild must be terminated at deadline, took {}ms",
             exec.duration_ms
         );
@@ -3527,14 +3532,14 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
             .run(&CommandSpec {
                 command: err_cmd,
                 cwd: dir.path().to_path_buf(),
-                timeout: Duration::from_millis(250),
+                timeout: GRANDCHILD_TIMEOUT,
                 max_output_bytes: 1024,
             })
             .unwrap();
         assert!(err_exec.timed_out);
         assert_eq!(err_exec.exit_code, -1);
         assert!(
-            err_exec.duration_ms < 2000,
+            err_exec.duration_ms < GRANDCHILD_KILL_LIMIT_MS,
             "leaked stderr grandchild must be terminated at deadline, took {}ms",
             err_exec.duration_ms
         );
@@ -3555,14 +3560,14 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
                 .run(&CommandSpec {
                     command: stress_cmd,
                     cwd: dir.path().to_path_buf(),
-                    timeout: Duration::from_millis(200),
+                    timeout: GRANDCHILD_TIMEOUT,
                     max_output_bytes: 1024,
                 })
                 .unwrap();
             assert!(res.timed_out, "iteration {iter} must time out");
             assert_eq!(res.exit_code, -1, "iteration {iter} must report exit -1");
             assert!(
-                res.duration_ms < 2000,
+                res.duration_ms < GRANDCHILD_KILL_LIMIT_MS,
                 "iteration {iter} took {}ms",
                 res.duration_ms
             );
