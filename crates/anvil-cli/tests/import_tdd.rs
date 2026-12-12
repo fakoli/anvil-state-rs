@@ -5880,3 +5880,507 @@ FROM cnt;
         "claims table exceeding 4096 rows must fail closed as unverifiable in preview: {j_cap}"
     );
 }
+
+#[test]
+fn import_tdd_v04_t021_complete_operator_handoff_qualification_journey() {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("home");
+    let rs_home = tmp.path().join("anvil-rs-home");
+    let legacy_home = tmp.path().join("legacy-anvil-home");
+    let repos_dir = tmp.path().join("repos");
+    fs::create_dir_all(&user_home).expect("mkdir home");
+    fs::create_dir_all(legacy_home.join("web")).expect("mkdir legacy web");
+    fs::create_dir_all(legacy_home.join("workspaces")).expect("mkdir legacy workspaces");
+    fs::create_dir_all(&repos_dir).expect("mkdir repos");
+
+    // 1. Create three realistic repositories:
+    //    - `alpha` (+ linked git worktree `alpha-wt`): registered in legacy_home with 3 PRDs
+    //      (`PRD-active` has active claim `C90010001`, `PRD-clean` independent, `PRD-dep` depends on `PRD-active`).
+    //    - `beta`: registered in legacy_home, clean Python v28 project ready for immediate import.
+    //    - `gamma`: unimported repository with legacy local `.anvil/` that operator chooses to initialize fresh (`anvil-rs init`).
+    let (alpha_main, alpha_wt) = init_git_repo_with_linked_worktree(&repos_dir, "alpha");
+    let beta_repo = repos_dir.join("beta");
+    let gamma_repo = repos_dir.join("gamma");
+    fs::create_dir_all(&beta_repo).expect("mkdir beta");
+    fs::create_dir_all(&gamma_repo).expect("mkdir gamma");
+    for r in [&beta_repo, &gamma_repo] {
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(r)
+                .status()
+                .expect("git init")
+                .success()
+        );
+    }
+    let alpha_canon = fs::canonicalize(&alpha_main).expect("canon alpha");
+    let beta_canon = fs::canonicalize(&beta_repo).expect("canon beta");
+    let gamma_canon = fs::canonicalize(&gamma_repo).expect("canon gamma");
+    let repos_canon = fs::canonicalize(&repos_dir).expect("canon repos");
+
+    // Seed legacy local `.anvil` on `gamma` to prove unimported repo offers fresh init without touching `.anvil`.
+    let gamma_legacy = gamma_canon.join(LEGACY_ANVIL_STATE_DIRNAME);
+    fs::create_dir_all(&gamma_legacy).expect("mkdir gamma legacy");
+    write_synthetic_sqlite_db(&gamma_legacy.join("state.db"), 28);
+    let gamma_legacy_before = snapshot_tree_hashes(&gamma_legacy);
+
+    // Unimported `gamma` status fails cleanly without creating `.anvil-rs` or mutating `.anvil`.
+    let (ok_g_stat, _, _, _) = run_cli_with_env(
+        Some(&gamma_canon),
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &["status", "--json"],
+    );
+    assert!(
+        !ok_g_stat,
+        "unimported gamma must not silently open legacy .anvil"
+    );
+    assert_eq!(gamma_legacy_before, snapshot_tree_hashes(&gamma_legacy));
+
+    // Operator explicitly chooses fresh Rust initialization (`anvil-rs init`) on `gamma`:
+    let (ok_g_init, _, out_gi, err_gi) = run_cli_with_env(
+        Some(&gamma_canon),
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &["init", "--json"],
+    );
+    assert!(
+        ok_g_init,
+        "explicit fresh init on gamma failed: {out_gi} / {err_gi}"
+    );
+    let gamma_key = workspace_key_for_root(&gamma_canon);
+    assert!(
+        rs_home
+            .join("workspaces")
+            .join(&gamma_key)
+            .join(ANVIL_STATE_DIRNAME)
+            .join("events.jsonl")
+            .is_file()
+    );
+    assert_eq!(
+        gamma_legacy_before,
+        snapshot_tree_hashes(&gamma_legacy),
+        "fresh Rust init must never modify legacy .anvil"
+    );
+
+    // 2. Seed legacy home configs + Python v28 fixtures for `alpha` and `beta`.
+    let lean_md = fs::read(fixture_import_dir().join("lean-prd.md")).expect("read lean prd");
+    let rich_md =
+        fs::read(fixture_import_dir().join("rich-fragment-prd.md")).expect("read rich prd");
+    let lean_sha = sha256_hex(&lean_md);
+    let rich_sha = sha256_hex(&rich_md);
+
+    let alpha_key = workspace_key_for_root(&alpha_canon);
+    let beta_key = workspace_key_for_root(&beta_canon);
+    let alpha_src = legacy_home
+        .join("workspaces")
+        .join(&alpha_key)
+        .join(".anvil");
+    let beta_src = legacy_home
+        .join("workspaces")
+        .join(&beta_key)
+        .join(".anvil");
+    fs::create_dir_all(&alpha_src).expect("mkdir alpha src");
+    fs::create_dir_all(&beta_src).expect("mkdir beta src");
+
+    let alpha_sql = format!(
+        r#"
+INSERT INTO projects VALUES ('alpha-proj', 'Alpha Project', 'Active + clean + dep PRDs', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES
+  ('PRD-active', 'alpha-proj', 'Active PRD', 'approved', 'Active', 1, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('PRD-clean', 'alpha-proj', 'Clean PRD', 'approved', 'Clean', 0, 1, '{rich_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('PRD-dep', 'alpha-proj', 'Dep PRD', 'approved', 'Dep', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO features VALUES
+  ('F-act', 'PRD-active', 'F-act', 'Desc', 'proposed', '[]', '[]'),
+  ('F-cln', 'PRD-clean', 'F-cln', 'Desc', 'proposed', '[]', '[]'),
+  ('F-dep', 'PRD-dep', 'F-dep', 'Desc', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES
+  ('T001', 'F-act', 'PRD-active', 'Active Task', 'Desc', 'claimed', 'high', 'feature', '[]', '[]', '{{}}', '["AC1"]', '[]', '{{"commands":["cargo test -q"]}}', '[]', '["C90010001"]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('T002', 'F-cln', 'PRD-clean', 'Clean Task', 'Desc', 'ready', 'high', 'feature', '[]', '[]', '{{}}', '["AC2"]', '[]', '{{"commands":["cargo test -q"]}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('T003', 'F-dep', 'PRD-dep', 'Dep Task', 'Desc', 'drafted', 'high', 'feature', '["T001"]', '[]', '{{}}', '["AC3"]', '[]', '{{"commands":["cargo test -q"]}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO claims (id, task_id, claimed_by, claim_type, status, generation, created_at, lease_expires_at, last_heartbeat_at)
+VALUES ('C90010001', 'T001', 'legacy-agent', 'task', 'active', 1, '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &alpha_src.join("state.db"),
+        &alpha_sql,
+        &[
+            ("PRD-active", &lean_md),
+            ("PRD-clean", &rich_md),
+            ("PRD-dep", &lean_md),
+        ],
+    );
+
+    let beta_sql = format!(
+        r#"
+INSERT INTO projects VALUES ('beta-proj', 'Beta Project', 'Clean project', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES ('PRD-beta', 'beta-proj', 'Beta PRD', 'approved', 'Beta', 1, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO features VALUES ('F1', 'PRD-beta', 'Core', 'Desc', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES ('T001', 'F1', 'PRD-beta', 'Beta Task', 'Desc', 'ready', 'high', 'feature', '[]', '[]', '{{}}', '["Beta works"]', '[]', '{{"commands":["cargo test -q"]}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &beta_src.join("state.db"),
+        &beta_sql,
+        &[("PRD-beta", &lean_md)],
+    );
+
+    // Home-level CLI config + legacy web/workspaces.json using a synthetic `/host-repos` prefix remapped via `--map-path`.
+    fs::write(
+        legacy_home.join("config.yaml"),
+        "default_lease_secs: 7200\nstate_layout: home\n",
+    )
+    .expect("write legacy config.yaml");
+    let ws_json = json!({
+        "schema_id": "anvil.web.workspaces.v1",
+        "repositories": [
+            { "id": "1111", "label": "Alpha Main", "root": "/host-repos/alpha", "project_id": "alpha-proj", "expected_schema_version": 28, "source": "web_ui" },
+            { "id": "2222", "label": "Beta Main", "root": "/host-repos/beta", "project_id": "beta-proj", "expected_schema_version": 28, "source": "web_ui" }
+        ]
+    });
+    fs::write(
+        legacy_home.join("web/workspaces.json"),
+        serde_json::to_vec_pretty(&ws_json).expect("ws json"),
+    )
+    .expect("write workspaces.json");
+    let map_arg = format!("/host-repos={}", repos_canon.display());
+
+    let legacy_home_before = snapshot_tree_hashes(&legacy_home);
+
+    // 3. Preview combined home + linked worktree: zero writes, `alpha` blocked with claim blocker, `beta` mapped.
+    let (ok_prev, j_prev, out_p, err_p) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            legacy_home.to_str().expect("utf8"),
+            "--source",
+            alpha_wt.to_str().expect("utf8"),
+            "--map-path",
+            &map_arg,
+            "--json",
+        ],
+    );
+    assert!(ok_prev, "combined preview failed: {out_p} / {err_p}");
+    assert_eq!(j_prev["data"]["wrote_any_files"], json!(false));
+    assert_eq!(
+        j_prev["data"]["summary"]["deduplicated_worktrees"],
+        json!(1)
+    );
+    assert_eq!(legacy_home_before, snapshot_tree_hashes(&legacy_home));
+
+    // 4. Apply home configuration conversion (`--config-only --apply`) + idempotent no-op rerun.
+    let (ok_cfg, j_cfg, out_c, err_c) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            legacy_home.to_str().expect("utf8"),
+            "--map-path",
+            &map_arg,
+            "--config-only",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(ok_cfg, "config-only apply failed: {out_c} / {err_c}");
+    assert_eq!(j_cfg["data"]["wrote_any_files"], json!(true));
+    assert!(rs_home.join("config.yaml").is_file());
+
+    let (ok_cfg2, j_cfg2, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            legacy_home.to_str().expect("utf8"),
+            "--map-path",
+            &map_arg,
+            "--config-only",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(ok_cfg2);
+    assert_eq!(j_cfg2["data"]["all_noop"], json!(true));
+
+    // 5. Combined home `--apply`: `beta` succeeds with receipt while `alpha` is refused (`active_source_claims`)!
+    let (ok_home_app, j_home_app, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            legacy_home.to_str().expect("utf8"),
+            "--map-path",
+            &map_arg,
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_home_app,
+        "combined apply with active claim on alpha must exit non-zero"
+    );
+    let outcomes = j_home_app["error"]["details"]["project_outcomes"]
+        .as_array()
+        .expect("project_outcomes");
+    assert_eq!(outcomes.len(), 2);
+    let beta_out = outcomes
+        .iter()
+        .find(|o| o["project_key"].as_str() == Some(beta_key.as_str()))
+        .expect("beta outcome");
+    assert_eq!(beta_out["outcome"], json!("applied"));
+    assert!(beta_out["receipt_path"].as_str().is_some());
+
+    let alpha_out = outcomes
+        .iter()
+        .find(|o| o["project_key"].as_str() == Some(alpha_key.as_str()))
+        .expect("alpha outcome");
+    assert_eq!(alpha_out["outcome"], json!("refused"));
+    assert_eq!(alpha_out["error_code"], json!("active_source_claims"));
+    let alpha_dest = rs_home
+        .join("workspaces")
+        .join(&alpha_key)
+        .join(ANVIL_STATE_DIRNAME);
+    let beta_dest = rs_home
+        .join("workspaces")
+        .join(&beta_key)
+        .join(ANVIL_STATE_DIRNAME);
+    assert!(
+        !alpha_dest.exists(),
+        "blocked alpha destination must not exist"
+    );
+    assert!(beta_dest.join("import-receipt.json").is_file());
+    assert_eq!(legacy_home_before, snapshot_tree_hashes(&legacy_home));
+
+    // 6. Selective PRD import on `alpha`: `PRD-clean` succeeds (complete closure), `PRD-dep` refuses!
+    let alpha_clean_dest = tmp.path().join("alpha-clean-dest");
+    let (ok_ac, j_ac, out_ac, err_ac) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            alpha_clean_dest.to_str().expect("utf8"),
+            "--prd",
+            "PRD-clean",
+            "--source",
+            alpha_src.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(ok_ac, "PRD-clean must succeed: {out_ac} / {err_ac}");
+    assert_eq!(
+        j_ac["data"]["project_outcomes"][0]["outcome"],
+        json!("applied")
+    );
+    assert!(alpha_clean_dest.join("import-receipt.json").is_file());
+
+    let alpha_dep_dest = tmp.path().join("alpha-dep-dest");
+    let (ok_ad, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            alpha_dep_dest.to_str().expect("utf8"),
+            "--prd",
+            "PRD-dep",
+            "--source",
+            alpha_src.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(!ok_ad, "PRD-dep must fail closed on incomplete closure");
+    assert!(!alpha_dep_dest.exists());
+
+    // 7. Unverifiable claim (`stale`) blocks `alpha`, then releasing claim lets full `alpha` import succeed!
+    exec_python_sqlite_sql(
+        &alpha_src.join("state.db"),
+        "UPDATE claims SET status = 'stale' WHERE id = 'C90010001';",
+    );
+    let (ok_st, j_st, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            legacy_home.to_str().expect("utf8"),
+            "--map-path",
+            &map_arg,
+            "--project",
+            &alpha_key,
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(!ok_st, "stale claim must block alpha");
+    assert_eq!(
+        j_st["error"]["details"]["project_outcomes"][0]["error_code"],
+        json!("unverifiable_source_claims")
+    );
+    assert!(!alpha_dest.exists());
+
+    exec_python_sqlite_sql(
+        &alpha_src.join("state.db"),
+        "UPDATE claims SET status = 'released' WHERE id = 'C90010001'; UPDATE tasks SET status = 'ready' WHERE id = 'T001';",
+    );
+    let alpha_src_released_hashes = snapshot_tree_hashes(&alpha_src);
+    let (ok_alpha_go, j_alpha_go, out_ag, err_ag) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            legacy_home.to_str().expect("utf8"),
+            "--map-path",
+            &map_arg,
+            "--project",
+            &alpha_key,
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        ok_alpha_go,
+        "released alpha import failed: {out_ag} / {err_ag}"
+    );
+    assert_eq!(
+        j_alpha_go["data"]["project_outcomes"][0]["outcome"],
+        json!("applied")
+    );
+    assert!(alpha_dest.join("import-receipt.json").is_file());
+    assert_eq!(alpha_src_released_hashes, snapshot_tree_hashes(&alpha_src));
+
+    // 8. Full home rerun is now 100% idempotent no-op across BOTH `alpha` and `beta`!
+    let (ok_noop, j_noop, out_n, err_n) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            legacy_home.to_str().expect("utf8"),
+            "--map-path",
+            &map_arg,
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(ok_noop, "idempotent home rerun failed: {out_n} / {err_n}");
+    assert_eq!(j_noop["data"]["all_noop"], json!(true));
+    assert_eq!(j_noop["data"]["summary"]["unchanged_count"], json!(2));
+
+    // 9. Post-import Rust edit on `beta` causes conflict by default, leaves legacy `beta_src` untouched,
+    //    and explicit `--replace --apply --expected-revision` backs up & replaces cleanly!
+    let beta_src_before = snapshot_tree_hashes(&beta_src);
+    {
+        let store = Store::open(&beta_dest).expect("open beta dest");
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: TaskId::new("T800").expect("T800"),
+                    prd_id: PrdId::new("PRD-beta").expect("PRD-beta"),
+                    title: "Independent Rust beta task".to_owned(),
+                    acceptance_criteria: vec!["isolated".to_owned()],
+                    verification_contract: VerificationContract::default(),
+                    depends_on: Vec::new(),
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                },
+                ActorId::new("rust-handoff-op").expect("actor"),
+                Timestamp::parse_rfc3339_z("2026-12-05T00:00:00Z").expect("ts"),
+            )
+            .expect("create rust task on beta");
+    }
+    assert_eq!(beta_src_before, snapshot_tree_hashes(&beta_src));
+
+    let (ok_conf, j_conf, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            legacy_home.to_str().expect("utf8"),
+            "--map-path",
+            &map_arg,
+            "--project",
+            &beta_key,
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_conf,
+        "post-import Rust edit on beta must cause conflict"
+    );
+    assert_eq!(
+        j_conf["error"]["details"]["project_outcomes"][0]["error_code"],
+        json!("target_conflict")
+    );
+
+    let (ok_rp, j_rp, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            legacy_home.to_str().expect("utf8"),
+            "--map-path",
+            &map_arg,
+            "--project",
+            &beta_key,
+            "--replace",
+            "--json",
+        ],
+    );
+    assert!(ok_rp);
+    let beta_rev = j_rp["data"]["projects"][0]["conflict"]["current_revision"]["revision_id"]
+        .as_str()
+        .expect("beta revision_id")
+        .to_owned();
+
+    let (ok_rep, j_rep, out_r, err_r) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--source",
+            legacy_home.to_str().expect("utf8"),
+            "--map-path",
+            &map_arg,
+            "--project",
+            &beta_key,
+            "--replace",
+            "--apply",
+            "--expected-revision",
+            &beta_rev,
+            "--json",
+        ],
+    );
+    assert!(
+        ok_rep,
+        "explicit --replace --apply on beta failed: {out_r} / {err_r}"
+    );
+    assert_eq!(
+        j_rep["data"]["project_outcomes"][0]["outcome"],
+        json!("replaced")
+    );
+    assert!(
+        Path::new(
+            j_rep["data"]["project_outcomes"][0]["backup_dir"]
+                .as_str()
+                .expect("backup_dir")
+        )
+        .join("backup-manifest.json")
+        .is_file()
+    );
+    assert_eq!(beta_src_before, snapshot_tree_hashes(&beta_src));
+}
