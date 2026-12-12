@@ -477,7 +477,7 @@ fn import_preview_inventories_home_local_conflicts_worktrees_and_never_mutates_o
     assert_eq!(payload["command"], json!("import"));
     let data = &payload["data"];
     assert_eq!(data["mode"], json!("preview"));
-    assert_eq!(data["apply_enabled"], json!(false));
+    assert_eq!(data["apply_enabled"], json!(true));
     assert_eq!(data["wrote_any_files"], json!(false));
 
     let projects = data["projects"].as_array().expect("projects array");
@@ -4317,4 +4317,1323 @@ VALUES ('PRD-bs', 'binsec-demo', 'Lean Fixture PRD', 'draft', 'BinSec', 0, 1, '{
 
     // Final destination remained 100% byte-identical across ALL failure scenarios!
     assert_eq!(dest_before, snapshot_tree_hashes(&dest));
+}
+
+// ---------------------------------------------------------------------------
+// T020 AC1, AC2, AC3: Apply validated imports, unit backup/replace, CAS,
+// active target writer/claim exclusion, crash recovery, per-project outcomes,
+// post-import independence, and active/released/unverifiable PRD closure.
+// ---------------------------------------------------------------------------
+
+fn exec_python_sqlite_sql(db_path: &Path, sql: &str) {
+    let script = r#"
+import sqlite3, sys
+db_path, sql = sys.argv[1:3]
+conn = sqlite3.connect(db_path)
+conn.executescript(sql)
+conn.commit()
+conn.close()
+"#;
+    let out = Command::new("python3")
+        .args(["-c", script, db_path.to_str().expect("utf8"), sql])
+        .output()
+        .expect("run python3 sqlite3 helper");
+    assert!(
+        out.status.success(),
+        "python3 sqlite3 exec failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn import_apply_idempotent_noop_conflict_replace_backup_cas_writer_claim_and_safety_guards() {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("home");
+    let rs_home = tmp.path().join("rs-home");
+    let py_v1_src = tmp.path().join("py-v1-src");
+    let py_v2_src = tmp.path().join("py-v2-src");
+    let dest = tmp.path().join("rust-dest");
+    fs::create_dir_all(&user_home).expect("mkdir home");
+    fs::create_dir_all(&py_v1_src).expect("mkdir v1");
+    fs::create_dir_all(&py_v2_src).expect("mkdir v2");
+
+    let prd_v1_bytes = fs::read(fixture_import_dir().join("lean-prd.md")).expect("read lean prd");
+    let prd_v1_sha = sha256_hex(&prd_v1_bytes);
+    let sql_v1 = format!(
+        r#"
+INSERT INTO projects VALUES ('proj-v1', 'Project V1', 'V1 test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES ('PRD-v1', 'proj-v1', 'V1 Import PRD', 'approved', 'V1 summary', 1, 1, '{prd_v1_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO features VALUES ('F1', 'PRD-v1', 'Core', 'Core feature', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES ('T001', 'F1', 'PRD-v1', 'V1 Task One', 'Desc', 'ready', 'high', 'feature', '[]', '[]', '{{}}', '["V1 works"]', '[]', '{{"commands":["cargo test -q"]}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &py_v1_src.join("state.db"),
+        &sql_v1,
+        &[("PRD-v1", &prd_v1_bytes)],
+    );
+
+    let prd_v2_bytes =
+        fs::read(fixture_import_dir().join("rich-fragment-prd.md")).expect("read rich prd");
+    let prd_v2_sha = sha256_hex(&prd_v2_bytes);
+    let sql_v2 = format!(
+        r#"
+INSERT INTO projects VALUES ('proj-v2', 'Project V2', 'V2 test', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES ('PRD-v2', 'proj-v2', 'V2 Replacement PRD', 'approved', 'V2 summary', 1, 1, '{prd_v2_sha}', 'utf-8', 'available', 1, '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z');
+INSERT INTO features VALUES ('F1', 'PRD-v2', 'Core V2', 'V2 feature', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES ('T001', 'F1', 'PRD-v2', 'V2 Task Alpha', 'Desc V2', 'ready', 'high', 'feature', '[]', '[]', '{{}}', '["V2 works"]', '[]', '{{"commands":["cargo test -q"]}}', '[]', '[]', 1, '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &py_v2_src.join("state.db"),
+        &sql_v2,
+        &[("PRD-v2", &prd_v2_bytes)],
+    );
+
+    let v1_src_before = snapshot_tree_hashes(&py_v1_src);
+
+    // 1. Fresh `--apply` creates destination + `import-receipt.json` (0600) and never mutates source.
+    let (ok1, j1, out1, err1) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            py_v1_src.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(ok1, "fresh --apply failed: {out1} / {err1}");
+    assert_eq!(j1["data"]["mode"], json!("apply"));
+    assert_eq!(j1["data"]["wrote_any_files"], json!(true));
+    assert_eq!(
+        j1["data"]["project_outcomes"][0]["outcome"],
+        json!("applied")
+    );
+    assert!(dest.join("import-receipt.json").is_file());
+    assert!(dest.join("prds/PRD-v1.md").is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dest.join("import-receipt.json"))
+            .expect("receipt meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "import-receipt.json must be 0600");
+    }
+    assert_eq!(v1_src_before, snapshot_tree_hashes(&py_v1_src));
+    let dest_after_v1 = snapshot_tree_hashes(&dest);
+
+    // 2. Identical rerun returns idempotent no-op (`unchanged`, `wrote: false`) with 0 destination mutations!
+    let (ok2, j2, out2, err2) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            py_v1_src.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(ok2, "idempotent rerun failed: {out2} / {err2}");
+    assert_eq!(j2["data"]["wrote_any_files"], json!(false));
+    assert_eq!(j2["data"]["all_noop"], json!(true));
+    assert_eq!(
+        j2["data"]["project_outcomes"][0]["outcome"],
+        json!("unchanged")
+    );
+    assert_eq!(j2["data"]["project_outcomes"][0]["no_op"], json!(true));
+    assert_eq!(dest_after_v1, snapshot_tree_hashes(&dest));
+
+    // 3. Changed source (V2) refused by default without `--replace`.
+    let (ok_chg, j_chg, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            py_v2_src.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_chg,
+        "changed source must refuse existing destination by default"
+    );
+    assert_eq!(
+        j_chg["error"]["details"]["project_outcomes"][0]["error_code"],
+        json!("target_conflict")
+    );
+    assert_eq!(dest_after_v1, snapshot_tree_hashes(&dest));
+
+    // 4. Subsequent Rust edit on destination causes EVEN the identical V1 source to conflict!
+    let actor = ActorId::new("rust-editor").expect("actor");
+    let now = Timestamp::parse_rfc3339_z("2026-12-03T00:00:00Z").expect("ts");
+    {
+        let store = Store::open(&dest).expect("open dest");
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: TaskId::new("T900").expect("T900"),
+                    prd_id: PrdId::new("PRD-v1").expect("PRD-v1"),
+                    title: "Post-import Rust task".to_owned(),
+                    acceptance_criteria: vec!["edited".to_owned()],
+                    verification_contract: VerificationContract::default(),
+                    depends_on: Vec::new(),
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                },
+                actor.clone(),
+                now,
+            )
+            .expect("create post-import task");
+    }
+    let (ok_div, j_div, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            py_v1_src.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_div,
+        "subsequent Rust edit on destination must cause identical import to conflict"
+    );
+    assert_eq!(
+        j_div["error"]["details"]["project_outcomes"][0]["error_code"],
+        json!("target_conflict")
+    );
+
+    // 5. Add an extra destination artifact and verify `--replace` preview lists EVERY existing
+    //    PRD and artifact that replacement would remove + live `current_revision`.
+    fs::create_dir_all(dest.join("artifacts")).expect("mkdir artifacts");
+    fs::write(
+        dest.join("artifacts/extra-note.txt"),
+        b"custom rust artifact\n",
+    )
+    .expect("write artifact");
+    let (ok_prev, j_prev, out_prev, err_prev) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            py_v2_src.to_str().expect("utf8"),
+            "--replace",
+            "--json",
+        ],
+    );
+    assert!(ok_prev, "replace preview failed: {out_prev} / {err_prev}");
+    let proj_prev = &j_prev["data"]["projects"][0];
+    assert_eq!(proj_prev["status"], json!("replace_preview"));
+    let conflict = &proj_prev["conflict"];
+    let removed = conflict["removed_on_replace"]
+        .as_array()
+        .expect("removed_on_replace array");
+    assert!(
+        removed.iter().any(|v| v == "prds/PRD-v1.md"),
+        "preview must list existing PRD: {removed:?}"
+    );
+    assert!(
+        removed.iter().any(|v| v == "artifacts/extra-note.txt"),
+        "preview must list existing artifact: {removed:?}"
+    );
+    let live_rev = conflict["current_revision"]["revision_id"]
+        .as_str()
+        .expect("current_revision.revision_id")
+        .to_owned();
+
+    let dest_before_guards = snapshot_tree_hashes(&dest);
+
+    // 6. Unexpected `--expected-revision` fails closed BEFORE backup or replacement.
+    let (ok_bad_rev, j_bad_rev, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            py_v2_src.to_str().expect("utf8"),
+            "--replace",
+            "--apply",
+            "--expected-revision",
+            "seq:999:events:0000000000000000000000000000000000000000000000000000000000000000",
+            "--json",
+        ],
+    );
+    assert!(!ok_bad_rev, "wrong expected revision must fail closed");
+    assert_eq!(
+        j_bad_rev["error"]["details"]["project_outcomes"][0]["error_code"],
+        json!("unexpected_destination_revision")
+    );
+    assert_eq!(dest_before_guards, snapshot_tree_hashes(&dest));
+    assert!(!rs_home.join(".import-backups").exists());
+
+    // 7. Active target claim blocks `--replace --apply` BEFORE backup/replacement.
+    let claim_id = ClaimId::new("CLM-T020-TGT1").expect("claim id");
+    {
+        let store = Store::open(&dest).expect("open dest");
+        let ts_claim = Timestamp::parse_rfc3339_z("2026-12-03T00:01:00Z").expect("ts");
+        let approval = anvil_core::ApprovalAuthority::HumanConfirmed {
+            approver: actor.clone(),
+            confirmed: true,
+        };
+        store
+            .transition_prd(
+                &PrdId::new("PRD-v1").expect("PRD-v1"),
+                PrdStatus::Approved,
+                Some("approved in Rust".to_owned()),
+                Some(&approval),
+                actor.clone(),
+                ts_claim,
+            )
+            .expect("approve prd in rust");
+        store
+            .transition_task(
+                &TaskId::new("T001").expect("T001"),
+                TaskStatus::Ready,
+                None,
+                actor.clone(),
+                ts_claim,
+            )
+            .expect("mark T001 ready in rust");
+        store
+            .claim_task(ClaimTaskInput {
+                task_id: TaskId::new("T001").expect("T001"),
+                claim_id: claim_id.clone(),
+                holder: actor.clone(),
+                lease_ttl_secs: 3600,
+                max_claim_age_secs: 7200,
+                identity: ClaimIdentity::default(),
+                now: ts_claim,
+            })
+            .expect("claim target task");
+    }
+    let (ok_tclaim, j_tclaim, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            py_v2_src.to_str().expect("utf8"),
+            "--replace",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(!ok_tclaim, "active target claim must block replacement");
+    assert_eq!(
+        j_tclaim["error"]["details"]["project_outcomes"][0]["error_code"],
+        json!("active_destination_claims")
+    );
+    assert!(
+        !j_tclaim["error"]["details"]["project_outcomes"][0]["active_claim_blockers"]
+            .as_array()
+            .expect("blockers")
+            .is_empty()
+    );
+    // Release the target claim cleanly.
+    {
+        let store = Store::open(&dest).expect("open dest");
+        store
+            .release_claim(
+                &claim_id,
+                "finished before replacement",
+                actor.clone(),
+                Timestamp::parse_rfc3339_z("2026-12-03T00:02:00Z").expect("ts"),
+            )
+            .expect("release target claim");
+    }
+
+    // 8. Active target writer (`state.lock` held AND non-empty `state.db-wal`) fail closed BEFORE replacement.
+    {
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dest.join("state.lock"))
+            .expect("open dest state.lock");
+        lock_file.lock().expect("hold dest state.lock");
+        let (ok_lock, j_lock, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+            &[
+                "import",
+                "--state-dir",
+                dest.to_str().expect("utf8"),
+                "--source",
+                py_v2_src.to_str().expect("utf8"),
+                "--replace",
+                "--apply",
+                "--json",
+            ],
+        );
+        assert!(
+            !ok_lock,
+            "held destination state.lock must block replacement"
+        );
+        assert_eq!(
+            j_lock["error"]["details"]["project_outcomes"][0]["error_code"],
+            json!("active_destination_writer")
+        );
+    }
+    {
+        let fake_wal = dest.join("state.db-wal");
+        fs::write(&fake_wal, b"uncheckpointed wal bytes").expect("write fake wal");
+        let (ok_wal, j_wal, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+            &[
+                "import",
+                "--state-dir",
+                dest.to_str().expect("utf8"),
+                "--source",
+                py_v2_src.to_str().expect("utf8"),
+                "--replace",
+                "--apply",
+                "--json",
+            ],
+        );
+        assert!(!ok_wal, "non-empty destination WAL must block replacement");
+        assert_eq!(
+            j_wal["error"]["details"]["project_outcomes"][0]["error_code"],
+            json!("active_destination_writer")
+        );
+        fs::remove_file(&fake_wal).expect("remove fake wal");
+    }
+
+    // 9. Source/destination overlap and symlink escape fail closed BEFORE replacement.
+    let (ok_ov, j_ov, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            dest.to_str().expect("utf8"),
+            "--replace",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(!ok_ov, "source/destination overlap must fail closed");
+    assert_eq!(
+        j_ov["error"]["details"]["project_outcomes"][0]["error_code"],
+        json!("source_target_overlap")
+    );
+
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("outside-secret.txt");
+        fs::write(&outside, b"do not touch").expect("write outside");
+        let bad_link = dest.join("artifacts/escape-link.txt");
+        std::os::unix::fs::symlink(&outside, &bad_link).expect("symlink");
+        let (ok_sym, _, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+            &[
+                "import",
+                "--state-dir",
+                dest.to_str().expect("utf8"),
+                "--source",
+                py_v2_src.to_str().expect("utf8"),
+                "--replace",
+                "--apply",
+                "--json",
+            ],
+        );
+        assert!(
+            !ok_sym,
+            "symlink inside destination must fail before replacement"
+        );
+        fs::remove_file(&bad_link).expect("remove symlink");
+    }
+
+    // 10. Explicit `--replace --apply --expected-revision <current>` backs up the whole destination
+    //     as a unit and atomically replaces it WITHOUT merging event histories!
+    let (ok_prev2, j_prev2, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            py_v2_src.to_str().expect("utf8"),
+            "--replace",
+            "--json",
+        ],
+    );
+    assert!(ok_prev2);
+    let current_rev = j_prev2["data"]["projects"][0]["conflict"]["current_revision"]["revision_id"]
+        .as_str()
+        .expect("current revision id")
+        .to_owned();
+    assert_ne!(
+        current_rev, live_rev,
+        "claiming and releasing a task must advance destination revision"
+    );
+
+    let (ok_rep, j_rep, out_rep, err_rep) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            py_v2_src.to_str().expect("utf8"),
+            "--replace",
+            "--apply",
+            "--expected-revision",
+            &current_rev,
+            "--json",
+        ],
+    );
+    assert!(
+        ok_rep,
+        "explicit --replace --apply failed: {out_rep} / {err_rep}"
+    );
+    let rep_outcome = &j_rep["data"]["project_outcomes"][0];
+    assert_eq!(rep_outcome["outcome"], json!("replaced"));
+    assert_eq!(rep_outcome["wrote"], json!(true));
+    let backup_dir = PathBuf::from(rep_outcome["backup_dir"].as_str().expect("backup_dir"));
+    let backup_manifest_sha = rep_outcome["backup_manifest_sha256"]
+        .as_str()
+        .expect("backup_manifest_sha256");
+    let manifest_bytes =
+        fs::read(backup_dir.join("backup-manifest.json")).expect("read backup-manifest.json");
+    assert_eq!(sha256_hex(&manifest_bytes), backup_manifest_sha);
+    assert_eq!(
+        fs::read(backup_dir.join("state/artifacts/extra-note.txt")).expect("backed up artifact"),
+        b"custom rust artifact\n"
+    );
+    assert!(backup_dir.join("state/prds/PRD-v1.md").is_file());
+
+    // Destination was replaced as a unit: V2 PRD present, V1 PRD & artifact gone, zero merged history!
+    assert!(dest.join("prds/PRD-v2.md").is_file());
+    assert!(!dest.join("prds/PRD-v1.md").exists());
+    assert!(!dest.join("artifacts/extra-note.txt").exists());
+    let mut ro = ReadOnlyStore::open(&dest).expect("open replaced dest");
+    let replay = ro
+        .verify_replay_equivalence_readonly()
+        .expect("replay check");
+    assert!(replay.matches);
+    let snap = ro.canonical_snapshot().expect("snapshot");
+    assert!(
+        snap.document
+            .prds
+            .iter()
+            .any(|p| p.prd_id.as_str() == "PRD-v2")
+    );
+    assert!(
+        !snap
+            .document
+            .prds
+            .iter()
+            .any(|p| p.prd_id.as_str() == "PRD-v1"),
+        "replacement must never merge old and new event histories"
+    );
+    assert!(
+        !snap
+            .document
+            .tasks
+            .iter()
+            .any(|t| t.task_id.as_str() == "T900"),
+        "post-import V1 task must not survive unit replacement"
+    );
+}
+
+#[test]
+fn import_apply_crash_recovery_from_verified_backup_completed_receipt_and_multi_project_explicit_outcomes()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("home");
+    let rs_home = tmp.path().join("rs-home");
+    let py_v1 = tmp.path().join("py-v1");
+    let py_v2 = tmp.path().join("py-v2");
+    let dest = tmp.path().join("dest-state");
+    fs::create_dir_all(&user_home).expect("mkdir home");
+    fs::create_dir_all(&py_v1).expect("mkdir v1");
+    fs::create_dir_all(&py_v2).expect("mkdir v2");
+
+    let md1 = fs::read(fixture_import_dir().join("lean-prd.md")).expect("read lean prd");
+    let md2 = fs::read(fixture_import_dir().join("rich-fragment-prd.md")).expect("read rich prd");
+    let sha1 = sha256_hex(&md1);
+    let sha2 = sha256_hex(&md2);
+
+    let sql1 = format!(
+        r#"
+INSERT INTO projects VALUES ('rec-v1', 'Rec V1', 'V1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES ('PRD-rec1', 'rec-v1', 'Recovery V1', 'approved', 'V1', 1, 1, '{sha1}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    let sql2 = format!(
+        r#"
+INSERT INTO projects VALUES ('rec-v2', 'Rec V2', 'V2', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES ('PRD-rec2', 'rec-v2', 'Recovery V2', 'approved', 'V2', 1, 1, '{sha2}', 'utf-8', 'available', 1, '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(&py_v1.join("state.db"), &sql1, &[("PRD-rec1", &md1)]);
+    build_python_v28_db_from_sql(&py_v2.join("state.db"), &sql2, &[("PRD-rec2", &md2)]);
+
+    // Apply V1, then replace with V2 once to obtain a genuine verified unit backup of V1!
+    let (ok_v1, _, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            py_v1.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(ok_v1);
+    let v1_hashes = snapshot_tree_hashes(&dest);
+
+    let (ok_rep, j_rep, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            py_v2.to_str().expect("utf8"),
+            "--replace",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(ok_rep);
+    let v1_backup_dir = j_rep["data"]["project_outcomes"][0]["backup_dir"]
+        .as_str()
+        .expect("backup_dir")
+        .to_owned();
+    let v1_backup_manifest_sha = j_rep["data"]["project_outcomes"][0]["backup_manifest_sha256"]
+        .as_str()
+        .expect("backup_manifest_sha256")
+        .to_owned();
+    let v2_receipt: Value = serde_json::from_slice(
+        &fs::read(dest.join("import-receipt.json")).expect("read v2 receipt"),
+    )
+    .expect("parse v2 receipt");
+
+    let txn_path = tmp.path().join(".dest-state.import-txn.json");
+
+    // 1. Interrupted AFTER completed swap (destination already has valid completed V2 receipt,
+    //    but crashed before deleting `.import-txn.json`): retry recognizes completed receipt!
+    let completed_txn = json!({
+        "txn_version": 1,
+        "txn_id": "txn-completed-sim",
+        "created_at": "2026-12-03T00:00:00Z",
+        "phase": "swapping",
+        "target_state_dir": dest.display().to_string(),
+        "previous_target_existed": true,
+        "backup_dir": v1_backup_dir,
+        "backup_manifest_sha256": v1_backup_manifest_sha,
+        "expected_receipt_import_id": v2_receipt["import_id"],
+        "expected_staged_state_sha256": v2_receipt["imported_state_sha256"],
+        "expected_staged_events_sha256": v2_receipt["imported_events_sha256"],
+    });
+    fs::write(
+        &txn_path,
+        serde_json::to_vec_pretty(&completed_txn).expect("json"),
+    )
+    .expect("write completed txn");
+
+    let (ok_rec_done, j_rec_done, out_rd, err_rd) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            py_v2.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        ok_rec_done,
+        "retry after completed swap must recognize completed receipt: {out_rd} / {err_rd}"
+    );
+    assert_eq!(
+        j_rec_done["data"]["project_outcomes"][0]["outcome"],
+        json!("unchanged")
+    );
+    assert_eq!(
+        j_rec_done["data"]["project_outcomes"][0]["recovery_action"],
+        json!("recognized_completed_receipt")
+    );
+    assert!(
+        !txn_path.exists(),
+        "completed txn journal must be cleaned up"
+    );
+
+    // 2. Interrupted MID-REPLACE (half-converted destination: missing `state.db`, stray `half.tmp`):
+    //    retry WITHOUT `--replace` recovers V1 byte-for-byte from verified backup and refuses overwrite!
+    fs::remove_dir_all(&dest).expect("remove dest");
+    fs::create_dir_all(&dest).expect("mkdir broken dest");
+    fs::write(dest.join("half-converted.tmp"), b"partial crash garbage").expect("write half");
+    let crashed_txn = json!({
+        "txn_version": 1,
+        "txn_id": "txn-crashed-mid-swap",
+        "created_at": "2026-12-03T00:05:00Z",
+        "phase": "swapping",
+        "target_state_dir": dest.display().to_string(),
+        "previous_target_existed": true,
+        "backup_dir": v1_backup_dir,
+        "backup_manifest_sha256": v1_backup_manifest_sha,
+        "expected_receipt_import_id": "imp-never-finished",
+        "expected_staged_state_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "expected_staged_events_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    });
+    fs::write(
+        &txn_path,
+        serde_json::to_vec_pretty(&crashed_txn).expect("json"),
+    )
+    .expect("write crashed txn");
+
+    let (ok_rec_bak, j_rec_bak, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            py_v2.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_rec_bak,
+        "retry without --replace must recover V1 and refuse overwrite with V2"
+    );
+    assert_eq!(
+        j_rec_bak["error"]["details"]["project_outcomes"][0]["recovery_action"],
+        json!("restored_previous_destination_from_backup")
+    );
+    assert_eq!(
+        j_rec_bak["error"]["details"]["project_outcomes"][0]["error_code"],
+        json!("target_conflict")
+    );
+    assert!(!txn_path.exists());
+    assert!(!dest.join("half-converted.tmp").exists());
+    // Every non-lock file in V1 was restored byte-for-byte!
+    for (rel, expected_hash) in &v1_hashes {
+        let rel_str = rel.to_string_lossy();
+        if rel_str == "state.lock" || rel_str.ends_with("-wal") || rel_str.ends_with("-shm") {
+            continue;
+        }
+        if dest.join(rel).is_dir() {
+            continue;
+        }
+        let restored = fs::read(dest.join(rel)).expect("restored file missing");
+        assert_eq!(
+            &sha256_hex(&restored),
+            expected_hash,
+            "restored file {} must match V1 byte-for-byte",
+            rel.display()
+        );
+    }
+
+    // 3. Tampered backup during interrupted replacement fails closed (`corrupt_backup_recovery_failed`)!
+    let tampered_backup_dir = tmp.path().join("tampered-backup");
+    fs::create_dir_all(tampered_backup_dir.join("state")).expect("mkdir tampered");
+    fs::copy(
+        Path::new(&v1_backup_dir).join("backup-manifest.json"),
+        tampered_backup_dir.join("backup-manifest.json"),
+    )
+    .expect("copy manifest");
+    fs::write(
+        tampered_backup_dir.join("state/events.jsonl"),
+        b"tampered!\n",
+    )
+    .expect("tamper events");
+    let bad_txn = json!({
+        "txn_version": 1,
+        "txn_id": "txn-tampered-backup",
+        "created_at": "2026-12-03T00:06:00Z",
+        "phase": "swapping",
+        "target_state_dir": dest.display().to_string(),
+        "previous_target_existed": true,
+        "backup_dir": tampered_backup_dir.display().to_string(),
+        "backup_manifest_sha256": v1_backup_manifest_sha,
+        "expected_receipt_import_id": "imp-never-finished",
+        "expected_staged_state_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "expected_staged_events_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    });
+    fs::write(
+        &txn_path,
+        serde_json::to_vec_pretty(&bad_txn).expect("json"),
+    )
+    .expect("write bad txn");
+    let (ok_tamp, j_tamp, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            py_v2.to_str().expect("utf8"),
+            "--replace",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(!ok_tamp, "tampered backup must fail closed during recovery");
+    assert_eq!(
+        j_tamp["error"]["details"]["project_outcomes"][0]["error_code"],
+        json!("corrupt_backup_recovery_failed")
+    );
+    fs::remove_file(&txn_path).expect("cleanup bad txn");
+
+    // 4. Multi-project `--source <legacy_home> --apply` where Project A succeeds and Project B
+    //    fails (active source claim): exits non-zero while reporting explicit outcomes for BOTH!
+    let legacy_home = tmp.path().join("legacy-multi-home");
+    let repo_good = tmp.path().join("repo-good");
+    let repo_bad = tmp.path().join("repo-bad");
+    fs::create_dir_all(&repo_good).expect("mkdir repo_good");
+    fs::create_dir_all(&repo_bad).expect("mkdir repo_bad");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_good)
+            .status()
+            .expect("git init good")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_bad)
+            .status()
+            .expect("git init bad")
+            .success()
+    );
+    let good_canon = fs::canonicalize(&repo_good).expect("canon good");
+    let bad_canon = fs::canonicalize(&repo_bad).expect("canon bad");
+
+    let good_key = workspace_key_for_root(&good_canon);
+    let bad_key = workspace_key_for_root(&bad_canon);
+    let good_src = legacy_home
+        .join("workspaces")
+        .join(&good_key)
+        .join(".anvil");
+    let bad_src = legacy_home.join("workspaces").join(&bad_key).join(".anvil");
+    fs::create_dir_all(&good_src).expect("mkdir good src");
+    fs::create_dir_all(&bad_src).expect("mkdir bad src");
+    fs::create_dir_all(legacy_home.join("web")).expect("mkdir web");
+
+    build_python_v28_db_from_sql(&good_src.join("state.db"), &sql1, &[("PRD-rec1", &md1)]);
+
+    let sql_blocked = format!(
+        r#"
+INSERT INTO projects VALUES ('blk', 'Blocked Proj', 'Blocked', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES ('PRD-blk', 'blk', 'Recovery V2', 'approved', 'Blocked', 1, 1, '{sha2}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO features VALUES ('F1', 'PRD-blk', 'F1', 'Desc', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES ('T001', 'F1', 'PRD-blk', 'Blocked Task', 'Desc', 'claimed', 'high', 'feature', '[]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '["C11110001"]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO claims (id, task_id, claimed_by, claim_type, status, generation, created_at, lease_expires_at, last_heartbeat_at)
+VALUES ('C11110001', 'T001', 'legacy-worker', 'task', 'active', 1, '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &bad_src.join("state.db"),
+        &sql_blocked,
+        &[("PRD-blk", &md2)],
+    );
+
+    let ws_reg = json!({
+        "schema_id": "anvil.web.workspaces.v1",
+        "repositories": [
+            { "id": "aaaa", "label": "Good", "root": good_canon.display().to_string(), "project_id": "rec-v1", "expected_schema_version": 28, "source": "web_ui" },
+            { "id": "bbbb", "label": "Bad", "root": bad_canon.display().to_string(), "project_id": "blk", "expected_schema_version": 28, "source": "web_ui" }
+        ]
+    });
+    fs::write(
+        legacy_home.join("web/workspaces.json"),
+        serde_json::to_vec_pretty(&ws_reg).expect("ws reg"),
+    )
+    .expect("write ws reg");
+
+    let multi_rs_home = tmp.path().join("multi-rs-home");
+    let (ok_multi, j_multi, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &multi_rs_home)],
+        &[
+            "import",
+            "--source",
+            legacy_home.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_multi,
+        "partial multi-project failure must exit non-zero"
+    );
+    let outcomes = j_multi["error"]["details"]["project_outcomes"]
+        .as_array()
+        .expect("project_outcomes array");
+    assert_eq!(
+        outcomes.len(),
+        2,
+        "must report explicit outcome for every project: {outcomes:#?}"
+    );
+    assert_eq!(
+        j_multi["error"]["details"]["summary"]["applied_count"],
+        json!(1)
+    );
+    assert_eq!(
+        j_multi["error"]["details"]["summary"]["refused_count"],
+        json!(1)
+    );
+
+    let good_out = outcomes
+        .iter()
+        .find(|o| o["project_key"].as_str() == Some(good_key.as_str()))
+        .expect("good project outcome");
+    assert_eq!(good_out["outcome"], json!("applied"));
+    assert_eq!(good_out["wrote"], json!(true));
+    assert!(
+        multi_rs_home
+            .join("workspaces")
+            .join(&good_key)
+            .join(ANVIL_STATE_DIRNAME)
+            .join("import-receipt.json")
+            .is_file()
+    );
+
+    let bad_out = outcomes
+        .iter()
+        .find(|o| o["project_key"].as_str() == Some(bad_key.as_str()))
+        .expect("bad project outcome");
+    assert_eq!(bad_out["outcome"], json!("refused"));
+    assert_eq!(bad_out["wrote"], json!(false));
+    assert_eq!(bad_out["error_code"], json!("active_source_claims"));
+    assert!(
+        !multi_rs_home
+            .join("workspaces")
+            .join(&bad_key)
+            .join(ANVIL_STATE_DIRNAME)
+            .exists(),
+        "blocked project destination must never be created"
+    );
+}
+
+#[test]
+fn import_apply_post_import_independence_zero_lease_transfer_and_active_released_unverifiable_prd_closure()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_home = tmp.path().join("home");
+    let rs_home = tmp.path().join("rs-home");
+    let py_src = tmp.path().join("py-multi-prd");
+    let dest_active = tmp.path().join("dest-active");
+    let dest_clean = tmp.path().join("dest-clean");
+    let dest_dep = tmp.path().join("dest-dep");
+    fs::create_dir_all(&user_home).expect("mkdir home");
+    fs::create_dir_all(&py_src).expect("mkdir py_src");
+
+    let md_active = fs::read(fixture_import_dir().join("lean-prd.md")).expect("read lean prd");
+    let md_clean =
+        fs::read(fixture_import_dir().join("rich-fragment-prd.md")).expect("read rich prd");
+    let md_dep = md_active.clone();
+
+    let sha_active = sha256_hex(&md_active);
+    let sha_clean = sha256_hex(&md_clean);
+    let sha_dep = sha256_hex(&md_dep);
+
+    let sql = format!(
+        r#"
+INSERT INTO projects VALUES ('multi-prd', 'Multi PRD', 'Closure test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES
+  ('PRD-active', 'multi-prd', 'Active PRD', 'approved', 'Active', 1, 1, '{sha_active}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('PRD-clean', 'multi-prd', 'Clean PRD', 'approved', 'Clean', 0, 1, '{sha_clean}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('PRD-dep', 'multi-prd', 'Dependent PRD', 'approved', 'Dep', 0, 1, '{sha_dep}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO features VALUES
+  ('F-act', 'PRD-active', 'Active F', 'Desc', 'proposed', '[]', '[]'),
+  ('F-cln', 'PRD-clean', 'Clean F', 'Desc', 'proposed', '[]', '[]'),
+  ('F-dep', 'PRD-dep', 'Dep F', 'Desc', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES
+  ('T001', 'F-act', 'PRD-active', 'Active Claim Task', 'Desc', 'claimed', 'high', 'feature', '[]', '[]', '{{}}', '["AC1"]', '[]', '{{"commands":["cargo test -q"]}}', '[]', '["C77770001"]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('T002', 'F-cln', 'PRD-clean', 'Independent Clean Task', 'Desc', 'ready', 'high', 'feature', '[]', '[]', '{{}}', '["AC2"]', '[]', '{{"commands":["cargo test -q"]}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('T003', 'F-dep', 'PRD-dep', 'Cross-PRD Dep Task', 'Desc', 'drafted', 'high', 'feature', '["T001"]', '[]', '{{}}', '["AC3"]', '[]', '{{"commands":["cargo test -q"]}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO claims (id, task_id, claimed_by, claim_type, status, generation, created_at, lease_expires_at, last_heartbeat_at)
+VALUES ('C77770001', 'T001', 'legacy-session-agent', 'task', 'active', 1, '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &py_src.join("state.db"),
+        &sql,
+        &[
+            ("PRD-active", &md_active),
+            ("PRD-clean", &md_clean),
+            ("PRD-dep", &md_dep),
+        ],
+    );
+    let src_before_active = snapshot_tree_hashes(&py_src);
+
+    // 1. Active claim case: preview reports blockers; apply returns non-zero without creating
+    //    destination or changing source claims!
+    let (ok_prev_act, j_prev_act, out_pa, err_pa) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_active.to_str().expect("utf8"),
+            "--prd",
+            "PRD-active",
+            "--source",
+            py_src.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        ok_prev_act,
+        "preview should succeed while reporting blocker: {out_pa} / {err_pa}"
+    );
+    assert_eq!(
+        j_prev_act["data"]["projects"][0]["status"],
+        json!("blocked")
+    );
+    let blockers = j_prev_act["data"]["projects"][0]["active_claim_blockers"]
+        .as_array()
+        .expect("active_claim_blockers");
+    assert!(
+        blockers.iter().any(|b| b["claim_id"] == "C77770001"),
+        "preview must report active source claim blocker C77770001: {blockers:?}"
+    );
+    assert!(!dest_active.exists());
+
+    let (ok_apply_act, j_apply_act, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_active.to_str().expect("utf8"),
+            "--prd",
+            "PRD-active",
+            "--source",
+            py_src.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_apply_act,
+        "apply with active source claim must return non-zero"
+    );
+    assert_eq!(
+        j_apply_act["error"]["details"]["project_outcomes"][0]["error_code"],
+        json!("active_source_claims")
+    );
+    assert!(
+        !dest_active.exists(),
+        "blocked PRD must not create destination"
+    );
+    assert_eq!(src_before_active, snapshot_tree_hashes(&py_src));
+
+    // 2. Other selected PRDs proceed ONLY with complete dependency closure:
+    //    `PRD-clean` succeeds, while `PRD-dep` (depends on `PRD-active`'s `T001`) fails closed!
+    let (ok_clean, j_clean, out_cln, err_cln) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_clean.to_str().expect("utf8"),
+            "--prd",
+            "PRD-clean",
+            "--source",
+            py_src.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        ok_clean,
+        "independent PRD-clean must succeed: {out_cln} / {err_cln}"
+    );
+    assert_eq!(
+        j_clean["data"]["project_outcomes"][0]["outcome"],
+        json!("applied")
+    );
+    assert!(dest_clean.join("prds/PRD-clean.md").is_file());
+
+    let (ok_dep, j_dep, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_dep.to_str().expect("utf8"),
+            "--prd",
+            "PRD-dep",
+            "--source",
+            py_src.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_dep,
+        "PRD-dep with incomplete dependency closure must fail closed"
+    );
+    assert!(
+        j_dep["error"]["details"]["project_outcomes"][0]["conversion_report"]["missing"]
+            .as_array()
+            .expect("missing")
+            .iter()
+            .any(|m| m["code"] == "outside_selection_dependency"),
+        "expected outside_selection_dependency: {j_dep}"
+    );
+    assert!(!dest_dep.exists());
+
+    // 3. Stale claim status -> still blocks preview & apply (`unverifiable_source_claims`).
+    exec_python_sqlite_sql(
+        &py_src.join("state.db"),
+        "UPDATE claims SET status = 'stale' WHERE id = 'C77770001';",
+    );
+    let (ok_stale_prev, j_stale_prev, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_active.to_str().expect("utf8"),
+            "--prd",
+            "PRD-active",
+            "--source",
+            py_src.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(ok_stale_prev);
+    assert_eq!(
+        j_stale_prev["data"]["projects"][0]["status"],
+        json!("blocked")
+    );
+
+    let (ok_stale_app, j_stale_app, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_active.to_str().expect("utf8"),
+            "--prd",
+            "PRD-active",
+            "--source",
+            py_src.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(!ok_stale_app, "stale source claim must block apply");
+    assert_eq!(
+        j_stale_app["error"]["details"]["project_outcomes"][0]["error_code"],
+        json!("unverifiable_source_claims")
+    );
+    assert!(!dest_active.exists());
+
+    // 4. Release the claim in source, but add non-empty `-wal` -> unverifiable still blocks!
+    exec_python_sqlite_sql(
+        &py_src.join("state.db"),
+        "UPDATE claims SET status = 'released' WHERE id = 'C77770001'; UPDATE tasks SET status = 'ready' WHERE id = 'T001';",
+    );
+    let py_wal = py_src.join("state.db-wal");
+    fs::write(&py_wal, b"active python wal frame").expect("write py wal");
+    let (ok_wal_app, j_wal_app, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_active.to_str().expect("utf8"),
+            "--prd",
+            "PRD-active",
+            "--source",
+            py_src.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(!ok_wal_app, "unverifiable non-empty WAL must block apply");
+    assert_eq!(
+        j_wal_app["error"]["details"]["project_outcomes"][0]["error_code"],
+        json!("unverifiable_source_claims")
+    );
+    assert!(!dest_active.exists());
+    fs::remove_file(&py_wal).expect("remove py wal");
+
+    // 5. Released claim + clean source -> revalidated preview is Mapped & apply succeeds with
+    //    ZERO active claims / leases transferred!
+    let (ok_rel_prev, j_rel_prev, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_active.to_str().expect("utf8"),
+            "--prd",
+            "PRD-active",
+            "--source",
+            py_src.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(ok_rel_prev);
+    assert_eq!(j_rel_prev["data"]["projects"][0]["status"], json!("mapped"));
+
+    let (ok_rel_app, j_rel_app, out_ra, err_ra) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest_active.to_str().expect("utf8"),
+            "--prd",
+            "PRD-active",
+            "--source",
+            py_src.to_str().expect("utf8"),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        ok_rel_app,
+        "released claim revalidated apply failed: {out_ra} / {err_ra}"
+    );
+    assert_eq!(
+        j_rel_app["data"]["project_outcomes"][0]["outcome"],
+        json!("applied")
+    );
+
+    let mut ro_act = ReadOnlyStore::open(&dest_active).expect("open imported active dest");
+    let snap_act = ro_act.canonical_snapshot().expect("snapshot");
+    assert_eq!(snap_act.document.status.active_claim_count, 0);
+    assert_eq!(snap_act.document.status.conflict_lock_count, 0);
+    assert!(
+        snap_act.document.claims.is_empty(),
+        "no legacy claim or session lease may become a Rust claim"
+    );
+
+    // 6. Post-import independence: Rust edits/claims never touch legacy source, and legacy
+    //    edits/claims never touch Rust destination!
+    let src_before_rust_edit = snapshot_tree_hashes(&py_src);
+    {
+        let store = Store::open(&dest_active).expect("open rust dest");
+        let rust_actor = ActorId::new("rust-independent-agent").expect("actor");
+        let ts = Timestamp::parse_rfc3339_z("2026-12-04T00:00:00Z").expect("ts");
+        let approval = anvil_core::ApprovalAuthority::HumanConfirmed {
+            approver: rust_actor.clone(),
+            confirmed: true,
+        };
+        store
+            .transition_prd(
+                &PrdId::new("PRD-active").expect("PRD-active"),
+                PrdStatus::Approved,
+                Some("approved post-import".to_owned()),
+                Some(&approval),
+                rust_actor.clone(),
+                ts,
+            )
+            .expect("approve imported prd");
+        store
+            .transition_task(
+                &TaskId::new("T001").expect("T001"),
+                TaskStatus::Ready,
+                None,
+                rust_actor.clone(),
+                ts,
+            )
+            .expect("ready imported task");
+        store
+            .claim_task(ClaimTaskInput {
+                task_id: TaskId::new("T001").expect("T001"),
+                claim_id: ClaimId::new("CLM-RUST-INDEP1").expect("claim"),
+                holder: rust_actor.clone(),
+                lease_ttl_secs: 1800,
+                max_claim_age_secs: 3600,
+                identity: ClaimIdentity::default(),
+                now: ts,
+            })
+            .expect("rust claim");
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: TaskId::new("T999").expect("T999"),
+                    prd_id: PrdId::new("PRD-active").expect("PRD-active"),
+                    title: "Rust-only task".to_owned(),
+                    acceptance_criteria: vec!["isolated".to_owned()],
+                    verification_contract: VerificationContract::default(),
+                    depends_on: Vec::new(),
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                },
+                rust_actor,
+                Timestamp::parse_rfc3339_z("2026-12-04T00:01:00Z").expect("ts"),
+            )
+            .expect("rust create_task");
+    }
+    assert_eq!(
+        src_before_rust_edit,
+        snapshot_tree_hashes(&py_src),
+        "Rust edits and claims must never alter legacy source files or claims"
+    );
+
+    let dest_before_legacy_edit = snapshot_tree_hashes(&dest_active);
+    exec_python_sqlite_sql(
+        &py_src.join("state.db"),
+        "INSERT INTO claims (id, task_id, claimed_by, claim_type, status, generation, created_at, lease_expires_at, last_heartbeat_at) \
+         VALUES ('C77779999', 'T001', 'legacy-post-import', 'task', 'active', 2, '2026-12-04T01:00:00Z', '2026-12-04T05:00:00Z', '2026-12-04T01:00:00Z');",
+    );
+    assert_eq!(
+        dest_before_legacy_edit,
+        snapshot_tree_hashes(&dest_active),
+        "legacy edits and claims must never alter imported Rust files or claims"
+    );
 }
