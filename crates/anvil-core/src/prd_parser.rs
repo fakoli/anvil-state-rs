@@ -1908,60 +1908,71 @@ fn parse_optional_bullet_section(
         .collect()
 }
 
+// Strip only comments recognized by CommonMark. A literal `<!--` in inline
+// code or an indented fence must never swallow a later instruction.
+fn control_markdown(body: &str) -> std::borrow::Cow<'_, str> {
+    if !body.contains("<!--") {
+        return body.into();
+    }
+    let mut text = String::with_capacity(body.len());
+    let mut start = 0;
+    for (event, range) in MdParser::new(body).into_offset_iter() {
+        if !matches!(
+            event,
+            MdEvent::InlineHtml(_) | MdEvent::Start(Tag::HtmlBlock)
+        ) {
+            continue;
+        }
+        let raw = &body[range.clone()];
+        let trimmed = raw.trim_start();
+        if !trimmed.starts_with("<!--") {
+            continue;
+        }
+        let comment_start = range.end - trimmed.len();
+        // An HTML block may include the rest of its closing line.
+        let end = trimmed
+            .find("-->")
+            .map_or(range.end, |offset| comment_start + offset + 3);
+        text.push_str(&body[start..comment_start]);
+        text.extend(
+            body[comment_start..end]
+                .chars()
+                .filter(|c| matches!(c, '\r' | '\n')),
+        );
+        start = end;
+    }
+    text.push_str(&body[start..]);
+    text.into()
+}
+
 // A mandatory control is one complete Markdown item or standalone paragraph.
 // Slice the source so wrapping, nested lists and fenced layouts survive verbatim.
 fn packet_controls(body: &str) -> Vec<String> {
+    let body = control_markdown(body);
     let mut controls = Vec::new();
-    let mut comments = Vec::new();
     let mut covered_until = 0;
-    for (event, range) in MdParser::new(body).into_offset_iter() {
-        // Only Markdown HTML events can be comments. A literal `<!--` inside
-        // inline code or an indented fence must never swallow a later control.
-        if matches!(
-            event,
-            MdEvent::InlineHtml(_) | MdEvent::Start(Tag::HtmlBlock)
-        ) && body[range.clone()].trim_start().starts_with("<!--")
-        {
-            comments.push(range);
-            continue;
-        }
+    for (event, range) in MdParser::new(&body).into_offset_iter() {
         if range.start < covered_until {
             continue;
         }
-        match event {
+        let content = match event {
             MdEvent::Start(Tag::Item) => {
                 covered_until = range.end;
-                controls.push((range, true));
+                list_item_content(&body[range])
             }
-            MdEvent::Start(Tag::Paragraph) => controls.push((range, false)),
-            MdEvent::Start(Tag::BlockQuote(_)) => covered_until = range.end,
-            _ => {}
-        }
-    }
-
-    let mut comments = comments.into_iter().peekable();
-    let mut output = Vec::new();
-    for (range, item) in controls {
-        let mut text = String::new();
-        let mut start = range.start;
-        while let Some(comment) = comments.next_if(|comment| comment.start < range.end) {
-            if comment.start >= start {
-                text.push_str(&body[start..comment.start]);
-                start = comment.end;
+            MdEvent::Start(Tag::Paragraph) => &body[range],
+            MdEvent::Start(Tag::BlockQuote(_)) => {
+                covered_until = range.end;
+                continue;
             }
-        }
-        text.push_str(&body[start..range.end]);
-        let content = if item {
-            list_item_content(&text)
-        } else {
-            &text
+            _ => continue,
         }
         .trim();
         if !content.is_empty() && !is_none_placeholder(content) {
-            output.push(content.to_owned());
+            controls.push(content.to_owned());
         }
     }
-    output
+    controls
 }
 
 fn list_item_content(item: &str) -> &str {
@@ -3731,9 +3742,9 @@ fn resolved_decision_ids(markdown: &str, decisions: &[String]) -> BTreeSet<Strin
         else {
             continue;
         };
-        let body = &markdown[section.end..end];
+        let body = control_markdown(&markdown[section.end..end]);
         let mut quote_end = 0;
-        for (event, range) in MdParser::new(body).into_offset_iter() {
+        for (event, range) in MdParser::new(&body).into_offset_iter() {
             match event {
                 MdEvent::Start(Tag::BlockQuote(_)) => quote_end = quote_end.max(range.end),
                 MdEvent::Start(Tag::Item) if range.start >= quote_end => {
