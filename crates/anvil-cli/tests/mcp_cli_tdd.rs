@@ -32,6 +32,8 @@ const SCRUBBED_HARNESS_ENV: &[&str] = &[
     "ANVIL_GATE_ACTOR",
     "ANVIL_PRD",
     "ANVIL_ROOT",
+    "ANVIL_HOME",
+    "ANVIL_RS_HOME",
     "ANVIL_RS_STATE_DIR",
     "ANVIL_STATE_LAYOUT",
     "ANVIL_SESSION_ID",
@@ -410,7 +412,7 @@ fn mcp_stdio_honors_global_cli_flags_and_fails_closed_without_polluting_stdout()
     let (tmp, home, repo) = make_temp_workspace();
     let home_str = home.display().to_string();
     let repo_str = repo.display().to_string();
-    let custom_state = tmp.path().join("explicit-state/.anvil");
+    let custom_state = tmp.path().join("explicit-state/.anvil-rs");
     let custom_state_str = custom_state.display().to_string();
 
     let prd_path = repo.join("prd.md");
@@ -714,4 +716,405 @@ fn mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95() {
         cli_status["data"]["task_counts_by_status"]["needs_review"],
         TOTAL_TASKS
     );
+}
+
+fn synthetic_legacy_sqlite_v1_bytes() -> Vec<u8> {
+    let mut header = vec![0u8; 100];
+    header[..16].copy_from_slice(b"SQLite format 3\0");
+    header[16..18].copy_from_slice(&4096u16.to_be_bytes());
+    header[18] = 1;
+    header[19] = 1;
+    header[60..64].copy_from_slice(&1u32.to_be_bytes());
+    header
+}
+
+fn hash_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+    fn walk(base: &Path, cur: &Path, out: &mut std::collections::BTreeMap<PathBuf, String>) {
+        if !cur.exists() {
+            return;
+        }
+        let mut entries: Vec<PathBuf> = fs::read_dir(cur)
+            .expect("read_dir")
+            .map(|e| e.expect("dir entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let meta = fs::symlink_metadata(&path).expect("symlink_metadata");
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&path).expect("read_link");
+                let rel = path.strip_prefix(base).expect("strip").to_path_buf();
+                out.insert(
+                    rel,
+                    format!(
+                        "symlink:{}",
+                        anvil_core::sha256_hex(target.to_string_lossy().as_bytes())
+                    ),
+                );
+            } else if meta.is_dir() {
+                walk(base, &path, out);
+            } else if meta.is_file() {
+                let bytes = fs::read(&path).expect("read file");
+                let rel = path.strip_prefix(base).expect("strip").to_path_buf();
+                out.insert(rel, anvil_core::sha256_hex(&bytes));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn seed_legacy_dot_anvil(dir: &Path, tag: &str) {
+    fs::create_dir_all(dir.join("prds")).expect("create legacy prds");
+    fs::write(
+        dir.join("config.yaml"),
+        format!("state_layout: local\n# {tag}\n"),
+    )
+    .expect("write legacy config");
+    fs::write(
+        dir.join("events.jsonl"),
+        format!("{{\"legacy\":true,\"tag\":\"{tag}\"}}\n"),
+    )
+    .expect("write legacy events");
+    fs::write(dir.join("state.db"), synthetic_legacy_sqlite_v1_bytes())
+        .expect("write legacy state.db");
+    fs::write(
+        dir.join("prds").join("PRD-default.md"),
+        format!("# Legacy {tag}\n"),
+    )
+    .expect("write legacy prd");
+}
+
+fn run_cli_with_env_ok(args: &[&str], extra_env: &[(&str, &str)]) -> Value {
+    let mut cmd = Command::new(anvil_bin());
+    cmd.args(args);
+    for key in SCRUBBED_HARNESS_ENV {
+        cmd.env_remove(key);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run anvil-rs cli");
+    assert!(
+        out.status.success(),
+        "cli {:?} failed ({}): stdout={}, stderr={}",
+        args,
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("parse cli json")
+}
+
+fn init_git_repo_and_worktree(repo: &Path, wt: &Path) {
+    fs::create_dir_all(repo).expect("create repo");
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.name", "Anvil Parity Test"]);
+    run(&["config", "user.email", "anvil-parity@example.test"]);
+    fs::write(repo.join("README.md"), "parity\n").expect("write README");
+    run(&["add", "README.md"]);
+    run(&["commit", "-q", "-m", "init"]);
+    run(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/parity-wt",
+        &wt.display().to_string(),
+    ]);
+}
+
+#[test]
+fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
+    let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let custom_rs_home = tmp.path().join("custom-rs-home");
+    let repo_home = tmp.path().join("repo-home");
+    let wt_home = tmp.path().join("wt-home");
+    let repo_local = tmp.path().join("repo-local");
+    let wt_local = tmp.path().join("wt-local");
+    fs::create_dir_all(&home).expect("create home");
+    init_git_repo_and_worktree(&repo_home, &wt_home);
+    init_git_repo_and_worktree(&repo_local, &wt_local);
+
+    // Pre-populate legacy `.anvil` in home & both repos (including `state_layout: local` trap).
+    let legacy_home_dir = home.join(".anvil");
+    let legacy_repo_home_dir = repo_home.join(".anvil");
+    let legacy_repo_local_dir = repo_local.join(".anvil");
+    seed_legacy_dot_anvil(&legacy_home_dir, "cli-mcp-home");
+    seed_legacy_dot_anvil(&legacy_repo_home_dir, "cli-mcp-repo-home");
+    seed_legacy_dot_anvil(&legacy_repo_local_dir, "cli-mcp-repo-local");
+
+    let legacy_home_before = hash_tree(&legacy_home_dir);
+    let legacy_repo_home_before = hash_tree(&legacy_repo_home_dir);
+    let legacy_repo_local_before = hash_tree(&legacy_repo_local_dir);
+
+    let home_str = home.display().to_string();
+    let custom_rs_home_str = custom_rs_home.display().to_string();
+    let legacy_home_str = legacy_home_dir.display().to_string();
+    let legacy_repo_home_str = legacy_repo_home_dir.display().to_string();
+    let repo_home_str = repo_home.display().to_string();
+    let wt_home_str = wt_home.display().to_string();
+    let repo_local_str = repo_local.display().to_string();
+    let wt_local_str = wt_local.display().to_string();
+
+    // 1. Default Home layout with inherited `ANVIL_ROOT` & `ANVIL_HOME` -> MCP init, CLI status,
+    //    MCP status (primary + linked worktree) all return identical Rust identity & paths.
+    let home_env = [
+        ("HOME", home_str.as_str()),
+        ("ANVIL_ROOT", legacy_repo_home_str.as_str()),
+        ("ANVIL_HOME", legacy_home_str.as_str()),
+    ];
+    let mut mcp_home = StdioMcpProcess::spawn(
+        &["--cwd", &repo_home_str, "mcp", "--planning"],
+        &home_env,
+        false,
+    );
+    let (mcp_init_home, _) =
+        mcp_home.call_ok_timed("init_project", json!({ "name": "Parity Home" }));
+    let (mcp_status_home, _) = mcp_home.call_ok_timed("get_project_status", json!({}));
+    let (mcp_status_wt, _) =
+        mcp_home.call_ok_timed("get_project_status", json!({ "cwd": wt_home_str }));
+    let (trailing, stderr) = mcp_home.shutdown_cleanly();
+    assert!(trailing.is_empty());
+    assert!(stderr.is_empty());
+
+    let cli_status_home =
+        run_cli_with_env_ok(&["--cwd", &repo_home_str, "--json", "status"], &home_env);
+    let cli_status_wt =
+        run_cli_with_env_ok(&["--cwd", &wt_home_str, "--json", "status"], &home_env);
+
+    for field in [
+        "project_id",
+        "workspace_key",
+        "workspace_dir",
+        "state_dir",
+        "managed_prds_dir",
+        "prd_path",
+    ] {
+        assert_eq!(
+            mcp_init_home[field], cli_status_home["data"][field],
+            "default home init_project vs CLI status mismatch on `{field}`"
+        );
+        assert_eq!(
+            mcp_status_home[field], cli_status_home["data"][field],
+            "default home MCP status vs CLI status mismatch on `{field}`"
+        );
+        assert_eq!(
+            mcp_status_wt[field], cli_status_wt["data"][field],
+            "default home worktree MCP status vs CLI status mismatch on `{field}`"
+        );
+        assert_eq!(
+            cli_status_wt["data"][field], cli_status_home["data"][field],
+            "default home worktree vs primary mismatch on `{field}`"
+        );
+    }
+    assert!(
+        Path::new(mcp_init_home["state_dir"].as_str().expect("state_dir"))
+            .starts_with(home.join(".anvil-rs").join("workspaces"))
+    );
+
+    // 2. Custom `ANVIL_RS_HOME` layout: CLI init, MCP status (primary + worktree), CLI status parity.
+    let rs_home_env = [
+        ("HOME", home_str.as_str()),
+        ("ANVIL_RS_HOME", custom_rs_home_str.as_str()),
+        ("ANVIL_ROOT", legacy_repo_home_str.as_str()),
+        ("ANVIL_HOME", legacy_home_str.as_str()),
+    ];
+    let cli_init_rs = run_cli_with_env_ok(
+        &[
+            "--cwd",
+            &repo_home_str,
+            "--json",
+            "init",
+            "--name",
+            "Parity RS Home",
+        ],
+        &rs_home_env,
+    );
+    let mut mcp_rs = StdioMcpProcess::spawn(
+        &["--cwd", &repo_home_str, "mcp", "--planning"],
+        &rs_home_env,
+        false,
+    );
+    let (mcp_status_rs, _) = mcp_rs.call_ok_timed("get_project_status", json!({}));
+    let (mcp_status_rs_wt, _) =
+        mcp_rs.call_ok_timed("get_project_status", json!({ "cwd": wt_home_str }));
+    let (trailing_rs, stderr_rs) = mcp_rs.shutdown_cleanly();
+    assert!(trailing_rs.is_empty());
+    assert!(stderr_rs.is_empty());
+
+    for field in [
+        "project_id",
+        "workspace_key",
+        "workspace_dir",
+        "state_dir",
+        "managed_prds_dir",
+        "prd_path",
+    ] {
+        assert_eq!(
+            mcp_status_rs[field], cli_init_rs["data"][field],
+            "ANVIL_RS_HOME MCP status vs CLI init mismatch on `{field}`"
+        );
+        assert_eq!(
+            mcp_status_rs_wt[field], cli_init_rs["data"][field],
+            "ANVIL_RS_HOME worktree MCP status vs CLI init mismatch on `{field}`"
+        );
+    }
+    assert!(
+        Path::new(mcp_status_rs["state_dir"].as_str().expect("state_dir"))
+            .starts_with(custom_rs_home.join("workspaces"))
+    );
+
+    // 3. Explicit local `<repo>/.anvil-rs` layout: MCP init, CLI status, worktree parity.
+    let mut mcp_local = StdioMcpProcess::spawn(
+        &["--cwd", &repo_local_str, "mcp", "--planning"],
+        &home_env,
+        false,
+    );
+    let (mcp_init_local, _) = mcp_local.call_ok_timed(
+        "init_project",
+        json!({ "name": "Parity Local", "layout": "local" }),
+    );
+    let (mcp_status_local_wt, _) =
+        mcp_local.call_ok_timed("get_project_status", json!({ "cwd": wt_local_str }));
+    let (trailing_l, stderr_l) = mcp_local.shutdown_cleanly();
+    assert!(trailing_l.is_empty());
+    assert!(stderr_l.is_empty());
+
+    let cli_status_local =
+        run_cli_with_env_ok(&["--cwd", &repo_local_str, "--json", "status"], &home_env);
+    let cli_status_local_wt =
+        run_cli_with_env_ok(&["--cwd", &wt_local_str, "--json", "status"], &home_env);
+
+    for field in [
+        "project_id",
+        "workspace_key",
+        "workspace_dir",
+        "state_dir",
+        "managed_prds_dir",
+        "prd_path",
+    ] {
+        assert_eq!(mcp_init_local[field], cli_status_local["data"][field]);
+        assert_eq!(
+            mcp_status_local_wt[field],
+            cli_status_local_wt["data"][field]
+        );
+        assert_eq!(
+            cli_status_local_wt["data"][field],
+            cli_status_local["data"][field]
+        );
+    }
+    assert!(
+        Path::new(mcp_init_local["state_dir"].as_str().expect("state_dir")).ends_with(".anvil-rs")
+    );
+
+    // 4. Unsupported legacy overrides fail closed (startup CLI flags/env AND per-call MCP `state_dir`).
+    for (label, extra_args, extra_env) in [
+        (
+            "--state-dir legacy .anvil",
+            vec!["--state-dir", legacy_repo_home_str.as_str(), "mcp"],
+            vec![("HOME", home_str.as_str())],
+        ),
+        (
+            "ANVIL_RS_STATE_DIR legacy .anvil",
+            vec!["mcp"],
+            vec![
+                ("HOME", home_str.as_str()),
+                ("ANVIL_RS_STATE_DIR", legacy_repo_home_str.as_str()),
+            ],
+        ),
+    ] {
+        let mut cmd = Command::new(anvil_bin());
+        cmd.args(&extra_args);
+        for key in SCRUBBED_HARNESS_ENV {
+            cmd.env_remove(key);
+        }
+        for (k, v) in &extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("run invalid mcp override");
+        assert!(!out.status.success(), "expected non-zero exit for {label}");
+        assert!(
+            out.stdout.is_empty(),
+            "stdout must stay empty on failed mcp startup ({label}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr_text = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr_text.contains(".anvil"),
+            "stderr should explain legacy rejection ({label}): {stderr_text}"
+        );
+    }
+
+    // Live stdio MCP per-call `state_dir` rejection across legacy/unsafe targets.
+    let legacy_sqlite_dir = tmp.path().join("legacy-v1-db");
+    fs::create_dir_all(&legacy_sqlite_dir).expect("create legacy_sqlite_dir");
+    fs::write(
+        legacy_sqlite_dir.join("state.db"),
+        synthetic_legacy_sqlite_v1_bytes(),
+    )
+    .expect("write v1 state.db");
+    let legacy_sqlite_before = hash_tree(&legacy_sqlite_dir);
+
+    let mut bad_targets = vec![
+        legacy_repo_home_str.clone(),
+        legacy_sqlite_dir.display().to_string(),
+        "/".to_owned(),
+        repo_home.join(".git").display().to_string(),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_ancestor = tmp.path().join("sym-legacy-ancestor");
+        symlink(&legacy_repo_home_dir, &sym_ancestor).expect("symlink legacy ancestor");
+        bad_targets.push(sym_ancestor.join("child").display().to_string());
+    }
+
+    let mut mcp_err = StdioMcpProcess::spawn(
+        &["--cwd", &repo_home_str, "mcp", "--planning"],
+        &home_env,
+        false,
+    );
+    for bad_target in &bad_targets {
+        let (resp, _) = mcp_err.call_raw_timed(
+            "init_project",
+            json!({ "name": "Should Fail", "state_dir": bad_target }),
+        );
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "expected MCP tool error for state_dir={bad_target:?}, got {resp}"
+        );
+        assert_eq!(
+            resp["result"]["structuredContent"]["ok"], false,
+            "expected ok=false for state_dir={bad_target:?}, got {resp}"
+        );
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"]["code"], "invalid_state_root",
+            "expected invalid_state_root for state_dir={bad_target:?}, got {resp}"
+        );
+    }
+    let (trailing_e, stderr_e) = mcp_err.shutdown_cleanly();
+    assert!(trailing_e.is_empty());
+    assert!(stderr_e.is_empty());
+
+    // 5. All legacy source file hashes remain 100% unchanged!
+    assert_eq!(hash_tree(&legacy_home_dir), legacy_home_before);
+    assert_eq!(hash_tree(&legacy_repo_home_dir), legacy_repo_home_before);
+    assert_eq!(hash_tree(&legacy_repo_local_dir), legacy_repo_local_before);
+    assert_eq!(hash_tree(&legacy_sqlite_dir), legacy_sqlite_before);
 }

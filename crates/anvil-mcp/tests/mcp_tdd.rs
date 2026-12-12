@@ -2680,8 +2680,8 @@ async fn security_regressions_managed_prd_fail_closed_harness_override_and_symli
             .expect("get T001");
         assert_eq!(t1.status.to_string(), "needs_review");
 
-        // 3. `init_project` refuses a symlinked `managed_prds_dir` (`<state_dir>/prds`).
-        let symlink_state = tmp.path().join("sym-prds-state/.anvil");
+        // 3. `init_project` refuses a symlinked `managed_prds_dir` (`<state_dir>/prds`) before mutation.
+        let symlink_state = tmp.path().join("sym-prds-state/.anvil-rs");
         fs::create_dir_all(&symlink_state).expect("create sym state dir");
         let external_dir = tmp.path().join("external-prds-dir");
         fs::create_dir_all(&external_dir).expect("create external dir");
@@ -2696,7 +2696,11 @@ async fn security_regressions_managed_prd_fail_closed_harness_override_and_symli
                 }),
             )
             .await;
-        assert_eq!(init_sym_err["code"], "invalid_input");
+        assert_eq!(init_sym_err["code"], "invalid_state_root");
+        assert!(
+            !symlink_state.join("state.db").exists(),
+            "symlinked prds directory must fail closed before creating state.db"
+        );
     }
 
     client.shutdown().await;
@@ -2896,4 +2900,479 @@ async fn mcp_tdd_parse_prd_auto_enroll_non_temp_preserves_config_and_skips_opt_o
     );
     assert!(!home_tmp.join(".anvil").join("web").exists());
     client_tmp.shutdown().await;
+}
+
+fn synthetic_legacy_sqlite_v1_bytes() -> Vec<u8> {
+    let mut header = vec![0u8; 100];
+    header[..16].copy_from_slice(b"SQLite format 3\0");
+    // Page size 4096 (big-endian) at offset 16..18, format versions at 18..20.
+    header[16..18].copy_from_slice(&4096u16.to_be_bytes());
+    header[18] = 1;
+    header[19] = 1;
+    // SQLite `user_version = 1` (legacy schema) at offset 60..64.
+    header[60..64].copy_from_slice(&1u32.to_be_bytes());
+    header
+}
+
+fn collect_tree_hashes(root: &Path) -> BTreeMap<PathBuf, String> {
+    fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, String>) {
+        if !cur.exists() {
+            return;
+        }
+        let mut entries: Vec<PathBuf> = fs::read_dir(cur)
+            .expect("read_dir for hash snapshot")
+            .map(|e| e.expect("dir entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let meta = fs::symlink_metadata(&path).expect("symlink_metadata");
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&path).expect("read_link");
+                let rel = path.strip_prefix(base).expect("strip prefix").to_path_buf();
+                out.insert(
+                    rel,
+                    format!(
+                        "symlink:{}",
+                        anvil_core::sha256_hex(target.to_string_lossy().as_bytes())
+                    ),
+                );
+            } else if meta.is_dir() {
+                walk(base, &path, out);
+            } else if meta.is_file() {
+                let bytes = fs::read(&path).expect("read file for hash");
+                let rel = path.strip_prefix(base).expect("strip prefix").to_path_buf();
+                out.insert(rel, anvil_core::sha256_hex(&bytes));
+            }
+        }
+    }
+    let mut hashes = BTreeMap::new();
+    walk(root, root, &mut hashes);
+    hashes
+}
+
+fn populate_legacy_dot_anvil(dir: &Path, marker: &str) {
+    fs::create_dir_all(dir.join("prds")).expect("create legacy .anvil/prds");
+    fs::write(
+        dir.join("config.yaml"),
+        format!("state_layout: local\n# legacy marker: {marker}\n"),
+    )
+    .expect("write legacy config.yaml");
+    fs::write(
+        dir.join("events.jsonl"),
+        format!("{{\"legacy\":true,\"marker\":\"{marker}\"}}\n"),
+    )
+    .expect("write legacy events.jsonl");
+    fs::write(dir.join("state.db"), synthetic_legacy_sqlite_v1_bytes())
+        .expect("write legacy state.db");
+    fs::write(
+        dir.join("prds").join("PRD-default.md"),
+        format!("# Legacy PRD ({marker})\n"),
+    )
+    .expect("write legacy prd");
+}
+
+fn init_git_repo_with_commit(repo: &Path) {
+    fs::create_dir_all(repo).expect("create git repo dir");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.name", "Anvil Test"]);
+    run(&["config", "user.email", "anvil-test@example.test"]);
+    fs::write(repo.join("README.md"), "hello\n").expect("write README");
+    run(&["add", "README.md"]);
+    run(&["commit", "-q", "-m", "initial commit"]);
+}
+
+#[tokio::test]
+async fn rust_namespace_isolation_ignores_legacy_env_and_preserves_legacy_hashes_across_layouts_and_worktrees()
+ {
+    use anvil_mcp::serve_catalog::{SERVE_CATALOG_FILENAME, load_serve_catalog};
+
+    let scratch = non_temp_mcp_scratch();
+    let home = scratch.path().join("home");
+    let custom_rs_home = scratch.path().join("custom-rs-home");
+    let repo = scratch.path().join("primary-repo");
+    let wt = scratch.path().join("linked-wt");
+    fs::create_dir_all(&home).expect("create home");
+    init_git_repo_with_commit(&repo);
+
+    let wt_out = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/wt",
+            &wt.display().to_string(),
+        ])
+        .output()
+        .expect("git worktree add");
+    assert!(
+        wt_out.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&wt_out.stderr)
+    );
+
+    // Pre-populate legacy `.anvil` in BOTH home and repo (with `state_layout: local` trap).
+    let legacy_home_dot_anvil = home.join(".anvil");
+    populate_legacy_dot_anvil(&legacy_home_dot_anvil, "home-legacy");
+    fs::create_dir_all(legacy_home_dot_anvil.join("web")).expect("create legacy web dir");
+    fs::write(
+        legacy_home_dot_anvil.join("web").join("workspaces.json"),
+        "{\"legacy_web\":true}\n",
+    )
+    .expect("write legacy web workspaces.json");
+    let legacy_repo_dot_anvil = repo.join(".anvil");
+    populate_legacy_dot_anvil(&legacy_repo_dot_anvil, "repo-legacy");
+
+    let legacy_home_hashes_before = collect_tree_hashes(&legacy_home_dot_anvil);
+    let legacy_repo_hashes_before = collect_tree_hashes(&legacy_repo_dot_anvil);
+
+    // 1. Default Home layout with inherited `ANVIL_ROOT` & `ANVIL_HOME` pointing at legacy dirs.
+    let mut env_home = BTreeMap::new();
+    env_home.insert("HOME".to_owned(), home.display().to_string());
+    env_home.insert(
+        "ANVIL_ROOT".to_owned(),
+        legacy_repo_dot_anvil.display().to_string(),
+    );
+    env_home.insert(
+        "ANVIL_HOME".to_owned(),
+        legacy_home_dot_anvil.display().to_string(),
+    );
+    env_home.insert("ANVIL_ACTOR".to_owned(), "mcp-t022".to_owned());
+
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            planning_override: Some(true),
+            project_root: Some(repo.clone()),
+            ..McpServerConfig::default()
+        },
+        env_home.clone(),
+    )
+    .await;
+
+    let init_home = client
+        .call_ok("init_project", json!({ "name": "Namespace Home Demo" }))
+        .await;
+    let home_state_dir = PathBuf::from(init_home["state_dir"].as_str().expect("state_dir"));
+    assert_eq!(init_home["layout"], "home");
+    assert!(
+        home_state_dir.starts_with(home.join(".anvil-rs").join("workspaces")),
+        "default MCP home layout must resolve under ~/.anvil-rs/workspaces, got {}",
+        home_state_dir.display()
+    );
+    assert_eq!(
+        home_state_dir.file_name().and_then(|n| n.to_str()),
+        Some(".anvil-rs")
+    );
+
+    let status_primary = client.call_ok("get_project_status", json!({})).await;
+    assert_eq!(status_primary["workspace_key"], init_home["workspace_key"]);
+    assert_eq!(status_primary["workspace_dir"], init_home["workspace_dir"]);
+    assert_eq!(status_primary["state_dir"], init_home["state_dir"]);
+    assert_eq!(
+        status_primary["managed_prds_dir"],
+        init_home["managed_prds_dir"]
+    );
+    assert_eq!(status_primary["prd_path"], init_home["prd_path"]);
+
+    // Linked git worktree resolves the exact same Rust home workspace.
+    let status_wt = client
+        .call_ok(
+            "get_project_status",
+            json!({ "cwd": wt.display().to_string() }),
+        )
+        .await;
+    assert_eq!(status_wt["workspace_key"], init_home["workspace_key"]);
+    assert_eq!(status_wt["workspace_dir"], init_home["workspace_dir"]);
+    assert_eq!(status_wt["state_dir"], init_home["state_dir"]);
+    assert_eq!(status_wt["managed_prds_dir"], init_home["managed_prds_dir"]);
+    assert_eq!(status_wt["prd_path"], init_home["prd_path"]);
+    client.shutdown().await;
+
+    // 2. Custom `ANVIL_RS_HOME` layout + auto-enroll writes `$ANVIL_RS_HOME/serve-catalog.json`.
+    let mut env_rs_home = env_home.clone();
+    env_rs_home.insert(
+        "ANVIL_RS_HOME".to_owned(),
+        custom_rs_home.display().to_string(),
+    );
+    let mut client_rs = LiveMcpClient::spawn(
+        McpServerConfig {
+            planning_override: Some(true),
+            project_root: Some(repo.clone()),
+            ..McpServerConfig::default()
+        },
+        env_rs_home,
+    )
+    .await;
+
+    let init_rs = client_rs
+        .call_ok("init_project", json!({ "name": "Custom RS Home Demo" }))
+        .await;
+    let rs_state_dir = PathBuf::from(init_rs["state_dir"].as_str().expect("state_dir"));
+    assert!(
+        rs_state_dir.starts_with(custom_rs_home.join("workspaces")),
+        "ANVIL_RS_HOME must route state under $ANVIL_RS_HOME/workspaces, got {}",
+        rs_state_dir.display()
+    );
+    assert_eq!(init_rs["workspace_key"], init_home["workspace_key"]);
+
+    // Linked worktree matches primary under `ANVIL_RS_HOME`.
+    let status_rs_wt = client_rs
+        .call_ok(
+            "get_project_status",
+            json!({ "cwd": wt.display().to_string() }),
+        )
+        .await;
+    assert_eq!(status_rs_wt["state_dir"], init_rs["state_dir"]);
+    assert_eq!(status_rs_wt["workspace_key"], init_rs["workspace_key"]);
+
+    // `parse_prd` auto-enrolls into `$ANVIL_RS_HOME/serve-catalog.json`, NOT `$HOME/.anvil-rs/`.
+    fs::write(
+        init_rs["prd_path"].as_str().expect("prd_path"),
+        SAMPLE_PRD_V1,
+    )
+    .expect("write prd");
+    let parsed = client_rs.call_ok("parse_prd", json!({})).await;
+    assert_eq!(parsed["action"], "parsed");
+    let custom_catalog = custom_rs_home.join(SERVE_CATALOG_FILENAME);
+    assert!(
+        custom_catalog.is_file(),
+        "parse_prd must auto-enroll into $ANVIL_RS_HOME/serve-catalog.json"
+    );
+    let loaded_catalog = load_serve_catalog(&custom_catalog).expect("load custom catalog");
+    assert_eq!(loaded_catalog.repositories.len(), 1);
+    assert_eq!(loaded_catalog.repositories[0].state_dir, rs_state_dir);
+    assert!(
+        !home.join(".anvil-rs").join(SERVE_CATALOG_FILENAME).exists(),
+        "ANVIL_RS_HOME parse_prd must not write into $HOME/.anvil-rs/serve-catalog.json"
+    );
+    client_rs.shutdown().await;
+
+    // 3. Explicit local layout writes `<repo>/.anvil-rs` while preserving `<repo>/.anvil`.
+    let mut client_local = LiveMcpClient::spawn(
+        McpServerConfig {
+            planning_override: Some(true),
+            project_root: Some(repo.clone()),
+            ..McpServerConfig::default()
+        },
+        env_home,
+    )
+    .await;
+    let init_local = client_local
+        .call_ok(
+            "init_project",
+            json!({ "name": "Local Rust Demo", "layout": "local" }),
+        )
+        .await;
+    assert_eq!(init_local["layout"], "local");
+    assert_eq!(
+        PathBuf::from(init_local["state_dir"].as_str().expect("state_dir")),
+        fs::canonicalize(&repo)
+            .expect("canon repo")
+            .join(".anvil-rs")
+    );
+    let status_local_wt = client_local
+        .call_ok(
+            "get_project_status",
+            json!({ "cwd": wt.display().to_string() }),
+        )
+        .await;
+    assert_eq!(status_local_wt["state_dir"], init_local["state_dir"]);
+    assert_eq!(
+        status_local_wt["workspace_key"],
+        init_local["workspace_key"]
+    );
+    client_local.shutdown().await;
+
+    // 4. Every legacy `.anvil` file hash in both home and repo MUST be 100% unchanged!
+    assert_eq!(
+        collect_tree_hashes(&legacy_home_dot_anvil),
+        legacy_home_hashes_before,
+        "legacy home ~/.anvil files must remain byte-for-byte unchanged"
+    );
+    assert_eq!(
+        collect_tree_hashes(&legacy_repo_dot_anvil),
+        legacy_repo_hashes_before,
+        "legacy repo .anvil files must remain byte-for-byte unchanged"
+    );
+}
+
+#[tokio::test]
+async fn rust_namespace_overrides_fail_closed_without_mutating_legacy_state_hashes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).expect("create home");
+    fs::create_dir_all(repo.join(".git")).expect("create repo .git");
+
+    let legacy_dot_anvil = repo.join(".anvil");
+    populate_legacy_dot_anvil(&legacy_dot_anvil, "override-target");
+
+    let legacy_sqlite_dir = tmp.path().join("legacy-sqlite-dir");
+    fs::create_dir_all(&legacy_sqlite_dir).expect("create legacy_sqlite_dir");
+    fs::write(
+        legacy_sqlite_dir.join("state.db"),
+        synthetic_legacy_sqlite_v1_bytes(),
+    )
+    .expect("write v1 state.db");
+
+    let legacy_anvil_db_dir = tmp.path().join("legacy-anvil-db-dir");
+    fs::create_dir_all(&legacy_anvil_db_dir).expect("create legacy_anvil_db_dir");
+    fs::write(legacy_anvil_db_dir.join("anvil.db"), b"legacy-python-db").expect("write anvil.db");
+
+    let legacy_events_dir = tmp.path().join("legacy-events-dir");
+    fs::create_dir_all(&legacy_events_dir).expect("create legacy_events_dir");
+    fs::write(
+        legacy_events_dir.join("events.jsonl"),
+        "{\"legacy_event\":true}\n",
+    )
+    .expect("write legacy events.jsonl");
+
+    #[cfg(unix)]
+    let symlink_to_legacy = {
+        use std::os::unix::fs::symlink;
+        let link = tmp.path().join("sym-to-legacy");
+        symlink(&legacy_dot_anvil, &link).expect("symlink to legacy .anvil");
+        link
+    };
+
+    #[cfg(unix)]
+    let symlink_ancestor_child = {
+        use std::os::unix::fs::symlink;
+        let ancestor = tmp.path().join("sym-ancestor");
+        symlink(&legacy_dot_anvil, &ancestor).expect("symlink ancestor");
+        ancestor.join("nested-state")
+    };
+
+    let fixtures_before = collect_tree_hashes(tmp.path());
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_owned(), home.display().to_string());
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            planning_override: Some(true),
+            project_root: Some(repo.clone()),
+            ..McpServerConfig::default()
+        },
+        env.clone(),
+    )
+    .await;
+
+    let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut bad_overrides: Vec<String> = vec![
+        legacy_dot_anvil.display().to_string(),
+        legacy_dot_anvil.join("sub").display().to_string(),
+        legacy_sqlite_dir.display().to_string(),
+        legacy_anvil_db_dir.display().to_string(),
+        legacy_events_dir.display().to_string(),
+        repo.display().to_string(),
+        repo.join(".git").display().to_string(),
+        "/".to_owned(),
+        "   ".to_owned(),
+        format!("/tmp/{secret}/.anvil\n"),
+    ];
+    #[cfg(unix)]
+    {
+        bad_overrides.push(symlink_to_legacy.display().to_string());
+        bad_overrides.push(symlink_ancestor_child.display().to_string());
+    }
+
+    for bad_state in &bad_overrides {
+        let init_err = client
+            .call_tool_err(
+                "init_project",
+                json!({ "name": "Must Reject", "state_dir": bad_state }),
+            )
+            .await;
+        assert_eq!(
+            init_err["code"], "invalid_state_root",
+            "expected invalid_state_root for init_project(state_dir={bad_state:?}), got {init_err}"
+        );
+        let msg = init_err["message"].as_str().expect("error message");
+        assert!(msg.len() <= 600, "error message must be bounded: {msg}");
+        assert!(
+            !msg.contains(secret),
+            "secret leaked in invalid_state_root message: {msg}"
+        );
+
+        let status_err = client
+            .call_tool_err("get_project_status", json!({ "state_dir": bad_state }))
+            .await;
+        assert_eq!(
+            status_err["code"], "invalid_state_root",
+            "expected invalid_state_root for get_project_status(state_dir={bad_state:?}), got {status_err}"
+        );
+    }
+    client.shutdown().await;
+
+    // Env-level `ANVIL_RS_STATE_DIR` pointing at legacy `.anvil` fails closed identically.
+    let mut env_bad_state = env.clone();
+    env_bad_state.insert(
+        "ANVIL_RS_STATE_DIR".to_owned(),
+        legacy_dot_anvil.display().to_string(),
+    );
+    let mut client_bad_state = LiveMcpClient::spawn(
+        McpServerConfig {
+            planning_override: Some(true),
+            project_root: Some(repo.clone()),
+            ..McpServerConfig::default()
+        },
+        env_bad_state,
+    )
+    .await;
+    let env_state_err = client_bad_state
+        .call_tool_err("init_project", json!({ "name": "Env Bad State" }))
+        .await;
+    assert_eq!(env_state_err["code"], "invalid_state_root");
+    client_bad_state.shutdown().await;
+
+    // Invalid `ANVIL_RS_HOME` fails closed even when `layout: "local"` or valid `state_dir` is passed.
+    for bad_rs_home in [
+        home.join(".anvil").display().to_string(),
+        "relative/rust-home".to_owned(),
+        "/".to_owned(),
+    ] {
+        let mut env_bad_home = env.clone();
+        env_bad_home.insert("ANVIL_RS_HOME".to_owned(), bad_rs_home.clone());
+        let mut client_bad_home = LiveMcpClient::spawn(
+            McpServerConfig {
+                planning_override: Some(true),
+                project_root: Some(repo.clone()),
+                ..McpServerConfig::default()
+            },
+            env_bad_home,
+        )
+        .await;
+        let err = client_bad_home
+            .call_tool_err(
+                "init_project",
+                json!({ "name": "Bad RS Home", "layout": "local" }),
+            )
+            .await;
+        assert_eq!(
+            err["code"], "invalid_state_root",
+            "expected invalid_state_root for ANVIL_RS_HOME={bad_rs_home:?}, got {err}"
+        );
+        client_bad_home.shutdown().await;
+    }
+
+    // Zero filesystem mutations anywhere in fixture tree.
+    assert_eq!(
+        collect_tree_hashes(tmp.path()),
+        fixtures_before,
+        "failed legacy overrides must not mutate any fixture files"
+    );
 }

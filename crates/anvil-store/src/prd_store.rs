@@ -247,6 +247,13 @@ fn path_has_legacy_dot_anvil_component(path: &Path) -> bool {
     })
 }
 
+fn path_has_dot_git_component(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        Component::Normal(seg) => seg == ".git",
+        _ => false,
+    })
+}
+
 fn validate_path_syntax(path: &Path, label: &str) -> Result<(), StoreError> {
     let raw = path.to_string_lossy();
     if raw.trim().is_empty() {
@@ -329,6 +336,12 @@ fn validate_directory_target_no_symlinks(
         if reject_canonical_legacy && path_has_legacy_dot_anvil_component(&canonical) {
             return Err(invalid_path_input(format!(
                 "refusing canonical legacy `.anvil` destination as {label}: {}; use `.anvil-rs` or `anvil-rs import`",
+                path.display()
+            )));
+        }
+        if path_has_dot_git_component(&canonical) {
+            return Err(invalid_path_input(format!(
+                "refusing `.git` directory destination as {label}: {}",
                 path.display()
             )));
         }
@@ -542,6 +555,12 @@ pub fn resolve_rust_home_dir(
                 explicit.display()
             )));
         }
+        if path_has_dot_git_component(explicit) {
+            return Err(invalid_path_input(format!(
+                "refusing `.git` path as {ANVIL_RS_HOME_ENV}: {}",
+                explicit.display()
+            )));
+        }
         validate_directory_target_no_symlinks(explicit, ANVIL_RS_HOME_ENV, true)?;
         validate_existing_state_entries_not_legacy(explicit)?;
         return Ok(explicit.to_path_buf());
@@ -607,6 +626,12 @@ pub fn validate_direct_rust_state_dir(state_dir: impl AsRef<Path>) -> Result<Pat
     if path_has_legacy_dot_anvil_component(path) {
         return Err(invalid_path_input(format!(
             "refusing legacy `.anvil` destination as direct Rust state_dir: {}; use `.anvil-rs` or `anvil-rs import`",
+            path.display()
+        )));
+    }
+    if path_has_dot_git_component(path) {
+        return Err(invalid_path_input(format!(
+            "refusing `.git` destination as direct Rust state_dir: {}",
             path.display()
         )));
     }

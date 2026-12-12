@@ -1,10 +1,10 @@
-//! Clean-slate `~/.anvil/serve-catalog.json` v2 schema, symlink-safe `0600` locked
-//! persistence, and non-temporary `prd parse` auto-enrollment (`R004`, `OQ004`, `T004.2`).
+//! Clean-slate `~/.anvil-rs/serve-catalog.json` v2 schema, symlink-safe `0600` locked
+//! persistence, and non-temporary `prd parse` auto-enrollment (`R004`, `OQ004`, `T004.2`, `T022`).
 //!
 //! Safety & compatibility invariants:
 //! - **Clean-slate Rust catalog only (`OQ004`):** Reads and writes strictly
-//!   `~/.anvil/serve-catalog.json` (or an explicit `--config` path) with zero coupling
-//!   to legacy Python `~/.anvil/web/{config,workspaces}.json`.
+//!   `$ANVIL_RS_HOME/serve-catalog.json` (default `~/.anvil-rs/serve-catalog.json`, or an explicit
+//!   `--config` path) with zero coupling to legacy Python `~/.anvil/web/{config,workspaces}.json`.
 //! - **Additive schema v2 reading v1 seamlessly:** Accepts `schema_version: 1`
 //!   (defaulting `source = config`, `removable = false`) and `schema_version: 2`,
 //!   always writing `schema_version: 2` while preserving `port`, `allowed_https_origins`,
@@ -27,7 +27,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anvil_core::{ProjectId, Timestamp, contains_secret_literal, sha256_hex};
-use anvil_store::ANVIL_STATE_DIRNAME;
+use anvil_store::{ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, resolve_rust_home_dir};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -979,27 +979,55 @@ pub fn is_under_temp_roots(path: &Path, temp_roots: &[PathBuf]) -> bool {
     false
 }
 
-fn resolve_safe_home_dir<F>(env_get: &F) -> Option<PathBuf>
+fn resolve_safe_rust_home_dir<F>(env_get: &F) -> Result<Option<PathBuf>, ServeCatalogError>
 where
     F: Fn(&str) -> Option<String>,
 {
+    let explicit = env_get(ANVIL_RS_HOME_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if let Some(explicit_home) = explicit {
+        return resolve_rust_home_dir(Some(explicit_home.as_path()), None)
+            .map(Some)
+            .map_err(|err| ServeCatalogError::InvalidInput(err.to_string()));
+    }
+
     #[cfg(windows)]
-    let raw = env_get("HOME").or_else(|| env_get("USERPROFILE"))?;
+    let raw = match env_get("HOME").or_else(|| env_get("USERPROFILE")) {
+        Some(v) => v,
+        None => return Ok(None),
+    };
     #[cfg(not(windows))]
-    let raw = env_get("HOME")?;
+    let raw = match env_get("HOME") {
+        Some(v) => v,
+        None => return Ok(None),
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
-        return None;
+        return Ok(None);
     }
     let home = PathBuf::from(trimmed);
     if !home.is_absolute() || home.components().any(|c| matches!(c, Component::ParentDir)) {
-        return None;
+        return Ok(None);
     }
-    let meta = fs::symlink_metadata(&home).ok()?;
+    let Ok(meta) = fs::symlink_metadata(&home) else {
+        return Ok(None);
+    };
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
+        return Ok(None);
     }
-    Some(home)
+    let dot_anvil_rs = home.join(ANVIL_STATE_DIRNAME);
+    if let Ok(dot_meta) = fs::symlink_metadata(&dot_anvil_rs)
+        && (dot_meta.file_type().is_symlink() || !dot_meta.is_dir())
+    {
+        return Err(ServeCatalogError::InvalidInput(format!(
+            "refusing symlink or non-directory catalog parent: {}",
+            dot_anvil_rs.display()
+        )));
+    }
+    resolve_rust_home_dir(None, Some(home.as_path()))
+        .map(Some)
+        .map_err(|err| ServeCatalogError::InvalidInput(err.to_string()))
 }
 
 fn is_path_inside_home(path: &Path, home: &Path) -> bool {
@@ -1012,13 +1040,15 @@ fn is_path_inside_home(path: &Path, home: &Path) -> bool {
     false
 }
 
-/// Auto-enroll a real non-temporary repository into clean-slate `~/.anvil/serve-catalog.json` v2
-/// as `source: "auto_prd"` (`removable: true`) after a successful `prd parse` / MCP `parse_prd`.
+/// Auto-enroll a real non-temporary repository into clean-slate `$ANVIL_RS_HOME/serve-catalog.json`
+/// (default `~/.anvil-rs/serve-catalog.json`) v2 as `source: "auto_prd"` (`removable: true`) after a
+/// successful `prd parse` / MCP `parse_prd`.
 ///
 /// Guarantees:
 /// - Skips cleanly when `ANVIL_WEB_AUTO_ENROLL` opts out (e.g. `0`).
 /// - Skips cleanly when `repo_root`, `checkout_root`, or an external `state_dir` resides under
 ///   system temporary directories (`std::env::temp_dir()`, `TMPDIR`/`TEMP`/`TMP`, `/tmp`, `/var/tmp`, etc.).
+/// - Honors `ANVIL_RS_HOME` > `$HOME/.anvil-rs` and never reads legacy `ANVIL_HOME` / `ANVIL_ROOT`.
 /// - Never touches Python `~/.anvil/web/`.
 /// - Never overwrites existing `source: "config"` (including v1 entries) or `source: "web_ui"` entries.
 /// - Respects the 64-workspace cap and preserves additive v2 fields (`port`, `allowed_https_origins`, `remote_hosts`).
@@ -1045,11 +1075,11 @@ where
         return Ok(AutoEnrollOutcome::SkippedTempPath);
     }
 
-    let Some(home_dir) = resolve_safe_home_dir(env_get) else {
+    let Some(rust_home) = resolve_safe_rust_home_dir(env_get)? else {
         return Ok(AutoEnrollOutcome::SkippedNoHomeDir);
     };
 
-    if !is_path_inside_home(state_dir, &home_dir) && is_under_temp_roots(state_dir, &temp_roots) {
+    if !is_path_inside_home(state_dir, &rust_home) && is_under_temp_roots(state_dir, &temp_roots) {
         return Ok(AutoEnrollOutcome::SkippedTempPath);
     }
 
@@ -1058,7 +1088,7 @@ where
     if is_under_temp_roots(&canonical_root, &temp_roots) {
         return Ok(AutoEnrollOutcome::SkippedTempPath);
     }
-    if !is_path_inside_home(&canonical_state, &home_dir)
+    if !is_path_inside_home(&canonical_state, &rust_home)
         && is_under_temp_roots(&canonical_state, &temp_roots)
     {
         return Ok(AutoEnrollOutcome::SkippedTempPath);
@@ -1066,17 +1096,16 @@ where
     validate_catalog_path_chars(&canonical_root, "catalog repo_root")?;
     validate_catalog_path_chars(&canonical_state, "catalog state_dir")?;
 
-    let dot_anvil = home_dir.join(ANVIL_STATE_DIRNAME);
-    if let Ok(meta) = fs::symlink_metadata(&dot_anvil)
+    if let Ok(meta) = fs::symlink_metadata(&rust_home)
         && (meta.file_type().is_symlink() || !meta.is_dir())
     {
         return Err(ServeCatalogError::InvalidInput(format!(
             "refusing symlink or non-directory catalog parent: {}",
-            dot_anvil.display()
+            rust_home.display()
         )));
     }
 
-    let catalog_path = dot_anvil.join(SERVE_CATALOG_FILENAME);
+    let catalog_path = rust_home.join(SERVE_CATALOG_FILENAME);
     ensure_no_symlink_target(&catalog_path)?;
 
     let _lock = acquire_serve_catalog_lock(&catalog_path)?;
@@ -1455,6 +1484,83 @@ mod tests {
                 .join(SERVE_CATALOG_FILENAME)
                 .exists()
         );
+    }
+
+    #[test]
+    fn auto_enroll_honors_anvil_rs_home_and_ignores_legacy_env_vars() {
+        let scratch = non_temp_scratch_dir();
+        let user_home = scratch.path().join("user-home");
+        let rust_home = scratch.path().join("custom-rust-home");
+        let legacy_home = scratch.path().join("legacy-anvil-home");
+        let repo = scratch.path().join("rs-home-repo");
+        let state_dir = rust_home
+            .join("workspaces")
+            .join("rs-home-repo-12345678")
+            .join(ANVIL_STATE_DIRNAME);
+        fs::create_dir_all(&user_home).unwrap();
+        fs::create_dir_all(&legacy_home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_owned(), user_home.display().to_string());
+        env.insert(
+            ANVIL_RS_HOME_ENV.to_owned(),
+            rust_home.display().to_string(),
+        );
+        env.insert("ANVIL_HOME".to_owned(), legacy_home.display().to_string());
+        env.insert("ANVIL_ROOT".to_owned(), legacy_home.display().to_string());
+
+        let outcome = auto_enroll_prd_workspace(
+            &repo,
+            &repo,
+            &state_dir,
+            &ProjectId::new("rs-home-proj").unwrap(),
+            "Rust Home Project",
+            Timestamp::now(),
+            &|k| env.get(k).cloned(),
+        )
+        .unwrap();
+
+        let expected_catalog = rust_home.join(SERVE_CATALOG_FILENAME);
+        assert_eq!(
+            outcome,
+            AutoEnrollOutcome::Enrolled {
+                catalog_path: expected_catalog.clone(),
+                repository_id: repository_id_for_root(&repo),
+            }
+        );
+        assert!(expected_catalog.is_file());
+        assert!(
+            !user_home
+                .join(ANVIL_STATE_DIRNAME)
+                .join(SERVE_CATALOG_FILENAME)
+                .exists(),
+            "ANVIL_RS_HOME must not write into $HOME/.anvil-rs/serve-catalog.json"
+        );
+        assert!(
+            !legacy_home.join(SERVE_CATALOG_FILENAME).exists(),
+            "legacy ANVIL_HOME/ANVIL_ROOT must never be written"
+        );
+
+        // Invalid explicit ANVIL_RS_HOME pointing at legacy `.anvil` fails closed.
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("HOME".to_owned(), user_home.display().to_string());
+        bad_env.insert(
+            ANVIL_RS_HOME_ENV.to_owned(),
+            user_home.join(".anvil").display().to_string(),
+        );
+        let err = auto_enroll_prd_workspace(
+            &repo,
+            &repo,
+            &state_dir,
+            &ProjectId::new("rs-home-proj").unwrap(),
+            "Rust Home Project",
+            Timestamp::now(),
+            &|k| bad_env.get(k).cloned(),
+        )
+        .expect_err("legacy .anvil ANVIL_RS_HOME must fail closed");
+        assert!(err.to_string().contains(".anvil"));
     }
 
     #[test]
