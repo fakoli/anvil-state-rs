@@ -21,7 +21,7 @@
 //!   same repository collapse into a single canonical project entry.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -50,9 +50,12 @@ use anvil_store::{
     ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, CreateTaskInput, EVENTS_LOG_FILENAME,
     LEGACY_ANVIL_STATE_DIRNAME, MANAGED_PRDS_DIRNAME, ParsedPrdSyncMetadata, ReadOnlyStore,
     SCHEMA_VERSION, SNAPSHOT_DB_FILENAME, SNAPSHOT_EVENTS_FILENAME, SNAPSHOT_MANIFEST_FILENAME,
-    SNAPSHOT_MANIFEST_SCHEMA_VERSION, STATE_DB_FILENAME, Store, StoreError, canonicalize_repo_root,
-    normalize_conflict_group_id,
-    prd_store::read_python_v28_snapshot_readonly,
+    SNAPSHOT_MANIFEST_SCHEMA_VERSION, STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, StoreError,
+    canonicalize_repo_root, normalize_conflict_group_id,
+    prd_store::{
+        SourceClaimPreviewStatus, inspect_python_v28_claims_immutable,
+        inspect_rust_events_claims_in_memory, read_python_v28_snapshot_readonly,
+    },
     resolve_rust_home_dir_from_env, resolve_workspace_paths_in_rust_home,
     restore_from_snapshot_backup,
     snapshot::{ActiveClaimBlocker, ActiveClaimBlockerKind},
@@ -83,6 +86,14 @@ pub const STAGE_MANIFEST_FILENAME: &str = "stage-manifest.json";
 pub const STAGE_MANIFEST_VERSION: u32 = 1;
 /// Subdirectory inside a staged Rust state directory holding import provenance & attributed history (`T019`).
 pub const IMPORT_PROVENANCE_DIRNAME: &str = "import-provenance";
+/// Persistent import receipt written inside an activated Rust state directory (`T020`).
+pub const IMPORT_RECEIPT_FILENAME: &str = "import-receipt.json";
+/// Pinned schema version for `import-receipt.json`.
+pub const IMPORT_RECEIPT_VERSION: u32 = 1;
+/// Manifest written inside a verified destination replacement backup directory (`T020`).
+pub const BACKUP_MANIFEST_FILENAME: &str = "backup-manifest.json";
+/// Pinned schema version for replacement transaction journals.
+pub const IMPORT_TXN_VERSION: u32 = 1;
 
 const MAX_OWNER_MARKER_BYTES: usize = 4 * 1024;
 const MAX_WEB_JSON_BYTES: usize = 64 * 1024;
@@ -105,7 +116,7 @@ SELECTION:\n\
 MAPPING:\n\
   Use `--map-path <FROM=TO>` to remap host repository path prefixes recorded in a legacy home (for example `/host/repos=/workspaces`) onto mounted paths, `--target-root <DIR>` for standalone PRDs or unmapped state directories, and `--layout <home|local>` to target `$ANVIL_RS_HOME/workspaces/<key>/.anvil-rs` or `<repo>/.anvil-rs`. Linked Git worktrees collapse into their canonical main repository project.\n\n\
 STAGING, APPLY & REPLACEMENT:\n\
-  Preview is the default and writes zero files to source or destination paths. Pass `--stage` (optionally with `--stage-dir <DIR>`) to verify and stage supported Python Anvil v28 snapshots (converted via native Rust state APIs with traceable provenance and attributed foreign history), prior native Rust `.anvil` state, native Rust snapshot backups, or standalone `.md` PRDs into an unactivated Rust staging directory with matching digests, zero active claims, and zero changes to either legacy state or the final destination. Pass `--apply` (with `--config-only` or direct configuration file sources) to stage, verify, and write separate Rust configuration files (`config.yaml`, `web-settings.yaml`, `serve-catalog.json`); project-state cutover apply lands in T020. Existing Rust destinations are refused by default (identical config conversions are an idempotent no-op); pass `--replace` to preview replacement impact or create a verified destination backup before replacing together with `--apply`.";
+  Preview is the default and writes zero files to source or destination paths, reporting active source claim blockers and every existing PRD/artifact that `--replace` would remove. Pass `--stage` (optionally with `--stage-dir <DIR>`) to verify and stage supported Python Anvil v28 snapshots, prior native Rust `.anvil` state, native Rust snapshot backups, or standalone `.md` PRDs into an unactivated Rust staging directory. Pass `--apply` to stage, validate, and activate selected projects, standalone PRDs, and configurations into isolated `.anvil-rs` state with a persistent `import-receipt.json` and automatic crash recovery. Existing Rust destinations are protected by default (identical completed imports whose destination still matches its recorded imported revision return an idempotent no-op; subsequent Rust changes or changed sources refuse without `--replace`). Pass `--replace --apply` (optionally with `--expected-revision <REV>`) to verify destination quiescence (excluding active writers/claims), create a verified unit backup, and atomically replace the destination without merging event histories or modifying source state.";
 
 /// Explicit one-way importer CLI arguments (`anvil-rs import --source ...`).
 #[derive(Debug, Args)]
@@ -143,13 +154,17 @@ pub struct ImportArgs {
     #[arg(long = "stage-dir", value_name = "DIR")]
     pub stage_dir: Option<PathBuf>,
 
-    /// Explicitly apply staged import into isolated Rust state (preview is default; enabled for configuration conversion, project state cutover apply follows in T020).
+    /// Explicitly stage, verify, and activate selected projects, standalone PRDs, or configurations into isolated Rust state (preview is default).
     #[arg(long)]
     pub apply: bool,
 
-    /// Explicitly preview or request recoverable replacement of an existing Rust destination (never overwrites without `--replace --apply`).
+    /// Explicitly preview or request recoverable unit replacement of an existing Rust destination (never overwrites without `--replace --apply`).
     #[arg(long)]
     pub replace: bool,
+
+    /// Optional expected destination revision (`state_sha256`, `events_sha256`, `last_event_id`, `last_event_seq`, or `<seq>:<state_sha256>`) checked before `--replace --apply`.
+    #[arg(long = "expected-revision", value_name = "REV")]
+    pub expected_revision: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -189,7 +204,7 @@ enum SourceKind {
     Unsupported,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum PinnedFormat {
     PythonAnvilV28,
@@ -225,11 +240,35 @@ struct SourceInspectionEntry {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct TargetRevisionSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    events_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_event_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imported_receipt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imported_source_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct TargetConflictInfo {
     kind: &'static str,
     replace_requested: bool,
     existing_entries: Vec<String>,
     existing_prds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    existing_artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed_on_replace: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_revision: Option<TargetRevisionSnapshot>,
     remediation: String,
 }
 
@@ -261,6 +300,8 @@ struct ProjectMappingEntry {
     target_exists: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     conflict: Option<TargetConflictInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    active_claim_blockers: Vec<ActiveClaimBlocker>,
     status: MappingStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     diagnostics: Vec<String>,
@@ -491,12 +532,14 @@ struct BackupManifestProbe {
 
 #[derive(Debug, Clone)]
 struct StagedProjectCandidate {
+    project_key: String,
     source_state_dir: PathBuf,
     target_workspace_key: Option<String>,
     target_state_dir: Option<PathBuf>,
     detected_format: PinnedFormat,
     target_exists: bool,
     status: MappingStatus,
+    blocked_only_by_claims: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -785,8 +828,9 @@ impl PreviewCollector {
 }
 
 /// Dispatch `anvil-rs import --source ...` (read-only preview by default; `--stage` stages
-/// native Rust state, snapshot backups, and standalone PRDs into an unactivated destination;
-/// `--apply` applies configuration conversion, with project cutover apply landing in `T020`).
+/// Python v28 snapshots, native Rust state, snapshot backups, and standalone PRDs into an
+/// unactivated staging directory; `--apply` commits validated project/PRD or config imports
+/// with idempotent receipts, unit backup on `--replace`, and crash recovery).
 pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOutput, CliError> {
     if args.stage && args.apply {
         return Err(CliError::InvalidInput(
@@ -803,6 +847,27 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
             "`--stage` stages project state and standalone PRDs; use `--config-only --apply` or preview for configuration files".to_owned(),
         ));
     }
+    let expected_revision = match args.expected_revision {
+        Some(ref raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed
+                    .chars()
+                    .any(|c| c.is_control() || is_bidi_control(c))
+            {
+                return Err(CliError::InvalidInput(
+                    "`--expected-revision` must be a non-empty revision token without control or bidi characters".to_owned(),
+                ));
+            }
+            if !(args.apply && args.replace) {
+                return Err(CliError::InvalidInput(
+                    "`--expected-revision` requires `--replace --apply`".to_owned(),
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
 
     let process_cwd = std::env::current_dir()?;
     let working_dir = match global.cwd {
@@ -990,12 +1055,22 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
         );
     }
 
-    // If `--apply` was requested, apply staged configuration conversion when eligible;
-    // fail closed before creating/mutating any file if project-state apply is requested
-    // (pending T020) or if any selected config has ambiguity, conflict, secret literal,
-    // or unsupported/malformed schema.
+    // If `--apply` was requested, dispatch config-only / pure-config sources to
+    // `apply_staged_config_conversion` and project/PRD sources to `apply_staged_projects_and_prds`.
     if args.apply {
-        return apply_staged_config_conversion(collector);
+        let has_project_or_prd_items = !collector.projects.is_empty()
+            || !collector.staged_project_candidates.is_empty()
+            || !collector.standalone_prds.is_empty()
+            || !collector.staged_prd_candidates.is_empty();
+        if collector.config_only || !has_project_or_prd_items {
+            return apply_staged_config_conversion(collector);
+        }
+        return apply_staged_projects_and_prds(
+            collector,
+            &resolved_sources,
+            expected_revision,
+            global,
+        );
     }
 
     let projects_vec: Vec<ProjectMappingEntry> = collector.projects.into_values().collect();
@@ -1071,7 +1146,7 @@ pub fn handle_import(args: ImportArgs, global: &GlobalOpts) -> Result<CommandOut
 
     let data = redact_json_value(&json!({
         "mode": "preview",
-        "apply_enabled": false,
+        "apply_enabled": true,
         "stage_enabled": true,
         "config_apply_enabled": true,
         "replace_requested": collector.replace_requested,
@@ -1496,15 +1571,29 @@ fn inspect_file_source(collector: &mut PreviewCollector, file_path: &Path, worki
                     .join(format!("{prd_id_raw}.md"));
                 let exists = fs::symlink_metadata(&managed).is_ok();
                 if exists {
+                    let current_revision = inspect_target_revision_readonly(st_dir);
+                    let removed_on_replace = collect_target_relative_artifacts(st_dir)
+                        .map(|(_, all)| all)
+                        .unwrap_or_else(|_| {
+                            vec![format!("{MANAGED_PRDS_DIRNAME}/{prd_id_raw}.md")]
+                        });
+                    let existing_artifacts = collect_target_relative_artifacts(st_dir)
+                        .map(|(arts, _)| arts)
+                        .unwrap_or_else(|_| {
+                            vec![format!("{MANAGED_PRDS_DIRNAME}/{prd_id_raw}.md")]
+                        });
                     let conflict_info = TargetConflictInfo {
                         kind: "target_prd_already_exists",
                         replace_requested: collector.replace_requested,
                         existing_entries: vec![format!("{MANAGED_PRDS_DIRNAME}/{prd_id_raw}.md")],
                         existing_prds: vec![prd_id_raw.clone()],
+                        existing_artifacts,
+                        removed_on_replace,
+                        current_revision,
                         remediation: if collector.replace_requested {
-                            "replacement previewed; explicit `--replace --apply` will back up existing target before replacing once apply is enabled".to_owned()
+                            "replacement previewed; explicit `--replace --apply` will back up existing target as a unit before replacing".to_owned()
                         } else {
-                            "existing Rust managed PRD would be overwritten; pass `--replace` to preview replacement or choose another `--prd` ID".to_owned()
+                            "existing Rust managed PRD would be overwritten; pass `--replace --apply` to back up and replace or choose another `--prd` ID".to_owned()
                         },
                     };
                     let st = if collector.replace_requested {
@@ -1874,6 +1963,7 @@ fn inspect_home_source(collector: &mut PreviewCollector, home_dir: &Path) {
                         target_state_dir: None,
                         target_exists: false,
                         conflict: None,
+                        active_claim_blockers: Vec::new(),
                         status: MappingStatus::Ambiguous,
                         diagnostics: vec![bound_redacted(&msg)],
                     },
@@ -2150,6 +2240,7 @@ fn inspect_direct_state_source(
             target_state_dir: None,
             target_exists: false,
             conflict: None,
+            active_claim_blockers: Vec::new(),
             status: MappingStatus::Ambiguous,
             diagnostics: vec![bound_redacted(&msg)],
         },
@@ -2332,6 +2423,64 @@ fn register_project_candidate(collector: &mut PreviewCollector, input: ProjectCa
         );
     }
 
+    // Inspect active/unverifiable source claims read-only (zero disk writes, zero source locks)
+    // so preview explicitly surfaces active claim blockers before `--stage`/`--apply`.
+    let mut active_claim_blockers: Vec<ActiveClaimBlocker> = Vec::new();
+    let mut claim_blocked = false;
+    if !has_blocking_error
+        && matches!(
+            probe.format,
+            PinnedFormat::PythonAnvilV28
+                | PinnedFormat::RustV2State
+                | PinnedFormat::RustSnapshotBackupV1
+        )
+    {
+        match inspect_source_claims_readonly(
+            src_state_dir,
+            probe.format,
+            collector.prd_filter.as_deref(),
+        ) {
+            SourceClaimPreviewStatus::Clear => {}
+            SourceClaimPreviewStatus::Blocked { mut blockers } => {
+                blockers.truncate(MAX_ACTIVE_CLAIM_BLOCKERS_REPORTED);
+                let msg = format!(
+                    "source has {} active claim/lock blocker(s); release or finish active source claims before import",
+                    blockers.len()
+                );
+                claim_blocked = true;
+                active_claim_blockers = blockers;
+                entry_diags.push(bound_redacted(&msg));
+                collector.push_diagnostic(
+                    DiagnosticSeverity::Error,
+                    "active_source_claims",
+                    Some(src_state_dir),
+                    target_state_dir.as_deref(),
+                    &msg,
+                );
+            }
+            SourceClaimPreviewStatus::Unverifiable { reason } => {
+                let msg = format!("unable to verify source claim quiescence: {reason}");
+                claim_blocked = true;
+                entry_diags.push(bound_redacted(&msg));
+                collector.push_diagnostic(
+                    DiagnosticSeverity::Error,
+                    "unverifiable_source_claims",
+                    Some(src_state_dir),
+                    target_state_dir.as_deref(),
+                    &msg,
+                );
+            }
+        }
+    }
+
+    let blocked_only_by_claims = claim_blocked
+        && !has_blocking_error
+        && input.force_ambiguous.is_none()
+        && target_state_dir.is_some();
+    if claim_blocked {
+        has_blocking_error = true;
+    }
+
     // Filter discovered PRDs if `--prd` was specified.
     let filtered_prds = if let Some(ref flt) = collector.prd_filter {
         let matched: Vec<String> = probe.prds.iter().filter(|p| *p == flt).cloned().collect();
@@ -2372,24 +2521,28 @@ fn register_project_candidate(collector: &mut PreviewCollector, input: ProjectCa
         linked_worktree_sources.push(redact_text(&alias.display().to_string()));
     }
 
+    let resolved_project_key = target_workspace_key
+        .clone()
+        .unwrap_or_else(|| group_key.clone());
+
     collector.staged_project_candidates.insert(
         group_key.clone(),
         StagedProjectCandidate {
+            project_key: resolved_project_key.clone(),
             source_state_dir: src_state_dir.clone(),
             target_workspace_key: target_workspace_key.clone(),
             target_state_dir: target_state_dir.clone(),
             detected_format: probe.format,
             target_exists,
             status,
+            blocked_only_by_claims,
         },
     );
 
     collector.projects.insert(
         group_key.clone(),
         ProjectMappingEntry {
-            project_key: target_workspace_key
-                .clone()
-                .unwrap_or_else(|| group_key.clone()),
+            project_key: resolved_project_key,
             project_id: input.project_id,
             label: input.label,
             repo_root: input
@@ -2410,6 +2563,7 @@ fn register_project_candidate(collector: &mut PreviewCollector, input: ProjectCa
             target_state_dir: target_state_dir.map(|p| redact_text(&p.display().to_string())),
             target_exists,
             conflict,
+            active_claim_blockers,
             status,
             diagnostics: entry_diags,
         },
@@ -2574,21 +2728,34 @@ fn inspect_target_state_conflict(
 
             let existing_prds = list_managed_prds_readonly(target_state_dir);
 
+            let (existing_artifacts, removed_on_replace) =
+                match collect_target_relative_artifacts(target_state_dir) {
+                    Ok(pair) => pair,
+                    Err(msg) => return (true, None, Some(msg)),
+                };
+
             let has_state = existing_entries.iter().any(|name| {
                 matches!(
                     name.as_str(),
-                    EVENTS_LOG_FILENAME | STATE_DB_FILENAME | MANAGED_PRDS_DIRNAME | "config.yaml"
+                    EVENTS_LOG_FILENAME
+                        | STATE_DB_FILENAME
+                        | MANAGED_PRDS_DIRNAME
+                        | IMPORT_RECEIPT_FILENAME
+                        | "config.yaml"
                 )
-            }) || !existing_prds.is_empty();
+            }) || !existing_prds.is_empty()
+                || !removed_on_replace.is_empty();
 
             if !has_state {
                 return (false, None, None);
             }
 
+            let current_revision = inspect_target_revision_readonly(target_state_dir);
+
             let remediation = if replace_requested {
-                "replacement previewed; `--replace --apply` will back up existing Rust destination before replacing once staged apply is enabled".to_owned()
+                "replacement previewed; explicit `--replace --apply` will back up existing Rust destination as a unit and replace it after staging and target quiescence checks".to_owned()
             } else {
-                "destination Rust workspace already exists and is protected by default; pass `--replace` to preview recoverable replacement".to_owned()
+                "destination Rust workspace already exists and is protected by default; identical receipts return a no-op, otherwise pass `--replace --apply` to back up and replace as a unit".to_owned()
             };
 
             (
@@ -2598,12 +2765,250 @@ fn inspect_target_state_conflict(
                     replace_requested,
                     existing_entries,
                     existing_prds,
+                    existing_artifacts,
+                    removed_on_replace,
+                    current_revision,
                     remediation,
                 }),
                 None,
             )
         }
     }
+}
+
+fn inspect_source_claims_readonly(
+    src_state_dir: &Path,
+    format: PinnedFormat,
+    prd_filter: Option<&str>,
+) -> SourceClaimPreviewStatus {
+    match format {
+        PinnedFormat::PythonAnvilV28 => {
+            inspect_python_v28_claims_immutable(src_state_dir.join(STATE_DB_FILENAME), prd_filter)
+        }
+        PinnedFormat::RustV2State => {
+            let db_path = src_state_dir.join(STATE_DB_FILENAME);
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = db_path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let sidecar_path = PathBuf::from(sidecar);
+                match fs::symlink_metadata(&sidecar_path) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return SourceClaimPreviewStatus::Unverifiable {
+                            reason: format!(
+                                "unable to inspect SQLite sidecar {}: {err}",
+                                sidecar_path.display()
+                            ),
+                        };
+                    }
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_file() {
+                            return SourceClaimPreviewStatus::Unverifiable {
+                                reason: format!(
+                                    "refusing symlink or non-regular SQLite sidecar {}",
+                                    sidecar_path.display()
+                                ),
+                            };
+                        }
+                        if suffix == "-wal" && meta.len() > 0 {
+                            return SourceClaimPreviewStatus::Unverifiable {
+                                reason: format!(
+                                    "source SQLite WAL sidecar {} is non-empty ({} bytes); checkpoint or stop active writers first",
+                                    sidecar_path.display(),
+                                    meta.len()
+                                ),
+                            };
+                        }
+                    }
+                }
+            }
+            inspect_rust_events_claims_in_memory(src_state_dir.join(EVENTS_LOG_FILENAME))
+        }
+        PinnedFormat::RustSnapshotBackupV1 => {
+            inspect_rust_events_claims_in_memory(src_state_dir.join(EVENTS_LOG_FILENAME))
+        }
+        _ => SourceClaimPreviewStatus::Clear,
+    }
+}
+
+fn collect_target_relative_artifacts(
+    target_state_dir: &Path,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut all_files: Vec<String> = Vec::new();
+    let mut non_core_artifacts: Vec<String> = Vec::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(target_state_dir.to_path_buf(), String::new())];
+
+    while let Some((dir, prefix)) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|err| format!("unable to read target directory {}: {err}", dir.display()))?;
+        let mut children: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                format!(
+                    "unable to enumerate target directory {}: {err}",
+                    dir.display()
+                )
+            })?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                return Err(format!(
+                    "refusing non-UTF-8 entry inside target state directory {}",
+                    dir.display()
+                ));
+            };
+            children.push((name, entry.path()));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, path) in children {
+            let meta = fs::symlink_metadata(&path).map_err(|err| {
+                format!("unable to inspect target path {}: {err}", path.display())
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlink inside target state directory: {}",
+                    path.display()
+                ));
+            }
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if meta.is_dir() {
+                stack.push((path, rel));
+            } else if meta.is_file() {
+                if all_files.len() >= MAX_INVENTORY_ENTRIES {
+                    return Err(format!(
+                        "target state directory {} exceeds maximum bounded file count of {MAX_INVENTORY_ENTRIES} files; refusing truncated inventory/backup",
+                        target_state_dir.display()
+                    ));
+                }
+                let is_core = matches!(
+                    rel.as_str(),
+                    EVENTS_LOG_FILENAME
+                        | STATE_DB_FILENAME
+                        | STATE_LOCK_FILENAME
+                        | IMPORT_RECEIPT_FILENAME
+                        | "state.db-wal"
+                        | "state.db-shm"
+                );
+                if !is_core {
+                    non_core_artifacts.push(rel.clone());
+                }
+                all_files.push(rel);
+            } else {
+                return Err(format!(
+                    "refusing non-regular file inside target state directory: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    all_files.sort();
+    non_core_artifacts.sort();
+    Ok((non_core_artifacts, all_files))
+}
+
+fn inspect_target_revision_readonly(target_state_dir: &Path) -> Option<TargetRevisionSnapshot> {
+    let events_path = target_state_dir.join(EVENTS_LOG_FILENAME);
+    let mut events_sha256: Option<String> = None;
+    let mut last_event_seq: Option<u64> = None;
+    let mut last_event_id: Option<String> = None;
+
+    if let Ok(bytes) = read_regular_file_bounded(&events_path, MAX_STAGED_EVENTS_BYTES) {
+        let sha = sha256_hex(&bytes);
+        if let Some((seq, eid)) = parse_last_event_metadata(&bytes) {
+            last_event_seq = Some(seq);
+            last_event_id = eid;
+        }
+        events_sha256 = Some(sha);
+    }
+
+    let receipt = read_import_receipt_readonly(target_state_dir)
+        .ok()
+        .flatten();
+    let (state_sha256, imported_receipt_id, imported_source_fingerprint) = match receipt {
+        Some(r) => {
+            let state_matches_live = events_sha256.as_deref()
+                == Some(r.imported_events_sha256.as_str())
+                && last_event_seq == Some(r.imported_last_event_seq);
+            (
+                state_matches_live.then_some(r.imported_state_sha256),
+                Some(r.import_id),
+                Some(r.source_fingerprint),
+            )
+        }
+        None => (None, None, None),
+    };
+
+    let revision_id = match (last_event_seq, events_sha256.as_deref()) {
+        (Some(seq), Some(sha)) => Some(format!("seq:{seq}:events:{sha}")),
+        (None, Some(sha)) => Some(format!("events:{sha}")),
+        _ => None,
+    };
+
+    if events_sha256.is_none() && last_event_seq.is_none() && imported_receipt_id.is_none() {
+        return None;
+    }
+
+    Some(TargetRevisionSnapshot {
+        state_sha256,
+        events_sha256,
+        last_event_seq,
+        last_event_id,
+        imported_receipt_id,
+        imported_source_fingerprint,
+        revision_id,
+    })
+}
+
+fn parse_last_event_metadata(events_bytes: &[u8]) -> Option<(u64, Option<String>)> {
+    let mut last_line: Option<&[u8]> = None;
+    for raw_line in events_bytes.split(|&b| b == b'\n') {
+        let trimmed = trim_ascii_ws(raw_line);
+        if !trimmed.is_empty() {
+            last_line = Some(trimmed);
+        }
+    }
+    let line = last_line?;
+    let val: Value = serde_json::from_slice(line).ok()?;
+    let seq = val.get("seq").and_then(Value::as_u64)?;
+    let eid = val
+        .get("event_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some((seq, eid))
+}
+
+fn read_import_receipt_readonly(state_dir: &Path) -> Result<Option<ImportReceipt>, String> {
+    let receipt_path = state_dir.join(IMPORT_RECEIPT_FILENAME);
+    match fs::symlink_metadata(&receipt_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "unable to inspect `{IMPORT_RECEIPT_FILENAME}` in {}: {err}",
+                state_dir.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(format!(
+                "refusing symlink or non-regular `{IMPORT_RECEIPT_FILENAME}` in {}",
+                state_dir.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let raw = read_regular_file_bounded(&receipt_path, MAX_MANIFEST_BYTES)?;
+    let parsed: ImportReceipt = serde_json::from_slice(&raw)
+        .map_err(|err| format!("malformed `{IMPORT_RECEIPT_FILENAME}`: {err}"))?;
+    if parsed.receipt_version != IMPORT_RECEIPT_VERSION {
+        return Err(format!(
+            "unsupported `{IMPORT_RECEIPT_FILENAME}` version {}",
+            parsed.receipt_version
+        ));
+    }
+    Ok(Some(parsed))
 }
 
 fn probe_snapshot_backup_dir(dir: &Path) -> StateDirProbe {
@@ -4701,6 +5106,11 @@ fn stage_native_rust_and_prds(
 
     for diag in &collector.diagnostics {
         if diag.severity == DiagnosticSeverity::Error {
+            // Defer preview-time source claim diagnostics to the authoritative `stage_*_item`
+            // pass so `--stage` emits complete `active_claim_blockers` and `conversion_report`.
+            if diag.code == "active_source_claims" || diag.code == "unverifiable_source_claims" {
+                continue;
+            }
             failure_codes.insert(diag.code.clone());
             if !failure_reasons.iter().any(|r| r == &diag.message) {
                 failure_reasons.push(diag.message.clone());
@@ -4737,7 +5147,8 @@ fn stage_native_rust_and_prds(
                 | MappingStatus::Ambiguous
                 | MappingStatus::Unsupported
                 | MappingStatus::Missing
-        ) {
+        ) && !cand.blocked_only_by_claims
+        {
             failure_codes.insert("candidate_blocked".to_owned());
             let msg = bound_redacted(&format!(
                 "source {} is blocked or ambiguous and cannot be staged",
@@ -5235,6 +5646,2723 @@ fn stage_gate_error(failure: StageFailure, diagnostics: &[ImportDiagnostic]) -> 
             failure.code, failure.message
         ),
         details,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ImportReceipt {
+    receipt_version: u32,
+    import_id: String,
+    imported_at: String,
+    source_kind: String,
+    detected_format: PinnedFormat,
+    source_path: String,
+    source_fingerprint: String,
+    project_id: String,
+    imported_state_sha256: String,
+    imported_events_sha256: String,
+    imported_last_event_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imported_last_event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imported_config_sha256: Option<String>,
+    imported_files_digest: String,
+    imported_prds: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prd_filter: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupFileDigest {
+    rel_path: String,
+    sha256: String,
+    bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ImportBackupManifest {
+    backup_version: u32,
+    backup_id: String,
+    created_at: String,
+    target_state_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_state_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_events_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_last_event_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_last_event_id: Option<String>,
+    files: Vec<BackupFileDigest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ImportTxnJournal {
+    txn_version: u32,
+    txn_id: String,
+    created_at: String,
+    phase: String,
+    target_state_dir: String,
+    previous_target_existed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_manifest_sha256: Option<String>,
+    expected_receipt_import_id: String,
+    expected_staged_state_sha256: String,
+    expected_staged_events_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AppliedProjectOutcome {
+    item_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_key: Option<String>,
+    source_kind: SourceKind,
+    detected_format: PinnedFormat,
+    source_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_state_dir: Option<String>,
+    outcome: &'static str,
+    wrote: bool,
+    no_op: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    events_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_event_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_import_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_manifest_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_action: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed_on_replace: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    active_claim_blockers: Vec<ActiveClaimBlocker>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conversion_report: Option<ConversionReport>,
+}
+
+struct LiveDestinationState {
+    state_sha256: String,
+    events_sha256: String,
+    last_event_seq: u64,
+    last_event_id: Option<String>,
+    config_sha256: Option<String>,
+    files_digest: String,
+    removed_on_replace: Vec<String>,
+    active_claim_blockers: Vec<ActiveClaimBlocker>,
+    receipt: Option<ImportReceipt>,
+}
+
+impl LiveDestinationState {
+    fn revision_id(&self) -> String {
+        format!("seq:{}:events:{}", self.last_event_seq, self.events_sha256)
+    }
+
+    fn matches_expected_revision(&self, expected: &str) -> bool {
+        if expected == self.revision_id()
+            || expected == self.state_sha256
+            || expected == self.events_sha256
+            || expected == self.last_event_seq.to_string()
+            || expected == format!("{}:{}", self.last_event_seq, self.state_sha256)
+            || expected == format!("{}:{}", self.last_event_seq, self.events_sha256)
+        {
+            return true;
+        }
+        if self.last_event_id.as_deref() == Some(expected) {
+            return true;
+        }
+        if let Some(ref receipt) = self.receipt
+            && receipt.import_id == expected
+            && self.state_sha256 == receipt.imported_state_sha256
+            && self.events_sha256 == receipt.imported_events_sha256
+            && self.last_event_seq == receipt.imported_last_event_seq
+            && self.last_event_id == receipt.imported_last_event_id
+            && self.config_sha256 == receipt.imported_config_sha256
+            && self.files_digest == receipt.imported_files_digest
+        {
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryOutcome {
+    NonePending,
+    RecognizedCompletedReceipt,
+    RestoredPreviousFromBackup,
+    CleanedIncompleteFreshImport,
+}
+
+impl RecoveryOutcome {
+    fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::NonePending => None,
+            Self::RecognizedCompletedReceipt => Some("recognized_completed_receipt"),
+            Self::RestoredPreviousFromBackup => Some("restored_previous_destination_from_backup"),
+            Self::CleanedIncompleteFreshImport => Some("cleaned_incomplete_fresh_import"),
+        }
+    }
+}
+
+struct DirCleanupGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl DirCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DirCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+struct ApplyRunContext<'a> {
+    rust_home: Option<&'a Path>,
+    prd_filter: Option<&'a str>,
+    replace_requested: bool,
+    expected_revision: Option<&'a str>,
+    staged_configs: &'a BTreeMap<PathBuf, StagedConfigTarget>,
+    import_actor: ActorId,
+    applied_at: Timestamp,
+}
+
+struct ApplyCommitSpec<'a> {
+    item_id: &'a str,
+    project_key: Option<&'a str>,
+    source_path: &'a Path,
+    source_kind: SourceKind,
+    detected_format: PinnedFormat,
+    target_state_dir: &'a Path,
+    staged_state_dir: &'a Path,
+    staged: StagedStateOutcome,
+    source_fingerprint: String,
+}
+
+fn apply_staged_projects_and_prds(
+    collector: PreviewCollector,
+    raw_sources: &[PathBuf],
+    expected_revision: Option<String>,
+    global: &GlobalOpts,
+) -> Result<CommandOutput, CliError> {
+    if collector.direct_sensitive_selected {
+        let details = redact_json_value(&json!({
+            "mode": "apply",
+            "apply_scope": "projects",
+            "wrote_any_files": false,
+            "modified_source": false,
+            "codes": ["sensitive_file_excluded"],
+            "reasons": ["refusing to import sensitive credential, key, account, or `.env` file"],
+            "excluded_sensitive": collector.excluded_sensitive,
+            "diagnostics": collector.diagnostics,
+        }));
+        return Err(CliError::GateRejected {
+            message: "import apply refused: sensitive file selected; zero files written".to_owned(),
+            details,
+        });
+    }
+
+    let import_actor = resolve_actor(global.actor.as_deref(), "cli:import")?;
+    let applied_at = Timestamp::now();
+    let ctx = ApplyRunContext {
+        rust_home: collector.rust_home.as_deref(),
+        prd_filter: collector.prd_filter.as_deref(),
+        replace_requested: collector.replace_requested,
+        expected_revision: expected_revision.as_deref(),
+        staged_configs: &collector.staged_configs,
+        import_actor,
+        applied_at,
+    };
+
+    // Detect duplicate normalized target destinations across selected projects & standalone PRDs.
+    let mut target_counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    for cand in collector.staged_project_candidates.values() {
+        if let Some(ref tgt) = cand.target_state_dir {
+            *target_counts.entry(normalize_target_key(tgt)).or_insert(0) += 1;
+        }
+    }
+    let mut prd_target_counts: BTreeMap<(PathBuf, String), usize> = BTreeMap::new();
+    for cand in &collector.staged_prd_candidates {
+        if let Some(ref tgt) = cand.target_state_dir {
+            let norm = normalize_target_key(tgt);
+            *target_counts.entry(norm.clone()).or_insert(0) += 1;
+            *prd_target_counts
+                .entry((norm, cand.prd_id.clone()))
+                .or_insert(0) += 1;
+        }
+    }
+
+    let mut outcomes: Vec<AppliedProjectOutcome> = Vec::new();
+    let mut item_counter: usize = 0;
+
+    // 1. Record explicit refused outcomes for any unmapped/ambiguous project entries that were
+    //    never added to `staged_project_candidates` (e.g. orphan home workspace without owner).
+    for (group_key, entry) in &collector.projects {
+        if collector.staged_project_candidates.contains_key(group_key) {
+            continue;
+        }
+        item_counter += 1;
+        let item_id = format!("apply-{item_counter:03}");
+        let reason = entry.diagnostics.first().cloned().unwrap_or_else(|| {
+            "project mapping is ambiguous or unmapped and cannot be applied".to_owned()
+        });
+        outcomes.push(AppliedProjectOutcome {
+            item_id,
+            project_key: Some(entry.project_key.clone()),
+            source_kind: SourceKind::StateDir,
+            detected_format: entry.detected_format,
+            source_path: entry
+                .source_state_dir
+                .clone()
+                .unwrap_or_else(|| entry.project_key.clone()),
+            target_state_dir: entry.target_state_dir.clone(),
+            outcome: "refused",
+            wrote: false,
+            no_op: false,
+            error_code: Some("unmapped_project".to_owned()),
+            reason: Some(bound_redacted(&reason)),
+            project_id: entry.project_id.clone(),
+            state_sha256: None,
+            events_sha256: None,
+            last_event_seq: None,
+            last_event_id: None,
+            receipt_path: None,
+            receipt_import_id: None,
+            backup_dir: None,
+            backup_manifest_sha256: None,
+            recovery_action: None,
+            removed_on_replace: Vec::new(),
+            active_claim_blockers: entry.active_claim_blockers.clone(),
+            conversion_report: None,
+        });
+    }
+
+    // 2. Independently stage, verify, recover (if interrupted), and apply each project candidate.
+    for (group_key, cand) in &collector.staged_project_candidates {
+        item_counter += 1;
+        let item_id = format!("apply-{item_counter:03}");
+        let preview_entry = collector.projects.get(group_key);
+        let outcome = apply_single_project_candidate(
+            &item_id,
+            cand,
+            preview_entry,
+            &target_counts,
+            raw_sources,
+            &ctx,
+        );
+        outcomes.push(outcome);
+    }
+
+    // 3. Independently stage, verify, recover (if interrupted), and apply each standalone PRD.
+    for cand in &collector.staged_prd_candidates {
+        item_counter += 1;
+        let item_id = format!("apply-{item_counter:03}");
+        let outcome = apply_single_standalone_prd_candidate(
+            &item_id,
+            cand,
+            &target_counts,
+            &prd_target_counts,
+            &ctx,
+        );
+        outcomes.push(outcome);
+    }
+
+    // 4. Record explicit refused outcomes for any top-level unsupported/ambiguous source items
+    //    (e.g., a symlinked or corrupt extra `--source`) not already represented in `outcomes`.
+    let existing_outcome_sources: BTreeSet<String> =
+        outcomes.iter().map(|o| o.source_path.clone()).collect();
+    for item in &collector.unsupported_items {
+        if existing_outcome_sources.contains(&item.source_path) {
+            continue;
+        }
+        item_counter += 1;
+        outcomes.push(AppliedProjectOutcome {
+            item_id: format!("apply-{item_counter:03}"),
+            project_key: None,
+            source_kind: SourceKind::Unsupported,
+            detected_format: PinnedFormat::Unsupported,
+            source_path: item.source_path.clone(),
+            target_state_dir: None,
+            outcome: "refused",
+            wrote: false,
+            no_op: false,
+            error_code: Some(item.code.to_owned()),
+            reason: Some(item.message.clone()),
+            project_id: None,
+            state_sha256: None,
+            events_sha256: None,
+            last_event_seq: None,
+            last_event_id: None,
+            receipt_path: None,
+            receipt_import_id: None,
+            backup_dir: None,
+            backup_manifest_sha256: None,
+            recovery_action: None,
+            removed_on_replace: Vec::new(),
+            active_claim_blockers: Vec::new(),
+            conversion_report: None,
+        });
+    }
+
+    let applied_count = outcomes.iter().filter(|o| o.outcome == "applied").count();
+    let replaced_count = outcomes.iter().filter(|o| o.outcome == "replaced").count();
+    let unchanged_count = outcomes.iter().filter(|o| o.outcome == "unchanged").count();
+    let refused_count = outcomes.iter().filter(|o| o.outcome == "refused").count();
+    let failed_count = outcomes.iter().filter(|o| o.outcome == "failed").count();
+    let succeeded_count = applied_count + replaced_count + unchanged_count;
+    let wrote_any_files = outcomes.iter().any(|o| o.wrote);
+    let all_noop = refused_count == 0 && failed_count == 0 && !wrote_any_files;
+    let recovered_count = outcomes
+        .iter()
+        .filter(|o| o.recovery_action.is_some())
+        .count();
+
+    let mut error_codes: BTreeSet<String> = BTreeSet::new();
+    let mut failure_reasons: Vec<String> = Vec::new();
+    for o in &outcomes {
+        if let Some(ref c) = o.error_code {
+            error_codes.insert(c.clone());
+        }
+        if let Some(ref r) = o.reason {
+            failure_reasons.push(r.clone());
+        }
+    }
+
+    // Also include top-level source-level unsupported/missing items (e.g., symlinked extra source).
+    for item in &collector.unsupported_items {
+        if !error_codes.contains(item.code) && outcomes.is_empty() {
+            error_codes.insert(item.code.to_owned());
+            failure_reasons.push(item.message.clone());
+        }
+    }
+
+    let summary = json!({
+        "total_items": outcomes.len(),
+        "succeeded_count": succeeded_count,
+        "applied_count": applied_count,
+        "replaced_count": replaced_count,
+        "unchanged_count": unchanged_count,
+        "refused_count": refused_count,
+        "failed_count": failed_count,
+        "recovered_count": recovered_count,
+        "wrote_any_files": wrote_any_files,
+        "all_noop": all_noop,
+    });
+
+    let data = redact_json_value(&json!({
+        "mode": "apply",
+        "apply_scope": "projects",
+        "replace_requested": collector.replace_requested,
+        "expected_revision": expected_revision,
+        "wrote_any_files": wrote_any_files,
+        "modified_source": false,
+        "all_noop": all_noop,
+        "layout": collector.layout,
+        "rust_home": collector.rust_home.as_ref().map(|p| p.display().to_string()),
+        "project_outcomes": outcomes,
+        "codes": error_codes.into_iter().collect::<Vec<String>>(),
+        "reasons": failure_reasons,
+        "excluded_sensitive": collector.excluded_sensitive,
+        "diagnostics": collector.diagnostics,
+        "summary": summary,
+    }));
+
+    if refused_count > 0 || failed_count > 0 {
+        return Err(CliError::GateRejected {
+            message: format!(
+                "import apply completed with {succeeded_count} succeeded ({applied_count} applied, {replaced_count} replaced, {unchanged_count} unchanged) and {} failed/refused ({refused_count} refused, {failed_count} failed)",
+                refused_count + failed_count,
+            ),
+            details: data,
+        });
+    }
+
+    let text = format!(
+        "Import applied: {} item(s) ({applied_count} applied, {replaced_count} replaced, {unchanged_count} unchanged no-op, {recovered_count} recovered)",
+        outcomes.len(),
+    );
+    Ok(CommandOutput::ok(text, data))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refused_project_outcome(
+    item_id: &str,
+    project_key: Option<&str>,
+    source_kind: SourceKind,
+    detected_format: PinnedFormat,
+    source_path: &Path,
+    target_state_dir: Option<&Path>,
+    error_code: impl Into<String>,
+    reason: impl AsRef<str>,
+    recovery_action: Option<&'static str>,
+) -> AppliedProjectOutcome {
+    AppliedProjectOutcome {
+        item_id: item_id.to_owned(),
+        project_key: project_key.map(str::to_owned),
+        source_kind,
+        detected_format,
+        source_path: redact_text(&source_path.display().to_string()),
+        target_state_dir: target_state_dir.map(|p| redact_text(&p.display().to_string())),
+        outcome: "refused",
+        wrote: false,
+        no_op: false,
+        error_code: Some(error_code.into()),
+        reason: Some(bound_redacted(reason.as_ref())),
+        project_id: None,
+        state_sha256: None,
+        events_sha256: None,
+        last_event_seq: None,
+        last_event_id: None,
+        receipt_path: None,
+        receipt_import_id: None,
+        backup_dir: None,
+        backup_manifest_sha256: None,
+        recovery_action,
+        removed_on_replace: Vec::new(),
+        active_claim_blockers: Vec::new(),
+        conversion_report: None,
+    }
+}
+
+fn apply_single_project_candidate(
+    item_id: &str,
+    cand: &StagedProjectCandidate,
+    preview_entry: Option<&ProjectMappingEntry>,
+    target_counts: &BTreeMap<PathBuf, usize>,
+    raw_sources: &[PathBuf],
+    ctx: &ApplyRunContext<'_>,
+) -> AppliedProjectOutcome {
+    let source_kind = if cand.detected_format == PinnedFormat::RustSnapshotBackupV1 {
+        SourceKind::SnapshotBackup
+    } else {
+        SourceKind::StateDir
+    };
+
+    // 1. Validate format, pre-staging path safety, overlap, and target resolution BEFORE writing.
+    if !matches!(
+        cand.detected_format,
+        PinnedFormat::PythonAnvilV28
+            | PinnedFormat::RustV2State
+            | PinnedFormat::RustSnapshotBackupV1
+    ) {
+        let reason = preview_entry
+            .and_then(|e| e.diagnostics.first().cloned())
+            .unwrap_or_else(|| {
+                format!(
+                    "source {} has unsupported or invalid format for apply",
+                    cand.source_state_dir.display()
+                )
+            });
+        return refused_project_outcome(
+            item_id,
+            Some(&cand.project_key),
+            source_kind,
+            cand.detected_format,
+            &cand.source_state_dir,
+            cand.target_state_dir.as_deref(),
+            "unsupported_source_format",
+            reason,
+            None,
+        );
+    }
+
+    let Some(ref target_state_dir) = cand.target_state_dir else {
+        return refused_project_outcome(
+            item_id,
+            Some(&cand.project_key),
+            source_kind,
+            cand.detected_format,
+            &cand.source_state_dir,
+            None,
+            "target_resolution_failed",
+            format!(
+                "source {} has no resolved target Rust destination; pass `--target-root <DIR>` or `--state-dir <DIR>`",
+                cand.source_state_dir.display()
+            ),
+            None,
+        );
+    };
+
+    if path_has_legacy_dot_anvil_component(target_state_dir) {
+        return refused_project_outcome(
+            item_id,
+            Some(&cand.project_key),
+            source_kind,
+            cand.detected_format,
+            &cand.source_state_dir,
+            Some(target_state_dir),
+            "unsafe_target_path",
+            format!(
+                "refusing legacy `.anvil` destination path: {}",
+                target_state_dir.display()
+            ),
+            None,
+        );
+    }
+    if let Err(msg) = validate_no_symlink_ancestors(target_state_dir, "target state directory") {
+        return refused_project_outcome(
+            item_id,
+            Some(&cand.project_key),
+            source_kind,
+            cand.detected_format,
+            &cand.source_state_dir,
+            Some(target_state_dir),
+            "symlink_rejected",
+            msg,
+            None,
+        );
+    }
+    if paths_overlap(&cand.source_state_dir, target_state_dir) {
+        return refused_project_outcome(
+            item_id,
+            Some(&cand.project_key),
+            source_kind,
+            cand.detected_format,
+            &cand.source_state_dir,
+            Some(target_state_dir),
+            "source_target_overlap",
+            format!(
+                "source state directory {} overlaps target Rust state directory {}",
+                cand.source_state_dir.display(),
+                target_state_dir.display()
+            ),
+            None,
+        );
+    }
+    let norm_tgt = normalize_target_key(target_state_dir);
+    if target_counts.get(&norm_tgt).copied().unwrap_or(0) > 1 {
+        return refused_project_outcome(
+            item_id,
+            Some(&cand.project_key),
+            source_kind,
+            cand.detected_format,
+            &cand.source_state_dir,
+            Some(target_state_dir),
+            "duplicate_target_destination",
+            format!(
+                "multiple selected sources target the same destination {}",
+                target_state_dir.display()
+            ),
+            None,
+        );
+    }
+
+    if matches!(
+        cand.status,
+        MappingStatus::Blocked
+            | MappingStatus::Ambiguous
+            | MappingStatus::Unsupported
+            | MappingStatus::Missing
+    ) && !cand.blocked_only_by_claims
+    {
+        let reason = preview_entry
+            .and_then(|e| e.diagnostics.first().cloned())
+            .unwrap_or_else(|| {
+                format!(
+                    "source {} is blocked or ambiguous and cannot be applied",
+                    cand.source_state_dir.display()
+                )
+            });
+        let code = if cand.status == MappingStatus::Ambiguous {
+            "ambiguous_project_mapping"
+        } else {
+            "candidate_blocked"
+        };
+        return refused_project_outcome(
+            item_id,
+            Some(&cand.project_key),
+            source_kind,
+            cand.detected_format,
+            &cand.source_state_dir,
+            Some(target_state_dir),
+            code,
+            reason,
+            None,
+        );
+    }
+
+    // 2. If a previous interrupted transaction journal already exists alongside `target_state_dir`,
+    //    acquire the target lock and run crash recovery FIRST so a half-converted destination is
+    //    never left exposed even if the new source later fails validation!
+    let pre_recovery = match maybe_recover_existing_txn_before_stage(target_state_dir) {
+        Ok(rec) => rec,
+        Err((code, msg)) => {
+            return refused_project_outcome(
+                item_id,
+                Some(&cand.project_key),
+                source_kind,
+                cand.detected_format,
+                &cand.source_state_dir,
+                Some(target_state_dir),
+                code,
+                msg,
+                None,
+            );
+        }
+    };
+
+    // 3. Stage & verify source in an isolated temporary scratch directory (auto-cleaned on drop!).
+    let scratch_root = match create_apply_scratch_dir(
+        ctx.rust_home,
+        target_state_dir,
+        raw_sources,
+        &cand.source_state_dir,
+    ) {
+        Ok(dir) => dir,
+        Err((code, msg)) => {
+            return refused_project_outcome(
+                item_id,
+                Some(&cand.project_key),
+                source_kind,
+                cand.detected_format,
+                &cand.source_state_dir,
+                Some(target_state_dir),
+                code,
+                msg,
+                pre_recovery.as_str(),
+            );
+        }
+    };
+    let _scratch_guard = DirCleanupGuard::new(scratch_root.clone());
+    let item_dir = scratch_root.join(item_id);
+    if let Err(err) = ensure_private_dir_all(&item_dir) {
+        return refused_project_outcome(
+            item_id,
+            Some(&cand.project_key),
+            source_kind,
+            cand.detected_format,
+            &cand.source_state_dir,
+            Some(target_state_dir),
+            "staging_dir_error",
+            format!("unable to prepare isolated staging directory: {err}"),
+            pre_recovery.as_str(),
+        );
+    }
+
+    let staged_res = match cand.detected_format {
+        PinnedFormat::RustSnapshotBackupV1 => {
+            stage_snapshot_backup_item(item_id, &item_dir, cand, target_state_dir, ctx.prd_filter)
+        }
+        PinnedFormat::RustV2State => stage_rust_v2_state_item(
+            item_id,
+            &item_dir,
+            cand,
+            target_state_dir,
+            ctx.prd_filter,
+            ctx.staged_configs,
+        ),
+        PinnedFormat::PythonAnvilV28 => stage_python_v28_state_item(
+            item_id,
+            &item_dir,
+            cand,
+            target_state_dir,
+            ctx.prd_filter,
+            ctx.staged_configs,
+            ctx.import_actor.clone(),
+            ctx.applied_at,
+        ),
+        _ => Err(StageFailure::new(
+            "unsupported_source_format",
+            "unsupported project format for apply",
+        )),
+    };
+
+    let staged = match staged_res {
+        Ok(s) => s,
+        Err(failure) => {
+            let mut out = refused_project_outcome(
+                item_id,
+                Some(&cand.project_key),
+                source_kind,
+                cand.detected_format,
+                &cand.source_state_dir,
+                Some(target_state_dir),
+                failure.code,
+                failure.message,
+                pre_recovery.as_str(),
+            );
+            out.active_claim_blockers = failure.active_claim_blockers;
+            out.conversion_report = failure.conversion_report.map(|b| *b);
+            return out;
+        }
+    };
+
+    let staged_state_dir = item_dir.join("state");
+    let source_config_sha256 =
+        read_regular_file_bounded(&cand.source_state_dir.join("config.yaml"), MAX_CONFIG_BYTES)
+            .ok()
+            .map(|b| sha256_hex(&b));
+    let source_fingerprint =
+        compute_import_source_fingerprint(&staged, ctx.prd_filter, source_config_sha256.as_deref());
+
+    commit_staged_state_to_destination(
+        ApplyCommitSpec {
+            item_id,
+            project_key: Some(&cand.project_key),
+            source_path: &cand.source_state_dir,
+            source_kind,
+            detected_format: cand.detected_format,
+            target_state_dir,
+            staged_state_dir: &staged_state_dir,
+            staged,
+            source_fingerprint,
+        },
+        pre_recovery,
+        ctx,
+    )
+}
+
+fn apply_single_standalone_prd_candidate(
+    item_id: &str,
+    cand: &StagedPrdCandidate,
+    target_counts: &BTreeMap<PathBuf, usize>,
+    prd_target_counts: &BTreeMap<(PathBuf, String), usize>,
+    ctx: &ApplyRunContext<'_>,
+) -> AppliedProjectOutcome {
+    let Some(ref target_state_dir) = cand.target_state_dir else {
+        return refused_project_outcome(
+            item_id,
+            cand.target_workspace_key.as_deref(),
+            SourceKind::StandalonePrd,
+            PinnedFormat::StandalonePrdMarkdownV1,
+            &cand.source_path,
+            None,
+            "target_resolution_failed",
+            format!(
+                "standalone PRD {} has no resolved target Rust destination; pass `--target-root <DIR>` or `--state-dir <DIR>`",
+                cand.source_path.display()
+            ),
+            None,
+        );
+    };
+
+    if path_has_legacy_dot_anvil_component(target_state_dir) {
+        return refused_project_outcome(
+            item_id,
+            cand.target_workspace_key.as_deref(),
+            SourceKind::StandalonePrd,
+            PinnedFormat::StandalonePrdMarkdownV1,
+            &cand.source_path,
+            Some(target_state_dir),
+            "unsafe_target_path",
+            format!(
+                "refusing legacy `.anvil` destination path: {}",
+                target_state_dir.display()
+            ),
+            None,
+        );
+    }
+    if let Err(msg) = validate_target_prds_dir_safe(target_state_dir) {
+        return refused_project_outcome(
+            item_id,
+            cand.target_workspace_key.as_deref(),
+            SourceKind::StandalonePrd,
+            PinnedFormat::StandalonePrdMarkdownV1,
+            &cand.source_path,
+            Some(target_state_dir),
+            "symlink_rejected",
+            msg,
+            None,
+        );
+    }
+    if paths_overlap(&cand.source_path, target_state_dir) {
+        return refused_project_outcome(
+            item_id,
+            cand.target_workspace_key.as_deref(),
+            SourceKind::StandalonePrd,
+            PinnedFormat::StandalonePrdMarkdownV1,
+            &cand.source_path,
+            Some(target_state_dir),
+            "source_target_overlap",
+            format!(
+                "standalone PRD source {} overlaps target Rust state directory {}",
+                cand.source_path.display(),
+                target_state_dir.display()
+            ),
+            None,
+        );
+    }
+    let norm_tgt = normalize_target_key(target_state_dir);
+    if target_counts.get(&norm_tgt).copied().unwrap_or(0) > 1
+        || prd_target_counts
+            .get(&(norm_tgt, cand.prd_id.clone()))
+            .copied()
+            .unwrap_or(0)
+            > 1
+    {
+        return refused_project_outcome(
+            item_id,
+            cand.target_workspace_key.as_deref(),
+            SourceKind::StandalonePrd,
+            PinnedFormat::StandalonePrdMarkdownV1,
+            &cand.source_path,
+            Some(target_state_dir),
+            "duplicate_target_destination",
+            format!(
+                "multiple selected sources target the same destination {}",
+                target_state_dir.display()
+            ),
+            None,
+        );
+    }
+    if matches!(
+        cand.status,
+        MappingStatus::Blocked
+            | MappingStatus::Ambiguous
+            | MappingStatus::Unsupported
+            | MappingStatus::Missing
+    ) {
+        return refused_project_outcome(
+            item_id,
+            cand.target_workspace_key.as_deref(),
+            SourceKind::StandalonePrd,
+            PinnedFormat::StandalonePrdMarkdownV1,
+            &cand.source_path,
+            Some(target_state_dir),
+            "candidate_blocked",
+            format!(
+                "standalone PRD {} is blocked and cannot be applied",
+                cand.source_path.display()
+            ),
+            None,
+        );
+    }
+
+    let pre_recovery = match maybe_recover_existing_txn_before_stage(target_state_dir) {
+        Ok(rec) => rec,
+        Err((code, msg)) => {
+            return refused_project_outcome(
+                item_id,
+                cand.target_workspace_key.as_deref(),
+                SourceKind::StandalonePrd,
+                PinnedFormat::StandalonePrdMarkdownV1,
+                &cand.source_path,
+                Some(target_state_dir),
+                code,
+                msg,
+                None,
+            );
+        }
+    };
+
+    let scratch_root =
+        match create_apply_scratch_dir(ctx.rust_home, target_state_dir, &[], &cand.source_path) {
+            Ok(dir) => dir,
+            Err((code, msg)) => {
+                return refused_project_outcome(
+                    item_id,
+                    cand.target_workspace_key.as_deref(),
+                    SourceKind::StandalonePrd,
+                    PinnedFormat::StandalonePrdMarkdownV1,
+                    &cand.source_path,
+                    Some(target_state_dir),
+                    code,
+                    msg,
+                    pre_recovery.as_str(),
+                );
+            }
+        };
+    let _scratch_guard = DirCleanupGuard::new(scratch_root.clone());
+    let item_dir = scratch_root.join(item_id);
+    if let Err(err) = ensure_private_dir_all(&item_dir) {
+        return refused_project_outcome(
+            item_id,
+            cand.target_workspace_key.as_deref(),
+            SourceKind::StandalonePrd,
+            PinnedFormat::StandalonePrdMarkdownV1,
+            &cand.source_path,
+            Some(target_state_dir),
+            "staging_dir_error",
+            format!("unable to prepare isolated staging directory: {err}"),
+            pre_recovery.as_str(),
+        );
+    }
+
+    let staged = match stage_standalone_prd_item(
+        item_id,
+        &item_dir,
+        cand,
+        target_state_dir,
+        ctx.import_actor.clone(),
+        ctx.applied_at,
+    ) {
+        Ok(s) => s,
+        Err(failure) => {
+            let mut out = refused_project_outcome(
+                item_id,
+                cand.target_workspace_key.as_deref(),
+                SourceKind::StandalonePrd,
+                PinnedFormat::StandalonePrdMarkdownV1,
+                &cand.source_path,
+                Some(target_state_dir),
+                failure.code,
+                failure.message,
+                pre_recovery.as_str(),
+            );
+            out.active_claim_blockers = failure.active_claim_blockers;
+            out.conversion_report = failure.conversion_report.map(|b| *b);
+            return out;
+        }
+    };
+
+    let staged_state_dir = item_dir.join("state");
+    let source_fingerprint = compute_import_source_fingerprint(&staged, Some(&cand.prd_id), None);
+
+    commit_staged_state_to_destination(
+        ApplyCommitSpec {
+            item_id,
+            project_key: cand.target_workspace_key.as_deref(),
+            source_path: &cand.source_path,
+            source_kind: SourceKind::StandalonePrd,
+            detected_format: PinnedFormat::StandalonePrdMarkdownV1,
+            target_state_dir,
+            staged_state_dir: &staged_state_dir,
+            staged,
+            source_fingerprint,
+        },
+        pre_recovery,
+        ctx,
+    )
+}
+
+fn create_apply_scratch_dir(
+    rust_home: Option<&Path>,
+    target_state_dir: &Path,
+    raw_sources: &[PathBuf],
+    source_path: &Path,
+) -> Result<PathBuf, (&'static str, String)> {
+    let seq = CONFIG_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ts_now = chrono::Utc::now().timestamp();
+    let scratch_id = format!("apply-{ts_now}-{}-{seq}", std::process::id());
+    let scratch_root = if let Some(rh) = rust_home {
+        rh.join(".import-staging").join(&scratch_id)
+    } else if let Some(parent) = target_state_dir.parent() {
+        parent.join(format!(".anvil-import-staging-{scratch_id}"))
+    } else {
+        return Err((
+            "stage_dir_unavailable",
+            "unable to resolve temporary staging directory for apply".to_owned(),
+        ));
+    };
+
+    if path_has_legacy_dot_anvil_component(&scratch_root) {
+        return Err((
+            "unsafe_stage_dir",
+            format!(
+                "refusing legacy `.anvil` path for temporary staging dir: {}",
+                scratch_root.display()
+            ),
+        ));
+    }
+    validate_no_symlink_ancestors(&scratch_root, "apply staging directory")
+        .map_err(|msg| ("symlink_rejected", msg))?;
+    if paths_overlap(&scratch_root, source_path)
+        || paths_overlap(&scratch_root, target_state_dir)
+        || raw_sources.iter().any(|s| paths_overlap(&scratch_root, s))
+    {
+        return Err((
+            "source_target_overlap",
+            format!(
+                "temporary staging directory {} overlaps source or destination",
+                scratch_root.display()
+            ),
+        ));
+    }
+    ensure_private_dir_all(&scratch_root).map_err(|err| {
+        (
+            "staging_dir_error",
+            format!("unable to create temporary staging directory: {err}"),
+        )
+    })?;
+    ensure_real_non_symlink_dir(&scratch_root, "apply staging directory")
+        .map_err(|f| (f.code, f.message))?;
+    Ok(scratch_root)
+}
+
+fn target_sibling_paths(
+    target_state_dir: &Path,
+) -> Result<(PathBuf, String, PathBuf, PathBuf), (&'static str, String)> {
+    let parent = target_state_dir.parent().ok_or_else(|| {
+        (
+            "unsafe_target_path",
+            format!(
+                "target state directory {} has no parent directory",
+                target_state_dir.display()
+            ),
+        )
+    })?;
+    let name = target_state_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
+        .ok_or_else(|| {
+            (
+                "unsafe_target_path",
+                format!(
+                    "target state directory {} has invalid directory name",
+                    target_state_dir.display()
+                ),
+            )
+        })?
+        .to_owned();
+    let lock_path = parent.join(format!(".{name}.import.lock"));
+    let txn_path = parent.join(format!(".{name}.import-txn.json"));
+    Ok((parent.to_path_buf(), name, lock_path, txn_path))
+}
+
+fn acquire_import_target_lock(lock_path: &Path) -> Result<File, (&'static str, String)> {
+    validate_no_symlink_ancestors(lock_path, "import target lock")
+        .map_err(|msg| ("symlink_rejected", msg))?;
+    if let Ok(meta) = fs::symlink_metadata(lock_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err((
+            "symlink_rejected",
+            format!(
+                "refusing symlink or non-regular import lock file: {}",
+                lock_path.display()
+            ),
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let file = opts.open(lock_path).map_err(|err| {
+        (
+            "target_lock_failed",
+            format!("unable to open import lock {}: {err}", lock_path.display()),
+        )
+    })?;
+    file.try_lock().map_err(|err| match err {
+        TryLockError::WouldBlock => (
+            "active_import_in_progress",
+            format!(
+                "another import or replacement holds {}; wait for it to finish and retry",
+                lock_path.display()
+            ),
+        ),
+        TryLockError::Error(io_err) => (
+            "target_lock_failed",
+            format!(
+                "unable to acquire exclusive import lock {}: {io_err}",
+                lock_path.display()
+            ),
+        ),
+    })?;
+    Ok(file)
+}
+
+fn maybe_recover_existing_txn_before_stage(
+    target_state_dir: &Path,
+) -> Result<RecoveryOutcome, (&'static str, String)> {
+    let (_parent, _name, lock_path, txn_path) = target_sibling_paths(target_state_dir)?;
+    match fs::symlink_metadata(&txn_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RecoveryOutcome::NonePending);
+        }
+        Err(err) => {
+            return Err((
+                "recovery_failed",
+                format!(
+                    "unable to inspect interrupted import journal {}: {err}",
+                    txn_path.display()
+                ),
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err((
+                "symlink_rejected",
+                format!(
+                    "refusing symlink or non-regular import journal: {}",
+                    txn_path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+    }
+
+    let _lock = acquire_import_target_lock(&lock_path)?;
+    recover_interrupted_import_txn(target_state_dir, &txn_path)
+}
+
+fn recover_interrupted_import_txn(
+    target_state_dir: &Path,
+    txn_path: &Path,
+) -> Result<RecoveryOutcome, (&'static str, String)> {
+    match fs::symlink_metadata(txn_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RecoveryOutcome::NonePending);
+        }
+        Err(err) => {
+            return Err((
+                "recovery_failed",
+                format!(
+                    "unable to inspect import journal {}: {err}",
+                    txn_path.display()
+                ),
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err((
+                "symlink_rejected",
+                format!(
+                    "refusing symlink or non-regular import journal: {}",
+                    txn_path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+    }
+
+    let raw = read_regular_file_bounded(txn_path, MAX_MANIFEST_BYTES)
+        .map_err(|msg| ("recovery_failed", msg))?;
+    let txn: ImportTxnJournal = serde_json::from_slice(&raw).map_err(|err| {
+        (
+            "corrupt_import_journal",
+            format!("interrupted import journal is malformed JSON: {err}"),
+        )
+    })?;
+    if txn.txn_version != IMPORT_TXN_VERSION {
+        return Err((
+            "unsupported_import_journal",
+            format!("unsupported import journal version {}", txn.txn_version),
+        ));
+    }
+
+    let expected_target_norm = canonicalize_existing_prefix(target_state_dir);
+    let journal_target_norm = canonicalize_existing_prefix(Path::new(&txn.target_state_dir));
+    if expected_target_norm != journal_target_norm {
+        return Err((
+            "corrupt_import_journal",
+            "interrupted import journal target path does not match selected destination".to_owned(),
+        ));
+    }
+
+    // 1. Check whether the interrupted import ALREADY committed the completed receipt and
+    //    passes full replay equivalence + non-core file digest verification!
+    if is_non_symlink_dir(target_state_dir)
+        && let Ok(Some(receipt)) = read_import_receipt_readonly(target_state_dir)
+        && receipt.import_id == txn.expected_receipt_import_id
+        && receipt.imported_state_sha256 == txn.expected_staged_state_sha256
+        && receipt.imported_events_sha256 == txn.expected_staged_events_sha256
+        && compute_dir_non_core_files_digest(target_state_dir)
+            .ok()
+            .is_some_and(|(digest, _)| digest == receipt.imported_files_digest)
+        && verify_live_destination_matches_expected_state(
+            target_state_dir,
+            &txn.expected_staged_state_sha256,
+            &txn.expected_staged_events_sha256,
+        )
+        .is_ok()
+    {
+        cleanup_stale_sibling_dirs(target_state_dir);
+        let _ = fs::remove_file(txn_path);
+        return Ok(RecoveryOutcome::RecognizedCompletedReceipt);
+    }
+
+    // 2. Otherwise, if a previous destination existed, recover it byte-for-byte from the
+    //    verified unit backup before exposing or touching the destination!
+    if txn.previous_target_existed {
+        let Some(ref raw_backup_dir) = txn.backup_dir else {
+            return Err((
+                "corrupt_backup_recovery_failed",
+                "interrupted replacement journal is missing `backup_dir`; cannot recover previous destination safely".to_owned(),
+            ));
+        };
+        let Some(ref expected_manifest_sha) = txn.backup_manifest_sha256 else {
+            return Err((
+                "corrupt_backup_recovery_failed",
+                "interrupted replacement journal is missing `backup_manifest_sha256`; cannot verify backup".to_owned(),
+            ));
+        };
+        let backup_dir = PathBuf::from(raw_backup_dir);
+        validate_no_symlink_ancestors(&backup_dir, "recovery backup directory")
+            .map_err(|msg| ("symlink_rejected", msg))?;
+        if path_has_legacy_dot_anvil_component(&backup_dir)
+            || paths_overlap(&backup_dir, target_state_dir)
+        {
+            return Err((
+                "corrupt_backup_recovery_failed",
+                format!(
+                    "refusing unsafe recovery backup directory: {}",
+                    backup_dir.display()
+                ),
+            ));
+        }
+
+        let backup_manifest =
+            verify_destination_backup_dir(&backup_dir, Some(expected_manifest_sha))
+                .map_err(|msg| ("corrupt_backup_recovery_failed", msg))?;
+
+        let (parent, name, _, _) = target_sibling_paths(target_state_dir)?;
+        let seq = CONFIG_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let recover_staging = parent.join(format!(".{name}.recover.{}.{seq}", std::process::id()));
+        let mut recover_guard = DirCleanupGuard::new(recover_staging.clone());
+        let backup_state_src = backup_dir.join("state");
+        copy_verified_dir_tree(&backup_state_src, &recover_staging)
+            .map_err(|msg| ("corrupt_backup_recovery_failed", msg))?;
+
+        // Re-verify copied recovery tree against manifest digests before installing!
+        verify_copied_tree_against_backup_manifest(&recover_staging, &backup_manifest)
+            .map_err(|msg| ("corrupt_backup_recovery_failed", msg))?;
+
+        let mut moved_broken: Option<PathBuf> = None;
+        if let Ok(meta) = fs::symlink_metadata(target_state_dir) {
+            if meta.file_type().is_symlink() {
+                return Err((
+                    "symlink_rejected",
+                    format!(
+                        "refusing to recover over symlinked target state path: {}",
+                        target_state_dir.display()
+                    ),
+                ));
+            }
+            let broken_path = parent.join(format!(".{name}.broken.{}.{seq}", std::process::id()));
+            fs::rename(target_state_dir, &broken_path).map_err(|err| {
+                (
+                    "recovery_failed",
+                    format!("unable to move partial destination aside during recovery: {err}"),
+                )
+            })?;
+            moved_broken = Some(broken_path);
+        }
+
+        if let Err(err) = fs::rename(&recover_staging, target_state_dir) {
+            if let Some(ref broken) = moved_broken {
+                let _ = fs::rename(broken, target_state_dir);
+            }
+            return Err((
+                "recovery_failed",
+                format!("unable to atomically install recovered backup: {err}"),
+            ));
+        }
+        recover_guard.disarm();
+        sync_parent_dir(&parent);
+        if let Some(broken) = moved_broken {
+            let _ = fs::remove_dir_all(&broken);
+        }
+        cleanup_stale_sibling_dirs(target_state_dir);
+        let _ = fs::remove_file(txn_path);
+        return Ok(RecoveryOutcome::RestoredPreviousFromBackup);
+    }
+
+    // 3. Interrupted fresh import (no previous destination existed): remove partial destination
+    //    so a half-converted project is never exposed, then remove the journal.
+    if let Ok(meta) = fs::symlink_metadata(target_state_dir) {
+        if meta.file_type().is_symlink() {
+            return Err((
+                "symlink_rejected",
+                format!(
+                    "refusing to clean symlinked target state path: {}",
+                    target_state_dir.display()
+                ),
+            ));
+        }
+        if meta.is_dir() {
+            fs::remove_dir_all(target_state_dir).map_err(|err| {
+                (
+                    "recovery_failed",
+                    format!("unable to clean partial fresh destination: {err}"),
+                )
+            })?;
+        } else {
+            fs::remove_file(target_state_dir).map_err(|err| {
+                (
+                    "recovery_failed",
+                    format!("unable to clean partial fresh destination file: {err}"),
+                )
+            })?;
+        }
+    }
+    cleanup_stale_sibling_dirs(target_state_dir);
+    let _ = fs::remove_file(txn_path);
+    Ok(RecoveryOutcome::CleanedIncompleteFreshImport)
+}
+
+fn cleanup_stale_sibling_dirs(target_state_dir: &Path) {
+    let Ok((parent, name, _, _)) = target_sibling_paths(target_state_dir) else {
+        return;
+    };
+    let old_prefix = format!(".{name}.old.");
+    let stg_prefix = format!(".{name}.staging.");
+    let Ok(entries) = fs::read_dir(&parent) else {
+        return;
+    };
+    for entry in entries.flatten().take(MAX_INVENTORY_ENTRIES) {
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if fname.starts_with(&old_prefix) || fname.starts_with(&stg_prefix) {
+            let p = entry.path();
+            if is_non_symlink_dir(&p) {
+                let _ = fs::remove_dir_all(&p);
+            }
+        }
+    }
+}
+
+fn verify_live_destination_matches_expected_state(
+    target_state_dir: &Path,
+    expected_state_sha256: &str,
+    expected_events_sha256: &str,
+) -> Result<(), String> {
+    let events_bytes = read_regular_file_bounded(
+        &target_state_dir.join(EVENTS_LOG_FILENAME),
+        MAX_STAGED_EVENTS_BYTES,
+    )?;
+    if sha256_hex(&events_bytes) != expected_events_sha256 {
+        return Err("destination events.jsonl digest does not match expected receipt".to_owned());
+    }
+    let db_path = target_state_dir.join(STATE_DB_FILENAME);
+    if !is_regular_non_symlink_file(&db_path) {
+        return Err("destination state.db missing or unsafe".to_owned());
+    }
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar);
+        if let Ok(meta) = fs::symlink_metadata(&sidecar_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("destination SQLite sidecar is symlinked or non-regular".to_owned());
+            }
+            if suffix == "-wal" && meta.len() > 0 {
+                return Err("destination SQLite WAL sidecar is non-empty".to_owned());
+            }
+        }
+    }
+    let mut ro = ReadOnlyStore::open(target_state_dir)
+        .map_err(|err| format!("unable to open destination read-only: {err}"))?;
+    let report = ro
+        .verify_replay_equivalence_readonly()
+        .map_err(|err| format!("destination replay verification failed: {err}"))?;
+    if !report.matches || report.replayed_state_sha256 != expected_state_sha256 {
+        return Err("destination replayed state_sha256 does not match expected receipt".to_owned());
+    }
+    Ok(())
+}
+
+fn check_destination_state_lock_and_wal(
+    target_state_dir: &Path,
+) -> Result<Option<File>, (&'static str, String)> {
+    // 1. Check destination `state.lock` non-blocking to detect any live Rust writer holding it.
+    let state_lock_path = target_state_dir.join(STATE_LOCK_FILENAME);
+    let held_lock = match fs::symlink_metadata(&state_lock_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err((
+                "active_destination_writer",
+                format!(
+                    "unable to inspect destination lock {}: {err}",
+                    state_lock_path.display()
+                ),
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err((
+                "symlink_rejected",
+                format!(
+                    "refusing symlink or non-regular destination lock file: {}",
+                    state_lock_path.display()
+                ),
+            ));
+        }
+        Ok(_) => {
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true);
+            #[cfg(unix)]
+            opts.custom_flags(libc::O_NOFOLLOW);
+            let file = opts.open(&state_lock_path).map_err(|err| {
+                (
+                    "active_destination_writer",
+                    format!(
+                        "unable to open destination lock {}: {err}",
+                        state_lock_path.display()
+                    ),
+                )
+            })?;
+            match file.try_lock() {
+                Ok(()) => Some(file),
+                Err(TryLockError::WouldBlock) => {
+                    return Err((
+                        "active_destination_writer",
+                        format!(
+                            "destination {} has an active Rust writer holding `{STATE_LOCK_FILENAME}`; stop active writers before importing or replacing",
+                            target_state_dir.display()
+                        ),
+                    ));
+                }
+                Err(TryLockError::Error(err)) => {
+                    return Err((
+                        "active_destination_writer",
+                        format!(
+                            "unable to check destination lock {}: {err}",
+                            state_lock_path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    };
+
+    // 2. Reject symlinked SQLite sidecars or non-empty `-wal` on the destination.
+    let db_path = target_state_dir.join(STATE_DB_FILENAME);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar);
+        match fs::symlink_metadata(&sidecar_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err((
+                    "active_destination_writer",
+                    format!(
+                        "unable to inspect destination SQLite sidecar {}: {err}",
+                        sidecar_path.display()
+                    ),
+                ));
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err((
+                    "symlink_rejected",
+                    format!(
+                        "refusing symlink or non-regular destination SQLite sidecar: {}",
+                        sidecar_path.display()
+                    ),
+                ));
+            }
+            Ok(meta) if suffix == "-wal" && meta.len() > 0 => {
+                return Err((
+                    "active_destination_writer",
+                    format!(
+                        "destination SQLite WAL sidecar {} is non-empty ({} bytes); checkpoint or stop active Rust writers before importing or replacing",
+                        sidecar_path.display(),
+                        meta.len()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
+
+    Ok(held_lock)
+}
+
+fn compute_dir_non_core_files_digest(dir: &Path) -> Result<(String, Vec<String>), String> {
+    let (non_core, all_files) = collect_target_relative_artifacts(dir)?;
+    let mut material = String::new();
+    for rel in &non_core {
+        let full = dir.join(rel);
+        let bytes = read_regular_file_bounded(&full, MAX_STAGED_DB_BYTES)?;
+        let sha = sha256_hex(&bytes);
+        material.push_str(rel);
+        material.push('\0');
+        material.push_str(&sha);
+        material.push('\n');
+    }
+    Ok((sha256_hex(material.as_bytes()), all_files))
+}
+
+fn inspect_live_destination_readonly(
+    target_state_dir: &Path,
+    scratch_parent: &Path,
+) -> Result<LiveDestinationState, (&'static str, String)> {
+    let (files_digest, removed_on_replace) = compute_dir_non_core_files_digest(target_state_dir)
+        .map_err(|msg| {
+            let code = if msg.contains("symlink") {
+                "symlink_rejected"
+            } else {
+                "unverifiable_destination_state"
+            };
+            (code, msg)
+        })?;
+
+    let events_bytes = read_regular_file_bounded(
+        &target_state_dir.join(EVENTS_LOG_FILENAME),
+        MAX_STAGED_EVENTS_BYTES,
+    )
+    .map_err(|msg| ("unverifiable_destination_state", msg))?;
+    let events_sha256 = sha256_hex(&events_bytes);
+
+    let db_bytes = read_regular_file_bounded(
+        &target_state_dir.join(STATE_DB_FILENAME),
+        MAX_STAGED_DB_BYTES,
+    )
+    .map_err(|msg| ("unverifiable_destination_state", msg))?;
+
+    let seq = CONFIG_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let verify_dir = scratch_parent.join(format!("verify-dest-{}-{seq}", std::process::id()));
+    let _verify_guard = DirCleanupGuard::new(verify_dir.clone());
+    ensure_private_dir_all(&verify_dir).map_err(|err| {
+        (
+            "unverifiable_destination_state",
+            format!("unable to create destination verification scratch dir: {err}"),
+        )
+    })?;
+    write_atomic_private_bytes(&verify_dir.join(EVENTS_LOG_FILENAME), &events_bytes).map_err(
+        |err| {
+            (
+                "unverifiable_destination_state",
+                format!("unable to copy destination events for verification: {err}"),
+            )
+        },
+    )?;
+    write_atomic_private_bytes(&verify_dir.join(STATE_DB_FILENAME), &db_bytes).map_err(|err| {
+        (
+            "unverifiable_destination_state",
+            format!("unable to copy destination db for verification: {err}"),
+        )
+    })?;
+
+    let mut ro = ReadOnlyStore::open(&verify_dir).map_err(|err| {
+        (
+            "unverifiable_destination_claims",
+            format!("unable to open destination state read-only: {err}"),
+        )
+    })?;
+    let replay = ro.verify_replay_equivalence_readonly().map_err(|err| {
+        (
+            "unverifiable_destination_claims",
+            format!("destination replay equivalence check failed: {err}"),
+        )
+    })?;
+    if !replay.matches {
+        return Err((
+            "unverifiable_destination_claims",
+            "destination `state.db` and `events.jsonl` disagree; cannot safely verify target claims or revision".to_owned(),
+        ));
+    }
+    let snapshot = ro.canonical_snapshot().map_err(|err| {
+        (
+            "unverifiable_destination_claims",
+            format!("unable to snapshot destination state: {err}"),
+        )
+    })?;
+    let active_claim_blockers = match snapshot.verify_quiescent_for_import(None) {
+        Ok(()) => Vec::new(),
+        Err(mut blockers) => {
+            blockers.truncate(MAX_ACTIVE_CLAIM_BLOCKERS_REPORTED);
+            blockers
+        }
+    };
+
+    let config_sha256 =
+        read_regular_file_bounded(&target_state_dir.join("config.yaml"), MAX_CONFIG_BYTES)
+            .ok()
+            .map(|b| sha256_hex(&b));
+
+    let receipt = read_import_receipt_readonly(target_state_dir)
+        .ok()
+        .flatten();
+
+    Ok(LiveDestinationState {
+        state_sha256: snapshot.state_sha256,
+        events_sha256,
+        last_event_seq: snapshot.document.status.last_event_seq,
+        last_event_id: snapshot
+            .document
+            .status
+            .last_event_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        config_sha256,
+        files_digest,
+        removed_on_replace,
+        active_claim_blockers,
+        receipt,
+    })
+}
+
+fn compute_import_source_fingerprint(
+    staged: &StagedStateOutcome,
+    prd_filter: Option<&str>,
+    source_config_sha256: Option<&str>,
+) -> String {
+    let mut prds: Vec<(&str, &str, Option<&str>)> = staged
+        .prds
+        .iter()
+        .map(|p| {
+            (
+                p.prd_id.as_str(),
+                p.source_sha256.as_str(),
+                p.material_sha256.as_deref(),
+            )
+        })
+        .collect();
+    prds.sort();
+
+    let mut artifacts: Vec<(&str, &str)> = staged
+        .conversion_report
+        .as_ref()
+        .map(|r| {
+            r.artifacts
+                .iter()
+                .map(|a| (a.source_rel_path.as_str(), a.source_sha256.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    artifacts.sort();
+
+    let cfg_sha = staged
+        .conversion_report
+        .as_ref()
+        .and_then(|r| r.config_source_sha256.as_deref())
+        .or(source_config_sha256);
+
+    let payload = json!({
+        "v": IMPORT_RECEIPT_VERSION,
+        "format": staged.detected_format,
+        "prd_filter": prd_filter,
+        "source_db_sha256": staged.source_db_sha256,
+        "source_events_sha256": staged.source_events_sha256,
+        "source_state_sha256": staged.source_state_sha256,
+        "config_source_sha256": cfg_sha,
+        "prds": prds,
+        "artifacts": artifacts,
+    });
+    let canonical = serde_json::to_vec(&payload).unwrap_or_default();
+    sha256_hex(&canonical)
+}
+
+fn validate_backup_rel_path(rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.chars().any(|c| c.is_control() || is_bidi_control(c))
+    {
+        return Err(format!(
+            "invalid relative backup path `{}`",
+            redact_text(rel)
+        ));
+    }
+    let path = PathBuf::from(rel);
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => {
+                return Err(format!(
+                    "disallowed path component in backup manifest path `{}`",
+                    redact_text(rel)
+                ));
+            }
+        }
+    }
+    Ok(path)
+}
+
+fn copy_verified_dir_tree(src_dir: &Path, dst_dir: &Path) -> Result<Vec<BackupFileDigest>, String> {
+    validate_no_symlink_ancestors(src_dir, "copy source directory")?;
+    validate_no_symlink_ancestors(dst_dir, "copy destination directory")?;
+    if !is_non_symlink_dir(src_dir) {
+        return Err(format!(
+            "refusing symlink or non-directory copy source: {}",
+            src_dir.display()
+        ));
+    }
+    ensure_private_dir_all(dst_dir).map_err(|err| {
+        format!(
+            "unable to create destination directory {}: {err}",
+            dst_dir.display()
+        )
+    })?;
+    if !is_non_symlink_dir(dst_dir) {
+        return Err(format!(
+            "refusing symlink or non-directory copy destination: {}",
+            dst_dir.display()
+        ));
+    }
+
+    let (_, rel_files) = collect_target_relative_artifacts(src_dir)?;
+    let mut digests = Vec::with_capacity(rel_files.len());
+
+    for rel in rel_files {
+        if matches!(
+            rel.as_str(),
+            STATE_LOCK_FILENAME | "state.db-wal" | "state.db-shm"
+        ) {
+            continue;
+        }
+        let rel_path = validate_backup_rel_path(&rel)?;
+        let src_file = src_dir.join(&rel_path);
+        let dst_file = dst_dir.join(&rel_path);
+        let bytes = read_regular_file_bounded(&src_file, MAX_STAGED_DB_BYTES)?;
+        let src_sha = sha256_hex(&bytes);
+        write_atomic_private_bytes(&dst_file, &bytes)
+            .map_err(|err| format!("unable to copy {} safely: {err}", rel))?;
+        let verify_bytes = read_regular_file_bounded(&dst_file, MAX_STAGED_DB_BYTES)?;
+        if sha256_hex(&verify_bytes) != src_sha {
+            return Err(format!("post-copy SHA-256 verification failed for `{rel}`"));
+        }
+        let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        digests.push(BackupFileDigest {
+            rel_path: rel,
+            sha256: src_sha,
+            bytes: len_u64,
+        });
+    }
+
+    digests.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(digests)
+}
+
+fn backup_destination_as_unit(
+    target_state_dir: &Path,
+    rust_home: Option<&Path>,
+    live: &LiveDestinationState,
+    created_at: Timestamp,
+) -> Result<(PathBuf, String), (&'static str, String)> {
+    let backup_root = rust_home
+        .map(|rh| rh.join(".import-backups"))
+        .or_else(|| target_state_dir.parent().map(|p| p.join(".import-backups")))
+        .ok_or_else(|| {
+            (
+                "backup_failed",
+                "unable to resolve backup root directory".to_owned(),
+            )
+        })?;
+    if path_has_legacy_dot_anvil_component(&backup_root) {
+        return Err((
+            "backup_failed",
+            format!(
+                "refusing legacy `.anvil` path for backup root: {}",
+                backup_root.display()
+            ),
+        ));
+    }
+    validate_no_symlink_ancestors(&backup_root, "import backup root")
+        .map_err(|msg| ("symlink_rejected", msg))?;
+    ensure_private_dir_all(&backup_root).map_err(|err| {
+        (
+            "backup_failed",
+            format!("unable to create backup root: {err}"),
+        )
+    })?;
+    ensure_real_non_symlink_dir(&backup_root, "import backup root")
+        .map_err(|f| (f.code, f.message))?;
+
+    let seq = CONFIG_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ts = chrono::Utc::now().timestamp();
+    let backup_id = format!("replace-{ts}-{}-{seq}", std::process::id());
+    let backup_dir = backup_root.join(&backup_id);
+    if paths_overlap(&backup_dir, target_state_dir) {
+        return Err((
+            "source_target_overlap",
+            format!(
+                "backup directory {} overlaps target state directory {}",
+                backup_dir.display(),
+                target_state_dir.display()
+            ),
+        ));
+    }
+    let mut backup_guard = DirCleanupGuard::new(backup_dir.clone());
+    ensure_private_dir_all(&backup_dir).map_err(|err| {
+        (
+            "backup_failed",
+            format!("unable to create backup dir: {err}"),
+        )
+    })?;
+
+    let state_backup_dir = backup_dir.join("state");
+    let files = copy_verified_dir_tree(target_state_dir, &state_backup_dir)
+        .map_err(|msg| ("backup_failed", msg))?;
+
+    let manifest = ImportBackupManifest {
+        backup_version: 1,
+        backup_id,
+        created_at: created_at.to_string(),
+        target_state_dir: redact_text(&target_state_dir.display().to_string()),
+        previous_state_sha256: Some(live.state_sha256.clone()),
+        previous_events_sha256: Some(live.events_sha256.clone()),
+        previous_last_event_seq: Some(live.last_event_seq),
+        previous_last_event_id: live.last_event_id.clone(),
+        files,
+    };
+    let mut manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|err| {
+        (
+            "backup_failed",
+            format!("failed to serialize backup manifest: {err}"),
+        )
+    })?;
+    manifest_bytes.push(b'\n');
+    let manifest_sha = sha256_hex(&manifest_bytes);
+    write_atomic_private_bytes(&backup_dir.join(BACKUP_MANIFEST_FILENAME), &manifest_bytes)
+        .map_err(|err| {
+            (
+                "backup_failed",
+                format!("unable to write backup manifest: {err}"),
+            )
+        })?;
+
+    // Independently re-verify the entire backup directory from disk BEFORE disarming cleanup.
+    verify_destination_backup_dir(&backup_dir, Some(&manifest_sha))
+        .map_err(|msg| ("backup_verification_failed", msg))?;
+
+    backup_guard.disarm();
+    Ok((backup_dir, manifest_sha))
+}
+
+fn verify_destination_backup_dir(
+    backup_dir: &Path,
+    expected_manifest_sha256: Option<&str>,
+) -> Result<ImportBackupManifest, String> {
+    validate_no_symlink_ancestors(backup_dir, "backup directory")?;
+    if !is_non_symlink_dir(backup_dir) {
+        return Err(format!(
+            "backup directory is missing or symlinked: {}",
+            backup_dir.display()
+        ));
+    }
+    let manifest_path = backup_dir.join(BACKUP_MANIFEST_FILENAME);
+    let raw = read_regular_file_bounded(&manifest_path, MAX_MANIFEST_BYTES)?;
+    let actual_manifest_sha = sha256_hex(&raw);
+    if let Some(expected) = expected_manifest_sha256
+        && actual_manifest_sha != expected
+    {
+        return Err(format!(
+            "backup manifest SHA-256 mismatch (expected {expected}, got {actual_manifest_sha})"
+        ));
+    }
+    let manifest: ImportBackupManifest = serde_json::from_slice(&raw)
+        .map_err(|err| format!("malformed `{BACKUP_MANIFEST_FILENAME}`: {err}"))?;
+    if manifest.backup_version != 1 {
+        return Err(format!(
+            "unsupported backup manifest version {}",
+            manifest.backup_version
+        ));
+    }
+    let state_dir = backup_dir.join("state");
+    verify_copied_tree_against_backup_manifest(&state_dir, &manifest)?;
+    Ok(manifest)
+}
+
+fn verify_copied_tree_against_backup_manifest(
+    state_dir: &Path,
+    manifest: &ImportBackupManifest,
+) -> Result<(), String> {
+    if !is_non_symlink_dir(state_dir) {
+        return Err(format!(
+            "backup state directory is missing or symlinked: {}",
+            state_dir.display()
+        ));
+    }
+    let (_, actual_files) = collect_target_relative_artifacts(state_dir)?;
+    let actual_set: BTreeSet<&str> = actual_files.iter().map(String::as_str).collect();
+    let mut expected_set: BTreeSet<&str> = BTreeSet::new();
+
+    for entry in &manifest.files {
+        let rel_path = validate_backup_rel_path(&entry.rel_path)?;
+        if !expected_set.insert(entry.rel_path.as_str()) {
+            return Err(format!(
+                "duplicate file entry `{}` in backup manifest",
+                redact_text(&entry.rel_path)
+            ));
+        }
+        let full = state_dir.join(&rel_path);
+        let bytes = read_regular_file_bounded(&full, MAX_STAGED_DB_BYTES)?;
+        let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if len_u64 != entry.bytes {
+            return Err(format!(
+                "backup file `{}` byte length mismatch (expected {}, got {len_u64})",
+                redact_text(&entry.rel_path),
+                entry.bytes
+            ));
+        }
+        let actual_sha = sha256_hex(&bytes);
+        if actual_sha != entry.sha256 {
+            return Err(format!(
+                "backup file `{}` SHA-256 mismatch (expected {}, got {actual_sha})",
+                redact_text(&entry.rel_path),
+                entry.sha256
+            ));
+        }
+    }
+
+    if actual_set != expected_set {
+        return Err(format!(
+            "backup state directory file set differs from manifest ({} actual vs {} expected)",
+            actual_set.len(),
+            expected_set.len()
+        ));
+    }
+    Ok(())
+}
+
+fn sync_parent_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(f) = fs::File::open(dir) {
+        let _ = f.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+fn commit_staged_state_to_destination(
+    spec: ApplyCommitSpec<'_>,
+    mut recovery: RecoveryOutcome,
+    ctx: &ApplyRunContext<'_>,
+) -> AppliedProjectOutcome {
+    let target_state_dir = spec.target_state_dir;
+    let staged_state_dir = spec.staged_state_dir;
+    let staged = spec.staged;
+    let source_fingerprint = spec.source_fingerprint;
+
+    let (target_parent, target_name, lock_path, txn_path) =
+        match target_sibling_paths(target_state_dir) {
+            Ok(parts) => parts,
+            Err((code, msg)) => {
+                return refused_project_outcome(
+                    spec.item_id,
+                    spec.project_key,
+                    spec.source_kind,
+                    spec.detected_format,
+                    spec.source_path,
+                    Some(target_state_dir),
+                    code,
+                    msg,
+                    recovery.as_str(),
+                );
+            }
+        };
+
+    // Ensure parent directory exists (mode 0700, symlink-safe) BEFORE opening sibling `.import.lock`.
+    if let Err(msg) = validate_no_symlink_ancestors(target_state_dir, "target state directory") {
+        return refused_project_outcome(
+            spec.item_id,
+            spec.project_key,
+            spec.source_kind,
+            spec.detected_format,
+            spec.source_path,
+            Some(target_state_dir),
+            "symlink_rejected",
+            msg,
+            recovery.as_str(),
+        );
+    }
+    if let Err(err) = ensure_private_dir_all(&target_parent) {
+        return refused_project_outcome(
+            spec.item_id,
+            spec.project_key,
+            spec.source_kind,
+            spec.detected_format,
+            spec.source_path,
+            Some(target_state_dir),
+            "target_parent_error",
+            format!("unable to create destination parent directory: {err}"),
+            recovery.as_str(),
+        );
+    }
+    if !is_non_symlink_dir(&target_parent) {
+        return refused_project_outcome(
+            spec.item_id,
+            spec.project_key,
+            spec.source_kind,
+            spec.detected_format,
+            spec.source_path,
+            Some(target_state_dir),
+            "symlink_rejected",
+            format!(
+                "refusing symlink or non-directory destination parent: {}",
+                target_parent.display()
+            ),
+            recovery.as_str(),
+        );
+    }
+
+    // Acquire exclusive per-target import lock.
+    let _import_lock = match acquire_import_target_lock(&lock_path) {
+        Ok(f) => f,
+        Err((code, msg)) => {
+            return refused_project_outcome(
+                spec.item_id,
+                spec.project_key,
+                spec.source_kind,
+                spec.detected_format,
+                spec.source_path,
+                Some(target_state_dir),
+                code,
+                msg,
+                recovery.as_str(),
+            );
+        }
+    };
+
+    // Re-check for any interrupted journal that appeared before we acquired the exclusive lock.
+    if recovery == RecoveryOutcome::NonePending {
+        match recover_interrupted_import_txn(target_state_dir, &txn_path) {
+            Ok(rec) => recovery = rec,
+            Err((code, msg)) => {
+                return refused_project_outcome(
+                    spec.item_id,
+                    spec.project_key,
+                    spec.source_kind,
+                    spec.detected_format,
+                    spec.source_path,
+                    Some(target_state_dir),
+                    code,
+                    msg,
+                    None,
+                );
+            }
+        }
+    }
+
+    // Inspect destination existence under the exclusive lock.
+    let target_exists_now = match fs::symlink_metadata(target_state_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return refused_project_outcome(
+                spec.item_id,
+                spec.project_key,
+                spec.source_kind,
+                spec.detected_format,
+                spec.source_path,
+                Some(target_state_dir),
+                "target_unreadable",
+                format!(
+                    "unable to inspect destination {}: {err}",
+                    target_state_dir.display()
+                ),
+                recovery.as_str(),
+            );
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return refused_project_outcome(
+                    spec.item_id,
+                    spec.project_key,
+                    spec.source_kind,
+                    spec.detected_format,
+                    spec.source_path,
+                    Some(target_state_dir),
+                    "symlink_rejected",
+                    format!(
+                        "refusing symlink or non-directory destination path: {}",
+                        target_state_dir.display()
+                    ),
+                    recovery.as_str(),
+                );
+            }
+            true
+        }
+    };
+
+    let mut held_dest_state_lock: Option<File> = None;
+    let mut live_dest: Option<LiveDestinationState> = None;
+
+    if target_exists_now {
+        // Empty directory with zero entries can be replaced cleanly if `--expected-revision` wasn't set.
+        // Fail closed on `PermissionDenied` or any directory enumeration error (never treat unreadable as empty!).
+        let is_empty_dir = match fs::read_dir(target_state_dir) {
+            Ok(mut it) => match it.next() {
+                None => true,
+                Some(Ok(_)) => false,
+                Some(Err(err)) => {
+                    return refused_project_outcome(
+                        spec.item_id,
+                        spec.project_key,
+                        spec.source_kind,
+                        spec.detected_format,
+                        spec.source_path,
+                        Some(target_state_dir),
+                        "target_unreadable",
+                        format!(
+                            "unable to enumerate destination {}: {err}",
+                            target_state_dir.display()
+                        ),
+                        recovery.as_str(),
+                    );
+                }
+            },
+            Err(err) => {
+                return refused_project_outcome(
+                    spec.item_id,
+                    spec.project_key,
+                    spec.source_kind,
+                    spec.detected_format,
+                    spec.source_path,
+                    Some(target_state_dir),
+                    "target_unreadable",
+                    format!(
+                        "unable to read destination {}: {err}",
+                        target_state_dir.display()
+                    ),
+                    recovery.as_str(),
+                );
+            }
+        };
+
+        if !is_empty_dir {
+            // 1. Exclude active destination writers (`state.lock` non-blocking + non-empty `-wal`).
+            match check_destination_state_lock_and_wal(target_state_dir) {
+                Ok(lock_opt) => held_dest_state_lock = lock_opt,
+                Err((code, msg)) => {
+                    return refused_project_outcome(
+                        spec.item_id,
+                        spec.project_key,
+                        spec.source_kind,
+                        spec.detected_format,
+                        spec.source_path,
+                        Some(target_state_dir),
+                        code,
+                        msg,
+                        recovery.as_str(),
+                    );
+                }
+            }
+
+            // 2. Inspect live destination read-only (copy into staged scratch parent so target is untouched).
+            let verify_parent = staged_state_dir.parent().unwrap_or(&target_parent);
+            let live = match inspect_live_destination_readonly(target_state_dir, verify_parent) {
+                Ok(l) => l,
+                Err((code, msg)) => {
+                    return refused_project_outcome(
+                        spec.item_id,
+                        spec.project_key,
+                        spec.source_kind,
+                        spec.detected_format,
+                        spec.source_path,
+                        Some(target_state_dir),
+                        code,
+                        msg,
+                        recovery.as_str(),
+                    );
+                }
+            };
+
+            // 3. Enforce `--expected-revision` CAS before no-op or replacement!
+            if let Some(expected) = ctx.expected_revision
+                && !live.matches_expected_revision(expected)
+            {
+                return refused_project_outcome(
+                    spec.item_id,
+                    spec.project_key,
+                    spec.source_kind,
+                    spec.detected_format,
+                    spec.source_path,
+                    Some(target_state_dir),
+                    "unexpected_destination_revision",
+                    format!(
+                        "destination revision mismatch: expected `{}` but live destination is `{}` (state_sha256={})",
+                        redact_text(expected),
+                        live.revision_id(),
+                        live.state_sha256
+                    ),
+                    recovery.as_str(),
+                );
+            }
+
+            // 4. Idempotent no-op check: return `unchanged` ONLY when the destination still
+            //    matches its recorded imported revision AND the selected source fingerprint matches!
+            let is_identical_noop = live.active_claim_blockers.is_empty()
+                && live.receipt.as_ref().is_some_and(|r| {
+                    r.source_fingerprint == source_fingerprint
+                        && live.state_sha256 == r.imported_state_sha256
+                        && live.events_sha256 == r.imported_events_sha256
+                        && live.last_event_seq == r.imported_last_event_seq
+                        && live.last_event_id == r.imported_last_event_id
+                        && live.config_sha256 == r.imported_config_sha256
+                        && live.files_digest == r.imported_files_digest
+                });
+
+            if is_identical_noop {
+                let receipt_id = live.receipt.as_ref().map(|r| r.import_id.clone());
+                return AppliedProjectOutcome {
+                    item_id: spec.item_id.to_owned(),
+                    project_key: spec.project_key.map(str::to_owned),
+                    source_kind: spec.source_kind,
+                    detected_format: spec.detected_format,
+                    source_path: redact_text(&spec.source_path.display().to_string()),
+                    target_state_dir: Some(redact_text(&target_state_dir.display().to_string())),
+                    outcome: "unchanged",
+                    wrote: false,
+                    no_op: true,
+                    error_code: None,
+                    reason: None,
+                    project_id: Some(staged.project_id),
+                    state_sha256: Some(live.state_sha256),
+                    events_sha256: Some(live.events_sha256),
+                    last_event_seq: Some(live.last_event_seq),
+                    last_event_id: live.last_event_id,
+                    receipt_path: Some(redact_text(
+                        &target_state_dir
+                            .join(IMPORT_RECEIPT_FILENAME)
+                            .display()
+                            .to_string(),
+                    )),
+                    receipt_import_id: receipt_id,
+                    backup_dir: None,
+                    backup_manifest_sha256: None,
+                    recovery_action: recovery.as_str(),
+                    removed_on_replace: Vec::new(),
+                    active_claim_blockers: Vec::new(),
+                    conversion_report: staged.conversion_report,
+                };
+            }
+
+            // 5. Refuse overwrite by default unless `--replace` was explicitly passed!
+            if !ctx.replace_requested {
+                let detail = match live.receipt {
+                    Some(ref r) if r.source_fingerprint == source_fingerprint => {
+                        "destination has been modified since its recorded import receipt; refusing overwrite without `--replace --apply`".to_owned()
+                    }
+                    Some(_) => {
+                        "source state differs from the destination's recorded import receipt; refusing overwrite without `--replace --apply`".to_owned()
+                    }
+                    None => {
+                        "destination Rust workspace already exists without a matching import receipt; refusing overwrite without `--replace --apply`".to_owned()
+                    }
+                };
+                return refused_project_outcome(
+                    spec.item_id,
+                    spec.project_key,
+                    spec.source_kind,
+                    spec.detected_format,
+                    spec.source_path,
+                    Some(target_state_dir),
+                    "target_conflict",
+                    detail,
+                    recovery.as_str(),
+                );
+            }
+
+            // 6. Explicit `--replace --apply`: exclude active target claims before backup/replacement!
+            if !live.active_claim_blockers.is_empty() {
+                let mut out = refused_project_outcome(
+                    spec.item_id,
+                    spec.project_key,
+                    spec.source_kind,
+                    spec.detected_format,
+                    spec.source_path,
+                    Some(target_state_dir),
+                    "active_destination_claims",
+                    format!(
+                        "refusing to replace destination {} with {} active target claim/lock blocker(s); release or expire target claims first",
+                        target_state_dir.display(),
+                        live.active_claim_blockers.len()
+                    ),
+                    recovery.as_str(),
+                );
+                out.active_claim_blockers = live.active_claim_blockers;
+                return out;
+            }
+
+            live_dest = Some(live);
+        }
+    }
+
+    // If `--expected-revision` was specified but no existing destination state existed, fail closed!
+    if let Some(expected) = ctx.expected_revision
+        && live_dest.is_none()
+    {
+        return refused_project_outcome(
+            spec.item_id,
+            spec.project_key,
+            spec.source_kind,
+            spec.detected_format,
+            spec.source_path,
+            Some(target_state_dir),
+            "unexpected_destination_revision",
+            format!(
+                "`--expected-revision {}` was specified, but destination {} does not contain an existing Rust state",
+                redact_text(expected),
+                target_state_dir.display()
+            ),
+            recovery.as_str(),
+        );
+    }
+
+    // 7. Compute receipt metadata for the validated staged state and write `import-receipt.json`
+    //    into `staged_state_dir` BEFORE atomic swap so every activated destination is self-describing.
+    let (staged_files_digest, _) = match compute_dir_non_core_files_digest(staged_state_dir) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            return refused_project_outcome(
+                spec.item_id,
+                spec.project_key,
+                spec.source_kind,
+                spec.detected_format,
+                spec.source_path,
+                Some(target_state_dir),
+                "staging_verification_failed",
+                msg,
+                recovery.as_str(),
+            );
+        }
+    };
+    let staged_config_sha256 =
+        read_regular_file_bounded(&staged_state_dir.join("config.yaml"), MAX_CONFIG_BYTES)
+            .ok()
+            .map(|b| sha256_hex(&b));
+
+    let receipt_seq = CONFIG_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let import_id = format!(
+        "imp-{}-{}-{receipt_seq}",
+        chrono::Utc::now().timestamp(),
+        std::process::id()
+    );
+    let receipt = ImportReceipt {
+        receipt_version: IMPORT_RECEIPT_VERSION,
+        import_id: import_id.clone(),
+        imported_at: ctx.applied_at.to_string(),
+        source_kind: format!("{:?}", spec.source_kind).to_ascii_lowercase(),
+        detected_format: spec.detected_format,
+        source_path: redact_text(&spec.source_path.display().to_string()),
+        source_fingerprint,
+        project_id: staged.project_id.clone(),
+        imported_state_sha256: staged.state_sha256.clone(),
+        imported_events_sha256: staged.events_sha256.clone(),
+        imported_last_event_seq: staged.last_event_seq,
+        imported_last_event_id: staged.last_event_id.clone(),
+        imported_config_sha256: staged_config_sha256,
+        imported_files_digest: staged_files_digest,
+        imported_prds: staged.prds.iter().map(|p| p.prd_id.clone()).collect(),
+        prd_filter: ctx.prd_filter.map(str::to_owned),
+    };
+    let mut receipt_bytes = match serde_json::to_vec_pretty(&receipt) {
+        Ok(b) => b,
+        Err(err) => {
+            return refused_project_outcome(
+                spec.item_id,
+                spec.project_key,
+                spec.source_kind,
+                spec.detected_format,
+                spec.source_path,
+                Some(target_state_dir),
+                "receipt_serialize_failed",
+                format!("unable to serialize import receipt: {err}"),
+                recovery.as_str(),
+            );
+        }
+    };
+    receipt_bytes.push(b'\n');
+    if let Err(err) = write_atomic_private_bytes(
+        &staged_state_dir.join(IMPORT_RECEIPT_FILENAME),
+        &receipt_bytes,
+    ) {
+        return refused_project_outcome(
+            spec.item_id,
+            spec.project_key,
+            spec.source_kind,
+            spec.detected_format,
+            spec.source_path,
+            Some(target_state_dir),
+            "receipt_write_failed",
+            format!("unable to write staged import receipt: {err}"),
+            recovery.as_str(),
+        );
+    }
+
+    // 8. If replacing an existing destination, back up the ENTIRE destination as a unit and
+    //    verify every file's SHA-256 on disk BEFORE writing the txn journal or swapping!
+    let (backup_dir, backup_manifest_sha, removed_on_replace) = if let Some(ref live) = live_dest {
+        let (bdir, bsha) =
+            match backup_destination_as_unit(target_state_dir, ctx.rust_home, live, ctx.applied_at)
+            {
+                Ok(pair) => pair,
+                Err((code, msg)) => {
+                    return refused_project_outcome(
+                        spec.item_id,
+                        spec.project_key,
+                        spec.source_kind,
+                        spec.detected_format,
+                        spec.source_path,
+                        Some(target_state_dir),
+                        code,
+                        msg,
+                        recovery.as_str(),
+                    );
+                }
+            };
+        (Some(bdir), Some(bsha), live.removed_on_replace.clone())
+    } else {
+        (None, None, Vec::new())
+    };
+
+    // 9. Copy & SHA-256-verify staged state into a sibling directory on the SAME filesystem as
+    //    `target_state_dir` so final activation is a single atomic directory rename!
+    let swap_seq = CONFIG_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let sibling_staged = target_parent.join(format!(
+        ".{target_name}.staging.{}.{swap_seq}",
+        std::process::id()
+    ));
+    let mut sibling_guard = DirCleanupGuard::new(sibling_staged.clone());
+    if let Err(msg) = copy_verified_dir_tree(staged_state_dir, &sibling_staged) {
+        return refused_project_outcome(
+            spec.item_id,
+            spec.project_key,
+            spec.source_kind,
+            spec.detected_format,
+            spec.source_path,
+            Some(target_state_dir),
+            "staging_copy_failed",
+            msg,
+            recovery.as_str(),
+        );
+    }
+
+    // 10. Persist the crash-recovery transaction journal atomically BEFORE mutating `target_state_dir`.
+    let txn = ImportTxnJournal {
+        txn_version: IMPORT_TXN_VERSION,
+        txn_id: format!("txn-{import_id}"),
+        created_at: ctx.applied_at.to_string(),
+        phase: "swapping".to_owned(),
+        target_state_dir: target_state_dir.display().to_string(),
+        previous_target_existed: live_dest.is_some(),
+        backup_dir: backup_dir.as_ref().map(|p| p.display().to_string()),
+        backup_manifest_sha256: backup_manifest_sha.clone(),
+        expected_receipt_import_id: import_id.clone(),
+        expected_staged_state_sha256: staged.state_sha256.clone(),
+        expected_staged_events_sha256: staged.events_sha256.clone(),
+    };
+    let mut txn_bytes = match serde_json::to_vec_pretty(&txn) {
+        Ok(b) => b,
+        Err(err) => {
+            return refused_project_outcome(
+                spec.item_id,
+                spec.project_key,
+                spec.source_kind,
+                spec.detected_format,
+                spec.source_path,
+                Some(target_state_dir),
+                "txn_journal_failed",
+                format!("unable to serialize import transaction journal: {err}"),
+                recovery.as_str(),
+            );
+        }
+    };
+    txn_bytes.push(b'\n');
+    if let Err(err) = write_atomic_private_bytes(&txn_path, &txn_bytes) {
+        return refused_project_outcome(
+            spec.item_id,
+            spec.project_key,
+            spec.source_kind,
+            spec.detected_format,
+            spec.source_path,
+            Some(target_state_dir),
+            "txn_journal_failed",
+            format!("unable to write import transaction journal: {err}"),
+            recovery.as_str(),
+        );
+    }
+
+    // 11. Perform the atomic unit swap (never merging event histories!).
+    // Keep `held_dest_state_lock` held across renames on Unix so no concurrent Rust writer can
+    // acquire the old destination lock and commit unbacked-up writes during the swap window.
+    #[cfg(windows)]
+    drop(held_dest_state_lock);
+    let old_dir = target_parent.join(format!(
+        ".{target_name}.old.{}.{swap_seq}",
+        std::process::id()
+    ));
+    let mut moved_old = false;
+    if target_exists_now {
+        if let Err(err) = fs::rename(target_state_dir, &old_dir) {
+            let _ = fs::remove_file(&txn_path);
+            return refused_project_outcome(
+                spec.item_id,
+                spec.project_key,
+                spec.source_kind,
+                spec.detected_format,
+                spec.source_path,
+                Some(target_state_dir),
+                "atomic_swap_failed",
+                format!("unable to move existing destination aside for replacement: {err}"),
+                recovery.as_str(),
+            );
+        }
+        moved_old = true;
+    }
+
+    if let Err(err) = fs::rename(&sibling_staged, target_state_dir) {
+        if moved_old {
+            if fs::rename(&old_dir, target_state_dir).is_ok() {
+                let _ = fs::remove_file(&txn_path);
+                sync_parent_dir(&target_parent);
+            } else {
+                // Rollback failed: preserve `txn_path` on disk so retry recovers from verified backup!
+                sync_parent_dir(&target_parent);
+                return AppliedProjectOutcome {
+                    item_id: spec.item_id.to_owned(),
+                    project_key: spec.project_key.map(str::to_owned),
+                    source_kind: spec.source_kind,
+                    detected_format: spec.detected_format,
+                    source_path: redact_text(&spec.source_path.display().to_string()),
+                    target_state_dir: Some(redact_text(&target_state_dir.display().to_string())),
+                    outcome: "failed",
+                    wrote: false,
+                    no_op: false,
+                    error_code: Some("atomic_swap_rollback_failed".to_owned()),
+                    reason: Some(bound_redacted(&format!(
+                        "atomic swap failed ({err}) and rollback could not restore prior destination; transaction journal preserved for backup recovery"
+                    ))),
+                    project_id: Some(staged.project_id),
+                    state_sha256: None,
+                    events_sha256: None,
+                    last_event_seq: None,
+                    last_event_id: None,
+                    receipt_path: None,
+                    receipt_import_id: None,
+                    backup_dir: backup_dir
+                        .as_ref()
+                        .map(|p| redact_text(&p.display().to_string())),
+                    backup_manifest_sha256: backup_manifest_sha,
+                    recovery_action: recovery.as_str(),
+                    removed_on_replace: Vec::new(),
+                    active_claim_blockers: Vec::new(),
+                    conversion_report: staged.conversion_report,
+                };
+            }
+        } else {
+            // Fresh import failed before mutating `target_state_dir`; safe to remove journal.
+            let _ = fs::remove_file(&txn_path);
+            sync_parent_dir(&target_parent);
+        }
+        return refused_project_outcome(
+            spec.item_id,
+            spec.project_key,
+            spec.source_kind,
+            spec.detected_format,
+            spec.source_path,
+            Some(target_state_dir),
+            "atomic_swap_failed",
+            format!("unable to atomically activate staged destination: {err}"),
+            recovery.as_str(),
+        );
+    }
+    sibling_guard.disarm();
+    sync_parent_dir(&target_parent);
+
+    // 12. Verify the activated destination read-only via `ReadOnlyStore` before removing old dir & txn!
+    if let Err(msg) = verify_live_destination_matches_expected_state(
+        target_state_dir,
+        &staged.state_sha256,
+        &staged.events_sha256,
+    ) {
+        let broken_path = target_parent.join(format!(
+            ".{target_name}.broken.{}.{swap_seq}",
+            std::process::id()
+        ));
+        let moved_broken = fs::rename(target_state_dir, &broken_path).is_ok();
+        let rollback_ok = if moved_old {
+            moved_broken && fs::rename(&old_dir, target_state_dir).is_ok()
+        } else {
+            moved_broken
+        };
+        if moved_broken {
+            let _ = fs::remove_dir_all(&broken_path);
+        }
+        if rollback_ok {
+            let _ = fs::remove_file(&txn_path);
+        }
+        sync_parent_dir(&target_parent);
+        return AppliedProjectOutcome {
+            item_id: spec.item_id.to_owned(),
+            project_key: spec.project_key.map(str::to_owned),
+            source_kind: spec.source_kind,
+            detected_format: spec.detected_format,
+            source_path: redact_text(&spec.source_path.display().to_string()),
+            target_state_dir: Some(redact_text(&target_state_dir.display().to_string())),
+            outcome: "failed",
+            wrote: false,
+            no_op: false,
+            error_code: Some("post_apply_verification_failed".to_owned()),
+            reason: Some(bound_redacted(&if rollback_ok {
+                format!("post-activation verification failed (rolled back): {msg}")
+            } else {
+                format!(
+                    "post-activation verification failed and rollback was incomplete (transaction journal preserved for backup recovery): {msg}"
+                )
+            })),
+            project_id: Some(staged.project_id),
+            state_sha256: None,
+            events_sha256: None,
+            last_event_seq: None,
+            last_event_id: None,
+            receipt_path: None,
+            receipt_import_id: None,
+            backup_dir: backup_dir
+                .as_ref()
+                .map(|p| redact_text(&p.display().to_string())),
+            backup_manifest_sha256: backup_manifest_sha,
+            recovery_action: recovery.as_str(),
+            removed_on_replace: Vec::new(),
+            active_claim_blockers: Vec::new(),
+            conversion_report: staged.conversion_report,
+        };
+    }
+
+    #[cfg(not(windows))]
+    drop(held_dest_state_lock);
+    if moved_old {
+        let _ = fs::remove_dir_all(&old_dir);
+    }
+    let _ = fs::remove_file(&txn_path);
+    sync_parent_dir(&target_parent);
+
+    let outcome_label = if live_dest.is_some() {
+        "replaced"
+    } else {
+        "applied"
+    };
+
+    AppliedProjectOutcome {
+        item_id: spec.item_id.to_owned(),
+        project_key: spec.project_key.map(str::to_owned),
+        source_kind: spec.source_kind,
+        detected_format: spec.detected_format,
+        source_path: redact_text(&spec.source_path.display().to_string()),
+        target_state_dir: Some(redact_text(&target_state_dir.display().to_string())),
+        outcome: outcome_label,
+        wrote: true,
+        no_op: false,
+        error_code: None,
+        reason: None,
+        project_id: Some(staged.project_id),
+        state_sha256: Some(staged.state_sha256),
+        events_sha256: Some(staged.events_sha256),
+        last_event_seq: Some(staged.last_event_seq),
+        last_event_id: staged.last_event_id,
+        receipt_path: Some(redact_text(
+            &target_state_dir
+                .join(IMPORT_RECEIPT_FILENAME)
+                .display()
+                .to_string(),
+        )),
+        receipt_import_id: Some(import_id),
+        backup_dir: backup_dir
+            .as_ref()
+            .map(|p| redact_text(&p.display().to_string())),
+        backup_manifest_sha256: backup_manifest_sha,
+        recovery_action: recovery.as_str(),
+        removed_on_replace,
+        active_claim_blockers: Vec::new(),
+        conversion_report: staged.conversion_report,
     }
 }
 

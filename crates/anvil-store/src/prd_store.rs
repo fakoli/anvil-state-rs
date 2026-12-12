@@ -31,20 +31,20 @@ use anvil_core::{
     PrdRequirementRecord, PrdRevisedData, PrdStatus, ProofId, StateLayout, TaskId, Timestamp,
     TransitionError, normalize_conflict_path, redact_text, revise_prd, sha256_hex,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
 use crate::projection;
-use crate::schema::SCHEMA_VERSION;
+use crate::schema::{SCHEMA_V2_DDL, SCHEMA_VERSION};
 use crate::snapshot::{
-    EvidenceAttemptView, PrdRequirementStatus, PrdRequirementView, PrdRevisionView, PrdView,
-    TaskView,
+    ActiveClaimBlocker, ActiveClaimBlockerKind, EvidenceAttemptView, PrdRequirementStatus,
+    PrdRequirementView, PrdRevisionView, PrdView, TaskView,
 };
 use crate::store::{
     AuditKind, AuditRecord, EVENTS_LOG_FILENAME, RegularOpenMode, STATE_DB_FILENAME,
     STATE_LOCK_FILENAME, Store, ensure_real_directory, inspect_regular_file, open_regular_file,
-    open_store_db, sync_dir,
+    open_store_db, read_and_verify_event_log, sync_dir,
 };
 
 /// Subdirectory inside a state directory holding atomically synced managed PRD source files.
@@ -2528,4 +2528,459 @@ fn inspect_python_table_unknown_columns(
         }
     }
     Ok(())
+}
+
+/// Result of a zero-write read-only preview check for active, stale, or unverifiable source claims (`T020`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceClaimPreviewStatus {
+    /// Zero active, stale, or unverifiable source claims detected for the inspected scope.
+    Clear,
+    /// One or more active task or bundle claims block importing this source/PRD.
+    Blocked { blockers: Vec<ActiveClaimBlocker> },
+    /// Claim state cannot be verified (for example, uncheckpointed WAL, stale claim, or corrupt log).
+    Unverifiable { reason: String },
+}
+
+/// Inspect active claims in a native Rust `events.jsonl` strictly in memory (zero disk writes,
+/// zero SQLite opens on disk, zero `-shm`/`-wal` creation).
+pub fn inspect_rust_events_claims_in_memory(
+    events_path: impl AsRef<Path>,
+) -> SourceClaimPreviewStatus {
+    let path = events_path.as_ref();
+    let events = match read_and_verify_event_log(path) {
+        Ok(evs) if !evs.is_empty() => evs,
+        Ok(_) => {
+            return SourceClaimPreviewStatus::Unverifiable {
+                reason: "events.jsonl is empty; source claims cannot be verified".to_owned(),
+            };
+        }
+        Err(err) => {
+            return SourceClaimPreviewStatus::Unverifiable {
+                reason: format!(
+                    "events.jsonl failed verification: {}",
+                    redact_text(&err.to_string())
+                ),
+            };
+        }
+    };
+
+    let replay_res = (|| -> Result<crate::CanonicalStateSnapshot, StoreError> {
+        let mut mem = Connection::open_in_memory()?;
+        mem.pragma_update(None, "foreign_keys", "ON")?;
+        mem.execute_batch(SCHEMA_V2_DDL)?;
+        mem.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        {
+            let tx = mem.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (_line, ev) in &events {
+                projection::apply_event_to_tx(&tx, ev)?;
+            }
+            tx.commit()?;
+        }
+        projection::build_canonical_snapshot(&mut mem)
+    })();
+
+    match replay_res {
+        Ok(snapshot) => {
+            let blockers = snapshot.active_claim_blockers(None);
+            if blockers.is_empty() {
+                SourceClaimPreviewStatus::Clear
+            } else {
+                SourceClaimPreviewStatus::Blocked { blockers }
+            }
+        }
+        Err(err) => SourceClaimPreviewStatus::Unverifiable {
+            reason: format!(
+                "events.jsonl in-memory replay failed: {}",
+                redact_text(&err.to_string())
+            ),
+        },
+    }
+}
+
+/// Inspect active, stale, or unverifiable claims in a Python Anvil v28 `state.db` strictly
+/// read-only via SQLite `immutable=1` URI (zero disk writes, zero `-shm`/`-wal`, zero OS locks).
+///
+/// Synthetic header-only test fixtures lacking `claims`/`tasks` tables return `Clear` in preview
+/// (while `--stage` and `--apply` still fail closed on missing required tables).
+pub fn inspect_python_v28_claims_immutable(
+    db_path: impl AsRef<Path>,
+    prd_filter: Option<&str>,
+) -> SourceClaimPreviewStatus {
+    let db_path = db_path.as_ref();
+    let meta = match fs::symlink_metadata(db_path) {
+        Ok(m) => m,
+        Err(err) => {
+            return SourceClaimPreviewStatus::Unverifiable {
+                reason: format!("unable to stat Python state.db: {err}"),
+            };
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return SourceClaimPreviewStatus::Unverifiable {
+            reason: "refusing symlink or non-regular Python state.db".to_owned(),
+        };
+    }
+
+    // Check `-wal` and `-shm` sidecars strictly read-only BEFORE opening `immutable=1`.
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar_os = db_path.as_os_str().to_os_string();
+        sidecar_os.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar_os);
+        match fs::symlink_metadata(&sidecar_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!("unable to stat SQLite {suffix} sidecar: {err}"),
+                };
+            }
+            Ok(sidecar_meta) => {
+                if sidecar_meta.file_type().is_symlink() || !sidecar_meta.is_file() {
+                    return SourceClaimPreviewStatus::Unverifiable {
+                        reason: format!("refusing symlink or non-regular state.db{suffix} sidecar"),
+                    };
+                }
+                if suffix == "-wal" && sidecar_meta.len() > 0 {
+                    return SourceClaimPreviewStatus::Unverifiable {
+                        reason: format!(
+                            "source state.db has an uncheckpointed -wal sidecar ({} bytes); claims cannot be verified",
+                            sidecar_meta.len()
+                        ),
+                    };
+                }
+            }
+        }
+    }
+
+    let uri = build_sqlite_immutable_readonly_uri(db_path);
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = match Connection::open_with_flags(&uri, flags) {
+        Ok(c) => c,
+        Err(err) => {
+            return SourceClaimPreviewStatus::Unverifiable {
+                reason: format!("unable to inspect Python state.db read-only: {err}"),
+            };
+        }
+    };
+    let _ = conn.pragma_update(None, "query_only", "ON");
+
+    let table_count: i64 = match conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+        [],
+        |row| row.get(0),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            return SourceClaimPreviewStatus::Unverifiable {
+                reason: format!("unable to inspect Python sqlite_master table list: {err}"),
+            };
+        }
+    };
+    if table_count == 0 {
+        return SourceClaimPreviewStatus::Clear;
+    }
+
+    let has_claims_table = match conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claims'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+    {
+        Ok(Some(true)) => true,
+        Ok(_) => false,
+        Err(err) => {
+            return SourceClaimPreviewStatus::Unverifiable {
+                reason: format!("unable to inspect Python sqlite_master for claims table: {err}"),
+            };
+        }
+    };
+    let has_tasks_table = match conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+    {
+        Ok(Some(true)) => true,
+        Ok(_) => false,
+        Err(err) => {
+            return SourceClaimPreviewStatus::Unverifiable {
+                reason: format!("unable to inspect Python sqlite_master for tasks table: {err}"),
+            };
+        }
+    };
+    if !has_claims_table || !has_tasks_table {
+        return SourceClaimPreviewStatus::Unverifiable {
+            reason: "Python state.db has partial schema missing required `claims` or `tasks` table; claims cannot be verified".to_owned(),
+        };
+    }
+
+    let matches_prd_scope = |raw_prd: Option<&str>| -> bool {
+        let Some(flt) = prd_filter else {
+            return true;
+        };
+        let Some(pid) = raw_prd else {
+            return true;
+        };
+        if pid == flt {
+            return true;
+        }
+        let prefixed = if pid.starts_with("PRD-") {
+            pid.to_owned()
+        } else {
+            format!("PRD-{pid}")
+        };
+        prefixed == flt
+    };
+
+    let mut blockers: Vec<ActiveClaimBlocker> = Vec::new();
+    let mut active_task_ids: BTreeSet<String> = BTreeSet::new();
+
+    const CLAIMS_PREVIEW_CAP: usize = 4096;
+    const BUNDLE_CLAIMS_PREVIEW_CAP: usize = 2048;
+    const ACTIVE_TASKS_PREVIEW_CAP: usize = 256;
+
+    {
+        let mut stmt = match conn.prepare(
+            "SELECT c.id, c.task_id, t.prd_id, c.claimed_by, c.status \
+             FROM claims c LEFT JOIN tasks t ON t.id = c.task_id \
+             ORDER BY c.id LIMIT 4097",
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!("unable to prepare Python claims preview query: {err}"),
+                };
+            }
+        };
+        let rows = match stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        }) {
+            Ok(r) => r,
+            Err(err) => {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!("unable to execute Python claims preview query: {err}"),
+                };
+            }
+        };
+        let mut seen_claims: usize = 0;
+        for r in rows {
+            seen_claims = seen_claims.saturating_add(1);
+            if seen_claims > CLAIMS_PREVIEW_CAP {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!(
+                        "Python claims table exceeds preview inspection cap of {CLAIMS_PREVIEW_CAP} rows"
+                    ),
+                };
+            }
+            let Ok((cid, tid, pid, holder, status)) = r else {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: "corrupt claims row in Python state.db".to_owned(),
+                };
+            };
+            if !matches_prd_scope(pid.as_deref()) {
+                continue;
+            }
+            let norm = status.trim().to_ascii_lowercase();
+            if norm == "active" {
+                active_task_ids.insert(tid.clone());
+                blockers.push(ActiveClaimBlocker {
+                    kind: ActiveClaimBlockerKind::TaskClaim,
+                    claim_id: redact_text(&cid),
+                    prd_id: pid.as_deref().and_then(|p| PrdId::new(p).ok()),
+                    task_id: TaskId::new(&tid).ok(),
+                    bundle_id: None,
+                    holder: ActorId::new(&holder).ok(),
+                    file_path: None,
+                });
+            } else if !matches!(
+                norm.as_str(),
+                "released" | "force_released" | "expired" | "completed"
+            ) {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!(
+                        "Python task claim `{}` has non-terminal or unrecognized status `{}`",
+                        redact_text(&cid),
+                        redact_text(&status)
+                    ),
+                };
+            }
+        }
+    }
+
+    let has_bundle_claims = match conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bundle_claims'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+    {
+        Ok(Some(true)) => true,
+        Ok(_) => false,
+        Err(err) => {
+            return SourceClaimPreviewStatus::Unverifiable {
+                reason: format!(
+                    "unable to inspect Python sqlite_master for bundle_claims table: {err}"
+                ),
+            };
+        }
+    };
+    if has_bundle_claims {
+        let mut stmt = match conn.prepare(
+            "SELECT bc.id, bc.bundle_id, eb.prd_id, bc.claimed_by, bc.status \
+             FROM bundle_claims bc LEFT JOIN execution_bundles eb ON eb.id = bc.bundle_id \
+             ORDER BY bc.id LIMIT 2049",
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!("unable to prepare Python bundle_claims preview query: {err}"),
+                };
+            }
+        };
+        let rows = match stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        }) {
+            Ok(r) => r,
+            Err(err) => {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!("unable to execute Python bundle_claims preview query: {err}"),
+                };
+            }
+        };
+        let mut seen_bundle_claims: usize = 0;
+        for r in rows {
+            seen_bundle_claims = seen_bundle_claims.saturating_add(1);
+            if seen_bundle_claims > BUNDLE_CLAIMS_PREVIEW_CAP {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!(
+                        "Python bundle_claims table exceeds preview inspection cap of {BUNDLE_CLAIMS_PREVIEW_CAP} rows"
+                    ),
+                };
+            }
+            let Ok((bcid, bid, pid, holder, status)) = r else {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: "corrupt bundle_claims row in Python state.db".to_owned(),
+                };
+            };
+            if !matches_prd_scope(pid.as_deref()) {
+                continue;
+            }
+            let norm = status.trim().to_ascii_lowercase();
+            if norm == "active" {
+                blockers.push(ActiveClaimBlocker {
+                    kind: ActiveClaimBlockerKind::BundleClaim,
+                    claim_id: redact_text(&bcid),
+                    prd_id: pid.as_deref().and_then(|p| PrdId::new(p).ok()),
+                    task_id: None,
+                    bundle_id: Some(redact_text(&bid)),
+                    holder: ActorId::new(&holder).ok(),
+                    file_path: None,
+                });
+            } else if !matches!(
+                norm.as_str(),
+                "released" | "force_released" | "expired" | "completed"
+            ) {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!(
+                        "Python bundle claim `{}` has non-terminal or unrecognized status `{}`",
+                        redact_text(&bcid),
+                        redact_text(&status)
+                    ),
+                };
+            }
+        }
+    }
+
+    if !blockers.is_empty() {
+        return SourceClaimPreviewStatus::Blocked { blockers };
+    }
+
+    {
+        let mut stmt = match conn.prepare(
+            "SELECT id, prd_id, status FROM tasks WHERE lower(status) IN ('claimed', 'in_progress') ORDER BY id LIMIT 257",
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!("unable to prepare Python active-tasks preview query: {err}"),
+                };
+            }
+        };
+        let rows = match stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        }) {
+            Ok(r) => r,
+            Err(err) => {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!("unable to execute Python active-tasks preview query: {err}"),
+                };
+            }
+        };
+        let mut seen_active_tasks: usize = 0;
+        for r in rows {
+            seen_active_tasks = seen_active_tasks.saturating_add(1);
+            if seen_active_tasks > ACTIVE_TASKS_PREVIEW_CAP {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!(
+                        "Python active tasks exceed preview inspection cap of {ACTIVE_TASKS_PREVIEW_CAP} rows"
+                    ),
+                };
+            }
+            let Ok((tid, pid, status)) = r else {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: "corrupt tasks row in Python state.db".to_owned(),
+                };
+            };
+            if matches_prd_scope(Some(&pid)) && !active_task_ids.contains(&tid) {
+                return SourceClaimPreviewStatus::Unverifiable {
+                    reason: format!(
+                        "Python task `{}` has status `{}` without a verifiable active claim row",
+                        redact_text(&tid),
+                        redact_text(&status)
+                    ),
+                };
+            }
+        }
+    }
+
+    SourceClaimPreviewStatus::Clear
+}
+
+fn build_sqlite_immutable_readonly_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            '\\' => encoded.push('/'),
+            other => encoded.push(other),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    encoded
 }
