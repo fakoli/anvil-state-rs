@@ -1,0 +1,26 @@
+# Deny everything by default so local credentials, state directories (.anvil / .anvil-rs),
+# VCS internals (.git), target/, node_modules/, desktop sources, and host caches never enter
+# the Docker build context.
+*
+
+# Allow only the pinned Rust workspace sources and pre-built deterministic Web dist assets.
+!Cargo.toml
+!Cargo.lock
+!crates/
+!apps/
+apps/*
+!apps/web/
+apps/web/*
+!apps/web/dist/
+
+# Explicitly re-exclude nested local state, build artifacts, and credential patterns.
+**/.anvil
+**/.anvil-rs
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/target
+**/node_modules

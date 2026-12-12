@@ -965,6 +965,8 @@ fn workspace_lockfile_and_packaging_files_are_public_safe_and_policy_clean() {
     ];
     for rel in [
         "pyproject.toml",
+        "Dockerfile",
+        ".dockerignore",
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
         "apps/web/playwright.config.ts",
@@ -1144,6 +1146,321 @@ fn packaging_tdd_workspace_policy_guards_serde_json_cli_isolation_yaml_and_msrv(
         assert!(
             !cli_deps.contains_key(forbidden),
             "crates/anvil-cli/Cargo.toml must not directly depend on {forbidden}"
+        );
+    }
+}
+
+/// Collapse Dockerfile line continuations (`\` + newline) into logical instructions while
+/// dropping full-line `#` comments and blank lines.
+fn parse_dockerfile_instructions(content: &str) -> Vec<String> {
+    let mut instructions = Vec::new();
+    let mut current = String::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if current.is_empty() && (trimmed.is_empty() || trimmed.starts_with('#')) {
+            continue;
+        }
+        if let Some(prefix) = trimmed.strip_suffix('\\') {
+            current.push_str(prefix.trim_end());
+            current.push(' ');
+        } else {
+            current.push_str(trimmed);
+            let done = current.trim().to_owned();
+            if !done.is_empty() {
+                instructions.push(done);
+            }
+            current.clear();
+        }
+    }
+    if !current.trim().is_empty() {
+        instructions.push(current.trim().to_owned());
+    }
+    instructions
+}
+
+fn is_valid_sha256_digest(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn extract_from_image_ref(instruction: &str) -> Option<&str> {
+    let tokens: Vec<&str> = instruction.split_whitespace().collect();
+    if tokens
+        .first()
+        .copied()
+        .map(str::to_ascii_uppercase)
+        .as_deref()
+        != Some("FROM")
+    {
+        return None;
+    }
+    for tok in tokens.iter().skip(1) {
+        if tok.starts_with("--") {
+            continue;
+        }
+        return Some(*tok);
+    }
+    None
+}
+
+fn validate_dockerfile_hardening(content: &str) -> Result<(), String> {
+    let instructions = parse_dockerfile_instructions(content);
+    let from_indices: Vec<usize> = instructions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| extract_from_image_ref(line).map(|_| idx))
+        .collect();
+    if from_indices.len() < 2 {
+        return Err("Dockerfile must be multi-stage (>= 2 FROM instructions)".to_owned());
+    }
+
+    // Every stage base image must be digest-pinned (`@sha256:<64 hex>`).
+    for &idx in &from_indices {
+        let image = extract_from_image_ref(&instructions[idx])
+            .ok_or_else(|| "missing FROM image reference".to_owned())?;
+        let Some((_, digest)) = image.split_once("@sha256:") else {
+            return Err(format!(
+                "FROM image `{image}` is not digest-pinned with @sha256:"
+            ));
+        };
+        if !is_valid_sha256_digest(digest) {
+            return Err(format!("FROM image `{image}` has malformed sha256 digest"));
+        }
+    }
+
+    let runtime_start = *from_indices
+        .last()
+        .ok_or_else(|| "missing runtime stage".to_owned())?;
+    let builder_stage = &instructions[..runtime_start];
+    let runtime_stage = &instructions[runtime_start..];
+
+    // Builder stage must support both amd64 and arm64 and invoke `cargo build --locked --release`.
+    let builder_joined = builder_stage.join("\n");
+    if !builder_joined.contains("amd64") || !builder_joined.contains("arm64") {
+        return Err(
+            "builder stage must explicitly support both amd64 and arm64 TARGETARCH".to_owned(),
+        );
+    }
+    if !builder_joined.contains("cargo build --locked --release") {
+        return Err("builder stage must compile with `cargo build --locked --release`".to_owned());
+    }
+
+    // Final runtime stage must use a supported Debian slim image (never Node/Python/Rust).
+    let runtime_image = extract_from_image_ref(&runtime_stage[0])
+        .ok_or_else(|| "missing runtime FROM image".to_owned())?;
+    if !runtime_image.starts_with("debian:trixie-slim@sha256:")
+        && !runtime_image.starts_with("debian:bookworm-slim@sha256:")
+    {
+        return Err(format!(
+            "runtime stage must use a digest-pinned supported Debian slim base, got `{runtime_image}`"
+        ));
+    }
+
+    let runtime_joined = runtime_stage.join("\n");
+    if !runtime_joined.contains("--no-install-recommends")
+        || !runtime_joined.contains("ca-certificates")
+        || !runtime_joined.contains("git")
+        || !runtime_joined.contains("/var/lib/apt/lists/*")
+    {
+        return Err(
+            "runtime stage must install ca-certificates and git with --no-install-recommends and clean apt lists"
+                .to_owned(),
+        );
+    }
+
+    for forbidden in [
+        "nodejs", "npm", "python3", "cargo", "rustc", "curl", "wget", "claude", "codex", "opencode",
+    ] {
+        let lower = runtime_joined.to_ascii_lowercase();
+        if lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .any(|tok| tok == forbidden)
+        {
+            return Err(format!(
+                "runtime stage must not reference or install forbidden tool `{forbidden}`"
+            ));
+        }
+    }
+
+    // Require explicit non-root numeric USER in the runtime stage.
+    let user_lines: Vec<&str> = runtime_stage
+        .iter()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let kw = parts.next()?;
+            if kw.eq_ignore_ascii_case("USER") {
+                parts.next()
+            } else {
+                None
+            }
+        })
+        .collect();
+    let final_user = *user_lines
+        .last()
+        .ok_or_else(|| "runtime stage must declare a non-root USER".to_owned())?;
+    let (uid_str, gid_str) = final_user
+        .split_once(':')
+        .ok_or_else(|| format!("runtime USER `{final_user}` must specify numeric UID:GID"))?;
+    let uid: u32 = uid_str
+        .parse()
+        .map_err(|_| format!("runtime USER UID `{uid_str}` must be numeric"))?;
+    let gid: u32 = gid_str
+        .parse()
+        .map_err(|_| format!("runtime USER GID `{gid_str}` must be numeric"))?;
+    if uid == 0 || gid == 0 {
+        return Err(format!(
+            "runtime USER `{final_user}` must be non-root (UID != 0 and GID != 0)"
+        ));
+    }
+
+    // Require Rust home, browse-root, port ENV defaults, EXPOSE 8780, STOPSIGNAL SIGTERM.
+    for required_env in [
+        "HOME=/var/lib/anvil",
+        "ANVIL_RS_HOME=/var/lib/anvil",
+        "ANVIL_WEB_BROWSE_ROOT=/workspaces",
+        "ANVIL_WEB_PORT=8780",
+    ] {
+        if !runtime_joined.contains(required_env) {
+            return Err(format!(
+                "runtime stage must set default ENV `{required_env}`"
+            ));
+        }
+    }
+    if !runtime_stage
+        .iter()
+        .any(|l| l.eq_ignore_ascii_case("EXPOSE 8780"))
+    {
+        return Err("runtime stage must declare `EXPOSE 8780`".to_owned());
+    }
+    if !runtime_stage
+        .iter()
+        .any(|l| l.eq_ignore_ascii_case("STOPSIGNAL SIGTERM"))
+    {
+        return Err("runtime stage must declare `STOPSIGNAL SIGTERM`".to_owned());
+    }
+
+    // Require exec-form HEALTHCHECK invoking built-in `anvil-rs web healthcheck`.
+    let healthcheck = runtime_stage
+        .iter()
+        .find(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|k| k.eq_ignore_ascii_case("HEALTHCHECK"))
+        })
+        .ok_or_else(|| "runtime stage must declare HEALTHCHECK".to_owned())?;
+    if !healthcheck.contains("\"/usr/local/bin/anvil-rs\"")
+        || !healthcheck.contains("\"web\"")
+        || !healthcheck.contains("\"healthcheck\"")
+    {
+        return Err(format!(
+            "HEALTHCHECK must invoke exec-form `[\"/usr/local/bin/anvil-rs\", \"web\", \"healthcheck\"]`: {healthcheck}"
+        ));
+    }
+
+    // Require exec-form ENTRYPOINT and read-only default CMD (no `--allow-writes`).
+    let entrypoint = runtime_stage
+        .iter()
+        .find(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|k| k.eq_ignore_ascii_case("ENTRYPOINT"))
+        })
+        .ok_or_else(|| "runtime stage must declare exec-form ENTRYPOINT".to_owned())?;
+    if !entrypoint.contains("[\"/usr/local/bin/anvil-rs\"]") {
+        return Err(format!(
+            "ENTRYPOINT must use exec form `[\"/usr/local/bin/anvil-rs\"]` for PID 1 SIGTERM handling: {entrypoint}"
+        ));
+    }
+    let cmd = runtime_stage
+        .iter()
+        .find(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|k| k.eq_ignore_ascii_case("CMD"))
+        })
+        .ok_or_else(|| "runtime stage must declare exec-form CMD".to_owned())?;
+    if !cmd.contains('[')
+        || !cmd.contains("\"--allow-non-loopback\"")
+        || !cmd.contains("\"--browse-root\"")
+        || !cmd.contains("\"/workspaces\"")
+    {
+        return Err(format!(
+            "CMD must use exec form with `--allow-non-loopback` and `--browse-root /workspaces`: {cmd}"
+        ));
+    }
+    if cmd.contains("--allow-writes") {
+        return Err("default container CMD must remain read-only (no `--allow-writes`)".to_owned());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn packaging_tdd_dockerfile_and_dockerignore_hardening_policy() {
+    let root = repo_root();
+    let dockerfile =
+        fs::read_to_string(root.join("Dockerfile")).expect("root Dockerfile must exist");
+    validate_dockerfile_hardening(&dockerfile)
+        .unwrap_or_else(|err| panic!("root Dockerfile failed hardening policy: {err}"));
+
+    // Negative mutation checks: removing any critical security guard must fail validation.
+    let without_user = dockerfile.replace("USER 10001:10001", "# removed user");
+    assert!(
+        validate_dockerfile_hardening(&without_user).is_err(),
+        "removing USER must fail Dockerfile policy"
+    );
+    let root_user = dockerfile.replace("USER 10001:10001", "USER 0:0");
+    assert!(
+        validate_dockerfile_hardening(&root_user).is_err(),
+        "USER 0:0 must fail Dockerfile policy"
+    );
+    let without_hc = dockerfile.replace("HEALTHCHECK", "# HEALTHCHECK");
+    assert!(
+        validate_dockerfile_hardening(&without_hc).is_err(),
+        "removing HEALTHCHECK must fail Dockerfile policy"
+    );
+    let unpinned = dockerfile.replace("@sha256:", ":latest #");
+    assert!(
+        validate_dockerfile_hardening(&unpinned).is_err(),
+        "unpinned FROM tag must fail Dockerfile policy"
+    );
+    let writable_cmd = dockerfile.replace(
+        "\"--allow-non-loopback\"",
+        "\"--allow-non-loopback\", \"--allow-writes\"",
+    );
+    assert!(
+        validate_dockerfile_hardening(&writable_cmd).is_err(),
+        "default --allow-writes CMD must fail Dockerfile policy"
+    );
+
+    // Verify root `.dockerignore` enforces deny-by-default allowlist and excludes secrets/state.
+    let dockerignore =
+        fs::read_to_string(root.join(".dockerignore")).expect("root .dockerignore must exist");
+    let lines: Vec<&str> = dockerignore
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    assert_eq!(
+        lines.first().copied(),
+        Some("*"),
+        ".dockerignore must start with deny-by-default `*`"
+    );
+    for required in [
+        "!Cargo.toml",
+        "!Cargo.lock",
+        "!crates/",
+        "!apps/web/dist/",
+        "**/.anvil",
+        "**/.anvil-rs",
+        "**/.env",
+        "**/*.pem",
+        "**/*.key",
+        "**/target",
+        "**/node_modules",
+    ] {
+        assert!(
+            lines.contains(&required),
+            ".dockerignore missing required entry `{required}`"
         );
     }
 }
