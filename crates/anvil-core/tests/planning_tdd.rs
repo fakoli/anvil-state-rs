@@ -1853,6 +1853,11 @@ Migration: backfill drafts.
                 ["BR-RICH-KPI", "BR-RICH-ROLLOUT"],
                 "{link}"
             );
+            let mixed = document.replace("Editors", "[role]\n\nEditors");
+            assert_eq!(assess(&mixed), assess(&document));
+            let parsed = parse_prd(&mixed).unwrap();
+            let restored = serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
+            assert_eq!(parsed, restored);
             assert!(
                 assess(&document.replace("Editors", "[role]"))
                     .iter()

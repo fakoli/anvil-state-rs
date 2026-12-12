@@ -522,6 +522,10 @@ pub struct ParsedPrd {
     /// Omitted for lean PRDs to retain their existing wire format.
     #[serde(default, skip_serializing_if = "PrdRichContext::is_empty")]
     pub rich_context: PrdRichContext,
+    /// Reference labels used in rich prose and resolved by the whole document.
+    /// Preserves the distinction between a shortcut link and a bracketed prompt.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub rich_reference_labels: BTreeSet<String>,
     /// Exact SHA-256 of raw UTF-8 source markdown.
     pub source_sha256: String,
     /// Title-invariant SHA-256 replacing only the first root-level ATX H1 title with a fixed sentinel.
@@ -812,6 +816,29 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         return Err(diags.into_error());
     }
 
+    // Definitions may be outside the rich sections. Keep only labels actually
+    // used in those sections, never unrelated definitions or their targets.
+    let mut rich_reference_labels = BTreeSet::new();
+    if rich_context
+        .sections
+        .iter()
+        .flat_map(|section| &section.blocks)
+        .any(|block| !block.asset_references.is_empty())
+    {
+        for (event, range) in MdParser::new(markdown).into_offset_iter() {
+            if let MdEvent::Start(Tag::Link { id, .. } | Tag::Image { id, .. }) = event
+                && !id.is_empty()
+                && rich_headings.iter().any(|(_, headings, end)| {
+                    headings
+                        .first()
+                        .is_some_and(|h| h.end <= range.start && range.start < *end)
+                })
+            {
+                rich_reference_labels.insert(id.into_string());
+            }
+        }
+    }
+
     Ok(ParsedPrd {
         title,
         summary,
@@ -827,6 +854,7 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         features,
         tasks,
         rich_context,
+        rich_reference_labels,
         source_sha256,
         material_sha256,
     })

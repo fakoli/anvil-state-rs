@@ -620,23 +620,18 @@ fn decision_text(prd: &ParsedPrd, kind: RichSectionKind) -> String {
         let mut body = String::new();
         let mut skip_text = false;
         let mut has_heading = false;
-        // Even definitions outside the rich sections contribute destinations.
-        // Recognize external labels only if the full-document parser resolved
-        // every candidate. Extra bracketed text may be an unfinished prompt.
-        let external_label = |_: pulldown_cmark::BrokenLink<'_>| Some(("".into(), "".into()));
-        let parse = |resolve| {
-            Parser::new_with_broken_link_callback(
-                &block.markdown,
-                pulldown_cmark::Options::empty(),
-                resolve,
-            )
+        // A definition outside this block is invisible to the local Markdown
+        // parser. Resolve only labels that the full document recognized.
+        let external_label = |link: pulldown_cmark::BrokenLink<'_>| {
+            prd.rich_reference_labels
+                .contains(link.reference.as_ref())
+                .then(|| ("".into(), "".into()))
         };
-        let resolved = !block.asset_references.is_empty()
-            && parse(Some(external_label))
-                .filter(|event| matches!(event, Event::Start(Tag::Link { .. } | Tag::Image { .. })))
-                .count()
-                == block.asset_references.len();
-        for event in parse(resolved.then_some(external_label)) {
+        for event in Parser::new_with_broken_link_callback(
+            &block.markdown,
+            pulldown_cmark::Options::empty(),
+            Some(external_label),
+        ) {
             match event {
                 Event::Start(Tag::Heading { .. }) if body.is_empty() => has_heading = true,
                 Event::Start(
