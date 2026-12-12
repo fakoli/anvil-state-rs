@@ -1,3 +1,5 @@
+import { PrdEditor } from "../components/PrdEditor";
+import type { PrdDocumentResponseV2 } from "../api/schema.generated";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -27,6 +29,75 @@ function passiveSource(): FrontierEventSourceLike {
 describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 recovery", () => {
   beforeEach(() => {
     window.localStorage.clear();
+  });
+
+  it("inspects the saved PRD, keeps fragments literal and hides old context during edits", () => {
+    const fragment = "### Schema\n```html\n<script>example()</script>\n```\n";
+    const markdown = "# Spec\n## Architecture & Technical Constraints\n" + fragment;
+    const prd: PrdDocumentResponseV2 = {
+      repository_id: REPO_ID, prd_id: "default", title: "Spec", status: "draft", revision: 3,
+      content_available: true, is_default: true, counts_by_kind: {}, decisions: [],
+      markdown, source_digest: "a".repeat(64), content_digest: "a".repeat(64),
+      rich_context: {
+        sections: [{
+          kind: "architecture",
+          heading: "Architecture & Technical Constraints",
+          blocks: [{
+            markdown: fragment, required: true, requirement_ids: ["R002"],
+            asset_references: [
+              "docs/mock%20up.svg", "https://example.test/ui#mock",
+              "javascript:alert(1)", "//example.test", "%2e%2e/private", "https://name@example.test",
+            ],
+          }],
+        }],
+      },
+      readiness: {
+        lean: [], standard: [],
+        rich: [{
+          category: "rollout", challenge_question: "How will operators roll back?",
+          id: "BR-ROLL", severity: "warning", location: "Rollout", line: 7,
+          message: "Describe rollback.",
+        }],
+      },
+    };
+    const onSavePrd = vi.fn();
+    const props = {
+      repositoryId: REPO_ID, workflowEnabled: true, saving: false, onSavePrd,
+      onRequestPrdAction: vi.fn(), onRegisterCasHandlers: vi.fn(),
+    };
+    const { container, rerender } = render(<PrdEditor {...props} prd={prd} />);
+    const summary = screen.getByText("Architecture & Technical Constraints");
+    fireEvent.click(summary);
+    expect(container.querySelector("details code")?.textContent).toBe(fragment);
+    expect(container.querySelector("script, img, iframe")).toBeNull();
+    expect(screen.getByText(/Required.*R002/)).toBeTruthy();
+    expect(screen.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
+      "docs/mock%20up.svg", "https://example.test/ui#mock",
+    ]);
+    expect(screen.getAllByText(/Invalid reference/)).toHaveLength(4);
+    const profile = screen.getByRole("combobox", { name: "Readiness profile" });
+    expect((profile as HTMLSelectElement).value).toBe("standard");
+    fireEvent.change(profile, { target: { value: "rich" } });
+    expect(screen.getByText(/Describe rollback/)).toBeTruthy();
+    expect(screen.getByText(/How will operators roll back/)).toBeTruthy();
+
+    const draft = markdown + "Another line.\n";
+    fireEvent.change(screen.getByLabelText("PRD markdown document"), { target: { value: draft } });
+    expect(screen.queryByText(/Describe rollback/)).toBeNull();
+    expect(container.querySelector("details")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save New Version (v4)" }));
+    expect(onSavePrd.mock.calls[0]?.[0]).toEqual({
+      expected_revision: 3, expected_source_digest: prd.source_digest, markdown: draft,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Discard Draft" }));
+    rerender(<PrdEditor {...props} prd={{ ...prd, content_digest: "b".repeat(64) }} />);
+    expect(container.querySelector("details")).toBeNull();
+    rerender(<PrdEditor {...props} prd={{
+      ...prd, content_available: false, markdown: null, parse_warnings: ["Fix reference on line 5."],
+    }} />);
+    expect(screen.getByText("Fix reference on line 5.")).toBeTruthy();
+    expect(container.querySelector("details")).toBeNull();
+    expect(screen.queryByLabelText("Readiness profile")).toBeNull();
   });
 
   it("persists dirty task draft across reload, commits Cmd+S CAS v1->v2, and recovers from 409 conflict", async () => {
