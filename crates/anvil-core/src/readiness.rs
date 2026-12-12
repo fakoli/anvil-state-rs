@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
 use crate::prd_parser::{ParsedPrd, RichSectionKind};
@@ -527,7 +527,9 @@ fn assess_rich_sections(
     let metrics = decision_text(prd, RichSectionKind::SuccessMetrics);
     // A percentile name such as p95 is not by itself a target.
     if !metrics
-        .split(|c: char| !(c.is_alphanumeric() || c == '.'))
+        .lines()
+        .map(|line| label_value(line).unwrap_or(line))
+        .flat_map(|value| value.split(|c: char| !(c.is_alphanumeric() || c == '.')))
         .any(|word| word == "zero" || word.starts_with(|c: char| c.is_ascii_digit()))
     {
         findings.push(advisory(
@@ -616,40 +618,49 @@ fn decision_text(prd: &ParsedPrd, kind: RichSectionKind) -> String {
     };
     for block in &section.blocks {
         let mut body = String::new();
-        let mut paragraph_start = 0;
-        let mut in_code = false;
+        let mut skip_text = false;
         let mut has_heading = false;
         for event in Parser::new(&block.markdown) {
             match event {
                 Event::Start(Tag::Heading { .. }) if body.is_empty() => has_heading = true,
-                Event::Start(Tag::CodeBlock(_)) => in_code = true,
-                Event::End(TagEnd::CodeBlock) => in_code = false,
-                Event::Text(text) | Event::Code(text) if !in_code => body.push_str(&text),
-                Event::SoftBreak | Event::HardBreak => {
-                    // Scope markers are line-based even if the first prose
-                    // line immediately follows them in the same paragraph.
-                    if is_scope_metadata(&body[paragraph_start..]) {
-                        body.truncate(paragraph_start);
-                    } else {
-                        body.push(' ');
-                    }
-                }
+                Event::Start(
+                    Tag::CodeBlock(_)
+                    | Tag::Link {
+                        link_type: LinkType::Autolink | LinkType::Email,
+                        ..
+                    },
+                ) => skip_text = true,
+                Event::End(TagEnd::CodeBlock | TagEnd::Link) => skip_text = false,
+                Event::Text(text) | Event::Code(text) if !skip_text => body.push_str(&text),
+                Event::SoftBreak | Event::HardBreak => body.push('\n'),
                 Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::Heading(_)) => {
-                    body.push('\n');
-                    paragraph_start = body.len();
+                    body.push_str("\n\n");
                 }
                 _ => {}
             }
         }
         body.make_ascii_lowercase();
-        let mut lines = body.lines();
-        let heading = if has_heading { lines.next() } else { None };
+        let mut paragraphs = body.split("\n\n");
+        let heading = if has_heading { paragraphs.next() } else { None };
         let start = decisions.len();
-        for line in lines.map(str::trim) {
-            if is_decision(line) {
-                decisions.push_str(line);
-                decisions.push('\n');
+        for paragraph in paragraphs {
+            // A label starts a new answer even without a blank line. Ordinary
+            // line wrapping stays with its prompt (including "TODO:").
+            let mut answer = String::new();
+            for line in paragraph.lines().map(str::trim) {
+                if is_scope_metadata(line) {
+                    continue;
+                }
+                if label_value(line).is_some() {
+                    append_decision(&mut decisions, &answer);
+                    answer.clear();
+                }
+                if !answer.is_empty() {
+                    answer.push(' ');
+                }
+                answer.push_str(line);
             }
+            append_decision(&mut decisions, &answer);
         }
         // H3s such as "Migration" can label a decision, but never supply one.
         if let Some(title) = heading
@@ -674,18 +685,30 @@ fn is_scope_metadata(text: &str) -> bool {
     label.eq_ignore_ascii_case("required") || label.eq_ignore_ascii_case("requirements")
 }
 
-fn is_decision(line: &str) -> bool {
-    // A Markdown paragraph can contain multiple soft-wrapped, labelled prompts.
-    // Check each value so a completed first line cannot hide a later placeholder.
-    !is_scope_metadata(line)
-        && !line.ends_with(['?', ':'])
-        && !contains_any_word(line, &["todo", "tbd", "tbc", "fixme", "placeholder"])
-        && !line.split(':').map(str::trim).any(|value| {
-            value.starts_with('[')
-                || (value.starts_with('<') && value.ends_with('>'))
-                || ["describe ", "specify ", "enter ", "define ", "fill in "]
-                    .iter()
-                    .any(|prompt| value.starts_with(prompt))
-        })
-        && line.chars().any(char::is_alphanumeric)
+fn label_value(line: &str) -> Option<&str> {
+    let (label, value) = line.split_once(':')?;
+    (!label.is_empty()
+        && label
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '&')))
+    .then(|| value.trim())
+}
+
+fn append_decision(decisions: &mut String, line: &str) {
+    let value = label_value(line).unwrap_or(line);
+    let prompt = ["describe ", "specify ", "enter ", "define ", "fill in "];
+    if !value.chars().any(char::is_alphanumeric)
+        || value.ends_with(['?', ':'])
+        || contains_any_word(line, &["todo", "tbd", "tbc", "fixme", "placeholder"])
+        || prompt.iter().any(|prefix| value.starts_with(prefix))
+        || value.contains("{{")
+        || value
+            .split(['[', '<'])
+            .skip(1)
+            .any(|rest| rest.starts_with(char::is_alphabetic))
+    {
+        return;
+    }
+    decisions.push_str(line);
+    decisions.push('\n');
 }

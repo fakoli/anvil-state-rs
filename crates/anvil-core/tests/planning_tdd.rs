@@ -1746,3 +1746,67 @@ Rollout: enable a pilot.{separator}Rollback: [add plan]
         }
     }
 }
+
+#[test]
+fn rich_evidence_distinguishes_filled_labels_from_prompts_and_links() {
+    use anvil_core::{ReadinessProfile, assess_behavioral_readiness_with_profile, parse_prd};
+    let assess = |context: &str| {
+        let parsed = parse_prd(&format!("{READINESS_PRD}{context}")).unwrap();
+        assess_behavioral_readiness_with_profile(&parsed, ReadinessProfile::Rich)
+            .findings
+            .into_iter()
+            .map(|finding| finding.id)
+            .collect::<Vec<_>>()
+    };
+    let empty = assess("");
+    for context in [
+        "
+## Success Metrics & KPIs
+KPI 1: Improve save performance.
+## Architecture & Technical Constraints
+Security:
+Migration: backfill drafts.
+## Rollout, Observability & Rollback
+Rollout:
+Rollback: restore the old reader.
+",
+        "
+## Target Users & Journeys
+The [role] should [describe journey].
+## Success Metrics & KPIs
+Target: <fill in 99%>.
+## Architecture & Technical Constraints
+Security: {{policy}}
+Migration: {{plan}}
+## Edge Cases & Failure Modes
+If [condition], [response].
+",
+        "
+## Target Users & Journeys
+<https://example.test/users>
+## Success Metrics & KPIs
+<https://example.test/reports/2026>
+## Architecture & Technical Constraints
+<https://example.test/security/migration>
+## Edge Cases & Failure Modes
+<https://example.test/errors>
+## Rollout, Observability & Rollback
+<https://example.test/rollout/rollback>
+",
+    ] {
+        for id in &empty {
+            assert!(assess(context).contains(id), "missing {id} for {context}");
+        }
+    }
+    assert!(
+        !assess(
+            r#"
+## Architecture & Technical Constraints
+Security: require signed tokens with `{"roles": ["editor"]}`.
+Migration: backfill drafts.
+"#
+        )
+        .iter()
+        .any(|id| id == "BR-RICH-CONSTRAINTS")
+    );
+}
