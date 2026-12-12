@@ -1,4 +1,4 @@
-//! Zero-N+1 bulk SQL read projections, CAS digest helpers, and lock-free frontier scanning
+//! Zero-N+1 bulk SQL read projections, CAS digest helpers, and frontier scanning
 //! for Anvil API v2 (`R022`, `A003`, `T017.2`).
 //!
 //! Every read projection runs inside a single consistent `BEGIN` transaction on the bounded
@@ -5181,7 +5181,9 @@ pub async fn build_bundles(
     .await
 }
 
-/// Lock-free scan of `events.jsonl` across target enrolled repositories for `/api/v2/events`.
+/// Scan `events.jsonl` across target enrolled repositories for `/api/v2/events`.
+///
+/// Repositories are scanned in turn, and each may wait up to one second for a writer.
 pub async fn scan_frontier(
     repositories: Vec<EnrolledRepository>,
     filter_repo_id: Option<String>,
@@ -5263,8 +5265,8 @@ pub(crate) fn compute_state_revision_tag(state_dir: &Path) -> Option<String> {
 ///
 /// A write syncs `events.jsonl`, commits SQLite, and checkpoints the WAL under one lock. Scanning
 /// in between reports the new event before the database has it, then reports it again afterwards.
-// ponytail: the probe holds a shared lock for microseconds, so it can collide with the
-// importer's `try_lock`; hold off on a lock-free check unless that ever shows up.
+// Note: the probe holds a shared lock for microseconds, so it can collide with the importer's
+// `try_lock`. Switch to a check that takes no lock if that ever shows up.
 fn wait_for_writer(state_dir: &Path) {
     if ensure_no_symlink_under(state_dir, Path::new(STATE_LOCK_FILENAME)).is_err() {
         return;
