@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use anvil_core::{
     ConfigError, DriftClaimRef, DriftInputs, DriftKind, DriftTaskRef, PrdId, TaskId, Timestamp,
@@ -23,9 +23,475 @@ use serde_json::{Value, json};
 use crate::commands::CommandOutput;
 use crate::commands::prd::{read_and_parse_prd_file, resolve_prd_source_file};
 use crate::workspace::{
-    CliError, GlobalOpts, ResolvedWorkspace, is_initialized_state_dir, normalize_prd_input,
-    resolve_workspace_lenient_config, safe_task_filename,
+    CliError, GlobalOpts, ResolvedWorkspace, is_bidi_control, is_initialized_state_dir,
+    normalize_prd_input, read_bounded_utf8_with_limit, resolve_workspace_lenient_config,
+    safe_task_filename,
 };
+
+const PROC_MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
+pub(crate) const MOUNTINFO_PATH_ENV: &str = "ANVIL_RS_MOUNTINFO_PATH";
+const MAX_MOUNTINFO_BYTES: usize = 1024 * 1024;
+const UNSAFE_WAL_MOUNT_REMEDIATION: &str = "Move Anvil state to a local POSIX filesystem or container-owned named volume (for example ANVIL_RS_HOME=/var/lib/anvil on a Docker named volume). To override for a single writable web invocation only without persisting the exemption, pass --allow-unsafe-wal-mount.";
+const UNKNOWN_WAL_MOUNT_REMEDIATION: &str = "Ensure Linux /proc/self/mountinfo inspection is available and host Anvil state on a local POSIX filesystem or container-owned named volume, or pass --allow-unsafe-wal-mount for this single writable web invocation only.";
+
+/// Classification of the filesystem mount backing a SQLite WAL state directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WalMountSafety {
+    /// Confirmed single-kernel local POSIX filesystem compatible with SQLite WAL `-shm` and `flock`.
+    Local,
+    /// Detected network, distributed, FUSE, or unqualified VM shared-folder filesystem unsafe for WAL.
+    Unsafe,
+    /// Mount inspection unavailable, invalid, or filesystem type unrecognized (fails closed on `--allow-writes`).
+    Unknown,
+}
+
+impl WalMountSafety {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Unsafe => "unsafe",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Structured result of inspecting the actual filesystem mount hosting a state directory.
+#[derive(Debug, Clone)]
+pub(crate) struct WalMountReport {
+    pub(crate) state_dir: PathBuf,
+    pub(crate) canonical_target: Option<PathBuf>,
+    pub(crate) mount_point: Option<String>,
+    pub(crate) fs_type: Option<String>,
+    pub(crate) status: WalMountSafety,
+    pub(crate) reason: String,
+    pub(crate) remediation: Option<String>,
+}
+
+impl WalMountReport {
+    pub(crate) fn to_diagnostic_json(
+        &self,
+        scope: Option<&str>,
+        repository_id: Option<&str>,
+    ) -> Value {
+        let mut map = serde_json::Map::new();
+        if let Some(s) = scope {
+            map.insert("scope".to_owned(), json!(s));
+        }
+        if let Some(repo_id) = repository_id {
+            map.insert("repository_id".to_owned(), json!(repo_id));
+        }
+        map.insert("status".to_owned(), json!(self.status.as_str()));
+        map.insert(
+            "state_dir".to_owned(),
+            json!(self.state_dir.display().to_string()),
+        );
+        map.insert(
+            "canonical_target".to_owned(),
+            json!(
+                self.canonical_target
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+            ),
+        );
+        map.insert("mount_point".to_owned(), json!(self.mount_point));
+        map.insert("fs_type".to_owned(), json!(self.fs_type));
+        map.insert("reason".to_owned(), json!(self.reason));
+        map.insert("remediation".to_owned(), json!(self.remediation));
+        redact_json_value(&Value::Object(map))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MountInfoEntry {
+    mount_point: PathBuf,
+    fs_type: String,
+}
+
+/// Inspect the actual resolved filesystem mount hosting `state_dir` strictly read-only.
+///
+/// Uses Linux `/proc/self/mountinfo` (or a validated regular non-symlink `ANVIL_RS_MOUNTINFO_PATH`
+/// override for deterministic testing). Missing, unreadable, or malformed mount inspection
+/// returns [`WalMountSafety::Unknown`] so writable startup fails closed without an explicit override.
+pub(crate) fn inspect_state_wal_mount(state_dir: &Path) -> WalMountReport {
+    let canonical_target = match resolve_canonical_mount_target(state_dir) {
+        Ok(path) => path,
+        Err(reason) => {
+            return WalMountReport {
+                state_dir: state_dir.to_path_buf(),
+                canonical_target: None,
+                mount_point: None,
+                fs_type: None,
+                status: WalMountSafety::Unknown,
+                reason,
+                remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+            };
+        }
+    };
+
+    let mountinfo_raw = match read_mountinfo_text() {
+        Ok(text) => text,
+        Err(reason) => {
+            return WalMountReport {
+                state_dir: state_dir.to_path_buf(),
+                canonical_target: Some(canonical_target),
+                mount_point: None,
+                fs_type: None,
+                status: WalMountSafety::Unknown,
+                reason,
+                remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+            };
+        }
+    };
+
+    let entries = parse_mountinfo(&mountinfo_raw);
+    let Some(matched) = find_longest_mount_match(&canonical_target, &entries) else {
+        return WalMountReport {
+            state_dir: state_dir.to_path_buf(),
+            canonical_target: Some(canonical_target),
+            mount_point: None,
+            fs_type: None,
+            status: WalMountSafety::Unknown,
+            reason: "no matching mount entry found in mount table".to_owned(),
+            remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+        };
+    };
+
+    let mount_point_str = matched.mount_point.display().to_string();
+    let status = classify_wal_fs_type(&matched.fs_type);
+    let (reason, remediation) = match status {
+        WalMountSafety::Local => (
+            format!(
+                "local POSIX filesystem '{}' at '{}'",
+                matched.fs_type, mount_point_str
+            ),
+            None,
+        ),
+        WalMountSafety::Unsafe => (
+            format!(
+                "unsafe network/VM/FUSE filesystem '{}' at '{}' does not guarantee single-kernel SQLite WAL -shm/flock coherence",
+                matched.fs_type, mount_point_str
+            ),
+            Some(UNSAFE_WAL_MOUNT_REMEDIATION.to_owned()),
+        ),
+        WalMountSafety::Unknown => (
+            format!(
+                "unrecognized filesystem '{}' at '{}' cannot be verified as a local single-kernel WAL mount",
+                matched.fs_type, mount_point_str
+            ),
+            Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+        ),
+    };
+
+    WalMountReport {
+        state_dir: state_dir.to_path_buf(),
+        canonical_target: Some(canonical_target),
+        mount_point: Some(mount_point_str),
+        fs_type: Some(matched.fs_type.clone()),
+        status,
+        reason,
+        remediation,
+    }
+}
+
+fn resolve_canonical_mount_target(state_dir: &Path) -> Result<PathBuf, String> {
+    let abs = if state_dir.is_absolute() {
+        state_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("unable to resolve current working directory: {}", e.kind()))?
+            .join(state_dir)
+    };
+    if let Ok(canonical) = fs::canonicalize(&abs) {
+        return Ok(canonical);
+    }
+
+    // State directory may not exist yet (e.g., first startup under a fresh ANVIL_RS_HOME):
+    // walk up to the nearest existing ancestor without mutating disk, canonicalize it, and
+    // re-attach the remaining relative segments so mount-prefix matching sees the real target.
+    let mut missing_segments: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = abs.as_path();
+    loop {
+        if let Some(name) = cursor.file_name() {
+            missing_segments.push(name.to_os_string());
+        } else {
+            return Err(format!(
+                "cannot canonicalize state directory or any existing ancestor: {}",
+                state_dir.display()
+            ));
+        }
+        let Some(parent) = cursor.parent() else {
+            return Err(format!(
+                "cannot canonicalize state directory or any existing ancestor: {}",
+                state_dir.display()
+            ));
+        };
+        if let Ok(mut canonical_parent) = fs::canonicalize(parent) {
+            for seg in missing_segments.into_iter().rev() {
+                canonical_parent.push(seg);
+            }
+            return Ok(canonical_parent);
+        }
+        cursor = parent;
+    }
+}
+
+fn read_mountinfo_text() -> Result<String, String> {
+    if let Some(raw_override) = std::env::var_os(MOUNTINFO_PATH_ENV).filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(raw_override);
+        validate_mountinfo_override_path(&path)?;
+        return read_bounded_utf8_with_limit(&path, MAX_MOUNTINFO_BYTES)
+            .map_err(|err| format!("mountinfo override could not be read safely: {err}"));
+    }
+    read_bounded_utf8_with_limit(Path::new(PROC_MOUNTINFO_PATH), MAX_MOUNTINFO_BYTES)
+        .map_err(|err| format!("mount inspection unavailable ({PROC_MOUNTINFO_PATH}): {err}"))
+}
+
+fn validate_mountinfo_override_path(path: &Path) -> Result<(), String> {
+    let text = path.to_string_lossy();
+    if text.trim().is_empty()
+        || text.chars().any(|c| c.is_control() || is_bidi_control(c))
+        || !path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(
+            "ANVIL_RS_MOUNTINFO_PATH must be an absolute path without '..' or control characters"
+                .to_owned(),
+        );
+    }
+
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        format!(
+            "mountinfo override path is missing or inaccessible: {}",
+            err.kind()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("mountinfo override path must be a regular non-symlink file".to_owned());
+    }
+
+    let mut ancestor_cursor = path.parent();
+    while let Some(ancestor) = ancestor_cursor {
+        let is_root = ancestor.parent().is_none();
+        let is_top_level_os_dir = ancestor.parent().is_some_and(|p| p.parent().is_none());
+        if !is_root && !is_top_level_os_dir {
+            let ameta = fs::symlink_metadata(ancestor).map_err(|err| {
+                format!(
+                    "mountinfo override ancestor is inaccessible: {}",
+                    err.kind()
+                )
+            })?;
+            if ameta.file_type().is_symlink() || !ameta.is_dir() {
+                return Err(
+                    "mountinfo override path cannot traverse symlinked or non-directory ancestors"
+                        .to_owned(),
+                );
+            }
+        }
+        ancestor_cursor = ancestor.parent();
+    }
+    Ok(())
+}
+
+fn parse_mountinfo(raw: &str) -> Vec<MountInfoEntry> {
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+        let Some(sep_idx) = tokens.iter().position(|t| *t == "-") else {
+            continue;
+        };
+        if sep_idx < 6 || sep_idx + 1 >= tokens.len() {
+            continue;
+        }
+        let mount_point_str = unescape_mountinfo_field(tokens[4]);
+        let mount_point = PathBuf::from(&mount_point_str);
+        if !mount_point.is_absolute() {
+            continue;
+        }
+        let fs_type = unescape_mountinfo_field(tokens[sep_idx + 1]);
+        if fs_type.trim().is_empty() {
+            continue;
+        }
+        entries.push(MountInfoEntry {
+            mount_point,
+            fs_type,
+        });
+    }
+    entries
+}
+
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'7').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val = u16::from(bytes[i + 1] - b'0') * 64
+                + u16::from(bytes[i + 2] - b'0') * 8
+                + u16::from(bytes[i + 3] - b'0');
+            if let Ok(byte) = u8::try_from(val) {
+                out.push(byte);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+fn find_longest_mount_match<'a>(
+    canonical_target: &Path,
+    entries: &'a [MountInfoEntry],
+) -> Option<&'a MountInfoEntry> {
+    let mut best: Option<(usize, &'a MountInfoEntry)> = None;
+    for entry in entries {
+        if !canonical_target.starts_with(&entry.mount_point) {
+            continue;
+        }
+        let depth = entry.mount_point.components().count();
+        // Prefer the deepest matching mount point; on identical depth, prefer the later
+        // mountinfo entry because Linux stacked overmounts hide earlier mounts at that path.
+        if best.is_none_or(|(best_depth, _)| depth >= best_depth) {
+            best = Some((depth, entry));
+        }
+    }
+    best.map(|(_, entry)| entry)
+}
+
+pub(crate) fn classify_wal_fs_type(fs_type: &str) -> WalMountSafety {
+    let lower = fs_type.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return WalMountSafety::Unknown;
+    }
+    if lower.starts_with("fuse.")
+        || matches!(
+            lower.as_str(),
+            "nfs"
+                | "nfs2"
+                | "nfs3"
+                | "nfs4"
+                | "cifs"
+                | "smb"
+                | "smb2"
+                | "smb3"
+                | "smbfs"
+                | "virtiofs"
+                | "9p"
+                | "plan9"
+                | "fuse"
+                | "fuseblk"
+                | "fusectl"
+                | "afs"
+                | "coda"
+                | "ceph"
+                | "glusterfs"
+                | "lustre"
+                | "gpfs"
+                | "ocfs2"
+                | "gfs2"
+                | "beegfs"
+                | "orangefs"
+                | "pvfs2"
+                | "panfs"
+                | "davfs"
+                | "davfs2"
+                | "ncpfs"
+                | "vboxsf"
+                | "vmhgfs"
+                | "prl_fs"
+                | "drvfs"
+                | "wslfs"
+        )
+    {
+        return WalMountSafety::Unsafe;
+    }
+
+    if matches!(
+        lower.as_str(),
+        "ext2"
+            | "ext3"
+            | "ext4"
+            | "xfs"
+            | "btrfs"
+            | "zfs"
+            | "tmpfs"
+            | "ramfs"
+            | "overlay"
+            | "overlayfs"
+            | "apfs"
+            | "hfs"
+            | "hfsplus"
+            | "f2fs"
+            | "jfs"
+            | "reiserfs"
+            | "ufs"
+            | "hammer"
+            | "hammer2"
+            | "bcachefs"
+            | "ntfs"
+            | "ntfs3"
+            | "vfat"
+            | "exfat"
+    ) {
+        return WalMountSafety::Local;
+    }
+
+    WalMountSafety::Unknown
+}
+
+fn wal_mount_doctor_finding(report: &WalMountReport) -> DoctorFinding {
+    match report.status {
+        WalMountSafety::Local => DoctorFinding::new(
+            "wal_mount",
+            Severity::Ok,
+            format!(
+                "SQLite WAL state mount is local ({} at {})",
+                report.fs_type.as_deref().unwrap_or("local"),
+                report.mount_point.as_deref().unwrap_or("/")
+            ),
+            report.to_diagnostic_json(None, None),
+        ),
+        WalMountSafety::Unsafe => DoctorFinding::new(
+            "wal_mount",
+            Severity::Warning,
+            format!(
+                "SQLite WAL state directory sits on unsafe network/VM mount '{}' at '{}': {}",
+                report.fs_type.as_deref().unwrap_or("unknown"),
+                report.mount_point.as_deref().unwrap_or("unknown"),
+                report
+                    .remediation
+                    .as_deref()
+                    .unwrap_or(UNSAFE_WAL_MOUNT_REMEDIATION)
+            ),
+            report.to_diagnostic_json(None, None),
+        ),
+        WalMountSafety::Unknown => DoctorFinding::new(
+            "wal_mount",
+            Severity::Warning,
+            format!(
+                "SQLite WAL state mount status is unknown ({}): {}",
+                report.reason,
+                report
+                    .remediation
+                    .as_deref()
+                    .unwrap_or(UNKNOWN_WAL_MOUNT_REMEDIATION)
+            ),
+            report.to_diagnostic_json(None, None),
+        ),
+    }
+}
 
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
@@ -146,6 +612,10 @@ pub fn handle_doctor(
             ));
         }
     }
+
+    // 1b. SQLite WAL state mount probe (strictly read-only; runs even if state.db fails to open).
+    let wal_mount = inspect_state_wal_mount(&ws.state_dir);
+    findings.push(wal_mount_doctor_finding(&wal_mount));
 
     // 2. State DB reachability + schema version strictly read-only (`SQLITE_OPEN_READ_ONLY`).
     let mut ro_opt: Option<ReadOnlyStore> = None;
@@ -591,4 +1061,110 @@ fn resolve_preflight_prd_id(
             .collect::<Vec<_>>()
             .join(", ")
     ))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod wal_mount_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_local_unsafe_and_unknown_filesystems() {
+        for local_fs in [
+            "ext4",
+            "EXT4",
+            "xfs",
+            "btrfs",
+            "zfs",
+            "tmpfs",
+            "overlay",
+            "overlayfs",
+            "apfs",
+        ] {
+            assert_eq!(
+                classify_wal_fs_type(local_fs),
+                WalMountSafety::Local,
+                "expected {local_fs} to classify as local"
+            );
+        }
+
+        for unsafe_fs in [
+            "nfs",
+            "nfs4",
+            "cifs",
+            "smb",
+            "smb3",
+            "smbfs",
+            "virtiofs",
+            "VIRTIOFS",
+            "9p",
+            "fuse",
+            "fuse.sshfs",
+            "fuse.osxfs",
+            "fuse.rclone",
+            "fuseblk",
+            "ceph",
+            "glusterfs",
+            "vboxsf",
+            "drvfs",
+        ] {
+            assert_eq!(
+                classify_wal_fs_type(unsafe_fs),
+                WalMountSafety::Unsafe,
+                "expected {unsafe_fs} to classify as unsafe"
+            );
+        }
+
+        for unknown_fs in ["", "   ", "custom_mystery_fs", "squashfs", "erofs", "proc"] {
+            assert_eq!(
+                classify_wal_fs_type(unknown_fs),
+                WalMountSafety::Unknown,
+                "expected {unknown_fs:?} to classify as unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_mountinfo_with_octal_escapes_component_boundaries_and_overmounts() {
+        let raw = "\
+22 1 252:0 / / rw,relatime shared:1 - ext4 /dev/root rw
+30 22 0:40 / /mnt/store rw,relatime - ext4 /dev/vdb rw
+31 22 0:41 / /mnt/store\\040space rw,relatime - virtiofs hostshare rw
+32 22 0:42 / /mnt/store rw,relatime - nfs4 server:/export rw
+33 22 0:43 / /mnt/store2 rw,relatime - xfs /dev/vdc rw
+malformed line without separator
+34 22 0:44 / relative/path rw - ext4 /dev/bad rw
+";
+        let entries = parse_mountinfo(raw);
+        assert_eq!(entries.len(), 5);
+
+        // Stacked overmount at `/mnt/store`: later `nfs4` overrides earlier `ext4`.
+        let m_store =
+            find_longest_mount_match(Path::new("/mnt/store/workspaces/p/.anvil-rs"), &entries)
+                .expect("match /mnt/store");
+        assert_eq!(m_store.fs_type, "nfs4");
+        assert_eq!(m_store.mount_point, Path::new("/mnt/store"));
+
+        // Component boundary: `/mnt/store2` must NOT match `/mnt/store`!
+        let m_store2 = find_longest_mount_match(Path::new("/mnt/store2/state"), &entries)
+            .expect("match /mnt/store2");
+        assert_eq!(m_store2.fs_type, "xfs");
+        assert_eq!(m_store2.mount_point, Path::new("/mnt/store2"));
+
+        // Octal-escaped space `\040` decodes to `" "` and matches cleanly.
+        let m_space =
+            find_longest_mount_match(Path::new("/mnt/store space/repo/.anvil-rs"), &entries)
+                .expect("match /mnt/store space");
+        assert_eq!(m_space.fs_type, "virtiofs");
+        assert_eq!(m_space.mount_point, Path::new("/mnt/store space"));
+    }
+
+    #[test]
+    fn unescape_preserves_invalid_or_out_of_range_octal_sequences() {
+        assert_eq!(
+            unescape_mountinfo_field("/a\\040b\\134c\\011d"),
+            "/a b\\c\td"
+        );
+        assert_eq!(unescape_mountinfo_field("/a\\777b\\99z"), "/a\\777b\\99z");
+    }
 }
