@@ -1539,7 +1539,14 @@ fn decode_http_response_body(headers: &str, raw_body: &[u8]) -> Result<Vec<u8>, 
                 "healthcheck received malformed chunked encoding".to_owned(),
             ))
         })?;
-        pos += rel + 2;
+        pos = pos
+            .checked_add(rel)
+            .and_then(|p| p.checked_add(2))
+            .ok_or_else(|| {
+                CliError::Server(ServerError::Runtime(
+                    "healthcheck chunk header offset overflow".to_owned(),
+                ))
+            })?;
         if len == 0 {
             return Ok(out);
         }
@@ -1548,13 +1555,18 @@ fn decode_http_response_body(headers: &str, raw_body: &[u8]) -> Result<Vec<u8>, 
                 "healthcheck chunk size overflow".to_owned(),
             ))
         })?;
-        if end + 2 > raw_body.len() || &raw_body[end..end + 2] != b"\r\n" {
+        let next_pos = end.checked_add(2).ok_or_else(|| {
+            CliError::Server(ServerError::Runtime(
+                "healthcheck chunk trailer offset overflow".to_owned(),
+            ))
+        })?;
+        if next_pos > raw_body.len() || &raw_body[end..next_pos] != b"\r\n" {
             return Err(CliError::Server(ServerError::Runtime(
                 "healthcheck received incomplete chunk payload".to_owned(),
             )));
         }
         out.extend_from_slice(&raw_body[pos..end]);
-        pos = end + 2;
+        pos = next_pos;
     }
     Err(CliError::Server(ServerError::Runtime(
         "healthcheck received unterminated chunked response".to_owned(),

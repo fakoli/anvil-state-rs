@@ -4676,7 +4676,48 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
         "healthcheck must abort promptly within timeout budget, took {elapsed:?}"
     );
 
-    // 5. Non-loopback `--host` and out-of-range `--timeout-ms` fail closed before connecting.
+    // 5. Crafted near-usize::MAX chunked transfer-encoding size fails closed cleanly without overflow/panic.
+    let overflow_listener = TcpListener::bind("127.0.0.1:0").expect("bind chunk overflow mock");
+    let overflow_port = overflow_listener.local_addr().unwrap().port();
+    let overflow_handle = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = overflow_listener.accept() {
+            let mut req_buf = [0u8; 512];
+            let _ = s.read(&mut req_buf);
+            // Send a valid first chunk (`1\r\na\r\n`, advancing `pos` to 6) followed by
+            // `usize::MAX - 6 - 1` so `pos + len == usize::MAX - 1` and unchecked `end + 2` would overflow.
+            let near_max = usize::MAX - 7;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\na\r\n{near_max:x}\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    let (ok_ovf, j_ovf, _, ovf_err) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "web",
+            "healthcheck",
+            "--port",
+            &overflow_port.to_string(),
+            "--timeout-ms",
+            "1000",
+        ],
+    );
+    let _ = overflow_handle.join();
+    assert!(
+        !ok_ovf,
+        "near-usize::MAX chunk size must fail closed cleanly: {j_ovf} / {ovf_err}"
+    );
+    assert_eq!(j_ovf["ok"], false);
+    assert!(
+        !ovf_err.contains("panicked"),
+        "healthcheck must not panic on near-usize::MAX chunk header: {ovf_err}"
+    );
+
+    // 6. Non-loopback `--host` and out-of-range `--timeout-ms` fail closed before connecting.
     let (ok_bad_host, bad_host_j, _, _) = run_cli(
         &repo,
         &home,
