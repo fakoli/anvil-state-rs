@@ -1022,6 +1022,400 @@ fn cli_captures_harness_session_and_worktree_identity_and_rich_conflict_diagnost
 }
 
 #[test]
+fn cli_rich_prd_templates_are_offline_parseable_and_described() {
+    let temp = tempfile::tempdir().unwrap();
+    let offline = |args: &[&str]| {
+        let result = anvil_bin()
+            .env_clear()
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let manifest: Value = serde_json::from_str(&offline(&["describe", "--json"])).unwrap();
+    for path in ["prd template", "prd assess"] {
+        let flags = manifest["data"]["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|cmd| cmd["path"] == path)
+            .unwrap_or_else(|| panic!("missing {path}"))["flags"]
+            .as_array()
+            .unwrap();
+        let profile = flags.iter().find(|flag| flag["long"] == "profile").unwrap();
+        assert_eq!(
+            profile["possible_values"],
+            serde_json::json!(["lean", "standard", "rich"])
+        );
+        if path == "prd template" {
+            for name in ["title", "output", "force"] {
+                assert!(flags.iter().any(|flag| flag["long"] == name), "{name}");
+            }
+        }
+    }
+    assert_eq!(
+        offline(&["prd", "template"]),
+        offline(&["prd", "template", "--profile", "standard"])
+    );
+    for profile in ["lean", "standard", "rich"] {
+        let args = [
+            "prd",
+            "template",
+            "--profile",
+            profile,
+            "--title",
+            "Demo Service",
+        ];
+        let markdown = offline(&args);
+        let parsed = anvil_core::parse_prd(&markdown).unwrap();
+        assert_eq!(parsed.title, "Demo Service");
+        assert!(markdown.contains("TODO"));
+        assert_eq!(markdown.contains("## Non-Goals"), profile != "lean");
+        if profile != "lean" {
+            assert!(markdown.contains("## Non-Goals\n\n<!-- TODO:"));
+        }
+        assert!(
+            parsed.non_goals.is_empty(),
+            "{profile}: {:?}",
+            parsed.non_goals
+        );
+        assert_eq!(
+            parsed.rich_context.sections.len(),
+            if profile == "rich" { 6 } else { 0 }
+        );
+        let reply: Value =
+            serde_json::from_str(&offline(&[&args[..], &["--json"]].concat())).unwrap();
+        assert_eq!(reply["data"]["profile"], profile);
+        assert_eq!(reply["data"]["markdown"], markdown);
+    }
+    assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn cli_rich_prd_template_output_preserves_existing_files_and_rejects_unsafe_inputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let output_dir = temp.path().join("drafts");
+    fs::create_dir(&output_dir).unwrap();
+    let target = output_dir.join("demo.md");
+    let generate = |output: &str, extra: &[&str]| {
+        anvil_bin()
+            .env_clear()
+            .current_dir(temp.path())
+            .args([
+                "--cwd", "drafts", "prd", "template", "--json", "--output", output,
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let created = generate("demo.md", &[]);
+    assert!(created.status.success(), "{created:?}");
+    let draft = fs::read_to_string(&target).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&created.stdout).unwrap()["data"]["markdown"],
+        draft
+    );
+    assert!(
+        !generate("demo.md", &["--title", "Replacement"])
+            .status
+            .success()
+    );
+    assert!(!generate(".", &["--force"]).status.success());
+    for title in [
+        " ",
+        "Bad\n## Injected",
+        "Bad\rHeading",
+        "Bad\u{202e}",
+        "[link](file:///example)",
+        &"X".repeat(anvil_core::MAX_TITLE_BYTES + 1),
+    ] {
+        let rejected = generate("demo.md", &["--title", title, "--force"]);
+        assert!(!rejected.status.success(), "{title:?}");
+    }
+    let rejected = generate("demo.md", &["--profile", "release", "--force"]);
+    assert!(!rejected.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rejected.stdout).unwrap()["error"]["code"],
+        "invalid_input"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&target, output_dir.join("linked.md")).unwrap();
+        symlink("absent", output_dir.join("dangling.md")).unwrap();
+        symlink(&output_dir, output_dir.join("alias")).unwrap();
+        for output in ["linked.md", "dangling.md", "alias/demo.md"] {
+            for args in [&[][..], &["--force"][..]] {
+                assert!(
+                    !generate(output, args).status.success(),
+                    "{output} {args:?}"
+                );
+            }
+        }
+        for path in ["linked.md", "dangling.md", "alias"] {
+            assert!(output_dir.join(path).is_symlink());
+        }
+        assert!(!output_dir.join("absent").exists());
+    }
+    assert_eq!(fs::read_to_string(&target).unwrap(), draft);
+    let replaced = generate("demo.md", &["--force", "--title", "Replacement"]);
+    assert!(replaced.status.success(), "{replaced:?}");
+    let updated = fs::read_to_string(&target).unwrap();
+    assert_eq!(
+        anvil_core::parse_prd(&updated).unwrap().title,
+        "Replacement"
+    );
+}
+
+fn rich_prd_checkout() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    fs::create_dir(&home).unwrap();
+    assert!(
+        Command::new("git")
+            .env("HOME", &home)
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    run_rich_prd(&temp, &["init"]);
+    temp
+}
+
+fn run_rich_prd(temp: &tempfile::TempDir, args: &[&str]) -> (Value, String) {
+    let home = temp.path().join("home");
+    let env = [
+        ("HOME", home.to_str().unwrap()),
+        ("ANVIL_WEB_AUTO_ENROLL", "0"),
+    ];
+    let (ok, json, stdout, stderr) = run_cli_with_env(Some(&temp.path().join("repo")), &env, args);
+    assert!(ok, "{args:?}: {stdout} {stderr}");
+    (json["data"].clone(), stdout)
+}
+
+#[test]
+fn cli_rich_prd_show_withholds_markdown_when_resolved_destinations_need_redaction() {
+    let temp = rich_prd_checkout();
+    let destination = "https://example.test/map?tok&#101;n=synthetic_test_value";
+    for link in [
+        format!("[view]({destination})"),
+        format!("[view][design]\n\n### References\n\n[design]: {destination}"),
+        format!("[view][design]\n\n## Notes\n\n[design]: {destination}"),
+    ] {
+        let source = format!(
+            "{}\n## Problem Statement\n\nUnrelated narrative.\n\n## Target Users & Journeys\n\n{link}\n",
+            sample_prd_markdown("Draft review")
+        );
+        fs::write(temp.path().join("repo/prd.md"), source).unwrap();
+        run_rich_prd(&temp, &["prd", "parse", "--file", "prd.md"]);
+        let (data, json) = run_rich_prd(&temp, &["prd", "show", "--json"]);
+        let (_, human) = run_rich_prd(&temp, &["prd", "show"]);
+        assert!(
+            data["rich_context"].is_null(),
+            "resolved link must suppress the context"
+        );
+        assert!(human.contains("Rich context unavailable"));
+        for output in [json, human] {
+            assert!(!output.contains("synthetic_test_value"));
+            assert!(!output.contains("Unrelated narrative."));
+        }
+    }
+}
+
+#[test]
+fn cli_rich_prd_assess_never_substitutes_the_checkout_default_for_a_named_prd() {
+    let temp = rich_prd_checkout();
+    let repo = temp.path().join("repo");
+    let home = temp.path().join("home");
+    let default = sample_prd_markdown("Default");
+    let release = sample_prd_markdown("Release");
+    fs::write(repo.join("prd.md"), &default).unwrap();
+    fs::write(repo.join("release.md"), &release).unwrap();
+    let assess = ["prd", "assess", "--profile", "rich", "--json"];
+    let (initial, _) = run_rich_prd(&temp, &assess);
+    assert_eq!(initial["prd_id"], "PRD-default");
+    assert_eq!(
+        initial["source_sha256"],
+        anvil_core::sha256_hex(default.as_bytes())
+    );
+    let (parsed, _) = run_rich_prd(
+        &temp,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "v4",
+            "--file",
+            "release.md",
+            "--json",
+        ],
+    );
+    fs::remove_file(parsed["managed_prd_path"].as_str().unwrap()).unwrap();
+    for option in ["--id", "--prd"] {
+        let args = [&assess[..], &[option, "v4"]].concat();
+        let (ok, error, _, _) =
+            run_cli_with_env(Some(&repo), &[("HOME", home.to_str().unwrap())], &args);
+        assert!(!ok, "{option} v4 must not use the default PRD");
+        assert_eq!(error["error"]["code"], "not_found");
+        let (explicit, _) = run_rich_prd(&temp, &[&args[..], &["--file", "release.md"]].concat());
+        assert_eq!(explicit["source_sha256"], parsed["source_sha256"]);
+    }
+    let (fallback, _) = run_rich_prd(&temp, &assess);
+    assert_eq!(fallback, initial);
+}
+
+#[test]
+fn cli_rich_prd_profiles_and_show_follow_only_the_current_managed_revision() {
+    let temp = rich_prd_checkout();
+    let repo = temp.path().join("repo");
+    let home = temp.path().join("home");
+    let run = |args: &[&str]| run_rich_prd(&temp, args);
+    let data = |args: &[&str]| run(&[&["--json", "--prd", "v0-4"][..], args].concat()).0;
+    let (_, draft) = run(&[
+        "prd",
+        "template",
+        "--profile",
+        "rich",
+        "--title",
+        "Demo Service",
+    ]);
+    fs::write(repo.join("draft.md"), &draft).unwrap();
+    let parse = || data(&["prd", "parse", "--file", "draft.md"]);
+    let first = parse();
+    let show = || data(&["prd", "show"]);
+    let shown = show();
+    assert_eq!(shown["revision"], 1);
+    assert_eq!(
+        shown["source_sha256"],
+        anvil_core::sha256_hex(draft.as_bytes())
+    );
+    assert_eq!(
+        shown["rich_context"]["sections"].as_array().unwrap().len(),
+        6
+    );
+    let rich = ["prd", "assess", "--profile", "rich"];
+    let assessment = data(&rich);
+    assert_eq!(assessment["source_sha256"], first["source_sha256"]);
+    assert_eq!(assessment, data(&rich));
+    assert_eq!(assessment["advisory_only"], true);
+    let report = &assessment["report"];
+    assert_eq!(report["profile"], "rich");
+    assert_eq!(report["rich_sections_present"].as_array().unwrap().len(), 6);
+    let findings = report["findings"].as_array().unwrap();
+    let human = run(&rich).1;
+    for code in [
+        "BR-001",
+        "BR-002",
+        "BR-003",
+        "BR-004",
+        "BR-AC-BOUNDARY",
+        "BR-CONSTRAINTS",
+        "BR-RICH-KPI",
+        "BR-RICH-CONSTRAINTS",
+        "BR-RICH-EDGE",
+        "BR-RICH-ROLLOUT",
+    ] {
+        assert!(
+            findings.iter().any(|finding| finding["id"] == code),
+            "{report}"
+        );
+        assert!(human.contains(code), "{human}");
+    }
+    let standard = data(&["prd", "assess"]);
+    assert_eq!(standard, data(&["prd", "assess", "--profile", "standard"]));
+    assert_eq!(standard["report"]["profile"], "standard");
+    let lean = data(&["prd", "assess", "--profile", "lean"]);
+    assert_eq!(lean["report"]["profile"], "lean");
+    for result in [standard, lean] {
+        assert!(!result.to_string().contains("BR-RICH-"));
+    }
+    let (ok, error, _, _) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home.to_str().unwrap())],
+        &["prd", "assess", "--profile", "release", "--json"],
+    );
+    assert!(!ok);
+    assert_eq!(error["error"]["code"], "invalid_input");
+
+    let completed = "# Project: Demo Service
+## Summary
+Save drafts before publishing.
+## Problem Statement
+A lost connection discards unpublished work.
+## Target Users & Journeys
+Editors save a draft before publishing it.
+## Goals
+- Save drafts.
+## Non-Goals
+- Sending notifications.
+## Success Metrics & KPIs
+Save 99% of drafts within one second over a week.
+## Requirements
+- R001: Editors save a draft.
+## Architecture & Technical Constraints
+Restrict access to the author and preserve drafts during migration.
+## Acceptance Criteria
+- The saved draft is visible.
+## Edge Cases & Failure Modes
+When offline, keep the unsaved draft until connectivity returns.
+## Risks
+- Long drafts may take more time to save.
+## Rollout, Observability & Rollback
+Pilot with editors and disable saves if latency grows.
+";
+    fs::write(repo.join("draft.md"), completed).unwrap();
+    assert_eq!(parse()["revision"], 2);
+    assert_eq!(data(&rich)["report"]["findings"], serde_json::json!([]));
+    let current = show();
+    assert_eq!(current["revision"], 2);
+    assert_eq!(
+        current["rich_context"],
+        serde_json::to_value(anvil_core::parse_prd(completed).unwrap().rich_context).unwrap()
+    );
+    assert!(run(&["prd", "show"]).1.contains("Pilot with editors"));
+    assert!(!current["lineage"]["revisions"].to_string().contains("TODO"));
+    let managed = Path::new(current["managed_prd_path"].as_str().unwrap());
+    #[cfg(unix)]
+    {
+        let directory = managed.parent().unwrap();
+        let external = temp.path().join("external");
+        fs::rename(directory, &external).unwrap();
+        std::os::unix::fs::symlink(&external, directory).unwrap();
+        assert!(show()["rich_context"].is_null());
+        fs::remove_file(directory).unwrap();
+        fs::rename(&external, directory).unwrap();
+    }
+    fs::write(managed, draft).unwrap();
+    let stale = show();
+    assert!(stale["rich_context"].is_null());
+    let history = stale["lineage"]["revisions"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().all(|row| row.get("rich_context").is_none()));
+    assert!(!stale.to_string().contains("Pilot with editors"));
+    assert!(!run(&["prd", "show"]).1.contains("Pilot with editors"));
+    fs::remove_file(managed).unwrap();
+    assert!(show()["rich_context"].is_null());
+    let sensitive = "abc".repeat(12);
+    let example = completed.replace(
+        "A lost connection",
+        &format!("api_key={sensitive} A lost connection"),
+    );
+    fs::write(repo.join("draft.md"), example).unwrap();
+    parse();
+    assert!(!show()["rich_context"].to_string().contains(&sensitive));
+    assert!(!run(&["prd", "show"]).1.contains(&sensitive));
+    let (_, minimal) = run(&["prd", "template", "--profile", "lean"]);
+    fs::write(repo.join("draft.md"), minimal).unwrap();
+    parse();
+    assert_eq!(show()["rich_context"], serde_json::json!({"sections": []}));
+}
+
+#[test]
 fn cli_full_surface_prd_parse_plan_score_next_packet_preflight_snapshot_drift_and_proof() {
     let temp = tempfile::tempdir().unwrap();
     let fake_home = temp.path().join("home");

@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 
 use anvil_core::{
     ActiveClaimRef, ApprovalAuthority, ClaimStatus, DependencyEdit, DependencyGraph,
-    GovernorConfig, MAX_PRD_BYTES, OfferCandidate, OfferRequest, ParsedPrd, PrdDecisionError,
-    PrdId, PrdParseError, PrdStatus, ReviewTierThresholds, RiskCeiling, ScoringInput, TaskId,
-    TaskPriority, TaskStatus, TaskType, Timestamp, TransitionError, VerificationContract,
-    apply_prd_decision_resolution, assess_behavioral_readiness, derive_review_tier,
+    GovernorConfig, MAX_PRD_BYTES, MAX_TITLE_BYTES, OfferCandidate, OfferRequest, ParsedPrd,
+    PrdDecisionError, PrdId, PrdParseError, PrdStatus, ReadinessProfile, ReadinessProfileError,
+    ReviewTierThresholds, RiskCeiling, ScoringInput, TaskId, TaskPriority, TaskStatus, TaskType,
+    Timestamp, TransitionError, VerificationContract, apply_prd_decision_resolution,
+    assess_behavioral_readiness_with_profile, contains_secret_literal, derive_review_tier,
     diagnose_next_offer, extract_prd_decisions_from_parsed, parse_prd, redact_text, score_task,
     sha256_hex, within_risk_ceiling,
 };
@@ -18,19 +19,81 @@ use anvil_store::{
     CreateTaskInput, ParsedPrdSyncMetadata, PrdSyncOutcome, Store, StoreError, TaskView,
     TransitionTaskInput,
 };
+use clap::builder::{PossibleValue, StringValueParser, TypedValueParser};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
 use crate::workspace::{
     CliError, GlobalOpts, ResolvedWorkspace, is_default_prd, normalize_prd_input, prd_slug,
     read_bounded_utf8_with_limit, resolve_actor, resolve_target_prd, resolve_task_id,
-    write_symlink_safe_file,
+    validate_symlink_safe_out_dir, write_symlink_safe_file,
 };
+
+/// Keep invalid profiles in the CLI's typed error envelope, including under --json.
+/// Both help and describe still discover the choices from the live clap parser.
+#[derive(Clone)]
+struct ProfileParser;
+
+impl TypedValueParser for ProfileParser {
+    type Value = Result<ReadinessProfile, ReadinessProfileError>;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        StringValueParser::new()
+            .parse_ref(cmd, arg, value)
+            .map(|value| value.parse())
+    }
+
+    fn possible_values(&self) -> Option<Box<dyn Iterator<Item = PossibleValue> + '_>> {
+        Some(Box::new(
+            ["lean", "standard", "rich"]
+                .into_iter()
+                .map(PossibleValue::new),
+        ))
+    }
+}
 
 #[derive(Debug, Args)]
 pub struct PrdArgs {
     #[command(subcommand)]
-    pub action: PrdCommand,
+    pub action: PrdAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PrdAction {
+    /// Generate a Markdown PRD draft offline, without a workspace.
+    Template {
+        /// Amount of guidance to include in the draft.
+        #[arg(long, default_value = "standard", value_parser = ProfileParser)]
+        profile: Result<ReadinessProfile, ReadinessProfileError>,
+        /// Plain-text project title.
+        #[arg(long, default_value = "TODO: Project name")]
+        title: String,
+        /// Save Markdown to a file instead of printing it.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Replace an existing regular file. Symlinks are always refused.
+        #[arg(long, requires = "output")]
+        force: bool,
+    },
+    /// Run deterministic offline advisory behavioural readiness checks on a PRD file.
+    Assess {
+        /// PRD ID (used to resolve managed PRD path when --file is omitted).
+        #[arg(long)]
+        id: Option<String>,
+        /// Optional explicit PRD Markdown file path.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Advisory checks to run, independent of the PRD ID.
+        #[arg(long, default_value = "standard", value_parser = ProfileParser)]
+        profile: Result<ReadinessProfile, ReadinessProfileError>,
+    },
+    #[command(flatten)]
+    Managed(PrdCommand),
 }
 
 #[derive(Debug, Subcommand)]
@@ -53,15 +116,6 @@ pub enum PrdCommand {
         #[arg(long)]
         id: Option<String>,
         /// Path to Markdown PRD source file (defaults to managed PRD path or `<repo_root>/prd.md`).
-        #[arg(long)]
-        file: Option<PathBuf>,
-    },
-    /// Run deterministic offline advisory behavioural readiness checks on a PRD file.
-    Assess {
-        /// PRD ID (used to resolve managed PRD path when `--file` is omitted).
-        #[arg(long)]
-        id: Option<String>,
-        /// Optional explicit PRD Markdown file path.
         #[arg(long)]
         file: Option<PathBuf>,
     },
@@ -265,7 +319,7 @@ fn map_decision_error(err: PrdDecisionError) -> CliError {
     }
 }
 
-fn validate_symlink_safe_write_target(path: &Path) -> Result<(), CliError> {
+fn validate_symlink_safe_write_target(path: &Path, allow_replace: bool) -> Result<(), CliError> {
     let parent = path.parent().ok_or_else(|| {
         CliError::InvalidInput(format!("invalid PRD output path: {}", path.display()))
     })?;
@@ -276,18 +330,22 @@ fn validate_symlink_safe_write_target(path: &Path) -> Result<(), CliError> {
             parent.display()
         )));
     }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.is_file())
-    {
-        return Err(CliError::InvalidInput(format!(
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => Err(CliError::InvalidInput(format!(
             "refusing to overwrite symlink or non-regular file at {}",
             path.display()
-        )));
+        ))),
+        Ok(_) if !allow_replace => Err(CliError::InvalidInput(format!(
+            "{} already exists. Use --force to replace it.",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
     }
-    Ok(())
 }
 
-fn resolve_decision_prd_source_file(
+fn resolve_scoped_prd_source_file(
     ws: &ResolvedWorkspace,
     prd_id: &PrdId,
     explicit: Option<&Path>,
@@ -335,14 +393,201 @@ pub(crate) fn read_and_parse_prd_file(path: &Path) -> Result<(String, ParsedPrd)
     Ok((raw, parsed))
 }
 
+const ESSENTIALS: &str = "
+## Summary
+
+TODO: Who needs this change and why?
+
+## Goals
+
+- TODO: What observable outcome would demonstrate success?
+
+## Requirements
+
+- R001: TODO: Which behavior must the product support?
+";
+
+// Standalone non-goal paragraphs become mandatory packet controls. Keep the prompt in a comment.
+const STANDARD_SECTIONS: &str = "
+## Non-Goals
+
+<!-- TODO: List exclusions as bullets. -->
+
+## Acceptance Criteria
+
+- TODO: What result should be observable under each condition?
+
+## Risks
+
+TODO: List risks and mitigations as bullets.
+";
+
+const RICH_SECTIONS: &str = "
+## Problem Statement
+
+TODO: What is going wrong today and why act now?
+
+## Target Users & Journeys
+
+TODO: Who encounters the problem, and what steps do they take?
+
+## Success Metrics & KPIs
+
+TODO: Which metric, target value and measurement window will show success?
+
+## Architecture & Technical Constraints
+
+TODO: Which design constraints, security controls and migration rules apply?
+
+## Edge Cases & Failure Modes
+
+TODO: What can go wrong and how should the product respond?
+
+## Rollout, Observability & Rollback
+
+TODO: How will rollout proceed, what will you monitor and when will you trigger rollback?
+";
+
+pub(super) fn handle_template(
+    profile: ReadinessProfile,
+    title: &str,
+    output: Option<&Path>,
+    force: bool,
+) -> Result<(String, Value), CliError> {
+    if title.trim().is_empty()
+        || title.len() > MAX_TITLE_BYTES
+        || title.chars().any(char::is_control)
+        || title.contains(['<', '>', '[', ']'])
+        || contains_secret_literal(title)
+    {
+        return Err(CliError::InvalidInput(format!(
+            "expected a plain-text project title of 1 to {MAX_TITLE_BYTES} bytes without links, controls or credentials"
+        )));
+    }
+    let mut markdown = format!("# Project: {title}\n{ESSENTIALS}");
+    if profile != ReadinessProfile::Lean {
+        markdown.push_str(STANDARD_SECTIONS);
+    }
+    if profile == ReadinessProfile::Rich {
+        markdown.push_str(RICH_SECTIONS);
+    }
+    let parsed = parse_prd(&markdown).map_err(prd_parse_error_to_cli)?;
+    if parsed.title != title {
+        return Err(CliError::InvalidInput(
+            "title must round-trip as a single Markdown heading".to_owned(),
+        ));
+    }
+    let text = if let Some(path) = output {
+        write_template(path, &markdown, force)?;
+        format!("Wrote {profile} PRD template to {}", path.display())
+    } else {
+        // The normal CLI renderer supplies the final newline.
+        markdown.trim_end_matches('\n').to_owned()
+    };
+    Ok((
+        text,
+        json!({
+            "profile": profile, "title": title, "markdown": markdown,
+            "output": output.map(|path| path.display().to_string()),
+        }),
+    ))
+}
+
+fn write_template(path: &Path, markdown: &str, force: bool) -> Result<(), CliError> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = std::path::absolute(path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| CliError::InvalidInput("expected an output file".to_owned()))?;
+    validate_symlink_safe_out_dir(parent, parent)?;
+    validate_symlink_safe_write_target(&path, force)?;
+    if force {
+        return write_symlink_safe_file(&path, markdown);
+    }
+
+    // Publish only a complete file. A hard link in the same directory cannot replace
+    // a competing writer's destination, even if it appeared after validation.
+    let staged = parent.join(format!(".anvil-prd-{}.tmp", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut file = options.open(&staged)?;
+    let result = (|| {
+        file.write_all(markdown.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::hard_link(&staged, &path)
+    })();
+    let cleanup = fs::remove_file(staged);
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+pub(super) fn handle_assess(
+    id: Option<String>,
+    file: Option<PathBuf>,
+    profile: ReadinessProfile,
+    global: &GlobalOpts,
+    ws: &ResolvedWorkspace,
+) -> Result<(String, Value), CliError> {
+    let store = Store::open(&ws.state_dir)?;
+    let requested = id.as_deref().or(global.prd.as_deref());
+    let mut prd_id = match requested {
+        Some(raw) => normalize_prd_input(raw)?,
+        None => match resolve_target_prd(&store, None) {
+            Ok(existing) => existing,
+            Err(CliError::NotFound(_) | CliError::AmbiguousPrd { .. }) => {
+                PrdId::new("PRD-default")?
+            }
+            Err(err) => return Err(err),
+        },
+    };
+    let source_path = match resolve_scoped_prd_source_file(ws, &prd_id, file.as_deref()) {
+        // A checkout draft can still be assessed when the only registered PRD
+        // has lost its source. Never label the draft as that named PRD.
+        Err(CliError::NotFound(_)) if requested.is_none() && !is_default_prd(&prd_id) => {
+            prd_id = PrdId::new("PRD-default")?;
+            resolve_scoped_prd_source_file(ws, &prd_id, None)?
+        }
+        result => result?,
+    };
+    let (_, parsed) = read_and_parse_prd_file(&source_path)?;
+    let report = assess_behavioral_readiness_with_profile(&parsed, profile);
+    let mut lines = vec![format!(
+        "PRD readiness assessment for {prd_id}: {} finding(s) (advisory, {profile})",
+        report.findings.len()
+    )];
+    for finding in &report.findings {
+        lines.push(format!(
+            "  [{}] {}: {} {}",
+            finding.id, finding.location, finding.message, finding.challenge_question
+        ));
+    }
+    Ok((
+        lines.join("\n"),
+        json!({
+            "prd_id": prd_id,
+            "source_sha256": parsed.source_sha256,
+            "source_path": source_path.display().to_string(),
+            "advisory_only": true,
+            "report": report,
+        }),
+    ))
+}
+
 pub fn handle_prd(
-    args: PrdArgs,
+    action: PrdCommand,
     global: &GlobalOpts,
     ws: &ResolvedWorkspace,
     now: Timestamp,
 ) -> Result<(String, Value), CliError> {
     let store = Store::open(&ws.state_dir)?;
-    match args.action {
+    match action {
         PrdCommand::Create {
             id,
             title,
@@ -435,32 +680,6 @@ pub fn handle_prd(
                 }),
             ))
         }
-        PrdCommand::Assess { id, file } => {
-            let prd_id = match id.as_deref().or(global.prd.as_deref()) {
-                Some(raw) => normalize_prd_input(raw)?,
-                None => match resolve_target_prd(&store, None) {
-                    Ok(existing) => existing,
-                    Err(_) => PrdId::new("PRD-default")?,
-                },
-            };
-            let source_path = resolve_prd_source_file(ws, &prd_id, file.as_deref())?;
-            let (_, parsed) = read_and_parse_prd_file(&source_path)?;
-            let report = assess_behavioral_readiness(&parsed);
-            let text = format!(
-                "PRD readiness assessment for {}: {} finding(s) (advisory)",
-                prd_id,
-                report.findings.len()
-            );
-            Ok((
-                text,
-                json!({
-                    "prd_id": prd_id,
-                    "source_path": source_path.display().to_string(),
-                    "advisory_only": true,
-                    "report": report,
-                }),
-            ))
-        }
         PrdCommand::FindDecisions { id, file } => {
             let prd_id = match id.as_deref().or(global.prd.as_deref()) {
                 Some(raw) => normalize_prd_input(raw)?,
@@ -470,7 +689,7 @@ pub fn handle_prd(
                     Err(other) => return Err(other),
                 },
             };
-            let source_path = resolve_decision_prd_source_file(ws, &prd_id, file.as_deref())?;
+            let source_path = resolve_scoped_prd_source_file(ws, &prd_id, file.as_deref())?;
             let (raw_text, parsed) = read_and_parse_prd_file(&source_path)?;
             let report = extract_prd_decisions_from_parsed(prd_id.as_str(), &raw_text, &parsed);
             let count = report.decisions.len();
@@ -536,7 +755,7 @@ pub fn handle_prd(
                 )));
             }
             let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
-            let source_path = resolve_decision_prd_source_file(ws, &prd_id, file.as_deref())?;
+            let source_path = resolve_scoped_prd_source_file(ws, &prd_id, file.as_deref())?;
             let raw_text = read_bounded_utf8_with_limit(&source_path, MAX_PRD_BYTES)?;
             let resolved = apply_prd_decision_resolution(
                 prd_id.as_str(),
@@ -554,7 +773,7 @@ pub fn handle_prd(
                         == fs::canonicalize(&expected_managed_path).ok());
             if !same_as_expected_managed {
                 // Fail closed on symlinked parent/target BEFORE mutating SQLite or events.jsonl.
-                validate_symlink_safe_write_target(&source_path)?;
+                validate_symlink_safe_write_target(&source_path, true)?;
             }
             let metadata = ParsedPrdSyncMetadata::from_parsed_prd(&updated_parsed);
             let outcome = store.sync_prd_bytes(
@@ -623,10 +842,41 @@ pub fn handle_prd(
         }
         PrdCommand::Show { id } => {
             let prd_id = resolve_target_prd(&store, id.as_deref().or(global.prd.as_deref()))?;
-            let lineage = store.get_prd_lineage(&prd_id)?;
+            let mut lineage = store.get_prd_lineage(&prd_id)?;
             let managed_path = ws.managed_prd_path(&prd_id);
             let approval_current = lineage.is_approval_current();
-            let text = format!(
+            let context = if fs::symlink_metadata(&ws.managed_prds_dir)
+                .is_ok_and(|meta| meta.is_dir())
+                && fs::symlink_metadata(&managed_path).is_ok_and(|meta| meta.is_file())
+            {
+                read_bounded_utf8_with_limit(&managed_path, MAX_PRD_BYTES)
+                    .ok()
+                    .and_then(|source| lineage.current_rich_context(&sha256_hex(source.as_bytes())))
+                    .filter(|context| {
+                        // A Markdown entity may hide a sensitive key from the raw
+                        // text scrubber. Its definition can be in a different block.
+                        context
+                            .sections
+                            .iter()
+                            .flat_map(|section| &section.blocks)
+                            .all(|block| {
+                                !contains_secret_literal(&block.markdown)
+                                    && !block
+                                        .asset_references
+                                        .iter()
+                                        .any(|target| contains_secret_literal(target))
+                            })
+                    })
+                    .cloned()
+            } else {
+                None
+            };
+            // The revision history retains its original metadata. Expose rich content only
+            // once, from the verified current revision, even if an older file reappears.
+            for row in &mut lineage.revisions {
+                row.rich_context = Default::default();
+            }
+            let mut text = format!(
                 "{} [{}] rev {} ({}) | managed={}",
                 lineage.prd_id,
                 lineage.status,
@@ -634,10 +884,23 @@ pub fn handle_prd(
                 lineage.title,
                 managed_path.display()
             );
+            if let Some(context) = &context {
+                for section in &context.sections {
+                    text.push_str(&format!("\n\n## {}\n", section.heading));
+                    for block in &section.blocks {
+                        text.push_str(&block.markdown);
+                    }
+                }
+            } else if !lineage.revisions.is_empty() {
+                text.push_str("\nRich context unavailable: managed source is missing, unreadable, out of date or requires redaction.");
+            }
             Ok((
                 text,
                 json!({
                     "prd_id": lineage.prd_id,
+                    "revision": lineage.current.revision,
+                    "source_sha256": lineage.current.source_sha256,
+                    "rich_context": context,
                     "managed_prd_path": managed_path.display().to_string(),
                     "is_approval_current": approval_current,
                     "lineage": lineage,
