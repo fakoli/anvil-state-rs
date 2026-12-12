@@ -55,6 +55,17 @@ Installed plugins have their own release process.
    examples. Resolve conflicting answers with the owner. Assess again,
    review the remaining advisories and get explicit approval before execution.
 
+### Plan for parallel work and verification
+
+Describe which tasks genuinely depend on one another and which files they
+share. Give each task an observable result. If two tasks interact, include a
+check for their combined behavior. For example, a save and a review can each
+pass alone while a simultaneous edit invalidates the reviewer's decision.
+
+Keep known failures visible during execution. A list of limitations cannot
+replace a required check. The [architecture guide](architecture.md) describes
+how independent work can continue while an affected task needs attention.
+
 ### Optional level-two headings
 
 Use `##` and one spelling per row. A canonical heading and its alias in the
