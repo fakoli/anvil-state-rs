@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
 use crate::projection;
-use crate::schema::{SCHEMA_VERSION, inspect_readonly_schema_version};
+use crate::schema::SCHEMA_VERSION;
 use crate::snapshot::{
     EvidenceAttemptView, PrdRequirementStatus, PrdRequirementView, PrdRevisionView, PrdView,
     TaskView,
@@ -266,8 +266,12 @@ fn validate_path_syntax(path: &Path, label: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn validate_directory_target_no_symlinks(path: &Path, label: &str) -> Result<(), StoreError> {
-    match fs::symlink_metadata(path) {
+fn validate_directory_target_no_symlinks(
+    path: &Path,
+    label: &str,
+    reject_canonical_legacy: bool,
+) -> Result<(), StoreError> {
+    let (path_existed, nearest_existing) = match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(invalid_path_input(format!(
@@ -275,9 +279,11 @@ fn validate_directory_target_no_symlinks(path: &Path, label: &str) -> Result<(),
                     path.display()
                 )));
             }
+            (true, Some(path.to_path_buf()))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let mut cursor = path.parent();
+            let mut found = None;
             while let Some(ancestor) = cursor {
                 match fs::symlink_metadata(ancestor) {
                     Ok(meta) => {
@@ -287,6 +293,7 @@ fn validate_directory_target_no_symlinks(path: &Path, label: &str) -> Result<(),
                                 ancestor.display()
                             )));
                         }
+                        found = Some(ancestor.to_path_buf());
                         break;
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -295,8 +302,42 @@ fn validate_directory_target_no_symlinks(path: &Path, label: &str) -> Result<(),
                     Err(err) => return Err(StoreError::Io(err)),
                 }
             }
+            (false, found)
         }
         Err(err) => return Err(StoreError::Io(err)),
+    };
+
+    if let Some(existing) = nearest_existing {
+        // Walk ancestors of the nearest existing directory to reject symlinked parents
+        // (skipping direct children of `/` such as macOS `/tmp` -> `/private/tmp` and `/var`).
+        let mut parent_cursor = existing.parent();
+        while let Some(ancestor) = parent_cursor {
+            let is_top_level_os_dir = ancestor.parent().is_some_and(is_filesystem_root);
+            if !is_filesystem_root(ancestor) && !is_top_level_os_dir {
+                let meta = fs::symlink_metadata(ancestor)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(invalid_path_input(format!(
+                        "refusing symlink or non-directory ancestor for {label}: {}",
+                        ancestor.display()
+                    )));
+                }
+            }
+            parent_cursor = ancestor.parent();
+        }
+
+        let canonical = fs::canonicalize(&existing)?;
+        if reject_canonical_legacy && path_has_legacy_dot_anvil_component(&canonical) {
+            return Err(invalid_path_input(format!(
+                "refusing canonical legacy `.anvil` destination as {label}: {}; use `.anvil-rs` or `anvil-rs import`",
+                path.display()
+            )));
+        }
+        if path_existed && is_filesystem_root(&canonical) {
+            return Err(invalid_path_input(format!(
+                "refusing filesystem root as {label}: {}",
+                path.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -305,7 +346,9 @@ fn is_filesystem_root(path: &Path) -> bool {
     path.parent().is_none()
 }
 
-fn inspect_sqlite_header(path: &Path) -> Result<bool, StoreError> {
+/// Read SQLite's 100-byte file header directly on an `O_NOFOLLOW` descriptor and return
+/// `Some(user_version)` for valid SQLite 3 files without opening SQLite or creating `-shm`/`-wal` sidecars.
+fn read_sqlite_user_version_readonly(path: &Path) -> Result<Option<u32>, StoreError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -317,9 +360,20 @@ fn inspect_sqlite_header(path: &Path) -> Result<bool, StoreError> {
             path.display()
         )));
     }
-    let mut header = [0u8; 16];
-    let n = file.read(&mut header)?;
-    Ok(n == 16 && &header == b"SQLite format 3\0")
+    let mut header = [0u8; 100];
+    let mut read_total = 0usize;
+    while read_total < header.len() {
+        let n = file.read(&mut header[read_total..])?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    if read_total < 100 || &header[0..16] != b"SQLite format 3\0" {
+        return Ok(None);
+    }
+    let version = u32::from_be_bytes([header[60], header[61], header[62], header[63]]);
+    Ok(Some(version))
 }
 
 fn validate_existing_state_entries_not_legacy(state_dir: &Path) -> Result<(), StoreError> {
@@ -374,18 +428,28 @@ fn validate_existing_state_entries_not_legacy(state_dir: &Path) -> Result<(), St
     let events_exists = fs::symlink_metadata(&events_path).is_ok();
 
     if fs::symlink_metadata(&db_path).is_ok() {
-        if inspect_sqlite_header(&db_path)? {
-            let version = inspect_readonly_schema_version(&db_path)?;
-            if version != SCHEMA_VERSION {
+        match read_sqlite_user_version_readonly(&db_path)? {
+            Some(version) if version == SCHEMA_VERSION => {}
+            Some(version) => {
                 return Err(invalid_path_input(format!(
                     "refusing legacy or incompatible state database at {} (SQLite user_version={version}, expected Rust v{SCHEMA_VERSION}); use `anvil-rs import` instead",
                     state_dir.display()
                 )));
             }
-        } else if !events_exists {
+            None => {
+                return Err(invalid_path_input(format!(
+                    "refusing corrupt or non-SQLite state database at {}",
+                    db_path.display()
+                )));
+            }
+        }
+    }
+
+    for legacy_db in ["anvil.db", "tasks.db"] {
+        if fs::symlink_metadata(state_dir.join(legacy_db)).is_ok() {
             return Err(invalid_path_input(format!(
-                "refusing incompatible non-Rust state database at {}",
-                db_path.display()
+                "refusing legacy database ({legacy_db}) in direct state directory {}; use `anvil-rs import` instead",
+                state_dir.display()
             )));
         }
     }
@@ -396,28 +460,54 @@ fn validate_existing_state_entries_not_legacy(state_dir: &Path) -> Result<(), St
         #[cfg(unix)]
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let file = opts.open(&events_path)?;
-        let mut buf = Vec::new();
-        file.take((MAX_DIRECT_STATE_PROBE_LINE_BYTES as u64).saturating_add(1))
-            .read_to_end(&mut buf)?;
-        if let Ok(text) = std::str::from_utf8(&buf)
-            && let Some(first_non_empty) = text.lines().map(str::trim).find(|l| !l.is_empty())
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(first_non_empty)
-            && val.is_object()
-            && serde_json::from_str::<Event>(first_non_empty).is_err()
-        {
+        if !file.metadata()?.is_file() {
             return Err(invalid_path_input(format!(
-                "refusing legacy or non-Rust event log at {}; use `anvil-rs import` instead",
+                "refusing non-regular event log file: {}",
                 events_path.display()
             )));
         }
-    } else {
-        for legacy_db in ["anvil.db", "tasks.db"] {
-            if fs::symlink_metadata(state_dir.join(legacy_db)).is_ok() {
-                return Err(invalid_path_input(format!(
-                    "refusing legacy database ({legacy_db}) in direct state directory {}; use `anvil-rs import` instead",
-                    state_dir.display()
-                )));
-            }
+        let mut buf = Vec::new();
+        file.take((MAX_DIRECT_STATE_PROBE_LINE_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut buf)?;
+        let hit_cap_without_newline =
+            buf.len() > MAX_DIRECT_STATE_PROBE_LINE_BYTES && !buf.contains(&b'\n');
+        if hit_cap_without_newline {
+            return Err(invalid_path_input(format!(
+                "refusing oversized first line in event log at {}; use `anvil-rs import` instead",
+                events_path.display()
+            )));
+        }
+        let first_line_bytes = buf
+            .split(|&b| b == b'\n')
+            .map(|line| {
+                let start = line
+                    .iter()
+                    .position(|b| !matches!(b, b' ' | b'\t' | b'\r'))
+                    .unwrap_or(line.len());
+                let end = line
+                    .iter()
+                    .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r'))
+                    .map_or(start, |idx| idx + 1);
+                &line[start..end]
+            })
+            .find(|line| !line.is_empty());
+        let Some(raw_line) = first_line_bytes else {
+            return Err(invalid_path_input(format!(
+                "refusing empty event log at {}",
+                events_path.display()
+            )));
+        };
+        let first_non_empty = std::str::from_utf8(raw_line).map_err(|_| {
+            invalid_path_input(format!(
+                "refusing non-UTF-8 event log at {}",
+                events_path.display()
+            ))
+        })?;
+        if serde_json::from_str::<Event>(first_non_empty).is_err() {
+            return Err(invalid_path_input(format!(
+                "refusing legacy or invalid Rust event log at {}; use `anvil-rs import` instead",
+                events_path.display()
+            )));
         }
     }
 
@@ -452,7 +542,7 @@ pub fn resolve_rust_home_dir(
                 explicit.display()
             )));
         }
-        validate_directory_target_no_symlinks(explicit, ANVIL_RS_HOME_ENV)?;
+        validate_directory_target_no_symlinks(explicit, ANVIL_RS_HOME_ENV, true)?;
         validate_existing_state_entries_not_legacy(explicit)?;
         return Ok(explicit.to_path_buf());
     }
@@ -466,8 +556,20 @@ pub fn resolve_rust_home_dir(
             ))
         })?;
     validate_path_syntax(home, "HOME")?;
+    if !home.is_absolute() {
+        return Err(invalid_path_input(format!(
+            "HOME must be an absolute directory path: {}",
+            home.display()
+        )));
+    }
+    if path_has_legacy_dot_anvil_component(home) {
+        return Err(invalid_path_input(format!(
+            "refusing legacy `.anvil` path as HOME: {}",
+            home.display()
+        )));
+    }
     let rust_home = home.join(ANVIL_STATE_DIRNAME);
-    validate_directory_target_no_symlinks(&rust_home, "Rust home directory")?;
+    validate_directory_target_no_symlinks(&rust_home, "Rust home directory", true)?;
     Ok(rust_home)
 }
 
@@ -508,7 +610,7 @@ pub fn validate_direct_rust_state_dir(state_dir: impl AsRef<Path>) -> Result<Pat
             path.display()
         )));
     }
-    validate_directory_target_no_symlinks(path, "state_dir")?;
+    validate_directory_target_no_symlinks(path, "state_dir", true)?;
     validate_existing_state_entries_not_legacy(path)?;
     Ok(path.to_path_buf())
 }
@@ -536,14 +638,15 @@ pub fn resolve_workspace_paths_in_rust_home(
                     rh.display()
                 )));
             }
-            validate_directory_target_no_symlinks(rh, "rust_home")?;
+            validate_directory_target_no_symlinks(rh, "rust_home", true)?;
             let ws_dir = rh.join("workspaces").join(&workspace_key);
             let st_dir = ws_dir.join(ANVIL_STATE_DIRNAME);
+            validate_directory_target_no_symlinks(&st_dir, "home state directory", true)?;
             (ws_dir, st_dir)
         }
         StateLayout::Local => {
             let st_dir = canonical_repo_root.join(ANVIL_STATE_DIRNAME);
-            validate_directory_target_no_symlinks(&st_dir, "local state directory")?;
+            validate_directory_target_no_symlinks(&st_dir, "local state directory", false)?;
             (canonical_repo_root.clone(), st_dir)
         }
     };

@@ -1576,25 +1576,93 @@ mod backup {
             .is_err()
         );
 
-        // Reject copied/renamed Python SQLite DB (`user_version = 28`) even when not named `.anvil`.
+        // Reject copied/renamed Python SQLite DB (`user_version = 28`, WAL mode) even when not named `.anvil`,
+        // and guarantee ZERO `-shm`/`-wal` sidecar files are created during the read-only probe!
         let renamed_legacy_db = root.path().join("renamed-py-db-state");
         fs::create_dir_all(&renamed_legacy_db).unwrap();
         {
             let conn = rusqlite::Connection::open(renamed_legacy_db.join("state.db")).unwrap();
-            conn.execute_batch("PRAGMA user_version = 28; CREATE TABLE meta (k TEXT);")
-                .unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL; PRAGMA user_version = 28; CREATE TABLE meta (k TEXT);",
+            )
+            .unwrap();
         }
+        let _ = fs::remove_file(renamed_legacy_db.join("state.db-shm"));
+        let _ = fs::remove_file(renamed_legacy_db.join("state.db-wal"));
         assert!(validate_direct_rust_state_dir(&renamed_legacy_db).is_err());
+        assert!(
+            !renamed_legacy_db.join("state.db-shm").exists()
+                && !renamed_legacy_db.join("state.db-wal").exists(),
+            "read-only direct-state probe must never create -shm/-wal sidecars on legacy WAL DB"
+        );
 
-        // Reject copied/renamed legacy Python `events.jsonl` lacking Rust v2 Event schema.
+        // Reject corrupt `state.db` even when coexisting with valid Rust `events.jsonl`.
+        let corrupt_db_dir = root.path().join("corrupt-db-with-events");
+        let _seed_corrupt = Store::init(
+            &corrupt_db_dir,
+            ProjectId::new("corrupt-db").unwrap(),
+            "Corrupt DB",
+            actor("rust-builder"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        fs::write(corrupt_db_dir.join("state.db"), b"not-a-sqlite-file").unwrap();
+        assert!(validate_direct_rust_state_dir(&corrupt_db_dir).is_err());
+
+        // Reject malformed/non-UTF-8/non-object/empty/oversized-first-line `events.jsonl` fail-closed.
+        for (name, content) in [
+            ("non-utf8-events", vec![0xffu8, 0xfe, b'\n']),
+            ("malformed-json-events", b"{not json\n".to_vec()),
+            ("non-object-json-events", b"[1, 2, 3]\n".to_vec()),
+            ("empty-events", Vec::new()),
+            ("oversized-first-line", vec![b'x'; 70_000]),
+        ] {
+            let bad_ev_dir = root.path().join(name);
+            fs::create_dir_all(&bad_ev_dir).unwrap();
+            fs::write(bad_ev_dir.join("events.jsonl"), content).unwrap();
+            assert!(
+                validate_direct_rust_state_dir(&bad_ev_dir).is_err(),
+                "expected direct-state validation failure for {name}"
+            );
+        }
+
+        // Reject relative or `.anvil` `$HOME` fallback in `resolve_rust_home_dir`.
+        assert!(resolve_rust_home_dir(None, Some(Path::new("relative/home"))).is_err());
+        assert!(resolve_rust_home_dir(None, Some(&legacy_home_dir)).is_err());
+
+        // Reject copied/renamed legacy Python `events.jsonl` lacking Rust v2 Event schema,
+        // including >64 KiB files where byte 65,537 splits a multi-byte UTF-8 character later in the file!
         let renamed_legacy_events = root.path().join("renamed-py-events-state");
         fs::create_dir_all(&renamed_legacy_events).unwrap();
+        let mut oversized_legacy_events = String::from(
+            "{\"event_id\":\"E000001\",\"event_type\":\"project_initialized\",\"payload\":{}}\n",
+        );
+        while oversized_legacy_events.len() < 65_535 {
+            oversized_legacy_events.push('a');
+        }
+        // Append a 4-byte emoji right across the 64 KiB + 1 read boundary.
+        oversized_legacy_events.push_str("\u{1F980}\u{1F980}\n");
         fs::write(
             renamed_legacy_events.join("events.jsonl"),
-            "{\"event_id\":\"E000001\",\"event_type\":\"project_initialized\",\"payload\":{}}\n",
+            &oversized_legacy_events,
         )
         .unwrap();
         assert!(validate_direct_rust_state_dir(&renamed_legacy_events).is_err());
+
+        // Reject legacy `anvil.db` / `tasks.db` even when coexisting with a valid Rust `events.jsonl`.
+        let coexisting_legacy_db = root.path().join("coexisting-anvil-db");
+        let _seed_store = Store::init(
+            &coexisting_legacy_db,
+            ProjectId::new("coexist-check").unwrap(),
+            "Coexist Check",
+            actor("rust-builder"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        fs::write(coexisting_legacy_db.join("anvil.db"), b"legacy-db").unwrap();
+        assert!(validate_direct_rust_state_dir(&coexisting_legacy_db).is_err());
 
         // Reject `.git` repo root, filesystem root, regular file, `..`, and control characters.
         assert!(validate_direct_rust_state_dir(&repo).is_err());
@@ -1603,7 +1671,7 @@ mod backup {
         assert!(validate_direct_rust_state_dir(root.path().join("a/../b")).is_err());
         assert!(validate_direct_rust_state_dir(Path::new("/tmp/bad\0state")).is_err());
 
-        // Reject symlinks (target, ancestor, and inner state entries) on Unix.
+        // Reject symlinks (target, ancestor, canonical `.anvil` alias, and inner state entries) on Unix.
         #[cfg(unix)]
         {
             let real_dir = root.path().join("real-target");
@@ -1617,10 +1685,45 @@ mod backup {
                 resolve_rust_home_dir(Some(&sym_dir.join("nested")), Some(&user_home)).is_err()
             );
 
+            // Symlinked ancestor pointing to legacy `.anvil/` with an EXISTING child dir `sub/`
+            // must STILL fail closed for both `--state-dir` and `ANVIL_RS_HOME`!
+            let legacy_sub = legacy_repo_dir.join("sub");
+            fs::create_dir_all(&legacy_sub).unwrap();
+            let alias_to_legacy = root.path().join("alias-to-legacy");
+            std::os::unix::fs::symlink(&legacy_repo_dir, &alias_to_legacy).unwrap();
+            assert!(validate_direct_rust_state_dir(alias_to_legacy.join("sub")).is_err());
+            assert!(
+                validate_direct_rust_state_dir(alias_to_legacy.join("sub").join("new-child"))
+                    .is_err()
+            );
+            assert!(
+                resolve_rust_home_dir(Some(&alias_to_legacy.join("sub")), Some(&user_home))
+                    .is_err()
+            );
+
             let sym_entry_dir = root.path().join("sym-entry-state");
             fs::create_dir_all(&sym_entry_dir).unwrap();
             std::os::unix::fs::symlink(&file_target, sym_entry_dir.join("events.jsonl")).unwrap();
             assert!(validate_direct_rust_state_dir(&sym_entry_dir).is_err());
+
+            // Symlinked `<rust_home>/workspaces` or `<rust_home>/workspaces/<key>/.anvil-rs`
+            // must fail closed in `resolve_workspace_paths_in_rust_home` (`StateLayout::Home`).
+            let sym_ws_rh = root.path().join("sym-workspaces-rh");
+            fs::create_dir_all(&sym_ws_rh).unwrap();
+            std::os::unix::fs::symlink(&legacy_repo_dir, sym_ws_rh.join("workspaces")).unwrap();
+            assert!(
+                resolve_workspace_paths_in_rust_home(&repo, &sym_ws_rh, StateLayout::Home).is_err()
+            );
+
+            let sym_st_rh = root.path().join("sym-state-rh");
+            let expected_key = ws_custom.workspace_key.clone();
+            let ws_parent = sym_st_rh.join("workspaces").join(&expected_key);
+            fs::create_dir_all(&ws_parent).unwrap();
+            std::os::unix::fs::symlink(&legacy_repo_dir, ws_parent.join(ANVIL_STATE_DIRNAME))
+                .unwrap();
+            assert!(
+                resolve_workspace_paths_in_rust_home(&repo, &sym_st_rh, StateLayout::Home).is_err()
+            );
         }
 
         // Verify legacy files remained 100% untouched.
