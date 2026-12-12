@@ -125,19 +125,24 @@ Mount an existing legacy Anvil home read-only at `/host-anvil:ro` only as an exp
 ```bash
 # 1. Inventory and preview (creates zero files, never mutates /host-anvil)
 docker compose -f deploy/compose.yml exec anvil-web \
-  anvil-rs import --source /host-anvil
+  anvil-rs import --source /host-anvil --map-path /srv/host-repos=/workspaces
 
-# 2. Stage and validate conversion into isolated Rust state
+# 2. Optional: convert configuration/catalog files only (config.yaml, web-settings.yaml, serve-catalog.json)
 docker compose -f deploy/compose.yml exec anvil-web \
-  anvil-rs import --source /host-anvil --stage
+  anvil-rs import --source /host-anvil --map-path /srv/host-repos=/workspaces --config-only --apply
 
-# 3. Explicitly apply into /var/lib/anvil (original /host-anvil remains untouched)
+# 3. Stage and validate conversion into isolated Rust state without modifying final targets
 docker compose -f deploy/compose.yml exec anvil-web \
-  anvil-rs import --source /host-anvil --apply
+  anvil-rs import --source /host-anvil --map-path /srv/host-repos=/workspaces --stage
+
+# 4. Explicitly apply into /var/lib/anvil (original /host-anvil remains untouched)
+docker compose -f deploy/compose.yml exec anvil-web \
+  anvil-rs import --source /host-anvil --map-path /srv/host-repos=/workspaces --apply
 ```
 
-- Re-running an identical import against an unchanged destination is a no-op (`unchanged`). Overwriting a modified destination requires explicit `--replace --expected-revision <rev>` with recoverable backup verification.
-- When opening a repository under `/workspaces` whose host path differs from `/workspaces/<repo>`, pass an explicit host-to-container mapping so registration resolves its existing Rust workspace identity (linked worktrees reuse the existing canonical Rust workspace). If only legacy `.anvil` state exists, discovery creates no state and offers either the explicit import command or explicit fresh `.anvil-rs` initialization.
+- **No-overwrite default & recoverable replacement:** Re-running an identical import against an unchanged destination returns a no-op (`unchanged`). Overwriting a modified destination requires explicit `--replace --apply --expected-revision <rev>`, which backs up the existing target as a unit under `/var/lib/anvil/.import-backups/`, excludes active target writers/claims, and never merges two event histories. If an import or replacement is interrupted, retry either recognizes the completed `import-receipt.json` or recovers the previous destination from the verified backup.
+- **Active claims & independent post-import operation:** Projects or PRDs with active, stale, or unverifiable source claims are blocked in preview and refused on `--apply` without creating the destination or altering source claims; unrelated dependency-complete PRDs can proceed via `--prd <id>`. No legacy lease or session token becomes a Rust claim. After import, legacy `/host-anvil` and containerized `/var/lib/anvil` operate completely independently (no dual-write synchronization and no automatic legacy source retirement or directory deletion; any final consolidation remains future work).
+- **Workspace discovery & fresh initialization:** When opening a repository under `/workspaces` whose host path differs from `/workspaces/<repo>`, pass an explicit `--map-path <host-root>=/workspaces` mapping so registration resolves its existing Rust workspace identity (linked worktrees reuse the existing canonical Rust workspace). If only legacy `.anvil` state exists, discovery creates no state and offers either the explicit `anvil-rs import --source ...` command or explicit fresh `.anvil-rs` initialization (`anvil-rs init`).
 
 ## Git Ownership, Worktrees & Non-Root Troubleshooting
 

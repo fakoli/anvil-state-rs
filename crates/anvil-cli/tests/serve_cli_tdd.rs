@@ -2421,10 +2421,9 @@ fn serve_cli_tdd_t009_deploy_templates_and_web_setup_docs_hygiene_and_cli_parity
         }
     }
     for cmd in desc_j["data"]["commands"].as_array().unwrap() {
-        if cmd["path"]
-            .as_str()
-            .is_some_and(|p| p == "serve" || p.starts_with("serve "))
-            && let Some(flags) = cmd["flags"].as_array()
+        if cmd["path"].as_str().is_some_and(|p| {
+            p == "serve" || p.starts_with("serve ") || p == "import" || p == "init" || p == "doctor"
+        }) && let Some(flags) = cmd["flags"].as_array()
         {
             for flag in flags {
                 if let Some(long) = flag["long"].as_str() {

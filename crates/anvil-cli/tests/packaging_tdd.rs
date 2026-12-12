@@ -971,6 +971,7 @@ fn workspace_lockfile_and_packaging_files_are_public_safe_and_policy_clean() {
         "deploy/compose.yml",
         "deploy/compose.proxy.yml",
         "docs/container-deployment.md",
+        "docs/web-setup.md",
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
         "apps/web/playwright.config.ts",
@@ -1714,5 +1715,217 @@ fn packaging_tdd_compose_and_container_docs_hardening_policy() {
             docs_raw.contains(required_topic),
             "docs/container-deployment.md missing required operational topic `{required_topic}`"
         );
+    }
+}
+
+/// Extract every `anvil-rs ...` command line from fenced `bash` code blocks in a Markdown file,
+/// unfolding `\` line continuations and stripping leading env assignments or `docker compose exec`.
+fn extract_documented_anvil_rs_commands(markdown: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut in_bash_fence = false;
+    let mut logical_lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    for raw in markdown.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            if !in_bash_fence {
+                in_bash_fence = trimmed == "```bash" || trimmed == "```sh";
+            } else {
+                if !current.trim().is_empty() {
+                    logical_lines.push(current.trim().to_owned());
+                    current.clear();
+                }
+                in_bash_fence = false;
+            }
+            continue;
+        }
+        if !in_bash_fence {
+            continue;
+        }
+        if current.is_empty() && (trimmed.is_empty() || trimmed.starts_with('#')) {
+            continue;
+        }
+        if let Some(prefix) = trimmed.strip_suffix('\\') {
+            current.push_str(prefix.trim_end());
+            current.push(' ');
+        } else {
+            current.push_str(trimmed);
+            logical_lines.push(current.trim().to_owned());
+            current.clear();
+        }
+    }
+
+    for line in logical_lines {
+        let tokens = split_shell_tokens(&line);
+        let Some(pos) = tokens
+            .iter()
+            .position(|t| t == "anvil-rs" || t.ends_with("/anvil-rs"))
+        else {
+            continue;
+        };
+        let cmd_args: Vec<String> = tokens[pos + 1..].to_vec();
+        if !cmd_args.is_empty() {
+            commands.push(cmd_args);
+        }
+    }
+    commands
+}
+
+fn split_shell_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in line.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+#[test]
+fn packaging_tdd_import_handoff_docs_commands_resolve_and_are_public_safe() {
+    let root = repo_root();
+    let anvil_bin = env!("CARGO_BIN_EXE_anvil-rs");
+
+    for rel in ["docs/web-setup.md", "docs/container-deployment.md"] {
+        let content =
+            fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("missing {rel}: {e}"));
+
+        // 1. No obsolete pre-v0.4 compatibility claims, dual-write promises, or auto legacy deletion.
+        let lower = content.to_ascii_lowercase();
+        for forbidden_phrase in [
+            "~/.anvil/serve-catalog.json",
+            "zero state migration required",
+            "automatically syncs",
+            "bidirectional sync",
+            "automatically deletes legacy",
+            "automatically removes legacy",
+            "automatically retires legacy",
+        ] {
+            assert!(
+                !lower.contains(forbidden_phrase),
+                "{rel} must not contain obsolete/disallowed phrase `{forbidden_phrase}`"
+            );
+        }
+
+        // 2. Must document explicit import, isolated Rust home, independent operation, and fresh init.
+        for required_phrase in [
+            "ANVIL_RS_HOME",
+            "anvil-rs import --source",
+            "--apply",
+            "--replace",
+            "independently",
+            "anvil-rs init",
+        ] {
+            assert!(
+                content.contains(required_phrase),
+                "{rel} missing required handoff documentation phrase `{required_phrase}`"
+            );
+        }
+
+        // 3. Every `anvil-rs` command shown in fenced bash blocks must resolve its subcommand & flags!
+        let commands = extract_documented_anvil_rs_commands(&content);
+        assert!(
+            !commands.is_empty(),
+            "{rel} must contain documented anvil-rs bash command examples"
+        );
+
+        let global_flags = [
+            "--json",
+            "--version",
+            "--help",
+            "--cwd",
+            "--state-dir",
+            "--prd",
+            "--actor",
+        ];
+        for argv in commands {
+            if argv.len() == 1 && argv[0] == "--version" {
+                let out = Command::new(anvil_bin)
+                    .arg("--version")
+                    .output()
+                    .expect("run anvil-rs --version");
+                assert!(out.status.success(), "anvil-rs --version failed");
+                continue;
+            }
+
+            let mut subcmd: Vec<String> = Vec::new();
+            let mut flags: Vec<String> = Vec::new();
+            let mut i = 0usize;
+            while i < argv.len() {
+                let tok = &argv[i];
+                if tok.starts_with("--") {
+                    let flag_name = tok.split('=').next().unwrap_or(tok).to_owned();
+                    if !global_flags.contains(&flag_name.as_str()) {
+                        flags.push(flag_name);
+                    }
+                    if !tok.contains('=')
+                        && i + 1 < argv.len()
+                        && !argv[i + 1].starts_with('-')
+                        && !matches!(
+                            tok.as_str(),
+                            "--json"
+                                | "--apply"
+                                | "--stage"
+                                | "--replace"
+                                | "--config-only"
+                                | "--allow-writes"
+                                | "--allow-non-loopback"
+                                | "--read-only"
+                                | "--clear-port"
+                                | "--clear-origins"
+                        )
+                    {
+                        i += 2;
+                        continue;
+                    }
+                } else if subcmd.is_empty()
+                    || (subcmd.len() == 1
+                        && matches!(subcmd[0].as_str(), "web" | "serve" | "prd")
+                        && !tok.starts_with('/')
+                        && !tok.contains('.'))
+                {
+                    subcmd.push(tok.clone());
+                }
+                i += 1;
+            }
+
+            assert!(
+                !subcmd.is_empty(),
+                "documented command in {rel} had no resolvable subcommand: {argv:?}"
+            );
+            let out = Command::new(anvil_bin)
+                .args(&subcmd)
+                .arg("--help")
+                .output()
+                .unwrap_or_else(|e| panic!("failed to run anvil-rs {subcmd:?} --help: {e}"));
+            assert!(
+                out.status.success(),
+                "documented subcommand `anvil-rs {}` in {rel} failed `--help`: {}",
+                subcmd.join(" "),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let help_text = String::from_utf8_lossy(&out.stdout);
+            for flag in flags {
+                assert!(
+                    help_text.contains(&flag),
+                    "documented flag `{flag}` on `anvil-rs {}` in {rel} was not found in `--help`:\n{help_text}",
+                    subcmd.join(" ")
+                );
+            }
+        }
     }
 }
