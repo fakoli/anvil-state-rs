@@ -1797,3 +1797,65 @@ None declared.
     );
     assert!(parsed.non_goals.is_empty());
 }
+
+#[test]
+fn packet_controls_keep_literal_comments_without_promoting_real_comments() {
+    let source = format!(
+        "{LEAN_SPEC}
+## Decisions
+- D001: Keep the literal `<!--` marker and `<!-- preview -->`.
+- D002: Keep <!-- hidden -->all writes local.
+- D003: Preserve this example.
+  - Example
+
+    ```html
+    <!-- example -->
+    ```
+<!--
+- D004: Hidden.
+-->
+- D005: End.
+"
+    );
+    let parsed = parse_prd(&source).unwrap();
+    assert_eq!(
+        parsed.decisions,
+        [
+            "D001: Keep the literal `<!--` marker and `<!-- preview -->`.",
+            "D002: Keep all writes local.",
+            "D003: Preserve this example.\n  - Example\n\n    ```html\n    <!-- example -->\n    ```",
+            "D005: End.",
+        ]
+    );
+}
+
+#[test]
+fn nested_resolutions_survive_packet_grouping_and_ignore_fenced_examples() {
+    let source = format!(
+        "{LEAN_SPEC}
+## Open Questions
+- OQ001: Where should drafts live?
+- OQ002: How should drafts sync?
+
+## Decisions
+- Storage:
+  - OQ001: Keep drafts local.
+
+  ```text
+  - OQ002: This is an example.
+  ```
+"
+    );
+    let questions = extract_prd_decisions("PRD-default", &source);
+    assert_eq!(
+        questions
+            .decisions
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["OQ002"]
+    );
+    assert!(
+        apply_prd_decision_resolution("PRD-default", &source, "OQ001", "Other answer").is_err()
+    );
+}
