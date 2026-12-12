@@ -637,8 +637,8 @@ fn serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
 
-    // Seed a 1,000-task local `.anvil` workspace cleanly via `anvil_store::Store`.
-    let state_dir = repo.join(".anvil");
+    // Seed a 1,000-task local `.anvil-rs` workspace cleanly via `anvil_store::Store`.
+    let state_dir = repo.join(".anvil-rs");
     let now = Timestamp::now();
     let actor = ActorId::new("scale-seed").unwrap();
     let store = Store::init(
@@ -958,10 +958,10 @@ fn serve_cli_tdd_v2_catalog_compat_preserves_additive_fields_and_live_workspace_
     // 1. Seed a schema v1 catalog (no `source` / `opened_at`) -> `serve list` reads it as `config`, `removable: false`.
     let canon_web = fs::canonicalize(&repo_web).unwrap();
     let state_web = fs::canonicalize(
-        home.join(".anvil")
+        home.join(".anvil-rs")
             .join("workspaces")
             .join(anvil_store::workspace_key_for_root(&canon_web))
-            .join(".anvil"),
+            .join(".anvil-rs"),
     )
     .unwrap();
     let web_id = anvil_server::EnrolledRepository::repository_id_for_root(&canon_web);
@@ -996,10 +996,10 @@ fn serve_cli_tdd_v2_catalog_compat_preserves_additive_fields_and_live_workspace_
     // 2. Write a v2 catalog with `web_ui`, `auto_prd`, and additive `port`/`allowed_https_origins`/`remote_hosts`.
     let canon_auto = fs::canonicalize(&repo_auto).unwrap();
     let state_auto = fs::canonicalize(
-        home.join(".anvil")
+        home.join(".anvil-rs")
             .join("workspaces")
             .join(anvil_store::workspace_key_for_root(&canon_auto))
-            .join(".anvil"),
+            .join(".anvil-rs"),
     )
     .unwrap();
     let auto_id = anvil_server::EnrolledRepository::repository_id_for_root(&canon_auto);
@@ -1266,7 +1266,7 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
     )
     .unwrap();
 
-    let catalog_path = home_ac1.join(".anvil").join("serve-catalog.json");
+    let catalog_path = home_ac1.join(".anvil-rs").join("serve-catalog.json");
     assert!(
         !catalog_path.exists(),
         "init alone must not create serve-catalog.json"
@@ -1277,7 +1277,7 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
     assert!(ok_parse, "prd parse failed: {parse_j} / {err_parse}");
     assert!(
         catalog_path.is_file(),
-        "prd parse in real non-temp repo must create ~/.anvil/serve-catalog.json"
+        "prd parse in real non-temp repo must create ~/.anvil-rs/serve-catalog.json"
     );
     assert!(
         !home_ac1.join(".anvil").join("web").exists(),
@@ -1428,10 +1428,10 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
     );
     assert!(
         !home_opt_out
-            .join(".anvil")
+            .join(".anvil-rs")
             .join("serve-catalog.json")
             .exists(),
-        "ANVIL_WEB_AUTO_ENROLL=0 must write zero entries to ~/.anvil/serve-catalog.json"
+        "ANVIL_WEB_AUTO_ENROLL=0 must write zero entries to ~/.anvil-rs/serve-catalog.json"
     );
     assert!(!home_opt_out.join(".anvil").join("web").exists());
 
@@ -1461,8 +1461,11 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
         "prd parse in temp dir must exit 0: {tmp_j} / {err_tmp}"
     );
     assert!(
-        !home_tmp.join(".anvil").join("serve-catalog.json").exists(),
-        "system temp directory must write zero entries to ~/.anvil/serve-catalog.json"
+        !home_tmp
+            .join(".anvil-rs")
+            .join("serve-catalog.json")
+            .exists(),
+        "system temp directory must write zero entries to ~/.anvil-rs/serve-catalog.json"
     );
     assert!(!home_tmp.join(".anvil").join("web").exists());
 
@@ -1474,10 +1477,14 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
         let home_sym = scratch.path().join("home-symlink");
         let repo_sym = scratch.path().join("repo-symlink-test");
         let decoy = scratch.path().join("decoy-target.json");
-        fs::create_dir_all(home_sym.join(".anvil")).unwrap();
+        fs::create_dir_all(home_sym.join(".anvil-rs")).unwrap();
         fs::create_dir_all(repo_sym.join(".git")).unwrap();
         fs::write(&decoy, "{\"sentinel\":true}\n").unwrap();
-        symlink(&decoy, home_sym.join(".anvil").join("serve-catalog.json")).unwrap();
+        symlink(
+            &decoy,
+            home_sym.join(".anvil-rs").join("serve-catalog.json"),
+        )
+        .unwrap();
 
         let (ok_init4, init_j4, _, _) = run_cli(
             &repo_sym,
@@ -1586,7 +1593,7 @@ fn serve_cli_tdd_web_host_add_list_remove_strict_validation_and_caps() {
     // 2. AC2: Disallowed URLs (`http://example.test`, `http://localhost:8780`, paths, credentials,
     //    unspecified IPs, reserved/invalid IDs, secret labels) MUST exit non-zero WITHOUT creating
     //    or mutating `~/.anvil/serve-catalog.json`!
-    let default_catalog = home.join(".anvil").join("serve-catalog.json");
+    let default_catalog = home.join(".anvil-rs").join("serve-catalog.json");
     for (bad_id, bad_url) in [
         ("peer-http", "http://example.test"),
         ("peer-localhost", "http://localhost:8780"),
@@ -2492,7 +2499,7 @@ fn serve_cli_tdd_t009_deploy_templates_and_web_setup_docs_hygiene_and_cli_parity
         let (ok, j, _, err) = run_cli(&work, &home, &[], cmd_args);
         assert!(ok, "documented command {cmd_args:?} failed: {j} / {err}");
     }
-    assert!(home.join(".anvil").join("serve-catalog.json").is_file());
+    assert!(home.join(".anvil-rs").join("serve-catalog.json").is_file());
     assert!(!home.join(".anvil").join("web").exists());
 }
 
@@ -2505,7 +2512,7 @@ fn serve_cli_tdd_working_directory_root_startup_embedded_ui_and_clean_sigterm_ss
     fs::create_dir_all(&home).unwrap();
     bootstrap_demo_repo(&repo, &home);
 
-    let cfg_path = home.join(".anvil").join("serve-catalog.json");
+    let cfg_path = home.join(".anvil-rs").join("serve-catalog.json");
     let (ok_enr, enr_j, _, err_enr) = run_cli(
         Path::new("/"),
         &home,

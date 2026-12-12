@@ -38,10 +38,12 @@ pub use claims::{
 };
 pub use error::{EventLogCorruptionKind, StoreError};
 pub use prd_store::{
-    ANVIL_STATE_DIRNAME, MANAGED_PRDS_DIRNAME, MAX_WORKSPACE_SLUG_BYTES, ParsedPrdSyncMetadata,
-    PrdLineageView, PrdRevisionLineage, PrdSyncOutcome, RecordEvidenceAttemptInput, WorkspacePaths,
-    canonicalize_repo_root, resolve_workspace_paths, resolve_workspace_paths_from_env,
-    workspace_key_for_root,
+    ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, LEGACY_ANVIL_STATE_DIRNAME, MANAGED_PRDS_DIRNAME,
+    MAX_WORKSPACE_SLUG_BYTES, ParsedPrdSyncMetadata, PrdLineageView, PrdRevisionLineage,
+    PrdSyncOutcome, RecordEvidenceAttemptInput, WorkspacePaths, canonicalize_repo_root,
+    resolve_rust_home_dir, resolve_rust_home_dir_from_env, resolve_workspace_paths,
+    resolve_workspace_paths_from_env, resolve_workspace_paths_in_rust_home,
+    validate_direct_rust_state_dir, workspace_key_for_root,
 };
 pub use schema::{
     BUSY_TIMEOUT_MS, REQUIRED_TABLES, SCHEMA_V2_DDL, SCHEMA_VERSION, SchemaPragmas,

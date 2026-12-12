@@ -714,14 +714,18 @@ fn hooks_gate_check_and_stop_gate_are_strictly_readonly_and_enforce_shared_evide
     assert!(out.is_empty());
     assert!(err.is_empty());
 
-    // 2. Invalid explicit ANVIL_ROOT -> exit 1 (`invalid_state_root`)!
+    // 2. Invalid explicit --cwd -> exit 1 (`invalid_state_root`), while inherited ANVIL_ROOT is ignored!
     let (code, bad_j, _, _) = run_cli_with_env_and_stdin(
         None,
+        &[("HOME", home)],
         &[
-            ("HOME", home),
-            ("ANVIL_ROOT", "/nonexistent/anvil/path/xyz"),
+            "--cwd",
+            "/nonexistent/anvil/path/xyz",
+            "gate-check",
+            "--json",
+            "--actor",
+            "worker-1",
         ],
-        &["gate-check", "--json", "--actor", "worker-1"],
         None,
     );
     assert_eq!(code, Some(1));

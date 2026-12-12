@@ -1207,7 +1207,7 @@ mod tests {
         fs::create_dir_all(&state_a).unwrap();
         fs::create_dir_all(&state_b).unwrap();
 
-        let catalog_path = home.join(".anvil").join(SERVE_CATALOG_FILENAME);
+        let catalog_path = home.join(ANVIL_STATE_DIRNAME).join(SERVE_CATALOG_FILENAME);
         let id_a = repository_id_for_root(&repo_a);
         let id_b = repository_id_for_root(&repo_b);
 
@@ -1423,7 +1423,7 @@ mod tests {
         assert_eq!(outcome_off, AutoEnrollOutcome::DisabledByEnv);
         assert!(
             !home_opt_out
-                .join(".anvil")
+                .join(ANVIL_STATE_DIRNAME)
                 .join(SERVE_CATALOG_FILENAME)
                 .exists()
         );
@@ -1451,7 +1451,7 @@ mod tests {
         assert_eq!(outcome_tmp, AutoEnrollOutcome::SkippedTempPath);
         assert!(
             !home_tmp_test
-                .join(".anvil")
+                .join(ANVIL_STATE_DIRNAME)
                 .join(SERVE_CATALOG_FILENAME)
                 .exists()
         );
