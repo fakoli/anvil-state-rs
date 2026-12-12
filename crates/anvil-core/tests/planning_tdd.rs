@@ -1718,3 +1718,31 @@ Report the missing draft.
         ]
     );
 }
+
+#[test]
+fn separate_labels_in_one_paragraph_cannot_hide_unfinished_decisions() {
+    use anvil_core::{ReadinessProfile, assess_behavioral_readiness_with_profile, parse_prd};
+
+    for separator in ["\n", "  \n"] {
+        let source = format!(
+            "{READINESS_PRD}
+## Success Metrics & KPIs
+Metric: draft completion.{separator}Target: [Specify 99% or other target]
+## Architecture & Technical Constraints
+Security: restrict writes to owners.{separator}Migration: [describe the plan]
+## Rollout, Observability & Rollback
+Rollout: enable a pilot.{separator}Rollback: [add plan]
+"
+        );
+        let report = assess_behavioral_readiness_with_profile(
+            &parse_prd(&source).unwrap(),
+            ReadinessProfile::Rich,
+        );
+        for id in ["BR-RICH-KPI", "BR-RICH-CONSTRAINTS", "BR-RICH-ROLLOUT"] {
+            assert!(
+                report.findings.iter().any(|finding| finding.id == id),
+                "missing {id}"
+            );
+        }
+    }
+}

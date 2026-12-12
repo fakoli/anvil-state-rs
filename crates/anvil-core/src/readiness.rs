@@ -675,15 +675,17 @@ fn is_scope_metadata(text: &str) -> bool {
 }
 
 fn is_decision(line: &str) -> bool {
-    // Ignore prompts even after a label such as "Migration: [add plan]".
-    let value = line.split_once(':').map_or(line, |(_, text)| text.trim());
+    // A Markdown paragraph can contain multiple soft-wrapped, labelled prompts.
+    // Check each value so a completed first line cannot hide a later placeholder.
     !is_scope_metadata(line)
         && !line.ends_with(['?', ':'])
-        && !value.starts_with('[')
-        && !(value.starts_with('<') && value.ends_with('>'))
         && !contains_any_word(line, &["todo", "tbd", "tbc", "fixme", "placeholder"])
-        && !["describe ", "specify ", "enter ", "define ", "fill in "]
-            .iter()
-            .any(|prompt| value.starts_with(prompt))
+        && !line.split(':').map(str::trim).any(|value| {
+            value.starts_with('[')
+                || (value.starts_with('<') && value.ends_with('>'))
+                || ["describe ", "specify ", "enter ", "define ", "fill in "]
+                    .iter()
+                    .any(|prompt| value.starts_with(prompt))
+        })
         && line.chars().any(char::is_alphanumeric)
 }
