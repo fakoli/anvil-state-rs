@@ -3,16 +3,19 @@
 
 use std::collections::BTreeSet;
 
+use pulldown_cmark::{Event, LinkType, Parser, Tag};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::canonical::domain_separated_sha256;
+use crate::canonical::{canonical_json_bytes, domain_separated_sha256};
 use crate::governor::TaskRejectionProvenance;
 use crate::ids::{ActorId, ClaimId, PrdId, ProofId, TaskId};
 use crate::models::{ClaimStatus, CommandProof, ProofKind, TaskStatus, VerificationContract};
 use crate::prd_parser::{
-    ArtifactAssertion, ParsedAssumption, ParsedFeature, TaskClaimSpec, TaskPriority, TaskType,
+    ArtifactAssertion, ParsedAssumption, ParsedFeature, ParsedPrd, RichSectionKind, TaskClaimSpec,
+    TaskPriority, TaskType,
 };
+use crate::redact::{REDACTED, contains_secret_literal, redact_text};
 use crate::scoring::{
     ReviewTier, ReviewTierThresholds, TaskScore, derive_review_tier, is_lightweight,
 };
@@ -36,15 +39,21 @@ pub enum PacketError {
     /// Input record failed domain invariant validation.
     #[error("invalid packet input: {0}")]
     InvalidInput(String),
+    /// A mandatory instruction cannot be rendered safely and verbatim.
+    #[error("mandatory packet context contains sensitive or unsafe content")]
+    UnsafeMandatoryContext,
+    /// The full packet exceeds the canonical JSON delivery bounds.
+    #[error("complete work packet cannot be delivered within canonical JSON limits")]
+    DeliveryLimit,
 }
 
 /// Rendered work-packet verbosity variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PacketVariant {
-    /// Compact fast-lane variant (trims ceremonial update-protocol prose ONLY; never drops constraints/proofs/assumptions).
+    /// Compact update protocol and up to 2,048 bytes of optional PRD context.
     Lightweight,
-    /// Full packet including heartbeat and lifecycle walkthrough prose.
+    /// Full lifecycle walkthrough and up to 8,192 bytes of optional PRD context.
     Full,
 }
 
@@ -195,6 +204,21 @@ pub struct WorkPacketJson {
     pub dependencies_open: Vec<PacketDependencyRef>,
     /// Related decisions.
     pub decisions: Vec<PacketDecisionRef>,
+    /// Redacted narrative excerpts, including any omission marker.
+    #[serde(default)]
+    pub optional_context: String,
+    /// UTF-8 bytes of constraint values and decision fields, without Markdown framing.
+    #[serde(default)]
+    pub mandatory_context_bytes: usize,
+    /// UTF-8 bytes of the complete optional excerpt (including separators).
+    #[serde(default)]
+    pub optional_context_bytes: usize,
+    /// Sum of mandatory and optional context bytes.
+    #[serde(default)]
+    pub packet_context_bytes: usize,
+    /// Number of omitted or partially included optional blocks.
+    #[serde(default)]
+    pub omitted_optional_items: usize,
     /// Scoped active PRD assumptions (global + matching owning feature requirements).
     pub assumptions: Vec<ParsedAssumption>,
     /// Frozen verification contract.
@@ -509,6 +533,18 @@ const fn claim_kind_str(kind: crate::prd_parser::TaskClaimKind) -> &'static str 
     }
 }
 
+fn feature_requirements(feature: Option<&ParsedFeature>) -> BTreeSet<&str> {
+    feature
+        .into_iter()
+        .flat_map(|feature| &feature.requirements)
+        .map(String::as_str)
+        .collect()
+}
+
+fn in_scope(scope: &[String], requirements: &BTreeSet<&str>) -> bool {
+    scope.is_empty() || scope.iter().any(|id| requirements.contains(id.as_str()))
+}
+
 /// Filter PRD assumptions to global assumptions (`requirements.is_empty()`) plus those
 /// touching any requirement of `feature`, preserving deterministic document order.
 #[must_use]
@@ -516,20 +552,220 @@ pub fn relevant_assumptions(
     assumptions: &[ParsedAssumption],
     feature: Option<&ParsedFeature>,
 ) -> Vec<ParsedAssumption> {
-    let feature_reqs: BTreeSet<&str> = feature
-        .map(|f| f.requirements.iter().map(String::as_str).collect())
-        .unwrap_or_default();
-
+    let requirements = feature_requirements(feature);
     assumptions
         .iter()
-        .filter(|a| {
-            a.requirements.is_empty()
-                || a.requirements
-                    .iter()
-                    .any(|r| feature_reqs.contains(r.as_str()))
-        })
+        .filter(|assumption| in_scope(&assumption.requirements, &requirements))
         .cloned()
         .collect()
+}
+
+struct OptionalBlock {
+    text: String,
+    // A destination can live in another PRD block. Clipping between the
+    // reference and its destination would leave a broken link in the packet.
+    has_external_reference: bool,
+}
+
+struct PacketContext {
+    constraints: Vec<String>,
+    decisions: Vec<PacketDecisionRef>,
+    optional: Vec<OptionalBlock>,
+}
+
+impl PacketContext {
+    fn from_input(input: &WorkPacketInput) -> Self {
+        Self {
+            constraints: input.constraints.clone(),
+            decisions: input.decisions.clone(),
+            optional: Vec::new(),
+        }
+    }
+}
+
+fn unsafe_instruction(text: &str) -> bool {
+    contains_secret_literal(text)
+        || text
+            .chars()
+            .any(|c| !matches!(c, '\n' | '\r' | '\t') && is_unsafe_terminal_char(c))
+}
+
+/// Render an owning PRD's controls and optional context. The caller supplies
+/// the task's feature and assumptions as for [`render_work_packet`]. No files or
+/// linked assets are read. Only applicable controls participate in validation.
+///
+/// # Errors
+///
+/// Refuses the whole packet if redaction would change a mandatory instruction,
+/// or the result exceeds the canonical transport limits.
+pub fn render_work_packet_with_prd(
+    input: &WorkPacketInput,
+    prd: &ParsedPrd,
+) -> Result<WorkPacket, PacketError> {
+    let mut context = PacketContext::from_input(input);
+    context
+        .constraints
+        .extend(prd.non_goals.iter().map(|goal| format!("Non-goal: {goal}")));
+    for (index, decision) in prd.decisions.iter().enumerate() {
+        context.decisions.push(PacketDecisionRef {
+            id: format!("D{:03}", input.decisions.len() + index + 1),
+            title: "PRD decision".to_owned(),
+            decision: decision.clone(),
+        });
+    }
+
+    let requirements = feature_requirements(input.feature.as_ref());
+    let mut global_optional = Vec::new();
+    for section in &prd.rich_context.sections {
+        for block in &section.blocks {
+            if !in_scope(&block.requirement_ids, &requirements) {
+                continue;
+            }
+            let mandatory = block.required || section.kind == RichSectionKind::Architecture;
+            let mut fragment = block.markdown.clone();
+            let mut local_references = 0;
+            // A reference-style link can be defined outside the selected block.
+            // Carry its destination without pulling unrelated sections into scope.
+            let mut carried = BTreeSet::new();
+            if !block.asset_references.is_empty() {
+                for event in Parser::new(&block.markdown) {
+                    if let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) =
+                        event
+                    {
+                        local_references += 1;
+                        carried.insert(dest_url.into_string());
+                    }
+                }
+            }
+            // An external reference can share an inline destination past the
+            // cut. Compare occurrences before deduplicating target paths.
+            let mut has_external_reference = local_references != block.asset_references.len();
+            for destination in &block.asset_references {
+                if unsafe_instruction(destination) {
+                    if mandatory {
+                        return Err(PacketError::UnsafeMandatoryContext);
+                    }
+                    // An entity-encoded link can hide the sensitive key in the
+                    // raw Markdown. Only the resolved destination is reliable.
+                    fragment = REDACTED.to_owned();
+                    break;
+                }
+                if carried.insert(destination.clone()) {
+                    has_external_reference = true;
+                    fragment.push_str("\nAsset: ");
+                    fragment.push_str(destination);
+                }
+            }
+            if mandatory {
+                context.constraints.push(fragment);
+                continue;
+            }
+            let optional = OptionalBlock {
+                text: redact_text(&fragment),
+                has_external_reference,
+            };
+            if block.requirement_ids.is_empty() {
+                global_optional.push(optional);
+            } else {
+                context.optional.push(optional);
+            }
+        }
+    }
+    context.optional.extend(global_optional);
+
+    if context.constraints.iter().any(|s| unsafe_instruction(s))
+        || context.decisions.iter().any(|d| {
+            unsafe_instruction(&d.id)
+                || unsafe_instruction(&d.title)
+                || unsafe_instruction(&d.decision)
+        })
+    {
+        return Err(PacketError::UnsafeMandatoryContext);
+    }
+
+    let packet = render_packet(input, Some(context));
+    canonical_json_bytes(&packet).map_err(|_| PacketError::DeliveryLimit)?;
+    Ok(packet)
+}
+
+/// Count partially included blocks as omitted. Reserve marker space only if
+/// needed and account for every separator in the same UTF-8 budget.
+fn optional_excerpt(items: &[OptionalBlock], variant: PacketVariant) -> (String, usize) {
+    let limit = match variant {
+        PacketVariant::Lightweight => 2_048,
+        PacketVariant::Full => 8_192,
+    };
+    let complete_len =
+        items.iter().map(|block| block.text.len()).sum::<usize>() + items.len().saturating_sub(1);
+    let marker = |count| format!("(+{count} optional items omitted)");
+    let available = if complete_len > limit {
+        limit - marker(items.len()).len() - 1
+    } else {
+        limit
+    };
+    let mut excerpt = String::new();
+    let mut omitted = 0;
+    for item in items {
+        let remaining = available.saturating_sub(excerpt.len() + usize::from(!excerpt.is_empty()));
+        let text = if item.text.len() <= remaining {
+            item.text.as_str()
+        } else {
+            omitted += 1;
+            if item.has_external_reference {
+                continue;
+            }
+            optional_prefix(&item.text, remaining)
+        };
+        if !text.is_empty() {
+            if !excerpt.is_empty() {
+                excerpt.push('\n');
+            }
+            excerpt.push_str(text);
+        }
+    }
+    if omitted > 0 {
+        if !excerpt.is_empty() {
+            excerpt.push('\n');
+        }
+        excerpt.push_str(&marker(omitted));
+    }
+    (excerpt, omitted)
+}
+
+/// A clipped paragraph may end inside a UTF-8 scalar, link or fenced block.
+/// Move the cut back to the last boundary that keeps those fragments intact.
+fn optional_prefix(text: &str, mut end: usize) -> &str {
+    if end == 0 {
+        return "";
+    }
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        if range.start >= end {
+            break;
+        }
+        match event {
+            // A definition inside this block might be beyond the cut.
+            Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. })
+                if matches!(
+                    link_type,
+                    LinkType::Reference | LinkType::Shortcut | LinkType::Collapsed
+                ) =>
+            {
+                return "";
+            }
+            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. })
+            | Event::Code(_)
+                if end < range.end =>
+            {
+                end = range.start;
+                break;
+            }
+            _ => {}
+        }
+    }
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// Render a deterministic compact or full work packet (Markdown + canonical-JSON-safe mirror).
@@ -540,12 +776,19 @@ pub fn relevant_assumptions(
 /// requirement-scoped `A###` assumptions are ALWAYS rendered in full.
 #[must_use]
 pub fn render_work_packet(input: &WorkPacketInput) -> WorkPacket {
+    render_packet(input, None)
+}
+
+fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> WorkPacket {
+    let validated = context.is_some();
+    let context = context.unwrap_or_else(|| PacketContext::from_input(input));
     let lightweight = is_lightweight(&input.scores, &input.thresholds);
     let variant = if lightweight {
         PacketVariant::Lightweight
     } else {
         PacketVariant::Full
     };
+    let (optional_context, omitted_optional_items) = optional_excerpt(&context.optional, variant);
     let review_tier = derive_review_tier(&input.scores, &input.thresholds);
     let assumptions = relevant_assumptions(&input.prd_assumptions, input.feature.as_ref());
 
@@ -644,26 +887,40 @@ pub fn render_work_packet(input: &WorkPacketInput) -> WorkPacket {
 
     lines.push("## Constraints / non-goals".to_owned());
     lines.push(String::new());
-    if input.constraints.is_empty() {
+    if context.constraints.is_empty() {
         lines.push("None declared.".to_owned());
+    } else if validated {
+        // Never flatten or indent required design fragments.
+        lines.extend(context.constraints.iter().cloned());
     } else {
-        for c in &input.constraints {
+        for c in &context.constraints {
             lines.push(format!("- {}", sanitize_single_line(c)));
         }
     }
     lines.push(String::new());
 
-    if !input.decisions.is_empty() {
+    if !context.decisions.is_empty() {
         lines.push("## Decisions affecting this task".to_owned());
         lines.push(String::new());
-        for dec in &input.decisions {
-            lines.push(format!(
-                "- {}: {} — {}",
-                sanitize_single_line(&dec.id),
-                sanitize_single_line(&dec.title),
-                sanitize_single_line(&dec.decision)
-            ));
+        for dec in &context.decisions {
+            if validated {
+                lines.push(format!("- {}: {} — {}", dec.id, dec.title, dec.decision));
+            } else {
+                lines.push(format!(
+                    "- {}: {} — {}",
+                    sanitize_single_line(&dec.id),
+                    sanitize_single_line(&dec.title),
+                    sanitize_single_line(&dec.decision)
+                ));
+            }
         }
+        lines.push(String::new());
+    }
+
+    if !optional_context.is_empty() {
+        lines.push("## Optional PRD context".to_owned());
+        lines.push(String::new());
+        lines.push(optional_context.clone());
         lines.push(String::new());
     }
 
@@ -818,6 +1075,14 @@ pub fn render_work_packet(input: &WorkPacketInput) -> WorkPacket {
 
     let markdown = format!("{}\n", lines.join("\n").trim_end());
 
+    let constraints = context.constraints;
+    let decisions = context.decisions;
+    let mandatory_context_bytes = constraints.iter().map(String::len).sum::<usize>()
+        + decisions
+            .iter()
+            .map(|dec| dec.id.len() + dec.title.len() + dec.decision.len())
+            .sum::<usize>();
+    let optional_context_bytes = optional_context.len();
     let json = WorkPacketJson {
         task_id: input.task_id.clone(),
         prd_id: input.prd_id.clone(),
@@ -832,10 +1097,15 @@ pub fn render_work_packet(input: &WorkPacketInput) -> WorkPacket {
         description: input.description.clone(),
         acceptance_criteria: input.acceptance_criteria.clone(),
         likely_files: input.likely_files.clone(),
-        constraints: input.constraints.clone(),
+        constraints,
         dependencies_completed: deps_completed,
         dependencies_open: deps_open,
-        decisions: input.decisions.clone(),
+        decisions,
+        mandatory_context_bytes,
+        optional_context_bytes,
+        packet_context_bytes: mandatory_context_bytes + optional_context_bytes,
+        optional_context,
+        omitted_optional_items,
         assumptions,
         verification: input.verification.clone(),
         required_proofs: input.required_proofs.clone(),

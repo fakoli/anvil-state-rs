@@ -4269,3 +4269,288 @@ fn verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess() {
         "LocalCommandRunner must never mutate parent process environment"
     );
 }
+
+mod packet_context {
+    use super::*;
+    use anvil_core::{
+        PacketError, PacketVariant, ParsedAssumption, ParsedFeature, ProofKind, RequiredProofSpec,
+        TaskScore, WorkPacketInput, packets::render_work_packet_with_prd, parse_prd,
+        render_work_packet,
+    };
+
+    const LEAN: &str = "# Project: Editor\n## Summary\nOperators edit specs.\n## Goals\n- Save drafts.\n## Requirements\n- R001: Save.\n- R002: Preview.\n";
+
+    fn input(variant: PacketVariant) -> WorkPacketInput {
+        let task = make_context(TaskStatus::Ready, PrdStatus::Approved);
+        WorkPacketInput {
+            task_id: task.task_id,
+            prd_id: task.prd_id,
+            title: task.title,
+            status: task.status,
+            priority: Default::default(),
+            task_type: Default::default(),
+            description: "Keep the task goal.".into(),
+            scores: TaskScore {
+                complexity: Some(if variant == PacketVariant::Lightweight {
+                    2
+                } else {
+                    4
+                }),
+                blast_radius: Some(2),
+                ..Default::default()
+            },
+            feature: Some(ParsedFeature {
+                id: "F001".into(),
+                title: "Save".into(),
+                description: String::new(),
+                requirements: vec!["R001".into()],
+                line: 1,
+            }),
+            acceptance_criteria: task.acceptance_criteria,
+            likely_files: vec![],
+            constraints: vec![],
+            dependencies: vec![],
+            decisions: vec![],
+            prd_assumptions: vec![ParsedAssumption {
+                id: "A001".into(),
+                statement: "Retain global assumptions.".into(),
+                rationale: "Keep context.".into(),
+                requirements: vec![],
+                line: 1,
+            }],
+            verification: task.verification_contract,
+            required_proofs: vec![RequiredProofSpec {
+                kind: ProofKind::Command,
+                label: "The command must pass.".into(),
+                command: Some("cargo test -p anvil-core".into()),
+                passing_exit_codes: vec![0],
+            }],
+            required_evidence: vec!["Keep this evidence.".into()],
+            claims: vec![],
+            artifact_assertions: vec![],
+            active_claim: None,
+            thresholds: Default::default(),
+        }
+    }
+
+    #[test]
+    fn lean_packets_preserve_task_proof_and_assumption_content_and_include_non_goals() {
+        let input = input(PacketVariant::Lightweight);
+        let original = render_work_packet(&input);
+        let lean = parse_prd(LEAN).unwrap();
+        assert_eq!(
+            render_work_packet_with_prd(&input, &lean).unwrap(),
+            original
+        );
+        let prd = parse_prd(&format!("{LEAN}\n## Non-Goals\n- Remote writes.\n")).unwrap();
+        let packet = render_work_packet_with_prd(&input, &prd).unwrap();
+        assert!(packet.markdown.contains("Remote writes."));
+        assert_eq!(packet.json.constraints.len(), 1);
+        assert!(packet.json.constraints[0].contains("Remote writes."));
+        assert_eq!(packet.json.optional_context_bytes, 0);
+        assert_eq!(packet.json.omitted_optional_items, 0);
+        assert_eq!(packet.json.assumptions, original.json.assumptions);
+        assert_eq!(packet.json.verification, original.json.verification);
+        assert_eq!(packet.json.required_proofs, original.json.required_proofs);
+        assert_eq!(packet.json.description, original.json.description);
+    }
+
+    #[test]
+    fn required_fragments_and_decisions_survive_both_budgets_in_full() {
+        let tree = format!(
+            "### Directory tree\r\n**Requirements:** R001\r\n\r\n```text\r\nroot/\r\n{}\tleaf\r\n```\r\n[art](design/view.svg)\r\n",
+            "  child/\r\n".repeat(1_000)
+        );
+        let required = "### Restore\n**Required:** true\n[diagram][layout]\n";
+        let source = format!(
+            "{LEAN}\n## Decisions\n- Always sign.\n## Architecture & Technical Constraints\nGlobal rule.\n{tree}### Preview\n**Requirements:** R002\nUnrelated rule.\n## Rollout, Observability & Rollback\n{required}### Other\n**Requirements:** R002\n\n[layout]: https://example.test/diagram\n"
+        );
+        let prd = parse_prd(&source).unwrap();
+        for variant in [PacketVariant::Lightweight, PacketVariant::Full] {
+            let packet = render_work_packet_with_prd(&input(variant), &prd).unwrap();
+            assert_eq!(packet.variant, variant);
+            assert_eq!(packet.json.decisions[0].decision, "Always sign.");
+            assert!(packet.markdown.contains("Always sign."));
+            for literal in [
+                "Global rule.",
+                &tree,
+                required,
+                "https://example.test/diagram",
+            ] {
+                assert!(packet.markdown.contains(literal));
+                assert!(
+                    packet
+                        .json
+                        .constraints
+                        .iter()
+                        .any(|item| item.contains(literal))
+                );
+            }
+            assert!(!packet.markdown.contains("Unrelated rule."));
+            assert!(!packet.markdown.contains("### Other"));
+            assert!(packet.json.mandatory_context_bytes > 8192);
+            assert_eq!(
+                packet.json.packet_context_bytes,
+                packet.json.mandatory_context_bytes
+            );
+            assert_eq!(packet.json.optional_context_bytes, 0);
+            assert!(packet.markdown.contains("The command must pass."));
+            assert!(packet.markdown.contains("Retain global assumptions."));
+        }
+    }
+
+    #[test]
+    fn optional_prose_has_stable_scope_priority_and_fences_are_atomic() {
+        let source = format!(
+            "{LEAN}\n## Problem Statement\nGlobal first.\n### Local A\n**Requirements:** R001\nLocal first.\n### Other\n**Requirements:** R002\nExcluded.\n### Local B\n**Requirements:** R001\nLocal second.\n## Edge Cases & Failure Modes\nGlobal second.\n~~~text\n{}\n~~~\n### Narrative\n{}\n",
+            "oversized".repeat(1024),
+            "🌍".repeat(3000)
+        );
+        let prd = parse_prd(&source).unwrap();
+        for (variant, limit) in [
+            (PacketVariant::Lightweight, 2048),
+            (PacketVariant::Full, 8192),
+        ] {
+            let input = input(variant);
+            let packet = render_work_packet_with_prd(&input, &prd).unwrap();
+            assert_eq!(packet, render_work_packet_with_prd(&input, &prd).unwrap());
+            let context = &packet.json.optional_context;
+            let mut offset = 0;
+            for phrase in [
+                "Local first.",
+                "Local second.",
+                "Global first.",
+                "Global second.",
+                "🌍",
+                "(+2 optional items omitted)",
+            ] {
+                offset += context[offset..].find(phrase).unwrap() + phrase.len();
+            }
+            for phrase in ["Excluded.", "~~~", "oversized"] {
+                assert!(!packet.markdown.contains(phrase));
+            }
+            assert!(packet.markdown.contains(context));
+            assert!(context.len() <= limit && context.len() > limit - 10);
+            assert_eq!(packet.json.omitted_optional_items, 2);
+            assert_eq!(packet.json.optional_context_bytes, context.len());
+            assert_eq!(packet.json.packet_context_bytes, context.len());
+        }
+    }
+
+    #[test]
+    fn mandatory_secrets_fail_without_echo_and_optional_text_is_redacted_before_selection() {
+        let input = input(PacketVariant::Lightweight);
+        let sensitive = "password=synthetic_test_value";
+        for heading in [
+            "Non-Goals",
+            "Decisions",
+            "Architecture & Technical Constraints",
+        ] {
+            let prd = parse_prd(&format!("{LEAN}\n## {heading}\n- {sensitive}\n")).unwrap();
+            let error = render_work_packet_with_prd(&input, &prd).unwrap_err();
+            assert_eq!(error, PacketError::UnsafeMandatoryContext);
+            assert!(!error.to_string().contains("synthetic_test_value"));
+        }
+        let prd = parse_prd(&format!(
+            "{LEAN}\n## Problem Statement\n- {sensitive}\n### Unrelated\n**Requirements:** R002\n**Required:** true\n{sensitive}\n"
+        )).unwrap();
+        let packet = render_work_packet_with_prd(&input, &prd).unwrap();
+        assert!(packet.json.optional_context.contains("[REDACTED]"));
+        assert!(
+            !serde_json::to_string(&packet)
+                .unwrap()
+                .contains("synthetic_test_value")
+        );
+    }
+
+    #[test]
+    fn explicit_instructions_remain_verbatim_and_undeliverable_packets_fail_closed() {
+        let mut input = input(PacketVariant::Lightweight);
+        let layout = "```text\r\nroot/\r\n\tchild\r\n```";
+        input.constraints.push(layout.to_owned());
+        let prd = parse_prd(LEAN).unwrap();
+        let packet = render_work_packet_with_prd(&input, &prd).unwrap();
+        assert!(packet.markdown.contains(layout));
+        assert_eq!(packet.json.constraints, [layout]);
+        assert_eq!(packet.json.mandatory_context_bytes, layout.len());
+        input.constraints = vec!["rule".into(); CanonicalLimits::default().max_nodes];
+        assert_eq!(
+            render_work_packet_with_prd(&input, &prd).unwrap_err(),
+            PacketError::DeliveryLimit
+        );
+    }
+
+    #[test]
+    fn overlapping_reference_destinations_survive_excluded_definitions() {
+        let source = format!(
+            "{LEAN}
+## Architecture & Technical Constraints
+[A][a] [B][b]
+### Other
+**Requirements:** R002
+
+[a]: docs/plan.md.bak
+[b]: docs/plan.md
+"
+        );
+        let prd = parse_prd(&source).unwrap();
+        for variant in [PacketVariant::Lightweight, PacketVariant::Full] {
+            let packet = render_work_packet_with_prd(&input(variant), &prd).unwrap();
+            for destination in ["docs/plan.md.bak", "docs/plan.md"] {
+                assert!(
+                    packet
+                        .markdown
+                        .lines()
+                        .any(|line| line == format!("Asset: {destination}"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reference_style_assets_are_checked_and_delivered_with_their_block() {
+        let input = input(PacketVariant::Lightweight);
+        let source = format!(
+            "{LEAN}\n## Problem Statement\n[diagram][ref]\n{}\n### Other\n**Requirements:** R002\n\n[ref]: https://example.test/path\n",
+            "text".repeat(1024)
+        );
+        let prd = parse_prd(&source).unwrap();
+        let packet = render_work_packet_with_prd(&input, &prd).unwrap();
+        assert!(!packet.markdown.contains("[diagram][ref]"));
+        assert_eq!(packet.json.omitted_optional_items, 1);
+        let shared = source.replace("### Other", "[same](https://example.test/path)\n### Other");
+        let prd = parse_prd(&shared).unwrap();
+        let packet = render_work_packet_with_prd(&input, &prd).unwrap();
+        assert!(!packet.markdown.contains("[diagram][ref]"));
+        assert_eq!(packet.json.omitted_optional_items, 1);
+        let required = source
+            .replace("Problem Statement", "Architecture & Technical Constraints")
+            .replace(
+                "example.test/path",
+                "example.test/path?token=synthetic_test_value",
+            );
+        let prd = parse_prd(&required).unwrap();
+        assert_eq!(
+            render_work_packet_with_prd(&input, &prd).unwrap_err(),
+            PacketError::UnsafeMandatoryContext
+        );
+    }
+
+    #[test]
+    fn optional_links_keep_safe_inline_destinations_and_redact_resolved_values() {
+        let input = input(PacketVariant::Lightweight);
+        let source = format!(
+            "{LEAN}\n## Problem Statement\n[map](https://example.test/map?tok&#101;n=synthetic_test_value)\n### Details\n[plan](docs/plan.md)\n{}\n",
+            "details".repeat(500),
+        );
+        let prd = parse_prd(&source).unwrap();
+        let packet = render_work_packet_with_prd(&input, &prd).unwrap();
+        assert!(!packet.markdown.contains("synthetic_test_value"));
+        assert!(packet.json.optional_context.contains("[REDACTED]"));
+        assert_eq!(
+            packet.json.optional_context.matches("docs/plan.md").count(),
+            1
+        );
+        assert_eq!(packet.json.omitted_optional_items, 1);
+    }
+}
