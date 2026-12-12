@@ -23,6 +23,7 @@ const HARNESS_ENV_KEYS: &[&str] = &[
     "ANVIL_HOME",
     "ANVIL_RS_HOME",
     "ANVIL_RS_STATE_DIR",
+    "ANVIL_RS_MOUNTINFO_PATH",
     "ANVIL_STATE_LAYOUT",
     "ANVIL_PRD",
     "ANVIL_ACTOR",
@@ -4754,4 +4755,429 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
     );
     assert!(!ok_bad_to, "timeout < 100ms must fail closed: {bad_to_j}");
     assert_eq!(bad_to_j["error"]["code"], "invalid_input");
+}
+
+fn escape_mountinfo_path(path: &Path) -> String {
+    let mut out = String::new();
+    for ch in path.to_string_lossy().chars() {
+        match ch {
+            ' ' => out.push_str("\\040"),
+            '\t' => out.push_str("\\011"),
+            '\n' => out.push_str("\\012"),
+            '\\' => out.push_str("\\134"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[test]
+fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_ephemeral_override()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let rust_home = tmp.path().join("rust-home");
+    let home_repo = tmp.path().join("repo-in-home");
+    let outside_mount = tmp.path().join("outside-mount");
+    let outside_repo = outside_mount.join("repo-outside-home");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&rust_home).unwrap();
+    fs::create_dir_all(&home_repo).unwrap();
+    fs::create_dir_all(&outside_repo).unwrap();
+
+    let rust_home_s = rust_home.to_str().unwrap();
+
+    // Initialize repo 1 in home layout (`$ANVIL_RS_HOME/workspaces/<key>/.anvil-rs`) and enroll it.
+    let (ok_i1, j_i1, _, e_i1) = run_cli(
+        &home_repo,
+        &home,
+        &[("ANVIL_RS_HOME", rust_home_s)],
+        &["--json", "init", "--name", "Home Layout Repo"],
+    );
+    assert!(ok_i1, "home repo init failed: {j_i1} / {e_i1}");
+    let home_state_dir = std::path::PathBuf::from(j_i1["data"]["state_dir"].as_str().unwrap());
+    let (ok_e1, j_e1, _, e_e1) = run_cli(
+        &home_repo,
+        &home,
+        &[("ANVIL_RS_HOME", rust_home_s)],
+        &["--json", "web", "enroll", home_repo.to_str().unwrap()],
+    );
+    assert!(ok_e1, "home repo enroll failed: {j_e1} / {e_e1}");
+
+    // Initialize repo 2 OUTSIDE `$ANVIL_RS_HOME` (local `<repo>/.anvil-rs`) and enroll it.
+    let (ok_i2, j_i2, _, e_i2) = run_cli(
+        &outside_repo,
+        &home,
+        &[
+            ("ANVIL_RS_HOME", rust_home_s),
+            ("ANVIL_STATE_LAYOUT", "local"),
+        ],
+        &["--json", "init", "--name", "Outside Mount Repo"],
+    );
+    assert!(ok_i2, "outside repo init failed: {j_i2} / {e_i2}");
+    let outside_state_dir = std::path::PathBuf::from(j_i2["data"]["state_dir"].as_str().unwrap());
+    assert!(
+        !outside_state_dir.starts_with(&rust_home),
+        "outside repo state_dir must resolve outside ANVIL_RS_HOME: {}",
+        outside_state_dir.display()
+    );
+    let (ok_e2, j_e2, _, e_e2) = run_cli(
+        &outside_repo,
+        &home,
+        &[("ANVIL_RS_HOME", rust_home_s)],
+        &["--json", "web", "enroll", outside_repo.to_str().unwrap()],
+    );
+    assert!(ok_e2, "outside repo enroll failed: {j_e2} / {e_e2}");
+    let outside_repo_id = j_e2["data"]["repository"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let canonical_rust_home = fs::canonicalize(&rust_home).unwrap();
+    let canonical_outside_mount = fs::canonicalize(&outside_mount).unwrap();
+    let esc_rust_home = escape_mountinfo_path(&canonical_rust_home);
+    let esc_outside = escape_mountinfo_path(&canonical_outside_mount);
+
+    let catalog_path = rust_home.join("serve-catalog.json");
+    let catalog_bytes_before = fs::read(&catalog_path).unwrap();
+
+    // Case 1: Both `$ANVIL_RS_HOME` and outside enrolled repo on local `ext4` -> writable startup succeeds.
+    let mi_all_local = tmp.path().join("mi-all-local");
+    fs::write(
+        &mi_all_local,
+        format!(
+            "20 1 252:0 / / rw,relatime - ext4 /dev/root rw\n\
+             21 20 252:1 / {esc_rust_home} rw,relatime - ext4 /dev/vdb rw\n\
+             22 20 252:2 / {esc_outside} rw,relatime - ext4 /dev/vdc rw\n"
+        ),
+    )
+    .unwrap();
+    {
+        let (guard, ready, _reader) = ServerGuard::spawn_with_env(
+            &home_repo,
+            &home,
+            &[
+                ("ANVIL_RS_HOME", rust_home_s),
+                ("ANVIL_RS_MOUNTINFO_PATH", mi_all_local.to_str().unwrap()),
+            ],
+            &[
+                "--json",
+                "--actor",
+                "mount-tester",
+                "web",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--allow-writes",
+            ],
+        );
+        assert_eq!(ready["ok"], true);
+        assert_eq!(ready["data"]["unsafe_wal_mount_override"], false);
+        let checks = ready["data"]["wal_mount_checks"].as_array().unwrap();
+        assert!(
+            checks.len() >= 3,
+            "expected checks for rust_home + both enrolled repos: {checks:?}"
+        );
+        assert!(
+            checks.iter().all(|c| c["status"] == "local"),
+            "all mounts must classify as local: {checks:?}"
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["repository_id"].as_str() == Some(outside_repo_id.as_str())),
+            "outside enrolled repo must be included in wal_mount_checks: {checks:?}"
+        );
+        drop(guard);
+    }
+
+    // Case 2: `$ANVIL_RS_HOME` on simulated `virtiofs` -> `--allow-writes` refuses startup; read-only succeeds with warning.
+    let mi_home_virtiofs = tmp.path().join("mi-home-virtiofs");
+    fs::write(
+        &mi_home_virtiofs,
+        format!(
+            "20 1 252:0 / / rw,relatime - ext4 /dev/root rw\n\
+             21 20 0:50 / {esc_rust_home} rw,relatime - virtiofs hostshare rw\n\
+             22 20 252:2 / {esc_outside} rw,relatime - ext4 /dev/vdc rw\n"
+        ),
+    )
+    .unwrap();
+    let (ok_refuse_home, j_refuse_home, _, err_refuse_home) = run_cli(
+        &home_repo,
+        &home,
+        &[
+            ("ANVIL_RS_HOME", rust_home_s),
+            (
+                "ANVIL_RS_MOUNTINFO_PATH",
+                mi_home_virtiofs.to_str().unwrap(),
+            ),
+        ],
+        &[
+            "--json",
+            "--actor",
+            "mount-tester",
+            "web",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--allow-writes",
+        ],
+    );
+    assert!(
+        !ok_refuse_home,
+        "virtiofs ANVIL_RS_HOME must refuse writable startup: {j_refuse_home}"
+    );
+    assert_eq!(j_refuse_home["error"]["code"], "invalid_server_config");
+    let refuse_home_msg = j_refuse_home["error"]["message"].as_str().unwrap();
+    assert!(
+        refuse_home_msg.contains("virtiofs")
+            && refuse_home_msg.contains("--allow-unsafe-wal-mount"),
+        "refusal message must name fs_type and override flag: {refuse_home_msg}"
+    );
+    let diag_home: Value = serde_json::from_str(err_refuse_home.trim()).unwrap_or_else(|e| {
+        panic!("expected structured stderr refusal JSON ({e}): {err_refuse_home}")
+    });
+    assert_eq!(diag_home["event"], "wal_mount_refused");
+    assert_eq!(diag_home["unsafe_wal_mount_override"], false);
+
+    // Read-only startup on the same `virtiofs` mount succeeds and emits diagnostic status.
+    {
+        let (guard, ready_ro, _reader) = ServerGuard::spawn_with_env(
+            &home_repo,
+            &home,
+            &[
+                ("ANVIL_RS_HOME", rust_home_s),
+                (
+                    "ANVIL_RS_MOUNTINFO_PATH",
+                    mi_home_virtiofs.to_str().unwrap(),
+                ),
+            ],
+            &["--json", "web", "--host", "127.0.0.1", "--port", "0"],
+        );
+        assert_eq!(ready_ro["ok"], true);
+        assert_eq!(ready_ro["data"]["allow_writes"], false);
+        assert_eq!(ready_ro["data"]["unsafe_wal_mount_override"], false);
+        assert!(
+            ready_ro["data"]["wal_mount_checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["status"] == "unsafe" && c["fs_type"] == "virtiofs"),
+            "read-only readiness must still report unsafe mount diagnostics: {ready_ro}"
+        );
+        drop(guard);
+    }
+
+    // Case 3: `$ANVIL_RS_HOME` is local `ext4`, BUT enrolled repo outside `$ANVIL_RS_HOME` sits on `nfs4`!
+    // Writable startup MUST inspect that actual state mount and fail closed.
+    let mi_outside_nfs = tmp.path().join("mi-outside-nfs");
+    fs::write(
+        &mi_outside_nfs,
+        format!(
+            "20 1 252:0 / / rw,relatime - ext4 /dev/root rw\n\
+             21 20 252:1 / {esc_rust_home} rw,relatime - ext4 /dev/vdb rw\n\
+             22 20 0:51 / {esc_outside} rw,relatime - nfs4 filer.example.test:/export rw\n"
+        ),
+    )
+    .unwrap();
+    let (ok_refuse_out, j_refuse_out, _, err_refuse_out) = run_cli(
+        &home_repo,
+        &home,
+        &[
+            ("ANVIL_RS_HOME", rust_home_s),
+            ("ANVIL_RS_MOUNTINFO_PATH", mi_outside_nfs.to_str().unwrap()),
+        ],
+        &[
+            "--json",
+            "--actor",
+            "mount-tester",
+            "web",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--allow-writes",
+        ],
+    );
+    assert!(
+        !ok_refuse_out,
+        "unsafe enrolled repo outside ANVIL_RS_HOME must refuse writable startup: {j_refuse_out}"
+    );
+    assert_eq!(j_refuse_out["error"]["code"], "invalid_server_config");
+    let refuse_out_msg = j_refuse_out["error"]["message"].as_str().unwrap();
+    assert!(
+        refuse_out_msg.contains("enrolled_repository") && refuse_out_msg.contains("nfs4"),
+        "refusal must pinpoint enrolled_repository on nfs4: {refuse_out_msg}"
+    );
+    let diag_out: Value = serde_json::from_str(err_refuse_out.trim()).unwrap();
+    assert_eq!(diag_out["event"], "wal_mount_refused");
+    assert!(
+        diag_out["checks"].as_array().unwrap().iter().any(|c| {
+            c["repository_id"].as_str() == Some(outside_repo_id.as_str())
+                && c["status"] == "unsafe"
+                && c["fs_type"] == "nfs4"
+        }),
+        "stderr diagnostics must include the outside enrolled repo nfs4 check: {diag_out}"
+    );
+
+    // Case 4: Missing mount inspection returns `unknown` and refuses writable startup without override.
+    let mi_missing = tmp.path().join("missing-mountinfo");
+    let (ok_refuse_unk, j_refuse_unk, _, err_refuse_unk) = run_cli(
+        &home_repo,
+        &home,
+        &[
+            ("ANVIL_RS_HOME", rust_home_s),
+            ("ANVIL_RS_MOUNTINFO_PATH", mi_missing.to_str().unwrap()),
+        ],
+        &[
+            "--json",
+            "--actor",
+            "mount-tester",
+            "web",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--allow-writes",
+        ],
+    );
+    assert!(
+        !ok_refuse_unk,
+        "unknown mount status must refuse writable startup without override: {j_refuse_unk}"
+    );
+    assert_eq!(j_refuse_unk["error"]["code"], "invalid_server_config");
+    assert!(
+        j_refuse_unk["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("status=unknown"),
+        "refusal must report status=unknown: {j_refuse_unk}"
+    );
+    let diag_unk: Value = serde_json::from_str(err_refuse_unk.trim()).unwrap();
+    assert!(
+        diag_unk["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["status"] == "unknown"),
+        "missing mountinfo must classify all checks as unknown: {diag_unk}"
+    );
+
+    // Case 5: Explicit `--allow-unsafe-wal-mount` permits writable startup for BOTH unsafe & unknown,
+    // records structured override diagnostics, preserves WAL journal/lock semantics, and NEVER persists!
+    for (label, mi_path, expected_status) in [
+        ("outside-nfs4", mi_outside_nfs.as_path(), "unsafe"),
+        ("missing-unknown", mi_missing.as_path(), "unknown"),
+    ] {
+        let (mut guard, ready_ov, _reader) = ServerGuard::spawn_with_env(
+            &home_repo,
+            &home,
+            &[
+                ("ANVIL_RS_HOME", rust_home_s),
+                ("ANVIL_RS_MOUNTINFO_PATH", mi_path.to_str().unwrap()),
+            ],
+            &[
+                "--json",
+                "--actor",
+                "mount-tester",
+                "web",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--allow-writes",
+                "--allow-unsafe-wal-mount",
+            ],
+        );
+        assert_eq!(
+            ready_ov["ok"], true,
+            "override startup failed for {label}: {ready_ov}"
+        );
+        assert_eq!(ready_ov["data"]["allow_writes"], true);
+        assert_eq!(ready_ov["data"]["unsafe_wal_mount_override"], true);
+        assert!(
+            ready_ov["data"]["wal_mount_checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["status"] == expected_status),
+            "override readiness must retain {expected_status} mount check for {label}: {ready_ov}"
+        );
+
+        let port = ready_ov["data"]["port"].as_u64().unwrap() as u16;
+        let resp = http_get(port, "/api/v2/healthz");
+        assert_eq!(resp.status, 200, "overridden server must serve healthz");
+
+        // Capture stderr after shutting down the overridden server cleanly.
+        let mut stderr_pipe = guard.child.stderr.take().expect("piped stderr");
+        let _ = guard.child.kill();
+        let _ = guard.child.wait();
+        let mut stderr_buf = String::new();
+        let _ = stderr_pipe.read_to_string(&mut stderr_buf);
+        let override_diag: Value = serde_json::from_str(stderr_buf.trim()).unwrap_or_else(|e| {
+            panic!("expected structured stderr override JSON for {label} ({e}): {stderr_buf}")
+        });
+        assert_eq!(override_diag["event"], "wal_mount_override");
+        assert_eq!(override_diag["unsafe_wal_mount_override"], true);
+        assert_eq!(override_diag["persisted"], false);
+        assert_eq!(override_diag["journal_and_lock_semantics_unchanged"], true);
+    }
+
+    // Verify zero persistence of the override in `serve-catalog.json` or `web-settings.yaml`!
+    assert_eq!(
+        fs::read(&catalog_path).unwrap(),
+        catalog_bytes_before,
+        "--allow-unsafe-wal-mount MUST NEVER mutate or persist exemption into serve-catalog.json"
+    );
+    assert!(
+        !rust_home.join("web-settings.yaml").exists(),
+        "--allow-unsafe-wal-mount MUST NEVER create or persist exemption into web-settings.yaml"
+    );
+
+    // Verify SQLite WAL journal & locking semantics remain unchanged on both state dirs!
+    for state_dir in [&home_state_dir, &outside_state_dir] {
+        let store = Store::open(state_dir).expect("Store::open still succeeds cleanly");
+        assert!(store.status().is_ok());
+        // SQLite file header bytes 18 and 19 record write/read file format version (2 = WAL).
+        let db_header = fs::read(state_dir.join("state.db")).unwrap();
+        assert_eq!(
+            db_header.get(18..20),
+            Some(&[2u8, 2u8][..]),
+            "SQLite WAL journal format must remain unchanged at {}",
+            state_dir.display()
+        );
+        assert!(
+            state_dir.join("state.lock").is_file(),
+            "sidecar state.lock locking contract must remain intact at {}",
+            state_dir.display()
+        );
+    }
+
+    // Subsequent startup WITHOUT `--allow-unsafe-wal-mount` MUST STILL refuse writable startup!
+    let (ok_again, j_again, _, _) = run_cli(
+        &home_repo,
+        &home,
+        &[
+            ("ANVIL_RS_HOME", rust_home_s),
+            ("ANVIL_RS_MOUNTINFO_PATH", mi_outside_nfs.to_str().unwrap()),
+        ],
+        &[
+            "--json",
+            "--actor",
+            "mount-tester",
+            "web",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--allow-writes",
+        ],
+    );
+    assert!(
+        !ok_again,
+        "subsequent invocation without --allow-unsafe-wal-mount must still refuse: {j_again}"
+    );
+    assert_eq!(j_again["error"]["code"], "invalid_server_config");
 }

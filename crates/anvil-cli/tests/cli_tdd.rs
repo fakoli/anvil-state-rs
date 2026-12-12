@@ -393,6 +393,7 @@ fn run_cli_with_env(
         "ANVIL_ROOT",
         "ANVIL_HOME",
         "ANVIL_RS_HOME",
+        "ANVIL_RS_MOUNTINFO_PATH",
         "ANVIL_PRD",
         "ANVIL_ACTOR",
         "ANVIL_GATE_ACTOR",
@@ -7119,4 +7120,194 @@ fn cli_tdd_v04_t001_isolated_rust_home_local_and_direct_state_guards_preserve_le
             path.display()
         );
     }
+}
+
+fn escape_mountinfo_path(path: &Path) -> String {
+    let mut out = String::new();
+    for ch in path.to_string_lossy().chars() {
+        match ch {
+            ' ' => out.push_str("\\040"),
+            '\t' => out.push_str("\\011"),
+            '\n' => out.push_str("\\012"),
+            '\\' => out.push_str("\\134"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[test]
+fn v04_t004_doctor_emits_structured_wal_mount_diagnostics_for_local_unsafe_and_unknown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let rust_home = tmp.path().join("rust home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&rust_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    let home_s = home.to_str().unwrap();
+    let rust_home_s = rust_home.to_str().unwrap();
+
+    let (ok_init, init_j, _, err_init) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_RS_HOME", rust_home_s)],
+        &["--json", "init", "--name", "WAL Mount Doctor Repo"],
+    );
+    assert!(ok_init, "init failed: {init_j} / {err_init}");
+    let state_dir = std::path::PathBuf::from(init_j["data"]["state_dir"].as_str().unwrap());
+    let canonical_rust_home = fs::canonicalize(&rust_home).unwrap();
+    let escaped_rust_home = escape_mountinfo_path(&canonical_rust_home);
+
+    let db_sha_before = anvil_core::sha256_hex(&fs::read(state_dir.join("state.db")).unwrap());
+    let events_sha_before =
+        anvil_core::sha256_hex(&fs::read(state_dir.join("events.jsonl")).unwrap());
+
+    // 1. Local POSIX filesystem (`ext4`) -> `wal_mount` finding is `ok` / `status = "local"`.
+    let mountinfo_local = tmp.path().join("mountinfo-local");
+    fs::write(
+        &mountinfo_local,
+        format!(
+            "20 1 252:0 / / rw,relatime - ext4 /dev/root rw\n\
+             21 20 252:1 / {escaped_rust_home} rw,relatime - ext4 /dev/vdb rw\n"
+        ),
+    )
+    .unwrap();
+    let (ok_doc, doc_local, _, err_doc) = run_cli_with_env(
+        Some(&repo),
+        &[
+            ("HOME", home_s),
+            ("ANVIL_RS_HOME", rust_home_s),
+            ("ANVIL_RS_MOUNTINFO_PATH", mountinfo_local.to_str().unwrap()),
+        ],
+        &["--json", "doctor"],
+    );
+    assert!(ok_doc, "local mount doctor failed: {doc_local} / {err_doc}");
+    assert_eq!(doc_local["data"]["healthy"], true);
+    let wal_local = doc_local["data"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check"] == "wal_mount")
+        .expect("missing wal_mount finding");
+    assert_eq!(wal_local["severity"], "ok");
+    assert_eq!(wal_local["detail"]["status"], "local");
+    assert_eq!(wal_local["detail"]["fs_type"], "ext4");
+    assert_eq!(
+        wal_local["detail"]["mount_point"],
+        canonical_rust_home.to_string_lossy().as_ref()
+    );
+    assert!(wal_local["detail"]["remediation"].is_null());
+
+    // 2. Simulated unsafe network/VM/FUSE mount types -> structured `warning` + remediation.
+    for unsafe_fs in ["virtiofs", "nfs4", "cifs", "smb3", "9p", "fuse.sshfs"] {
+        let mi_path = tmp.path().join(format!("mountinfo-{unsafe_fs}"));
+        // Include an earlier `ext4` mount at the same path to prove stacked overmount handling,
+        // plus a sibling prefix (`{rust_home}2`) to verify path-component boundaries.
+        fs::write(
+            &mi_path,
+            format!(
+                "20 1 252:0 / / rw,relatime - ext4 /dev/root rw\n\
+                 21 20 252:1 / {escaped_rust_home} rw,relatime - ext4 /dev/vdb rw\n\
+                 22 20 0:42 / {escaped_rust_home} rw,relatime - {unsafe_fs} hostshare rw\n\
+                 23 20 252:2 / {escaped_rust_home}2 rw,relatime - ext4 /dev/vdc rw\n"
+            ),
+        )
+        .unwrap();
+        let (ok_u, doc_u, _, err_u) = run_cli_with_env(
+            Some(&repo),
+            &[
+                ("HOME", home_s),
+                ("ANVIL_RS_HOME", rust_home_s),
+                ("ANVIL_RS_MOUNTINFO_PATH", mi_path.to_str().unwrap()),
+            ],
+            &["--json", "doctor"],
+        );
+        assert!(
+            ok_u,
+            "doctor on unsafe mount {unsafe_fs} should exit 0 with warning: {doc_u} / {err_u}"
+        );
+        assert_eq!(doc_u["data"]["worst_severity"], "warning");
+        let wal_u = doc_u["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["check"] == "wal_mount")
+            .expect("missing wal_mount finding");
+        assert_eq!(wal_u["severity"], "warning", "for {unsafe_fs}: {wal_u}");
+        assert_eq!(
+            wal_u["detail"]["status"], "unsafe",
+            "for {unsafe_fs}: {wal_u}"
+        );
+        assert_eq!(
+            wal_u["detail"]["fs_type"], unsafe_fs,
+            "for {unsafe_fs}: {wal_u}"
+        );
+        let remediation = wal_u["detail"]["remediation"]
+            .as_str()
+            .expect("unsafe mount must include remediation guidance");
+        assert!(
+            remediation.contains("--allow-unsafe-wal-mount")
+                && remediation.contains("named volume"),
+            "unexpected remediation for {unsafe_fs}: {remediation}"
+        );
+    }
+
+    // 3. Missing mountinfo, unmatched/empty mountinfo, relative override, and symlink override -> `unknown`.
+    let missing_mi = tmp.path().join("does-not-exist-mountinfo");
+    let empty_mi = tmp.path().join("empty-mountinfo");
+    fs::write(&empty_mi, "not a valid mountinfo line\n").unwrap();
+    let mut unknown_cases: Vec<(&str, String)> = vec![
+        ("missing", missing_mi.to_string_lossy().into_owned()),
+        ("empty", empty_mi.to_string_lossy().into_owned()),
+        ("relative", "relative/mountinfo".to_owned()),
+    ];
+    #[cfg(unix)]
+    {
+        let sym_mi = tmp.path().join("symlink-mountinfo");
+        std::os::unix::fs::symlink(&mountinfo_local, &sym_mi).unwrap();
+        unknown_cases.push(("symlink", sym_mi.to_string_lossy().into_owned()));
+    }
+    for (label, mi_val) in &unknown_cases {
+        let (ok_k, doc_k, _, err_k) = run_cli_with_env(
+            Some(&repo),
+            &[
+                ("HOME", home_s),
+                ("ANVIL_RS_HOME", rust_home_s),
+                ("ANVIL_RS_MOUNTINFO_PATH", mi_val.as_str()),
+            ],
+            &["--json", "doctor"],
+        );
+        assert!(
+            ok_k,
+            "doctor unknown case {label} failed: {doc_k} / {err_k}"
+        );
+        let wal_k = doc_k["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["check"] == "wal_mount")
+            .expect("missing wal_mount finding");
+        assert_eq!(wal_k["severity"], "warning", "case {label}: {wal_k}");
+        assert_eq!(
+            wal_k["detail"]["status"], "unknown",
+            "case {label}: {wal_k}"
+        );
+        assert!(
+            wal_k["detail"]["remediation"]
+                .as_str()
+                .is_some_and(|r| r.contains("--allow-unsafe-wal-mount")),
+            "unknown case {label} must include remediation: {wal_k}"
+        );
+    }
+
+    // 4. Doctor remained strictly read-only across all probes.
+    assert_eq!(
+        anvil_core::sha256_hex(&fs::read(state_dir.join("state.db")).unwrap()),
+        db_sha_before
+    );
+    assert_eq!(
+        anvil_core::sha256_hex(&fs::read(state_dir.join("events.jsonl")).unwrap()),
+        events_sha_before
+    );
 }

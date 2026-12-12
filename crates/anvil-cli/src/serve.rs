@@ -40,6 +40,7 @@ use clap::{Args, Subcommand};
 use serde_json::json;
 
 use crate::commands::CommandOutput;
+use crate::doctor::{WalMountReport, WalMountSafety, inspect_state_wal_mount};
 use crate::workspace::{
     CliError, GlobalOpts, bound_error_message, env_home_dir, is_bidi_control,
     is_initialized_state_dir, resolve_cli_rust_home_dir, resolve_workspace,
@@ -112,6 +113,10 @@ pub struct ServeArgs {
     /// Enable mutating API v2 actions (fail-closed read-only by default; requires `--actor` / `$ANVIL_ACTOR`).
     #[arg(long)]
     pub allow_writes: bool,
+
+    /// Acknowledge an unsafe or unverified SQLite WAL state mount for this single writable invocation only (never persisted; does not alter journal or lock semantics).
+    #[arg(long)]
+    pub allow_unsafe_wal_mount: bool,
 
     /// Additional explicitly authorized `https://<host>[:port]` browser origin (repeatable).
     #[arg(long = "allowed-origin")]
@@ -1351,6 +1356,20 @@ fn run_http_server(
     // Validate full server configuration (container opt-in, origins, intervals, actor, IDs) BEFORE spawning Tokio.
     config.validate()?;
 
+    // 3b. Inspect actual resolved SQLite WAL state mounts (enrolled repos, CWD/direct state,
+    //     and Rust home) BEFORE constructing Tokio or binding a socket. Writable startup fails
+    //     closed on any `unsafe` or `unknown` mount unless `--allow-unsafe-wal-mount` is passed
+    //     for this single invocation (never persisted; does not alter journal/locking behavior).
+    let (wal_mount_checks, has_non_local_wal_mount) = enforce_startup_wal_mount_policy(
+        catalog_loc,
+        &catalog,
+        &config.repositories,
+        using_default_settings_path,
+        global,
+        args.allow_writes,
+        args.allow_unsafe_wal_mount,
+    )?;
+
     // 4. Lazily construct the multi-threaded Tokio runtime ONLY for `anvil-rs serve` / `web`.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1365,6 +1384,7 @@ fn run_http_server(
     let browse_root_str = browse_root.as_ref().map(|p| p.display().to_string());
     let json_mode = global.json;
     let allow_writes = config.allow_writes;
+    let allow_unsafe_wal_mount = args.allow_unsafe_wal_mount;
     let allow_non_loopback = config.allow_non_loopback;
     let public_port = config.public_port;
 
@@ -1385,6 +1405,9 @@ fn run_http_server(
             host: &host_str,
             port: local_addr.port(),
             allow_writes,
+            allow_unsafe_wal_mount,
+            has_non_local_wal_mount,
+            wal_mount_checks: &wal_mount_checks,
             allow_non_loopback,
             public_port,
             auth_mode,
@@ -1406,12 +1429,167 @@ fn run_http_server(
     Ok(CommandOutput::silent(0))
 }
 
+struct WalMountTarget {
+    scope: &'static str,
+    repository_id: Option<String>,
+    state_dir: PathBuf,
+}
+
+fn collect_startup_wal_mount_targets(
+    catalog_loc: &CatalogLocation,
+    catalog: &ServeCatalogFile,
+    static_repos: &[EnrolledRepository],
+    using_default_settings_path: bool,
+    global: &GlobalOpts,
+) -> Result<Vec<WalMountTarget>, CliError> {
+    let mut targets = Vec::new();
+    let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+
+    for repo in &catalog.repositories {
+        if seen.insert(repo.state_dir.clone()) {
+            targets.push(WalMountTarget {
+                scope: "enrolled_repository",
+                repository_id: Some(repo.id.clone()),
+                state_dir: repo.state_dir.clone(),
+            });
+        }
+    }
+
+    for repo in static_repos {
+        if seen.insert(repo.state_dir.clone()) {
+            targets.push(WalMountTarget {
+                scope: "workspace",
+                repository_id: Some(repo.id.clone()),
+                state_dir: repo.state_dir.clone(),
+            });
+        }
+    }
+
+    if let Some(ref explicit_state) = global.state_dir {
+        let abs = absolutize_path(explicit_state, global.cwd.as_deref())?;
+        if seen.insert(abs.clone()) {
+            targets.push(WalMountTarget {
+                scope: "state_dir",
+                repository_id: None,
+                state_dir: abs,
+            });
+        }
+    }
+
+    let explicit_rs_home = std::env::var_os("ANVIL_RS_HOME").is_some_and(|v| !v.is_empty());
+    let should_check_rust_home = matches!(catalog_loc, CatalogLocation::DefaultRustHome { .. })
+        || using_default_settings_path
+        || explicit_rs_home
+        || targets.is_empty();
+
+    if should_check_rust_home {
+        let rust_home = match catalog_loc {
+            CatalogLocation::DefaultRustHome { rust_home, .. } => Some(rust_home.clone()),
+            CatalogLocation::Explicit(_) => resolve_cli_rust_home_dir().ok(),
+        };
+        if let Some(rh) = rust_home
+            && seen.insert(rh.clone())
+        {
+            targets.push(WalMountTarget {
+                scope: "rust_home",
+                repository_id: None,
+                state_dir: rh,
+            });
+        }
+    }
+
+    Ok(targets)
+}
+
+fn enforce_startup_wal_mount_policy(
+    catalog_loc: &CatalogLocation,
+    catalog: &ServeCatalogFile,
+    static_repos: &[EnrolledRepository],
+    using_default_settings_path: bool,
+    global: &GlobalOpts,
+    allow_writes: bool,
+    allow_unsafe_wal_mount: bool,
+) -> Result<(Vec<serde_json::Value>, bool), CliError> {
+    let targets = collect_startup_wal_mount_targets(
+        catalog_loc,
+        catalog,
+        static_repos,
+        using_default_settings_path,
+        global,
+    )?;
+
+    let mut inspected: Vec<(WalMountTarget, WalMountReport)> = Vec::with_capacity(targets.len());
+    for target in targets {
+        let report = inspect_state_wal_mount(&target.state_dir);
+        inspected.push((target, report));
+    }
+
+    let check_values: Vec<serde_json::Value> = inspected
+        .iter()
+        .map(|(target, report)| {
+            report.to_diagnostic_json(Some(target.scope), target.repository_id.as_deref())
+        })
+        .collect();
+
+    let non_local: Vec<&(WalMountTarget, WalMountReport)> = inspected
+        .iter()
+        .filter(|(_, report)| report.status != WalMountSafety::Local)
+        .collect();
+
+    if allow_writes && !non_local.is_empty() && !allow_unsafe_wal_mount {
+        let diag = json!({
+            "event": "wal_mount_refused",
+            "allow_writes": true,
+            "unsafe_wal_mount_override": false,
+            "persisted": false,
+            "remediation": "Move Anvil state to a local POSIX filesystem or container-owned named volume, or pass --allow-unsafe-wal-mount for this single invocation only.",
+            "checks": check_values,
+        });
+        if let Ok(line) = serde_json::to_string(&diag) {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "{line}");
+        }
+
+        let summary_parts: Vec<String> = non_local
+            .iter()
+            .take(3)
+            .map(|(target, report)| {
+                let fs_label = report.fs_type.as_deref().unwrap_or("unavailable");
+                format!(
+                    "{}={} (status={}, fs_type={})",
+                    target.scope,
+                    redact_text(&report.state_dir.display().to_string()),
+                    report.status.as_str(),
+                    fs_label
+                )
+            })
+            .collect();
+        let extra = if non_local.len() > 3 {
+            format!(" (+{} more)", non_local.len() - 3)
+        } else {
+            String::new()
+        };
+        let msg = format!(
+            "refusing writable startup (--allow-writes) on unsafe or unknown SQLite WAL state mount(s): {}{extra}. Move state to a local POSIX filesystem or container-owned named volume, or pass --allow-unsafe-wal-mount for this invocation only.",
+            summary_parts.join("; ")
+        );
+        return Err(CliError::Server(ServerError::InvalidConfig(
+            bound_error_message(&msg),
+        )));
+    }
+
+    Ok((check_values, !non_local.is_empty()))
+}
+
 struct ReadinessInfo<'a> {
     json_mode: bool,
     url: &'a str,
     host: &'a str,
     port: u16,
     allow_writes: bool,
+    allow_unsafe_wal_mount: bool,
+    has_non_local_wal_mount: bool,
+    wal_mount_checks: &'a [serde_json::Value],
     allow_non_loopback: bool,
     public_port: Option<u16>,
     auth_mode: WebAuthMode,
@@ -1432,6 +1610,11 @@ fn emit_readiness(info: ReadinessInfo<'_>) -> Result<(), CliError> {
         data.insert("host".to_owned(), json!(info.host));
         data.insert("port".to_owned(), json!(info.port));
         data.insert("allow_writes".to_owned(), json!(info.allow_writes));
+        data.insert(
+            "unsafe_wal_mount_override".to_owned(),
+            json!(info.allow_unsafe_wal_mount),
+        );
+        data.insert("wal_mount_checks".to_owned(), json!(info.wal_mount_checks));
         data.insert(
             "allow_non_loopback".to_owned(),
             json!(info.allow_non_loopback),
@@ -1497,6 +1680,17 @@ fn emit_readiness(info: ReadinessInfo<'_>) -> Result<(), CliError> {
         if let Some(hint) = info.legacy_settings_import_hint {
             writeln!(stdout, "Note: {hint}")?;
         }
+        if info.allow_unsafe_wal_mount {
+            writeln!(
+                stdout,
+                "Warning: --allow-unsafe-wal-mount active for this invocation only (not persisted; SQLite WAL journal and lock semantics unchanged)"
+            )?;
+        } else if info.has_non_local_wal_mount {
+            writeln!(
+                stdout,
+                "Warning: non-local or unknown SQLite WAL state mount detected (read-only mode continuing with diagnostics)"
+            )?;
+        }
         writeln!(
             stdout,
             "Mode: {} (auth={})",
@@ -1512,6 +1706,24 @@ fn emit_readiness(info: ReadinessInfo<'_>) -> Result<(), CliError> {
     if let Some(hint) = info.legacy_settings_import_hint {
         let mut stderr = io::stderr().lock();
         let _ = writeln!(stderr, "Note: {hint}");
+    }
+    if info.allow_unsafe_wal_mount || info.has_non_local_wal_mount {
+        let diag = json!({
+            "event": if info.allow_unsafe_wal_mount {
+                "wal_mount_override"
+            } else {
+                "wal_mount_warning"
+            },
+            "allow_writes": info.allow_writes,
+            "unsafe_wal_mount_override": info.allow_unsafe_wal_mount,
+            "persisted": false,
+            "journal_and_lock_semantics_unchanged": true,
+            "checks": info.wal_mount_checks,
+        });
+        if let Ok(line) = serde_json::to_string(&diag) {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "{line}");
+        }
     }
     Ok(())
 }
