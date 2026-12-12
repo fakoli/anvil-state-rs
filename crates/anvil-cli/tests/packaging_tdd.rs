@@ -972,6 +972,8 @@ fn workspace_lockfile_and_packaging_files_are_public_safe_and_policy_clean() {
         "deploy/compose.proxy.yml",
         "docs/container-deployment.md",
         "docs/web-setup.md",
+        "scripts/container_acceptance.py",
+        "tests/container_acceptance_test.py",
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
         "apps/web/playwright.config.ts",
@@ -1928,4 +1930,221 @@ fn packaging_tdd_import_handoff_docs_commands_resolve_and_are_public_safe() {
             }
         }
     }
+}
+
+fn validate_ci_container_smoke_policy(ci_raw: &str) -> Result<(), String> {
+    if ci_raw.contains('\t') {
+        return Err("ci.yml must not contain raw tab indentation".to_owned());
+    }
+    let doc: Value =
+        serde_saphyr::from_str(ci_raw).map_err(|e| format!("ci.yml is not valid YAML 1.2: {e}"))?;
+
+    // 1. Top-level permissions stay strictly read-only (`contents: read` only); no package publish perms.
+    let perms = doc
+        .get("permissions")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "ci.yml must declare top-level permissions".to_owned())?;
+    if perms.len() != 1 || perms.get("contents").and_then(Value::as_str) != Some("read") {
+        return Err(format!(
+            "ci.yml permissions must be strictly contents: read (got {perms:?})"
+        ));
+    }
+
+    let jobs = doc
+        .get("jobs")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "ci.yml must declare top-level jobs".to_owned())?;
+
+    // 2. Every job must forbid permission escalation and enforce `persist-credentials: false` on checkout.
+    for (job_name, job_val) in jobs {
+        if job_val.get("permissions").is_some() {
+            return Err(format!(
+                "ci.yml job `{job_name}` must not declare job-level permissions escalation"
+            ));
+        }
+        let steps = job_val
+            .get("steps")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("ci.yml job `{job_name}` must declare steps"))?;
+        for step in steps {
+            if step
+                .get("uses")
+                .and_then(Value::as_str)
+                .is_some_and(|u| u.starts_with("actions/checkout@"))
+                && step
+                    .get("with")
+                    .and_then(|w| w.get("persist-credentials"))
+                    .and_then(Value::as_bool)
+                    != Some(false)
+            {
+                return Err(format!(
+                    "ci.yml job `{job_name}` checkout must set persist-credentials: false"
+                ));
+            }
+        }
+    }
+
+    // 3. Zero registry publishing or login credentials anywhere in PR/main CI.
+    let uses = collect_all_uses(&doc);
+    for (job_name, action) in &uses {
+        if action.starts_with("docker/login-action@")
+            || action.starts_with("docker/build-push-action@")
+        {
+            return Err(format!(
+                "ci.yml job `{job_name}` must not use container publish/login action `{action}`"
+            ));
+        }
+    }
+    let runs = collect_all_run_scripts(&doc);
+    for (job_name, step_name, script) in &runs {
+        for forbidden in ["docker push", "docker login", "ghcr.io", "push: true"] {
+            if script.contains(forbidden) {
+                return Err(format!(
+                    "ci.yml {job_name}/{step_name} must not perform registry publishing (`{forbidden}`)"
+                ));
+            }
+        }
+    }
+
+    // 4. Rust `check` job stays 100% Node-free AND Docker-free.
+    if uses.iter().any(|(j, u)| {
+        j == "check" && (u.starts_with("actions/setup-node@") || u.starts_with("docker/"))
+    }) {
+        return Err("ci.yml `check` job must remain Node-free and Docker-free".to_owned());
+    }
+    let check_runs: String = runs
+        .iter()
+        .filter(|(j, _, _)| j == "check")
+        .map(|(_, _, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in [
+        "docker",
+        "podman",
+        "container_acceptance.py",
+        "npm ",
+        "npx ",
+    ] {
+        if check_runs.contains(forbidden) {
+            return Err(format!(
+                "ci.yml `check` job must remain Node-free and Docker-free (found `{forbidden}`)"
+            ));
+        }
+    }
+
+    // 5. Dedicated `container-smoke` job (`Container Image & Smoke`) runs compose validation,
+    //    acceptance unit tests, live `python3 scripts/container_acceptance.py`, and `if: always()`
+    //    lingering-container verification.
+    let smoke_job = jobs
+        .get("container-smoke")
+        .ok_or_else(|| "ci.yml must define a dedicated `container-smoke` job".to_owned())?;
+    if smoke_job.get("name").and_then(Value::as_str) != Some("Container Image & Smoke") {
+        return Err(
+            "ci.yml `container-smoke` job name must be `Container Image & Smoke`".to_owned(),
+        );
+    }
+    let smoke_runs: String = runs
+        .iter()
+        .filter(|(j, _, _)| j == "container-smoke")
+        .map(|(_, _, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for required_cmd in [
+        "docker compose -f deploy/compose.yml config",
+        "docker compose -f deploy/compose.yml -f deploy/compose.proxy.yml config",
+        "container_acceptance_test.py",
+        "python3 scripts/container_acceptance.py",
+    ] {
+        if !smoke_runs.contains(required_cmd) {
+            return Err(format!(
+                "ci.yml `container-smoke` job must run `{required_cmd}`"
+            ));
+        }
+    }
+
+    let smoke_steps = smoke_job
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "ci.yml `container-smoke` must declare steps".to_owned())?;
+    let has_always_cleanup_guard = smoke_steps.iter().any(|step| {
+        step.get("if").and_then(Value::as_str) == Some("always()")
+            && step
+                .get("run")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.contains("anvil.acceptance.run") && r.contains("docker ps -a"))
+    });
+    if !has_always_cleanup_guard {
+        return Err(
+            "ci.yml `container-smoke` must include an `if: always()` lingering-container verification step"
+                .to_owned(),
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn packaging_tdd_ci_container_smoke_policy_and_negative_mutations() {
+    let root = repo_root();
+    let ci_raw = fs::read_to_string(root.join(".github/workflows/ci.yml"))
+        .expect(".github/workflows/ci.yml must exist");
+
+    // Live `.github/workflows/ci.yml` must pass all container-smoke, least-privilege, and isolation guards.
+    validate_ci_container_smoke_policy(&ci_raw)
+        .unwrap_or_else(|e| panic!("ci.yml failed container smoke policy audit: {e}"));
+
+    // Negative mutation 1: removing `persist-credentials: false` must fail the audit.
+    let no_persist_false =
+        ci_raw.replacen("persist-credentials: false", "persist-credentials: true", 1);
+    assert!(
+        validate_ci_container_smoke_policy(&no_persist_false).is_err(),
+        "removing persist-credentials: false must fail CI policy audit"
+    );
+
+    // Negative mutation 2: adding `packages: write` publishing permission must fail the audit.
+    let with_pkg_write = ci_raw.replacen(
+        "permissions:\n  contents: read",
+        "permissions:\n  contents: read\n  packages: write",
+        1,
+    );
+    assert!(
+        validate_ci_container_smoke_policy(&with_pkg_write).is_err(),
+        "adding packages: write to PR CI must fail CI policy audit"
+    );
+
+    // Negative mutation 3: introducing `docker` into the Rust `check` job must fail the audit.
+    let docker_in_check = ci_raw.replacen(
+        "run: cargo fmt --all -- --check",
+        "run: cargo fmt --all -- --check && docker --version",
+        1,
+    );
+    assert!(
+        validate_ci_container_smoke_policy(&docker_in_check).is_err(),
+        "adding Docker to Rust `check` job must fail CI policy audit"
+    );
+
+    // Negative mutation 4: removing `python3 scripts/container_acceptance.py` must fail the audit.
+    let missing_acceptance =
+        ci_raw.replace("python3 scripts/container_acceptance.py", "echo skipped");
+    assert!(
+        validate_ci_container_smoke_policy(&missing_acceptance).is_err(),
+        "removing container_acceptance.py from container-smoke must fail CI policy audit"
+    );
+
+    // Negative mutation 5: removing `if: always()` lingering-container check must fail the audit.
+    let missing_always = ci_raw.replace("if: always()", "if: success()");
+    assert!(
+        validate_ci_container_smoke_policy(&missing_always).is_err(),
+        "weakening lingering-container check from if: always() must fail CI policy audit"
+    );
+
+    // Negative mutation 6: adding `docker push` inside `container-smoke` must fail the audit.
+    let with_push = ci_raw.replace(
+        "python3 scripts/container_acceptance.py",
+        "python3 scripts/container_acceptance.py && docker push ghcr.io/example/anvil-rs:latest",
+    );
+    assert!(
+        validate_ci_container_smoke_policy(&with_push).is_err(),
+        "adding docker push to PR CI must fail CI policy audit"
+    );
 }

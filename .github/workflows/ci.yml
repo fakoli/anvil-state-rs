@@ -214,3 +214,37 @@ jobs:
 
       - name: Run cargo audit
         run: cargo audit
+
+  container-smoke:
+    name: Container Image & Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate Compose templates
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f deploy/compose.yml config >/dev/null
+          docker compose -f deploy/compose.yml -f deploy/compose.proxy.yml config >/dev/null
+
+      - name: Run container qualification unit tests
+        run: python3 -m unittest discover -s tests -p container_acceptance_test.py -v
+
+      - name: Run hardened container smoke acceptance
+        run: python3 scripts/container_acceptance.py
+
+      - name: Verify zero lingering acceptance containers
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          lingering="$(docker ps -a --filter 'label=anvil.acceptance.run' -q)"
+          if [ -n "$lingering" ]; then
+            echo "ERROR: lingering acceptance containers detected:" >&2
+            docker ps -a --filter 'label=anvil.acceptance.run' >&2
+            exit 1
+          fi
