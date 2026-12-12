@@ -957,6 +957,7 @@ fn workspace_lockfile_and_packaging_files_are_public_safe_and_policy_clean() {
         "/Users/",
         "C:\\Users\\",
         "localhost",
+        ".ts.net",
         "ghp_",
         "pypi-Ag",
         "-----BEGIN ",
@@ -967,6 +968,9 @@ fn workspace_lockfile_and_packaging_files_are_public_safe_and_policy_clean() {
         "pyproject.toml",
         "Dockerfile",
         ".dockerignore",
+        "deploy/compose.yml",
+        "deploy/compose.proxy.yml",
+        "docs/container-deployment.md",
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
         "apps/web/playwright.config.ts",
@@ -1461,6 +1465,254 @@ fn packaging_tdd_dockerfile_and_dockerignore_hardening_policy() {
         assert!(
             lines.contains(&required),
             ".dockerignore missing required entry `{required}`"
+        );
+    }
+}
+
+fn validate_compose_hardening(raw_yaml: &str) -> Result<(), String> {
+    if raw_yaml.contains('\t') {
+        return Err("compose YAML must not contain raw tab indentation".to_owned());
+    }
+    let doc: Value =
+        serde_saphyr::from_str(raw_yaml).map_err(|e| format!("invalid YAML 1.2: {e}"))?;
+    let svc = doc
+        .get("services")
+        .and_then(|s| s.get("anvil-web"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| "compose file must define services.anvil-web".to_owned())?;
+
+    if svc.get("read_only").and_then(Value::as_bool) != Some(true) {
+        return Err("services.anvil-web must set `read_only: true`".to_owned());
+    }
+    let user = svc
+        .get("user")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "services.anvil-web must set non-root numeric `user`".to_owned())?;
+    let (uid_s, gid_s) = user
+        .split_once(':')
+        .ok_or_else(|| format!("services.anvil-web user `{user}` must be UID:GID"))?;
+    let uid: u32 = uid_s
+        .parse()
+        .map_err(|_| format!("non-numeric UID `{uid_s}`"))?;
+    let gid: u32 = gid_s
+        .parse()
+        .map_err(|_| format!("non-numeric GID `{gid_s}`"))?;
+    if uid == 0 || gid == 0 {
+        return Err(format!("services.anvil-web user `{user}` must be non-root"));
+    }
+
+    let cap_drop = svc
+        .get("cap_drop")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "services.anvil-web must declare `cap_drop: [ALL]`".to_owned())?;
+    if !cap_drop.iter().any(|v| v.as_str() == Some("ALL")) {
+        return Err("services.anvil-web cap_drop must include `ALL`".to_owned());
+    }
+
+    let sec_opt = svc
+        .get("security_opt")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "services.anvil-web must declare `security_opt`".to_owned())?;
+    if !sec_opt
+        .iter()
+        .any(|v| v.as_str() == Some("no-new-privileges:true"))
+    {
+        return Err(
+            "services.anvil-web security_opt must include `no-new-privileges:true`".to_owned(),
+        );
+    }
+
+    let tmpfs = svc
+        .get("tmpfs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "services.anvil-web must declare `tmpfs` for `/tmp`".to_owned())?;
+    if !tmpfs
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|t| t == "/tmp" || t.starts_with("/tmp:"))
+    {
+        return Err("services.anvil-web tmpfs must mount `/tmp`".to_owned());
+    }
+
+    let ports = svc
+        .get("ports")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "services.anvil-web must publish loopback port".to_owned())?;
+    if ports.is_empty()
+        || !ports
+            .iter()
+            .filter_map(Value::as_str)
+            .all(|p| p.starts_with("127.0.0.1:"))
+    {
+        return Err(
+            "services.anvil-web ports must bind strictly to `127.0.0.1:` loopback".to_owned(),
+        );
+    }
+
+    let volumes = svc
+        .get("volumes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "services.anvil-web must declare volumes".to_owned())?;
+    if !volumes
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|v| v == "anvil-state:/var/lib/anvil")
+    {
+        return Err(
+            "services.anvil-web must mount named volume `anvil-state:/var/lib/anvil`".to_owned(),
+        );
+    }
+    if !volumes
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|v| v.ends_with(":/workspaces:ro"))
+    {
+        return Err(
+            "services.anvil-web must mount `/workspaces` read-only (`:ro`) by default".to_owned(),
+        );
+    }
+    if doc
+        .get("volumes")
+        .and_then(Value::as_object)
+        .is_none_or(|m| !m.contains_key("anvil-state"))
+    {
+        return Err("top-level `volumes` must declare `anvil-state`".to_owned());
+    }
+
+    let hc_test = svc
+        .get("healthcheck")
+        .and_then(|h| h.get("test"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "services.anvil-web must declare exec-form healthcheck.test".to_owned())?;
+    let hc_strs: Vec<&str> = hc_test.iter().filter_map(Value::as_str).collect();
+    if !hc_strs.contains(&"CMD")
+        || !hc_strs.contains(&"/usr/local/bin/anvil-rs")
+        || !hc_strs.contains(&"healthcheck")
+    {
+        return Err(
+            "services.anvil-web healthcheck must use `[\"CMD\", \"/usr/local/bin/anvil-rs\", \"web\", \"healthcheck\"]`"
+                .to_owned(),
+        );
+    }
+
+    if svc.get("stop_signal").and_then(Value::as_str) != Some("SIGTERM") {
+        return Err("services.anvil-web must set `stop_signal: SIGTERM`".to_owned());
+    }
+    if raw_yaml.contains("--allow-writes") {
+        return Err(
+            "default deploy/compose.yml must remain read-only (no `--allow-writes`)".to_owned(),
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn packaging_tdd_compose_and_container_docs_hardening_policy() {
+    let root = repo_root();
+
+    // 1. Base Compose file hardening + negative mutation checks.
+    let compose_raw =
+        fs::read_to_string(root.join("deploy/compose.yml")).expect("deploy/compose.yml must exist");
+    validate_compose_hardening(&compose_raw)
+        .unwrap_or_else(|err| panic!("deploy/compose.yml failed hardening policy: {err}"));
+
+    assert!(
+        validate_compose_hardening(&compose_raw.replace("read_only: true", "read_only: false"))
+            .is_err(),
+        "removing read_only: true must fail compose policy"
+    );
+    assert!(
+        validate_compose_hardening(&compose_raw.replace("- ALL", "- NET_RAW")).is_err(),
+        "removing cap_drop: ALL must fail compose policy"
+    );
+    assert!(
+        validate_compose_hardening(
+            &compose_raw.replace("no-new-privileges:true", "apparmor:unconfined")
+        )
+        .is_err(),
+        "removing no-new-privileges:true must fail compose policy"
+    );
+    assert!(
+        validate_compose_hardening(&compose_raw.replace("10001:10001", "0:0")).is_err(),
+        "root user 0:0 must fail compose policy"
+    );
+    assert!(
+        validate_compose_hardening(&compose_raw.replace(":/workspaces:ro", ":/workspaces:rw"))
+            .is_err(),
+        "writable default /workspaces mount must fail compose policy"
+    );
+
+    // 2. Proxy overlay hardening & authenticated writable configuration.
+    let proxy_raw = fs::read_to_string(root.join("deploy/compose.proxy.yml"))
+        .expect("deploy/compose.proxy.yml must exist");
+    assert!(
+        !proxy_raw.contains('\t'),
+        "deploy/compose.proxy.yml must not contain raw tab indentation"
+    );
+    let proxy_doc: Value = serde_saphyr::from_str(&proxy_raw)
+        .unwrap_or_else(|e| panic!("deploy/compose.proxy.yml must be valid YAML 1.2: {e}"));
+    let proxy_svc = proxy_doc
+        .get("services")
+        .and_then(|s| s.get("anvil-web"))
+        .and_then(Value::as_object)
+        .expect("deploy/compose.proxy.yml must define services.anvil-web");
+    assert_eq!(
+        proxy_svc.get("read_only").and_then(Value::as_bool),
+        Some(true)
+    );
+    let proxy_cmd: Vec<&str> = proxy_svc
+        .get("command")
+        .and_then(Value::as_array)
+        .expect("deploy/compose.proxy.yml must declare exec-form command array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for required_arg in [
+        "--allow-non-loopback",
+        "--browse-root",
+        "/workspaces",
+        "--allow-writes",
+        "--auth-mode",
+        "--api-key-file",
+        "/run/secrets/anvil_web_api_key",
+        "--allowed-origin",
+    ] {
+        assert!(
+            proxy_cmd.contains(&required_arg),
+            "deploy/compose.proxy.yml command must include `{required_arg}`"
+        );
+    }
+    assert!(
+        proxy_doc
+            .get("secrets")
+            .and_then(|s| s.get("anvil_web_api_key"))
+            .is_some(),
+        "deploy/compose.proxy.yml must mount API key via Compose secrets (not inline literal)"
+    );
+
+    // 3. Container deployment guide coverage.
+    let docs_raw = fs::read_to_string(root.join("docs/container-deployment.md"))
+        .expect("docs/container-deployment.md must exist");
+    for required_topic in [
+        "/var/lib/anvil",
+        "/workspaces",
+        "/host-anvil",
+        "anvil-rs web healthcheck",
+        "/api/v2/healthz",
+        "--auth-mode api-key",
+        "--auth-mode tailscale",
+        "--allow-unsafe-wal-mount",
+        "anvil.example.test",
+        "/hosts/{id}/api/v2/*",
+        "anvil-rs import --source /host-anvil",
+        "safe.directory",
+        "harness_unavailable",
+        "SIGTERM",
+    ] {
+        assert!(
+            docs_raw.contains(required_topic),
+            "docs/container-deployment.md missing required operational topic `{required_topic}`"
         );
     }
 }
