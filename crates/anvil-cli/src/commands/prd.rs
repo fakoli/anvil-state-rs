@@ -345,7 +345,7 @@ fn validate_symlink_safe_write_target(path: &Path, allow_replace: bool) -> Resul
     }
 }
 
-fn resolve_decision_prd_source_file(
+fn resolve_scoped_prd_source_file(
     ws: &ResolvedWorkspace,
     prd_id: &PrdId,
     explicit: Option<&Path>,
@@ -407,11 +407,11 @@ TODO: Who needs this change and why?
 - R001: TODO: Which behavior must the product support?
 ";
 
-// These sections count bullet items as decisions. Keep their prompts outside lists.
+// Standalone non-goal paragraphs become mandatory packet controls. Keep the prompt in a comment.
 const STANDARD_SECTIONS: &str = "
 ## Non-Goals
 
-TODO: List exclusions as bullets.
+<!-- TODO: List exclusions as bullets. -->
 
 ## Acceptance Criteria
 
@@ -536,14 +536,26 @@ pub(super) fn handle_assess(
     ws: &ResolvedWorkspace,
 ) -> Result<(String, Value), CliError> {
     let store = Store::open(&ws.state_dir)?;
-    let prd_id = match id.as_deref().or(global.prd.as_deref()) {
+    let requested = id.as_deref().or(global.prd.as_deref());
+    let mut prd_id = match requested {
         Some(raw) => normalize_prd_input(raw)?,
         None => match resolve_target_prd(&store, None) {
             Ok(existing) => existing,
-            Err(_) => PrdId::new("PRD-default")?,
+            Err(CliError::NotFound(_) | CliError::AmbiguousPrd { .. }) => {
+                PrdId::new("PRD-default")?
+            }
+            Err(err) => return Err(err),
         },
     };
-    let source_path = resolve_prd_source_file(ws, &prd_id, file.as_deref())?;
+    let source_path = match resolve_scoped_prd_source_file(ws, &prd_id, file.as_deref()) {
+        // A checkout draft can still be assessed when the only registered PRD
+        // has lost its source. Never label the draft as that named PRD.
+        Err(CliError::NotFound(_)) if requested.is_none() && !is_default_prd(&prd_id) => {
+            prd_id = PrdId::new("PRD-default")?;
+            resolve_scoped_prd_source_file(ws, &prd_id, None)?
+        }
+        result => result?,
+    };
     let (_, parsed) = read_and_parse_prd_file(&source_path)?;
     let report = assess_behavioral_readiness_with_profile(&parsed, profile);
     let mut lines = vec![format!(
@@ -677,7 +689,7 @@ pub fn handle_prd(
                     Err(other) => return Err(other),
                 },
             };
-            let source_path = resolve_decision_prd_source_file(ws, &prd_id, file.as_deref())?;
+            let source_path = resolve_scoped_prd_source_file(ws, &prd_id, file.as_deref())?;
             let (raw_text, parsed) = read_and_parse_prd_file(&source_path)?;
             let report = extract_prd_decisions_from_parsed(prd_id.as_str(), &raw_text, &parsed);
             let count = report.decisions.len();
@@ -743,7 +755,7 @@ pub fn handle_prd(
                 )));
             }
             let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
-            let source_path = resolve_decision_prd_source_file(ws, &prd_id, file.as_deref())?;
+            let source_path = resolve_scoped_prd_source_file(ws, &prd_id, file.as_deref())?;
             let raw_text = read_bounded_utf8_with_limit(&source_path, MAX_PRD_BYTES)?;
             let resolved = apply_prd_decision_resolution(
                 prd_id.as_str(),
@@ -833,13 +845,28 @@ pub fn handle_prd(
             let mut lineage = store.get_prd_lineage(&prd_id)?;
             let managed_path = ws.managed_prd_path(&prd_id);
             let approval_current = lineage.is_approval_current();
-            let mut context = if fs::symlink_metadata(&ws.managed_prds_dir)
+            let context = if fs::symlink_metadata(&ws.managed_prds_dir)
                 .is_ok_and(|meta| meta.is_dir())
                 && fs::symlink_metadata(&managed_path).is_ok_and(|meta| meta.is_file())
             {
                 read_bounded_utf8_with_limit(&managed_path, MAX_PRD_BYTES)
                     .ok()
                     .and_then(|source| lineage.current_rich_context(&sha256_hex(source.as_bytes())))
+                    .filter(|context| {
+                        // A Markdown entity may hide a sensitive key from the raw
+                        // text scrubber. Its definition can be in a different block.
+                        context
+                            .sections
+                            .iter()
+                            .flat_map(|section| &section.blocks)
+                            .all(|block| {
+                                !contains_secret_literal(&block.markdown)
+                                    && !block
+                                        .asset_references
+                                        .iter()
+                                        .any(|target| contains_secret_literal(target))
+                            })
+                    })
                     .cloned()
             } else {
                 None
@@ -857,19 +884,15 @@ pub fn handle_prd(
                 lineage.title,
                 managed_path.display()
             );
-            if let Some(context) = &mut context {
-                for section in &mut context.sections {
+            if let Some(context) = &context {
+                for section in &context.sections {
                     text.push_str(&format!("\n\n## {}\n", section.heading));
-                    for block in &mut section.blocks {
-                        block.markdown = redact_text(&block.markdown);
-                        for reference in &mut block.asset_references {
-                            *reference = redact_text(reference);
-                        }
+                    for block in &section.blocks {
                         text.push_str(&block.markdown);
                     }
                 }
             } else if !lineage.revisions.is_empty() {
-                text.push_str("\nRich context unavailable: managed source is missing, unreadable or out of date.");
+                text.push_str("\nRich context unavailable: managed source is missing, unreadable, out of date or requires redaction.");
             }
             Ok((
                 text,

@@ -1064,6 +1064,14 @@ fn cli_rich_prd_templates_are_offline_parseable_and_described() {
         assert_eq!(parsed.title, "Demo Service");
         assert!(markdown.contains("TODO"));
         assert_eq!(markdown.contains("## Non-Goals"), profile != "lean");
+        if profile != "lean" {
+            assert!(markdown.contains("## Non-Goals\n\n<!-- TODO:"));
+        }
+        assert!(
+            parsed.non_goals.is_empty(),
+            "{profile}: {:?}",
+            parsed.non_goals
+        );
         assert_eq!(
             parsed.rich_context.sections.len(),
             if profile == "rich" { 6 } else { 0 }
@@ -1152,8 +1160,7 @@ fn cli_rich_prd_template_output_preserves_existing_files_and_rejects_unsafe_inpu
     );
 }
 
-#[test]
-fn cli_rich_prd_profiles_and_show_follow_only_the_current_managed_revision() {
+fn rich_prd_checkout() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let repo = temp.path().join("repo");
@@ -1167,17 +1174,99 @@ fn cli_rich_prd_profiles_and_show_follow_only_the_current_managed_revision() {
             .unwrap()
             .success()
     );
+    run_rich_prd(&temp, &["init"]);
+    temp
+}
+
+fn run_rich_prd(temp: &tempfile::TempDir, args: &[&str]) -> (Value, String) {
+    let home = temp.path().join("home");
     let env = [
         ("HOME", home.to_str().unwrap()),
         ("ANVIL_WEB_AUTO_ENROLL", "0"),
     ];
-    let run = |args: &[&str]| {
-        let (ok, json, stdout, stderr) = run_cli_with_env(Some(&repo), &env, args);
-        assert!(ok, "{args:?}: {stdout} {stderr}");
-        (json["data"].clone(), stdout)
-    };
+    let (ok, json, stdout, stderr) = run_cli_with_env(Some(&temp.path().join("repo")), &env, args);
+    assert!(ok, "{args:?}: {stdout} {stderr}");
+    (json["data"].clone(), stdout)
+}
+
+#[test]
+fn cli_rich_prd_show_withholds_markdown_when_resolved_destinations_need_redaction() {
+    let temp = rich_prd_checkout();
+    let destination = "https://example.test/map?tok&#101;n=synthetic_test_value";
+    for link in [
+        format!("[view]({destination})"),
+        format!("[view][design]\n\n### References\n\n[design]: {destination}"),
+        format!("[view][design]\n\n## Notes\n\n[design]: {destination}"),
+    ] {
+        let source = format!(
+            "{}\n## Problem Statement\n\nUnrelated narrative.\n\n## Target Users & Journeys\n\n{link}\n",
+            sample_prd_markdown("Draft review")
+        );
+        fs::write(temp.path().join("repo/prd.md"), source).unwrap();
+        run_rich_prd(&temp, &["prd", "parse", "--file", "prd.md"]);
+        let (data, json) = run_rich_prd(&temp, &["prd", "show", "--json"]);
+        let (_, human) = run_rich_prd(&temp, &["prd", "show"]);
+        assert!(
+            data["rich_context"].is_null(),
+            "resolved link must suppress the context"
+        );
+        assert!(human.contains("Rich context unavailable"));
+        for output in [json, human] {
+            assert!(!output.contains("synthetic_test_value"));
+            assert!(!output.contains("Unrelated narrative."));
+        }
+    }
+}
+
+#[test]
+fn cli_rich_prd_assess_never_substitutes_the_checkout_default_for_a_named_prd() {
+    let temp = rich_prd_checkout();
+    let repo = temp.path().join("repo");
+    let home = temp.path().join("home");
+    let default = sample_prd_markdown("Default");
+    let release = sample_prd_markdown("Release");
+    fs::write(repo.join("prd.md"), &default).unwrap();
+    fs::write(repo.join("release.md"), &release).unwrap();
+    let assess = ["prd", "assess", "--profile", "rich", "--json"];
+    let (initial, _) = run_rich_prd(&temp, &assess);
+    assert_eq!(initial["prd_id"], "PRD-default");
+    assert_eq!(
+        initial["source_sha256"],
+        anvil_core::sha256_hex(default.as_bytes())
+    );
+    let (parsed, _) = run_rich_prd(
+        &temp,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "v4",
+            "--file",
+            "release.md",
+            "--json",
+        ],
+    );
+    fs::remove_file(parsed["managed_prd_path"].as_str().unwrap()).unwrap();
+    for option in ["--id", "--prd"] {
+        let args = [&assess[..], &[option, "v4"]].concat();
+        let (ok, error, _, _) =
+            run_cli_with_env(Some(&repo), &[("HOME", home.to_str().unwrap())], &args);
+        assert!(!ok, "{option} v4 must not use the default PRD");
+        assert_eq!(error["error"]["code"], "not_found");
+        let (explicit, _) = run_rich_prd(&temp, &[&args[..], &["--file", "release.md"]].concat());
+        assert_eq!(explicit["source_sha256"], parsed["source_sha256"]);
+    }
+    let (fallback, _) = run_rich_prd(&temp, &assess);
+    assert_eq!(fallback, initial);
+}
+
+#[test]
+fn cli_rich_prd_profiles_and_show_follow_only_the_current_managed_revision() {
+    let temp = rich_prd_checkout();
+    let repo = temp.path().join("repo");
+    let home = temp.path().join("home");
+    let run = |args: &[&str]| run_rich_prd(&temp, args);
     let data = |args: &[&str]| run(&[&["--json", "--prd", "v0-4"][..], args].concat()).0;
-    run(&["init"]);
     let (_, draft) = run(&[
         "prd",
         "template",
@@ -1238,7 +1327,7 @@ fn cli_rich_prd_profiles_and_show_follow_only_the_current_managed_revision() {
     }
     let (ok, error, _, _) = run_cli_with_env(
         Some(&repo),
-        &env,
+        &[("HOME", home.to_str().unwrap())],
         &["prd", "assess", "--profile", "release", "--json"],
     );
     assert!(!ok);
