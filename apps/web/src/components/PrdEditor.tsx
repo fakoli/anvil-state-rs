@@ -61,7 +61,11 @@ function applyMarkdownEdit(markdown: string, next: string): string {
 
   const newline = markdown.match(/\r\n?|\n/)?.[0] ?? "\n";
   const inserted = next.slice(start, nextEnd).replace(/\n/g, newline);
-  return markdown.slice(0, rawOffset(start)) + inserted + markdown.slice(rawOffset(end));
+  // A bare CR and a separate LF must remain two line breaks at either seam.
+  function join(left: string, right: string): string {
+    return left.endsWith("\r") && right.startsWith("\n") ? left + "\r" + right : left + right;
+  }
+  return join(join(markdown.slice(0, rawOffset(start)), inserted), markdown.slice(rawOffset(end)));
 }
 
 // Only the server's parsed references become links. Keep code and diagram source literal.

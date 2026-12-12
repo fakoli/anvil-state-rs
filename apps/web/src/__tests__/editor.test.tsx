@@ -1,6 +1,6 @@
 import { PrdEditor } from "../components/PrdEditor";
 import type { PrdDocumentResponseV2 } from "../api/schema.generated";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { AnvilApiClient } from "../api/client";
@@ -60,6 +60,20 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     expect(onSavePrd.mock.calls[0]?.[0].markdown).toBe(expectedMarkdown);
     const { getRetryRequest } = onRegisterCasHandlers.mock.calls.at(-1)?.[0];
     expect(getRetryRequest({ ...prd, revision: 2 }).request.markdown).toBe(expectedMarkdown);
+
+    const latest = { ...prd, revision: 2, markdown: "A\nB\rC\nD" };
+    const handlers = onRegisterCasHandlers.mock.calls.at(-1)?.[0];
+    act(() => handlers.adoptServer(latest));
+    for (const [edit, expected] of [
+      ["A\nB\n\nC\nD", "A\nB\r\r\nC\nD"],
+      ["A\nB\nC\nD", "A\nB\rC\nD"],
+      ["A\nB\n\nD", "A\nB\r\r\nD"],
+    ] as const) {
+      fireEvent.change(textarea, { target: { value: edit } });
+      expect(textarea.value).toBe(edit);
+      expect(onRegisterCasHandlers.mock.calls.at(-1)?.[0].getRetryRequest(latest).request.markdown)
+        .toBe(expected);
+    }
   });
 
   it("inspects the saved PRD, keeps fragments literal and hides old context during edits", () => {
