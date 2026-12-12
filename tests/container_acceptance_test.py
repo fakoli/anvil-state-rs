@@ -1,0 +1,281 @@
+"""Unit tests for the reproducible container qualification harness (`v0.4-containerized-anvil:T015`).
+
+Verifies fail-closed evaluation for missing architectures, emulated performance claims,
+breached size/RSS/startup thresholds, insufficient raw samples, stale fixture/image/git
+digests, lingering containers, and guaranteed container cleanup after smoke failure.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from typing import Any
+from unittest import mock
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import container_acceptance as ca  # noqa: E402
+
+
+def make_valid_report(
+    architecture: str,
+    *,
+    image_digest: str | None = None,
+    fixture_digest: str | None = None,
+    git_sha: str = "0123456789abcdef0123456789abcdef01234567",
+    native: bool = True,
+    compressed_size_mib: float = 48.5,
+    startup_samples_ms: list[float] | None = None,
+    snapshot_reads: int = 100,
+    rss_duration_secs: int = 30,
+    rss_samples_mib: list[float] | None = None,
+    smoke_passed: bool = True,
+    lingering_containers: int = 0,
+) -> dict[str, Any]:
+    default_digest = (
+        "sha256:" + ("a" * 64)
+        if architecture == "linux/amd64"
+        else "sha256:" + ("b" * 64)
+    )
+    startups = (
+        startup_samples_ms
+        if startup_samples_ms is not None
+        else [45.0 + i * 2.0 for i in range(20)]
+    )
+    rss = rss_samples_mib if rss_samples_mib is not None else [21.5] * 30
+    return {
+        "schema_version": ca.SCHEMA_VERSION,
+        "mode": "measure",
+        "architecture": architecture,
+        "native": native,
+        "emulated": not native,
+        "git_sha": git_sha,
+        "image_ref": f"ghcr.io/example/anvil-rs:v0.4.0-{architecture.split('/')[-1]}",
+        "image_digest": image_digest or default_digest,
+        "fixture_digest": fixture_digest or ca.CANONICAL_FIXTURE_DIGEST,
+        "runner": {
+            "os": "Linux",
+            "release": "6.8.0",
+            "machine": "x86_64" if architecture == "linux/amd64" else "aarch64",
+            "arch": architecture,
+            "cpu_count": 4,
+            "python_version": "3.12.0",
+            "docker_version": "27.0.0",
+        },
+        "smoke": {"passed": smoke_passed, "lingering_containers": lingering_containers},
+        "lingering_containers": lingering_containers,
+        "measurements": {
+            "compressed_size_bytes": int(compressed_size_mib * 1024 * 1024),
+            "compressed_size_mib": compressed_size_mib,
+            "startup_samples_ms": startups,
+            "startup_p95_ms": ca.percentile_nearest_rank(startups, 95.0) if startups else None,
+            "snapshot_reads": snapshot_reads,
+            "rss_duration_secs": rss_duration_secs,
+            "rss_samples_mib": rss,
+            "warm_rss_max_mib": max(rss) if rss else None,
+        },
+    }
+
+
+class FakeDockerClient(ca.DockerClient):
+    """In-memory mock Docker client verifying zero host mounts and cleanup on failure."""
+
+    def __init__(self, *, fail_on_cmd_substring: str | None = None) -> None:
+        super().__init__(docker_bin="docker")
+        self.fail_on_cmd_substring = fail_on_cmd_substring
+        self.calls: list[list[str]] = []
+        self.active_containers: set[str] = set()
+
+    def run(
+        self,
+        args: list[str],
+        *,
+        cwd: pathlib.Path | None = None,
+        timeout: float = 300.0,
+        input_bytes: bytes | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[bytes]:
+        self.calls.append(list(args))
+        joined = " ".join(args)
+        if args and args[0] == "run":
+            cid = "deadbeef1234"
+            self.active_containers.add(cid)
+            return subprocess.CompletedProcess(["docker", *args], 0, cid.encode("utf-8"), b"")
+        if args and args[0] == "rm":
+            cid = args[-1]
+            self.active_containers.discard(cid)
+            return subprocess.CompletedProcess(["docker", *args], 0, b"", b"")
+        if args and args[0] == "ps":
+            body = ("\n".join(sorted(self.active_containers)) + "\n").encode("utf-8") if self.active_containers else b""
+            return subprocess.CompletedProcess(["docker", *args], 0, body, b"")
+        if self.fail_on_cmd_substring and self.fail_on_cmd_substring in joined:
+            if check:
+                raise RuntimeError(f"injected failure on {joined}")
+            return subprocess.CompletedProcess(["docker", *args], 1, b"", b"injected error")
+        return subprocess.CompletedProcess(["docker", *args], 0, b"10001\n", b"")
+
+
+class ContainerAcceptanceTests(unittest.TestCase):
+    def test_passing_two_arch_native_qualification_exits_zero(self) -> None:
+        amd64 = make_valid_report("linux/amd64")
+        arm64 = make_valid_report("linux/arm64")
+        res = ca.evaluate_release_qualification(
+            [amd64, arm64],
+            expected_fixture_digest=ca.CANONICAL_FIXTURE_DIGEST,
+            expected_git_sha=amd64["git_sha"],
+            expected_image_digests={
+                "linux/amd64": amd64["image_digest"],
+                "linux/arm64": arm64["image_digest"],
+            },
+        )
+        self.assertTrue(res["passed"], f"expected pass, got failures: {res['failures']}")
+        self.assertEqual(res["failures"], [])
+
+    def test_missing_architecture_fails_closed(self) -> None:
+        amd64 = make_valid_report("linux/amd64")
+        res = ca.evaluate_release_qualification([amd64])
+        self.assertFalse(res["passed"])
+        self.assertTrue(
+            any("missing_architectures" in f and "linux/arm64" in f for f in res["failures"]),
+            res["failures"],
+        )
+
+    def test_emulated_performance_report_is_rejected(self) -> None:
+        amd64 = make_valid_report("linux/amd64")
+        arm64_emulated = make_valid_report("linux/arm64", native=False)
+        res = ca.evaluate_release_qualification([amd64, arm64_emulated])
+        self.assertFalse(res["passed"])
+        self.assertTrue(
+            any("emulated_performance_rejected" in f for f in res["failures"]),
+            res["failures"],
+        )
+
+    def test_breached_compressed_size_rss_and_startup_thresholds_fail_closed(self) -> None:
+        amd64_big = make_valid_report("linux/amd64", compressed_size_mib=60.5)
+        arm64 = make_valid_report("linux/arm64")
+        res_size = ca.evaluate_release_qualification([amd64_big, arm64])
+        self.assertFalse(res_size["passed"])
+        self.assertTrue(any("compressed_size_exceeded" in f for f in res_size["failures"]))
+
+        amd64_rss = make_valid_report("linux/amd64", rss_samples_mib=[22.0] * 29 + [32.5])
+        res_rss = ca.evaluate_release_qualification([amd64_rss, arm64])
+        self.assertFalse(res_rss["passed"])
+        self.assertTrue(any("warm_rss_exceeded" in f for f in res_rss["failures"]))
+
+        amd64_slow = make_valid_report("linux/amd64", startup_samples_ms=[80.0] * 18 + [265.0, 290.0])
+        res_slow = ca.evaluate_release_qualification([amd64_slow, arm64])
+        self.assertFalse(res_slow["passed"])
+        self.assertTrue(any("startup_p95_exceeded" in f for f in res_slow["failures"]))
+
+    def test_insufficient_samples_and_stale_digests_fail_closed(self) -> None:
+        arm64 = make_valid_report("linux/arm64")
+
+        # Insufficient startup samples (< 20)
+        res_samples = ca.evaluate_release_qualification(
+            [make_valid_report("linux/amd64", startup_samples_ms=[50.0] * 19), arm64]
+        )
+        self.assertFalse(res_samples["passed"])
+        self.assertTrue(any("insufficient startup_samples_ms" in f for f in res_samples["failures"]))
+
+        # Stale fixture digest
+        res_fixture = ca.evaluate_release_qualification(
+            [make_valid_report("linux/amd64", fixture_digest="sha256:" + ("f" * 64)), arm64]
+        )
+        self.assertFalse(res_fixture["passed"])
+        self.assertTrue(any("stale_fixture_digest" in f for f in res_fixture["failures"]))
+
+        # Stale image digest
+        res_img = ca.evaluate_release_qualification(
+            [make_valid_report("linux/amd64"), arm64],
+            expected_image_digests={"linux/amd64": "sha256:" + ("9" * 64)},
+        )
+        self.assertFalse(res_img["passed"])
+        self.assertTrue(any("stale_image_digest" in f for f in res_img["failures"]))
+
+        # Stale git SHA
+        res_git = ca.evaluate_release_qualification(
+            [make_valid_report("linux/amd64", git_sha="deadbeef"), arm64],
+            expected_git_sha="1111111111111111111111111111111111111111",
+        )
+        self.assertFalse(res_git["passed"])
+        self.assertTrue(any("stale_git_sha" in f for f in res_git["failures"]))
+
+    def test_smoke_mode_uses_zero_host_mounts_and_cleans_up_after_failure(self) -> None:
+        fake = FakeDockerClient(fail_on_cmd_substring="web healthcheck")
+        with mock.patch.object(ca, "wait_for_healthz", side_effect=RuntimeError("boom")):
+            result = ca.run_smoke_suite(fake, image_ref="anvil-rs:test", run_id="testfail123")
+
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["lingering_containers"], 0)
+        self.assertEqual(fake.active_containers, set())
+
+        # Verify `docker run` used --read-only, non-root, cap-drop=ALL, loopback port, and ZERO host bind mounts.
+        run_calls = [c for c in fake.calls if c and c[0] == "run"]
+        self.assertEqual(len(run_calls), 1)
+        run_args = run_calls[0]
+        self.assertIn("--read-only", run_args)
+        self.assertIn("--cap-drop=ALL", run_args)
+        self.assertIn("--security-opt=no-new-privileges:true", run_args)
+        self.assertNotIn("-v", run_args)
+        self.assertNotIn("--volume", run_args)
+        self.assertNotIn("--mount", run_args)
+
+        # Verify `docker rm -f deadbeef1234` ran in finally despite failure.
+        rm_calls = [c for c in fake.calls if c[:2] == ["rm", "-f"]]
+        self.assertTrue(any("deadbeef1234" in c for c in rm_calls), fake.calls)
+
+    def test_cli_evaluate_subcommand_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            amd64_path = tmp / "amd64.json"
+            arm64_path = tmp / "arm64.json"
+            amd64_path.write_text(json.dumps(make_valid_report("linux/amd64")), encoding="utf-8")
+            arm64_path.write_text(json.dumps(make_valid_report("linux/arm64")), encoding="utf-8")
+
+            ok_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "container_acceptance.py"),
+                    "--mode",
+                    "evaluate",
+                    "--reports",
+                    str(amd64_path),
+                    str(arm64_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+            ok_json = json.loads(ok_proc.stdout)
+            self.assertTrue(ok_json["passed"])
+
+            # Single-architecture evaluation must exit non-zero.
+            fail_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "container_acceptance.py"),
+                    "--mode",
+                    "evaluate",
+                    "--reports",
+                    str(amd64_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(fail_proc.returncode, 0)
+            fail_json = json.loads(fail_proc.stdout)
+            self.assertFalse(fail_json["passed"])
+            self.assertTrue(any("missing_architectures" in f for f in fail_json["failures"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

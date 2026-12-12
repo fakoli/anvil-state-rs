@@ -145,3 +145,34 @@ docker compose -f deploy/compose.yml exec anvil-web \
 - **Git `safe.directory` & host-absolute worktrees:** Bind-mounted repositories owned by a different host UID or linked worktrees containing host-absolute `.git` pointers are diagnosed cleanly by `anvil-rs doctor --json` and workspace snapshots without panicking, leaking raw host paths, or silently modifying host Git config or worktree pointers.
 - **Absent agent CLIs:** By design, the container image excludes `claude`, `codex`, `agy`, `pi`, and provider tokens. Execution confirm endpoints fail closed with HTTP `503 harness_unavailable` and zero task state mutations.
 - **Healthcheck & graceful `SIGTERM`:** The image uses exec-form `ENTRYPOINT ["/usr/local/bin/anvil-rs"]`, `STOPSIGNAL SIGTERM`, and built-in `HEALTHCHECK CMD ["/usr/local/bin/anvil-rs", "web", "healthcheck"]` (zero `curl`/`wget` dependencies). Sending `SIGTERM` drains active HTTP/SSE connections and exits `0`.
+
+## Reproducible Container Qualification & Acceptance
+
+Run the zero-dependency Python qualification harness to verify hardened runtime behavior with zero host mounts (`--read-only`, non-root `10001:10001`, `cap_drop=ALL`, `no-new-privileges`, loopback-only publishing, built-in `healthcheck`, strict CSP, `/api/v2/catalog`, `/api/v2/events` SSE framing, `/etc` browse-root confinement, and graceful `SIGTERM` cleanup with `0` lingering containers):
+
+```bash
+# Default PR / local hardened runtime smoke (builds image, zero host mounts, 0 lingering containers)
+python3 scripts/container_acceptance.py
+
+# Native architecture measurement (20 PID-1 starts, 100 snapshot reads, 30s warm RSS, compressed layer sum)
+python3 scripts/container_acceptance.py \
+  --mode measure \
+  --image anvil-rs:release-amd64 \
+  --skip-build \
+  --report-out artifacts/qualification-amd64.json
+
+# Multi-architecture release qualification gate (requires passing native linux/amd64 + linux/arm64 reports)
+python3 scripts/container_acceptance.py \
+  --mode evaluate \
+  --reports artifacts/qualification-amd64.json artifacts/qualification-arm64.json
+```
+
+Release qualification enforces all thresholds fail-closed against the committed synthetic fixture (one enrolled repository, one minimal PRD, zero tasks) without silently relaxing any claim:
+
+| Metric | Threshold | Notes |
+| --- | --- | --- |
+| Architectures | `linux/amd64` + `linux/arm64` | Both must pass native runtime smoke and measurements; emulated smoke cannot satisfy performance claims. |
+| Compressed layer sum | `<= 60 MiB` | Breached size or missing/stale image or fixture digest exits non-zero. |
+| Idle / warm process RSS | `<= 32 MiB` | Sampled for 30 seconds after 100 snapshot reads. |
+| Startup-to-health p95 | `<= 250 ms` | Measured across 20 PID-1 starts to first HTTP 200 `/api/v2/healthz` (excluding image build/pull). |
+| Lingering containers | `0` | Verified after both pass and failure. |
