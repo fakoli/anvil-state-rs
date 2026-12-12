@@ -31,6 +31,10 @@ const HARNESS_ENV_KEYS: &[&str] = &[
     "ANVIL_SESSION_ID",
     "ANVIL_SESSION_TAG",
     "ANVIL_WEB_AUTO_ENROLL",
+    "ANVIL_WEB_ALLOW_NON_LOOPBACK",
+    "ANVIL_WEB_PUBLIC_PORT",
+    "ANVIL_WEB_BROWSE_ROOT",
+    "ANVIL_WEB_AUTH_MODE",
     "TMPDIR",
     "TEMP",
     "TMP",
@@ -3318,5 +3322,453 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_legacy_hint_and_fail
     assert_eq!(
         fs::read(&expected_web_settings).unwrap(),
         settings_bytes_before_ac3
+    );
+}
+
+fn http_get_custom_host(
+    connect_port: u16,
+    path: &str,
+    host_header: &str,
+    origin_header: Option<&str>,
+) -> HttpResp {
+    let mut stream = TcpStream::connect(("127.0.0.1", connect_port)).expect("connect 127.0.0.1");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host_header}\r\n");
+    if let Some(origin) = origin_header {
+        req.push_str(&format!("Origin: {origin}\r\n"));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header separator");
+    let header_text = String::from_utf8_lossy(&raw[..sep]).into_owned();
+    let status = header_text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("HTTP status code");
+    let body = decode_http_body(&header_text, &raw[sep + 4..]);
+    HttpResp {
+        status,
+        headers: header_text,
+        body,
+    }
+}
+
+#[test]
+fn serve_cli_tdd_v04_t002_opt_in_container_binding_public_port_origins_and_auth_fail_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let rust_home = tmp.path().join("rust-home");
+    let browse_root = tmp.path().join("workspaces");
+    let repo = browse_root.join("container-repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&rust_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let st = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .expect("git init");
+    assert!(st.success());
+
+    let rust_home_s = rust_home.to_str().unwrap();
+    let browse_root_s = browse_root.to_str().unwrap();
+    let base_env = [("ANVIL_RS_HOME", rust_home_s)];
+
+    let (ok_init, init_j, _, err_init) = run_cli(
+        &repo,
+        &home,
+        &base_env,
+        &["--json", "init", "--name", "Container Repo"],
+    );
+    assert!(ok_init, "init failed: {init_j} / {err_init}");
+
+    // --- AC1a: `anvil-rs web --host 0.0.0.0 --port 8780` WITHOUT `--allow-non-loopback` fails closed ---
+    let (ok_no_opt, no_opt_j, _, _) = run_cli(
+        &repo,
+        &home,
+        &base_env,
+        &["--json", "web", "--host", "0.0.0.0", "--port", "8780"],
+    );
+    assert!(
+        !ok_no_opt,
+        "0.0.0.0 without --allow-non-loopback must fail closed: {no_opt_j}"
+    );
+    assert_eq!(no_opt_j["ok"], false);
+    assert_eq!(no_opt_j["error"]["code"], "non_loopback_bind");
+
+    // --- AC2b: Non-loopback startup WITHOUT explicit `--browse-root` fails closed before binding ---
+    let (ok_no_browse, no_browse_j, _, _) = run_cli(
+        &repo,
+        &home,
+        &base_env,
+        &[
+            "--json",
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--allow-non-loopback",
+        ],
+    );
+    assert!(
+        !ok_no_browse,
+        "non-loopback without --browse-root must fail closed: {no_browse_j}"
+    );
+    assert_eq!(no_browse_j["ok"], false);
+    assert_eq!(no_browse_j["error"]["code"], "invalid_server_config");
+    assert!(
+        no_browse_j["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("browse-root"),
+        "missing browse-root error should explain requirement: {no_browse_j}"
+    );
+
+    // Non-existent / symlink `--browse-root` also fails closed before binding.
+    let missing_browse = tmp.path().join("does-not-exist");
+    let (ok_miss_br, miss_br_j, _, _) = run_cli(
+        &repo,
+        &home,
+        &base_env,
+        &[
+            "--json",
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--allow-non-loopback",
+            "--browse-root",
+            missing_browse.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !ok_miss_br,
+        "missing browse-root must fail closed: {miss_br_j}"
+    );
+    assert_eq!(miss_br_j["error"]["code"], "invalid_server_config");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_browse = tmp.path().join("sym-workspaces");
+        symlink(&browse_root, &sym_browse).unwrap();
+        let (ok_sym_br, sym_br_j, _, _) = run_cli(
+            &repo,
+            &home,
+            &base_env,
+            &[
+                "--json",
+                "web",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "0",
+                "--allow-non-loopback",
+                "--browse-root",
+                sym_browse.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            !ok_sym_br,
+            "symlink browse-root must fail closed: {sym_br_j}"
+        );
+        assert_eq!(sym_br_j["error"]["code"], "invalid_server_config");
+    }
+
+    // --- AC1b: `--allow-non-loopback --allow-writes` without configured auth (and unavailable
+    //           `api-key` / `tailscale` modes until T009/T010) fail closed before binding ---
+    let (ok_unauth_rw, unauth_rw_j, _, _) = run_cli(
+        &repo,
+        &home,
+        &base_env,
+        &[
+            "--json",
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--allow-non-loopback",
+            "--browse-root",
+            browse_root_s,
+            "--allow-writes",
+            "--actor",
+            "container-op",
+        ],
+    );
+    assert!(
+        !ok_unauth_rw,
+        "writable non-loopback without auth mode must fail closed: {unauth_rw_j}"
+    );
+    assert_eq!(unauth_rw_j["error"]["code"], "invalid_server_config");
+
+    for unavailable_mode in ["api-key", "tailscale"] {
+        let (ok_unavail, unavail_j, _, _) = run_cli(
+            &repo,
+            &home,
+            &base_env,
+            &[
+                "--json",
+                "web",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "0",
+                "--allow-non-loopback",
+                "--browse-root",
+                browse_root_s,
+                "--allow-writes",
+                "--actor",
+                "container-op",
+                "--auth-mode",
+                unavailable_mode,
+            ],
+        );
+        assert!(
+            !ok_unavail,
+            "unavailable auth mode {unavailable_mode} must refuse startup fail-closed: {unavail_j}"
+        );
+        assert_eq!(unavail_j["error"]["code"], "invalid_server_config");
+    }
+
+    // Invalid `--public-port 0`, wildcard `--allowed-origin`, and hostname `--host localhost`
+    // fail closed even when `--allow-non-loopback` is set.
+    let (ok_p0, p0_j, _, _) = run_cli(
+        &repo,
+        &home,
+        &base_env,
+        &[
+            "--json",
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--allow-non-loopback",
+            "--browse-root",
+            browse_root_s,
+            "--public-port",
+            "0",
+        ],
+    );
+    assert!(!ok_p0, "--public-port 0 must fail closed: {p0_j}");
+    assert_eq!(p0_j["error"]["code"], "invalid_server_config");
+
+    for bad_origin in [
+        "*",
+        "https://*.example.test",
+        "http://anvil.example.test",
+        "https://localhost:8443",
+        "https://0.0.0.0:8443",
+    ] {
+        let (ok_bo, bo_j, _, _) = run_cli(
+            &repo,
+            &home,
+            &base_env,
+            &[
+                "--json",
+                "web",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "0",
+                "--allow-non-loopback",
+                "--browse-root",
+                browse_root_s,
+                "--allowed-origin",
+                bad_origin,
+            ],
+        );
+        assert!(
+            !ok_bo,
+            "disallowed --allowed-origin {bad_origin:?} must fail closed: {bo_j}"
+        );
+        assert_eq!(bo_j["error"]["code"], "invalid_server_config");
+    }
+
+    let (ok_lh, lh_j, _, _) = run_cli(
+        &repo,
+        &home,
+        &base_env,
+        &[
+            "--json",
+            "web",
+            "--host",
+            "localhost",
+            "--port",
+            "0",
+            "--allow-non-loopback",
+            "--browse-root",
+            browse_root_s,
+        ],
+    );
+    assert!(
+        !ok_lh,
+        "--host localhost must fail closed even with --allow-non-loopback: {lh_j}"
+    );
+    assert_eq!(lh_j["error"]["code"], "non_loopback_bind");
+
+    // --- AC2a: Live opt-in non-loopback `0.0.0.0` server via env/flags with `--public-port` &
+    //           `--allowed-origin`: configured origins succeed (200), wildcard/forged return 403 ---
+    let (server, ready, _reader) = ServerGuard::spawn_with_env(
+        &repo,
+        &home,
+        &[
+            ("ANVIL_RS_HOME", rust_home_s),
+            ("ANVIL_WEB_ALLOW_NON_LOOPBACK", "1"),
+            ("ANVIL_WEB_PUBLIC_PORT", "18780"),
+            ("ANVIL_WEB_BROWSE_ROOT", browse_root_s),
+        ],
+        &[
+            "--json",
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--allowed-origin",
+            "https://anvil.example.test",
+            "--allowed-origin",
+            "https://proxy.example.test:8443",
+        ],
+    );
+    assert_eq!(ready["ok"], true);
+    assert_eq!(ready["data"]["host"], "0.0.0.0");
+    assert_eq!(ready["data"]["allow_non_loopback"], true);
+    assert_eq!(ready["data"]["public_port"], 18780);
+    assert_eq!(ready["data"]["auth_mode"], "none");
+    assert_eq!(ready["data"]["browse_root"], browse_root_s);
+    let bound_port = u16::try_from(ready["data"]["port"].as_u64().expect("port")).unwrap();
+    assert_ne!(bound_port, 18780);
+
+    // Valid remapped public loopback Host + Origin -> 200.
+    let ok_pub = http_get_custom_host(
+        bound_port,
+        "/api/v2/catalog",
+        "127.0.0.1:18780",
+        Some("http://127.0.0.1:18780"),
+    );
+    assert_eq!(
+        ok_pub.status, 200,
+        "remapped public port Host/Origin must succeed: {}",
+        ok_pub.headers
+    );
+
+    // Valid actual bound container port Host + Origin -> 200.
+    let bound_host = format!("127.0.0.1:{bound_port}");
+    let bound_origin = format!("http://127.0.0.1:{bound_port}");
+    let ok_bound = http_get_custom_host(
+        bound_port,
+        "/api/v2/catalog",
+        &bound_host,
+        Some(&bound_origin),
+    );
+    assert_eq!(
+        ok_bound.status, 200,
+        "actual bound loopback Host/Origin must succeed: {}",
+        ok_bound.headers
+    );
+
+    // Valid configured HTTPS reverse-proxy Host + Origin -> 200.
+    let ok_https = http_get_custom_host(
+        bound_port,
+        "/api/v2/catalog",
+        "anvil.example.test",
+        Some("https://anvil.example.test"),
+    );
+    assert_eq!(
+        ok_https.status, 200,
+        "configured HTTPS origin must succeed: {}",
+        ok_https.headers
+    );
+
+    let ok_https_port = http_get_custom_host(
+        bound_port,
+        "/api/v2/catalog",
+        "proxy.example.test:8443",
+        Some("https://proxy.example.test:8443"),
+    );
+    assert_eq!(
+        ok_https_port.status, 200,
+        "configured HTTPS origin with port must succeed: {}",
+        ok_https_port.headers
+    );
+
+    // Wildcard, forged, wrong-port, wrong-scheme, and mismatched Host/Origin -> 403.
+    let forbidden_cases: Vec<(&str, &str, Option<&str>)> = vec![
+        ("wildcard Host", "*", None),
+        ("wildcard Origin", "anvil.example.test", Some("*")),
+        (
+            "wildcard subdomain Origin",
+            "anvil.example.test",
+            Some("https://*.example.test"),
+        ),
+        (
+            "forged Host",
+            "evil.example.test",
+            Some("https://evil.example.test"),
+        ),
+        (
+            "forged subdomain",
+            "sub.anvil.example.test",
+            Some("https://sub.anvil.example.test"),
+        ),
+        ("unspecified 0.0.0.0 Host", "0.0.0.0:18780", None),
+        (
+            "localhost Host",
+            "localhost:18780",
+            Some("http://localhost:18780"),
+        ),
+        (
+            "unconfigured loopback port",
+            "127.0.0.1:19999",
+            Some("http://127.0.0.1:19999"),
+        ),
+        (
+            "cross-port Origin/Host mismatch",
+            "127.0.0.1:18780",
+            Some(bound_origin.as_str()),
+        ),
+        (
+            "wrong scheme https on loopback",
+            "127.0.0.1:18780",
+            Some("https://127.0.0.1:18780"),
+        ),
+        (
+            "wrong scheme http on https origin",
+            "anvil.example.test",
+            Some("http://anvil.example.test"),
+        ),
+        ("null Origin", "anvil.example.test", Some("null")),
+    ];
+    for (case_label, host_hdr, origin_hdr) in forbidden_cases {
+        let resp = http_get_custom_host(bound_port, "/api/v2/catalog", host_hdr, origin_hdr);
+        assert_eq!(
+            resp.status,
+            403,
+            "case {case_label:?} (Host={host_hdr:?}, Origin={origin_hdr:?}) must return 403, got {} ({})",
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+
+    let exit_status = server.terminate_gracefully();
+    assert!(
+        exit_status.success(),
+        "container-bound server must drain cleanly on SIGTERM: {exit_status:?}"
     );
 }

@@ -27,11 +27,11 @@ use anvil_mcp::serve_catalog::{
     SERVE_CATALOG_SCHEMA_V2, ServeCatalogError, ServeCatalogFile, ServeCatalogLockGuard,
     acquire_serve_catalog_lock, load_serve_catalog, save_serve_catalog, validate_workspace_label,
 };
-use anvil_server::settings::WEB_SETTINGS_FILENAME;
+use anvil_server::settings::{WEB_SETTINGS_FILENAME, ensure_no_symlink_target};
 use anvil_server::{
     AnvilServer, DEFAULT_LOOPBACK_HOST, DEFAULT_LOOPBACK_PORT, EnrolledRepository,
-    ParsedUpstreamOrigin, ServerConfig, ServerError, parse_loopback_bind_addr,
-    validate_remote_host_id,
+    ParsedUpstreamOrigin, ServerConfig, ServerError, WebAuthMode, is_strict_loopback_v4,
+    parse_bind_addr, validate_remote_host_id,
 };
 use anvil_store::{LEGACY_ANVIL_STATE_DIRNAME, Store};
 use clap::{Args, Subcommand};
@@ -46,13 +46,33 @@ use crate::workspace::{
 /// CLI flags for `anvil-rs serve` (visible alias: `anvil-rs web`).
 #[derive(Debug, Args)]
 pub struct ServeArgs {
-    /// Strict IPv4 loopback bind host (`127.0.0.1` only; all other hosts fail closed).
+    /// Bind host address (`127.0.0.1` by default; non-loopback IP literals such as `0.0.0.0` or `::` require `--allow-non-loopback`).
     #[arg(long, default_value = DEFAULT_LOOPBACK_HOST)]
     pub host: String,
 
-    /// Loopback TCP port (`0` selects an OS-assigned ephemeral port; defaults to catalog `port` or `8780`).
+    /// TCP port (`0` selects an OS-assigned ephemeral port; defaults to catalog `port` or `8780`).
     #[arg(long)]
     pub port: Option<u16>,
+
+    /// Opt-in container/non-loopback binding (requires `--browse-root`, plus configured auth when combined with `--allow-writes`).
+    #[arg(
+        long,
+        env = "ANVIL_WEB_ALLOW_NON_LOOPBACK",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub allow_non_loopback: bool,
+
+    /// Explicitly authorized host loopback port for container port remapping (`1..=65535`, e.g. `18780` for `-p 127.0.0.1:18780:8780`).
+    #[arg(long, env = "ANVIL_WEB_PUBLIC_PORT")]
+    pub public_port: Option<u16>,
+
+    /// Explicit filesystem browse root directory (required whenever `--allow-non-loopback` is enabled).
+    #[arg(long, env = "ANVIL_WEB_BROWSE_ROOT")]
+    pub browse_root: Option<PathBuf>,
+
+    /// Explicit authentication mode for non-loopback operation (`none`, `api-key`, `tailscale`).
+    #[arg(long, env = "ANVIL_WEB_AUTH_MODE")]
+    pub auth_mode: Option<String>,
 
     /// Owner-private JSON catalog file for enrolled repositories (defaults to `$ANVIL_RS_HOME/serve-catalog.json` or `~/.anvil-rs/serve-catalog.json`).
     #[arg(long)]
@@ -1076,13 +1096,76 @@ fn merge_allowed_https_origins(
     Ok(merged)
 }
 
+fn resolve_browse_root(
+    explicit: Option<&Path>,
+    global: &GlobalOpts,
+) -> Result<Option<PathBuf>, CliError> {
+    let Some(raw) = explicit else {
+        return Ok(None);
+    };
+    validate_safe_path_chars(raw, "--browse-root")?;
+    let abs = absolutize_path(raw, global.cwd.as_deref())?;
+    validate_safe_path_chars(&abs, "--browse-root")?;
+    ensure_no_symlink_target(&abs)
+        .map_err(|e| CliError::Server(ServerError::InvalidConfig(e.message)))?;
+    match fs::symlink_metadata(&abs) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(CliError::Server(
+            ServerError::InvalidConfig(bound_error_message(&format!(
+                "--browse-root must be an existing non-symlink directory: {}",
+                abs.display()
+            ))),
+        )),
+        Ok(_) => Ok(Some(abs)),
+        Err(_) => Err(CliError::Server(ServerError::InvalidConfig(
+            bound_error_message(&format!(
+                "--browse-root directory does not exist or is inaccessible: {}",
+                abs.display()
+            )),
+        ))),
+    }
+}
+
 fn run_http_server(
     args: ServeArgs,
     global: &GlobalOpts,
     catalog_loc: &CatalogLocation,
 ) -> Result<CommandOutput, CliError> {
-    // 1. Strict `127.0.0.1`-only loopback bind enforcement BEFORE spawning Tokio or touching files.
-    let _ = parse_loopback_bind_addr(&args.host, args.port.unwrap_or(DEFAULT_LOOPBACK_PORT))?;
+    // 1. Strict bind address, opt-in non-loopback, public-port, browse-root, and auth-mode
+    //    enforcement BEFORE spawning Tokio or touching files.
+    let probe_bind_addr = parse_bind_addr(
+        &args.host,
+        args.port.unwrap_or(DEFAULT_LOOPBACK_PORT),
+        args.allow_non_loopback,
+    )?;
+    let non_loopback_mode = args.allow_non_loopback || !is_strict_loopback_v4(probe_bind_addr);
+    let auth_mode = match args.auth_mode.as_deref() {
+        Some(raw) => WebAuthMode::parse(raw)?,
+        None => WebAuthMode::None,
+    };
+    if args.public_port == Some(0) {
+        return Err(CliError::Server(ServerError::InvalidConfig(
+            "--public-port must be between 1 and 65535".to_owned(),
+        )));
+    }
+    let browse_root = resolve_browse_root(args.browse_root.as_deref(), global)?;
+    if non_loopback_mode && browse_root.is_none() {
+        return Err(CliError::Server(ServerError::InvalidConfig(
+            "non-loopback startup requires an explicit --browse-root (ANVIL_WEB_BROWSE_ROOT) directory"
+                .to_owned(),
+        )));
+    }
+    if auth_mode != WebAuthMode::None && !auth_mode.is_implemented() {
+        return Err(CliError::Server(ServerError::InvalidConfig(format!(
+            "authentication mode '{}' is not yet available in this build (runtime verification lands in T009/T010); refusing startup fail-closed",
+            auth_mode.as_str()
+        ))));
+    }
+    if non_loopback_mode && args.allow_writes && auth_mode == WebAuthMode::None {
+        return Err(CliError::Server(ServerError::InvalidConfig(
+            "writable non-loopback operation requires explicit authentication (--auth-mode api-key or --auth-mode tailscale)"
+                .to_owned(),
+        )));
+    }
 
     // 2. Enforce explicit actor identity whenever write mode is requested.
     let actor = if args.allow_writes {
@@ -1101,7 +1184,7 @@ fn run_http_server(
     let effective_port = args
         .port
         .unwrap_or_else(|| catalog.port.unwrap_or(DEFAULT_LOOPBACK_PORT));
-    let bind_addr = parse_loopback_bind_addr(&args.host, effective_port)?;
+    let bind_addr = parse_bind_addr(&args.host, effective_port, args.allow_non_loopback)?;
     let merged_origins =
         merge_allowed_https_origins(&catalog.allowed_https_origins, &args.allowed_origins)?;
     let static_repos: Vec<EnrolledRepository> = collect_cwd_fallback_repository(&catalog, global)?
@@ -1122,6 +1205,10 @@ fn run_http_server(
 
     let mut config = ServerConfig::loopback(settings_path);
     config.bind_addr = bind_addr;
+    config.allow_non_loopback = args.allow_non_loopback;
+    config.public_port = args.public_port;
+    config.browse_root = browse_root.clone();
+    config.auth_mode = auth_mode;
     config.repositories = static_repos;
     config.catalog_path = Some(catalog_loc.path().to_path_buf());
     config.home_dir = catalog_loc.home_dir();
@@ -1132,7 +1219,7 @@ fn run_http_server(
     if let Some(ms) = args.frontier_rescan_ms {
         config.frontier_rescan_interval = Duration::from_millis(ms);
     }
-    // Validate full server configuration (origins, intervals, actor, IDs) BEFORE spawning Tokio.
+    // Validate full server configuration (container opt-in, origins, intervals, actor, IDs) BEFORE spawning Tokio.
     config.validate()?;
 
     // 4. Lazily construct the multi-threaded Tokio runtime ONLY for `anvil-rs serve` / `web`.
@@ -1146,27 +1233,40 @@ fn run_http_server(
         })?;
 
     let catalog_path_str = catalog_loc.path().display().to_string();
+    let browse_root_str = browse_root.as_ref().map(|p| p.display().to_string());
     let json_mode = global.json;
     let allow_writes = config.allow_writes;
+    let allow_non_loopback = config.allow_non_loopback;
+    let public_port = config.public_port;
 
     rt.block_on(async move {
         let server = AnvilServer::new(config)?;
-        let bound = server.bind_loopback().await?;
+        let bound = server.bind().await?;
         let local_addr = bound.local_addr();
-        let url = format!("http://{}/", local_addr);
+        let host_str = local_addr.ip().to_string();
+        let url = if local_addr.ip().is_ipv6() {
+            format!("http://[{}]:{}/", local_addr.ip(), local_addr.port())
+        } else {
+            format!("http://{local_addr}/")
+        };
 
-        emit_readiness(
+        emit_readiness(ReadinessInfo {
             json_mode,
-            &url,
-            local_addr.port(),
+            url: &url,
+            host: &host_str,
+            port: local_addr.port(),
             allow_writes,
-            &catalog_path_str,
-            &settings_path_str,
-            legacy_settings_import_hint.as_deref(),
-            &repo_summaries,
-            &remote_host_summaries,
-            &merged_origins,
-        )?;
+            allow_non_loopback,
+            public_port,
+            auth_mode,
+            browse_root: browse_root_str.as_deref(),
+            catalog_path: &catalog_path_str,
+            settings_path: &settings_path_str,
+            legacy_settings_import_hint: legacy_settings_import_hint.as_deref(),
+            repositories: &repo_summaries,
+            remote_hosts: &remote_host_summaries,
+            allowed_https_origins: &merged_origins,
+        })?;
 
         bound
             .serve_with_graceful_shutdown(shutdown_signal())
@@ -1177,39 +1277,59 @@ fn run_http_server(
     Ok(CommandOutput::silent(0))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_readiness(
+struct ReadinessInfo<'a> {
     json_mode: bool,
-    url: &str,
+    url: &'a str,
+    host: &'a str,
     port: u16,
     allow_writes: bool,
-    catalog_path: &str,
-    settings_path: &str,
-    legacy_settings_import_hint: Option<&str>,
-    repositories: &[serde_json::Value],
-    remote_hosts: &[serde_json::Value],
-    allowed_https_origins: &[String],
-) -> Result<(), CliError> {
+    allow_non_loopback: bool,
+    public_port: Option<u16>,
+    auth_mode: WebAuthMode,
+    browse_root: Option<&'a str>,
+    catalog_path: &'a str,
+    settings_path: &'a str,
+    legacy_settings_import_hint: Option<&'a str>,
+    repositories: &'a [serde_json::Value],
+    remote_hosts: &'a [serde_json::Value],
+    allowed_https_origins: &'a [String],
+}
+
+fn emit_readiness(info: ReadinessInfo<'_>) -> Result<(), CliError> {
     let mut stdout = io::stdout().lock();
-    if json_mode {
+    if info.json_mode {
         let mut data = serde_json::Map::new();
-        data.insert("url".to_owned(), json!(url));
-        data.insert("host".to_owned(), json!(DEFAULT_LOOPBACK_HOST));
-        data.insert("port".to_owned(), json!(port));
-        data.insert("allow_writes".to_owned(), json!(allow_writes));
-        data.insert("catalog_path".to_owned(), json!(redact_text(catalog_path)));
+        data.insert("url".to_owned(), json!(info.url));
+        data.insert("host".to_owned(), json!(info.host));
+        data.insert("port".to_owned(), json!(info.port));
+        data.insert("allow_writes".to_owned(), json!(info.allow_writes));
+        data.insert(
+            "allow_non_loopback".to_owned(),
+            json!(info.allow_non_loopback),
+        );
+        data.insert("auth_mode".to_owned(), json!(info.auth_mode.as_str()));
+        if let Some(pub_port) = info.public_port {
+            data.insert("public_port".to_owned(), json!(pub_port));
+        }
+        if let Some(root) = info.browse_root {
+            data.insert("browse_root".to_owned(), json!(redact_text(root)));
+        }
+        data.insert(
+            "catalog_path".to_owned(),
+            json!(redact_text(info.catalog_path)),
+        );
         data.insert(
             "settings_path".to_owned(),
-            json!(redact_text(settings_path)),
+            json!(redact_text(info.settings_path)),
         );
-        if let Some(hint) = legacy_settings_import_hint {
+        if let Some(hint) = info.legacy_settings_import_hint {
             data.insert("legacy_settings_import_hint".to_owned(), json!(hint));
         }
-        data.insert("repositories".to_owned(), json!(repositories));
-        data.insert("remote_hosts".to_owned(), json!(remote_hosts));
+        data.insert("repositories".to_owned(), json!(info.repositories));
+        data.insert("remote_hosts".to_owned(), json!(info.remote_hosts));
         data.insert(
             "allowed_https_origins".to_owned(),
-            json!(allowed_https_origins),
+            json!(info.allowed_https_origins),
         );
         data.insert(
             "endpoints".to_owned(),
@@ -1229,30 +1349,37 @@ fn emit_readiness(
         let line = serde_json::to_string(&payload)?;
         writeln!(stdout, "{line}")?;
     } else {
-        writeln!(stdout, "Anvil State-RS server listening on {url}")?;
+        writeln!(stdout, "Anvil State-RS server listening on {}", info.url)?;
         writeln!(
             stdout,
             "Catalog: {} ({} repository(ies), {} remote host(s))",
-            redact_text(catalog_path),
-            repositories.len(),
-            remote_hosts.len()
+            redact_text(info.catalog_path),
+            info.repositories.len(),
+            info.remote_hosts.len()
         )?;
-        writeln!(stdout, "Web settings: {}", redact_text(settings_path))?;
-        if let Some(hint) = legacy_settings_import_hint {
+        writeln!(stdout, "Web settings: {}", redact_text(info.settings_path))?;
+        if let Some(root) = info.browse_root {
+            writeln!(stdout, "Browse root: {}", redact_text(root))?;
+        }
+        if let Some(pub_port) = info.public_port {
+            writeln!(stdout, "Public port: {pub_port}")?;
+        }
+        if let Some(hint) = info.legacy_settings_import_hint {
             writeln!(stdout, "Note: {hint}")?;
         }
         writeln!(
             stdout,
-            "Mode: {}",
-            if allow_writes {
+            "Mode: {} (auth={})",
+            if info.allow_writes {
                 "read-write (confirmed actions enabled)"
             } else {
                 "read-only (pass --allow-writes --actor <name> to enable mutations)"
-            }
+            },
+            info.auth_mode.as_str()
         )?;
     }
     stdout.flush()?;
-    if let Some(hint) = legacy_settings_import_hint {
+    if let Some(hint) = info.legacy_settings_import_hint {
         let mut stderr = io::stderr().lock();
         let _ = writeln!(stderr, "Note: {hint}");
     }

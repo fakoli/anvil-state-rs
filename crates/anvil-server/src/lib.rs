@@ -40,6 +40,7 @@ pub use proxy::{
 };
 use read_pool::ReadOnlyPool;
 use routes::{AppState, build_api_v2_router};
+pub use security::WebAuthMode;
 use security::{HostLogRing, PreviewStore, ScoreJobRegistry, SecurityPolicy};
 use snapshot::validate_repo_id;
 pub use sse::{
@@ -79,12 +80,25 @@ pub const MIN_SSE_KEEPALIVE_SECS: u64 = 1;
 /// Maximum permitted SSE keepalive interval (`1` hour).
 pub const MAX_SSE_KEEPALIVE_SECS: u64 = 3_600;
 
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Return `true` only for the strict IPv4 loopback address `127.0.0.1`.
+#[must_use]
+pub const fn is_strict_loopback_v4(addr: SocketAddr) -> bool {
+    matches!(addr.ip(), IpAddr::V4(ip) if ip.octets()[0] == 127 && ip.octets()[1] == 0 && ip.octets()[2] == 0 && ip.octets()[3] == 1)
+}
+
 /// Strictly parse and validate a loopback bind host and port, permitting ONLY `127.0.0.1`.
 ///
 /// Rejects `0.0.0.0`, `localhost`, IPv6 `::` / `::1`, non-`127.0.0.1` loopback variants
 /// (for example `127.0.0.2`), LAN addresses, empty strings, and control characters fail-closed.
 pub fn parse_loopback_bind_addr(host: &str, port: u16) -> Result<SocketAddr, ServerError> {
-    if host.chars().any(|c| c.is_control()) {
+    if host.chars().any(|c| c.is_control() || is_bidi_control(c)) {
         return Err(ServerError::NonLoopbackHost(anvil_core::redact_text(host)));
     }
     let trimmed = host.trim();
@@ -93,6 +107,33 @@ pub fn parse_loopback_bind_addr(host: &str, port: u16) -> Result<SocketAddr, Ser
     }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
         return Err(ServerError::NonLoopbackBind(SocketAddr::new(ip, port)));
+    }
+    Err(ServerError::NonLoopbackHost(anvil_core::redact_text(
+        trimmed,
+    )))
+}
+
+/// Parse a server bind host and port with explicit opt-in for non-loopback container binding (`T002`).
+///
+/// - When `allow_non_loopback == false`, delegates directly to [`parse_loopback_bind_addr`]
+///   (`127.0.0.1` only).
+/// - When `allow_non_loopback == true`, accepts explicit IP address literals (`127.0.0.1`,
+///   `0.0.0.0`, `::`, or concrete interface IPs) while still rejecting DNS hostnames (`localhost`,
+///   domain names), empty values, and control/bidi characters fail-closed.
+pub fn parse_bind_addr(
+    host: &str,
+    port: u16,
+    allow_non_loopback: bool,
+) -> Result<SocketAddr, ServerError> {
+    if !allow_non_loopback {
+        return parse_loopback_bind_addr(host, port);
+    }
+    if host.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+        return Err(ServerError::NonLoopbackHost(anvil_core::redact_text(host)));
+    }
+    let trimmed = host.trim();
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
     }
     Err(ServerError::NonLoopbackHost(anvil_core::redact_text(
         trimmed,
@@ -161,8 +202,19 @@ impl EnrolledRepository {
 /// Configuration for [`AnvilServer`].
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
-    /// Socket address to bind — strictly `127.0.0.1:<port>`.
+    /// Socket address to bind — strictly `127.0.0.1:<port>` unless `allow_non_loopback` is set.
     pub bind_addr: SocketAddr,
+    /// Explicit opt-in permitting non-loopback container binding (for example `0.0.0.0` or `::`).
+    /// Requires `browse_root`, and when combined with `allow_writes`, requires a configured
+    /// non-`None` authentication mode.
+    pub allow_non_loopback: bool,
+    /// Optional explicitly authorized host loopback port for container port remapping
+    /// (for example `18780` when publishing `-p 127.0.0.1:18780:8780`).
+    pub public_port: Option<u16>,
+    /// Explicit filesystem browse root directory (required when `allow_non_loopback` is enabled).
+    pub browse_root: Option<PathBuf>,
+    /// Explicit authentication mode for non-loopback operation (`None`, `ApiKey`, `Tailscale`).
+    pub auth_mode: WebAuthMode,
     /// Local machine identity advertised in `/api/v2/catalog`, `/api/v2/hosts`, and `/api/v2/host`.
     pub machine: MachineIdentityV2,
     /// Enrolled local repositories.
@@ -214,6 +266,10 @@ impl ServerConfig {
     pub fn loopback(settings_path: PathBuf) -> Self {
         Self {
             bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            allow_non_loopback: false,
+            public_port: None,
+            browse_root: None,
+            auth_mode: WebAuthMode::None,
             machine: MachineIdentityV2 {
                 id: "local-node".to_owned(),
                 label: "Local Anvil Node".to_owned(),
@@ -242,10 +298,60 @@ impl ServerConfig {
         }
     }
 
-    /// Validate bind address, write-actor, origin, timeout, pool, and repository-ID invariants.
+    /// Validate bind address, container opt-in guards, auth mode, write-actor, origin, timeout,
+    /// pool, and repository-ID invariants.
     pub fn validate(&self) -> Result<(), ServerError> {
-        if self.bind_addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+        let non_loopback_addr = !is_strict_loopback_v4(self.bind_addr);
+        if non_loopback_addr && !self.allow_non_loopback {
             return Err(ServerError::NonLoopbackBind(self.bind_addr));
+        }
+        let non_loopback_mode = self.allow_non_loopback || non_loopback_addr;
+        if let Some(pub_port) = self.public_port
+            && pub_port == 0
+        {
+            return Err(ServerError::InvalidConfig(
+                "public_port must be between 1 and 65535".to_owned(),
+            ));
+        }
+        if non_loopback_mode && self.browse_root.is_none() {
+            return Err(ServerError::InvalidConfig(
+                "non-loopback startup requires an explicit --browse-root (ANVIL_WEB_BROWSE_ROOT) directory"
+                    .to_owned(),
+            ));
+        }
+        if let Some(ref root) = self.browse_root {
+            if !root.is_absolute() {
+                return Err(ServerError::InvalidConfig(
+                    "browse_root must be an absolute directory path".to_owned(),
+                ));
+            }
+            settings::ensure_no_symlink_target(root)
+                .map_err(|e| ServerError::InvalidConfig(e.message))?;
+            match std::fs::symlink_metadata(root) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err(ServerError::InvalidConfig(
+                        "browse_root must be an existing non-symlink directory".to_owned(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    return Err(ServerError::InvalidConfig(
+                        "browse_root directory does not exist or is inaccessible".to_owned(),
+                    ));
+                }
+            }
+        }
+        if self.auth_mode != WebAuthMode::None && !self.auth_mode.is_implemented() {
+            return Err(ServerError::InvalidConfig(format!(
+                "authentication mode '{}' is not yet available in this build (runtime verification lands in T009/T010); refusing startup fail-closed",
+                self.auth_mode.as_str()
+            )));
+        }
+        if non_loopback_mode && self.allow_writes && self.auth_mode == WebAuthMode::None {
+            return Err(ServerError::InvalidConfig(
+                "writable non-loopback operation requires explicit authentication (--auth-mode api-key or --auth-mode tailscale)"
+                    .to_owned(),
+            ));
         }
         if self.allow_writes && self.actor.is_none() {
             return Err(ServerError::InvalidConfig(
@@ -359,6 +465,7 @@ impl ServerConfig {
 #[derive(Debug)]
 pub struct AnvilServer {
     bind_addr: SocketAddr,
+    allow_non_loopback: bool,
     state: Arc<AppState>,
 }
 
@@ -366,8 +473,9 @@ impl AnvilServer {
     /// Validate configuration, spawn the single-writer actor, and construct an [`AnvilServer`].
     pub fn new(config: ServerConfig) -> Result<Self, ServerError> {
         config.validate()?;
-        let security = Arc::new(SecurityPolicy::new(
+        let security = Arc::new(SecurityPolicy::with_public_port(
             config.bind_addr.port(),
+            config.public_port,
             &config.allowed_https_origins,
             config.allow_writes,
         )?);
@@ -429,6 +537,7 @@ impl AnvilServer {
 
         Ok(Self {
             bind_addr: config.bind_addr,
+            allow_non_loopback: config.allow_non_loopback,
             state,
         })
     }
@@ -470,14 +579,30 @@ impl AnvilServer {
 
     /// Bind a loopback TCP listener strictly on `127.0.0.1` and lock the live port into the origin policy.
     pub async fn bind_loopback(self) -> Result<BoundServer, ServerError> {
-        if self.bind_addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+        if !is_strict_loopback_v4(self.bind_addr) {
             return Err(ServerError::NonLoopbackBind(self.bind_addr));
         }
         let listener = TcpListener::bind(self.bind_addr).await?;
         let local_addr = listener.local_addr()?;
-        if local_addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+        if !is_strict_loopback_v4(local_addr) {
             return Err(ServerError::NonLoopbackBind(local_addr));
         }
+        self.state.security.set_bound_port(local_addr.port());
+        Ok(BoundServer {
+            listener,
+            local_addr,
+            state: self.state,
+        })
+    }
+
+    /// Bind the configured TCP listener (`127.0.0.1` by default, or opted-in container address
+    /// when `allow_non_loopback` was validated) and lock the live port into the origin policy.
+    pub async fn bind(self) -> Result<BoundServer, ServerError> {
+        if !self.allow_non_loopback {
+            return self.bind_loopback().await;
+        }
+        let listener = TcpListener::bind(self.bind_addr).await?;
+        let local_addr = listener.local_addr()?;
         self.state.security.set_bound_port(local_addr.port());
         Ok(BoundServer {
             listener,
@@ -588,6 +713,7 @@ mod tests {
             "",
             "127.0.0.1\n",
             "127.0.0.1\0",
+            "127.0.0.1\u{202E}",
         ] {
             assert!(
                 matches!(
@@ -595,6 +721,48 @@ mod tests {
                     Err(ServerError::NonLoopbackHost(_))
                 ),
                 "expected NonLoopbackHost for {bad_host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_bind_addr_enforces_opt_in_and_rejects_hostnames() {
+        // Without opt-in, non-loopback IPs fail closed.
+        assert!(matches!(
+            parse_bind_addr("0.0.0.0", DEFAULT_LOOPBACK_PORT, false),
+            Err(ServerError::NonLoopbackBind(_))
+        ));
+        assert!(matches!(
+            parse_bind_addr("::", DEFAULT_LOOPBACK_PORT, false),
+            Err(ServerError::NonLoopbackBind(_))
+        ));
+
+        // With opt-in, explicit container IP literals succeed while hostnames/control chars still fail.
+        assert_eq!(
+            parse_bind_addr("0.0.0.0", 8780, true).ok(),
+            Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8780)))
+        );
+        assert_eq!(
+            parse_bind_addr("::", 8780, true).ok(),
+            Some(SocketAddr::new(
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                8780
+            ))
+        );
+        for bad_host in [
+            "localhost",
+            "example.test",
+            "*",
+            "",
+            "0.0.0.0\n",
+            "0.0.0.0\u{202E}",
+        ] {
+            assert!(
+                matches!(
+                    parse_bind_addr(bad_host, 8780, true),
+                    Err(ServerError::NonLoopbackHost(_))
+                ),
+                "expected NonLoopbackHost with opt-in for {bad_host:?}"
             );
         }
     }

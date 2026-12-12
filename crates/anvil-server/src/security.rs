@@ -54,9 +54,70 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Explicit authentication mode for non-loopback / container Web deployments (`v0.4 R001`, `T002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WebAuthMode {
+    /// Direct local loopback mode (`127.0.0.1` default). Never valid for writable non-loopback binds.
+    #[default]
+    None,
+    /// Protected-file or environment bearer API key authentication (runtime verification lands in `T009`).
+    ApiKey,
+    /// Trusted Tailscale Serve identity ingress with explicit principal allowlist (runtime verification lands in `T010`).
+    Tailscale,
+}
+
+impl WebAuthMode {
+    /// Parse a CLI or environment authentication mode value fail-closed.
+    pub fn parse(raw: &str) -> Result<Self, ServerError> {
+        if raw.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+            return Err(ServerError::InvalidConfig(
+                "auth_mode contains disallowed control characters".to_owned(),
+            ));
+        }
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "api-key" | "api_key" => Ok(Self::ApiKey),
+            "tailscale" | "tailscale-serve" => Ok(Self::Tailscale),
+            other => Err(ServerError::InvalidConfig(format!(
+                "unsupported auth_mode {:?}; expected one of: none, api-key, tailscale",
+                anvil_core::redact_text(other)
+            ))),
+        }
+    }
+
+    /// Canonical lowercase CLI/JSON identifier for this authentication mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ApiKey => "api-key",
+            Self::Tailscale => "tailscale",
+        }
+    }
+
+    /// Whether runtime request verification for this mode is implemented in the current build.
+    ///
+    /// In `T002`, `ApiKey` and `Tailscale` fail closed at startup until `T009` and `T010` wire
+    /// full request verification.
+    #[must_use]
+    pub const fn is_implemented(self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// Validate a configured `https://<host>[:port]` origin string and return `(origin, authority)`.
 pub fn validate_https_origin(raw: &str) -> Result<(String, String), ServerError> {
-    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || is_bidi_control(c))
+    {
         return Err(ServerError::InvalidConfig(format!(
             "allowed_https_origins entry contains whitespace or control characters: {raw:?}"
         )));
@@ -71,16 +132,22 @@ pub fn validate_https_origin(raw: &str) -> Result<(String, String), ServerError>
         || authority.contains('?')
         || authority.contains('#')
         || authority.contains('@')
+        || authority.contains('*')
     {
         return Err(ServerError::InvalidConfig(format!(
-            "allowed_https_origins entry must be bare https://<host>[:port]: {raw:?}"
+            "allowed_https_origins entry must be bare https://<host>[:port] (wildcards forbidden): {raw:?}"
         )));
     }
-    validate_authority_host_port(authority).map_err(|reason| {
+    let (host, _) = validate_authority_host_port(authority).map_err(|reason| {
         ServerError::InvalidConfig(format!(
             "invalid allowed_https_origins authority {authority:?}: {reason}"
         ))
     })?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Err(ServerError::InvalidConfig(format!(
+            "allowed_https_origins host cannot be localhost: {raw:?}"
+        )));
+    }
     Ok((raw.to_owned(), authority.to_owned()))
 }
 
@@ -89,9 +156,10 @@ fn validate_authority_host_port(authority: &str) -> Result<(&str, Option<u16>), 
         || authority.contains('@')
         || authority.contains('/')
         || authority.contains('\\')
+        || authority.contains('*')
         || authority
             .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
+            .any(|c| c.is_control() || c.is_whitespace() || is_bidi_control(c))
     {
         return Err("authority contains illegal characters");
     }
@@ -111,6 +179,9 @@ fn validate_authority_host_port(authority: &str) -> Result<(&str, Option<u16>), 
         }
         None => (authority, None),
     };
+    if host == "0.0.0.0" {
+        return Err("unspecified address 0.0.0.0 is forbidden");
+    }
     let valid_host = !host.is_empty()
         && host.len() <= 253
         && !host.starts_with('.')
@@ -131,18 +202,35 @@ fn validate_authority_host_port(authority: &str) -> Result<(&str, Option<u16>), 
 #[derive(Debug)]
 pub struct SecurityPolicy {
     bound_port: Arc<AtomicU16>,
+    public_port: Option<u16>,
     allowed_https_origins: Vec<(String, String)>,
     allow_writes: bool,
     csrf_token: Option<String>,
 }
 
 impl SecurityPolicy {
-    /// Construct and validate a [`SecurityPolicy`].
+    /// Construct and validate a [`SecurityPolicy`] without a remapped public loopback port.
     pub fn new(
         initial_port: u16,
         raw_https_origins: &[String],
         allow_writes: bool,
     ) -> Result<Self, ServerError> {
+        Self::with_public_port(initial_port, None, raw_https_origins, allow_writes)
+    }
+
+    /// Construct and validate a [`SecurityPolicy`] with an optional explicit container
+    /// host-remapped loopback `public_port` (`1..=65535`).
+    pub fn with_public_port(
+        initial_port: u16,
+        public_port: Option<u16>,
+        raw_https_origins: &[String],
+        allow_writes: bool,
+    ) -> Result<Self, ServerError> {
+        if public_port == Some(0) {
+            return Err(ServerError::InvalidConfig(
+                "public_port must be between 1 and 65535".to_owned(),
+            ));
+        }
         let mut parsed_origins = Vec::with_capacity(raw_https_origins.len());
         for raw in raw_https_origins {
             parsed_origins.push(validate_https_origin(raw)?);
@@ -154,15 +242,22 @@ impl SecurityPolicy {
         };
         Ok(Self {
             bound_port: Arc::new(AtomicU16::new(initial_port)),
+            public_port,
             allowed_https_origins: parsed_origins,
             allow_writes,
             csrf_token,
         })
     }
 
-    /// Update the live bound loopback port after `TcpListener::bind("127.0.0.1:0")`.
+    /// Update the live bound port after `TcpListener::bind(...)`.
     pub fn set_bound_port(&self, port: u16) {
         self.bound_port.store(port, Ordering::Release);
+    }
+
+    /// Return the optional explicitly authorized remapped loopback public port.
+    #[must_use]
+    pub const fn public_port(&self) -> Option<u16> {
+        self.public_port
     }
 
     /// Return whether writes are enabled.
@@ -183,28 +278,37 @@ impl SecurityPolicy {
         u64::try_from(self.allowed_https_origins.len()).unwrap_or(u64::MAX)
     }
 
+    fn is_allowed_loopback_port(&self, port: Option<u16>) -> bool {
+        let expected_port = self.bound_port.load(Ordering::Acquire);
+        if expected_port == 0 && self.public_port.is_none() {
+            return true;
+        }
+        let matches_bound = expected_port != 0 && port == Some(expected_port);
+        let matches_public = self.public_port.is_some() && port == self.public_port;
+        matches_bound || matches_public
+    }
+
     fn is_allowed_host(&self, host: &str) -> bool {
         let Ok((hostname, port)) = validate_authority_host_port(host) else {
             return false;
         };
-        if hostname == "127.0.0.1" {
-            let expected_port = self.bound_port.load(Ordering::Acquire);
-            if expected_port == 0 {
-                return true;
-            }
-            return port == Some(expected_port);
+        if hostname == "127.0.0.1" && self.is_allowed_loopback_port(port) {
+            return true;
         }
         self.allowed_https_origins
             .iter()
             .any(|(_, allowed_auth)| allowed_auth == host)
     }
 
-    /// Validate an `Origin` header value strictly against `127.0.0.1[:port]` and
-    /// configured `https://` origins. Returns the parsed authority on success.
+    /// Validate an `Origin` header value strictly against `http://127.0.0.1[:port]` (bound or
+    /// configured `public_port`) and configured `https://` origins. Returns the parsed authority
+    /// on success.
     fn validate_origin<'a>(&self, origin: &'a str) -> Option<&'a str> {
         if origin.is_empty()
             || origin.eq_ignore_ascii_case("null")
-            || origin.chars().any(|c| c.is_control() || c.is_whitespace())
+            || origin
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || is_bidi_control(c))
         {
             return None;
         }
@@ -215,9 +319,8 @@ impl SecurityPolicy {
             (false, rest)
         };
         let (hostname, port) = validate_authority_host_port(authority).ok()?;
-        if hostname == "127.0.0.1" {
-            let expected_port = self.bound_port.load(Ordering::Acquire);
-            if expected_port == 0 || port == Some(expected_port) {
+        if !is_https && hostname == "127.0.0.1" {
+            if self.is_allowed_loopback_port(port) {
                 return Some(authority);
             }
             return None;
