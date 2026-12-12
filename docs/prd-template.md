@@ -1,5 +1,254 @@
 # PRD authoring and recovery
 
+Use the same conversation for a small edit and a release plan. Start with
+the person, the problem and the outcome. Add detail when it changes what
+someone will build, test or roll back.
+
+## Start a draft
+
+These commands create and assess a draft offline. Choose an unused filename.
+You can assess an explicit file before initializing an Anvil workspace.
+
+```sh
+anvil-rs prd template --profile rich --title "Draft recovery" --output draft.md
+anvil-rs prd assess --file draft.md --profile rich --json
+```
+
+Omit `--output` to print the Markdown. Replacing an existing regular file
+requires `--force`. The template command refuses symlinks even with that flag.
+If you need a fresh draft, use another filename.
+
+A generated template contains questions. A successful assessment can still
+return findings in `data.report.findings`. Replace each prompt with a decision
+or remove an optional section that does not apply. Leave unanswered targets
+open for the owner. A made-up number can mislead the team even if it passes
+a rubric.
+
+| Profile | When to use it | What to expect |
+| --- | --- | --- |
+| `lean` | A small change with a known audience | The template starts with a title, summary, goals and requirements. Assessment still asks about missing boundaries and risks. |
+| `standard` | The usual starting point | Adds non-goals, acceptance criteria and risks. Checks related sections together and flags empty architecture guidance when present. |
+| `rich` | A change with design, measurement or rollout decisions | Adds six optional sections. Assessment also asks for measurable targets, security and migration constraints, failure handling and rollback. |
+
+Template generation and assessment default to `standard`, including for
+versioned PRDs. Choose the assessment profile separately from the template.
+The MCP tool `assess_prd` accepts the same profile names. Use
+`anvil-rs describe --json` to inspect the CLI flags.
+
+## One interview for `start-prd` and `prd`
+
+This repository's interview guide covers both starting and revising a PRD.
+Installed plugins have their own release process.
+
+1. **Name the change.** Who is trying to do what? What happens today, and
+   what will they be able to observe after the change? Write a title, a
+   summary, a concrete goal and a numbered requirement such as `R001`.
+2. **Draw the boundary.** What stays out of scope? Ask for one success
+   case, one failure or empty state and the biggest risk. Record acceptance
+   criteria as outcomes someone can check. A small change can stop here.
+3. **Offer the questions that matter.** For a new workflow, walk through
+   the user's steps. For a migration, ask what must survive. For a risky
+   launch, agree on a signal and when to revert. Use the relevant headings
+   below and skip questions the existing draft already answers.
+4. **Read back the decisions.** Separate firm requirements from optional
+   examples. Resolve conflicting answers with the owner. Assess again,
+   review the remaining advisories and get explicit approval before execution.
+
+### Optional level-two headings
+
+Use `##` and one spelling per row. A canonical heading and its alias in the
+same PRD count as a duplicate. Keep each rich section body within 32 KiB
+of UTF-8. Markdown headings inside fenced examples stay part of the example.
+
+| Heading | Also accepted | Ask the owner |
+| --- | --- | --- |
+| Problem Statement | Problem Statement & Why Now | What changed, and what does the current problem cost? |
+| Target Users & Journeys | Target Users & User Journeys | Who takes each step, from the trigger to the result? |
+| Success Metrics & KPIs | — | What will you measure, against which target and over what period? |
+| Architecture & Technical Constraints | Architecture, Security & Migration Constraints | Who has access, and what must survive an upgrade? |
+| Edge Cases & Failure Modes | — | What happens on invalid input, interruption or a stale save? |
+| Rollout, Observability & Rollback | — | Who goes first, what will you watch and when will you revert? |
+
+### Design fragments and work packets
+
+Use an H3 (`###`) to start a fragment. Put `**Requirements:** R001, R002`
+directly below it to limit the fragment to tasks matching either ID. Declare
+each ID in `## Requirements`. Scope ends at the next H3 or H2. Unscoped
+fragments and the section introduction apply globally.
+
+All applicable architecture blocks are mandatory. In another rich section,
+add `**Required:** true` directly below the H3 or after its requirements
+paragraph to make the fragment mandatory. Keep both markers before the prose.
+Fence trees, code, request bodies and diagrams to retain indentation and
+literal source. The editor displays diagrams as text.
+
+CLI `packet` and MCP `generate_work_packet` include applicable non-goals,
+accepted decisions and mandatory fragments in full. Only optional excerpts
+share the **2,048-byte lightweight** or **8,192-byte full** allowance,
+including omission markers. Matching optional blocks come before global
+ones. The total can exceed the allowance. If a required instruction cannot
+travel intact, packet generation fails. Correct the source before retrying.
+
+In the packet, `mandatory_context_bytes` plus `optional_context_bytes` equals
+`packet_context_bytes`. Check `omitted_optional_items` for skipped optional
+material. The counters cover the context portion of the packet.
+
+Use repository-relative paths or HTTPS links without credentials. Avoid
+absolute paths, parent traversal and executable schemes. Parsing, packet
+generation and preview do not fetch or embed linked files. Workbench shows
+repository paths as text and HTTPS destinations as links. Replay preserves
+the reference alone. For evidence that must stay reproducible, use a
+commit-pinned URL or record a SHA-256 digest of the referenced file.
+
+## Try the worked examples
+
+Copy the contents of one example into `draft.md`. To keep the examples out
+of a real project, use a fresh, disposable Git checkout for each. The next
+commands initialize local Rust state, save a managed PRD revision, assess
+the **lean** example and inspect its recorded source digest.
+
+```sh
+anvil-rs init --layout local
+anvil-rs prd parse --file draft.md
+anvil-rs prd assess --profile lean --json
+anvil-rs prd show --json
+```
+
+For the **rich** example, change the assessment flag to `--profile rich`.
+Expect an empty findings array for each completed example. Compare
+`data.source_sha256` in assessment and inspection to confirm the same
+source. If the managed file has changed outside Anvil, inspect the changes
+and parse the intended revision before relying on rich details.
+
+In Workbench, open **Edit PRD** to expand the saved fragments and switch
+readiness profiles. Markdown is the editable source. Save your draft for
+updated details. If another writer saved first, compare versions before
+retrying or discarding local work.
+
+### Lean example
+
+<!-- example:lean -->
+````markdown
+# Project: Recent drafts
+
+## Summary
+Editorial team members need to find their last saved draft when they
+reopen the editor.
+
+## Goals
+- Display the most recently saved draft first.
+
+## Non-Goals
+- Searching across other authors' drafts.
+
+## Requirements
+- R001: Editors see their drafts in descending order of last save time.
+
+## Acceptance Criteria
+- When an editor saves A and then B, the list shows B before A.
+- When the list is empty, the editor sees a link to create a draft.
+
+## Risks
+- Two drafts can share a timestamp. Break ties by ascending draft ID.
+````
+
+### Rich example
+
+The pilot target and links below are illustrative. The layout applies to
+R001, the save contract to R002 and the required conflict diagram to either.
+
+<!-- example:rich -->
+````markdown
+# Project: Draft recovery
+
+## Summary
+Editorial team members can recover work interrupted between saves without
+replacing a newer revision.
+
+## Problem Statement & Why Now
+After a connection drops, editors sometimes paste old text over newer work
+because the editor cannot tell them which revision they started from.
+
+## Target Users & Journeys
+An editor reopens a draft, compares the saved revision with local changes,
+and chooses whether to keep editing or reload the saved text.
+
+## Goals
+- Restore interrupted edits on the original device.
+- Prevent a stale save from replacing newer text.
+
+## Non-Goals
+- Synchronizing unsaved edits between devices.
+
+## Requirements
+- R001: Editors can restore their own unsaved text after reopening a draft.
+- R002: A save based on an older revision leaves both versions intact.
+
+## Success Metrics & KPIs
+In the first week of the pilot, at least 95% of interrupted sessions that
+reopen on the same device recover the last local edit. Count each session once.
+
+## Architecture, Security & Migration Constraints
+Check author permissions on every read and save. Keep local drafts separate
+by author and project. Migration must preserve existing revision numbers.
+
+### Local layout
+**Requirements:** R001
+
+```text
+drafts/
+    author-id/
+        project-id/
+            draft-id/
+                base-revision
+                unsaved.md
+```
+
+### Save contract
+**Requirements:** R002
+
+```http
+PUT /drafts/42 HTTP/1.1
+Content-Type: application/json
+
+{"base_revision":7,"text":"Edited heading"}
+```
+
+A successful save returns the new revision. A mismatch returns HTTP 409
+and the latest revision number. See the [comparison view](docs/compare.svg)
+and [save flow](https://example.test/design/save-flow).
+
+## Edge Cases & Failure Modes
+If the server is offline, preserve the local draft and show the last save time.
+If access has expired, require sign-in before displaying either copy.
+
+### Conflicting revisions
+**Requirements:** R001, R002
+
+**Required:** true
+
+```mermaid
+flowchart LR
+    Open --> Compare
+    Compare -->|same revision| Resume
+    Compare -->|newer revision| Review
+    Review --> KeepLocal
+    Review --> ReloadSaved
+```
+
+## Acceptance Criteria
+- When the editor reopens an interrupted session, the unsaved heading is visible.
+- When revision 8 exists, a save based on revision 7 fails and both texts remain available.
+
+## Risks
+- A shared device could expose text to another author. Clear local copies on sign-out.
+
+## Rollout, Observability & Rollback
+Pilot with one editorial team. Count recoveries and conflicts without logging
+draft text. Disable automatic restore if a stale save replaces a newer revision.
+Keep manual recovery available.
+````
+
 ## Recover a native Rust checkpoint after a rich PRD upgrade
 
 Direct downgrade after writing rich events is unsupported. The v0.3 reader rejects
