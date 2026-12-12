@@ -990,6 +990,7 @@ fn workspace_lockfile_and_packaging_files_are_public_safe_and_policy_clean() {
         "deploy/compose.proxy.yml",
         "docs/container-deployment.md",
         "docs/web-setup.md",
+        "docs/prd-template.md",
         "scripts/container_acceptance.py",
         "tests/container_acceptance_test.py",
         ".github/workflows/ci.yml",
@@ -998,6 +999,12 @@ fn workspace_lockfile_and_packaging_files_are_public_safe_and_policy_clean() {
     ] {
         let content =
             fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("missing {rel}: {e}"));
+        if rel.ends_with(".md") {
+            assert!(
+                !content.contains("8741"),
+                "{rel} references stale port 8741"
+            );
+        }
         for marker in forbidden_markers {
             assert!(
                 !content.contains(marker),
@@ -1813,6 +1820,149 @@ fn split_shell_tokens(line: &str) -> Vec<String> {
         tokens.push(current);
     }
     tokens
+}
+
+fn prd_guide_checkout() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    assert!(
+        Command::new("git")
+            .env("HOME", home)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["init", "-q"])
+            .arg(temp.path().join("repo"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    temp
+}
+
+fn run_prd_guide_command(temp: &tempfile::TempDir, args: &[&str]) -> Value {
+    let home = temp.path().join("home");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_anvil-rs"));
+    command
+        .current_dir(temp.path().join("repo"))
+        .env("HOME", &home)
+        .env("ANVIL_RS_HOME", home.join(".anvil-rs"))
+        .env("ANVIL_WEB_AUTO_ENROLL", "0")
+        .env_remove("ANVIL_PRD")
+        .env_remove("ANVIL_RS_MOUNTINFO_PATH")
+        .arg("--state-dir")
+        .arg(temp.path().join("repo/.anvil-rs"));
+    if !args.contains(&"--json") {
+        command.arg("--json");
+    }
+    let output = command.args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "anvil-rs {args:?}: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    result["data"].clone()
+}
+
+#[test]
+fn packaging_tdd_prd_guide_examples_parse_and_assess_without_findings() {
+    let guide = fs::read_to_string(repo_root().join("docs/prd-template.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
+
+    // Compare the documented commands to fixed arguments. Never execute Markdown as a script.
+    let commands = extract_documented_anvil_rs_commands(&guide);
+    let title = commands
+        .first()
+        .and_then(|args| args.windows(2).find(|pair| pair[0] == "--title"))
+        .expect("expected a template title")[1]
+        .as_str();
+    let template: &[&str] = &[
+        "prd",
+        "template",
+        "--profile",
+        "rich",
+        "--title",
+        title,
+        "--output",
+        "draft.md",
+    ];
+    let assess_file = &[
+        "prd",
+        "assess",
+        "--file",
+        "draft.md",
+        "--profile",
+        "rich",
+        "--json",
+    ];
+    let init = &["init", "--layout", "local"];
+    let parse = &["prd", "parse", "--file", "draft.md"];
+    let assess = |profile| ["prd", "assess", "--profile", profile, "--json"];
+    let show = &["prd", "show", "--json"];
+    assert_eq!(
+        commands,
+        [template, assess_file, init, parse, &assess("lean"), show]
+    );
+
+    // The scaffold is assessable even before init. Its prompts may still raise advisories.
+    let draft = prd_guide_checkout();
+    let generated = run_prd_guide_command(&draft, template);
+    let assessment = run_prd_guide_command(&draft, assess_file);
+    assert_eq!(assessment["report"]["profile"], "rich");
+    assert_eq!(
+        assessment["source_sha256"],
+        anvil_core::sha256_hex(generated["markdown"].as_str().unwrap().as_bytes())
+    );
+
+    for profile in ["lean", "rich"] {
+        let opening = format!("<!-- example:{profile} -->\n````markdown\n");
+        let (_, rest) = guide
+            .split_once(&opening)
+            .unwrap_or_else(|| panic!("missing {profile} PRD example"));
+        let (body, _) = rest.split_once("\n````\n").expect("unclosed PRD example");
+        let markdown = format!("{body}\n");
+        let temp = prd_guide_checkout();
+        let run = |args: &[&str]| run_prd_guide_command(&temp, args);
+        fs::write(temp.path().join("repo/draft.md"), &markdown).unwrap();
+        run(init);
+        let parsed = run(parse);
+        let assessed = run(&assess(profile));
+        let shown = run(show);
+        let digest = anvil_core::sha256_hex(markdown.as_bytes());
+        for result in [&parsed, &assessed, &shown] {
+            assert_eq!(result["source_sha256"], digest, "{profile}");
+        }
+        let report = &assessed["report"];
+        assert_eq!(report["profile"], profile);
+        assert_eq!(report["findings"], serde_json::json!([]), "{profile}");
+        let context: anvil_core::PrdRichContext =
+            serde_json::from_value(shown["rich_context"].clone()).unwrap();
+        if profile == "lean" {
+            assert!(context.is_empty());
+            continue;
+        }
+        assert_eq!(context.sections.len(), 6);
+        for (fence, scope) in [
+            ("```text", &["R001"][..]),
+            ("```http", &["R002"][..]),
+            ("```mermaid", &["R001", "R002"][..]),
+        ] {
+            let block = context
+                .sections
+                .iter()
+                .flat_map(|section| &section.blocks)
+                .find(|block| block.markdown.contains(fence))
+                .unwrap_or_else(|| panic!("missing {fence} in rich PRD example"));
+            assert_eq!(block.requirement_ids, scope, "{fence}");
+            assert!(block.required, "{fence} must be required");
+            if fence == "```http" {
+                assert!(!block.asset_references.is_empty());
+            }
+        }
+    }
 }
 
 #[test]
