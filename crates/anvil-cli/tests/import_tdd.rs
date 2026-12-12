@@ -4018,6 +4018,121 @@ VALUES ('PRD-sec', 'sec-demo', 'Lean Fixture PRD', 'draft', 'Has secret col', 0,
     assert!(!sec_err.contains(&synthetic_secret_val));
     assert!(!stage_sec.exists());
 
+    // 4. Regression tests for #659:
+    // 4a. Closed task with missing closure JSON must fail with `unsupported_mandatory_field`
+    //     (never silently reopened as `drafted`), AND upstream validation failure must NOT
+    //     emit a spurious `dependency_cycle` on downstream tasks!
+    let closed_bad_src = tmp.path().join("py-closed-bad-and-downstream");
+    fs::create_dir_all(&closed_bad_src).expect("mkdir closed_bad_src");
+    let closed_bad_sql = format!(
+        r#"
+INSERT INTO projects VALUES ('closed-demo', 'Closed Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES ('PRD-closed', 'closed-demo', 'Lean Fixture PRD', 'reviewed', 'Closed test', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO features VALUES ('F1', 'PRD-closed', 'Feature', 'Desc', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, closure, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES
+  ('T001', 'F1', 'PRD-closed', 'Closed without closure json', 'Desc', 'closed', NULL, 'high', 'feature', '[]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('T002', 'F1', 'PRD-closed', 'Downstream task', 'Desc', 'drafted', NULL, 'medium', 'feature', '["T001"]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &closed_bad_src.join("state.db"),
+        &closed_bad_sql,
+        &[("PRD-closed", &lean_bytes)],
+    );
+    let stage_cb = tmp.path().join("stage-closed-bad");
+    let (ok_cb, cb_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            closed_bad_src.to_str().expect("utf8"),
+            "--stage",
+            "--stage-dir",
+            stage_cb.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(!ok_cb, "closed task missing closure JSON must fail closed");
+    let cb_unsup = cb_json["error"]["details"]["conversion_report"]["unsupported"]
+        .as_array()
+        .expect("unsupported");
+    assert!(
+        cb_unsup
+            .iter()
+            .any(|u| u["code"] == "unsupported_mandatory_field"),
+        "expected unsupported_mandatory_field for closed task without closure JSON: {cb_json}"
+    );
+    assert!(
+        !cb_unsup.iter().any(|u| u["code"] == "dependency_cycle"),
+        "upstream validation failure must NOT emit a spurious dependency_cycle: {cb_json}"
+    );
+    assert!(!stage_cb.exists());
+
+    // 4b. Closed duplicate task referencing `duplicate_of` in an unselected PRD must report
+    //     `outside_selection_dependency` in `conversion_report.missing` and block activation!
+    let dup_outside_src = tmp.path().join("py-dup-outside");
+    fs::create_dir_all(&dup_outside_src).expect("mkdir dup_outside_src");
+    let dup_outside_sql = format!(
+        r#"
+INSERT INTO projects VALUES ('dup-demo', 'Dup Demo', 'Test', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO prds (id, project_id, title, status, summary, is_default, revision, source_sha256, source_encoding, provenance_state, content_available, created_at, updated_at)
+VALUES
+  ('PRD-unselected', 'dup-demo', 'Lean Fixture PRD', 'reviewed', 'Other', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('PRD-selected', 'dup-demo', 'Lean Fixture PRD', 'reviewed', 'Selected', 0, 1, '{lean_sha}', 'utf-8', 'available', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+INSERT INTO features VALUES
+  ('F-un', 'PRD-unselected', 'F1', 'Desc', 'proposed', '[]', '[]'),
+  ('F-sel', 'PRD-selected', 'F2', 'Desc', 'proposed', '[]', '[]');
+INSERT INTO tasks (id, feature_id, prd_id, title, description, status, closure, priority, task_type, dependencies, conflict_groups, scores, acceptance_criteria, implementation_notes, verification, likely_files, claims, revision, created_at, updated_at)
+VALUES
+  ('T001', 'F-un', 'PRD-unselected', 'Surviving task in unselected PRD', 'Desc', 'drafted', NULL, 'high', 'feature', '[]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+  ('T002', 'F-sel', 'PRD-selected', 'Duplicate task', 'Desc', 'closed', '{{"resolution":"duplicate","duplicate_of":"T001","reason":"Same work"}}', 'medium', 'feature', '[]', '[]', '{{}}', '["AC"]', '[]', '{{}}', '[]', '[]', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+"#
+    );
+    build_python_v28_db_from_sql(
+        &dup_outside_src.join("state.db"),
+        &dup_outside_sql,
+        &[
+            ("PRD-unselected", &lean_bytes),
+            ("PRD-selected", &lean_bytes),
+        ],
+    );
+    let stage_do = tmp.path().join("stage-dup-outside");
+    let (ok_do, do_json, _, _) = run_cli_with_env(
+        None,
+        &[("HOME", &user_home), ("ANVIL_RS_HOME", &rs_home)],
+        &[
+            "import",
+            "--state-dir",
+            dest.to_str().expect("utf8"),
+            "--source",
+            dup_outside_src.to_str().expect("utf8"),
+            "--prd",
+            "PRD-selected",
+            "--stage",
+            "--stage-dir",
+            stage_do.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_do,
+        "closed duplicate_of in unselected PRD must block activation"
+    );
+    assert!(
+        do_json["error"]["details"]["conversion_report"]["missing"]
+            .as_array()
+            .expect("missing")
+            .iter()
+            .any(|m| m["code"] == "outside_selection_dependency"),
+        "expected outside_selection_dependency for unselected duplicate_of: {do_json}"
+    );
+    assert!(!stage_do.exists());
+
     // Final destination remained 100% byte-identical across ALL failure scenarios!
     assert_eq!(dest_before, snapshot_tree_hashes(&dest));
 }

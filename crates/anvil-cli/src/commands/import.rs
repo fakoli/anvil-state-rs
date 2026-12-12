@@ -6758,7 +6758,36 @@ fn stage_python_v28_state_item(
         }
 
         let closure = if norm_status == "closed" {
-            parse_python_closure(task.closure_json.as_deref(), &raw_to_target_task)
+            match parse_python_closure(
+                &task.id,
+                task.closure_json.as_deref(),
+                &raw_to_target_task,
+                &all_task_prd_map,
+            ) {
+                Ok(parsed_closure) => Some(parsed_closure),
+                Err((code, msg)) => {
+                    if matches!(code, "outside_selection_dependency" | "missing_dependency") {
+                        missing_outcomes.push(ConversionOutcomeEntry {
+                            category: "missing",
+                            entity_kind: "dependency",
+                            source_id: redact_text(&task.id),
+                            target_id: Some(target_task_id.as_str().to_owned()),
+                            code,
+                            detail: bound_redacted(&msg),
+                        });
+                    } else {
+                        unsupported_outcomes.push(ConversionOutcomeEntry {
+                            category: "unsupported",
+                            entity_kind: "task",
+                            source_id: redact_text(&task.id),
+                            target_id: Some(target_task_id.as_str().to_owned()),
+                            code,
+                            detail: bound_redacted(&msg),
+                        });
+                    }
+                    continue;
+                }
+            }
         } else {
             None
         };
@@ -7813,21 +7842,46 @@ fn parse_python_verification_contract(
 }
 
 fn parse_python_closure(
+    source_task_id: &str,
     closure_json: Option<&str>,
     raw_to_target_task: &BTreeMap<String, TaskId>,
-) -> Option<(ClosureResolution, String)> {
-    let raw = closure_json?.trim();
+    all_task_prd_map: &BTreeMap<&str, &str>,
+) -> Result<(ClosureResolution, String), (&'static str, String)> {
+    let raw = closure_json.map(str::trim).unwrap_or_default();
     if raw.is_empty() {
-        return None;
+        return Err((
+            "unsupported_mandatory_field",
+            format!(
+                "closed Python task `{source_task_id}` is missing mandatory `closure` disposition JSON"
+            ),
+        ));
     }
-    let val: Value = serde_json::from_str(raw).ok()?;
-    let obj = val.as_object()?;
-    let res_str = obj
+    let val: Value = serde_json::from_str(raw).map_err(|_| {
+        (
+            "unsupported_mandatory_field",
+            format!("closed Python task `{source_task_id}` has malformed `closure` JSON"),
+        )
+    })?;
+    let Some(obj) = val.as_object() else {
+        return Err((
+            "unsupported_mandatory_field",
+            format!("closed Python task `{source_task_id}` `closure` must be a JSON object"),
+        ));
+    };
+    let Some(res_str) = obj
         .get("resolution")
         .or_else(|| obj.get("kind"))
-        .and_then(Value::as_str)?
-        .trim()
-        .to_ascii_lowercase();
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    else {
+        return Err((
+            "unsupported_mandatory_field",
+            format!(
+                "closed Python task `{source_task_id}` `closure` is missing a `resolution` field"
+            ),
+        ));
+    };
     let reason = obj
         .get("reason")
         .and_then(Value::as_str)
@@ -7841,18 +7895,58 @@ fn parse_python_closure(
         "obsolete" => ClosureResolution::Obsolete,
         "cannot_reproduce" => ClosureResolution::CannotReproduce,
         "duplicate" => {
-            let dup_raw = obj.get("duplicate_of").and_then(Value::as_str)?;
-            let dup_id = raw_to_target_task
-                .get(dup_raw)
-                .cloned()
-                .or_else(|| TaskId::new(dup_raw.to_owned()).ok())?;
-            ClosureResolution::Duplicate {
-                duplicate_of: dup_id,
+            let Some(dup_raw) = obj
+                .get("duplicate_of")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err((
+                    "unsupported_mandatory_field",
+                    format!(
+                        "closed duplicate task `{source_task_id}` is missing required `duplicate_of` target"
+                    ),
+                ));
+            };
+            if dup_raw == source_task_id {
+                return Err((
+                    "unsupported_mandatory_field",
+                    format!(
+                        "closed duplicate task `{source_task_id}` cannot reference itself as `duplicate_of`"
+                    ),
+                ));
+            }
+            if let Some(dup_id) = raw_to_target_task.get(dup_raw) {
+                ClosureResolution::Duplicate {
+                    duplicate_of: dup_id.clone(),
+                }
+            } else if let Some(other_prd) = all_task_prd_map.get(dup_raw) {
+                return Err((
+                    "outside_selection_dependency",
+                    format!(
+                        "closed duplicate task `{source_task_id}` references `duplicate_of` task `{dup_raw}` from unselected PRD `{other_prd}`; incomplete selection closure blocks activation"
+                    ),
+                ));
+            } else {
+                return Err((
+                    "missing_dependency",
+                    format!(
+                        "closed duplicate task `{source_task_id}` references nonexistent `duplicate_of` task `{dup_raw}`"
+                    ),
+                ));
             }
         }
-        _ => return None,
+        other => {
+            return Err((
+                "unsupported_mandatory_field",
+                format!(
+                    "closed Python task `{source_task_id}` has unsupported closure resolution `{}`",
+                    redact_text(other)
+                ),
+            ));
+        }
     };
-    Some((resolution, reason))
+    Ok((resolution, reason))
 }
 
 fn sanitize_conflict_group_token(raw: &str) -> String {
@@ -7873,16 +7967,23 @@ fn sanitize_conflict_group_token(raw: &str) -> String {
 fn toposort_python_tasks(
     tasks: Vec<PreparedPythonTask>,
 ) -> Result<Vec<PreparedPythonTask>, Vec<String>> {
+    let present_ids: BTreeSet<TaskId> = tasks.iter().map(|t| t.target_id.clone()).collect();
     let mut by_id: BTreeMap<TaskId, PreparedPythonTask> = BTreeMap::new();
     let mut in_degree: BTreeMap<TaskId, usize> = BTreeMap::new();
     let mut dependents: BTreeMap<TaskId, Vec<TaskId>> = BTreeMap::new();
 
     for t in tasks {
         let tid = t.target_id.clone();
-        in_degree.insert(tid.clone(), t.depends_on.len());
+        let mut deg = 0usize;
         for dep in &t.depends_on {
-            dependents.entry(dep.clone()).or_default().push(tid.clone());
+            // Only count edges to tasks that survived per-task validation; otherwise an
+            // invalid upstream task would trigger a spurious `dependency_cycle`.
+            if present_ids.contains(dep) {
+                deg += 1;
+                dependents.entry(dep.clone()).or_default().push(tid.clone());
+            }
         }
+        in_degree.insert(tid.clone(), deg);
         by_id.insert(tid, t);
     }
 
