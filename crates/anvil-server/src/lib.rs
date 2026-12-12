@@ -488,11 +488,10 @@ impl AnvilServer {
             Arc::clone(&host_logs),
             Arc::clone(&score_jobs),
         )?;
-        let workspaces = Arc::new(WorkspaceRegistry::new(
-            config.repositories,
-            config.catalog_path,
-            config.home_dir,
-        )?);
+        let workspaces = Arc::new(
+            WorkspaceRegistry::new(config.repositories, config.catalog_path, config.home_dir)?
+                .with_browse_root(config.browse_root)?,
+        );
         let watcher = Arc::new(FrontierWatcher::spawn(
             Arc::clone(&workspaces),
             frontier_tx.clone(),

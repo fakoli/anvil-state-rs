@@ -21,14 +21,19 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 use std::time::UNIX_EPOCH;
 
-use anvil_core::{ProjectId, Timestamp};
+use anvil_core::{
+    ActorId, EvidenceGatePolicy, ProjectId, StateLayout, Timestamp, contains_secret_literal,
+    redact_text,
+};
 use anvil_protocol::v2::{
     API_V2_VERSION, FilesystemBrowseResponseV2, FilesystemEntryV2, FilesystemRootV2,
     RepositoryOpenActionV2, RepositorySourceV2, RepositorySummaryV2,
 };
 use anvil_store::{
-    ANVIL_STATE_DIRNAME, EVENTS_LOG_FILENAME, SCHEMA_VERSION, STATE_DB_FILENAME, StoreError,
-    canonicalize_repo_root, open_readonly_connection, workspace_key_for_root,
+    ANVIL_STATE_DIRNAME, EVENTS_LOG_FILENAME, LEGACY_ANVIL_STATE_DIRNAME, MANAGED_PRDS_DIRNAME,
+    SCHEMA_VERSION, STATE_DB_FILENAME, Store, StoreError, canonicalize_repo_root,
+    open_readonly_connection, resolve_rust_home_dir_from_env, resolve_workspace_paths_in_rust_home,
+    workspace_key_for_root,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -73,6 +78,115 @@ const BROWSE_SKIP_NAMES: &[&str] = &[
     ".venv",
     ".pytest_cache",
 ];
+
+const BROWSE_SENSITIVE_NAMES: &[&str] = &[
+    "keys",
+    "secrets",
+    "secret",
+    "credentials",
+    "credential",
+    "private",
+    "certs",
+    "ssl",
+    "tokens",
+];
+
+const MAX_PATH_MAPPINGS: usize = 32;
+const MAX_GITDIR_POINTER_BYTES: usize = 4 * 1024;
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// Explicit host-to-container path prefix mapping for resolving existing Rust home workspaces
+/// when a repository is bind-mounted at a different container path (`v0.4 T003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostContainerPathMapping {
+    /// Absolute host-side directory prefix (e.g., `/host/projects`).
+    pub host_prefix: String,
+    /// Absolute container-side directory prefix (e.g., `/workspaces`).
+    pub container_prefix: String,
+}
+
+/// Validated normalized host-to-container path mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedPathMapping {
+    host_prefix: PathBuf,
+    container_prefix: PathBuf,
+}
+
+/// Classification of a candidate workspace directory during read-only inspection (`v0.4 T003`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceStateStatus {
+    /// Valid initialized Rust v2 `.anvil-rs` workspace found (local, Rust home, linked worktree, or mapped).
+    RustInitialized,
+    /// Only legacy `.anvil` state exists; no Rust workspace was created automatically.
+    LegacyOnly,
+    /// Neither Rust `.anvil-rs` nor legacy `.anvil` state exists.
+    Uninitialized,
+    /// Directory contains corrupt, incompatible-schema, or unsupported state artifacts.
+    UnsupportedFormat,
+    /// Multiple conflicting mappings or distinct Rust workspaces matched the same repository.
+    AmbiguousMapping,
+    /// Target path or mapping escapes the configured browse root or fails path validation.
+    OutOfBounds,
+}
+
+/// Structured, redacted diagnostic emitted during workspace discovery or registration (`v0.4 T003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceDiagnostic {
+    pub code: String,
+    pub message: String,
+}
+
+/// Explicit onboarding choices presented when a directory has only legacy state or is uninitialized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceOnboardingChoices {
+    /// Supported CLI command to preview/import legacy state without mutating source files.
+    pub import_command: String,
+    /// Supported CLI command for explicit fresh initialization in the isolated Rust namespace.
+    pub fresh_init_command: String,
+    /// Whether callers may opt into explicit fresh initialization (`initialize_fresh: true`).
+    pub can_initialize_fresh: bool,
+}
+
+/// Structured read-only registration inspection report (`v0.4 T003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceRegistrationInspection {
+    pub path: PathBuf,
+    pub state_status: WorkspaceStateStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding_choices: Option<WorkspaceOnboardingChoices>,
+    #[serde(default)]
+    pub diagnostics: Vec<WorkspaceDiagnostic>,
+}
+
+fn is_sensitive_inventory_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if BROWSE_SENSITIVE_NAMES.contains(&lower.as_str()) {
+        return true;
+    }
+    lower.starts_with(".env")
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+        || lower.starts_with("signing_key")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".jks")
+        || lower.ends_with(".token")
+        || lower.contains("credential")
+        || lower.contains("secret")
+}
 
 const fn default_true() -> bool {
     true
@@ -706,6 +820,9 @@ pub struct WorkspaceRegistry {
     static_repos: Vec<EnrolledRepository>,
     catalog_path: Option<PathBuf>,
     home_dir: Option<PathBuf>,
+    browse_root_raw: Option<PathBuf>,
+    browse_root: Option<PathBuf>,
+    path_mappings: Vec<ValidatedPathMapping>,
     inner: RwLock<RegistryInner>,
 }
 
@@ -730,12 +847,74 @@ impl WorkspaceRegistry {
             static_repos,
             catalog_path,
             home_dir,
+            browse_root_raw: None,
+            browse_root: None,
+            path_mappings: Vec::new(),
             inner: RwLock::new(RegistryInner {
                 merged,
                 in_memory_dynamic: Vec::new(),
                 last_catalog_sig: last_sig,
             }),
         })
+    }
+
+    /// Confine all browse and open operations strictly to canonical paths under `browse_root` (`v0.4 T003`).
+    pub fn with_browse_root(mut self, browse_root: Option<PathBuf>) -> Result<Self, ServerError> {
+        match browse_root {
+            Some(raw) => {
+                if !raw.is_absolute() {
+                    return Err(ServerError::InvalidConfig(
+                        "browse_root must be an absolute directory path".to_owned(),
+                    ));
+                }
+                ensure_no_symlink_target(&raw)
+                    .map_err(|e| ServerError::InvalidConfig(e.message))?;
+                let meta = fs::symlink_metadata(&raw).map_err(|_| {
+                    ServerError::InvalidConfig(
+                        "browse_root directory does not exist or is inaccessible".to_owned(),
+                    )
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(ServerError::InvalidConfig(
+                        "browse_root must be an existing non-symlink directory".to_owned(),
+                    ));
+                }
+                let canonical = fs::canonicalize(&raw).map_err(|_| {
+                    ServerError::InvalidConfig(
+                        "browse_root directory could not be canonicalized".to_owned(),
+                    )
+                })?;
+                self.browse_root_raw = Some(raw);
+                self.browse_root = Some(canonical);
+            }
+            None => {
+                self.browse_root_raw = None;
+                self.browse_root = None;
+            }
+        }
+        Ok(self)
+    }
+
+    /// Configure explicit host-to-container path mappings used when resolving existing Rust
+    /// home workspaces for bind-mounted repositories (`v0.4 T003`).
+    pub fn with_path_mappings(
+        mut self,
+        mappings: Vec<HostContainerPathMapping>,
+    ) -> Result<Self, ServerError> {
+        let validated = validate_path_mappings(
+            &mappings,
+            self.browse_root.as_deref(),
+            self.browse_root_raw.as_deref(),
+        )
+        .map_err(|e| ServerError::InvalidConfig(e.message))?;
+        self.path_mappings = validated;
+        Ok(self)
+    }
+
+    /// Return the configured canonical browse confinement root, if any.
+    #[must_use]
+    pub fn browse_root(&self) -> Option<&Path> {
+        self.browse_root.as_deref()
     }
 
     /// Return the configured persistent `serve-catalog.json` path, if any.
@@ -752,6 +931,13 @@ impl WorkspaceRegistry {
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
+    }
+
+    fn effective_rust_home_dir(&self) -> Option<PathBuf> {
+        if let Some(ref home) = self.home_dir {
+            return Some(home.join(ANVIL_STATE_DIRNAME));
+        }
+        resolve_rust_home_dir_from_env().ok()
     }
 
     /// Refresh in-memory merged workspaces if `serve-catalog.json` changed on disk (for example
@@ -830,11 +1016,23 @@ impl WorkspaceRegistry {
         &self,
         raw_path: Option<&str>,
     ) -> Result<FilesystemBrowseResponseV2, ApiError> {
+        self.browse_filesystem_with_mappings(raw_path, &[])
+    }
+
+    /// List subdirectories and detected Anvil workspace state, honoring configured `--browse-root`
+    /// confinement and optional explicit host/container path mappings (`v0.4 T003`).
+    pub fn browse_filesystem_with_mappings(
+        &self,
+        raw_path: Option<&str>,
+        extra_mappings: &[HostContainerPathMapping],
+    ) -> Result<FilesystemBrowseResponseV2, ApiError> {
         let current_managed = self.managed_repositories();
         let open_ids: HashSet<String> = current_managed.iter().map(|m| m.repo.id.clone()).collect();
         let home_dir = self.effective_home_dir();
+        let rust_home = self.effective_rust_home_dir();
+        let combined_mappings = self.combine_path_mappings(extra_mappings)?;
 
-        let target_raw = match raw_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let canonical_target = match raw_path.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
                 if raw.len() > MAX_BROWSE_PATH_BYTES {
                     return Err(ApiError::bad_request(
@@ -842,45 +1040,50 @@ impl WorkspaceRegistry {
                         "Directory path exceeds maximum length.",
                     ));
                 }
-                expand_and_validate_user_path(raw, home_dir.as_deref())?
+                self.resolve_and_confine_directory(
+                    raw,
+                    home_dir.as_deref(),
+                    "browse_failed",
+                    "Refusing to browse symlinked directory.",
+                )?
             }
-            None => default_browse_path(&current_managed, home_dir.as_deref()),
+            None => {
+                if let Some(ref confined_root) = self.browse_root {
+                    confined_root.clone()
+                } else {
+                    let default_raw = default_browse_path(&current_managed, home_dir.as_deref());
+                    ensure_no_symlink_target(&default_raw)?;
+                    let meta = fs::symlink_metadata(&default_raw).map_err(|err| {
+                        if err.kind() == ErrorKind::NotFound {
+                            ApiError::not_found("path_not_found", "Directory does not exist.")
+                        } else if err.kind() == ErrorKind::PermissionDenied {
+                            ApiError::forbidden(
+                                "permission_denied",
+                                "Permission denied accessing directory.",
+                            )
+                        } else {
+                            ApiError::bad_gateway("browse_failed", err.to_string(), &[&default_raw])
+                        }
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(ApiError::bad_request(
+                            "not_a_directory",
+                            "Default browse path is not a valid directory.",
+                        ));
+                    }
+                    fs::canonicalize(&default_raw).map_err(|err| {
+                        ApiError::bad_gateway("browse_failed", err.to_string(), &[&default_raw])
+                    })?
+                }
+            }
         };
 
-        ensure_no_symlink_target(&target_raw)?;
-        let target_meta = fs::symlink_metadata(&target_raw).map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                ApiError::not_found("path_not_found", "Directory does not exist.")
-            } else if err.kind() == ErrorKind::PermissionDenied {
-                ApiError::forbidden(
-                    "permission_denied",
-                    "Permission denied accessing directory.",
-                )
-            } else {
-                ApiError::bad_gateway("browse_failed", err.to_string(), &[&target_raw])
-            }
-        })?;
-        if target_meta.file_type().is_symlink() {
-            return Err(ApiError::bad_request(
-                "symlink_refused",
-                "Refusing to browse symlinked directory.",
-            ));
-        }
-        if !target_meta.is_dir() {
-            return Err(ApiError::bad_request(
-                "not_a_directory",
-                "Path is not a directory.",
-            ));
-        }
-        let canonical_target = fs::canonicalize(&target_raw).map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                ApiError::not_found("path_not_found", "Directory does not exist.")
-            } else {
-                ApiError::bad_gateway("browse_failed", err.to_string(), &[&target_raw])
-            }
-        })?;
-
-        let current_probe = probe_workspace_state(&canonical_target, home_dir.as_deref(), false);
+        let current_probe = probe_workspace_state(
+            &canonical_target,
+            rust_home.as_deref(),
+            &combined_mappings,
+            true,
+        );
         let current_id = EnrolledRepository::repository_id_for_root(&canonical_target);
 
         let read_dir = fs::read_dir(&canonical_target).map_err(|err| {
@@ -904,7 +1107,10 @@ impl WorkspaceRegistry {
             let Some(name_str) = entry.file_name().to_str().map(ToOwned::to_owned) else {
                 continue;
             };
-            if name_str.starts_with('.') || BROWSE_SKIP_NAMES.contains(&name_str.as_str()) {
+            if name_str.starts_with('.')
+                || BROWSE_SKIP_NAMES.contains(&name_str.as_str())
+                || is_sensitive_inventory_name(&name_str)
+            {
                 continue;
             }
             // Use `DirEntry::file_type()` (lstat / no symlink follow) to avoid symlink loops & escape.
@@ -930,8 +1136,21 @@ impl WorkspaceRegistry {
                 entries_truncated = true;
                 break;
             }
-            let canonical_entry = fs::canonicalize(&entry_path).unwrap_or(entry_path);
-            let probe = probe_workspace_state(&canonical_entry, home_dir.as_deref(), false);
+            let canonical_entry = match fs::canonicalize(&entry_path) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            if let Some(ref confined_root) = self.browse_root
+                && !canonical_entry.starts_with(confined_root)
+            {
+                continue;
+            }
+            let probe = probe_workspace_state(
+                &canonical_entry,
+                rust_home.as_deref(),
+                &combined_mappings,
+                true,
+            );
             let is_git_repo = fs::symlink_metadata(canonical_entry.join(".git")).is_ok();
             let entry_repo_id = EnrolledRepository::repository_id_for_root(&canonical_entry);
             entries.push(FilesystemEntryV2 {
@@ -956,11 +1175,29 @@ impl WorkspaceRegistry {
                 .then_with(|| a.name.cmp(&b.name))
         });
 
-        let parent_path = canonical_target
-            .parent()
-            .filter(|p| *p != canonical_target.as_path())
-            .map(|p| p.to_string_lossy().into_owned());
-        let roots = collect_browse_roots(&current_managed, home_dir.as_deref());
+        let parent_path = if let Some(ref confined_root) = self.browse_root {
+            if canonical_target == *confined_root {
+                None
+            } else {
+                canonical_target
+                    .parent()
+                    .filter(|p| p.starts_with(confined_root) && *p != canonical_target.as_path())
+                    .map(|p| p.to_string_lossy().into_owned())
+            }
+        } else {
+            canonical_target
+                .parent()
+                .filter(|p| *p != canonical_target.as_path())
+                .map(|p| p.to_string_lossy().into_owned())
+        };
+        let roots = if let Some(ref confined_root) = self.browse_root {
+            vec![FilesystemRootV2 {
+                label: "Workspaces".to_owned(),
+                path: confined_root.to_string_lossy().into_owned(),
+            }]
+        } else {
+            collect_browse_roots(&current_managed, home_dir.as_deref())
+        };
 
         Ok(FilesystemBrowseResponseV2 {
             api_version: API_V2_VERSION.to_owned(),
@@ -976,12 +1213,60 @@ impl WorkspaceRegistry {
         })
     }
 
+    /// Inspect a candidate repository strictly read-only to resolve an existing Rust workspace
+    /// (local, Rust home, linked worktree, or explicit mapping) or report legacy-only onboarding
+    /// choices and structured diagnostics without creating any state on disk (`v0.4 T003`).
+    pub fn inspect_workspace_registration(
+        &self,
+        raw_root: &str,
+        extra_mappings: &[HostContainerPathMapping],
+    ) -> Result<WorkspaceRegistrationInspection, ApiError> {
+        let trimmed_root = raw_root.trim();
+        if trimmed_root.is_empty() || trimmed_root.len() > MAX_OPEN_ROOT_BYTES {
+            return Err(ApiError::bad_request(
+                "invalid_path",
+                "Workspace root path is empty or exceeds length limit.",
+            ));
+        }
+        let home_dir = self.effective_home_dir();
+        let rust_home = self.effective_rust_home_dir();
+        let combined_mappings = self.combine_path_mappings(extra_mappings)?;
+        let canonical_root = self.resolve_and_confine_directory(
+            trimmed_root,
+            home_dir.as_deref(),
+            "open_workspace_failed",
+            "Refusing to open symlinked workspace directory.",
+        )?;
+
+        Ok(inspect_workspace_registration_readonly(
+            &canonical_root,
+            home_dir.as_deref(),
+            rust_home.as_deref(),
+            &combined_mappings,
+        ))
+    }
+
     /// Open an initialized Anvil repository as `source: "web_ui"` (`removable: true`),
     /// persisting to `serve-catalog.json` v2 under sidecar lock when configured.
     pub fn open_workspace(
         &self,
         raw_root: &str,
         explicit_label: Option<&str>,
+    ) -> Result<(ManagedRepository, RepositoryOpenActionV2), ApiError> {
+        self.open_workspace_with_options(raw_root, explicit_label, &[], false, None)
+    }
+
+    /// Open an initialized Rust workspace (or explicitly initialize a fresh isolated Rust workspace
+    /// when `initialize_fresh == true`), enforcing `--browse-root` confinement, explicit
+    /// host/container path mappings, linked-worktree reuse, and non-destructive legacy-only
+    /// onboarding choices (`v0.4 T003`).
+    pub fn open_workspace_with_options(
+        &self,
+        raw_root: &str,
+        explicit_label: Option<&str>,
+        extra_mappings: &[HostContainerPathMapping],
+        initialize_fresh: bool,
+        actor: Option<&ActorId>,
     ) -> Result<(ManagedRepository, RepositoryOpenActionV2), ApiError> {
         let trimmed_root = raw_root.trim();
         if trimmed_root.is_empty() || trimmed_root.len() > MAX_OPEN_ROOT_BYTES {
@@ -996,37 +1281,117 @@ impl WorkspaceRegistry {
         };
 
         let home_dir = self.effective_home_dir();
-        let expanded_root = expand_and_validate_user_path(trimmed_root, home_dir.as_deref())?;
-        ensure_no_symlink_target(&expanded_root)?;
+        let rust_home = self.effective_rust_home_dir();
+        let combined_mappings = self.combine_path_mappings(extra_mappings)?;
+        let canonical_root = self.resolve_and_confine_directory(
+            trimmed_root,
+            home_dir.as_deref(),
+            "open_workspace_failed",
+            "Refusing to open symlinked workspace directory.",
+        )?;
 
-        let root_meta = fs::symlink_metadata(&expanded_root).map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                ApiError::not_found("path_not_found", "Directory does not exist.")
-            } else {
-                ApiError::bad_gateway("open_workspace_failed", err.to_string(), &[&expanded_root])
-            }
-        })?;
-        if root_meta.file_type().is_symlink() {
-            return Err(ApiError::bad_request(
-                "symlink_refused",
-                "Refusing to open symlinked workspace directory.",
-            ));
-        }
-        if !root_meta.is_dir() {
-            return Err(ApiError::bad_request(
-                "not_a_directory",
-                "Path is not a directory.",
-            ));
-        }
-        let canonical_root = fs::canonicalize(&expanded_root).map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                ApiError::not_found("path_not_found", "Directory does not exist.")
-            } else {
-                ApiError::bad_gateway("open_workspace_failed", err.to_string(), &[&expanded_root])
-            }
-        })?;
+        let inspection = inspect_workspace_registration_readonly(
+            &canonical_root,
+            home_dir.as_deref(),
+            rust_home.as_deref(),
+            &combined_mappings,
+        );
 
-        let probe = inspect_initialized_workspace_strict(&canonical_root, home_dir.as_deref())?;
+        let probe = match inspection.state_status {
+            WorkspaceStateStatus::RustInitialized => {
+                let state_dir = inspection.state_dir.ok_or_else(|| {
+                    ApiError::bad_request(
+                        "not_an_anvil_workspace",
+                        "Resolved Rust workspace is missing a state directory.",
+                    )
+                })?;
+                let project_id = inspection.project_id.ok_or_else(|| {
+                    ApiError::bad_request(
+                        "not_an_anvil_workspace",
+                        "Anvil state database has no initialized project_id metadata.",
+                    )
+                })?;
+                StrictProbe {
+                    state_dir,
+                    project_id,
+                    project_name: inspection.project_name,
+                }
+            }
+            WorkspaceStateStatus::AmbiguousMapping => {
+                let msg = inspection
+                    .diagnostics
+                    .first()
+                    .map(|d| d.message.clone())
+                    .unwrap_or_else(|| {
+                        "Ambiguous host/container path mapping matched multiple Rust workspaces."
+                            .to_owned()
+                    });
+                return Err(ApiError::conflict("ambiguous_path_mapping", msg));
+            }
+            WorkspaceStateStatus::UnsupportedFormat => {
+                let first = inspection.diagnostics.first();
+                let code = first
+                    .map(|d| d.code.as_str())
+                    .unwrap_or("unsupported_source_format");
+                let msg = first.map(|d| d.message.clone()).unwrap_or_else(|| {
+                    "Workspace contains an unsupported state format.".to_owned()
+                });
+                return match code {
+                    "schema_mismatch" => Err(ApiError::conflict(code, msg)),
+                    "symlink_refused" => {
+                        if self.browse_root.is_some() {
+                            Err(ApiError::forbidden("browse_root_violation", msg))
+                        } else {
+                            Err(ApiError::bad_request(code, msg))
+                        }
+                    }
+                    _ => Err(ApiError::bad_request(code, msg)),
+                };
+            }
+            WorkspaceStateStatus::OutOfBounds => {
+                let msg = inspection
+                    .diagnostics
+                    .first()
+                    .map(|d| d.message.clone())
+                    .unwrap_or_else(|| "Workspace source path is out of bounds.".to_owned());
+                return Err(ApiError::forbidden("browse_root_violation", msg));
+            }
+            WorkspaceStateStatus::LegacyOnly => {
+                if !initialize_fresh {
+                    let choices = inspection
+                        .onboarding_choices
+                        .unwrap_or_else(|| build_onboarding_choices(&canonical_root, true));
+                    return Err(ApiError::conflict(
+                        "legacy_state_requires_import_or_fresh_init",
+                        format!(
+                            "Only legacy .anvil state was detected; no Rust workspace was created automatically. Run `{}` to preview and import existing state, or opt into fresh initialization (`initialize_fresh: true` or `{}`).",
+                            choices.import_command, choices.fresh_init_command
+                        ),
+                    ));
+                }
+                initialize_fresh_rust_workspace(
+                    &canonical_root,
+                    rust_home.as_deref(),
+                    validated_label.as_deref(),
+                    actor,
+                )?
+            }
+            WorkspaceStateStatus::Uninitialized => {
+                if !initialize_fresh {
+                    return Err(ApiError::bad_request(
+                        "not_an_anvil_workspace",
+                        "Directory is not an initialized Anvil workspace (missing .anvil-rs/state.db or events.jsonl).",
+                    ));
+                }
+                initialize_fresh_rust_workspace(
+                    &canonical_root,
+                    rust_home.as_deref(),
+                    validated_label.as_deref(),
+                    actor,
+                )?
+            }
+        };
+
         let repo_id = EnrolledRepository::repository_id_for_root(&canonical_root);
 
         let derived_label = match validated_label {
@@ -1106,6 +1471,109 @@ impl WorkspaceRegistry {
             guard.merged = merge_static_and_catalog(&self.static_repos, &guard.in_memory_dynamic)?;
             Ok((new_entry.to_managed(), RepositoryOpenActionV2::Opened))
         }
+    }
+
+    fn combine_path_mappings(
+        &self,
+        extra_mappings: &[HostContainerPathMapping],
+    ) -> Result<Vec<ValidatedPathMapping>, ApiError> {
+        let mut combined = self.path_mappings.clone();
+        if !extra_mappings.is_empty() {
+            let validated = validate_path_mappings(
+                extra_mappings,
+                self.browse_root.as_deref(),
+                self.browse_root_raw.as_deref(),
+            )?;
+            combined.extend(validated);
+        }
+        if combined.len() > MAX_PATH_MAPPINGS {
+            return Err(ApiError::bad_request(
+                "invalid_path_mapping",
+                format!("Path mappings cannot exceed {MAX_PATH_MAPPINGS} entries."),
+            ));
+        }
+        Ok(combined)
+    }
+
+    fn resolve_and_confine_directory(
+        &self,
+        raw: &str,
+        home_dir: Option<&Path>,
+        io_err_code: &str,
+        symlink_msg: &str,
+    ) -> Result<PathBuf, ApiError> {
+        let confined = self.browse_root.as_deref();
+        let expanded = expand_and_validate_user_path(raw, home_dir, confined.is_some())?;
+
+        // Enforce lexical confinement BEFORE touching the filesystem so out-of-root paths
+        // always return HTTP 403 without leaking existence via 404 oracles.
+        if let Some(canon_root) = confined {
+            let under_canon = expanded.starts_with(canon_root);
+            let under_raw = self
+                .browse_root_raw
+                .as_deref()
+                .is_some_and(|raw_root| expanded.starts_with(raw_root));
+            if !under_canon && !under_raw {
+                return Err(ApiError::forbidden(
+                    "browse_root_violation",
+                    "Path is outside configured browse root.",
+                ));
+            }
+        }
+
+        if let Err(err) = ensure_no_symlink_target(&expanded) {
+            if confined.is_some() {
+                return Err(ApiError::forbidden(
+                    "browse_root_violation",
+                    "Refusing symlinked path under configured browse root.",
+                ));
+            }
+            return Err(err);
+        }
+
+        let meta = fs::symlink_metadata(&expanded).map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                ApiError::not_found("path_not_found", "Directory does not exist.")
+            } else if err.kind() == ErrorKind::PermissionDenied {
+                ApiError::forbidden(
+                    "permission_denied",
+                    "Permission denied accessing directory.",
+                )
+            } else {
+                ApiError::bad_gateway(io_err_code, err.to_string(), &[&expanded])
+            }
+        })?;
+        if meta.file_type().is_symlink() {
+            if confined.is_some() {
+                return Err(ApiError::forbidden(
+                    "browse_root_violation",
+                    "Refusing symlinked path under configured browse root.",
+                ));
+            }
+            return Err(ApiError::bad_request("symlink_refused", symlink_msg));
+        }
+        if !meta.is_dir() {
+            return Err(ApiError::bad_request(
+                "not_a_directory",
+                "Path is not a directory.",
+            ));
+        }
+        let canonical = fs::canonicalize(&expanded).map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                ApiError::not_found("path_not_found", "Directory does not exist.")
+            } else {
+                ApiError::bad_gateway(io_err_code, err.to_string(), &[&expanded])
+            }
+        })?;
+        if let Some(canon_root) = confined
+            && !canonical.starts_with(canon_root)
+        {
+            return Err(ApiError::forbidden(
+                "browse_root_violation",
+                "Resolved path escapes configured browse root.",
+            ));
+        }
+        Ok(canonical)
     }
 
     /// Close a dynamic (`web_ui` | `auto_prd`) workspace by removing ONLY its catalog entry.
@@ -1188,26 +1656,44 @@ impl WorkspaceRegistry {
     }
 }
 
-fn expand_and_validate_user_path(raw: &str, home_dir: Option<&Path>) -> Result<PathBuf, ApiError> {
-    if raw.contains('\0') || raw.chars().any(|c| c.is_control()) {
+fn expand_and_validate_user_path(
+    raw: &str,
+    home_dir: Option<&Path>,
+    confined_browse_root: bool,
+) -> Result<PathBuf, ApiError> {
+    if raw.contains('\0') || raw.chars().any(|c| c.is_control() || is_bidi_control(c)) {
         return Err(ApiError::bad_request(
             "invalid_path",
-            "Directory path cannot contain NUL or control characters.",
+            "Directory path cannot contain NUL, control, or bidirectional override characters.",
         ));
     }
     let expanded = if raw == "~" {
         home_dir.map(Path::to_path_buf).ok_or_else(|| {
-            ApiError::bad_request(
-                "invalid_path",
-                "Home directory is unavailable for '~' expansion.",
-            )
+            if confined_browse_root {
+                ApiError::forbidden(
+                    "browse_root_violation",
+                    "Home directory expansion is outside configured browse root.",
+                )
+            } else {
+                ApiError::bad_request(
+                    "invalid_path",
+                    "Home directory is unavailable for '~' expansion.",
+                )
+            }
         })?
     } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         let home = home_dir.ok_or_else(|| {
-            ApiError::bad_request(
-                "invalid_path",
-                "Home directory is unavailable for '~' expansion.",
-            )
+            if confined_browse_root {
+                ApiError::forbidden(
+                    "browse_root_violation",
+                    "Home directory expansion is outside configured browse root.",
+                )
+            } else {
+                ApiError::bad_request(
+                    "invalid_path",
+                    "Home directory is unavailable for '~' expansion.",
+                )
+            }
         })?;
         home.join(rest)
     } else if raw.starts_with('~') {
@@ -1222,6 +1708,12 @@ fn expand_and_validate_user_path(raw: &str, home_dir: Option<&Path>) -> Result<P
         .components()
         .any(|c| matches!(c, Component::ParentDir))
     {
+        if confined_browse_root {
+            return Err(ApiError::forbidden(
+                "browse_root_violation",
+                "Directory path with '..' traversal escapes configured browse root.",
+            ));
+        }
         return Err(ApiError::bad_request(
             "invalid_path",
             "Directory path cannot contain '..' traversal segments.",
@@ -1314,44 +1806,452 @@ struct StrictProbe {
     project_name: Option<String>,
 }
 
-fn candidate_state_dirs(
-    canonical_dir: &Path,
-    home_dir: Option<&Path>,
-    include_linked_worktree: bool,
-) -> Vec<PathBuf> {
-    let mut candidates = Vec::with_capacity(4);
-    let local_dir = canonical_dir.join(ANVIL_STATE_DIRNAME);
-    candidates.push(local_dir.clone());
-    if let Some(home) = home_dir {
-        let key = workspace_key_for_root(canonical_dir);
-        let home_state = home
-            .join(ANVIL_STATE_DIRNAME)
-            .join("workspaces")
-            .join(key)
-            .join(ANVIL_STATE_DIRNAME);
-        if home_state != local_dir {
-            candidates.push(home_state);
-        }
-        if include_linked_worktree
-            && let Ok(main_root) = canonicalize_repo_root(canonical_dir)
-            && main_root != canonical_dir
-        {
-            let main_local = main_root.join(ANVIL_STATE_DIRNAME);
-            if !candidates.contains(&main_local) {
-                candidates.push(main_local);
+fn validate_mapping_prefix(raw: &str, field: &str) -> Result<PathBuf, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_OPEN_ROOT_BYTES {
+        return Err(ApiError::bad_request(
+            "invalid_path_mapping",
+            format!("{field} cannot be empty or exceed path length limit."),
+        ));
+    }
+    if trimmed.contains('\0')
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || is_bidi_control(c))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_path_mapping",
+            format!("{field} cannot contain control or bidirectional override characters."),
+        ));
+    }
+    if contains_secret_literal(trimmed) {
+        return Err(ApiError::bad_request(
+            "invalid_path_mapping",
+            format!("{field} cannot contain secret literals."),
+        ));
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(ApiError::bad_request(
+            "invalid_path_mapping",
+            format!("{field} must be an absolute path."),
+        ));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ApiError::bad_request(
+            "invalid_path_mapping",
+            format!("{field} cannot contain '..' traversal segments."),
+        ));
+    }
+    if path.parent().is_none() {
+        return Err(ApiError::bad_request(
+            "invalid_path_mapping",
+            format!("{field} cannot be the filesystem root."),
+        ));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::Normal(seg) if seg == LEGACY_ANVIL_STATE_DIRNAME))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_path_mapping",
+            format!("{field} cannot target a legacy `.anvil` directory."),
+        ));
+    }
+    Ok(path)
+}
+
+fn validate_path_mappings(
+    raw_mappings: &[HostContainerPathMapping],
+    browse_root_canon: Option<&Path>,
+    browse_root_raw: Option<&Path>,
+) -> Result<Vec<ValidatedPathMapping>, ApiError> {
+    if raw_mappings.len() > MAX_PATH_MAPPINGS {
+        return Err(ApiError::bad_request(
+            "invalid_path_mapping",
+            format!("Path mappings cannot exceed {MAX_PATH_MAPPINGS} entries."),
+        ));
+    }
+    let mut validated = Vec::with_capacity(raw_mappings.len());
+    for entry in raw_mappings {
+        let host_prefix = validate_mapping_prefix(&entry.host_prefix, "host_prefix")?;
+        let container_raw = validate_mapping_prefix(&entry.container_prefix, "container_prefix")?;
+        if let Some(canon_root) = browse_root_canon {
+            let lex_ok = container_raw.starts_with(canon_root)
+                || browse_root_raw.is_some_and(|raw_root| container_raw.starts_with(raw_root));
+            if !lex_ok {
+                return Err(ApiError::forbidden(
+                    "browse_root_violation",
+                    "Path mapping container_prefix is outside configured browse root.",
+                ));
             }
-            let main_key = workspace_key_for_root(&main_root);
-            let main_home = home
-                .join(ANVIL_STATE_DIRNAME)
-                .join("workspaces")
-                .join(main_key)
-                .join(ANVIL_STATE_DIRNAME);
-            if !candidates.contains(&main_home) {
-                candidates.push(main_home);
+            ensure_no_symlink_target(&container_raw).map_err(|_| {
+                ApiError::forbidden(
+                    "browse_root_violation",
+                    "Path mapping container_prefix cannot traverse a symlink under browse root.",
+                )
+            })?;
+        }
+        let container_prefix = fs::canonicalize(&container_raw).unwrap_or(container_raw);
+        if let Some(canon_root) = browse_root_canon
+            && !container_prefix.starts_with(canon_root)
+        {
+            return Err(ApiError::forbidden(
+                "browse_root_violation",
+                "Path mapping container_prefix escapes configured browse root.",
+            ));
+        }
+        let candidate = ValidatedPathMapping {
+            host_prefix,
+            container_prefix,
+        };
+        if !validated.contains(&candidate) {
+            validated.push(candidate);
+        }
+    }
+    Ok(validated)
+}
+
+fn resolve_mapped_host_path(
+    canonical_dir: &Path,
+    mappings: &[ValidatedPathMapping],
+) -> Result<Option<PathBuf>, WorkspaceDiagnostic> {
+    let mut best_depth: usize = 0;
+    let mut best_targets: Vec<PathBuf> = Vec::new();
+    for m in mappings {
+        if let Ok(rel) = canonical_dir.strip_prefix(&m.container_prefix) {
+            let depth = m.container_prefix.components().count();
+            let mapped = if rel.as_os_str().is_empty() {
+                m.host_prefix.clone()
+            } else {
+                m.host_prefix.join(rel)
+            };
+            if depth > best_depth {
+                best_depth = depth;
+                best_targets.clear();
+                best_targets.push(mapped);
+            } else if depth == best_depth && !best_targets.contains(&mapped) {
+                best_targets.push(mapped);
             }
         }
     }
-    candidates
+    if best_targets.len() > 1 {
+        return Err(WorkspaceDiagnostic {
+            code: "ambiguous_path_mapping".to_owned(),
+            message: "Multiple conflicting host/container path mappings matched this repository with equal specificity; supply a single unambiguous mapping.".to_owned(),
+        });
+    }
+    Ok(best_targets.into_iter().next())
+}
+
+/// Extract the host primary repo root from a linked worktree `.git` file
+/// (`gitdir: <host_repo>/.git/worktrees/<wt_name>`) ONLY when it falls under an explicitly
+/// configured `host_prefix` mapping (read-only, symlink-safe, bounded 4 KiB).
+fn extract_mapped_host_worktree_primary_root(
+    canonical_dir: &Path,
+    mappings: &[ValidatedPathMapping],
+) -> Option<PathBuf> {
+    if mappings.is_empty() {
+        return None;
+    }
+    let dot_git = canonical_dir.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let file = opts.open(&dot_git).ok()?;
+    let mut bytes = Vec::new();
+    file.take((MAX_GITDIR_POINTER_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_GITDIR_POINTER_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let raw_target = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+    if raw_target.is_empty() || raw_target.chars().any(char::is_control) {
+        return None;
+    }
+    let gitdir_path = PathBuf::from(raw_target);
+    if !gitdir_path.is_absolute()
+        || gitdir_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    // Expect `<primary_repo>/.git/worktrees/<wt_name>`.
+    let worktrees_dir = gitdir_path.parent()?;
+    if worktrees_dir.file_name().and_then(|n| n.to_str()) != Some("worktrees") {
+        return None;
+    }
+    let dot_git_dir = worktrees_dir.parent()?;
+    if dot_git_dir.file_name().and_then(|n| n.to_str()) != Some(".git") {
+        return None;
+    }
+    let primary_host_root = dot_git_dir.parent()?.to_path_buf();
+    if mappings
+        .iter()
+        .any(|m| primary_host_root.starts_with(&m.host_prefix))
+    {
+        Some(primary_host_root)
+    } else {
+        None
+    }
+}
+
+fn read_sqlite_user_version_header_readonly(db_path: &Path) -> Result<Option<u32>, ()> {
+    let meta = fs::symlink_metadata(db_path).map_err(|_| ())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = opts.open(db_path).map_err(|_| ())?;
+    let mut header = [0u8; 100];
+    let mut read_total = 0usize;
+    while read_total < header.len() {
+        match file.read(&mut header[read_total..]) {
+            Ok(0) => return Ok(None),
+            Ok(n) => read_total += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(()),
+        }
+    }
+    if &header[..16] != SQLITE_HEADER_MAGIC {
+        return Ok(None);
+    }
+    let version = u32::from_be_bytes([header[60], header[61], header[62], header[63]]);
+    Ok(Some(version))
+}
+
+fn rust_home_state_dir_for_root(root: &Path, rust_home: &Path) -> PathBuf {
+    let key = workspace_key_for_root(root);
+    rust_home
+        .join("workspaces")
+        .join(key)
+        .join(ANVIL_STATE_DIRNAME)
+}
+
+fn candidate_rust_state_dirs(
+    canonical_dir: &Path,
+    rust_home: Option<&Path>,
+    mappings: &[ValidatedPathMapping],
+    include_linked_worktree: bool,
+) -> Result<Vec<PathBuf>, WorkspaceDiagnostic> {
+    let mut candidates = Vec::with_capacity(6);
+    let mut push_unique = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+
+    push_unique(canonical_dir.join(ANVIL_STATE_DIRNAME));
+    if let Some(rh) = rust_home {
+        push_unique(rust_home_state_dir_for_root(canonical_dir, rh));
+    }
+
+    let linked_primary = if include_linked_worktree {
+        canonicalize_repo_root(canonical_dir)
+            .ok()
+            .filter(|main_root| main_root != canonical_dir)
+    } else {
+        None
+    };
+
+    if let Some(ref main_root) = linked_primary {
+        push_unique(main_root.join(ANVIL_STATE_DIRNAME));
+        if let Some(rh) = rust_home {
+            push_unique(rust_home_state_dir_for_root(main_root, rh));
+        }
+    }
+
+    if let Some(rh) = rust_home {
+        if let Some(mapped_host_root) = resolve_mapped_host_path(canonical_dir, mappings)? {
+            push_unique(rust_home_state_dir_for_root(&mapped_host_root, rh));
+        }
+        if let Some(ref main_root) = linked_primary
+            && let Some(mapped_main) = resolve_mapped_host_path(main_root, mappings)?
+        {
+            push_unique(rust_home_state_dir_for_root(&mapped_main, rh));
+        }
+        if include_linked_worktree
+            && let Some(host_wt_primary) =
+                extract_mapped_host_worktree_primary_root(canonical_dir, mappings)
+        {
+            push_unique(rust_home_state_dir_for_root(&host_wt_primary, rh));
+        }
+    }
+
+    Ok(candidates)
+}
+
+fn dir_contains_legacy_state_readonly(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    for marker in [
+        STATE_DB_FILENAME,
+        EVENTS_LOG_FILENAME,
+        "anvil.db",
+        "tasks.db",
+        "config.yaml",
+    ] {
+        if fs::symlink_metadata(dir.join(marker))
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_legacy_state_readonly(
+    canonical_dir: &Path,
+    home_dir: Option<&Path>,
+    mappings: &[ValidatedPathMapping],
+) -> bool {
+    if dir_contains_legacy_state_readonly(&canonical_dir.join(LEGACY_ANVIL_STATE_DIRNAME)) {
+        return true;
+    }
+    if let Ok(main_root) = canonicalize_repo_root(canonical_dir)
+        && main_root != canonical_dir
+        && dir_contains_legacy_state_readonly(&main_root.join(LEGACY_ANVIL_STATE_DIRNAME))
+    {
+        return true;
+    }
+    if let Some(home) = home_dir {
+        let legacy_home_ws = home.join(LEGACY_ANVIL_STATE_DIRNAME).join("workspaces");
+        let direct_key = workspace_key_for_root(canonical_dir);
+        if dir_contains_legacy_state_readonly(
+            &legacy_home_ws
+                .join(direct_key)
+                .join(LEGACY_ANVIL_STATE_DIRNAME),
+        ) {
+            return true;
+        }
+        if let Ok(Some(mapped)) = resolve_mapped_host_path(canonical_dir, mappings) {
+            let mapped_key = workspace_key_for_root(&mapped);
+            if dir_contains_legacy_state_readonly(
+                &legacy_home_ws
+                    .join(mapped_key)
+                    .join(LEGACY_ANVIL_STATE_DIRNAME),
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn build_onboarding_choices(canonical_dir: &Path, _is_legacy: bool) -> WorkspaceOnboardingChoices {
+    let safe_display = redact_text(&canonical_dir.display().to_string());
+    WorkspaceOnboardingChoices {
+        import_command: format!("anvil-rs import --source {safe_display}"),
+        fresh_init_command: "anvil-rs init".to_owned(),
+        can_initialize_fresh: true,
+    }
+}
+
+fn derive_project_slug(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "anvil-project".to_owned()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn initialize_fresh_rust_workspace(
+    canonical_root: &Path,
+    rust_home: Option<&Path>,
+    explicit_label: Option<&str>,
+    actor: Option<&ActorId>,
+) -> Result<StrictProbe, ApiError> {
+    let rh = rust_home.ok_or_else(|| {
+        ApiError::bad_request(
+            "rust_home_unavailable",
+            "Cannot initialize a fresh Rust workspace without a valid Rust home directory (ANVIL_RS_HOME or HOME).",
+        )
+    })?;
+    let ws_paths = resolve_workspace_paths_in_rust_home(canonical_root, rh, StateLayout::Home)
+        .map_err(|err| {
+            ApiError::bad_request(
+                "invalid_state_root",
+                sanitize_message(&err.to_string(), &[canonical_root, rh]),
+            )
+        })?;
+    let project_name = explicit_label
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            canonical_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "Anvil Project".to_owned());
+    let slug = derive_project_slug(&project_name);
+    let project_id = ProjectId::new(slug).map_err(|e| {
+        ApiError::bad_request(
+            "invalid_input",
+            format!("Unable to derive valid project_id: {e}"),
+        )
+    })?;
+    let init_actor = match actor {
+        Some(a) => a.clone(),
+        None => ActorId::new("web:init").map_err(|e| {
+            ApiError::bad_request("invalid_input", format!("Invalid init actor: {e}"))
+        })?,
+    };
+    let _store = Store::init(
+        &ws_paths.state_dir,
+        project_id.clone(),
+        project_name.clone(),
+        init_actor,
+        Timestamp::now(),
+        EvidenceGatePolicy::default(),
+    )
+    .map_err(|e| {
+        ApiError::bad_gateway(
+            "init_failed",
+            e.to_string(),
+            &[canonical_root, &ws_paths.state_dir],
+        )
+    })?;
+    let managed_prds_dir = ws_paths.state_dir.join(MANAGED_PRDS_DIRNAME);
+    fs::create_dir_all(&managed_prds_dir).map_err(|e| {
+        ApiError::bad_gateway(
+            "init_failed",
+            e.to_string(),
+            &[canonical_root, &ws_paths.state_dir],
+        )
+    })?;
+    let canonical_state = fs::canonicalize(&ws_paths.state_dir).unwrap_or(ws_paths.state_dir);
+    Ok(StrictProbe {
+        state_dir: canonical_state,
+        project_id: project_id.to_string(),
+        project_name: Some(project_name),
+    })
 }
 
 fn state_dir_has_regular_files(state_dir: &Path) -> bool {
@@ -1402,116 +2302,293 @@ fn read_project_meta_from_conn(
 
 fn probe_workspace_state(
     canonical_dir: &Path,
-    home_dir: Option<&Path>,
+    rust_home: Option<&Path>,
+    mappings: &[ValidatedPathMapping],
     include_linked_worktree: bool,
 ) -> Option<LooseProbe> {
-    let state_dir = candidate_state_dirs(canonical_dir, home_dir, include_linked_worktree)
-        .into_iter()
-        .find(|cand| state_dir_has_regular_files(cand))?;
-
-    let db_path = state_dir.join(STATE_DB_FILENAME);
-    let Ok(conn) = open_readonly_connection(&db_path) else {
-        return Some(LooseProbe {
-            project_id: None,
-            project_name: None,
-        });
-    };
-    match read_project_meta_from_conn(&conn) {
-        Ok((pid, pname)) => {
-            let clean_name = pname.or_else(|| pid.clone());
-            Some(LooseProbe {
-                project_id: pid,
-                project_name: clean_name,
-            })
+    let candidates =
+        candidate_rust_state_dirs(canonical_dir, rust_home, mappings, include_linked_worktree)
+            .ok()?;
+    let mut valid_matches: Vec<(PathBuf, LooseProbe)> = Vec::new();
+    for cand in candidates {
+        if !state_dir_has_regular_files(&cand) {
+            continue;
         }
-        Err(_) => Some(LooseProbe {
-            project_id: None,
-            project_name: None,
-        }),
+        let db_path = cand.join(STATE_DB_FILENAME);
+        if read_sqlite_user_version_header_readonly(&db_path)
+            .ok()
+            .flatten()
+            != Some(SCHEMA_VERSION)
+        {
+            continue;
+        }
+        let canon_cand = fs::canonicalize(&cand).unwrap_or(cand);
+        if valid_matches.iter().any(|(p, _)| p == &canon_cand) {
+            continue;
+        }
+        let probe = match open_readonly_connection(&db_path) {
+            Ok(conn) => match read_project_meta_from_conn(&conn) {
+                Ok((pid, pname)) => LooseProbe {
+                    project_id: pid.clone(),
+                    project_name: pname.or(pid),
+                },
+                Err(_) => LooseProbe {
+                    project_id: None,
+                    project_name: None,
+                },
+            },
+            Err(_) => LooseProbe {
+                project_id: None,
+                project_name: None,
+            },
+        };
+        valid_matches.push((canon_cand, probe));
+    }
+    if valid_matches.len() == 1 {
+        valid_matches.into_iter().next().map(|(_, p)| p)
+    } else {
+        None
     }
 }
 
-fn inspect_initialized_workspace_strict(
+fn inspect_workspace_registration_readonly(
     canonical_dir: &Path,
     home_dir: Option<&Path>,
-) -> Result<StrictProbe, ApiError> {
-    let candidates = candidate_state_dirs(canonical_dir, home_dir, true);
-    let mut found_state_dir: Option<PathBuf> = None;
+    rust_home: Option<&Path>,
+    mappings: &[ValidatedPathMapping],
+) -> WorkspaceRegistrationInspection {
+    let candidates = match candidate_rust_state_dirs(canonical_dir, rust_home, mappings, true) {
+        Ok(c) => c,
+        Err(diag) => {
+            return WorkspaceRegistrationInspection {
+                path: canonical_dir.to_path_buf(),
+                state_status: WorkspaceStateStatus::AmbiguousMapping,
+                state_dir: None,
+                project_id: None,
+                project_name: None,
+                onboarding_choices: None,
+                diagnostics: vec![diag],
+            };
+        }
+    };
+
+    let mut valid_probes: Vec<StrictProbe> = Vec::new();
+    let mut unsupported_diagnostics: Vec<WorkspaceDiagnostic> = Vec::new();
+
     for cand in &candidates {
         if let Err(err) = ensure_no_symlink_target(cand) {
             if err.code == "symlink_refused" {
-                return Err(err);
+                unsupported_diagnostics.push(WorkspaceDiagnostic {
+                    code: "symlink_refused".to_owned(),
+                    message: "Refusing symlinked .anvil-rs state directory.".to_owned(),
+                });
             }
             continue;
         }
-        if let Ok(meta) = fs::symlink_metadata(cand) {
-            if meta.file_type().is_symlink() {
-                return Err(ApiError::bad_request(
-                    "symlink_refused",
-                    "Refusing symlinked .anvil state directory.",
-                ));
+        let Ok(meta) = fs::symlink_metadata(cand) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            unsupported_diagnostics.push(WorkspaceDiagnostic {
+                code: "symlink_refused".to_owned(),
+                message: "Refusing symlinked .anvil-rs state directory.".to_owned(),
+            });
+            continue;
+        }
+        if !meta.is_dir() {
+            unsupported_diagnostics.push(WorkspaceDiagnostic {
+                code: "unsupported_source_format".to_owned(),
+                message: "Candidate .anvil-rs path is not a directory.".to_owned(),
+            });
+            continue;
+        }
+        if ensure_no_symlink_under(cand, Path::new(STATE_DB_FILENAME)).is_err()
+            || ensure_no_symlink_under(cand, Path::new(EVENTS_LOG_FILENAME)).is_err()
+        {
+            unsupported_diagnostics.push(WorkspaceDiagnostic {
+                code: "symlink_refused".to_owned(),
+                message: "Refusing symlinked state file inside .anvil-rs directory.".to_owned(),
+            });
+            continue;
+        }
+        for legacy_db in ["anvil.db", "tasks.db"] {
+            if fs::symlink_metadata(cand.join(legacy_db)).is_ok() {
+                unsupported_diagnostics.push(WorkspaceDiagnostic {
+                    code: "unsupported_source_format".to_owned(),
+                    message: format!(
+                        "Unsupported legacy database ({legacy_db}) found inside .anvil-rs state directory; use `anvil-rs import` instead."
+                    ),
+                });
+                continue;
             }
-            if meta.is_dir() {
-                ensure_no_symlink_under(cand, Path::new(STATE_DB_FILENAME))?;
-                ensure_no_symlink_under(cand, Path::new(EVENTS_LOG_FILENAME))?;
-                if state_dir_has_regular_files(cand) {
-                    found_state_dir = Some(cand.clone());
-                    break;
-                }
+        }
+        if !state_dir_has_regular_files(cand) {
+            // Check if a corrupt/partial state.db exists without events.jsonl.
+            let db_path = cand.join(STATE_DB_FILENAME);
+            if fs::symlink_metadata(&db_path).is_ok() {
+                unsupported_diagnostics.push(WorkspaceDiagnostic {
+                    code: "unsupported_source_format".to_owned(),
+                    message: "Candidate .anvil-rs directory has state.db without a valid events.jsonl log.".to_owned(),
+                });
             }
+            continue;
+        }
+
+        let db_path = cand.join(STATE_DB_FILENAME);
+        match read_sqlite_user_version_header_readonly(&db_path) {
+            Ok(Some(v)) if v == SCHEMA_VERSION => {}
+            Ok(Some(found)) => {
+                unsupported_diagnostics.push(WorkspaceDiagnostic {
+                    code: "schema_mismatch".to_owned(),
+                    message: format!(
+                        "Workspace schema version {found} does not match Rust server schema {SCHEMA_VERSION}; use `anvil-rs import` instead."
+                    ),
+                });
+                continue;
+            }
+            Ok(None) | Err(()) => {
+                unsupported_diagnostics.push(WorkspaceDiagnostic {
+                    code: "unsupported_source_format".to_owned(),
+                    message: "Candidate .anvil-rs state.db is not a valid SQLite 3 database."
+                        .to_owned(),
+                });
+                continue;
+            }
+        }
+
+        let conn = match open_readonly_connection(&db_path) {
+            Ok(c) => c,
+            Err(StoreError::UnsupportedSchemaVersion { found, expected }) => {
+                unsupported_diagnostics.push(WorkspaceDiagnostic {
+                    code: "schema_mismatch".to_owned(),
+                    message: format!(
+                        "Workspace schema version {found} does not match server schema {expected}; use `anvil-rs import` instead."
+                    ),
+                });
+                continue;
+            }
+            Err(other) => {
+                unsupported_diagnostics.push(WorkspaceDiagnostic {
+                    code: "unsupported_source_format".to_owned(),
+                    message: sanitize_message(
+                        &format!("Unable to open Anvil state database: {other}"),
+                        &[canonical_dir, cand],
+                    ),
+                });
+                continue;
+            }
+        };
+
+        let Ok((Some(proj_id), proj_name)) = read_project_meta_from_conn(&conn) else {
+            unsupported_diagnostics.push(WorkspaceDiagnostic {
+                code: "unsupported_source_format".to_owned(),
+                message: "Anvil state database has no initialized project_id metadata.".to_owned(),
+            });
+            continue;
+        };
+        if ProjectId::new(&proj_id).is_err() {
+            unsupported_diagnostics.push(WorkspaceDiagnostic {
+                code: "unsupported_source_format".to_owned(),
+                message: "Anvil state database has an invalid project identifier.".to_owned(),
+            });
+            continue;
+        }
+
+        let canonical_state = fs::canonicalize(cand).unwrap_or_else(|_| cand.clone());
+        if !valid_probes.iter().any(|p| p.state_dir == canonical_state) {
+            valid_probes.push(StrictProbe {
+                state_dir: canonical_state,
+                project_id: proj_id,
+                project_name: proj_name,
+            });
         }
     }
 
-    let Some(state_dir) = found_state_dir else {
-        return Err(ApiError::bad_request(
-            "not_an_anvil_workspace",
-            "Directory is not an initialized Anvil workspace (missing .anvil/state.db or events.jsonl).",
-        ));
-    };
+    if valid_probes.len() > 1 {
+        return WorkspaceRegistrationInspection {
+            path: canonical_dir.to_path_buf(),
+            state_status: WorkspaceStateStatus::AmbiguousMapping,
+            state_dir: None,
+            project_id: None,
+            project_name: None,
+            onboarding_choices: None,
+            diagnostics: vec![WorkspaceDiagnostic {
+                code: "ambiguous_path_mapping".to_owned(),
+                message: format!(
+                    "Multiple distinct Rust workspaces ({}) matched this repository; remove conflicting state or specify an unambiguous path mapping.",
+                    valid_probes.len()
+                ),
+            }],
+        };
+    }
 
-    let db_path = state_dir.join(STATE_DB_FILENAME);
-    let conn = open_readonly_connection(&db_path).map_err(|err| match err {
-        StoreError::UnsupportedSchemaVersion { found, expected } => ApiError::conflict(
-            "schema_mismatch",
-            format!(
-                "Workspace schema version {found} does not match server schema {expected}; run anvil migrate state first."
-            ),
-        ),
-        other => ApiError::bad_request(
-            "not_an_anvil_workspace",
-            sanitize_message(
-                &format!("Unable to open Anvil state database: {other}"),
-                &[canonical_dir, &state_dir],
-            ),
-        ),
-    })?;
+    if let Some(probe) = valid_probes.into_iter().next() {
+        return WorkspaceRegistrationInspection {
+            path: canonical_dir.to_path_buf(),
+            state_status: WorkspaceStateStatus::RustInitialized,
+            state_dir: Some(probe.state_dir),
+            project_id: Some(probe.project_id),
+            project_name: probe.project_name,
+            onboarding_choices: None,
+            diagnostics: Vec::new(),
+        };
+    }
 
-    let (proj_id_opt, proj_name) = read_project_meta_from_conn(&conn).map_err(|e| {
-        ApiError::bad_request(
-            "not_an_anvil_workspace",
-            sanitize_message(
-                &format!("Unable to query Anvil project metadata: {e}"),
-                &[canonical_dir, &state_dir],
-            ),
-        )
-    })?;
-    let Some(proj_id) = proj_id_opt else {
-        return Err(ApiError::bad_request(
-            "not_an_anvil_workspace",
-            "Anvil state database has no initialized project_id metadata.",
-        ));
-    };
-    ProjectId::new(&proj_id).map_err(|e| {
-        ApiError::bad_request(
-            "not_an_anvil_workspace",
-            format!("Anvil state database has an invalid project identifier: {e}"),
-        )
-    })?;
+    if !unsupported_diagnostics.is_empty() {
+        return WorkspaceRegistrationInspection {
+            path: canonical_dir.to_path_buf(),
+            state_status: WorkspaceStateStatus::UnsupportedFormat,
+            state_dir: None,
+            project_id: None,
+            project_name: None,
+            onboarding_choices: None,
+            diagnostics: unsupported_diagnostics,
+        };
+    }
 
-    let canonical_state = fs::canonicalize(&state_dir).unwrap_or(state_dir);
-    Ok(StrictProbe {
-        state_dir: canonical_state,
-        project_id: proj_id,
-        project_name: proj_name,
-    })
+    // Check for unsupported standalone legacy DB files in the repo root itself.
+    for stray_db in ["anvil.db", "tasks.db"] {
+        if fs::symlink_metadata(canonical_dir.join(stray_db)).is_ok() {
+            return WorkspaceRegistrationInspection {
+                path: canonical_dir.to_path_buf(),
+                state_status: WorkspaceStateStatus::UnsupportedFormat,
+                state_dir: None,
+                project_id: None,
+                project_name: None,
+                onboarding_choices: None,
+                diagnostics: vec![WorkspaceDiagnostic {
+                    code: "unsupported_source_format".to_owned(),
+                    message: format!(
+                        "Unsupported standalone database ({stray_db}) detected; use `anvil-rs import` to preview supported sources."
+                    ),
+                }],
+            };
+        }
+    }
+
+    if has_legacy_state_readonly(canonical_dir, home_dir, mappings) {
+        let choices = build_onboarding_choices(canonical_dir, true);
+        return WorkspaceRegistrationInspection {
+            path: canonical_dir.to_path_buf(),
+            state_status: WorkspaceStateStatus::LegacyOnly,
+            state_dir: None,
+            project_id: None,
+            project_name: None,
+            onboarding_choices: Some(choices),
+            diagnostics: vec![WorkspaceDiagnostic {
+                code: "legacy_state_requires_import_or_fresh_init".to_owned(),
+                message: "Only legacy .anvil state was found; choose `anvil-rs import` or explicit fresh initialization (`anvil-rs init`).".to_owned(),
+            }],
+        };
+    }
+
+    WorkspaceRegistrationInspection {
+        path: canonical_dir.to_path_buf(),
+        state_status: WorkspaceStateStatus::Uninitialized,
+        state_dir: None,
+        project_id: None,
+        project_name: None,
+        onboarding_choices: Some(build_onboarding_choices(canonical_dir, false)),
+        diagnostics: Vec::new(),
+    }
 }
