@@ -1,5 +1,9 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import type net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -23,6 +27,7 @@ interface FixtureMeta {
   settings_path: string;
   repositories: Array<{ id: string; label: string }>;
   remote_hosts: Array<{ id: string; label: string; proxy_path: string }>;
+  api_key?: string;
   alpha?: {
     t1_claim_id: string;
     t2_claim_id: string;
@@ -115,6 +120,7 @@ async function confirmActionModal(page: Page, options?: { reason?: string }) {
 
 interface SpawnedFixture {
   meta: FixtureMeta;
+  getStderr: () => string;
   stop: () => Promise<void>;
 }
 
@@ -173,7 +179,196 @@ async function spawnFixtureServer(extraArgs: string[]): Promise<SpawnedFixture> 
     }
   };
 
-  return { meta, stop };
+  return { meta, getStderr: () => stderr, stop };
+}
+
+interface SimulatedServeProxy {
+  port: number;
+  origin: string;
+  setUpstreamPort: (port: number) => void;
+  setTailscaleUser: (user: string | null) => void;
+  stop: () => Promise<void>;
+}
+
+async function startSimulatedTailscaleServeProxy(): Promise<SimulatedServeProxy> {
+  const certDir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-e2e-ts-tls-"));
+  fs.chmodSync(certDir, 0o700);
+  const keyPath = path.join(certDir, "key.pem");
+  const certPath = path.join(certDir, "cert.pem");
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+      "-days",
+      "1",
+      "-subj",
+      "/CN=127.0.0.1",
+      "-addext",
+      "subjectAltName=IP:127.0.0.1",
+    ],
+    { stdio: "ignore" },
+  );
+  const tlsOptions = {
+    key: fs.readFileSync(keyPath),
+    cert: fs.readFileSync(certPath),
+  };
+
+  let upstreamPort = 0;
+  let tailscaleUser: string | null = null;
+  let proxyPort = 0;
+  const activeSockets = new Set<net.Socket>();
+
+  const server = https.createServer(tlsOptions, (req, res) => {
+    if (!upstreamPort) {
+      res.writeHead(503, { "Content-Type": "text/plain" });
+      res.end("upstream unavailable");
+      return;
+    }
+    const headers: Record<string, string | string[]> = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (v === undefined) continue;
+      const lower = k.toLowerCase();
+      if (lower === "tailscale-user-login" || lower === "connection") continue;
+      headers[k] = v;
+    }
+    headers["host"] = `127.0.0.1:${proxyPort}`;
+    if (tailscaleUser !== null) {
+      headers["tailscale-user-login"] = tailscaleUser;
+    }
+
+    const upstreamReq = http.request(
+      {
+        host: "127.0.0.1",
+        port: upstreamPort,
+        method: req.method,
+        path: req.url,
+        headers,
+      },
+      (upstreamRes) => {
+        res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+        upstreamRes.pipe(res);
+      },
+    );
+    upstreamReq.on("error", () => {
+      if (!res.headersSent) {
+        res.writeHead(502, { "Content-Type": "text/plain" });
+      }
+      res.end();
+    });
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        upstreamReq.destroy();
+      }
+    });
+    req.pipe(upstreamReq);
+  });
+
+  server.on("connection", (socket) => {
+    activeSockets.add(socket);
+    socket.once("close", () => activeSockets.delete(socket));
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      if (!addr || typeof addr === "string") {
+        reject(new Error("Failed to bind simulated HTTPS proxy"));
+        return;
+      }
+      proxyPort = addr.port;
+      resolve();
+    });
+  });
+
+  return {
+    port: proxyPort,
+    origin: `https://127.0.0.1:${proxyPort}`,
+    setUpstreamPort(port: number) {
+      upstreamPort = port;
+    },
+    setTailscaleUser(user: string | null) {
+      tailscaleUser = user;
+    },
+    async stop() {
+      for (const socket of activeSockets) {
+        socket.destroy();
+      }
+      activeSockets.clear();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      try {
+        fs.rmSync(certDir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors.
+      }
+    },
+  };
+}
+
+async function rawHttpRequest(
+  url: string,
+  options: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    rejectUnauthorized?: boolean;
+  } = {},
+): Promise<{ status: number; body: string }> {
+  const parsed = new URL(url);
+  const mod = parsed.protocol === "https:" ? https : http;
+  return new Promise((resolve, reject) => {
+    const req = mod.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: options.method ?? "GET",
+        headers: options.headers ?? {},
+        ...(parsed.protocol === "https:"
+          ? { rejectUnauthorized: options.rejectUnauthorized ?? false }
+          : {}),
+      },
+      (res) => {
+        let data = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          data += chunk;
+        });
+        res.on("end", () => {
+          resolve({ status: res.statusCode ?? 0, body: data });
+        });
+      },
+    );
+    req.on("error", reject);
+    if (options.body !== undefined) {
+      req.write(options.body);
+    }
+    req.end();
+  });
+}
+
+async function enterBearerTokenViaHostManager(page: Page, token: string) {
+  const manageBtn = page.getByRole("button", { name: "Manage host profiles" });
+  await expect(manageBtn).toBeVisible();
+  await manageBtn.click();
+  const dialog = page.getByRole("dialog", { name: "Manage Workbench Host Profiles" });
+  await expect(dialog).toBeVisible();
+  const localRow = dialog.locator('[data-host-id="local-controller"]');
+  await localRow.getByRole("button", { name: "Edit" }).click();
+  await dialog.locator("#host-token-input").fill(token);
+  await dialog.getByRole("button", { name: "Save Changes" }).click();
+  await dialog.getByRole("button", { name: "Close host manager" }).click();
+  await expect(dialog).toBeHidden();
 }
 
 function isPidAlive(pid: number): boolean {
@@ -185,7 +380,7 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J12)", () => {
+test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", () => {
   test("J01: List + Task Cockpit (SSE connected, repo switch, rail bounds, Task Word Processor v2, Execution Capabilities)", async ({
     page,
   }) => {
@@ -850,5 +1045,315 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J12)", ()
     });
 
     guards.assertClean();
+  });
+
+  test("J13: Browser API-key mode (in-memory key entry, authenticated catalog/preview-confirm/SSE sync, zero leaks, 401/403 guards, health probe)", async ({
+    browser,
+  }) => {
+    const fixture = await spawnFixtureServer([
+      "--port",
+      "0",
+      "--variant",
+      "host-b",
+      "--allow-non-loopback",
+      "--auth-mode",
+      "api-key",
+      "--api-key-file-auto",
+    ]);
+    const apiKey = fixture.meta.api_key;
+    expect(apiKey).toBeTruthy();
+    const baseUrl = fixture.meta.base_url;
+    const repoId = fixture.meta.repositories[0]?.id;
+    expect(repoId).toBeTruthy();
+
+    const context1 = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const context2 = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page1 = await context1.newPage();
+    const page2 = await context2.newPage();
+    const seenUrls: string[] = [];
+    const seenConsoleText: string[] = [];
+
+    for (const p of [page1, page2]) {
+      p.on("request", (req) => {
+        seenUrls.push(req.url());
+      });
+      p.on("console", (msg) => {
+        seenConsoleText.push(msg.text());
+      });
+    }
+
+    try {
+      // 1. Missing/wrong key and query-string key fail closed with 401 and zero mutations.
+      const unauthCatalog = await rawHttpRequest(`${baseUrl}/api/v2/catalog`);
+      expect(unauthCatalog.status).toBe(401);
+      const wrongKeyCatalog = await rawHttpRequest(`${baseUrl}/api/v2/catalog`, {
+        headers: { Authorization: "Bearer wrong-api-key-value-0000000000" },
+      });
+      expect(wrongKeyCatalog.status).toBe(401);
+      const queryKeyEvents = await rawHttpRequest(
+        `${baseUrl}/api/v2/events?token=${encodeURIComponent(apiKey!)}`,
+      );
+      expect(queryKeyEvents.status).toBe(401);
+      const unauthMutate = await rawHttpRequest(
+        `${baseUrl}/api/v2/repositories/${repoId}/tasks/default/T001/preview`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: baseUrl,
+            Authorization: "Bearer wrong-api-key-value-0000000000",
+          },
+          body: JSON.stringify({ action: "block", task_version: "a".repeat(64) }),
+        },
+      );
+      expect(unauthMutate.status).toBe(401);
+
+      // Built-in health probe path never requires user credentials.
+      const healthRes = await rawHttpRequest(`${baseUrl}/api/v2/healthz`);
+      expect([401, 403]).not.toContain(healthRes.status);
+      expect(healthRes.body).not.toContain(apiKey!);
+
+      // 2. Real browser loads static UI without key -> sees 401 alert + Configure Host Auth button.
+      await page1.goto(baseUrl);
+      await expect(page1.getByRole("button", { name: "Configure Host Auth" })).toBeVisible({
+        timeout: 15_000,
+      });
+
+      // Entering a wrong key keeps 401 refusal and does not connect SSE.
+      await enterBearerTokenViaHostManager(page1, "wrong-browser-api-key-0000000000");
+      await expect(page1.getByRole("alert")).toContainText(/unauthorized/i, { timeout: 15_000 });
+      await expect(page1.getByText("Frontier: connected", { exact: true })).toHaveCount(0);
+
+      // 3. Entering valid key authenticates catalog, snapshot, and header-only SSE stream.
+      await enterBearerTokenViaHostManager(page1, apiKey!);
+      await expect(page1.getByText("Frontier: connected", { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(page1.getByText("Implement Host B telemetry pipeline").first()).toBeVisible({
+        timeout: 15_000,
+      });
+
+      // Second authenticated browser tab connects to SSE as well.
+      await page2.goto(baseUrl);
+      await expect(page2.getByRole("button", { name: "Configure Host Auth" })).toBeVisible({
+        timeout: 15_000,
+      });
+      await enterBearerTokenViaHostManager(page2, apiKey!);
+      await expect(page2.getByText("Frontier: connected", { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+      await page2.getByRole("tab", { name: /Board|Columns/i }).click();
+      const board2 = page2.getByRole("region", { name: "Kanban columns" });
+      await expect(
+        board2.locator('[aria-label="Ready column"]').getByText("Implement Host B telemetry pipeline"),
+      ).toBeVisible();
+
+      // 4. Authorized Preview -> Confirm mutation on page1 propagates live to page2 via SSE without reload.
+      await page1.getByRole("tab", { name: /Board|Columns/i }).click();
+      const board1 = page1.getByRole("region", { name: "Kanban columns" });
+      const moveSelect = board1
+        .locator('[aria-label="Ready column"]')
+        .locator('select[aria-label="Move T001"]');
+      await expect(moveSelect).toBeVisible();
+      await moveSelect.selectOption({ label: "Mark blocked" });
+      await confirmActionModal(page1, { reason: "Verified API-key authenticated preview/confirm" });
+
+      await expect(
+        board1
+          .locator('[aria-label="Blocked column"]')
+          .getByText("Implement Host B telemetry pipeline"),
+      ).toBeVisible({ timeout: 15_000 });
+      await expect(
+        board2
+          .locator('[aria-label="Blocked column"]')
+          .getByText("Implement Host B telemetry pipeline"),
+      ).toBeVisible({ timeout: 15_000 });
+
+      // 5. Key never appears in URLs, storage, cookies, console logs, or server stderr.
+      for (const url of seenUrls) {
+        expect(url).not.toContain(apiKey!);
+      }
+      for (const line of seenConsoleText) {
+        expect(line).not.toContain(apiKey!);
+      }
+      expect(fixture.getStderr()).not.toContain(apiKey!);
+      for (const p of [page1, page2]) {
+        const storageDump = await p.evaluate(() => ({
+          local: JSON.stringify(window.localStorage),
+          session: JSON.stringify(window.sessionStorage),
+          cookie: document.cookie,
+          href: window.location.href,
+        }));
+        expect(storageDump.local).not.toContain(apiKey!);
+        expect(storageDump.session).not.toContain(apiKey!);
+        expect(storageDump.cookie).not.toContain(apiKey!);
+        expect(storageDump.href).not.toContain(apiKey!);
+      }
+
+      // 6. Reload clears memory-only key -> requires auth again (never persisted).
+      await page1.reload();
+      await expect(page1.getByRole("button", { name: "Configure Host Auth" })).toBeVisible({
+        timeout: 15_000,
+      });
+    } finally {
+      await context1.close();
+      await context2.close();
+      await fixture.stop();
+      expect(isPidAlive(fixture.meta.server_pid)).toBe(false);
+      expect(fs.existsSync(fixture.meta.tmp_root)).toBe(false);
+    }
+  });
+
+  test("J14: Browser Tailscale Serve identity mode + untrusted ingress refusal + tagged-device key path", async ({
+    browser,
+  }) => {
+    const tsProxy = await startSimulatedTailscaleServeProxy();
+    const keyProxy = await startSimulatedTailscaleServeProxy();
+    let tsFixture: SpawnedFixture | null = null;
+    let keyFixture: SpawnedFixture | null = null;
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      ignoreHTTPSErrors: true,
+      // Strict CSP enforced — NEVER enable bypassCSP.
+    });
+    const page1 = await context.newPage();
+    const page2 = await context.newPage();
+
+    try {
+      tsFixture = await spawnFixtureServer([
+        "--port",
+        "0",
+        "--variant",
+        "host-b",
+        "--allow-non-loopback",
+        "--auth-mode",
+        "tailscale",
+        "--allowed-origin",
+        tsProxy.origin,
+        "--trusted-proxy-ip",
+        "127.0.0.1",
+        "--tailscale-allowed-user",
+        "alice@example.test",
+      ]);
+      tsProxy.setUpstreamPort(tsFixture.meta.port);
+      const repoId = tsFixture.meta.repositories[0]?.id;
+      expect(repoId).toBeTruthy();
+
+      // 1. Direct untrusted ingress (bypassing configured HTTPS Serve host) returns 403 even with forged header.
+      const directBypass = await rawHttpRequest(`${tsFixture.meta.base_url}/api/v2/catalog`, {
+        headers: { "Tailscale-User-Login": "alice@example.test" },
+      });
+      expect(directBypass.status).toBe(403);
+
+      // Built-in health probe path remains reachable locally without Serve identity headers.
+      const healthRes = await rawHttpRequest(`${tsFixture.meta.base_url}/api/v2/healthz`);
+      expect([401, 403]).not.toContain(healthRes.status);
+
+      // 2. Missing identity (tagged device), tagged-devices principal, and unauthorized user fail closed (401/403) with zero mutations.
+      tsProxy.setTailscaleUser(null);
+      expect((await rawHttpRequest(`${tsProxy.origin}/api/v2/catalog`)).status).toBe(401);
+      expect(
+        (
+          await rawHttpRequest(
+            `${tsProxy.origin}/api/v2/repositories/${repoId}/tasks/default/T001/preview`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Origin: tsProxy.origin },
+              body: JSON.stringify({ action: "block", task_version: "a".repeat(64) }),
+            },
+          )
+        ).status,
+      ).toBe(401);
+
+      tsProxy.setTailscaleUser("tagged-devices");
+      expect((await rawHttpRequest(`${tsProxy.origin}/api/v2/catalog`)).status).toBe(403);
+
+      tsProxy.setTailscaleUser("bob@example.test");
+      expect((await rawHttpRequest(`${tsProxy.origin}/api/v2/catalog`)).status).toBe(403);
+      expect((await rawHttpRequest(`${tsProxy.origin}/api/v2/events`)).status).toBe(403);
+
+      // 3. Allowed Tailscale Serve identity succeeds in real browser without any API key: catalog, SSE, preview/confirm mutation.
+      tsProxy.setTailscaleUser("alice@example.test");
+      const guards1 = attachStrictGuards(page1);
+      const guards2 = attachStrictGuards(page2);
+
+      await waitForConnectedWorkbench(page1, tsProxy.origin);
+      await waitForConnectedWorkbench(page2, tsProxy.origin);
+
+      await expect(page1.getByText("Implement Host B telemetry pipeline").first()).toBeVisible({
+        timeout: 15_000,
+      });
+      await page2.getByRole("tab", { name: /Board|Columns/i }).click();
+      const board2 = page2.getByRole("region", { name: "Kanban columns" });
+      await expect(
+        board2
+          .locator('[aria-label="Ready column"]')
+          .getByText("Implement Host B telemetry pipeline"),
+      ).toBeVisible();
+
+      await page1.getByRole("tab", { name: /Board|Columns/i }).click();
+      const board1 = page1.getByRole("region", { name: "Kanban columns" });
+      const moveSelect = board1
+        .locator('[aria-label="Ready column"]')
+        .locator('select[aria-label="Move T001"]');
+      await expect(moveSelect).toBeVisible();
+      await moveSelect.selectOption({ label: "Mark blocked" });
+      await confirmActionModal(page1, { reason: "Verified Tailscale Serve preview/confirm" });
+
+      await expect(
+        board1
+          .locator('[aria-label="Blocked column"]')
+          .getByText("Implement Host B telemetry pipeline"),
+      ).toBeVisible({ timeout: 15_000 });
+      await expect(
+        board2
+          .locator('[aria-label="Blocked column"]')
+          .getByText("Implement Host B telemetry pipeline"),
+      ).toBeVisible({ timeout: 15_000 });
+
+      guards1.assertClean();
+      guards2.assertClean();
+
+      // 4. Tagged-device traffic lacking user identity requires the explicitly configured API-key path.
+      keyFixture = await spawnFixtureServer([
+        "--port",
+        "0",
+        "--variant",
+        "host-b",
+        "--allow-non-loopback",
+        "--auth-mode",
+        "api-key",
+        "--api-key-file-auto",
+        "--allowed-origin",
+        keyProxy.origin,
+      ]);
+      keyProxy.setUpstreamPort(keyFixture.meta.port);
+      keyProxy.setTailscaleUser(null);
+      const taggedKey = keyFixture.meta.api_key!;
+      expect(taggedKey).toBeTruthy();
+
+      expect((await rawHttpRequest(`${keyProxy.origin}/api/v2/catalog`)).status).toBe(401);
+      expect((await rawHttpRequest(`${keyProxy.origin}/api/v2/events`)).status).toBe(401);
+      const taggedAuthed = await rawHttpRequest(`${keyProxy.origin}/api/v2/catalog`, {
+        headers: { Authorization: `Bearer ${taggedKey}` },
+      });
+      expect(taggedAuthed.status).toBe(200);
+      const taggedHealth = await rawHttpRequest(`${keyFixture.meta.base_url}/api/v2/healthz`);
+      expect([401, 403]).not.toContain(taggedHealth.status);
+    } finally {
+      await context.close();
+      if (tsFixture) {
+        await tsFixture.stop();
+        expect(isPidAlive(tsFixture.meta.server_pid)).toBe(false);
+        expect(fs.existsSync(tsFixture.meta.tmp_root)).toBe(false);
+      }
+      if (keyFixture) {
+        await keyFixture.stop();
+        expect(isPidAlive(keyFixture.meta.server_pid)).toBe(false);
+        expect(fs.existsSync(keyFixture.meta.tmp_root)).toBe(false);
+      }
+      await tsProxy.stop();
+      await keyProxy.stop();
+    }
   });
 });

@@ -457,4 +457,115 @@ describe("AnvilApiClient", () => {
     const closed = await client.closeRepository(REPO_ID);
     expect(closed.repository_id).toBe(REPO_ID);
   });
+
+  it("opens authenticated SSE streams via Authorization header only without query-string secrets", async () => {
+    const sseBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(": keep-alive\n\n"));
+      },
+    });
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(sseBody, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { Location: "https://evil.example.test/steal" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            ok: false,
+            error: {
+              code: "unauthorized",
+              message: "Invalid bearer authentication token.",
+            },
+          },
+          401,
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response("<html>not sse</html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        }),
+      );
+
+    const secretKey = "anvil-test-bearer-secret-token-0123456789";
+    const client = new AnvilApiClient({
+      baseUrl: "https://anvil.example.test",
+      bearerToken: secretKey,
+      fetchImpl: fetchMock,
+    });
+    expect(client.hasBearerToken()).toBe(true);
+    expect(client.getEventsUrl()).toBe("https://anvil.example.test/api/v2/events");
+    expect(client.getEventsUrl()).not.toContain(secretKey);
+
+    const ac = new AbortController();
+    const res = await client.openEventsStream(REPO_ID, { signal: ac.signal });
+    expect(res.status).toBe(200);
+    await res.body?.cancel();
+
+    const firstCall = fetchMock.mock.calls[0];
+    expect(firstCall?.[0]).toBe(
+      `https://anvil.example.test/api/v2/events?repository_id=${REPO_ID}`,
+    );
+    expect(String(firstCall?.[0])).not.toContain(secretKey);
+    const firstInit = firstCall?.[1] as RequestInit;
+    const firstHeaders = firstInit.headers as Record<string, string>;
+    expect(firstHeaders["Authorization"]).toBe(`Bearer ${secretKey}`);
+    expect(firstHeaders["Accept"]).toBe("text/event-stream");
+    expect(firstInit.credentials).toBe("same-origin");
+    expect(firstInit.redirect).toBe("error");
+    expect(firstInit.cache).toBe("no-store");
+    expect(firstInit.signal).toBe(ac.signal);
+
+    await expect(client.openEventsStream()).rejects.toMatchObject({
+      status: 302,
+      code: "redirect_refused",
+    });
+
+    await expect(client.openEventsStream()).rejects.toMatchObject({
+      status: 401,
+      code: "unauthorized",
+    });
+
+    await expect(client.openEventsStream()).rejects.toMatchObject({
+      status: 502,
+      code: "invalid_response",
+    });
+
+    // Tailscale / direct-loopback client omits Authorization header completely.
+    const unauthFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.close();
+          },
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        },
+      ),
+    );
+    const tailscaleClient = new AnvilApiClient({
+      baseUrl: "https://anvil.example.test",
+      fetchImpl: unauthFetch,
+    });
+    expect(tailscaleClient.hasBearerToken()).toBe(false);
+    const tsRes = await tailscaleClient.openEventsStream();
+    await tsRes.body?.cancel();
+    const tsHeaders = (unauthFetch.mock.calls[0]?.[1] as RequestInit).headers as Record<
+      string,
+      string
+    >;
+    expect("Authorization" in tsHeaders).toBe(false);
+  });
 });

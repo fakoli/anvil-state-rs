@@ -143,6 +143,8 @@ function defaultErrorMessageForStatus(status: number): string {
   switch (status) {
     case 400:
       return "Malformed request rejected by workbench server.";
+    case 401:
+      return "Authentication required or invalid credentials.";
     case 403:
       return "Request blocked by origin, CSRF, or read-only guard.";
     case 404:
@@ -253,6 +255,10 @@ export class AnvilApiClient {
     return this.fetchImpl;
   }
 
+  hasBearerToken(): boolean {
+    return this.bearerToken !== null;
+  }
+
   setCsrfToken(token: string | null): void {
     this.csrfToken = token;
   }
@@ -267,6 +273,93 @@ export class AnvilApiClient {
       return `${this.baseUrl}/api/v2/events?repository_id=${repositoryId}`;
     }
     return `${this.baseUrl}/api/v2/events`;
+  }
+
+  async openEventsStream(repositoryId?: string, options?: RequestOptions): Promise<Response> {
+    const url = this.getEventsUrl(repositoryId);
+    const headers: Record<string, string> = {
+      Accept: "text/event-stream",
+      "Cache-Control": "no-cache",
+    };
+    if (this.bearerToken) {
+      headers["Authorization"] = `Bearer ${this.bearerToken}`;
+    }
+
+    const response = await this.fetchImpl(url, {
+      method: "GET",
+      headers,
+      signal: options?.signal,
+      credentials: "same-origin",
+      redirect: "error",
+      cache: "no-store",
+    });
+
+    if (
+      response.redirected ||
+      response.type === "opaqueredirect" ||
+      (response.status >= 300 && response.status < 400)
+    ) {
+      void response.body?.cancel().catch(() => {});
+      throw new ApiV2ClientError(
+        response.status >= 300 && response.status < 400 ? response.status : 403,
+        "redirect_refused",
+        "HTTP redirects are refused by the Anvil API client.",
+      );
+    }
+
+    if (!response.ok) {
+      const rawText = await response.text();
+      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+      if (contentType.includes("application/json") && rawText) {
+        try {
+          const parsed = JSON.parse(rawText) as Partial<ApiV2ErrorEnvelope>;
+          if (
+            parsed?.ok === false &&
+            parsed.error &&
+            typeof parsed.error.code === "string" &&
+            parsed.error.code.length > 0 &&
+            typeof parsed.error.message === "string"
+          ) {
+            throw new ApiV2ClientError(
+              response.status,
+              parsed.error.code,
+              parsed.error.message || defaultErrorMessageForStatus(response.status),
+              { rawBody: rawText },
+            );
+          }
+        } catch (err) {
+          if (err instanceof ApiV2ClientError) {
+            throw err;
+          }
+        }
+      }
+      throw new ApiV2ClientError(
+        response.status,
+        `http_${response.status}`,
+        defaultErrorMessageForStatus(response.status),
+        { rawBody: rawText || undefined },
+      );
+    }
+
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (!contentType.includes("text/event-stream")) {
+      void response.body?.cancel().catch(() => {});
+      throw new ApiV2ClientError(
+        502,
+        "invalid_response",
+        "Event stream did not return text/event-stream.",
+      );
+    }
+
+    if (!response.body) {
+      throw new ApiV2ClientError(
+        502,
+        "invalid_response",
+        "Event stream response body is unavailable.",
+      );
+    }
+
+    return response;
   }
 
   async getHosts(options?: RequestOptions): Promise<HostDirectoryResponseV2> {

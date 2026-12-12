@@ -28,6 +28,13 @@ function parseArgs(argv) {
     remoteHosts: [],
     metadataFile: null,
     bin: null,
+    allowNonLoopback: false,
+    publicPort: null,
+    authMode: null,
+    apiKeyFileAuto: false,
+    allowedOrigins: [],
+    tailscaleAllowedUsers: [],
+    trustedProxyIps: [],
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -73,6 +80,35 @@ function parseArgs(argv) {
       opts.metadataFile = envVal;
     } else if (arg === "--bin") {
       opts.bin = argv[++i] ?? null;
+    } else if (arg === "--allow-non-loopback") {
+      opts.allowNonLoopback = true;
+    } else if (arg === "--public-port") {
+      const val = argv[++i];
+      const parsed = Number(val);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+        throw new Error(`Invalid --public-port value: ${val}`);
+      }
+      opts.publicPort = parsed;
+    } else if (arg === "--auth-mode") {
+      const val = argv[++i];
+      if (val !== "none" && val !== "api-key" && val !== "tailscale") {
+        throw new Error(`Invalid --auth-mode value: ${String(val)}`);
+      }
+      opts.authMode = val;
+    } else if (arg === "--api-key-file-auto") {
+      opts.apiKeyFileAuto = true;
+    } else if (arg === "--allowed-origin") {
+      const val = argv[++i];
+      if (!val) throw new Error("Missing value for --allowed-origin");
+      opts.allowedOrigins.push(val);
+    } else if (arg === "--tailscale-allowed-user") {
+      const val = argv[++i];
+      if (!val) throw new Error("Missing value for --tailscale-allowed-user");
+      opts.tailscaleAllowedUsers.push(val);
+    } else if (arg === "--trusted-proxy-ip") {
+      const val = argv[++i];
+      if (!val) throw new Error("Missing value for --trusted-proxy-ip");
+      opts.trustedProxyIps.push(val);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -907,7 +943,7 @@ async function main() {
       "--json",
       "web",
       "--host",
-      "127.0.0.1",
+      opts.allowNonLoopback ? "0.0.0.0" : "127.0.0.1",
       "--port",
       String(opts.port),
       "--allow-writes",
@@ -920,6 +956,32 @@ async function main() {
       "--frontier-rescan-ms",
       "250",
     ];
+    if (opts.allowNonLoopback) {
+      serveArgs.push("--allow-non-loopback", "--browse-root", workspacesRoot);
+    }
+    if (opts.publicPort !== null) {
+      serveArgs.push("--public-port", String(opts.publicPort));
+    }
+    if (opts.authMode !== null) {
+      serveArgs.push("--auth-mode", opts.authMode);
+    }
+    let generatedApiKey = null;
+    if (opts.apiKeyFileAuto) {
+      generatedApiKey = `anvil-e2e-${crypto.randomBytes(20).toString("hex")}`;
+      const apiKeyPath = path.join(tmpRoot, "api-key.secret");
+      fs.writeFileSync(apiKeyPath, `${generatedApiKey}\n`, { encoding: "utf8", mode: 0o600 });
+      fs.chmodSync(apiKeyPath, 0o600);
+      serveArgs.push("--api-key-file", apiKeyPath);
+    }
+    for (const origin of opts.allowedOrigins) {
+      serveArgs.push("--allowed-origin", origin);
+    }
+    for (const user of opts.tailscaleAllowedUsers) {
+      serveArgs.push("--tailscale-allowed-user", user);
+    }
+    for (const ip of opts.trustedProxyIps) {
+      serveArgs.push("--trusted-proxy-ip", ip);
+    }
 
     serverProc = spawn(anvilBin, serveArgs, {
       cwd: tmpRoot,
@@ -979,6 +1041,7 @@ async function main() {
       settings_path: settingsPath,
       repositories: readyPayload.repositories ?? [],
       remote_hosts: readyPayload.remote_hosts ?? [],
+      ...(generatedApiKey ? { api_key: generatedApiKey } : {}),
       ...(alphaMeta ? { alpha: alphaMeta } : {}),
     };
 
