@@ -24,11 +24,9 @@ services:
   anvil-web:
     user: "10001:10001"
     read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    # Inherits loopback-only `127.0.0.1:${ANVIL_WEB_PUBLIC_PORT:-8780}:8780` from `deploy/compose.yml`.
+    # Inherits `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, and loopback-only
+    # `127.0.0.1:${ANVIL_WEB_PUBLIC_PORT:-8780}:8780` from `deploy/compose.yml` without duplicating
+    # Compose sequence fields.
     command:
       - web
       - --host
