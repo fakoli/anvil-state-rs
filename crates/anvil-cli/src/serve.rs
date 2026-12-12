@@ -7,9 +7,13 @@
 //!   non-server CLI and hook subcommands strictly synchronous (`<10 ms` cold start).
 //! - **Strict `127.0.0.1`-only binding:** Every non-`127.0.0.1` host (`0.0.0.0`, `localhost`,
 //!   `::1`, `127.0.0.2`, LAN IPs, hostnames) is rejected fail-closed before socket creation.
-//! - **Owner-private catalog (`0600` + symlink guards):** Enrollment files (`~/.anvil/serve-catalog.json`
-//!   or `--config`) are read with `O_NOFOLLOW | O_NONBLOCK` and written atomically (`0600`),
-//!   refusing symlinks, secret literals, control characters, and uninitialized targets.
+//! - **Owner-private catalog (`0600` + symlink guards):** Enrollment files
+//!   (`$ANVIL_RS_HOME/serve-catalog.json`, default `~/.anvil-rs/serve-catalog.json`, or `--config`)
+//!   are read with `O_NOFOLLOW | O_NONBLOCK` and written atomically (`0600`), refusing symlinks,
+//!   secret literals, control characters, and uninitialized targets.
+//! - **Isolated Web settings (`web-settings.yaml`):** Web UI settings live at
+//!   `$ANVIL_RS_HOME/web-settings.yaml` (default `~/.anvil-rs/web-settings.yaml`), strictly
+//!   separated from CLI `$ANVIL_RS_HOME/config.yaml` with zero legacy fallback.
 
 use std::fs;
 use std::io::{self, Write};
@@ -23,18 +27,20 @@ use anvil_mcp::serve_catalog::{
     SERVE_CATALOG_SCHEMA_V2, ServeCatalogError, ServeCatalogFile, ServeCatalogLockGuard,
     acquire_serve_catalog_lock, load_serve_catalog, save_serve_catalog, validate_workspace_label,
 };
+use anvil_server::settings::WEB_SETTINGS_FILENAME;
 use anvil_server::{
     AnvilServer, DEFAULT_LOOPBACK_HOST, DEFAULT_LOOPBACK_PORT, EnrolledRepository,
     ParsedUpstreamOrigin, ServerConfig, ServerError, parse_loopback_bind_addr,
     validate_remote_host_id,
 };
-use anvil_store::{ANVIL_STATE_DIRNAME, Store};
+use anvil_store::{LEGACY_ANVIL_STATE_DIRNAME, Store};
 use clap::{Args, Subcommand};
 use serde_json::json;
 
 use crate::commands::CommandOutput;
 use crate::workspace::{
-    CliError, GlobalOpts, env_home_dir, is_initialized_state_dir, resolve_workspace,
+    CliError, GlobalOpts, bound_error_message, env_home_dir, is_bidi_control,
+    is_initialized_state_dir, resolve_cli_rust_home_dir, resolve_workspace,
 };
 
 /// CLI flags for `anvil-rs serve` (visible alias: `anvil-rs web`).
@@ -48,7 +54,7 @@ pub struct ServeArgs {
     #[arg(long)]
     pub port: Option<u16>,
 
-    /// Owner-private JSON catalog file for enrolled repositories (defaults to `~/.anvil/serve-catalog.json`).
+    /// Owner-private JSON catalog file for enrolled repositories (defaults to `$ANVIL_RS_HOME/serve-catalog.json` or `~/.anvil-rs/serve-catalog.json`).
     #[arg(long)]
     pub config: Option<PathBuf>,
 
@@ -60,7 +66,7 @@ pub struct ServeArgs {
     #[arg(long = "allowed-origin")]
     pub allowed_origins: Vec<String>,
 
-    /// Override global settings YAML path served by `/api/v2/settings*` (defaults to `~/.anvil/config.yaml`).
+    /// Override global Web settings YAML path served by `/api/v2/settings*` (defaults to `$ANVIL_RS_HOME/web-settings.yaml` or `~/.anvil-rs/web-settings.yaml`).
     #[arg(long)]
     pub settings_path: Option<PathBuf>,
 
@@ -101,7 +107,7 @@ pub enum ServeCommand {
         /// Enrolled 24-hex repository ID or repository path.
         target: String,
     },
-    /// Register or update a gateway-managed remote Anvil host in `~/.anvil/serve-catalog.json` (`<=16`).
+    /// Register or update a gateway-managed remote Anvil host in `$ANVIL_RS_HOME/serve-catalog.json` (`<=16`).
     HostAdd {
         /// Stable lowercase host identifier (`^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$`, excluding `local`).
         id: String,
@@ -113,14 +119,14 @@ pub enum ServeCommand {
         #[arg(long)]
         label: Option<String>,
     },
-    /// List remote Anvil hosts configured in `~/.anvil/serve-catalog.json` without network calls.
+    /// List remote Anvil hosts configured in `$ANVIL_RS_HOME/serve-catalog.json` without network calls.
     HostList,
-    /// Remove a remote Anvil host from `~/.anvil/serve-catalog.json` by ID.
+    /// Remove a remote Anvil host from `$ANVIL_RS_HOME/serve-catalog.json` by ID.
     HostRemove {
         /// Configured remote host identifier to remove.
         id: String,
     },
-    /// Inspect or persist `port` (default `8780`) and `allowed_https_origins` (`<=4`) in `~/.anvil/serve-catalog.json`.
+    /// Inspect or persist `port` (default `8780`) and `allowed_https_origins` (`<=4`) in `$ANVIL_RS_HOME/serve-catalog.json`.
     Config {
         /// Persist a default loopback TCP port (`1..=65535`) in `serve-catalog.json`.
         #[arg(long)]
@@ -170,20 +176,24 @@ fn catalog_entry_to_json(entry: &CatalogWorkspaceEntry) -> serde_json::Value {
 
 #[derive(Debug, Clone)]
 enum CatalogLocation {
-    DefaultHome { home: PathBuf, path: PathBuf },
+    DefaultRustHome {
+        rust_home: PathBuf,
+        user_home: Option<PathBuf>,
+        path: PathBuf,
+    },
     Explicit(PathBuf),
 }
 
 impl CatalogLocation {
     fn path(&self) -> &Path {
         match self {
-            Self::DefaultHome { path, .. } | Self::Explicit(path) => path,
+            Self::DefaultRustHome { path, .. } | Self::Explicit(path) => path,
         }
     }
 
     fn home_dir(&self) -> Option<PathBuf> {
         match self {
-            Self::DefaultHome { home, .. } => Some(home.clone()),
+            Self::DefaultRustHome { user_home, .. } => user_home.clone(),
             Self::Explicit(_) => env_home_dir().ok(),
         }
     }
@@ -239,69 +249,124 @@ fn resolve_catalog_location(
     if let Some(raw) = explicit {
         validate_safe_path_chars(raw, "--config")?;
         let abs = absolutize_path(raw, global.cwd.as_deref())?;
+        validate_safe_path_chars(&abs, "--config")?;
         return Ok(CatalogLocation::Explicit(abs));
     }
-    let home = env_home_dir()?;
-    let path = home.join(ANVIL_STATE_DIRNAME).join(SERVE_CATALOG_FILENAME);
-    Ok(CatalogLocation::DefaultHome { home, path })
+    let rust_home = resolve_cli_rust_home_dir()?;
+    let user_home = env_home_dir().ok();
+    let path = rust_home.join(SERVE_CATALOG_FILENAME);
+    validate_safe_path_chars(&path, "serve catalog")?;
+    Ok(CatalogLocation::DefaultRustHome {
+        rust_home,
+        user_home,
+        path,
+    })
 }
 
 fn resolve_settings_path(
     explicit: Option<&Path>,
     global: &GlobalOpts,
-) -> Result<PathBuf, CliError> {
+) -> Result<(PathBuf, bool), CliError> {
     if let Some(raw) = explicit {
         validate_safe_path_chars(raw, "--settings-path")?;
         let abs = absolutize_path(raw, global.cwd.as_deref())?;
+        validate_safe_path_chars(&abs, "--settings-path")?;
         validate_target_and_nearest_ancestor(&abs, "--settings-path")?;
-        return Ok(abs);
+        return Ok((abs, false));
     }
-    let home = env_home_dir()?;
-    let path = home.join(ANVIL_STATE_DIRNAME).join("config.yaml");
-    validate_target_and_nearest_ancestor(&path, "settings path")?;
-    Ok(path)
+    let rust_home = resolve_cli_rust_home_dir()?;
+    let path = rust_home.join(WEB_SETTINGS_FILENAME);
+    validate_safe_path_chars(&path, "web settings path")?;
+    validate_target_and_nearest_ancestor(&path, "web settings path")?;
+    Ok((path, true))
 }
 
-/// Walk up from `path` to the nearest existing ancestor using `symlink_metadata`, refusing
-/// any symlinked target, non-regular target, symlinked existing ancestor, or `..` traversal.
+/// Strictly read-only metadata probe checking whether legacy `~/.anvil/config.yaml` exists
+/// while isolated Rust `web-settings.yaml` is absent. Never opens, reads, follows symlinks,
+/// or modifies the legacy file.
+fn detect_legacy_settings_import_hint(
+    settings_path: &Path,
+    using_default_settings_path: bool,
+) -> Option<String> {
+    if !using_default_settings_path {
+        return None;
+    }
+    if fs::symlink_metadata(settings_path).is_ok() {
+        return None;
+    }
+    let user_home = env_home_dir().ok()?;
+    let legacy_dir = user_home.join(LEGACY_ANVIL_STATE_DIRNAME);
+    let legacy_dir_meta = fs::symlink_metadata(&legacy_dir).ok()?;
+    if legacy_dir_meta.file_type().is_symlink() || !legacy_dir_meta.is_dir() {
+        return None;
+    }
+    let legacy_cfg = legacy_dir.join("config.yaml");
+    if legacy_cfg == settings_path {
+        return None;
+    }
+    let cfg_meta = fs::symlink_metadata(&legacy_cfg).ok()?;
+    if cfg_meta.file_type().is_symlink() || !cfg_meta.is_file() {
+        return None;
+    }
+    Some(
+        "Legacy settings detected at ~/.anvil/config.yaml (not read as a fallback). Run `anvil-rs import --source ~/.anvil` to preview and import into isolated Rust settings."
+            .to_owned(),
+    )
+}
+
+/// Walk up from `path` through ALL existing ancestors using `symlink_metadata`, refusing
+/// any symlinked target, non-regular target, symlinked ancestor (skipping only depth-1 OS root
+/// symlinks such as macOS `/tmp` and `/var`), or `..` traversal.
 /// Returns `(nearest_existing_dir, missing_intermediate_dirs, file_name)`.
 fn validate_target_and_nearest_ancestor(
     path: &Path,
     label: &str,
 ) -> Result<(PathBuf, Vec<String>, String), CliError> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(CliError::InvalidInput(format!(
-            "{label} cannot contain '..' traversal segments: {}",
+        return Err(CliError::InvalidInput(bound_error_message(&format!(
+            "rejected parent_traversal in {label}: cannot contain '..' segments ({})",
             path.display()
-        )));
+        ))));
     }
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty() && *n != "." && *n != "..")
         .ok_or_else(|| {
-            CliError::InvalidInput(format!("{label} has invalid filename: {}", path.display()))
+            CliError::InvalidInput(bound_error_message(&format!(
+                "rejected invalid_filename for {label}: {}",
+                path.display()
+            )))
         })?
         .to_owned();
 
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(CliError::InvalidInput(format!(
-                    "refusing symlink or non-regular {label}: {}",
+                let target_class = if meta.file_type().is_symlink() {
+                    "symlink"
+                } else {
+                    "non_regular"
+                };
+                return Err(CliError::InvalidInput(bound_error_message(&format!(
+                    "refusing {target_class} target for {label}: {}",
                     path.display()
-                )));
+                ))));
             }
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) => {}
         Err(err) => return Err(CliError::Io(err)),
     }
 
     let parent = path.parent().ok_or_else(|| {
-        CliError::InvalidInput(format!(
+        CliError::InvalidInput(bound_error_message(&format!(
             "{label} has no parent directory: {}",
             path.display()
-        ))
+        )))
     })?;
     let mut cursor = parent;
     let mut missing_dirs: Vec<String> = Vec::new();
@@ -309,36 +374,70 @@ fn validate_target_and_nearest_ancestor(
         match fs::symlink_metadata(cursor) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(CliError::InvalidInput(format!(
-                        "refusing symlink or non-directory ancestor for {label}: {}",
+                    let target_class = if meta.file_type().is_symlink() {
+                        "symlink"
+                    } else {
+                        "non_directory"
+                    };
+                    return Err(CliError::InvalidInput(bound_error_message(&format!(
+                        "refusing {target_class} ancestor for {label}: {}",
                         cursor.display()
-                    )));
+                    ))));
                 }
                 break cursor.to_path_buf();
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
                 let seg = cursor
                     .file_name()
                     .and_then(|n| n.to_str())
                     .ok_or_else(|| {
-                        CliError::InvalidInput(format!(
+                        CliError::InvalidInput(bound_error_message(&format!(
                             "invalid ancestor component in {label}: {}",
                             cursor.display()
-                        ))
+                        )))
                     })?
                     .to_owned();
                 missing_dirs.push(seg);
                 let Some(next) = cursor.parent() else {
-                    return Err(CliError::InvalidInput(format!(
+                    return Err(CliError::InvalidInput(bound_error_message(&format!(
                         "{label} has no existing ancestor directory: {}",
                         path.display()
-                    )));
+                    ))));
                 };
                 cursor = next;
             }
             Err(err) => return Err(CliError::Io(err)),
         }
     };
+
+    // Walk remaining ancestors above `nearest_existing` to catch symlinked intermediate parents
+    // (skipping only depth-1 OS root symlinks like macOS `/tmp` -> `/private/tmp` and `/var`).
+    let mut ancestor_cursor = nearest_existing.parent();
+    while let Some(ancestor) = ancestor_cursor {
+        let is_root = ancestor.parent().is_none();
+        let is_top_level_os_dir = ancestor.parent().is_some_and(|p| p.parent().is_none());
+        if !is_root && !is_top_level_os_dir {
+            let meta = fs::symlink_metadata(ancestor)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                let target_class = if meta.file_type().is_symlink() {
+                    "symlink"
+                } else {
+                    "non_directory"
+                };
+                return Err(CliError::InvalidInput(bound_error_message(&format!(
+                    "refusing {target_class} ancestor for {label}: {}",
+                    ancestor.display()
+                ))));
+            }
+        }
+        ancestor_cursor = ancestor.parent();
+    }
+
     missing_dirs.reverse();
     Ok((nearest_existing, missing_dirs, file_name))
 }
@@ -358,12 +457,14 @@ fn absolutize_path(raw: &Path, base_cwd: Option<&Path>) -> Result<PathBuf, CliEr
 fn validate_safe_path_chars(path: &Path, label: &str) -> Result<(), CliError> {
     let text = path.to_string_lossy();
     if text.trim().is_empty() {
-        return Err(CliError::InvalidInput(format!("{label} cannot be empty")));
+        return Err(CliError::InvalidInput(bound_error_message(&format!(
+            "rejected empty path for {label}"
+        ))));
     }
-    if text.chars().any(|c| c.is_control()) {
-        return Err(CliError::InvalidInput(format!(
-            "{label} cannot contain control characters"
-        )));
+    if text.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+        return Err(CliError::InvalidInput(bound_error_message(&format!(
+            "rejected control_characters in {label}: path cannot contain control characters"
+        ))));
     }
     Ok(())
 }
@@ -372,24 +473,19 @@ fn check_catalog_not_symlink(
     loc: &CatalogLocation,
 ) -> Result<(PathBuf, Vec<String>, String), CliError> {
     let path = loc.path();
-    if let CatalogLocation::DefaultHome { home, .. } = loc {
-        if let Ok(meta) = fs::symlink_metadata(home)
-            && (meta.file_type().is_symlink() || !meta.is_dir())
-        {
-            return Err(CliError::InvalidInput(format!(
-                "refusing symlink or non-directory HOME: {}",
-                home.display()
-            )));
-        }
-        let dot_anvil = home.join(ANVIL_STATE_DIRNAME);
-        if let Ok(meta) = fs::symlink_metadata(&dot_anvil)
-            && (meta.file_type().is_symlink() || !meta.is_dir())
-        {
-            return Err(CliError::InvalidInput(format!(
-                "refusing symlink or non-directory catalog parent: {}",
-                dot_anvil.display()
-            )));
-        }
+    if let CatalogLocation::DefaultRustHome { rust_home, .. } = loc
+        && let Ok(meta) = fs::symlink_metadata(rust_home)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        let target_class = if meta.file_type().is_symlink() {
+            "symlink"
+        } else {
+            "non_directory"
+        };
+        return Err(CliError::InvalidInput(bound_error_message(&format!(
+            "refusing {target_class} Rust home catalog parent: {}",
+            rust_home.display()
+        ))));
     }
     validate_target_and_nearest_ancestor(path, "serve catalog")
 }
@@ -416,6 +512,7 @@ fn handle_enroll(
     read_only: bool,
     global: &GlobalOpts,
 ) -> Result<CommandOutput, CliError> {
+    let _ = check_catalog_not_symlink(catalog_loc)?;
     let mut target_global = global.clone();
     if let Some(raw_path) = path {
         validate_safe_path_chars(&raw_path, "enroll path")?;
@@ -540,10 +637,14 @@ fn handle_unenroll(
     global: &GlobalOpts,
 ) -> Result<CommandOutput, CliError> {
     let trimmed = raw_target.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
-        return Err(CliError::InvalidInput(
-            "unenroll target cannot be empty or contain control characters".to_owned(),
-        ));
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || is_bidi_control(c))
+    {
+        return Err(CliError::InvalidInput(bound_error_message(
+            "rejected control_characters in unenroll target: cannot be empty or contain control characters",
+        )));
     }
 
     let _lock = acquire_catalog_lock(catalog_loc)?;
@@ -680,10 +781,14 @@ fn handle_host_remove(
     raw_id: &str,
 ) -> Result<CommandOutput, CliError> {
     let trimmed = raw_id.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
-        return Err(CliError::InvalidInput(
-            "host id cannot be empty or contain control characters".to_owned(),
-        ));
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || is_bidi_control(c))
+    {
+        return Err(CliError::InvalidInput(bound_error_message(
+            "rejected control_characters in host id: cannot be empty or contain control characters",
+        )));
     }
 
     let _lock = acquire_catalog_lock(catalog_loc)?;
@@ -752,10 +857,10 @@ fn handle_config(
         }
     }
     for raw in remove_origins {
-        if raw.trim().is_empty() || raw.chars().any(|c| c.is_control()) {
-            return Err(CliError::InvalidInput(
-                "--remove-origin value cannot be empty or contain control characters".to_owned(),
-            ));
+        if raw.trim().is_empty() || raw.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+            return Err(CliError::InvalidInput(bound_error_message(
+                "rejected control_characters in --remove-origin: value cannot be empty or contain control characters",
+            )));
         }
     }
 
@@ -986,8 +1091,12 @@ fn run_http_server(
         None
     };
 
-    // 3. Resolve settings file, validate `serve-catalog.json` v2, merge port/origins, and detect optional CWD fallback.
-    let settings_path = resolve_settings_path(args.settings_path.as_deref(), global)?;
+    // 3. Resolve Web settings file (`web-settings.yaml`), validate `serve-catalog.json` v2, merge port/origins, and detect optional CWD fallback.
+    let (settings_path, using_default_settings_path) =
+        resolve_settings_path(args.settings_path.as_deref(), global)?;
+    let legacy_settings_import_hint =
+        detect_legacy_settings_import_hint(&settings_path, using_default_settings_path);
+    let settings_path_str = settings_path.display().to_string();
     let catalog = load_catalog(catalog_loc)?;
     let effective_port = args
         .port
@@ -1052,6 +1161,8 @@ fn run_http_server(
             local_addr.port(),
             allow_writes,
             &catalog_path_str,
+            &settings_path_str,
+            legacy_settings_import_hint.as_deref(),
             &repo_summaries,
             &remote_host_summaries,
             &merged_origins,
@@ -1073,32 +1184,47 @@ fn emit_readiness(
     port: u16,
     allow_writes: bool,
     catalog_path: &str,
+    settings_path: &str,
+    legacy_settings_import_hint: Option<&str>,
     repositories: &[serde_json::Value],
     remote_hosts: &[serde_json::Value],
     allowed_https_origins: &[String],
 ) -> Result<(), CliError> {
     let mut stdout = io::stdout().lock();
     if json_mode {
+        let mut data = serde_json::Map::new();
+        data.insert("url".to_owned(), json!(url));
+        data.insert("host".to_owned(), json!(DEFAULT_LOOPBACK_HOST));
+        data.insert("port".to_owned(), json!(port));
+        data.insert("allow_writes".to_owned(), json!(allow_writes));
+        data.insert("catalog_path".to_owned(), json!(redact_text(catalog_path)));
+        data.insert(
+            "settings_path".to_owned(),
+            json!(redact_text(settings_path)),
+        );
+        if let Some(hint) = legacy_settings_import_hint {
+            data.insert("legacy_settings_import_hint".to_owned(), json!(hint));
+        }
+        data.insert("repositories".to_owned(), json!(repositories));
+        data.insert("remote_hosts".to_owned(), json!(remote_hosts));
+        data.insert(
+            "allowed_https_origins".to_owned(),
+            json!(allowed_https_origins),
+        );
+        data.insert(
+            "endpoints".to_owned(),
+            json!({
+                "catalog": "/api/v2/catalog",
+                "events": "/api/v2/events",
+                "hosts": "/api/v2/hosts",
+                "ui": "/",
+            }),
+        );
         let payload = json!({
             "ok": true,
             "command": "serve",
             "event": "ready",
-            "data": {
-                "url": url,
-                "host": DEFAULT_LOOPBACK_HOST,
-                "port": port,
-                "allow_writes": allow_writes,
-                "catalog_path": redact_text(catalog_path),
-                "repositories": repositories,
-                "remote_hosts": remote_hosts,
-                "allowed_https_origins": allowed_https_origins,
-                "endpoints": {
-                    "catalog": "/api/v2/catalog",
-                    "events": "/api/v2/events",
-                    "hosts": "/api/v2/hosts",
-                    "ui": "/",
-                },
-            },
+            "data": serde_json::Value::Object(data),
         });
         let line = serde_json::to_string(&payload)?;
         writeln!(stdout, "{line}")?;
@@ -1111,6 +1237,10 @@ fn emit_readiness(
             repositories.len(),
             remote_hosts.len()
         )?;
+        writeln!(stdout, "Web settings: {}", redact_text(settings_path))?;
+        if let Some(hint) = legacy_settings_import_hint {
+            writeln!(stdout, "Note: {hint}")?;
+        }
         writeln!(
             stdout,
             "Mode: {}",
@@ -1122,6 +1252,10 @@ fn emit_readiness(
         )?;
     }
     stdout.flush()?;
+    if let Some(hint) = legacy_settings_import_hint {
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(stderr, "Note: {hint}");
+    }
     Ok(())
 }
 

@@ -20,6 +20,8 @@ use serde_json::Value;
 
 const HARNESS_ENV_KEYS: &[&str] = &[
     "ANVIL_ROOT",
+    "ANVIL_HOME",
+    "ANVIL_RS_HOME",
     "ANVIL_RS_STATE_DIR",
     "ANVIL_STATE_LAYOUT",
     "ANVIL_PRD",
@@ -71,12 +73,24 @@ impl ServerGuard {
         home: &Path,
         args: &[&str],
     ) -> (Self, Value, BufReader<std::process::ChildStdout>) {
+        Self::spawn_with_env(cwd, home, &[], args)
+    }
+
+    fn spawn_with_env(
+        cwd: &Path,
+        home: &Path,
+        extra_env: &[(&str, &str)],
+        args: &[&str],
+    ) -> (Self, Value, BufReader<std::process::ChildStdout>) {
         let mut cmd = Command::new(anvil_bin());
         cmd.current_dir(cwd);
         for key in HARNESS_ENV_KEYS {
             cmd.env_remove(key);
         }
         cmd.env("HOME", home);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
         cmd.args(args);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
@@ -2641,4 +2655,668 @@ fn serve_cli_tdd_working_directory_root_startup_embedded_ui_and_clean_sigterm_ss
         "anvil-rs web started from / must exit 0 cleanly on SIGTERM with active SSE client, got: {exit_status:?}"
     );
     drop(sse_reader);
+}
+
+#[test]
+fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_legacy_hint_and_fail_closed_targets() {
+    use anvil_core::sha256_hex;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let rust_home = tmp.path().join("custom-rust-home");
+    let repo_home = tmp.path().join("repo-home-layout");
+    let repo_local = tmp.path().join("repo-local-layout");
+    let direct_state_parent = tmp.path().join("direct-state-parent");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&rust_home).unwrap();
+    fs::create_dir_all(&repo_home).unwrap();
+    fs::create_dir_all(&repo_local).unwrap();
+    fs::create_dir_all(&direct_state_parent).unwrap();
+    let init_git = |dir: &Path| {
+        let st = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .expect("git init");
+        assert!(st.success(), "git init failed in {}", dir.display());
+    };
+    init_git(&repo_home);
+    init_git(&repo_local);
+
+    let rust_home_s = rust_home.to_str().unwrap();
+
+    // Plant legacy `~/.anvil/config.yaml` with valid Web settings + valid CLI `$ANVIL_RS_HOME/config.yaml`
+    // and poison `ANVIL_HOME` / `ANVIL_ROOT` to prove zero legacy fallback or schema collision.
+    let legacy_dir = home.join(".anvil");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_cfg_path = legacy_dir.join("config.yaml");
+    let legacy_cfg_bytes =
+        b"llm_provider: codex\ndefault_actor: legacy-web-actor\nauto_expand: false\n";
+    fs::write(&legacy_cfg_path, legacy_cfg_bytes).unwrap();
+    let legacy_cfg_hash_before = sha256_hex(legacy_cfg_bytes);
+
+    let cli_cfg_path = rust_home.join("config.yaml");
+    let cli_cfg_bytes = b"state_layout: home\n";
+    fs::write(&cli_cfg_path, cli_cfg_bytes).unwrap();
+    let cli_cfg_hash_before = sha256_hex(cli_cfg_bytes);
+
+    let poisoned_env = [
+        ("ANVIL_RS_HOME", rust_home_s),
+        ("ANVIL_HOME", legacy_dir.to_str().unwrap()),
+        ("ANVIL_ROOT", legacy_dir.to_str().unwrap()),
+    ];
+
+    // --- AC1: Custom `ANVIL_RS_HOME` governs home-layout `init`, `status`, `web enroll`, and `web` ---
+    let (ok_init, init_j, _, err_init) = run_cli(
+        &repo_home,
+        &home,
+        &poisoned_env,
+        &["--json", "init", "--name", "Rust Home Repo"],
+    );
+    assert!(
+        ok_init,
+        "init under ANVIL_RS_HOME failed: {init_j} / {err_init}"
+    );
+    let state_dir_str = init_j["data"]["state_dir"].as_str().expect("state_dir");
+    assert!(
+        Path::new(state_dir_str).starts_with(rust_home.join("workspaces"))
+            && state_dir_str.ends_with(".anvil-rs"),
+        "home-layout state must resolve under $ANVIL_RS_HOME/workspaces/.../.anvil-rs, got: {state_dir_str}"
+    );
+
+    let (ok_status, status_j, _, err_status) =
+        run_cli(&repo_home, &home, &poisoned_env, &["--json", "status"]);
+    assert!(
+        ok_status,
+        "status under ANVIL_RS_HOME failed: {status_j} / {err_status}"
+    );
+    assert_eq!(status_j["data"]["name"], "Rust Home Repo");
+
+    let (ok_enroll, enroll_j, _, err_enroll) = run_cli(
+        &repo_home,
+        &home,
+        &poisoned_env,
+        &["--json", "web", "enroll", "--label", "Rust Home Enrolled"],
+    );
+    assert!(
+        ok_enroll,
+        "web enroll under ANVIL_RS_HOME failed: {enroll_j} / {err_enroll}"
+    );
+    let expected_catalog = rust_home.join("serve-catalog.json");
+    let expected_web_settings = rust_home.join("web-settings.yaml");
+    assert_eq!(
+        enroll_j["data"]["catalog_path"].as_str(),
+        Some(expected_catalog.to_str().unwrap()),
+        "web enroll must persist catalog at $ANVIL_RS_HOME/serve-catalog.json"
+    );
+    assert!(
+        expected_catalog.is_file(),
+        "catalog must exist under ANVIL_RS_HOME"
+    );
+    assert!(
+        !home.join(".anvil-rs").join("serve-catalog.json").exists(),
+        "default ~/.anvil-rs catalog must remain untouched when ANVIL_RS_HOME is set"
+    );
+
+    // Explicit local layout (`.anvil-rs`) and validated direct `--state-dir` remain documented exceptions.
+    let (ok_local_init, local_j, _, err_local) = run_cli(
+        &repo_local,
+        &home,
+        &poisoned_env,
+        &[
+            "--json",
+            "init",
+            "--layout",
+            "local",
+            "--name",
+            "Local Repo",
+        ],
+    );
+    assert!(
+        ok_local_init,
+        "explicit local init failed: {local_j} / {err_local}"
+    );
+    let local_state_str = local_j["data"]["state_dir"]
+        .as_str()
+        .expect("local state_dir");
+    assert_eq!(
+        fs::canonicalize(local_state_str).unwrap(),
+        fs::canonicalize(repo_local.join(".anvil-rs")).unwrap(),
+        "explicit --layout local must resolve to <repo>/.anvil-rs"
+    );
+
+    let direct_state_dir = direct_state_parent.join(".anvil-rs");
+    let (ok_direct_init, direct_j, _, err_direct) = run_cli(
+        &repo_local,
+        &home,
+        &poisoned_env,
+        &[
+            "--json",
+            "--state-dir",
+            direct_state_dir.to_str().unwrap(),
+            "init",
+            "--name",
+            "Direct State Repo",
+        ],
+    );
+    assert!(
+        ok_direct_init,
+        "explicit --state-dir init failed: {direct_j} / {err_direct}"
+    );
+    let (ok_direct_st, direct_st_j, _, err_direct_st) = run_cli(
+        &repo_local,
+        &home,
+        &poisoned_env,
+        &[
+            "--json",
+            "--state-dir",
+            direct_state_dir.to_str().unwrap(),
+            "status",
+        ],
+    );
+    assert!(
+        ok_direct_st,
+        "explicit --state-dir status failed: {direct_st_j} / {err_direct_st}"
+    );
+    assert_eq!(direct_st_j["data"]["name"], "Direct State Repo");
+
+    // --- AC2: Web settings live in `web-settings.yaml` (`0600`), never collide with CLI `config.yaml`,
+    //          and legacy `~/.anvil/config.yaml` emits an import hint without fallback or mutation ---
+    let (server, ready, _reader) = ServerGuard::spawn_with_env(
+        &repo_home,
+        &home,
+        &poisoned_env,
+        &[
+            "--json",
+            "web",
+            "--allow-writes",
+            "--actor",
+            "web-tester",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ],
+    );
+    assert_eq!(ready["ok"], true);
+    assert_eq!(
+        ready["data"]["catalog_path"].as_str(),
+        Some(expected_catalog.to_str().unwrap()),
+        "readiness catalog_path must point to $ANVIL_RS_HOME/serve-catalog.json"
+    );
+    assert_eq!(
+        ready["data"]["settings_path"].as_str(),
+        Some(expected_web_settings.to_str().unwrap()),
+        "readiness settings_path must point to $ANVIL_RS_HOME/web-settings.yaml"
+    );
+    let hint = ready["data"]["legacy_settings_import_hint"]
+        .as_str()
+        .expect("readiness JSON must report legacy_settings_import_hint when only ~/.anvil/config.yaml exists");
+    assert!(
+        hint.contains("anvil-rs import") && hint.contains("~/.anvil/config.yaml"),
+        "unexpected legacy settings import hint: {hint}"
+    );
+    let port = u16::try_from(ready["data"]["port"].as_u64().expect("port")).unwrap();
+
+    // GET /api/v2/settings must NOT read legacy `~/.anvil/config.yaml` as a fallback.
+    let get_before = http_get(port, "/api/v2/settings");
+    assert_eq!(
+        get_before.status, 200,
+        "GET /api/v2/settings failed: {}",
+        get_before.headers
+    );
+    let before_j: Value = serde_json::from_slice(&get_before.body).unwrap();
+    assert_eq!(
+        before_j["exists"], false,
+        "web-settings.yaml must not exist yet: {before_j}"
+    );
+    assert!(
+        before_j["llm_provider"].is_null(),
+        "must not fall back to legacy llm_provider=codex: {before_j}"
+    );
+    assert!(
+        before_j["default_actor"].is_null(),
+        "must not fall back to legacy default_actor: {before_j}"
+    );
+    assert_eq!(
+        before_j["auto_expand"], true,
+        "must use clean default auto_expand=true"
+    );
+
+    // Fetch CSRF token from `/api/v2/catalog`, then save Web settings via preview + confirm.
+    let cat_resp = http_get(port, "/api/v2/catalog");
+    assert_eq!(cat_resp.status, 200);
+    let cat_j: Value = serde_json::from_slice(&cat_resp.body).unwrap();
+    let csrf = cat_j["csrf_token"].as_str().expect("csrf_token");
+
+    let preview_body = serde_json::json!({
+        "llm_provider": "agent-sdk",
+        "default_actor": "web-operator",
+        "auto_expand": false
+    })
+    .to_string();
+    let prev_resp = http_post_json(port, "/api/v2/settings/preview", csrf, &preview_body);
+    assert_eq!(
+        prev_resp.status,
+        200,
+        "POST /api/v2/settings/preview failed: {} {}",
+        prev_resp.headers,
+        String::from_utf8_lossy(&prev_resp.body)
+    );
+    let prev_j: Value = serde_json::from_slice(&prev_resp.body).unwrap();
+    let preview_id = prev_j["preview_id"].as_str().expect("preview_id");
+
+    let confirm_body = serde_json::json!({
+        "preview_id": preview_id,
+        "confirmed": true
+    })
+    .to_string();
+    let conf_resp = http_post_json(port, "/api/v2/settings/confirm", csrf, &confirm_body);
+    assert_eq!(
+        conf_resp.status,
+        200,
+        "POST /api/v2/settings/confirm failed: {} {}",
+        conf_resp.headers,
+        String::from_utf8_lossy(&conf_resp.body)
+    );
+    let conf_j: Value = serde_json::from_slice(&conf_resp.body).unwrap();
+    assert_eq!(conf_j["settings"]["exists"], true);
+    assert_eq!(conf_j["settings"]["llm_provider"], "agent-sdk");
+    assert_eq!(conf_j["settings"]["default_actor"], "web-operator");
+
+    let _ = server.terminate_gracefully();
+
+    // Verify ONLY `web-settings.yaml` was created (`0600`), while CLI `config.yaml` and legacy
+    // `~/.anvil/config.yaml` are byte-for-byte unchanged!
+    assert!(
+        expected_web_settings.is_file(),
+        "web-settings.yaml must be persisted under ANVIL_RS_HOME"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&expected_web_settings)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "web-settings.yaml must be owner-private 0600");
+    }
+    assert_eq!(
+        sha256_hex(&fs::read(&cli_cfg_path).unwrap()),
+        cli_cfg_hash_before,
+        "saving Web settings must not modify CLI $ANVIL_RS_HOME/config.yaml"
+    );
+    assert_eq!(
+        sha256_hex(&fs::read(&legacy_cfg_path).unwrap()),
+        legacy_cfg_hash_before,
+        "saving Web settings must not modify legacy ~/.anvil/config.yaml"
+    );
+
+    // CLI `status` and `doctor` continue working cleanly with separate `config.yaml`.
+    let (ok_st2, st2_j, _, err_st2) =
+        run_cli(&repo_home, &home, &poisoned_env, &["--json", "status"]);
+    assert!(
+        ok_st2,
+        "status after web settings save failed: {st2_j} / {err_st2}"
+    );
+    let (ok_doc, doc_j, _, err_doc) =
+        run_cli(&repo_home, &home, &poisoned_env, &["--json", "doctor"]);
+    assert!(
+        ok_doc,
+        "doctor after web settings save failed: {doc_j} / {err_doc}"
+    );
+    assert_eq!(doc_j["ok"], true);
+    let doc_warnings = doc_j["data"]["warnings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !doc_warnings.iter().any(|w| w
+            .as_str()
+            .unwrap_or("")
+            .contains("config.yaml failed to load")),
+        "doctor must parse CLI config.yaml cleanly without Web schema collision: {doc_j}"
+    );
+
+    // Restarting `web` now that `web-settings.yaml` exists suppresses the legacy import hint
+    // and serves the persisted Web settings.
+    let (server2, ready2, _reader2) = ServerGuard::spawn_with_env(
+        &repo_home,
+        &home,
+        &poisoned_env,
+        &["--json", "web", "--host", "127.0.0.1", "--port", "0"],
+    );
+    assert!(
+        ready2["data"].get("legacy_settings_import_hint").is_none(),
+        "legacy_settings_import_hint must not appear once web-settings.yaml exists: {ready2}"
+    );
+    let port2 = u16::try_from(ready2["data"]["port"].as_u64().expect("port2")).unwrap();
+    let get_after = http_get(port2, "/api/v2/settings");
+    assert_eq!(get_after.status, 200);
+    let after_j: Value = serde_json::from_slice(&get_after.body).unwrap();
+    assert_eq!(after_j["exists"], true);
+    assert_eq!(after_j["llm_provider"], "agent-sdk");
+    assert_eq!(after_j["default_actor"], "web-operator");
+    let _ = server2.terminate_gracefully();
+
+    // --- AC3: Fail closed BEFORE mutation with bounded JSON error naming rejected target class ---
+    // 3a. Legacy state override via `--state-dir` and `ANVIL_RS_STATE_DIR` on `web` and `web enroll`.
+    let legacy_state_dir = tmp.path().join("legacy-target").join(".anvil");
+    fs::create_dir_all(&legacy_state_dir).unwrap();
+    let renamed_legacy_db_dir = tmp.path().join("renamed-legacy-state");
+    fs::create_dir_all(&renamed_legacy_db_dir).unwrap();
+    {
+        let mut sqlite_hdr = [0u8; 100];
+        sqlite_hdr[..16].copy_from_slice(b"SQLite format 3\0");
+        sqlite_hdr[60..64].copy_from_slice(&28u32.to_be_bytes());
+        fs::write(renamed_legacy_db_dir.join("anvil.db"), sqlite_hdr).unwrap();
+    }
+    let catalog_bytes_before_ac3 = fs::read(&expected_catalog).unwrap();
+    let settings_bytes_before_ac3 = fs::read(&expected_web_settings).unwrap();
+
+    for (label, bad_state) in [
+        ("legacy .anvil dir", legacy_state_dir.to_str().unwrap()),
+        (
+            "legacy v28 sqlite dir",
+            renamed_legacy_db_dir.to_str().unwrap(),
+        ),
+    ] {
+        let (ok_w, w_j, _, _) = run_cli(
+            &repo_home,
+            &home,
+            &[
+                ("ANVIL_RS_HOME", rust_home_s),
+                ("ANVIL_RS_STATE_DIR", bad_state),
+            ],
+            &["--json", "web", "--host", "127.0.0.1", "--port", "0"],
+        );
+        assert!(!ok_w, "{label} on web must fail closed: {w_j}");
+        assert_eq!(w_j["ok"], false);
+        assert_eq!(w_j["error"]["code"], "invalid_state_root");
+        let msg = w_j["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.len() <= 512, "error message must be bounded: {msg}");
+        assert!(
+            msg.to_ascii_lowercase().contains("legacy"),
+            "{label} error must name rejected legacy target class: {w_j}"
+        );
+
+        let (ok_e, e_j, _, _) = run_cli(
+            &repo_home,
+            &home,
+            &[("ANVIL_RS_HOME", rust_home_s)],
+            &["--json", "--state-dir", bad_state, "web", "enroll"],
+        );
+        assert!(!ok_e, "{label} on web enroll must fail closed: {e_j}");
+        assert_eq!(e_j["ok"], false);
+        assert_eq!(e_j["error"]["code"], "invalid_state_root");
+    }
+
+    // 3b. Control and bidi characters in `--config`, `--settings-path`, `ANVIL_RS_HOME`, and `ANVIL_RS_STATE_DIR`.
+    let bad_control_cfg = format!("{}/bad\ncatalog.json", tmp.path().display());
+    let bad_bidi_settings = format!("{}/bad\u{202E}settings.yaml", tmp.path().display());
+    let bad_bidi_home = format!("{}/bad\u{202E}home", tmp.path().display());
+    let bad_ctrl_state = format!("{}/bad\x07state", tmp.path().display());
+
+    let (ok_cc, cc_j, _, _) = run_cli(
+        &repo_home,
+        &home,
+        &[("ANVIL_RS_HOME", rust_home_s)],
+        &["--json", "web", "--config", &bad_control_cfg, "list"],
+    );
+    assert!(!ok_cc, "control char --config must fail closed: {cc_j}");
+    assert_eq!(cc_j["ok"], false);
+    assert!(
+        cc_j["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("control_characters"),
+        "--config control char error must name rejected target class: {cc_j}"
+    );
+
+    let (ok_bs, bs_j, _, _) = run_cli(
+        &repo_home,
+        &home,
+        &[("ANVIL_RS_HOME", rust_home_s)],
+        &[
+            "--json",
+            "web",
+            "--settings-path",
+            &bad_bidi_settings,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ],
+    );
+    assert!(!ok_bs, "bidi char --settings-path must fail closed: {bs_j}");
+    assert_eq!(bs_j["ok"], false);
+    assert!(
+        bs_j["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("control_characters"),
+        "--settings-path bidi error must name rejected target class: {bs_j}"
+    );
+
+    let (ok_bh, bh_j, _, _) = run_cli(
+        &repo_home,
+        &home,
+        &[("ANVIL_RS_HOME", &bad_bidi_home)],
+        &["--json", "web", "list"],
+    );
+    assert!(!ok_bh, "bidi char ANVIL_RS_HOME must fail closed: {bh_j}");
+    assert_eq!(bh_j["ok"], false);
+    assert!(
+        bh_j["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("control"),
+        "ANVIL_RS_HOME bidi error must name rejected control char class: {bh_j}"
+    );
+
+    let (ok_cs, cs_j, _, _) = run_cli(
+        &repo_home,
+        &home,
+        &[
+            ("ANVIL_RS_HOME", rust_home_s),
+            ("ANVIL_RS_STATE_DIR", &bad_ctrl_state),
+        ],
+        &["--json", "web", "--host", "127.0.0.1", "--port", "0"],
+    );
+    assert!(
+        !ok_cs,
+        "control char ANVIL_RS_STATE_DIR must fail closed: {cs_j}"
+    );
+    assert_eq!(cs_j["ok"], false);
+
+    // 3c. Non-directory ancestor for `--config` and `--settings-path` fails closed naming `non_directory`.
+    let regular_blocker = tmp.path().join("regular-file-blocker");
+    fs::write(&regular_blocker, b"not-a-dir").unwrap();
+    let blocked_cfg = regular_blocker.join("sub").join("serve-catalog.json");
+    let blocked_settings = regular_blocker.join("sub").join("web-settings.yaml");
+    let (ok_nd_cfg, nd_cfg_j, _, _) = run_cli(
+        &repo_home,
+        &home,
+        &[("ANVIL_RS_HOME", rust_home_s)],
+        &[
+            "--json",
+            "web",
+            "--config",
+            blocked_cfg.to_str().unwrap(),
+            "enroll",
+        ],
+    );
+    assert!(
+        !ok_nd_cfg,
+        "non-directory ancestor --config must fail closed: {nd_cfg_j}"
+    );
+    assert!(
+        nd_cfg_j["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("non_directory"),
+        "non-directory ancestor error must name target class: {nd_cfg_j}"
+    );
+    let (ok_nd_set, nd_set_j, _, _) = run_cli(
+        &repo_home,
+        &home,
+        &[("ANVIL_RS_HOME", rust_home_s)],
+        &[
+            "--json",
+            "web",
+            "--settings-path",
+            blocked_settings.to_str().unwrap(),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ],
+    );
+    assert!(
+        !ok_nd_set,
+        "non-directory ancestor --settings-path must fail closed: {nd_set_j}"
+    );
+    assert!(
+        nd_set_j["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("non_directory"),
+        "non-directory ancestor settings error must name target class: {nd_set_j}"
+    );
+
+    // 3d. Unix symlink target, parent, AND symlinked intermediate ancestor (with existing child subdir)
+    //     for `--config`, `--settings-path`, and default `$ANVIL_RS_HOME` targets fail closed BEFORE mutation.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let decoy_dir = tmp.path().join("decoy-real");
+        let decoy_sub = decoy_dir.join("existing-sub");
+        fs::create_dir_all(&decoy_sub).unwrap();
+        let decoy_file = decoy_dir.join("decoy.txt");
+        fs::write(&decoy_file, b"untouched-decoy").unwrap();
+
+        let sym_ancestor = tmp.path().join("sym-ancestor");
+        symlink(&decoy_dir, &sym_ancestor).unwrap();
+        let nested_cfg_via_sym_ancestor =
+            sym_ancestor.join("existing-sub").join("serve-catalog.json");
+        let nested_set_via_sym_ancestor =
+            sym_ancestor.join("existing-sub").join("web-settings.yaml");
+
+        let (ok_sa_cfg, sa_cfg_j, _, _) = run_cli(
+            &repo_home,
+            &home,
+            &[("ANVIL_RS_HOME", rust_home_s)],
+            &[
+                "--json",
+                "web",
+                "--config",
+                nested_cfg_via_sym_ancestor.to_str().unwrap(),
+                "enroll",
+            ],
+        );
+        assert!(
+            !ok_sa_cfg,
+            "symlinked intermediate ancestor --config must fail closed: {sa_cfg_j}"
+        );
+        assert!(
+            sa_cfg_j["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("symlink"),
+            "symlinked intermediate ancestor --config error must name symlink class: {sa_cfg_j}"
+        );
+        assert!(
+            !decoy_sub.join("serve-catalog.json").exists(),
+            "failed symlinked-ancestor enroll must not mutate decoy directory"
+        );
+
+        let (ok_sa_set, sa_set_j, _, _) = run_cli(
+            &repo_home,
+            &home,
+            &[("ANVIL_RS_HOME", rust_home_s)],
+            &[
+                "--json",
+                "web",
+                "--settings-path",
+                nested_set_via_sym_ancestor.to_str().unwrap(),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+            ],
+        );
+        assert!(
+            !ok_sa_set,
+            "symlinked intermediate ancestor --settings-path must fail closed: {sa_set_j}"
+        );
+        assert!(
+            sa_set_j["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("symlink"),
+            "symlinked intermediate ancestor --settings-path error must name symlink class: {sa_set_j}"
+        );
+
+        // Symlinked default `$ANVIL_RS_HOME/web-settings.yaml` and `$ANVIL_RS_HOME/serve-catalog.json`.
+        let sym_rust_home = tmp.path().join("sym-default-targets-home");
+        fs::create_dir_all(&sym_rust_home).unwrap();
+        symlink(&decoy_file, sym_rust_home.join("web-settings.yaml")).unwrap();
+        let (ok_def_set, def_set_j, _, _) = run_cli(
+            &repo_home,
+            &home,
+            &[("ANVIL_RS_HOME", sym_rust_home.to_str().unwrap())],
+            &["--json", "web", "--host", "127.0.0.1", "--port", "0"],
+        );
+        assert!(
+            !ok_def_set,
+            "symlinked default web-settings.yaml must fail closed: {def_set_j}"
+        );
+        assert!(
+            def_set_j["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("symlink"),
+            "symlinked default web-settings.yaml error must name symlink class: {def_set_j}"
+        );
+
+        let sym_cat_home = tmp.path().join("sym-default-catalog-home");
+        fs::create_dir_all(&sym_cat_home).unwrap();
+        symlink(&decoy_file, sym_cat_home.join("serve-catalog.json")).unwrap();
+        let (ok_def_cat, def_cat_j, _, _) = run_cli(
+            &repo_home,
+            &home,
+            &[("ANVIL_RS_HOME", sym_cat_home.to_str().unwrap())],
+            &["--json", "web", "enroll"],
+        );
+        assert!(
+            !ok_def_cat,
+            "symlinked default serve-catalog.json must fail closed: {def_cat_j}"
+        );
+        assert!(
+            def_cat_j["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("symlink"),
+            "symlinked default serve-catalog.json error must name symlink class: {def_cat_j}"
+        );
+
+        assert_eq!(
+            fs::read(&decoy_file).unwrap(),
+            b"untouched-decoy",
+            "decoy symlink target must remain untouched across all rejected operations"
+        );
+    }
+
+    // Confirm legitimate files remained completely unmutated by all AC3 negative tests.
+    assert_eq!(
+        fs::read(&expected_catalog).unwrap(),
+        catalog_bytes_before_ac3
+    );
+    assert_eq!(
+        fs::read(&expected_web_settings).unwrap(),
+        settings_bytes_before_ac3
+    );
 }
