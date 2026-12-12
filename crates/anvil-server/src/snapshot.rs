@@ -2951,24 +2951,32 @@ pub async fn build_inbox(
                     repo_clone.state_dir.as_path(),
                 ];
                 let mut prd_approved: HashMap<String, bool> = HashMap::new();
-                let mut prd_ids: Vec<String> = Vec::new();
+                let mut prd_sources: Vec<(String, String)> = Vec::new();
                 {
                     let mut stmt = conn
-                        .prepare_cached("SELECT prd_id, status FROM prds ORDER BY prd_id")
+                        .prepare_cached(
+                            "SELECT prd_id, status, content_sha256 FROM prds ORDER BY prd_id",
+                        )
                         .map_err(|e| {
                             ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
                         })?;
                     let rows = stmt
-                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        })
                         .map_err(|e| {
                             ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
                         })?;
                     for r in rows {
-                        let (pid, st) = r.map_err(|e| {
+                        let (pid, status, content_digest) = r.map_err(|e| {
                             ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
                         })?;
-                        prd_approved.insert(pid.clone(), st == "approved");
-                        prd_ids.push(pid);
+                        prd_approved.insert(pid.clone(), status == "approved");
+                        prd_sources.push((pid, content_digest));
                     }
                 }
 
@@ -3064,8 +3072,9 @@ pub async fn build_inbox(
                 }
 
                 let mut repo_decisions = Vec::new();
-                for pid in prd_ids {
+                for (pid, content_digest) in prd_sources {
                     if let Ok(Some(md)) = read_managed_prd_markdown(&repo_clone.state_dir, &pid)
+                        && sha256_hex(md.as_bytes()) == content_digest
                         && let Ok(source) = inspect_prd(&pid, &md, &forbidden)
                     {
                         for d in source.decisions {

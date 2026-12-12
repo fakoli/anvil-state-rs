@@ -1737,7 +1737,7 @@ fn exec_confirm_prd_action(
     }
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
     let pid = normalize_prd_id(prd_id)?;
-    let mut current = check_prd_revision(
+    let current = check_prd_revision(
         repo,
         &store,
         &pid,
@@ -1758,9 +1758,12 @@ fn exec_confirm_prd_action(
             store
                 .transition_prd(&pid, status, notes, authority.as_ref(), actor, now)
                 .map_err(|e| map_store_error(&e, &forbidden))?;
-            // A status transition preserves the content revision and its findings.
-            current.status = status.to_string();
-            Ok(current)
+            // Other writers can change the revision or managed file while the
+            // transition waits for state.lock. Never relabel the previous read.
+            let committed = store
+                .get_prd(&pid)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            project_stored_prd(repo, &committed)
         }
         PrdActionKind::ResolveDecision => {
             let Some(dec_id) = decision_id else {

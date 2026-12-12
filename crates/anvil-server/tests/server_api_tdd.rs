@@ -1354,6 +1354,13 @@ async fn rich_prd_document_tracks_managed_source_across_create_revise_and_read()
     assert!(!stale.content_available && stale.markdown.is_none());
     assert!(stale.rich_context.is_none() && stale.readiness.is_none());
     assert!(!stale.parse_warnings.is_empty());
+    let inbox = read_prd_inbox(&server).await;
+    assert!(
+        !inbox
+            .decisions
+            .iter()
+            .any(|item| item.prd_id == revised.prd_id)
+    );
     let stale_write = revise_prd_request(&server, &uri, &revised, edited);
     let response = server
         .router()
@@ -1378,6 +1385,86 @@ async fn rich_prd_document_tracks_managed_source_across_create_revise_and_read()
     assert!(!managed.exists());
 }
 
+async fn read_prd_inbox(server: &AnvilServer) -> InboxResponseV2 {
+    let (status, inbox): (_, InboxResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req("/api/v2/inbox"))
+            .await
+            .expect("inbox"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    inbox
+}
+
+// Wait for the writer's second descriptor on our temporary state.lock.
+// It opens the lock after reading the source, just before the status transition.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn rich_prd_document_review_rechecks_source_after_status_transition() {
+    let h = TestHarness::new();
+    let server = h.build_server(true);
+    let source = format!("{SAMPLE_PRD_MD}\n## Problem Statement\n\nOriginal context.\n");
+    let created = create_prd_document(&server, &h.repo_id, "pending", &source).await;
+    let uri = format!("/api/v2/repositories/{}/prds/pending", h.repo_id);
+    let csrf = server.csrf_token().expect("csrf");
+    let (_, preview): (_, PreviewResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{uri}/actions/preview"),
+                csrf,
+                &serde_json::json!({
+                    "action": "review",
+                    "expected_revision": created.revision,
+                }),
+            ))
+            .await
+            .expect("review preview"),
+    )
+    .await;
+    let managed = h.state_dir.join("prds/PRD-pending.md");
+    let lock_path = h.state_dir.join("state.lock");
+    let lock = std::fs::File::open(&lock_path).expect("state.lock");
+    lock.lock().expect("hold writer");
+    let confirm = post_json_req(
+        &format!("{uri}/actions/confirm"),
+        csrf,
+        &serde_json::json!({"preview_id": preview.preview_id, "confirmed": true}),
+    );
+    let pending = tokio::spawn(server.router().oneshot(confirm));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let lock_handles = std::fs::read_dir("/proc/self/fd")
+                .expect("test process descriptors")
+                .flatten()
+                .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+                .filter(|target| target == &lock_path)
+                .count();
+            if lock_handles >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("status transition did not reach state.lock");
+    std::fs::write(managed, source.replace("Original", "Changed")).expect("external edit");
+    drop(lock);
+    let response = pending
+        .await
+        .expect("confirm task")
+        .expect("review confirmation");
+    let (status, document): (_, PrdDocumentResponseV2) = read_json(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(document.status, "reviewed");
+    assert!(!document.content_available && document.markdown.is_none());
+    assert!(document.rich_context.is_none() && document.readiness.is_none());
+    assert_ne!(document.source_digest, document.content_digest);
+    assert_eq!(document, request_prd_document(&server, get_req(&uri)).await);
+}
+
 #[tokio::test]
 async fn rich_prd_document_and_inbox_withhold_decisions_with_local_paths() {
     let h = TestHarness::new();
@@ -1388,15 +1475,7 @@ async fn rich_prd_document_and_inbox_withhold_decisions_with_local_paths() {
     );
     let document = create_prd_document(&server, &h.repo_id, "private-path", &source).await;
     assert!(!document.content_available && document.decisions.is_empty());
-    let (status, inbox): (_, InboxResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req("/api/v2/inbox"))
-            .await
-            .expect("inbox"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let inbox = read_prd_inbox(&server).await;
     assert!(
         !inbox
             .decisions
