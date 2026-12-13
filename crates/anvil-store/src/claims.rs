@@ -308,7 +308,7 @@ pub fn decode_conflict_group_lock(lock_key: &str) -> Option<&str> {
 }
 
 /// Validate a generation-bound progress attestation payload before persistence.
-pub(crate) fn validate_attestation_fields(
+pub fn validate_attestation_fields(
     generation: u64,
     context_sha256: &str,
     summary: &str,
@@ -657,11 +657,10 @@ pub fn validate_forced_release_reason(reason: &str) -> Result<(), StoreError> {
 }
 
 /// Re-acquisition after reaping must pass the same checks as a new claim.
-pub(crate) fn check_resume_available(
+pub(crate) fn check_resume_eligibility(
     conn: &Connection,
     claim: &ClaimView,
     task: &TaskView,
-    now: Timestamp,
 ) -> Result<(), StoreError> {
     let latest_generation = next_task_generation(conn, &claim.task_id)? - 1;
     if latest_generation != claim.generation {
@@ -694,7 +693,22 @@ pub(crate) fn check_resume_available(
     if files != claim.conflict_files || groups != claim.conflict_groups {
         return Err(StoreError::ClaimPreparationChanged);
     }
-    check_claim_contention(conn, task, &files, &groups, now)?;
+    Ok(())
+}
+
+pub(crate) fn check_resume_reservations(
+    conn: &Connection,
+    claim: &ClaimView,
+    task: &TaskView,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    check_claim_contention(
+        conn,
+        task,
+        &claim.conflict_files,
+        &claim.conflict_groups,
+        now,
+    )?;
     if let Some(git) = &claim.git_context {
         projection::check_checkout_available(conn, git, claim.branch.as_deref())?;
     }
@@ -775,7 +789,8 @@ fn load_forced_release(
         .query_row(
             "SELECT actor, timestamp, json_extract(payload_json, '$.data.reason')
              FROM events_index
-             WHERE action='claim_released' AND actor<>?2
+             WHERE action='claim_released'
+             AND (actor<>?2 OR json_extract(payload_json, '$.data.forced')=1)
              AND json_extract(payload_json, '$.data.claim_id')=(
                 SELECT claim_id FROM claims WHERE task_id=?1 AND holder=?2
                 AND (?3 IS NULL OR claim_id=?3) ORDER BY generation DESC LIMIT 1)

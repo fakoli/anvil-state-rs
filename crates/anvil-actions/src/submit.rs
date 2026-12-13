@@ -149,29 +149,8 @@ pub fn submit(
         parsed_prd,
     } = request;
     let task = store.get_task(task_id)?;
-    let claim_id = crate::claims::check_holder_with_identity(
-        store,
-        &task,
-        &actor,
-        explicit_claim,
-        now,
-        None,
-        session_id,
-    )?;
-    // Renewal can restore a claim. Check the updated task before running
-    // arbitrary verification commands, even on a duplicate submission.
-    let task = store.get_task(task_id)?;
-    if task.active_claim_id.as_ref() != Some(&claim_id) {
-        return Err(
-            crate::claims::handoff_refusal(store, task_id, &actor, Some(&claim_id))?
-                .unwrap_or_else(|| Refusal::new(RefusalKind::StaleClaim)),
-        );
-    }
-    if !matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress) {
-        return Err(Refusal::new(RefusalKind::InvalidInput)
-            .with_detail(format!("Cannot submit a task in state {}.", task.status)));
-    }
-    let claim = store.get_claim(&claim_id)?;
+    let claim =
+        crate::claims::resolve_holder(store, &task, &actor, explicit_claim, None, session_id)?;
     if commands.is_empty() || commands.iter().any(|cmd| cmd.trim().is_empty()) {
         return Err(Refusal::new(RefusalKind::MissingEvidence));
     }
@@ -188,6 +167,21 @@ pub fn submit(
         .map(|file| normalize_conflict_path(file))
         .collect::<Result<Vec<_>, _>>()?;
     let commit_sha = checked_commit(&claim, working_dir)?;
+    crate::claims::resume_if_elapsed(store, &claim, now, session_id)?;
+    let claim_id = claim.claim_id.clone();
+    // Renewal can restore a claim. Check the updated task before running
+    // arbitrary verification commands, even on a duplicate submission.
+    let task = store.get_task(task_id)?;
+    if task.active_claim_id.as_ref() != Some(&claim_id) {
+        return Err(
+            crate::claims::handoff_refusal(store, task_id, &actor, Some(&claim_id))?
+                .unwrap_or_else(|| Refusal::new(RefusalKind::StaleClaim)),
+        );
+    }
+    if !matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress) {
+        return Err(Refusal::new(RefusalKind::InvalidInput)
+            .with_detail(format!("Cannot submit a task in state {}.", task.status)));
+    }
     let runner = LocalCommandRunner;
     let mut attempt_inputs = Vec::with_capacity(commands.len());
     let mut command_proofs = Vec::with_capacity(commands.len());

@@ -1155,6 +1155,10 @@ pub struct ClaimReleasedData {
     pub task_id: TaskId,
     /// Release reason.
     pub reason: String,
+    /// Explicit override, including a different session of the same actor.
+    /// Omit false to preserve the canonical bytes of pre-existing events.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forced: bool,
 }
 
 /// Payload for `claim_reaped`.

@@ -986,7 +986,8 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             }
             if claim.status == ClaimStatus::Expired {
                 let task = load_task(tx, &claim.task_id)?;
-                claims::check_resume_available(tx, &claim, &task, event.timestamp)?;
+                claims::check_resume_eligibility(tx, &claim, &task)?;
+                claims::check_resume_reservations(tx, &claim, &task, event.timestamp)?;
                 let restored = resumed_task_status(tx, &claim)?;
                 let rows = tx.execute(
                     "UPDATE tasks SET status = ?4, active_claim_id = ?1, updated_at = ?2
@@ -2062,6 +2063,17 @@ pub(crate) fn latest_claim_for_task(
         .transpose()
 }
 
+pub(crate) fn checkout_overlaps(
+    git: &anvil_core::ClaimGitContext,
+    branch: Option<&str>,
+    other: &anvil_core::ClaimGitContext,
+    other_branch: Option<&str>,
+) -> bool {
+    git.repository_id == other.repository_id
+        && (git.worktree_root == other.worktree_root
+            || (branch.is_some() && branch == other_branch))
+}
+
 pub(crate) fn check_checkout_available(
     conn: &Connection,
     git: &anvil_core::ClaimGitContext,
@@ -2091,10 +2103,12 @@ pub(crate) fn check_checkout_available(
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let active: anvil_core::ClaimGitContext = serde_json::from_str(&row.get::<_, String>(3)?)?;
-        if git.repository_id == active.repository_id
-            && (git.worktree_root == active.worktree_root
-                || (branch.is_some() && row.get::<_, Option<String>>(2)?.as_deref() == branch))
-        {
+        if checkout_overlaps(
+            git,
+            branch,
+            &active,
+            row.get::<_, Option<String>>(2)?.as_deref(),
+        ) {
             return Err(StoreError::InvalidLease(format!(
                 "Git checkout already in use by {} on {}. Use another worktree or finish that claim.",
                 row.get::<_, String>(1)?,

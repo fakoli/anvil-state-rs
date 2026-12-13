@@ -410,6 +410,26 @@ pub fn check_holder_with_identity(
     expected_generation: Option<u64>,
     session_id: Option<&str>,
 ) -> Result<ClaimId, Refusal> {
+    let claim = resolve_holder(
+        store,
+        task,
+        actor,
+        explicit_claim,
+        expected_generation,
+        session_id,
+    )?;
+    resume_if_elapsed(store, &claim, now, session_id)?;
+    Ok(claim.claim_id)
+}
+
+pub(crate) fn resolve_holder(
+    store: &Store,
+    task: &TaskView,
+    actor: &ActorId,
+    explicit_claim: Option<&str>,
+    expected_generation: Option<u64>,
+    session_id: Option<&str>,
+) -> Result<ClaimView, Refusal> {
     let explicit = explicit_claim
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -427,20 +447,30 @@ pub fn check_holder_with_identity(
     verify_holder(store, &claim, actor, explicit.is_some())?;
     let session_id = effective_session(&claim, session_id);
     verify_claim_discriminator(&claim, expected_generation, session_id)?;
+    Ok(claim)
+}
+
+pub(crate) fn resume_if_elapsed(
+    store: &Store,
+    claim: &ClaimView,
+    now: Timestamp,
+    session_id: Option<&str>,
+) -> Result<(), Refusal> {
+    let session_id = effective_session(claim, session_id);
     if claim.status == ClaimStatus::Expired || now >= claim.lease_expires_at {
-        let ttl = store.previous_lease_seconds(&claim)?;
+        let ttl = store.previous_lease_seconds(claim)?;
         store
             .renew_or_resume_live_claim(RenewClaimInput {
                 claim_id: claim.claim_id.clone(),
-                actor: actor.clone(),
-                expected_generation,
+                actor: claim.holder.clone(),
+                expected_generation: Some(claim.generation),
                 session_id: session_id.map(str::to_owned),
                 lease_ttl_secs: ttl,
                 now,
             })
-            .map_err(|error| claim_write_error(store, &claim, error))?;
+            .map_err(|error| claim_write_error(store, claim, error))?;
     }
-    Ok(claim.claim_id)
+    Ok(())
 }
 
 pub fn renew(store: &Store, input: RenewClaimInput) -> Result<RenewalOutcome, Refusal> {

@@ -200,37 +200,31 @@ impl CliError {
                 bare_id,
                 candidates,
             } => json!({
-                "code": code,
-                "message": message,
                 "bare_id": bare_id,
                 "candidates": candidates,
             }),
             Self::AmbiguousPrd { available } => json!({
-                "code": code,
-                "message": message,
                 "available": available,
             }),
             Self::PrdParseFailed { diagnostics, .. } => json!({
-                "code": code,
-                "message": message,
                 "diagnostics": diagnostics,
             }),
-            Self::GateRejected { details, .. } => json!({
-                "code": code,
-                "message": message,
-                "details": details,
-            }),
-            Self::BatchPartialFailure { details, .. } => json!({
-                "code": code,
-                "message": message,
-                "details": details,
-            }),
+            Self::GateRejected { details, .. } | Self::BatchPartialFailure { details, .. } => {
+                json!({
+                    "details": details,
+                })
+            }
             Self::Action(refusal) => {
                 let source = std::error::Error::source(refusal);
-                let mut error = match source {
-                    Some(cause) if cause.is::<StoreError>() => store_details(cause.downcast_ref()),
-                    Some(cause) if cause.is::<GitError>() => git_details(cause.downcast_ref()),
-                    _ => json!({}),
+                let mut error = if let Some(store) =
+                    source.and_then(|cause| cause.downcast_ref::<StoreError>())
+                {
+                    store_details(store)
+                } else if let Some(git) = source.and_then(|cause| cause.downcast_ref::<GitError>())
+                {
+                    git_details(git)
+                } else {
+                    json!({})
                 };
                 if let Some(command) = refusal.next_command() {
                     error["next_command"] = json!(command);
@@ -243,12 +237,9 @@ impl CliError {
                 }
                 error
             }
-            Self::Store(error) => store_details(Some(error)),
-            Self::Git(error) => git_details(Some(error)),
-            _ => json!({
-                "code": code,
-                "message": message,
-            }),
+            Self::Store(error) => store_details(error),
+            Self::Git(error) => git_details(error),
+            _ => json!({}),
         };
         raw["code"] = json!(code);
         raw["message"] = json!(message);
@@ -256,22 +247,22 @@ impl CliError {
     }
 }
 
-fn store_details(error: Option<&StoreError>) -> Value {
+fn store_details(error: &StoreError) -> Value {
     match error {
-        Some(StoreError::FileConflict {
+        StoreError::FileConflict {
             file_path,
             blocking_claim_id,
             blocking_task_id,
             blocking_prd_id,
             holder,
-        }) => json!({
+        } => json!({
             "file_path": file_path,
             "blocking_claim_id": blocking_claim_id,
             "blocking_task_id": blocking_task_id,
             "blocking_prd_id": blocking_prd_id,
             "conflicts": serialize_conflicts(std::slice::from_ref(holder.as_ref())),
         }),
-        Some(StoreError::ClaimConflict { holder }) => json!({
+        StoreError::ClaimConflict { holder } => json!({
             "task_id": holder.task_id,
             "conflicts": serialize_conflicts(std::slice::from_ref(holder.as_ref())),
         }),
@@ -279,28 +270,28 @@ fn store_details(error: Option<&StoreError>) -> Value {
     }
 }
 
-fn git_details(error: Option<&GitError>) -> Value {
+fn git_details(error: &GitError) -> Value {
     match error {
-        Some(GitError::DirtySharedTree {
+        GitError::DirtySharedTree {
             repo_root,
             dirty_paths,
             truncated,
-        }) => json!({
+        } => json!({
             "repo_root": repo_root.display().to_string(),
             "dirty_paths": dirty_paths,
             "truncated": truncated,
         }),
-        Some(GitError::WorktreeAlreadyExists { path }) => json!({
+        GitError::WorktreeAlreadyExists { path } => json!({
             "path": path.display().to_string(),
         }),
-        Some(GitError::BranchAlreadyExists { branch }) => json!({
+        GitError::BranchAlreadyExists { branch } => json!({
             "branch": branch,
         }),
-        Some(GitError::DestructiveRemovalRefused {
+        GitError::DestructiveRemovalRefused {
             name,
             worktree_root,
             reasons,
-        }) => json!({
+        } => json!({
             "name": name,
             "worktree_root": worktree_root.display().to_string(),
             "reasons": reasons,

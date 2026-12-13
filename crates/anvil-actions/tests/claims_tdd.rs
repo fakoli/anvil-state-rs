@@ -15,9 +15,9 @@ use anvil_git::ClaimIsolationMode;
 use anvil_store::{ClaimIdentity, ClaimTaskInput, RenewClaimInput, Store};
 use project::{SOURCE, actor, fixture, reviewed};
 
-fn prepare_overlapping_tasks(store: &Store) -> Vec<TaskId> {
+fn prepare_tasks(store: &Store, second_path: &str) -> Vec<TaskId> {
     let source = format!(
-        "{SOURCE}\n### T002: Check overlapping code\n**Feature:** F001\n**Priority:** high\n**Likely files:** src/lib.rs\n**Acceptance criteria:**\n- Check the same code.\n**Verification:**\n- `cargo test`\n"
+        "{SOURCE}\n### T002: Check overlapping code\n**Feature:** F001\n**Priority:** high\n**Likely files:** {second_path}\n**Acceptance criteria:**\n- Check the same code.\n**Verification:**\n- `cargo test`\n### T003: Independent work\n**Feature:** F001\n**Priority:** high\n**Likely files:** tests/other.rs\n**Acceptance criteria:**\n- Check other code.\n**Verification:**\n- `cargo test`\n"
     );
     let draft = reviewed(store, &source);
     let now = Timestamp::now();
@@ -40,7 +40,7 @@ fn prepare_overlapping_tasks(store: &Store) -> Vec<TaskId> {
 #[test]
 fn recovery_respects_file_locks_session_generation_and_last_lease_duration() {
     let (dir, store) = fixture();
-    let tasks = prepare_overlapping_tasks(&store);
+    let tasks = prepare_tasks(&store, "src/lib.rs");
     let config = AnvilConfig::default();
     let request = |index: usize, id: &str, now| ClaimRequest {
         task_id: tasks[index].clone(),
@@ -177,26 +177,53 @@ fn recovery_respects_file_locks_session_generation_and_last_lease_duration() {
 
 #[test]
 fn resuming_reaped_claim_reaps_only_expired_blockers_and_replays() {
+    check_blocker("src/lib.rs", None);
+}
+
+#[test]
+fn disjoint_tasks_cannot_share_a_live_checkout_but_can_resume_after_expiry() {
+    check_blocker("docs/guide.md", Some("agent/task"));
+}
+
+fn check_blocker(second_path: &str, branch: Option<&str>) {
     let (dir, store) = fixture();
-    let tasks = prepare_overlapping_tasks(&store);
+    let tasks = prepare_tasks(&store, second_path);
     let start = Timestamp::parse_rfc3339_z("2099-01-01T00:00:00Z").unwrap();
     let acquire = |index: usize, holder: &str, elapsed| {
         let claim_id = ClaimId::new(format!("CLM-{holder}")).unwrap();
-        store
-            .claim_task(ClaimTaskInput {
-                task_id: tasks[index].clone(),
-                claim_id: claim_id.clone(),
-                holder: ActorId::new(holder).unwrap(),
-                lease_ttl_secs: 60,
-                max_claim_age_secs: 240,
-                identity: ClaimIdentity::default(),
-                now: start.checked_add_secs(elapsed).unwrap(),
-            })
-            .unwrap();
+        let input = ClaimTaskInput {
+            task_id: tasks[index].clone(),
+            claim_id: claim_id.clone(),
+            holder: ActorId::new(holder).unwrap(),
+            lease_ttl_secs: 60,
+            max_claim_age_secs: 240,
+            identity: ClaimIdentity {
+                worktree_kind: branch
+                    .filter(|_| index < 2)
+                    .map(|_| anvil_core::WorktreeKind::LinkedHarness),
+                ..Default::default()
+            },
+            now: start.checked_add_secs(elapsed).unwrap(),
+        };
+        if let Some(branch) = branch.filter(|_| index < 2) {
+            let preparation = store.lock_claim_preparation(&input.task_id).unwrap();
+            let git = anvil_core::ClaimGitContext {
+                repository_id: "c".repeat(64),
+                worktree_root: dir.path().join("checkout").display().to_string(),
+                start_sha: "a".repeat(40),
+                base_sha: "b".repeat(40),
+            };
+            store
+                .claim_prepared_task(input, Some(branch.into()), Some(git), 1, &preparation)
+                .unwrap();
+        } else {
+            store.claim_task(input).unwrap();
+        }
         store.get_claim(&claim_id).unwrap()
     };
     let first = acquire(0, "first", 0);
     let blocker = acquire(1, "blocker", 61);
+    let unrelated = acquire(2, "independent", 61);
     assert_eq!(
         store.get_claim(&first.claim_id).unwrap().status,
         ClaimStatus::Expired
@@ -215,9 +242,18 @@ fn resuming_reaped_claim_reaps_only_expired_blockers_and_replays() {
         )
     };
     let before = store.canonical_snapshot().unwrap();
-    assert_eq!(resume(120).unwrap_err().kind, RefusalKind::FileConflict);
+    let refused = resume(120).unwrap_err();
+    if branch.is_some() {
+        assert!(
+            refused.to_string().contains("Git checkout already in use"),
+            "{refused}"
+        );
+    } else {
+        assert_eq!(refused.kind, RefusalKind::FileConflict);
+    }
     assert_eq!(store.canonical_snapshot().unwrap(), before);
     assert!(resume(122).unwrap().is_renewed());
+    assert_eq!(store.get_claim(&unrelated.claim_id).unwrap(), unrelated);
     assert_eq!(
         store.get_claim(&blocker.claim_id).unwrap().status,
         ClaimStatus::Expired

@@ -1804,18 +1804,28 @@ impl Store {
             });
         }
         if claim.status == ClaimStatus::Expired {
-            // Check generation and contract before disturbing other leases.
-            // A stale reservation can be cleared under this same writer lock.
-            if let Err(error) = claims::check_resume_available(conn, &claim, &task, input.now) {
-                if !error
-                    .conflict_holder()
-                    .is_some_and(|holder| holder.stale_reapable)
-                {
-                    return Err(error);
+            claims::check_resume_eligibility(conn, &claim, &task)?;
+            // Only clear stale blockers of this lease. A checkout can overlap
+            // even when neither task names any conflicting files or groups.
+            let conflicts = claims::inspect_task_conflicts(conn, &task.task_id, input.now)?;
+            for other in projection::find_stale_active_claims(conn, input.now)? {
+                let checkout_conflict = claim
+                    .git_context
+                    .as_ref()
+                    .zip(other.git_context.as_ref())
+                    .is_some_and(|(git, active)| {
+                        projection::checkout_overlaps(
+                            git,
+                            claim.branch.as_deref(),
+                            active,
+                            other.branch.as_deref(),
+                        )
+                    });
+                if checkout_conflict || conflicts.iter().any(|c| c.claim_id == other.claim_id) {
+                    self.reap_claim_locked(lock, conn, &input.actor, input.now, other)?;
                 }
-                self.reap_stale_claims_locked(lock, conn, &input.actor, input.now, false)?;
-                claims::check_resume_available(conn, &claim, &task, input.now)?;
             }
+            claims::check_resume_reservations(conn, &claim, &task, input.now)?;
         }
         if !resuming && claim.last_progress_seq <= claim.last_renewed_progress_seq {
             let reason = format!(
@@ -1940,6 +1950,7 @@ impl Store {
                 }
 
                 let payload = EventPayload::ClaimReleased(ClaimReleasedData {
+                    forced: force,
                     claim_id: claim.claim_id,
                     task_id: claim.task_id,
                     reason,
@@ -1991,26 +2002,34 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        let mut events = Vec::with_capacity(stale.len());
-        for claim in stale {
-            let reason = if now >= claim.max_expires_at {
-                format!(
-                    "hard max-claim-age cutoff reached ({})",
-                    claim.max_expires_at.to_rfc3339_z()
-                )
-            } else {
-                format!("lease expired ({})", claim.lease_expires_at.to_rfc3339_z())
-            };
-            let payload = EventPayload::ClaimReaped(ClaimReapedData {
-                claim_id: claim.claim_id,
-                task_id: claim.task_id,
-                reason,
-            });
-            let ev = self.append_and_project_locked(lock, conn, actor.clone(), now, payload)?;
-            events.push(ev);
-        }
+        stale
+            .into_iter()
+            .map(|claim| self.reap_claim_locked(lock, conn, actor, now, claim))
+            .collect()
+    }
 
-        Ok(events)
+    fn reap_claim_locked(
+        &self,
+        lock: &SidecarLockGuard,
+        conn: &mut Connection,
+        actor: &ActorId,
+        now: Timestamp,
+        claim: ClaimView,
+    ) -> Result<Event, StoreError> {
+        let reason = if now >= claim.max_expires_at {
+            format!(
+                "hard max-claim-age cutoff reached ({})",
+                claim.max_expires_at.to_rfc3339_z()
+            )
+        } else {
+            format!("lease expired ({})", claim.lease_expires_at.to_rfc3339_z())
+        };
+        let payload = EventPayload::ClaimReaped(ClaimReapedData {
+            claim_id: claim.claim_id,
+            task_id: claim.task_id,
+            reason,
+        });
+        self.append_and_project_locked(lock, conn, actor.clone(), now, payload)
     }
 
     /// Submit completion evidence (`claimed | in_progress -> needs_review`) under the strict evidence gate.

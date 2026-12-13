@@ -1116,6 +1116,30 @@ fn active_session_force_release_requires_a_reason_even_for_the_same_actor() {
         &["release", "CLM-A", "--force", "--reason", "session ended"],
         true,
     );
+    let status = run(&["status"], true);
+    let state = status["data"]["state_dir"].as_str().unwrap();
+    anvil_store::Store::replay_from_empty(state).unwrap();
+    let stale = run(&["renew", "CLM-A", "--session-id", "original"], false);
+    assert_eq!(stale["error"]["code"], "stale_claim", "{stale}");
+    assert!(stale.to_string().contains("session ended"), "{stale}");
+    let reclaimed = run(&["claim", "T001", "--session-id", "original"], false);
+    assert!(
+        reclaimed
+            .to_string()
+            .contains("--acknowledge-release CLM-A"),
+        "{reclaimed}"
+    );
+    run(
+        &[
+            "claim",
+            "T001",
+            "--session-id",
+            "original",
+            "--acknowledge-release",
+            "CLM-A",
+        ],
+        true,
+    );
 }
 
 #[test]
@@ -1167,6 +1191,48 @@ fn progress_only_revives_an_expired_lease_for_the_same_holder_generation_and_ses
     progress("worker-a", "2", "test-worker", false);
     progress("worker-a", "1", "wrong-worker", false);
     assert_eq!(store.get_claim(&claim_id).unwrap(), expired);
+    store
+        .reap_stale_claims(ActorId::new("other").unwrap(), Timestamp::now())
+        .unwrap();
+    let before = store.canonical_snapshot().unwrap();
+    for args in [
+        &["submit", "T001", "--session-id", "test-worker"][..],
+        &[
+            "submit",
+            "T001",
+            "--session-id",
+            "test-worker",
+            "--cmd",
+            "pytest --collect-only",
+        ],
+        &[
+            "progress",
+            "T001",
+            "--session-id",
+            "test-worker",
+            "--phase",
+            "build",
+            "--summary",
+            "checkpoint",
+            "--attest",
+        ],
+        &[
+            "progress",
+            "T001",
+            "--session-id",
+            "test-worker",
+            "--phase",
+            "build",
+            "--summary",
+            "checkpoint",
+            "--attest",
+            "--context-sha256",
+            "bad",
+        ],
+    ] {
+        lease_command(repo, "worker-a", args, false);
+        assert_eq!(store.canonical_snapshot().unwrap(), before, "{args:?}");
+    }
     progress("worker-a", "1", "test-worker", true);
     let renewed = store.get_claim(&claim_id).unwrap();
     assert!(renewed.lease_expires_at > Timestamp::now());

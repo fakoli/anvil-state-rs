@@ -2083,6 +2083,7 @@ fn concurrency_replay_rejects_smuggled_conflict_group_path_and_zero_generation()
             t0.checked_add_secs(5).unwrap(),
             actor("agent:w1"),
             anvil_core::EventPayload::ClaimReleased(anvil_core::ClaimReleasedData {
+                forced: false,
                 claim_id: ClaimId::new("CLM-DUPGEN-1").unwrap(),
                 task_id: TaskId::new("T001").unwrap(),
                 reason: "done".to_owned(),

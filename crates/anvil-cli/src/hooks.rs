@@ -745,9 +745,28 @@ fn matching_hook_claims(
     explicit_prd: Option<&str>,
     session_id: Option<&str>,
 ) -> Result<Vec<ClaimView>, ()> {
-    let active = ro.list_active_claims().map_err(|_| ())?;
-    let mut candidates: Vec<ClaimView> = active
+    // Never guess which historical lease to restore. An explicit claim ID
+    // binds the hook to one generation, revalidated under the writer lock.
+    let explicit = std::env::var("ANVIL_CLAIM_ID")
+        .ok()
+        .filter(|raw| !raw.trim().is_empty())
+        .map(|raw| ClaimId::new(raw.trim()))
+        .transpose()
+        .map_err(|_| ())?;
+    let mut candidates: Vec<ClaimView> = ro
+        .list_claims()
+        .map_err(|_| ())?
         .into_iter()
+        .filter(|claim| match &explicit {
+            Some(id) => {
+                claim.claim_id == *id
+                    && matches!(
+                        claim.status,
+                        anvil_core::ClaimStatus::Active | anvil_core::ClaimStatus::Expired
+                    )
+            }
+            None => claim.status == anvil_core::ClaimStatus::Active,
+        })
         .filter(|c| c.holder == *actor)
         .filter(|c| match (c.session_id.as_deref(), session_id) {
             (Some(claim_sess), Some(hook_sess)) => claim_sess == hook_sess,
@@ -759,14 +778,6 @@ fn matching_hook_claims(
     if let Some(raw_prd) = explicit_prd.map(str::trim).filter(|s| !s.is_empty()) {
         let target_prd = normalize_prd_input(raw_prd).map_err(|_| ())?;
         candidates.retain(|c| c.prd_id == target_prd);
-    }
-
-    if let Ok(raw_cid) = std::env::var("ANVIL_CLAIM_ID") {
-        let trimmed = raw_cid.trim();
-        if !trimmed.is_empty() {
-            let cid = ClaimId::new(trimmed).map_err(|_| ())?;
-            candidates.retain(|claim| claim.claim_id == cid);
-        }
     }
 
     Ok(candidates)

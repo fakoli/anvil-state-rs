@@ -1264,6 +1264,24 @@ fn invoke_lease_hook(
 }
 
 #[test]
+fn hooks_recover_an_explicit_reaped_lease_only_for_its_original_session() {
+    for hook in ["heartbeat", "post-bash", "post-edit"] {
+        let (temp, store, claim) = expired_hook_lease(900, hook != "post-edit");
+        store
+            .reap_stale_claims(ActorId::new("other").unwrap(), Timestamp::now())
+            .unwrap();
+        let before = store.canonical_snapshot().unwrap();
+        invoke_lease_hook(&temp, hook, "worker", "other-session", "CLM-HOOK");
+        assert_eq!(store.canonical_snapshot().unwrap(), before);
+        invoke_lease_hook(&temp, hook, "worker", "worker-session", "CLM-HOOK");
+        let resumed = store.get_claim(&claim.claim_id).unwrap();
+        assert!(resumed.lease_expires_at > Timestamp::now(), "{hook}");
+        assert_eq!(resumed.generation, claim.generation);
+        assert_eq!(resumed.renewed_count, 1);
+    }
+}
+
+#[test]
 fn hooks_heartbeat_and_post_bash_resume_only_with_pending_progress() {
     for hook in ["heartbeat", "post-bash"] {
         let (temp, store, claim) = expired_hook_lease(900, true);

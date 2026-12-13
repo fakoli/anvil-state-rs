@@ -982,6 +982,22 @@ pub fn handle_progress(
     let task = store.get_task(&task_id)?;
     let actor = resolve_actor(global.actor.as_deref(), "agent")?;
     let session_id = args.session_id.or_else(crate::workspace::detect_session_id);
+    let attestation = if args.attest {
+        let digest = args.context_sha256.ok_or_else(|| {
+            CliError::InvalidInput("--attest requires --context-sha256 <64-hex>".to_owned())
+        })?;
+        anvil_store::validate_attestation_fields(
+            args.expected_generation.unwrap_or(1),
+            &digest,
+            &args.summary,
+        )?;
+        Some(digest)
+    } else {
+        for file in &args.files {
+            normalize_conflict_path(file)?;
+        }
+        None
+    };
     let claim_id = claims::check_holder_with_identity(
         &store,
         &task,
@@ -994,11 +1010,8 @@ pub fn handle_progress(
 
     let claim = store.get_claim(&claim_id)?;
     let session_id = claims::effective_session(&claim, session_id);
-    if args.attest {
+    if let Some(context_sha256) = attestation {
         let generation = args.expected_generation.unwrap_or(claim.generation);
-        let context_sha256 = args.context_sha256.ok_or_else(|| {
-            CliError::InvalidInput("--attest requires --context-sha256 <64-hex>".to_owned())
-        })?;
         let ev = store
             .attest_live_progress(AttestProgressInput {
                 claim_id: claim_id.clone(),
