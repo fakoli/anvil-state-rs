@@ -497,60 +497,68 @@ fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a st
                 args.next();
             }
             ("cargo", toolchain) if toolchain.starts_with('+') => {}
-            ("git", "--exec-path" | "--html-path" | "--man-path" | "--info-path" | "-v") => {
-                return false;
+            ("git", "--no-pager" | "-P" | "--no-optional-locks" | "--no-replace-objects") => {}
+            ("git", flag) if flag.starts_with("--git-dir=") || flag.starts_with("--work-tree=") => {
             }
+            ("git", flag) if flag.starts_with('-') => return false,
             (_, flag) if flag.starts_with('-') => {}
             ("npm" | "pnpm" | "yarn", "run" | "run-script") => {
                 return args.next().is_some_and(check_input);
             }
             ("npm" | "pnpm" | "yarn", op) => {
-                return matches!(
-                    op,
-                    "test"
-                        | "t"
-                        | "tst"
-                        | "audit"
-                        | "ci"
-                        | "lint"
-                        | "build"
-                        | "check"
-                        | "typecheck"
-                );
+                return [
+                    "test",
+                    "t",
+                    "tst",
+                    "audit",
+                    "ci",
+                    "lint",
+                    "build",
+                    "check",
+                    "typecheck",
+                ]
+                .contains(&op);
             }
             ("go", op) => return matches!(op, "test" | "vet" | "build" | "run"),
+            // Git normally reports differences and missing paths with a zero
+            // exit code. Flags after the path separator are file names.
+            ("git", "diff" | "diff-index" | "diff-files" | "diff-tree") => {
+                let mut checks = false;
+                for flag in args.take_while(|arg| *arg != "--") {
+                    match flag {
+                        "--check" | "--exit-code" | "--quiet" => checks = true,
+                        "--no-check" | "--no-exit-code" | "--no-quiet" => return false,
+                        _ => {}
+                    }
+                }
+                return checks;
+            }
+            ("git", "ls-files") => {
+                let mut require_match = false;
+                let mut has_path = false;
+                while let Some(arg) = args.next() {
+                    match arg {
+                        "--" => return require_match && (has_path || args.any(check_input)),
+                        "--error-unmatch" => require_match = true,
+                        "--no-error-unmatch" => return false,
+                        _ => has_path |= check_input(arg),
+                    }
+                }
+                return require_match && has_path;
+            }
             ("git", op) => {
                 return matches!(
                     op,
-                    "diff"
-                        | "diff-index"
-                        | "diff-files"
-                        | "diff-tree"
-                        | "ls-files"
-                        | "fsck"
-                        | "check-ignore"
-                        | "merge-base"
-                        | "verify-commit"
-                        | "verify-tag"
+                    "fsck" | "check-ignore" | "merge-base" | "verify-commit" | "verify-tag"
                 );
             }
+            ("cargo", "fmt") => return args.any(|flag| flag == "--check"),
             ("cargo", op) => {
-                return matches!(
-                    op,
-                    "test"
-                        | "check"
-                        | "build"
-                        | "clippy"
-                        | "fmt"
-                        | "bench"
-                        | "run"
-                        | "doc"
-                        | "audit"
-                        | "deny"
-                        | "nextest"
-                        | "llvm-cov"
-                        | "miri"
-                );
+                return [
+                    "test", "check", "build", "clippy", "bench", "run", "doc", "audit", "deny",
+                    "nextest", "llvm-cov", "miri",
+                ]
+                .contains(&op);
             }
             _ => return false,
         }
@@ -559,12 +567,17 @@ fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a st
 }
 
 fn check_input(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('-')
-        && !matches!(
-            name.to_ascii_lowercase().as_str(),
-            "." | "./" | "/" | "/dev/null" | "/dev/stdin" | "/dev/fd/0" | "nul" | "nul:"
-        )
+    // The runner already requires an existing working directory. Normalize
+    // repeated separators and dot components without touching the filesystem.
+    let path = Path::new(name);
+    !name.starts_with('-')
+        && path
+            .components()
+            .any(|c| matches!(c, std::path::Component::Normal(_)))
+        && !matches!(name.to_ascii_lowercase().as_str(), "nul" | "nul:")
+        && !["/dev/null", "/dev/stdin", "/dev/fd/0"]
+            .iter()
+            .any(|special| path == Path::new(special))
 }
 
 /// The runner closes stdin. A filter needs a file operand, not just
@@ -583,22 +596,40 @@ fn has_filter_input<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) 
 
 fn information_only(program: &str, arg: &str) -> bool {
     let short = arg.strip_prefix('-').filter(|s| !s.starts_with('-'));
+    if matches!(
+        arg,
+        "--dry-run" | "--just-print" | "--recon" | "--show-only" | "--list-tests" | "--listTests"
+    ) || arg == "-V"
+    {
+        return true;
+    }
     match program {
         "npm" | "pnpm" | "yarn" => {
             short.is_some_and(|flags| flags.contains('v'))
                 || arg.starts_with("--version")
                 || arg.starts_with("--if-present")
                 || arg.starts_with("--ignore-scripts")
-                || arg == "--dry-run"
         }
         "cargo" | "rustc" => {
             short.is_some_and(|flags| flags.trim_start_matches(['v', 'q']).starts_with(['V', 'h']))
                 || arg.starts_with("--explain")
                 || arg.starts_with("--print")
         }
-        "make" | "gmake" | "ninja" | "gradle" | "gradlew" | "mvn" | "tsc" | "eslint" | "jest"
-        | "vitest" | "npx" | "uv" => matches!(arg, "-v" | "-V"),
-        _ => arg == "-V",
+        "make" | "gmake" => short.is_some_and(|flags| {
+            flags
+                .chars()
+                .take_while(|c| !"CfjloW".contains(*c))
+                .any(|c| "vhn".contains(c))
+        }),
+        "grep" | "egrep" | "fgrep" | "rg" | "diff" | "cmp" => {
+            short.is_some_and(|flags| flags.contains('V'))
+        }
+        "ctest" => arg == "-N" || arg.starts_with("--show-only="),
+        "ninja" => arg == "-n",
+        "gradle" | "gradlew" | "mvn" | "tsc" | "eslint" | "jest" | "vitest" | "npx" | "uv" => {
+            arg == "-v"
+        }
+        _ => false,
     }
 }
 

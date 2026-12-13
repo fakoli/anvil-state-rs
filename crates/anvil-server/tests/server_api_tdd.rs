@@ -6770,6 +6770,30 @@ async fn unplanned_tasks_and_a_user_prd_named_small_have_distinct_web_identities
     assert_eq!(id.as_str(), "small:T001");
     assert_eq!(planned[0].as_str(), "PRD-small:T001");
 
+    // Only the planned PRD-small:T002 exists. An unresolved public reference to
+    // small:T002 must not draw a dependency edge to that separate task.
+    assert_eq!(planned[1].as_str(), "PRD-small:T002");
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: TaskId::new("PRD-small:T099").unwrap(),
+                prd_id: user_id.clone(),
+                title: "Follow up".into(),
+                acceptance_criteria: vec!["Verified".into()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: vec![
+                    id.clone(),
+                    TaskId::new("small:T002").unwrap(),
+                    planned[1].clone(),
+                ],
+                verification_contract: VerificationContract::default(),
+            },
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+
     // A file named after the internal owner is never an authoritative source.
     std::fs::write(store.managed_prd_path(&owner), SAMPLE_PRD_MD).unwrap();
     let csrf = server.csrf_token().unwrap();
@@ -6790,6 +6814,21 @@ async fn unplanned_tasks_and_a_user_prd_named_small_have_distinct_web_identities
             .iter()
             .any(|row| row["id"] == owner.as_str())
     );
+    let followup = payload["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == "PRD-small:T099")
+        .unwrap();
+    let (_, inspection): (_, TaskInspectionResponseV2) =
+        read_json(get("tasks/small/T099/inspection").await.unwrap()).await;
+    let expected = json!([
+        {"prd_id":slug,"task_id":"T001"},
+        {"prd_id":"small","task_id":"small:T002"},
+        {"prd_id":"small","task_id":"T002"}
+    ]);
+    assert_eq!(followup["dependency_refs"], expected);
+    assert_eq!(inspection.task["dependency_refs"], expected);
     for (campaign, expected, unplanned) in [(slug, &id, true), ("small", &planned[0], false)] {
         let row = payload["tasks"]
             .as_array()
@@ -6904,4 +6943,21 @@ async fn unplanned_tasks_and_a_user_prd_named_small_have_distinct_web_identities
     assert_eq!(inbox.tasks.len(), 1);
     assert_eq!(inbox.tasks[0].stored_task_id, id.as_str());
     assert!(inbox.tasks[0].unplanned);
+
+    let allocated = store
+        .add_small_task(
+            "Previously missing",
+            "cargo test",
+            &[],
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    assert_eq!(allocated.as_str(), "small:T002");
+    let (_, inspection): (_, TaskInspectionResponseV2) =
+        read_json(get("tasks/small/T099/inspection").await.unwrap()).await;
+    assert_eq!(
+        inspection.task["dependency_refs"][1],
+        json!({"prd_id":slug,"task_id":"T002"})
+    );
 }

@@ -304,6 +304,11 @@ fn resolve_dep_ref<'a>(
         return (s, l);
     }
     if let Some((raw_prd, raw_local)) = dep.split_once(':') {
+        // A missing small:T001 is not a reference to PRD-small:T001. Keep
+        // the public ID intact as an unresolved dependency of this task.
+        if raw_prd == TaskId::SMALL_LIST {
+            return (owner_slug, dep);
+        }
         return (prd_slug(raw_prd), raw_local);
     }
     (owner_slug, dep)
