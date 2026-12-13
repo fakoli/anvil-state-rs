@@ -1453,6 +1453,16 @@ evidence_gate:
             "--token=real_secret_value",
             "--api-key real_secret_value",
             "--token-env ghp_0123456789abcdef0123456789abcdef0123",
+            "token=12345678",
+            "--token=12345678",
+            "--token 12345678",
+            "access_token=12345678",
+            "auth_token=12345678",
+            "session_token=12345678",
+            "api_token=12345678",
+            "refresh_token=12345678",
+            "otp_token=482910",
+            r#"{"access_token": "12345678"}"#,
             "[REDACTED]ghp_0123456789abcdef0123456789abcdef0123",
             "[REDACTED] sk-ant-api03-syntheticvalue1234567890",
             "password=[REDACTED]hunter2",
@@ -1476,9 +1486,12 @@ evidence_gate:
             "max_tokens: 4096",
             "max_tokens=4096",
             "token_limit=8192",
+            "prompt_tokens=1024",
             "ssh://git@example.test/org/repo.git",
             "https://git@example.test/org/repo.git",
             "Basic authentication is disabled by default",
+            "Basic AuthScheme",
+            "Basic UserProfile",
             "Bearer token rotation runs daily",
             "Authorization: Bearer [REDACTED]",
             "Authorization: Bearer $API_TOKEN",
@@ -1492,8 +1505,11 @@ evidence_gate:
             );
         }
 
-        // Broad output scrubbing in `redact_text` remains independent and still scrubs
-        // command-output assignments/flags/colons aggressively.
+        // Broad output scrubbing in `redact_text` remains independent, scrubs bare Basic
+        // credentials idempotently, and still scrubs command-output assignments/flags/colons.
+        assert_eq!(redact_text("Basic dXNlcjpwYXNz"), "Basic [REDACTED]");
+        assert_eq!(redact_text("Basic [REDACTED]"), "Basic [REDACTED]");
+        assert_eq!(redact_text("Basic AuthScheme"), "Basic AuthScheme");
         assert_eq!(redact_text("password: hashed"), "password: [REDACTED]");
         assert_eq!(
             redact_text("cli --token-env ANTHROPIC_API_KEY"),

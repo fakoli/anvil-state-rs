@@ -1997,7 +1997,6 @@ See [the goals](#goals) and [requirements](#requirements) for context.
 
     let unsafe_destinations = [
         "[bare](#)",
-        "[space](#bad%20space)",
         "[abs](/etc/passwd)",
         "[traversal](../secret)",
         "[cred](https://alice:hunter2@example.test/doc.md)",
@@ -2023,11 +2022,6 @@ Reject unsafe link destinations.
 "
         );
         let result = parse_prd(&bad_source);
-        // Note: `%20` in fragment `#bad%20space` has no literal whitespace; check bare `#`,
-        // absolute paths, traversal, credentials, non-HTTPS schemes, and backslashes fail closed.
-        if link == "[space](#bad%20space)" {
-            continue;
-        }
         assert!(
             result.is_err(),
             "unsafe link `{link}` must be rejected by PRD rich asset validation, got {result:?}"

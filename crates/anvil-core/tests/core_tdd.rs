@@ -4231,6 +4231,24 @@ mod packet_context {
                 !err.to_string().contains(secret),
                 "packet error must never echo secret `{secret}`: {err}"
             );
+
+            // Disallowed secrets inside optional sections (e.g. Problem Statement) must be
+            // scrubbed to `[REDACTED]` and never echoed verbatim in rendered packets.
+            let opt_prd = parse_prd(&format!(
+                "{LEAN}\n## Problem Statement\n- Leaked note {secret}\n"
+            ))
+            .unwrap();
+            let opt_packet =
+                render_work_packet_with_prd(&input(PacketVariant::Full), &opt_prd).unwrap();
+            assert!(
+                opt_packet.json.optional_context.contains("[REDACTED]"),
+                "optional context must scrub `{secret}`: {}",
+                opt_packet.json.optional_context
+            );
+            assert!(
+                !serde_json::to_string(&opt_packet).unwrap().contains(secret),
+                "rendered optional packet must never echo `{secret}`"
+            );
         }
     }
 

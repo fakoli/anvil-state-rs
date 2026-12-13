@@ -710,12 +710,17 @@ fn try_match_auth_header(input: &str, start: usize) -> Option<(usize, usize)> {
     Some((val_start, val_end))
 }
 
-fn try_match_bare_bearer(input: &str, start: usize) -> Option<(usize, usize)> {
+fn try_match_bare_scheme(
+    input: &str,
+    start: usize,
+    scheme: &[u8],
+    predicate: fn(&str) -> bool,
+) -> Option<(usize, usize)> {
     let bytes = input.as_bytes();
-    if !starts_with_ascii_ci(bytes, start, b"bearer") {
+    if !starts_with_ascii_ci(bytes, start, scheme) {
         return None;
     }
-    let after_word = start + 6;
+    let after_word = start + scheme.len();
     let (val_start, spaces) = skip_spaces_tabs(bytes, after_word, 8);
     if spaces == 0 || val_start >= bytes.len() {
         return None;
@@ -730,11 +735,97 @@ fn try_match_bare_bearer(input: &str, start: usize) -> Option<(usize, usize)> {
         val_end += 1;
     }
     let token = input.get(val_start..val_end)?;
-    if looks_like_bearer_token(token) {
+    if predicate(token) {
         Some((val_start, val_end))
     } else {
         None
     }
+}
+
+fn decode_base64_value(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+/// Decode a bounded standard or URL-safe Base64 token (with or without `=` padding) and
+/// return `true` iff it decodes cleanly to printable UTF-8 `user:pass` credentials containing
+/// a non-empty username and password separated by `:`.
+fn decodes_to_basic_user_pass(tok: &str) -> bool {
+    let trimmed = tok.trim_end_matches('=');
+    let pad_len = tok.len() - trimmed.len();
+    if pad_len > 2 || trimmed.len() < 4 || trimmed.len() > 256 || trimmed.len() % 4 == 1 {
+        return false;
+    }
+    let mut out = Vec::with_capacity((trimmed.len() * 3) / 4);
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(v0) = decode_base64_value(bytes[i]) else {
+            return false;
+        };
+        let Some(v1) = bytes.get(i + 1).copied().and_then(decode_base64_value) else {
+            return false;
+        };
+        out.push((v0 << 2) | (v1 >> 4));
+        if let Some(b2) = bytes.get(i + 2).copied() {
+            let Some(v2) = decode_base64_value(b2) else {
+                return false;
+            };
+            out.push((v1 << 4) | (v2 >> 2));
+            if let Some(b3) = bytes.get(i + 3).copied() {
+                let Some(v3) = decode_base64_value(b3) else {
+                    return false;
+                };
+                out.push((v2 << 6) | v3);
+            }
+        }
+        i += 4;
+    }
+    let Ok(decoded) = std::str::from_utf8(&out) else {
+        return false;
+    };
+    if decoded.chars().any(char::is_control) {
+        return false;
+    }
+    let Some((user, pass)) = decoded.split_once(':') else {
+        return false;
+    };
+    !user.is_empty() && !pass.is_empty()
+}
+
+fn looks_like_basic_credential(tok: &str) -> bool {
+    if is_already_redacted_or_env_ref(tok) {
+        return false;
+    }
+    if tok.starts_with("[REDACTED") {
+        return true;
+    }
+    if tok.len() < 8 {
+        return false;
+    }
+    if !tok
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+    {
+        return false;
+    }
+    if decodes_to_basic_user_pass(tok) {
+        return true;
+    }
+    // Fallback for opaque/non-UTF-8 base64 credentials (requires explicit padding or
+    // non-alphabetic base64 diversity so PascalCase identifiers like `Basic AuthScheme`
+    // and `Basic UserProfile` never false-positive).
+    (tok.ends_with('=') && tok.len().is_multiple_of(4))
+        || (tok.len() >= 12
+            && tok
+                .bytes()
+                .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'_')))
 }
 
 fn redact_auth_and_bearer(input: &str) -> Cow<'_, str> {
@@ -748,8 +839,9 @@ fn redact_auth_and_bearer(input: &str) -> Cow<'_, str> {
         let at_boundary = i == 0 || !is_word_boundary_char(bytes[i - 1]);
         if at_boundary
             && matches!(b, b'a' | b'A' | b'p' | b'P' | b'b' | b'B')
-            && let Some((val_start, val_end)) =
-                try_match_auth_header(input, i).or_else(|| try_match_bare_bearer(input, i))
+            && let Some((val_start, val_end)) = try_match_auth_header(input, i)
+                .or_else(|| try_match_bare_scheme(input, i, b"bearer", looks_like_bearer_token))
+                .or_else(|| try_match_bare_scheme(input, i, b"basic", looks_like_basic_credential))
         {
             let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
             if let Some(prefix) = input.get(emitted..val_start) {
@@ -774,73 +866,8 @@ fn redact_auth_and_bearer(input: &str) -> Cow<'_, str> {
     }
 }
 
-fn looks_like_basic_credential(tok: &str) -> bool {
-    if is_already_redacted_or_env_ref(tok) {
-        return false;
-    }
-    if tok.starts_with("[REDACTED") {
-        return true;
-    }
-    if tok.len() < 8 {
-        return false;
-    }
-    if !tok
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
-    {
-        return false;
-    }
-    let has_non_alpha = tok
-        .bytes()
-        .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'=' | b'_'));
-    let has_interior_upper = tok.bytes().skip(1).any(|b| b.is_ascii_uppercase());
-    let has_lower = tok.bytes().any(|b| b.is_ascii_lowercase());
-    has_non_alpha || (has_interior_upper && has_lower)
-}
-
-fn try_match_bare_basic(input: &str, start: usize) -> Option<(usize, usize)> {
-    let bytes = input.as_bytes();
-    if !starts_with_ascii_ci(bytes, start, b"basic") {
-        return None;
-    }
-    let after_word = start + 5;
-    let (val_start, spaces) = skip_spaces_tabs(bytes, after_word, 8);
-    if spaces == 0 || val_start >= bytes.len() {
-        return None;
-    }
-    let allow_brackets = bytes[val_start] == b'[';
-    let allow_braces = bytes[val_start] == b'$' && bytes.get(val_start + 1) == Some(&b'{');
-    let mut val_end = val_start;
-    while val_end < bytes.len()
-        && !is_bare_bearer_terminator(bytes[val_end], allow_brackets, allow_braces)
-    {
-        val_end += 1;
-    }
-    let token = input.get(val_start..val_end)?;
-    if looks_like_basic_credential(token) {
-        Some((val_start, val_end))
-    } else {
-        None
-    }
-}
-
 fn contains_auth_or_bearer_secret(input: &str) -> bool {
-    if matches!(redact_auth_and_bearer(input), Cow::Owned(_)) {
-        return true;
-    }
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let at_boundary = i == 0 || !is_word_boundary_char(bytes[i - 1]);
-        if at_boundary
-            && matches!(bytes[i], b'b' | b'B')
-            && try_match_bare_basic(input, i).is_some()
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    matches!(redact_auth_and_bearer(input), Cow::Owned(_))
 }
 
 fn is_env_var_selector_key(raw_key: &str) -> bool {
@@ -864,27 +891,66 @@ fn is_bare_env_var_name(val: &str) -> bool {
             .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
+const TOKEN_LIMIT_QUALIFIERS: &[&str] = &[
+    "max",
+    "min",
+    "limit",
+    "limits",
+    "budget",
+    "count",
+    "size",
+    "window",
+    "cap",
+    "length",
+    "len",
+    "rate",
+    "context",
+    "output",
+    "input",
+    "prompt",
+    "completion",
+    "total",
+    "used",
+    "remaining",
+];
+
+const CREDENTIAL_QUALIFIERS: &[&str] = &[
+    "access",
+    "auth",
+    "session",
+    "refresh",
+    "api",
+    "bearer",
+    "otp",
+    "secret",
+    "password",
+    "passwd",
+    "key",
+    "apikey",
+    "private",
+    "credential",
+    "credentials",
+    "installation",
+    "client",
+    "csrf",
+    "id",
+];
+
 fn is_numeric_token_limit(raw_key: &str, val: &str) -> bool {
     if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
     let lower = raw_key.to_ascii_lowercase().replace('-', "_");
-    lower.contains("token")
-        && !lower.contains("secret")
-        && !lower.contains("password")
-        && !lower.contains("passwd")
-        && !lower.contains("api_key")
-        && !lower.contains("apikey")
-        && !lower.contains("private_key")
-        && !lower.contains("credential")
+    let parts: Vec<&str> = lower.split('_').filter(|s| !s.is_empty()).collect();
+    let has_token_word = parts.iter().any(|p| matches!(*p, "token" | "tokens"));
+    let has_limit_qualifier = parts.iter().any(|p| TOKEN_LIMIT_QUALIFIERS.contains(p));
+    let has_credential_qualifier = parts.iter().any(|p| CREDENTIAL_QUALIFIERS.contains(p));
+    has_token_word && has_limit_qualifier && !has_credential_qualifier
 }
 
 fn is_allowed_input_assignment_value(raw_key: &str, raw_val: &str) -> bool {
     let trimmed = raw_val.trim().trim_end_matches('`');
-    if trimmed.is_empty()
-        || is_already_redacted_or_env_ref(trimmed)
-        || is_non_secret_sentinel(trimmed)
-    {
+    if is_already_redacted_or_env_ref(trimmed) || is_non_secret_sentinel(trimmed) {
         return true;
     }
     if is_env_var_selector_key(raw_key) && is_bare_env_var_name(trimmed) {
