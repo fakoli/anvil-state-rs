@@ -6,6 +6,7 @@ use anvil_core::{
     ActorId, ApprovalAuthority, DependencyEdit, DependencyGraph, Event, ParsedPrd, PrdId, TaskId,
     TaskPriority, Timestamp, VerificationContract, apply_dependency_edits, parse_prd,
 };
+pub use anvil_store::ExpectedPrdRevision;
 use anvil_store::{CreateTaskInput, PrdView, Store, StoreError};
 
 use crate::{Refusal, RefusalKind};
@@ -123,6 +124,38 @@ pub fn plan_with_extras(
     actor: ActorId,
     now: Timestamp,
 ) -> Result<ExtendedPlanOutcome, Refusal> {
+    let expected = ExpectedPrdRevision::from_prd(inspected);
+    plan_with_expected_revision(
+        store,
+        inspected,
+        &expected,
+        markdown,
+        qualify,
+        extra_tasks,
+        actor,
+        now,
+    )
+}
+
+/// Plan only the bytes of the expected approved revision. Carries `expected_revision` and
+/// `expected_source_sha256` into the store write lock so any intervening PRD revision fails
+/// closed with zero task events recorded.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_with_expected_revision(
+    store: &Store,
+    inspected: &PrdView,
+    expected: &ExpectedPrdRevision,
+    markdown: &str,
+    qualify: bool,
+    extra_tasks: Vec<ExtraTask>,
+    actor: ActorId,
+    now: Timestamp,
+) -> Result<ExtendedPlanOutcome, Refusal> {
+    if inspected.revision != expected.expected_revision
+        || inspected.content_sha256 != expected.expected_source_sha256
+    {
+        return Err(Refusal::new(RefusalKind::StaleRevision));
+    }
     require_approved(inspected)?;
     let parsed = parse_inspected_source(inspected, markdown)?;
     let feature_count = parsed.features.len();
@@ -179,7 +212,7 @@ pub fn plan_with_extras(
         });
     }
     let added_extras = extras.len();
-    store.create_prioritized_plan(inspected, planned, extras, actor, now)?;
+    store.create_prioritized_plan_for_revision(inspected, expected, planned, extras, actor, now)?;
     Ok(ExtendedPlanOutcome {
         outcome: PlanOutcome {
             created_tasks,

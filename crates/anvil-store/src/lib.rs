@@ -51,8 +51,9 @@ pub use snapshot::{
 };
 pub use store::{
     AUDIT_LOG_FILENAME, AuditKind, AuditRecord, BatchMutation, ClaimPreparation, ClaimTaskInput,
-    CreateTaskInput, EVENTS_LOG_FILENAME, MAX_TASK_ACCEPTANCE_CRITERIA, MAX_TASK_CONFLICT_FILES,
-    MAX_TASK_CRITERION_BYTES, MAX_TASK_DESCRIPTION_BYTES, MAX_TASK_REVISION_NOTE_BYTES,
-    ReadOnlyStore, RecordProgressInput, RenewClaimInput, ReplayEquivalenceReport, ReviseTaskInput,
-    STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, TransitionTaskInput,
+    CreateTaskInput, EVENTS_LOG_FILENAME, ExpectedPrdRevision, MAX_TASK_ACCEPTANCE_CRITERIA,
+    MAX_TASK_CONFLICT_FILES, MAX_TASK_CRITERION_BYTES, MAX_TASK_DESCRIPTION_BYTES,
+    MAX_TASK_REVISION_NOTE_BYTES, ReadOnlyStore, RecordProgressInput, RenewClaimInput,
+    ReplayEquivalenceReport, ReviseTaskInput, STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store,
+    TransitionTaskInput,
 };

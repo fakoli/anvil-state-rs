@@ -3242,6 +3242,252 @@ fn cli_pre_rich_checkpoint_recovers_matching_sources_without_touching_upgraded_w
 }
 
 #[test]
+fn gap_new_17_v03_checkpoint_fixture_recovery_and_strict_schema_rejection() {
+    use anvil_core::{
+        ActorId, EventId, EvidenceGatePolicy, PrdId, PrdRequirementRecord, ProjectId, Timestamp,
+        sha256_hex,
+    };
+    use anvil_store::{
+        SNAPSHOT_DB_FILENAME, SNAPSHOT_EVENTS_FILENAME, SNAPSHOT_MANIFEST_FILENAME, Store,
+    };
+    use serde::Deserialize;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    // Strict pre-rich v0.3 event schema: explicitly forbids `rich_context` and
+    // `rich_reference_bindings` via `deny_unknown_fields`, matching v0.3 binary behavior.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct StrictV03Event {
+        id: EventId,
+        seq: u64,
+        #[serde(default)]
+        parent_id: Option<EventId>,
+        timestamp: Timestamp,
+        actor: ActorId,
+        payload: StrictV03EventPayload,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(
+        tag = "action",
+        content = "data",
+        rename_all = "snake_case",
+        deny_unknown_fields
+    )]
+    #[allow(dead_code)]
+    enum StrictV03EventPayload {
+        ProjectInitialized(StrictV03ProjectInitialized),
+        PrdParsed(StrictV03PrdParsed),
+        PrdRevised(StrictV03PrdRevised),
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct StrictV03ProjectInitialized {
+        project_id: ProjectId,
+        name: String,
+        policy: EvidenceGatePolicy,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct StrictV03PrdParsed {
+        prd_id: PrdId,
+        title: String,
+        source_sha256: String,
+        material_sha256: String,
+        #[serde(default)]
+        requirements: Vec<PrdRequirementRecord>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct StrictV03PrdRevised {
+        prd_id: PrdId,
+        title: String,
+        revision: u64,
+        source_sha256: String,
+        material_sha256: String,
+        #[serde(default)]
+        requirements: Vec<PrdRequirementRecord>,
+    }
+
+    fn parse_strict_v03_events(log: &str) -> Result<Vec<StrictV03Event>, serde_json::Error> {
+        log.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(serde_json::from_str::<StrictV03Event>)
+            .collect()
+    }
+
+    fn file_hashes(root: &Path) -> BTreeMap<PathBuf, String> {
+        let mut hashes = BTreeMap::new();
+        for entry in fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                hashes.extend(file_hashes(&path));
+            } else {
+                let digest = sha256_hex(&fs::read(&path).unwrap());
+                hashes.insert(path, digest);
+            }
+        }
+        hashes
+    }
+
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v03_checkpoint");
+    let fixture_events = fs::read_to_string(fixture_dir.join(SNAPSHOT_EVENTS_FILENAME)).unwrap();
+    assert!(
+        !fixture_events.contains("rich_context"),
+        "committed v0.3 fixture must be strictly pre-rich"
+    );
+    let parsed_v03 = parse_strict_v03_events(&fixture_events)
+        .expect("committed v0.3 fixture must deserialize under strict v0.3 schema");
+    assert_eq!(parsed_v03.len(), 2);
+
+    let fixture_markdown = fs::read_to_string(fixture_dir.join("PRD-default.md")).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let backup_copy = temp.path().join("v03-backup");
+    let upgraded_repo = temp.path().join("upgraded-repo");
+    let recovery_repo = temp.path().join("recovery-repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&backup_copy).unwrap();
+    for file in [
+        SNAPSHOT_EVENTS_FILENAME,
+        SNAPSHOT_DB_FILENAME,
+        SNAPSHOT_MANIFEST_FILENAME,
+    ] {
+        fs::copy(fixture_dir.join(file), backup_copy.join(file)).unwrap();
+    }
+    for dir in [&upgraded_repo, &recovery_repo] {
+        assert!(
+            Command::new("git")
+                .current_dir(temp.path())
+                .env("HOME", &home)
+                .args(["init", "--quiet"])
+                .arg(dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let current = Path::new(env!("CARGO_BIN_EXE_anvil-rs"));
+    let run = |state: &Path, args: &[&str]| {
+        let mut command = vec!["--state-dir", state.to_str().unwrap(), "--json"];
+        command.extend_from_slice(args);
+        let (ok, result, _, err) = run_cli_command_with_env(
+            Command::new(current),
+            Some(state.parent().unwrap()),
+            &[("HOME", home.to_str().unwrap())],
+            &command,
+        );
+        assert!(ok, "{args:?} failed: {result} / {err}");
+        result["data"].clone()
+    };
+
+    let manifest = anvil_store::verify_snapshot_backup(&backup_copy).unwrap();
+    assert_eq!(
+        manifest.events_sha256,
+        sha256_hex(fixture_events.as_bytes())
+    );
+
+    // 1. Restore the committed v0.3 checkpoint into an upgraded workspace and upgrade it with rich context.
+    let upgraded_state = upgraded_repo.join(".anvil-rs");
+    let restored_for_upgrade = run(
+        &upgraded_state,
+        &[
+            "snapshot",
+            "restore",
+            backup_copy.to_str().unwrap(),
+            "--target-state-dir",
+            upgraded_state.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(restored_for_upgrade["matched_backup_db_snapshot"], true);
+    assert_eq!(restored_for_upgrade["state_sha256"], manifest.state_sha256);
+
+    let upgraded_source = upgraded_repo.join("prd.md");
+    let rich_markdown = format!(
+        "{fixture_markdown}\n## Architecture & Technical Constraints\nKeep writes atomic.\n"
+    );
+    fs::write(&upgraded_source, &rich_markdown).unwrap();
+    let parsed_rich = run(
+        &upgraded_state,
+        &["prd", "parse", "--file", upgraded_source.to_str().unwrap()],
+    );
+    assert_eq!(parsed_rich["revision"], 2);
+    let upgraded_events = fs::read_to_string(upgraded_state.join("events.jsonl")).unwrap();
+    assert!(upgraded_events.contains("rich_context"));
+    let upgraded_hashes_before = file_hashes(&upgraded_repo);
+
+    // 2. Restore the pre-rich v0.3 fixture into an isolated recovery workspace without touching upgraded_repo.
+    let recovered_state = recovery_repo.join("recovered");
+    let report = run(
+        &recovered_state,
+        &[
+            "snapshot",
+            "restore",
+            backup_copy.to_str().unwrap(),
+            "--target-state-dir",
+            recovered_state.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(report["matched_backup_db_snapshot"], true);
+    assert_eq!(report["state_sha256"], manifest.state_sha256);
+    assert_eq!(
+        fs::read_to_string(recovered_state.join("events.jsonl")).unwrap(),
+        fixture_events
+    );
+    assert_eq!(
+        run(&recovered_state, &["replay"])["state_sha256"],
+        manifest.state_sha256
+    );
+    let recovered_source = recovered_state.join("prds/PRD-default.md");
+    fs::create_dir_all(recovered_source.parent().unwrap()).unwrap();
+    fs::write(&recovered_source, &fixture_markdown).unwrap();
+    let recovered_prd = run(&recovered_state, &["prd", "show"]);
+    assert_eq!(
+        recovered_prd["lineage"]["current"]["source_sha256"],
+        sha256_hex(fixture_markdown.as_bytes())
+    );
+    assert_eq!(
+        Store::open(&recovered_state)
+            .unwrap()
+            .canonical_snapshot()
+            .unwrap()
+            .state_sha256,
+        manifest.state_sha256
+    );
+    let recovered_hashes_before = file_hashes(&recovery_repo);
+
+    // 3. Strict v0.3 schema MUST reject upgraded rich events and tampered events without mutating
+    // either the recovered workspace or the upgraded workspace.
+    let rich_err = parse_strict_v03_events(&upgraded_events).unwrap_err();
+    assert!(
+        rich_err.to_string().contains("rich_context"),
+        "expected strict v0.3 parser to reject unknown rich_context field, got: {rich_err}"
+    );
+    let tampered_line = fixture_events.lines().last().unwrap().replacen(
+        "\"title\":",
+        "\"unknown_v04_field\":true,\"title\":",
+        1,
+    );
+    let tampered_err = parse_strict_v03_events(&tampered_line).unwrap_err();
+    assert!(
+        tampered_err.to_string().contains("unknown_v04_field"),
+        "expected strict v0.3 parser to reject tampered unknown field, got: {tampered_err}"
+    );
+
+    assert_eq!(file_hashes(&recovery_repo), recovered_hashes_before);
+    assert_eq!(file_hashes(&upgraded_repo), upgraded_hashes_before);
+}
+
+#[test]
 #[ignore = "requires a trusted v0.3 executable at V03, see docs/prd-template.md"]
 fn cli_pinned_v03_checkpoint_recovery() {
     let binary = std::env::var_os("V03").expect("set V03 to the pinned v0.3 binary");

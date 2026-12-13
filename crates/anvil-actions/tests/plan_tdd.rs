@@ -446,3 +446,100 @@ fn historical_plans_are_drafted_until_their_recorded_status_changes() {
     let (store, _) = Store::replay_from_empty(dir.path()).unwrap();
     assert_eq!(store.canonical_snapshot().unwrap(), before);
 }
+
+#[test]
+fn gap_new_16_plan_with_expected_revision_rejects_intervening_revision_and_identical_bytes() {
+    use anvil_actions::plan::{ExpectedPrdRevision, plan_with_expected_revision};
+    use anvil_store::Store;
+
+    let (dir, store) = fixture();
+    let now = Timestamp::now();
+    let authority = ApprovalAuthority::human_confirmed(actor());
+
+    // Revision 1: reviewed + approved.
+    let v1_reviewed = reviewed(&store, SOURCE);
+    approve(&store, &v1_reviewed, None, Some(&authority), actor(), now).unwrap();
+    let v1_approved = store.get_prd(&v1_reviewed.prd_id).unwrap();
+    let expected_v1 = ExpectedPrdRevision::from_prd(&v1_approved);
+
+    // Intervening writer commits revision 2 (different bytes) and approves it.
+    let changed = SOURCE.replace("Example", "Intervening");
+    let v2_reviewed = reviewed(&store, &changed);
+    approve(&store, &v2_reviewed, None, Some(&authority), actor(), now).unwrap();
+    let v2_approved = store.get_prd(&v2_reviewed.prd_id).unwrap();
+    let log_after_v2 = std::fs::read(store.events_log_path()).unwrap();
+
+    // Confirming with v1's expected identity fails with StaleRevision and appends zero events.
+    let err_v2 = plan_with_expected_revision(
+        &store,
+        &v2_approved,
+        &expected_v1,
+        &changed,
+        false,
+        Vec::new(),
+        actor(),
+        now,
+    )
+    .unwrap_err();
+    assert_refusal(err_v2, RefusalKind::StaleRevision);
+    assert_eq!(
+        std::fs::read(store.events_log_path()).unwrap(),
+        log_after_v2
+    );
+    assert!(
+        store
+            .list_tasks_for_prd(&v1_approved.prd_id)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Intervening writer reverts to IDENTICAL v1 bytes at revision 3 and approves it.
+    let v3_reviewed = reviewed(&store, SOURCE);
+    approve(&store, &v3_reviewed, None, Some(&authority), actor(), now).unwrap();
+    let v3_approved = store.get_prd(&v3_reviewed.prd_id).unwrap();
+    assert_eq!(v3_approved.revision, v1_approved.revision + 2);
+    assert_eq!(v3_approved.content_sha256, v1_approved.content_sha256);
+    let log_after_v3 = std::fs::read(store.events_log_path()).unwrap();
+
+    let err_v3 = plan_with_expected_revision(
+        &store,
+        &v3_approved,
+        &expected_v1,
+        SOURCE,
+        false,
+        Vec::new(),
+        actor(),
+        now,
+    )
+    .unwrap_err();
+    assert_refusal(err_v3, RefusalKind::StaleRevision);
+    assert_eq!(
+        std::fs::read(store.events_log_path()).unwrap(),
+        log_after_v3
+    );
+    assert!(
+        store
+            .list_tasks_for_prd(&v1_approved.prd_id)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Matching expected revision and digest under lock commits tasks once and survives replay.
+    let expected_v3 = ExpectedPrdRevision::from_prd(&v3_approved);
+    let committed = plan_with_expected_revision(
+        &store,
+        &v3_approved,
+        &expected_v3,
+        SOURCE,
+        false,
+        Vec::new(),
+        actor(),
+        now,
+    )
+    .unwrap();
+    assert_eq!(committed.outcome.created_tasks.len(), 1);
+    let (replayed, _) = Store::replay_from_empty(dir.path()).unwrap();
+    let tasks = replayed.list_tasks_for_prd(&v1_approved.prd_id).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].task_id, committed.outcome.created_tasks[0]);
+}

@@ -189,11 +189,33 @@ pub enum BatchMutation {
     TransitionTask(TransitionTaskInput),
 }
 
+/// Explicit PRD revision and source digest verified inside the store write lock
+/// before appending task-creation events during planning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedPrdRevision {
+    /// Expected monotonic PRD revision number.
+    pub expected_revision: u64,
+    /// Expected lowercase hex SHA-256 of the PRD source bytes.
+    pub expected_source_sha256: String,
+}
+
+impl ExpectedPrdRevision {
+    /// Construct a confirmation identity from an inspected [`PrdView`].
+    #[must_use]
+    pub fn from_prd(prd: &PrdView) -> Self {
+        Self {
+            expected_revision: prd.revision,
+            expected_source_sha256: prd.content_sha256.clone(),
+        }
+    }
+}
+
 enum BatchKind<'a> {
     Mixed,
     Manual,
     Plan {
         inspected: &'a PrdView,
+        expected: &'a ExpectedPrdRevision,
         priorities: &'a [TaskPriority],
     },
     Transitions,
@@ -1197,6 +1219,23 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
+        let expected = ExpectedPrdRevision::from_prd(inspected);
+        self.create_prioritized_plan_for_revision(inspected, &expected, planned, extras, actor, now)
+    }
+
+    /// Validate and promote Markdown tasks in the same batch as creation, comparing
+    /// `expected.expected_revision` and `expected.expected_source_sha256` inside the store
+    /// write lock before appending any task-creation events.
+    /// Advisory extras have no approved checks and remain manual drafts.
+    pub fn create_prioritized_plan_for_revision(
+        &self,
+        inspected: &PrdView,
+        expected: &ExpectedPrdRevision,
+        planned: Vec<(CreateTaskInput, TaskPriority)>,
+        extras: Vec<CreateTaskInput>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
         if planned
             .iter()
             .map(|(task, _)| task)
@@ -1229,6 +1268,7 @@ impl Store {
         mutations.extend(promotions);
         let kind = BatchKind::Plan {
             inspected,
+            expected,
             priorities: &priorities,
         };
         self.run_batch_mutations(mutations, actor, now, kind)
@@ -1316,12 +1356,16 @@ impl Store {
         kind: BatchKind<'_>,
     ) -> Result<Vec<Event>, StoreError> {
         use anvil_core::TaskOrigin;
-        let (audit_action, inspected_prd) = match kind {
-            BatchKind::Mixed => ("events_batch", None),
-            BatchKind::Manual => ("task_created_batch", None),
-            BatchKind::Plan { inspected, .. } => ("task_created_batch", Some(inspected)),
-            BatchKind::Transitions => ("task_status_changed_batch", None),
-            BatchKind::Reopen { inspected, .. } => ("task_status_changed_batch", inspected),
+        let (audit_action, inspected_prd, expected_prd) = match kind {
+            BatchKind::Mixed => ("events_batch", None, None),
+            BatchKind::Manual => ("task_created_batch", None, None),
+            BatchKind::Plan {
+                inspected,
+                expected,
+                ..
+            } => ("task_created_batch", Some(inspected), Some(expected)),
+            BatchKind::Transitions => ("task_status_changed_batch", None, None),
+            BatchKind::Reopen { inspected, .. } => ("task_status_changed_batch", inspected, None),
         };
         if mutations.is_empty() && inspected_prd.is_none() {
             return Ok(Vec::new());
@@ -1331,6 +1375,22 @@ impl Store {
             let mut prd_cache: HashMap<PrdId, (PrdView, PrdApprovalLineage)> = HashMap::new();
             if let Some(inspected) = inspected_prd {
                 let prd = projection::load_prd(conn, &inspected.prd_id)?;
+                if let Some(expected) = expected_prd
+                    && (prd.revision != expected.expected_revision
+                        || prd.content_sha256 != expected.expected_source_sha256)
+                {
+                    return Err(TransitionError::OwningPrdLineageMismatch {
+                        prd_id: prd.prd_id.to_string(),
+                        reason: format!(
+                            "PRD revision or source digest changed before plan commit (expected revision={} sha256={}, actual revision={} sha256={})",
+                            expected.expected_revision,
+                            expected.expected_source_sha256,
+                            prd.revision,
+                            prd.content_sha256,
+                        ),
+                    }
+                    .into());
+                }
                 self.check_inspected_prd(lock, inspected, &prd)?;
                 let lineage = prd_approval_lineage_from_view(&prd);
                 lineage.validate_approved(&prd.prd_id)?;

@@ -1359,18 +1359,20 @@ fn exec_confirm_plan_prd(
     let prd = store
         .get_prd(&pid)
         .map_err(|e| map_store_error(&e, &forbidden))?;
-    if prd.revision != expected_revision || prd.content_sha256 != expected_source_sha256 {
-        return Err(action_error(Refusal::new(RefusalKind::StaleRevision)));
-    }
     let Some(markdown) = read_managed_prd_markdown(&repo.state_dir, pid.as_str())? else {
         return Err(ApiError::conflict(
             "content_unavailable",
             "Managed PRD markdown is unavailable for planning.",
         ));
     };
-    let result = plan::plan_with_extras(
+    let expected = plan::ExpectedPrdRevision {
+        expected_revision,
+        expected_source_sha256: expected_source_sha256.to_owned(),
+    };
+    let result = plan::plan_with_expected_revision(
         &store,
         &prd,
+        &expected,
         &markdown,
         false,
         extra_tasks,
