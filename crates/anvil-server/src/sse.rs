@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anvil_core::sha256_hex;
-use anvil_protocol::v2::{FrontierRepoStateV2, HostLogLevelV2, HostLogSourceV2, ScoreJobStateV2};
+use anvil_protocol::v2::{HostLogLevelV2, HostLogSourceV2, ScoreJobStateV2};
 use anvil_store::{ANVIL_STATE_DIRNAME, EVENTS_LOG_FILENAME, STATE_DB_FILENAME};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -24,7 +24,7 @@ use tokio::sync::{OwnedSemaphorePermit, broadcast, watch};
 use crate::error::{ApiError, ServerError, sanitize_message};
 use crate::security::{HostLogRing, ScoreJobRegistry};
 use crate::settings::{ensure_no_symlink_target, ensure_no_symlink_under};
-use crate::snapshot::{scan_frontier, scan_single_repo_frontier};
+use crate::snapshot::{FrontierSample, scan_for_stream, scan_single_repo_frontier};
 use crate::workspaces::WorkspaceRegistry;
 use crate::{EnrolledRepository, FrontierNotification};
 
@@ -44,26 +44,7 @@ pub const MAX_WATCHER_DEBOUNCE_MS: u64 = 5_000;
 const WATCHER_SIGNAL_CAPACITY: usize = 128;
 const MAX_TRACKED_AFFECTED_PATHS: usize = 256;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FrontierSignature {
-    available: bool,
-    event_count: Option<u64>,
-    frontier_sha256: Option<String>,
-    size_bytes: Option<u64>,
-    state_revision_tag: Option<String>,
-}
-
-impl FrontierSignature {
-    fn from_state(state: &FrontierRepoStateV2) -> Self {
-        Self {
-            available: state.available,
-            event_count: state.event_count,
-            frontier_sha256: state.frontier_sha256.clone(),
-            size_bytes: state.size_bytes,
-            state_revision_tag: state.state_revision_tag.clone(),
-        }
-    }
-}
+const DEFERRED_SCAN_RETRY: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 enum WatcherSignal {
@@ -242,8 +223,7 @@ fn run_watcher_loop(
     let mut watched_repos: HashMap<String, WatchedDirEntry> =
         HashMap::with_capacity(repositories.len());
     let mut watched_catalog_parent: Option<WatchedDirEntry> = None;
-    let mut last_seen: HashMap<String, FrontierSignature> =
-        HashMap::with_capacity(repositories.len());
+    let mut last_seen: HashMap<String, FrontierSample> = HashMap::with_capacity(repositories.len());
 
     // Seed initial watches (symlink-checked!) and baseline frontier signatures so startup
     // doesn't emit spurious change notifications before any mutation occurs.
@@ -263,8 +243,9 @@ fn run_watcher_loop(
         if shutdown.load(Ordering::Acquire) {
             return;
         }
-        let state = scan_single_repo_frontier(&repo.id, &repo.state_dir);
-        last_seen.insert(repo.id.clone(), FrontierSignature::from_state(&state));
+        if let Some(sample) = scan_single_repo_frontier(&repo.id, &repo.state_dir, None) {
+            last_seen.insert(repo.id.clone(), sample);
+        }
     }
     // A client can connect before this baseline exists. Without this, a write landing in between
     // becomes the baseline and that client never hears about it. Subscribers drop repeats.
@@ -273,6 +254,8 @@ fn run_watcher_loop(
         reason: "watcher_started".to_owned(),
     });
 
+    let mut deferred = HashSet::new();
+    let mut next_retry = None;
     let mut next_periodic = Instant::now()
         .checked_add(rescan_interval)
         .unwrap_or_else(Instant::now);
@@ -295,8 +278,18 @@ fn run_watcher_loop(
             );
         }
         let now = Instant::now();
-        let wait_dur = next_periodic.saturating_duration_since(now);
-        match signal_rx.recv_timeout(wait_dur) {
+        if !deferred.is_empty() && next_retry.is_none() {
+            next_retry = Some(now + DEFERRED_SCAN_RETRY);
+        }
+        let deadline = next_periodic.min(next_retry.unwrap_or(next_periodic));
+        let wait_dur = deadline.saturating_duration_since(now);
+        // A continuous burst of unrelated notifications must not starve polling.
+        let signal = if wait_dur.is_zero() {
+            Err(std_mpsc::RecvTimeoutError::Timeout)
+        } else {
+            signal_rx.recv_timeout(wait_dur)
+        };
+        match signal {
             Ok(WatcherSignal::Shutdown) | Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(WatcherSignal::ReloadWorkspaces) => {
                 reload_pending.store(false, Ordering::Release);
@@ -393,6 +386,7 @@ fn run_watcher_loop(
                     &repositories,
                     &watched_repos,
                     &mut last_seen,
+                    &mut deferred,
                     &frontier_tx,
                     if rescan_all {
                         None
@@ -406,6 +400,21 @@ fn run_watcher_loop(
             Err(std_mpsc::RecvTimeoutError::Timeout) => {
                 if shutdown.load(Ordering::Acquire) {
                     break;
+                }
+                next_retry = None;
+                let retry = std::mem::take(&mut deferred);
+                if Instant::now() < next_periodic {
+                    scan_and_broadcast_changes(
+                        repositories.iter().filter(|r| retry.contains(&r.id)),
+                        &watched_repos,
+                        &mut last_seen,
+                        &mut deferred,
+                        &frontier_tx,
+                        None,
+                        "retry",
+                        &shutdown,
+                    );
+                    continue;
                 }
                 let _ = reload_pending.swap(false, Ordering::AcqRel);
                 reconcile_workspaces(
@@ -431,6 +440,7 @@ fn run_watcher_loop(
                     &repositories,
                     &watched_repos,
                     &mut last_seen,
+                    &mut deferred,
                     &frontier_tx,
                     None,
                     "periodic_rescan",
@@ -451,7 +461,7 @@ fn reconcile_workspaces(
     repositories: &mut Vec<EnrolledRepository>,
     watched_repos: &mut HashMap<String, WatchedDirEntry>,
     watched_catalog_parent: &mut Option<WatchedDirEntry>,
-    last_seen: &mut HashMap<String, FrontierSignature>,
+    last_seen: &mut HashMap<String, FrontierSample>,
     frontier_tx: &broadcast::Sender<FrontierNotification>,
     host_logs: &HostLogRing,
     shutdown: &AtomicBool,
@@ -497,9 +507,10 @@ fn reconcile_workspaces(
         if shutdown.load(Ordering::Acquire) {
             return;
         }
-        if !last_seen.contains_key(&repo.id) {
-            let state = scan_single_repo_frontier(&repo.id, &repo.state_dir);
-            last_seen.insert(repo.id.clone(), FrontierSignature::from_state(&state));
+        if !last_seen.contains_key(&repo.id)
+            && let Some(sample) = scan_single_repo_frontier(&repo.id, &repo.state_dir, None)
+        {
+            last_seen.insert(repo.id.clone(), sample);
         }
     }
     // Always notify subscribers (which deduplicate by FrontierSignature) so no mutation
@@ -687,10 +698,11 @@ fn refresh_watches(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_and_broadcast_changes(
-    repositories: &[EnrolledRepository],
+fn scan_and_broadcast_changes<'a>(
+    repositories: impl IntoIterator<Item = &'a EnrolledRepository>,
     watched_repos: &HashMap<String, WatchedDirEntry>,
-    last_seen: &mut HashMap<String, FrontierSignature>,
+    last_seen: &mut HashMap<String, FrontierSample>,
+    deferred: &mut HashSet<String>,
     frontier_tx: &broadcast::Sender<FrontierNotification>,
     affected_paths: Option<&[PathBuf]>,
     reason: &str,
@@ -711,27 +723,21 @@ fn scan_and_broadcast_changes(
                 continue;
             }
         }
-        let state = scan_single_repo_frontier(&repo.id, &repo.state_dir);
-        let sig = FrontierSignature::from_state(&state);
-        let changed = match last_seen.get(&repo.id) {
-            Some(prev) => prev != &sig,
-            None => true,
+        let previous = last_seen.get(&repo.id);
+        let Some(sample) = scan_single_repo_frontier(&repo.id, &repo.state_dir, previous) else {
+            deferred.insert(repo.id.clone());
+            continue;
         };
+        deferred.remove(&repo.id);
+        let changed = previous.is_none_or(|last| last.state != sample.state);
+        last_seen.insert(repo.id.clone(), sample);
         if changed {
-            last_seen.insert(repo.id.clone(), sig);
             let _ = frontier_tx.send(FrontierNotification {
                 repository_id: Some(repo.id.clone()),
                 reason: reason.to_owned(),
             });
         }
     }
-}
-
-fn frontier_states_signature(states: &[FrontierRepoStateV2]) -> Vec<(String, FrontierSignature)> {
-    states
-        .iter()
-        .map(|s| (s.repository_id.clone(), FrontierSignature::from_state(s)))
-        .collect()
 }
 
 fn score_job_state_wire(state: ScoreJobStateV2) -> &'static str {
@@ -763,9 +769,14 @@ pub async fn build_sse_response(
     let rx = frontier_tx.subscribe();
     let initial_score_seq = score_jobs.current_seq();
     let initial_repos = workspaces.enrolled_repositories();
-    let initial = scan_frontier(initial_repos, filter_repo_id.clone()).await;
-    let initial_sig = frontier_states_signature(&initial.repositories);
-    let initial_json = serde_json::to_string(&initial)
+    let initial = scan_for_stream(initial_repos, filter_repo_id.clone(), &[], None).await?;
+    if !initial.deferred.is_empty() {
+        return Err(ApiError::busy(
+            "frontier_busy",
+            "Repository is changing. Retry shortly.",
+        ));
+    }
+    let initial_json = serde_json::to_string(&initial.event())
         .map_err(|e| ApiError::bad_gateway("sse_serialize_failed", e.to_string(), &[]))?;
     let initial_id: String = sha256_hex(initial_json.as_bytes())
         .chars()
@@ -776,7 +787,7 @@ pub async fn build_sse_response(
         permit,
         initial_id,
         initial_json,
-        initial_sig,
+        initial.samples,
         initial_score_seq,
         rx,
         shutdown_rx,
@@ -798,7 +809,7 @@ fn make_sse_stream(
     permit: OwnedSemaphorePermit,
     initial_id: String,
     initial_json: String,
-    initial_sig: Vec<(String, FrontierSignature)>,
+    initial_samples: Vec<FrontierSample>,
     initial_score_seq: u64,
     rx: broadcast::Receiver<FrontierNotification>,
     shutdown_rx: watch::Receiver<bool>,
@@ -813,7 +824,9 @@ fn make_sse_stream(
         workspaces: Arc<WorkspaceRegistry>,
         score_jobs: Arc<ScoreJobRegistry>,
         filter_repo_id: Option<String>,
-        last_sent: Vec<(String, FrontierSignature)>,
+        last_sent: Vec<FrontierSample>,
+        deferred: HashSet<String>,
+        retry_at: Option<tokio::time::Instant>,
         last_score_seq: u64,
         pending_events: VecDeque<SseEvent>,
     }
@@ -856,55 +869,58 @@ fn make_sse_stream(
                         Ok(()) => continue,
                     }
                 }
-                msg = state.rx.recv() => msg,
+                // Keep the original deadline across unrelated and score-job signals.
+                _ = tokio::time::sleep_until(state.retry_at.unwrap_or_else(tokio::time::Instant::now)),
+                    if state.retry_at.is_some() => None,
+                msg = state.rx.recv() => Some(msg),
             };
-            match recv_res {
-                Ok(notif) => {
-                    let matches = state.filter_repo_id.is_none()
-                        || notif.repository_id.is_none()
-                        || notif.repository_id == state.filter_repo_id;
-                    if !matches {
+            let retry_only = recv_res.is_none() && !state.deferred.is_empty();
+            let rescan = match recv_res {
+                Some(Ok(notif)) => {
+                    if state.filter_repo_id.is_some()
+                        && notif.repository_id.is_some()
+                        && notif.repository_id != state.filter_repo_id
+                    {
                         continue;
                     }
-                    enqueue_score_job_updates(&mut state);
-                    if notif.reason != "score_job" {
-                        let repos = state.workspaces.enrolled_repositories();
-                        let ev = scan_frontier(repos, state.filter_repo_id.clone()).await;
-                        let sig = frontier_states_signature(&ev.repositories);
-                        if sig != state.last_sent {
-                            state.last_sent = sig;
-                            if let Ok(json) = serde_json::to_string(&ev) {
-                                let id: String =
-                                    sha256_hex(json.as_bytes()).chars().take(16).collect();
-                                state.pending_events.push_back(
-                                    SseEvent::default().event("frontier").id(id).data(json),
-                                );
-                            }
-                        }
-                    }
-                    if let Some(ev) = state.pending_events.pop_front() {
-                        return Some((ev, state));
-                    }
+                    notif.reason != "score_job"
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    enqueue_score_job_updates(&mut state);
-                    let repos = state.workspaces.enrolled_repositories();
-                    let ev = scan_frontier(repos, state.filter_repo_id.clone()).await;
-                    let sig = frontier_states_signature(&ev.repositories);
-                    if sig != state.last_sent {
-                        state.last_sent = sig;
-                        if let Ok(json) = serde_json::to_string(&ev) {
-                            let id: String = sha256_hex(json.as_bytes()).chars().take(16).collect();
-                            state
-                                .pending_events
-                                .push_back(SseEvent::default().event("frontier").id(id).data(json));
-                        }
+                Some(Err(broadcast::error::RecvError::Lagged(_))) | None => true,
+                Some(Err(broadcast::error::RecvError::Closed)) => return None,
+            };
+            enqueue_score_job_updates(&mut state);
+            if rescan {
+                let repos = state.workspaces.enrolled_repositories();
+                let scan = scan_for_stream(
+                    repos,
+                    state.filter_repo_id.clone(),
+                    &state.last_sent,
+                    retry_only.then(|| state.deferred.clone()),
+                )
+                .await;
+                if let Ok(scan) = scan {
+                    state.retry_at = (!scan.deferred.is_empty())
+                        .then(|| tokio::time::Instant::now() + DEFERRED_SCAN_RETRY);
+                    let changed = !scan
+                        .samples
+                        .iter()
+                        .map(|s| &s.state)
+                        .eq(state.last_sent.iter().map(|s| &s.state));
+                    if changed && let Ok(json) = serde_json::to_string(&scan.event()) {
+                        let id: String = sha256_hex(json.as_bytes()).chars().take(16).collect();
+                        state
+                            .pending_events
+                            .push_back(SseEvent::default().event("frontier").id(id).data(json));
                     }
-                    if let Some(ev) = state.pending_events.pop_front() {
-                        return Some((ev, state));
-                    }
+                    state.deferred = scan.deferred;
+                    state.last_sent = scan.samples;
+                } else {
+                    state.deferred.clear();
+                    state.retry_at = Some(tokio::time::Instant::now() + DEFERRED_SCAN_RETRY);
                 }
-                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+            if let Some(ev) = state.pending_events.pop_front() {
+                return Some((ev, state));
             }
         }
     }
@@ -913,7 +929,7 @@ fn make_sse_stream(
         Initial {
             id: String,
             json: String,
-            state: Option<InnerState>,
+            state: Option<Box<InnerState>>,
         },
         Waiting(NextFut),
         Done,
@@ -935,7 +951,7 @@ fn make_sse_stream(
                         .id(std::mem::take(id))
                         .data(std::mem::take(json));
                     if let Some(st) = state.take() {
-                        this.phase = Phase::Waiting(Box::pin(wait_next_frontier(st)));
+                        this.phase = Phase::Waiting(Box::pin(wait_next_frontier(*st)));
                     } else {
                         this.phase = Phase::Done;
                     }
@@ -961,17 +977,19 @@ fn make_sse_stream(
         phase: Phase::Initial {
             id: initial_id,
             json: initial_json,
-            state: Some(InnerState {
+            state: Some(Box::new(InnerState {
                 _permit: permit,
                 rx,
                 shutdown_rx,
                 workspaces,
                 score_jobs,
                 filter_repo_id,
-                last_sent: initial_sig,
+                last_sent: initial_samples,
+                deferred: HashSet::new(),
+                retry_at: None,
                 last_score_seq: initial_score_seq,
                 pending_events: VecDeque::new(),
-            }),
+            })),
         },
     })
 }

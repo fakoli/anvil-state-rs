@@ -3,10 +3,11 @@
 //!
 //! Every read projection runs inside a single consistent `BEGIN` transaction on the bounded
 //! read-only `rusqlite` pool without acquiring `state.lock`, creating temporary databases,
-//! or spawning CLI subprocesses.
+//! or spawning CLI subprocesses. SSE uses separate nonblocking sidecar probes
+//! and bounded, read-only database images when comparing WAL checkpoints.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{OpenOptions, TryLockError};
+use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -53,8 +54,6 @@ use crate::settings::ensure_no_symlink_under;
 const BUNDLES_PAGE_LIMIT: usize = 50;
 const FRONTIER_FULL_HASH_MAX_BYTES: u64 = 33_554_432;
 const FRONTIER_TAIL_HASH_BYTES: usize = 65_536;
-/// Longest a frontier scan waits for an in-progress write before reporting what it sees.
-const WRITER_WAIT_MAX: Duration = Duration::from_secs(1);
 const MAX_GIT_DIFF_PATCH_BYTES: usize = 65_536;
 const GIT_DIFF_REDACT_LOOKAHEAD_BYTES: usize = 4_096;
 const MAX_GIT_DIFF_NUMSTAT_BYTES: usize = 262_144;
@@ -5383,36 +5382,84 @@ pub async fn build_bundles(
     .await
 }
 
-/// Scan `events.jsonl` across target enrolled repositories for `/api/v2/events`.
-///
-/// Repositories are scanned in turn, and each may wait up to one second for a writer.
+/// Scan enrolled repositories once, omitting samples that raced a writer.
+/// Live streams additionally retain the last good state and retry deferred scans.
 pub async fn scan_frontier(
     repositories: Vec<EnrolledRepository>,
     filter_repo_id: Option<String>,
 ) -> FrontierEventV2 {
+    scan_for_stream(repositories, filter_repo_id, &[], None)
+        .await
+        .unwrap_or_default()
+        .event()
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FrontierSample {
+    pub state: FrontierRepoStateV2,
+    revision: FrontierRevision,
+    database_digest: Option<[u8; 32]>,
+}
+
+#[derive(Default)]
+pub(crate) struct FrontierScan {
+    pub samples: Vec<FrontierSample>,
+    pub deferred: HashSet<String>,
+}
+
+impl FrontierScan {
+    pub fn event(&self) -> FrontierEventV2 {
+        FrontierEventV2 {
+            api_version: API_V2_VERSION.to_owned(),
+            observed_at: Timestamp::now().to_rfc3339_z(),
+            repositories: self.samples.iter().map(|s| s.state.clone()).collect(),
+        }
+    }
+}
+
+pub(crate) async fn scan_for_stream(
+    repositories: Vec<EnrolledRepository>,
+    filter_repo_id: Option<String>,
+    previous: &[FrontierSample],
+    retry_only: Option<HashSet<String>>,
+) -> Result<FrontierScan, ApiError> {
+    let mut previous: HashMap<_, _> = previous
+        .iter()
+        .map(|sample| (sample.state.repository_id.clone(), sample.clone()))
+        .collect();
     tokio::task::spawn_blocking(move || {
-        let mut states = Vec::new();
+        let mut scan = FrontierScan::default();
         for repo in repositories {
             if filter_repo_id.as_deref().is_some_and(|id| id != repo.id) {
                 continue;
             }
-            states.push(scan_single_repo_frontier(&repo.id, &repo.state_dir));
+            let last = previous.remove(&repo.id);
+            if retry_only
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&repo.id))
+                && let Some(last) = last
+            {
+                scan.samples.push(last);
+                continue;
+            }
+            if let Some(sample) =
+                scan_single_repo_frontier(&repo.id, &repo.state_dir, last.as_ref())
+            {
+                scan.samples.push(sample);
+            } else {
+                scan.deferred.insert(repo.id);
+                scan.samples.extend(last);
+            }
         }
-        FrontierEventV2 {
-            api_version: API_V2_VERSION.to_owned(),
-            observed_at: Timestamp::now().to_rfc3339_z(),
-            repositories: states,
-        }
+        scan
     })
     .await
-    .unwrap_or_else(|_| FrontierEventV2 {
-        api_version: API_V2_VERSION.to_owned(),
-        observed_at: Timestamp::now().to_rfc3339_z(),
-        repositories: Vec::new(),
-    })
+    .map_err(|_| ApiError::busy("frontier_busy", "Unable to scan repository. Retry shortly."))
 }
 
-fn optional_regular_stat_sig(path: &Path) -> Option<(u64, u64, u64, u32)> {
+type FileStamp = (u64, u64, u64, u32);
+
+fn optional_regular_stat_sig(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
@@ -5431,77 +5478,238 @@ fn optional_regular_stat_sig(path: &Path) -> Option<(u64, u64, u64, u32)> {
 
 /// Normalize missing or 0-byte `state.db-wal` files to `None` so transient WAL files
 /// created by read-only SQLite opens never trigger spurious SSE invalidations.
-fn normalized_wal_stat_sig(path: &Path) -> Option<(u64, u64, u64, u32)> {
+fn normalized_wal_stat_sig(path: &Path) -> Option<FileStamp> {
     let sig = optional_regular_stat_sig(path)?;
     if sig.1 == 0 { None } else { Some(sig) }
 }
 
-pub(crate) fn compute_state_revision_tag(state_dir: &Path) -> Option<String> {
-    let events_sig = optional_regular_stat_sig(&state_dir.join(EVENTS_LOG_FILENAME));
-    let db_sig = optional_regular_stat_sig(&state_dir.join(STATE_DB_FILENAME));
-    if events_sig.is_none() && db_sig.is_none() {
-        return None;
-    }
-    let wal_sig = normalized_wal_stat_sig(&state_dir.join("state.db-wal"));
-    let mut hasher = Sha256::new();
-    hasher.update(b"anvil.v2.state_rev\0");
-    for part in [events_sig, db_sig, wal_sig] {
-        match part {
-            Some((ino, len, secs, nanos)) => {
-                hasher.update([1u8]);
-                hasher.update(ino.to_be_bytes());
-                hasher.update(len.to_be_bytes());
-                hasher.update(secs.to_be_bytes());
-                hasher.update(nanos.to_be_bytes());
-            }
-            None => {
-                hasher.update([0u8]);
-            }
-        }
-    }
-    let hex_digest = hex::encode(hasher.finalize());
-    Some(hex_digest.chars().take(16).collect())
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FrontierRevision {
+    events: Option<FileStamp>,
+    db: Option<FileStamp>,
+    wal: Option<FileStamp>,
 }
 
-/// Wait until no writer holds `state.lock`, or until [`WRITER_WAIT_MAX`].
-///
-/// A write syncs `events.jsonl`, commits SQLite, and checkpoints the WAL under one lock. Scanning
-/// in between reports the new event before the database has it, then reports it again afterwards.
-// Note: the probe holds a shared lock for microseconds, so it can collide with the importer's
-// `try_lock`. Switch to a check that takes no lock if that ever shows up.
-fn wait_for_writer(state_dir: &Path) {
-    if ensure_no_symlink_under(state_dir, Path::new(STATE_LOCK_FILENAME)).is_err() {
-        return;
+impl FrontierRevision {
+    fn read(state_dir: &Path) -> Self {
+        Self {
+            events: optional_regular_stat_sig(&state_dir.join(EVENTS_LOG_FILENAME)),
+            db: optional_regular_stat_sig(&state_dir.join(STATE_DB_FILENAME)),
+            wal: normalized_wal_stat_sig(&state_dir.join("state.db-wal")),
+        }
     }
+
+    fn tag(self, previous: Option<&FrontierSample>, digest: Option<[u8; 32]>) -> Option<String> {
+        // A checkpoint may coincide with another database-only commit. Suppress
+        // invalidation only when the observed database image is actually equal.
+        if let Some(last) = previous
+            && last.state.available
+            && self.events == last.revision.events
+            && (self == last.revision
+                || (last.revision.wal.is_some()
+                    && digest.is_some()
+                    && digest == last.database_digest))
+        {
+            return last.state.state_revision_tag.clone();
+        }
+        if self.events.is_none() && self.db.is_none() {
+            return None;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"anvil.v2.state_rev\0");
+        for part in [self.events, self.db, self.wal] {
+            match part {
+                Some((ino, len, secs, nanos)) => {
+                    hasher.update([1u8]);
+                    hasher.update(ino.to_be_bytes());
+                    hasher.update(len.to_be_bytes());
+                    hasher.update(secs.to_be_bytes());
+                    hasher.update(nanos.to_be_bytes());
+                }
+                None => {
+                    hasher.update([0u8]);
+                }
+            }
+        }
+        let hex_digest = hex::encode(hasher.finalize());
+        Some(hex_digest.chars().take(16).collect())
+    }
+}
+
+/// Only a live WAL and the transition out of it need a logical comparison.
+/// Keep SQLite in charge of file handles (closing a raw database descriptor
+/// could release the process's POSIX locks). Fall back to invalidation if an
+/// image is unavailable or exceeds the existing full-scan byte budget.
+fn checkpoint_digest(state_dir: &Path, revision: FrontierRevision) -> Option<[u8; 32]> {
+    use rusqlite::OpenFlags;
+
+    if revision.db?.1 > FRONTIER_FULL_HASH_MAX_BYTES {
+        return None;
+    }
+    for file in [
+        STATE_DB_FILENAME,
+        "state.db-wal",
+        "state.db-shm",
+        "state.db-journal",
+    ] {
+        ensure_no_symlink_under(state_dir, Path::new(file)).ok()?;
+    }
+    // Never initialize sidecars during observation. A checkpointed main file
+    // can be read without any sidecars. A live WAL needs an existing index.
+    let mode = if revision.wal.is_some() {
+        optional_regular_stat_sig(&state_dir.join("state.db-shm"))?;
+        "readonly_shm=1"
+    } else {
+        "immutable=1"
+    };
+    let path = state_dir.join(STATE_DB_FILENAME);
+    let path = path
+        .to_str()?
+        .replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23");
+    let mut db = Connection::open_with_flags(
+        format!("file:{path}?mode=ro&{mode}"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    db.busy_timeout(Duration::ZERO).ok()?;
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN")
+        .ok()?;
+    let pages: u32 = db
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .ok()?;
+    let size: u32 = db
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .ok()?;
+    if pages == 0 || u64::from(pages) * u64::from(size) > FRONTIER_FULL_HASH_MAX_BYTES {
+        return None;
+    }
+    let rusqlite::serialize::Data::Owned(bytes) = db.serialize(rusqlite::MAIN_DB).ok()? else {
+        return None;
+    };
+    // Release the read transaction before hashing to avoid pinning the WAL.
+    drop(db);
+    Some(Sha256::digest(&*bytes).into())
+}
+
+/// A writer syncs the log before committing SQLite. Bracket the bounded hash
+/// with two *nonblocking* sidecar probes. A writer active at either end defers
+/// this sample; one that finished in between changes the revision. Never hold
+/// the lock during a large read or wait behind a writer on another repository.
+fn committed_revision(state_dir: &Path) -> std::io::Result<FrontierRevision> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let Ok(lock) = opts.open(state_dir.join(STATE_LOCK_FILENAME)) else {
-        return;
-    };
-    let started = Instant::now();
-    while matches!(lock.try_lock_shared(), Err(TryLockError::WouldBlock))
-        && started.elapsed() < WRITER_WAIT_MAX
-    {
-        std::thread::sleep(Duration::from_millis(5));
+    let lock = opts.open(state_dir.join(STATE_LOCK_FILENAME))?;
+    if !lock.metadata()?.is_file() {
+        return Err(std::io::Error::other("invalid sidecar"));
     }
+    lock.try_lock_shared()?;
+    Ok(FrontierRevision::read(state_dir))
 }
 
-pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> FrontierRepoStateV2 {
-    let unavailable = |size_bytes: Option<u64>| FrontierRepoStateV2 {
+pub(crate) fn scan_single_repo_frontier(
+    repo_id: &str,
+    state_dir: &Path,
+    previous: Option<&FrontierSample>,
+) -> Option<FrontierSample> {
+    scan_with_probe(
+        repo_id,
+        state_dir,
+        previous,
+        #[cfg(test)]
+        |_| {},
+    )
+}
+
+#[cfg(test)]
+#[derive(PartialEq)]
+enum ScanBoundary {
+    BeforeProbe,
+    BeforeRead,
+    AfterCount,
+}
+
+fn scan_with_probe(
+    repo_id: &str,
+    state_dir: &Path,
+    previous: Option<&FrontierSample>,
+    #[cfg(test)] mut probe: impl FnMut(ScanBoundary),
+) -> Option<FrontierSample> {
+    let unavailable = || {
+        Some(FrontierSample {
+            state: unavailable_frontier(repo_id, None),
+            revision: FrontierRevision::default(),
+            database_digest: None,
+        })
+    };
+    for name in [EVENTS_LOG_FILENAME, STATE_LOCK_FILENAME] {
+        if ensure_no_symlink_under(state_dir, Path::new(name)).is_err() {
+            return unavailable();
+        }
+    }
+    #[cfg(test)]
+    probe(ScanBoundary::BeforeProbe);
+    let before = match committed_revision(state_dir) {
+        Ok(revision) => revision,
+        Err(err) if err.kind() == ErrorKind::WouldBlock => return None,
+        Err(_) => return unavailable(),
+    };
+    #[cfg(test)]
+    probe(ScanBoundary::BeforeRead);
+    let mut state = read_frontier_log(repo_id, state_dir);
+    #[cfg(test)]
+    probe(ScanBoundary::AfterCount);
+    let database_digest = if let Some(last) = previous
+        && last.revision.db == before.db
+        && last.revision.wal == before.wal
+    {
+        last.database_digest
+    } else if before.wal.is_some() || previous.is_some_and(|last| last.revision.wal.is_some()) {
+        // Bound aggregate memory, even with many simultaneous subscribers.
+        // Saturation follows the same retry path as a busy writer.
+        static IMAGE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let _permit = IMAGE_SLOTS.try_acquire().ok()?;
+        checkpoint_digest(state_dir, before)
+    } else {
+        None
+    };
+    let after = match committed_revision(state_dir) {
+        Ok(revision) => revision,
+        Err(err) if err.kind() == ErrorKind::WouldBlock => return None,
+        Err(_) => return unavailable(),
+    };
+    if before != after {
+        return None;
+    }
+    if state.available {
+        state.state_revision_tag = after.tag(previous, database_digest);
+    }
+    Some(FrontierSample {
+        state,
+        revision: after,
+        database_digest,
+    })
+}
+
+fn unavailable_frontier(repo_id: &str, size_bytes: Option<u64>) -> FrontierRepoStateV2 {
+    FrontierRepoStateV2 {
         repository_id: repo_id.to_owned(),
         available: false,
         event_count: None,
         frontier_sha256: None,
         size_bytes,
         state_revision_tag: None,
-    };
-
-    if ensure_no_symlink_under(state_dir, Path::new(EVENTS_LOG_FILENAME)).is_err() {
-        return unavailable(None);
     }
-    wait_for_writer(state_dir);
+}
+
+fn read_frontier_log(repo_id: &str, state_dir: &Path) -> FrontierRepoStateV2 {
+    let unavailable = |size| unavailable_frontier(repo_id, size);
     let events_path = state_dir.join(EVENTS_LOG_FILENAME);
 
     let mut opts = OpenOptions::new();
@@ -5544,7 +5752,7 @@ pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> Fron
             event_count: None,
             frontier_sha256: Some(hex::encode(hasher.finalize())),
             size_bytes: Some(size),
-            state_revision_tag: compute_state_revision_tag(state_dir),
+            state_revision_tag: None,
         };
     }
 
@@ -5582,7 +5790,7 @@ pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> Fron
         event_count: Some(lines),
         frontier_sha256: Some(hex::encode(hasher.finalize())),
         size_bytes: Some(total_read),
-        state_revision_tag: compute_state_revision_tag(state_dir),
+        state_revision_tag: None,
     }
 }
 
@@ -6259,4 +6467,150 @@ pub async fn build_host_diagnostics(
         logs: Vec::new(),
         logs_truncated: false,
     })
+}
+
+#[cfg(test)]
+mod frontier_tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::io::Write;
+
+    // The writer acquires the exclusive sidecar at exactly the scan boundary
+    // under test and holds it through the assertion. No scheduler timing needed.
+    fn race(at: ScanBoundary, unrelated: bool) -> std::io::Result<()> {
+        let watched = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let dir = watched.path();
+        let events = b"{}\n".repeat(5);
+        for path in [dir, other.path()] {
+            File::create(path.join(STATE_LOCK_FILENAME))?;
+            fs::write(path.join(EVENTS_LOG_FILENAME), &events)?;
+        }
+        let baseline = scan_single_repo_frontier("watched", dir, None)
+            .map(|s| s.state)
+            .ok_or_else(|| std::io::Error::other("missing baseline"))?;
+        assert_eq!(baseline.event_count, Some(5));
+        assert_eq!(baseline.size_bytes, Some(events.len() as u64));
+        assert_eq!(baseline.frontier_sha256, Some(sha256_hex(&events)));
+        assert!(baseline.state_revision_tag.is_some());
+
+        let target = if unrelated { other.path() } else { dir };
+        let writer = File::open(target.join(STATE_LOCK_FILENAME))?;
+        let mut inserted = false;
+        let result = scan_with_probe("watched", dir, None, |boundary| {
+            if boundary == at {
+                assert!(writer.try_lock().is_ok());
+                assert!(
+                    OpenOptions::new()
+                        .append(true)
+                        .open(target.join(EVENTS_LOG_FILENAME))
+                        .and_then(|mut log| log.write_all(b"{}\n"))
+                        .is_ok()
+                );
+                inserted = true;
+            }
+        })
+        .map(|s| s.state);
+        assert!(inserted);
+        if unrelated {
+            assert_eq!(result, Some(baseline));
+        } else {
+            assert_eq!(
+                result, None,
+                "sampled while the writer was uncommitted, baseline {baseline:?}"
+            );
+        }
+        writer.unlock()?;
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_tail_rejects_a_write_that_finishes_between_probes() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let writer = File::create(dir.join(STATE_LOCK_FILENAME))?;
+        let log = File::create(dir.join(EVENTS_LOG_FILENAME))?;
+        log.set_len(FRONTIER_FULL_HASH_MAX_BYTES + 1)?;
+        let result = scan_with_probe("tail", dir, None, |at| {
+            if at == ScanBoundary::AfterCount {
+                assert!(writer.try_lock().is_ok());
+                assert!(log.set_len(FRONTIER_FULL_HASH_MAX_BYTES + 2).is_ok());
+                assert!(writer.unlock().is_ok());
+            }
+        });
+        assert!(result.is_none());
+        let sample = scan_single_repo_frontier("tail", dir, None)
+            .ok_or_else(|| std::io::Error::other("missing committed tail"))?;
+        let size = log.metadata()?.len();
+        let mut expected = format!("tail:{size}:").into_bytes();
+        expected.extend([0; FRONTIER_TAIL_HASH_BYTES]);
+        assert!(sample.state.available);
+        assert_eq!(sample.state.event_count, None);
+        assert_eq!(sample.state.size_bytes, Some(size));
+        assert_eq!(sample.state.frontier_sha256, Some(sha256_hex(&expected)));
+        assert!(sample.state.state_revision_tag.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_unsafe_sidecar_is_unavailable_and_never_created() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let lock = dir.join(STATE_LOCK_FILENAME);
+        fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+        let missing = scan_single_repo_frontier("missing", dir, None);
+        assert!(missing.is_some_and(|sample| !sample.state.available));
+        assert!(!lock.exists());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join(EVENTS_LOG_FILENAME), lock)?;
+            let symlink = scan_single_repo_frontier("unsafe", dir, None);
+            assert!(symlink.is_some_and(|sample| !sample.state.available));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn last_writer_close_does_not_recreate_sqlite_sidecars()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("db%23#");
+        fs::create_dir(&dir)?;
+        File::create(dir.join(STATE_LOCK_FILENAME))?;
+        fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+        let db = Connection::open(dir.join(STATE_DB_FILENAME))?;
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE demo(value INTEGER);")?;
+        let before = scan_single_repo_frontier("db", &dir, None).ok_or("no sample")?;
+        assert!(before.database_digest.is_some());
+        drop(db);
+        for name in ["state.db-wal", "state.db-shm"] {
+            assert!(!dir.join(name).exists());
+        }
+        let after = scan_single_repo_frontier("db", &dir, Some(&before)).ok_or("no sample")?;
+        assert_eq!(after.state, before.state);
+        for name in ["state.db-wal", "state.db-shm"] {
+            assert!(!dir.join(name).exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn writer_before_read() -> std::io::Result<()> {
+        race(ScanBoundary::BeforeRead, false)
+    }
+
+    #[test]
+    fn writer_after_count() -> std::io::Result<()> {
+        race(ScanBoundary::AfterCount, false)
+    }
+
+    #[test]
+    fn writer_outlasts_deadline() -> std::io::Result<()> {
+        race(ScanBoundary::BeforeProbe, false)
+    }
+
+    #[test]
+    fn unrelated_writer() -> std::io::Result<()> {
+        race(ScanBoundary::BeforeRead, true)
+    }
 }

@@ -749,6 +749,199 @@ async fn server_tdd_sse_reports_a_slow_write_once_after_it_finishes() {
 }
 
 #[tokio::test]
+async fn server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling() {
+    let busy = SeededRepo::new("busy", "busy-project");
+    let other = SeededRepo::new("other", "other-project");
+    let settings = TempDir::new().expect("settings");
+    let mut cfg = ServerConfig::loopback(settings.path().join("settings.yaml"));
+    cfg.repositories = vec![busy.enrolled.clone(), other.enrolled.clone()];
+    cfg.enable_fs_watcher = false;
+    cfg.frontier_rescan_interval = Duration::from_millis(50);
+    let bound = AnvilServer::new(cfg)
+        .expect("server")
+        .bind_loopback()
+        .await
+        .expect("bind");
+    let addr = bound.local_addr();
+    let router = bound.router();
+    let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        bound
+            .serve_with_graceful_shutdown(async move {
+                let _ = stop.await;
+            })
+            .await
+    });
+    let mut sse = connect_sse(addr, "/api/v2/events").await;
+    let timeout = Duration::from_secs(3);
+    let (_, hello) = read_next_sse_event(&mut sse, timeout).await;
+    let sample = |event: &FrontierEventV2, repo: &SeededRepo| {
+        event
+            .repositories
+            .iter()
+            .find(|s| s.repository_id == repo.enrolled.id)
+            .expect("repository in frontier")
+            .clone()
+    };
+    let check = |event: &FrontierEventV2, repo: &SeededRepo, count: u64| {
+        let state = sample(event, repo);
+        let bytes = std::fs::read(repo.state_dir.join(EVENTS_LOG_FILENAME)).expect("events");
+        assert!(state.available);
+        assert_eq!(state.event_count, Some(count));
+        assert_eq!(state.frontier_sha256, Some(sha256_hex(&bytes)));
+        assert_eq!(state.size_bytes, Some(bytes.len() as u64));
+        assert!(state.state_revision_tag.is_some());
+    };
+    check(&hello, &busy, 5);
+    check(&hello, &other, 5);
+
+    let lock = std::fs::File::open(busy.state_dir.join("state.lock")).expect("lock");
+    lock.lock().expect("lock busy repo");
+    let events = busy.state_dir.join(EVENTS_LOG_FILENAME);
+    let log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&events)
+        .expect("log");
+    let metadata = log.metadata().expect("log metadata");
+    std::io::Write::write_all(&mut &log, b"{}\n").expect("unfinished write");
+
+    // Keep the lock until the server responds. A timeout must not turn
+    // into either a partial hello or a spurious "unavailable" baseline.
+    let response = tokio::time::timeout(
+        timeout,
+        router
+            .clone()
+            .oneshot(get_req_port("/api/v2/events", addr.port())),
+    )
+    .await
+    .expect("bounded first scan")
+    .expect("response");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key(header::RETRY_AFTER));
+    let review = |repo: &SeededRepo| {
+        Store::open(&repo.state_dir)
+            .expect("store")
+            .transition_task(
+                &TaskId::new("T001").expect("T001"),
+                TaskStatus::Reviewed,
+                None,
+                repo.actor.clone(),
+                Timestamp::now(),
+            )
+            .expect("commit transition");
+    };
+    review(&other);
+    let (event, changed) = read_next_sse_event(&mut sse, timeout).await;
+    assert_eq!(event, "frontier");
+    assert_eq!(sample(&changed, &busy), sample(&hello, &busy));
+    check(&changed, &other, 6);
+    assert_ne!(
+        sample(&changed, &other).state_revision_tag,
+        sample(&hello, &other).state_revision_tag
+    );
+
+    // Roll back the simulated partial write and make a real one with
+    // notifications disabled. The first result must already be readable.
+    log.set_len(metadata.len()).expect("restore");
+    log.set_modified(metadata.modified().expect("original mtime"))
+        .expect("restore mtime");
+    lock.unlock().expect("unlock");
+    review(&busy);
+    let (_, update) = read_next_sse_event(&mut sse, timeout).await;
+    check(&update, &busy, 6);
+    assert_ne!(
+        sample(&update, &busy).state_revision_tag,
+        sample(&hello, &busy).state_revision_tag
+    );
+    assert_eq!(sample(&update, &other), sample(&changed, &other));
+    let (status, body): (_, RepositorySnapshotResponseV2) = read_json(
+        router
+            .oneshot(get_req_port(
+                &format!("/api/v2/repositories/{}/snapshot", busy.enrolled.id),
+                addr.port(),
+            ))
+            .await
+            .expect("snapshot"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.snapshot["payload"]["tasks"][0]["status"], "reviewed");
+    assert_eq!(
+        sse_data_within(&mut sse, Duration::from_millis(250)).await,
+        None
+    );
+
+    lock.lock().expect("hold through shutdown");
+    shutdown.send(()).expect("stop");
+    tokio::time::timeout(timeout, server)
+        .await
+        .expect("bounded shutdown")
+        .expect("join")
+        .expect("serve");
+}
+
+#[tokio::test]
+async fn server_tdd_sse_wal_checkpoint_does_not_duplicate_or_hide_database_only_changes() {
+    let repo = SeededRepo::new("checkpoint", "checkpoint-project");
+    let settings = TempDir::new().expect("settings");
+    let mut cfg = ServerConfig::loopback(settings.path().join("settings.yaml"));
+    cfg.repositories = vec![repo.enrolled.clone()];
+    cfg.frontier_rescan_interval = Duration::from_millis(50);
+    let connection = rusqlite::Connection::open(repo.state_dir.join("state.db")).expect("database");
+    let bound = AnvilServer::new(cfg)
+        .expect("server")
+        .bind_loopback()
+        .await
+        .expect("bind");
+    let addr = bound.local_addr();
+    let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        bound
+            .serve_with_graceful_shutdown(async move {
+                let _ = stop.await;
+            })
+            .await
+    });
+    let mut sse = connect_sse(addr, "/api/v2/events").await;
+    let timeout = Duration::from_secs(3);
+    let (_, hello) = read_next_sse_event(&mut sse, timeout).await;
+    let mut previous = hello.repositories[0].clone();
+    let lock = std::fs::File::open(repo.state_dir.join("state.lock")).expect("state lock");
+    for (index, title) in ["alpha", "bravo", "gamma"].into_iter().enumerate() {
+        lock.lock().expect("simulate external writer");
+        connection
+            .execute("UPDATE tasks SET title = ?1", [title])
+            .expect("commit database only");
+        if index == 2 {
+            // No sample can interleave this same-size update and its checkpoint.
+            connection
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .expect("coalesced checkpoint");
+        }
+        lock.unlock().expect("release writer");
+        let (name, update) = read_next_sse_event(&mut sse, timeout).await;
+        assert_eq!(name, "frontier");
+        let current = &update.repositories[0];
+        assert_ne!(current.state_revision_tag, previous.state_revision_tag);
+        assert_eq!(current.event_count, previous.event_count);
+        assert_eq!(current.frontier_sha256, previous.frontier_sha256);
+        assert_eq!(current.size_bytes, previous.size_bytes);
+        previous = current.clone();
+        if index == 0 {
+            connection
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .expect("plain checkpoint");
+        }
+        assert_eq!(
+            sse_data_within(&mut sse, Duration::from_millis(250)).await,
+            None
+        );
+    }
+    shutdown.send(()).expect("stop");
+    server.await.expect("join").expect("serve");
+}
+
+#[tokio::test]
 async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_and_traversal_guards()
 {
     let assets = embedded_asset_paths();
