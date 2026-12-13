@@ -1470,6 +1470,66 @@ async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfa
 }
 
 #[tokio::test]
+async fn scoped_mcp_work_uses_the_exact_stored_task_before_qualified_aliases() {
+    let (_tmp, _home, repo, mut env) = make_repo_and_home();
+    env.insert("ANVIL_ACTOR".to_owned(), "builder-gate".to_owned());
+
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            planning_override: Some(true),
+            ..McpServerConfig::default()
+        },
+        env,
+    )
+    .await;
+
+    let init = client
+        .call_ok("init_project", json!({ "name": "Gate Demo" }))
+        .await;
+    let store = Store::open(init["state_dir"].as_str().unwrap()).unwrap();
+    let prd_file = repo.join("prd.md");
+    fs::write(&prd_file, SAMPLE_PRD_SIMPLE).expect("write simple prd");
+
+    client.call_ok("parse_prd", json!({})).await;
+    client.call_ok("review_prd", json!({})).await;
+    client
+        .call_ok(
+            "review_prd",
+            json!({ "approve": true, "actor": "human:lead" }),
+        )
+        .await;
+    for qualify in [false, true] {
+        client
+            .call_ok("plan_tasks", json!({ "qualify": qualify }))
+            .await;
+    }
+    client.call_ok("review_tasks", json!({"ready": true})).await;
+    let scoped = json!({"task_id": "T001", "prd": "PRD-default"});
+    let claimed = client.call_ok("claim_task", scoped.clone()).await;
+    assert_eq!(claimed["claim"]["task_id"], "T001");
+    let claim = &claimed["claim"]["claim_id"];
+    let task = client.call_ok("get_task", scoped).await;
+    assert_eq!(task["active_claim"]["claim_id"], *claim);
+    client
+        .call_ok(
+            "submit_progress",
+            json!({"task_id":"T001","prd":"PRD-default","claim":claim,
+        "phase":"build","summary":"checked identity","files":["src/main.rs"]}),
+        )
+        .await;
+    let submitted = client.call_ok("submit_completion_evidence",
+        json!({"task_id":"T001","prd":"PRD-default","claim":claim,"commands":["echo verified-t001"]})).await;
+    assert_eq!(submitted["status"], "needs_review");
+    let sibling = anvil_core::TaskId::new("default:T001").unwrap();
+    assert_eq!(
+        store.get_task(&sibling).unwrap().status,
+        anvil_core::TaskStatus::Ready
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn submit_completion_evidence_returns_structured_advisory_gate_verdicts_and_enforces_guards()
 {
     let (_tmp, _home, repo, mut env) = make_repo_and_home();

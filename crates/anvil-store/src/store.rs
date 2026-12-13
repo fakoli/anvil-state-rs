@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -253,6 +253,28 @@ pub struct ClaimPreparation {
     _file: File,
     state_dir: PathBuf,
     task_id: TaskId,
+    acknowledged_release: Option<ClaimId>,
+    live: bool,
+}
+
+impl ClaimPreparation {
+    /// A returning holder must explicitly acknowledge a forced handoff.
+    /// The writer will verify this against the latest generation.
+    pub fn acknowledge_release(&mut self, claim_id: ClaimId) {
+        self.acknowledged_release = Some(claim_id);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenewalPolicy {
+    ActiveOnly,
+    Explicit,
+    Working,
+}
+
+enum PreparationLock {
+    Wait,
+    Try,
 }
 
 enum ClaimPlan {
@@ -493,6 +515,40 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
+        self.transition_prd_inner(prd_id, None, to, note, authority, actor, now)
+    }
+
+    /// Approve exactly the inspected PRD with the normal transition and authority checks.
+    pub fn approve_inspected_prd(
+        &self,
+        inspected: &PrdView,
+        note: Option<String>,
+        authority: Option<&ApprovalAuthority>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.transition_prd_inner(
+            &inspected.prd_id,
+            Some(inspected),
+            PrdStatus::Approved,
+            note,
+            authority,
+            actor,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transition_prd_inner(
+        &self,
+        prd_id: &PrdId,
+        inspected: Option<&PrdView>,
+        to: PrdStatus,
+        note: Option<String>,
+        authority: Option<&ApprovalAuthority>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
         let actor_ref = actor.clone();
         self.run_locked_mutation(
             &actor_ref,
@@ -501,6 +557,9 @@ impl Store {
             now,
             |lock, conn| {
                 let prd = projection::load_prd(conn, prd_id)?;
+                if let Some(inspected) = inspected {
+                    self.check_inspected_prd(lock, inspected, &prd)?;
+                }
                 validate_prd_transition(prd.status, to, Some(&actor), authority)?;
 
                 let payload = EventPayload::PrdStatusChanged(PrdStatusChangedData {
@@ -512,6 +571,31 @@ impl Store {
                 self.append_and_project_locked(lock, conn, actor, now, payload)
             },
         )
+    }
+
+    // Compare the snapshot and parsed source under the same lock as the append.
+    // Metadata-only PRDs created without parsing have no managed Markdown file.
+    fn check_inspected_prd(
+        &self,
+        _lock: &SidecarLockGuard,
+        inspected: &PrdView,
+        current: &PrdView,
+    ) -> Result<(), StoreError> {
+        if current == inspected {
+            if current.material_sha256.is_none() {
+                return Ok(());
+            }
+            ensure_real_directory(&self.managed_prds_dir())?;
+            let path = self.managed_prd_path(&current.prd_id);
+            if crate::prd_store::read_managed_file_sha256(&path)? == current.content_sha256 {
+                return Ok(());
+            }
+        }
+        Err(TransitionError::OwningPrdLineageMismatch {
+            prd_id: current.prd_id.to_string(),
+            reason: "PRD state or source changed since inspection".to_owned(),
+        }
+        .into())
     }
 
     /// Create a new task in `drafted` state under an owning PRD.
@@ -860,7 +944,7 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
-        self.run_batch_mutations(mutations, actor, now, "events_batch")
+        self.run_batch_mutations(mutations, actor, now, "events_batch", None)
     }
 
     /// Atomically create multiple tasks in `drafted` state in a single lock, fsync, and SQLite
@@ -876,7 +960,26 @@ impl Store {
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
         let mutations = inputs.into_iter().map(BatchMutation::CreateTask).collect();
-        self.run_batch_mutations(mutations, actor, now, "task_created_batch")
+        self.run_batch_mutations(mutations, actor, now, "task_created_batch", None)
+    }
+
+    /// Persist a plan only while the inspected PRD and its approval are still current.
+    pub fn create_planned_tasks(
+        &self,
+        inspected: &PrdView,
+        inputs: Vec<CreateTaskInput>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
+        if inputs.iter().any(|task| task.prd_id != inspected.prd_id) {
+            return Err(TransitionError::OwningPrdLineageMismatch {
+                prd_id: inspected.prd_id.to_string(),
+                reason: "plan contains tasks for another PRD".to_owned(),
+            }
+            .into());
+        }
+        let mutations = inputs.into_iter().map(BatchMutation::CreateTask).collect();
+        self.run_batch_mutations(mutations, actor, now, "task_created_batch", Some(inspected))
     }
 
     /// Atomically apply multiple task status transitions in a single lock, fsync, and SQLite
@@ -896,7 +999,7 @@ impl Store {
             .into_iter()
             .map(BatchMutation::TransitionTask)
             .collect();
-        self.run_batch_mutations(mutations, actor, now, "task_status_changed_batch")
+        self.run_batch_mutations(mutations, actor, now, "task_status_changed_batch", None)
     }
 
     fn run_batch_mutations(
@@ -905,13 +1008,21 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
         audit_action: &'static str,
+        inspected_plan: Option<&PrdView>,
     ) -> Result<Vec<Event>, StoreError> {
-        if mutations.is_empty() {
+        if mutations.is_empty() && inspected_plan.is_none() {
             return Ok(Vec::new());
         }
         let actor_ref = actor.clone();
         self.run_locked_mutation(&actor_ref, audit_action, "*", now, |lock, conn| {
             let mut prd_cache: HashMap<PrdId, (PrdView, PrdApprovalLineage)> = HashMap::new();
+            if let Some(inspected) = inspected_plan {
+                let prd = projection::load_prd(conn, &inspected.prd_id)?;
+                self.check_inspected_prd(lock, inspected, &prd)?;
+                let lineage = prd_approval_lineage_from_view(&prd);
+                lineage.validate_approved(&prd.prd_id)?;
+                prd_cache.insert(prd.prd_id.clone(), (prd, lineage));
+            }
             let mut task_cache: HashMap<TaskId, SimulatedBatchTask> = HashMap::new();
             let mut policy: Option<EvidenceGatePolicy> = None;
             let mut project_id: Option<ProjectId> = None;
@@ -1163,18 +1274,42 @@ impl Store {
 
     /// Serialize Git work for one task, including rollback, outside the state lock.
     pub fn lock_claim_preparation(&self, task_id: &TaskId) -> Result<ClaimPreparation, StoreError> {
+        self.acquire_claim_preparation(task_id, PreparationLock::Wait)
+    }
+
+    fn acquire_claim_preparation(
+        &self,
+        task_id: &TaskId,
+        mode: PreparationLock,
+    ) -> Result<ClaimPreparation, StoreError> {
         crate::prd_store::validate_native_state_path(&self.state_dir)?;
         let key = anvil_core::sha256_hex(task_id.as_str().as_bytes());
         // Never unlink a live lock file. A waiter might still hold the old inode.
         // At most 4096 stripes. Collisions only serialize the affected preparations.
         let path = self.state_dir.join(format!("claim-{key:.3}.lock"));
         let (file, _) = open_regular_file(&path, RegularOpenMode::ReadWriteOrCreate)?;
-        file.lock()?;
+        match mode {
+            PreparationLock::Wait => file.lock()?,
+            PreparationLock::Try => file.try_lock().map_err(|error| match error {
+                TryLockError::WouldBlock => StoreError::ClaimPreparationChanged,
+                TryLockError::Error(error) => StoreError::from(error),
+            })?,
+        }
         Ok(ClaimPreparation {
             _file: file,
             state_dir: self.state_dir.clone(),
             task_id: task_id.clone(),
+            acknowledged_release: None,
+            live: false,
         })
+    }
+
+    /// Live clients start the lease only when the writer lock is held, after
+    /// waiting for checkout preparation and any earlier writers.
+    pub fn prepare_live_claim(&self, task_id: &TaskId) -> Result<ClaimPreparation, StoreError> {
+        let mut guard = self.lock_claim_preparation(task_id)?;
+        guard.live = true;
+        Ok(guard)
     }
 
     /// Record exactly the checkout prepared from the observed prior generation.
@@ -1223,6 +1358,11 @@ impl Store {
         let target_id = input.task_id.as_str().to_owned();
         let now = input.now;
         self.run_locked_mutation(&actor_ref, "task_claimed", &target_id, now, |lock, conn| {
+            let now = if preparation.live {
+                now.max(Timestamp::now())
+            } else {
+                now
+            };
             claims::validate_lease_window(input.lease_ttl_secs, input.max_claim_age_secs)?;
             let identity = input.identity.validate_and_normalize()?;
             let normalized_branch = claims::normalize_optional_branch(branch.as_deref())?;
@@ -1298,6 +1438,15 @@ impl Store {
                 validate_task_claim(&ctx)?;
 
                 let generation = claims::next_task_generation(&tx, &input.task_id)?;
+                if generation > 1 || preparation.acknowledged_release.is_some() {
+                    claims::verify_handoff(
+                        &tx,
+                        &task,
+                        &input.holder,
+                        identity.session_id.as_deref(),
+                        preparation.acknowledged_release.as_ref(),
+                    )?;
+                }
                 let git_context = match plan {
                     ClaimPlan::RefuseIfCleared => return Err(StoreError::ClaimPreparationChanged),
                     ClaimPlan::StateOnly => None,
@@ -1333,12 +1482,10 @@ impl Store {
                 )
             };
 
-            let lease_expires_at = input
-                .now
+            let lease_expires_at = now
                 .checked_add_secs(input.lease_ttl_secs)
                 .ok_or_else(|| StoreError::InvalidLease("lease_expires_at overflow".to_owned()))?;
-            let max_expires_at = input
-                .now
+            let max_expires_at = now
                 .checked_add_secs(input.max_claim_age_secs)
                 .ok_or_else(|| StoreError::InvalidLease("max_expires_at overflow".to_owned()))?;
 
@@ -1360,7 +1507,7 @@ impl Store {
                 conflict_files,
                 conflict_groups,
             });
-            self.append_and_project_locked(lock, conn, holder, input.now, payload)
+            self.append_and_project_locked(lock, conn, holder, now, payload)
         })
     }
 
@@ -1370,6 +1517,19 @@ impl Store {
     /// free-text progress notes (`files_touched.is_empty()`) update the heartbeat timestamp
     /// without authorizing renewal (`R010`, `T007`).
     pub fn record_progress(&self, input: RecordProgressInput) -> Result<Event, StoreError> {
+        self.record_progress_inner(input, false)
+    }
+
+    /// Apply a live progress change only while the lease remains valid.
+    pub fn record_live_progress(&self, input: RecordProgressInput) -> Result<Event, StoreError> {
+        self.record_progress_inner(input, true)
+    }
+
+    fn record_progress_inner(
+        &self,
+        mut input: RecordProgressInput,
+        live: bool,
+    ) -> Result<Event, StoreError> {
         let actor_ref = input.actor.clone();
         let target_id = input.claim_id.as_str().to_owned();
         let now = input.now;
@@ -1379,6 +1539,9 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
+                if live {
+                    input.now = input.now.max(Timestamp::now());
+                }
                 let claim = projection::load_claim(conn, &input.claim_id)?;
                 if claim.status != ClaimStatus::Active {
                     return Err(StoreError::Transition(
@@ -1431,6 +1594,19 @@ impl Store {
     /// Record a generation-bound, consume-once `progress.attested` event authorizing one
     /// subsequent lease renewal (`R010`, `T007`).
     pub fn attest_progress(&self, input: AttestProgressInput) -> Result<Event, StoreError> {
+        self.attest_progress_inner(input, false)
+    }
+
+    /// Apply a live progress change only while the lease remains valid.
+    pub fn attest_live_progress(&self, input: AttestProgressInput) -> Result<Event, StoreError> {
+        self.attest_progress_inner(input, true)
+    }
+
+    fn attest_progress_inner(
+        &self,
+        mut input: AttestProgressInput,
+        live: bool,
+    ) -> Result<Event, StoreError> {
         let actor_ref = input.actor.clone();
         let target_id = input.claim_id.as_str().to_owned();
         let now = input.now;
@@ -1440,6 +1616,9 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
+                if live {
+                    input.now = input.now.max(Timestamp::now());
+                }
                 let (context_sha256, summary) = claims::validate_attestation_fields(
                     input.generation,
                     &input.context_sha256,
@@ -1505,6 +1684,50 @@ impl Store {
     /// - Returns [`RenewalOutcome::Renewed`] and consumes the authorizing progress/attestation
     ///   sequence once when qualifying progress exists.
     pub fn renew_claim(&self, input: RenewClaimInput) -> Result<RenewalOutcome, StoreError> {
+        self.renew_with_policy(input, RenewalPolicy::ActiveOnly)
+    }
+
+    /// Permit a returning holder to resume an expired lease, within its original
+    /// age limit. Never allow an older generation to take over a newer lease.
+    pub fn renew_or_resume_live_claim(
+        &self,
+        input: RenewClaimInput,
+    ) -> Result<RenewalOutcome, StoreError> {
+        self.renew_live_claim(input, PreparationLock::Wait, RenewalPolicy::Explicit)
+    }
+
+    /// Implicit recovery for progress and submission must never reopen review.
+    pub fn resume_for_work(&self, input: RenewClaimInput) -> Result<RenewalOutcome, StoreError> {
+        self.renew_live_claim(input, PreparationLock::Wait, RenewalPolicy::Working)
+    }
+
+    /// A Git hook may run inside checkout preparation. Waiting on that lock
+    /// would deadlock the parent Git command.
+    pub fn try_renew_from_hook(
+        &self,
+        input: RenewClaimInput,
+    ) -> Result<RenewalOutcome, StoreError> {
+        self.renew_live_claim(input, PreparationLock::Try, RenewalPolicy::Working)
+    }
+
+    fn renew_live_claim(
+        &self,
+        input: RenewClaimInput,
+        mode: PreparationLock,
+        policy: RenewalPolicy,
+    ) -> Result<RenewalOutcome, StoreError> {
+        // A competing claim must not refresh this checkout while we revive
+        // its prior lease. Take the same lock order as claim preparation.
+        let observed = self.get_claim(&input.claim_id)?;
+        let _preparation = self.acquire_claim_preparation(&observed.task_id, mode)?;
+        self.renew_with_policy(input, policy)
+    }
+
+    fn renew_with_policy(
+        &self,
+        input: RenewClaimInput,
+        policy: RenewalPolicy,
+    ) -> Result<RenewalOutcome, StoreError> {
         let actor_ref = input.actor.clone();
         let target_id = input.claim_id.as_str().to_owned();
         let now = input.now;
@@ -1513,7 +1736,14 @@ impl Store {
             "claim_renewed",
             &target_id,
             now,
-            |lock, conn| self.renew_claim_locked(lock, conn, input),
+            |lock, conn| {
+                let mut input = input;
+                if policy != RenewalPolicy::ActiveOnly {
+                    // A live caller can wait for both the checkout and writer locks.
+                    input.now = input.now.max(Timestamp::now());
+                }
+                self.renew_claim_locked(lock, conn, input, policy)
+            },
         )
     }
 
@@ -1522,6 +1752,7 @@ impl Store {
         lock: &SidecarLockGuard,
         conn: &mut Connection,
         input: RenewClaimInput,
+        policy: RenewalPolicy,
     ) -> Result<RenewalOutcome, StoreError> {
         if input.lease_ttl_secs <= 0 {
             return Err(StoreError::InvalidLease(
@@ -1530,7 +1761,10 @@ impl Store {
         }
 
         let claim = projection::load_claim(conn, &input.claim_id)?;
-        if claim.status != ClaimStatus::Active {
+        let resuming = policy != RenewalPolicy::ActiveOnly && input.now >= claim.lease_expires_at;
+        if claim.status != ClaimStatus::Active
+            && !(resuming && claim.status == ClaimStatus::Expired)
+        {
             return Err(StoreError::Transition(
                 TransitionError::ClaimInvariantFailed {
                     reason: format!("claim {} is {}, not active", claim.claim_id, claim.status),
@@ -1538,6 +1772,11 @@ impl Store {
             ));
         }
         let task = projection::load_task(conn, &claim.task_id)?;
+        if claim.status == ClaimStatus::Active
+            && task.active_claim_id.as_ref() != Some(&claim.claim_id)
+        {
+            return Err(StoreError::ClaimPreparationChanged);
+        }
         if matches!(
             task.status,
             TaskStatus::Accepted | TaskStatus::Done | TaskStatus::Closed
@@ -1566,7 +1805,7 @@ impl Store {
             input.expected_generation,
             input.session_id.as_deref(),
         )?;
-        if input.now >= claim.lease_expires_at {
+        if policy == RenewalPolicy::ActiveOnly && input.now >= claim.lease_expires_at {
             return Err(StoreError::ClaimExpired {
                 claim_id: claim.claim_id.to_string(),
                 expired_at: claim.lease_expires_at.to_rfc3339_z(),
@@ -1578,7 +1817,22 @@ impl Store {
                 max_expires_at: claim.max_expires_at.to_rfc3339_z(),
             });
         }
-        if claim.last_progress_seq <= claim.last_renewed_progress_seq {
+        if policy == RenewalPolicy::Working {
+            let status = if claim.status == ClaimStatus::Expired {
+                projection::resumed_task_status(conn, &claim)?
+            } else {
+                task.status
+            };
+            if !matches!(status, TaskStatus::Claimed | TaskStatus::InProgress) {
+                return Err(StoreError::Transition(
+                    TransitionError::InvalidTaskTransition {
+                        from: status.to_string(),
+                        to: TaskStatus::InProgress.to_string(),
+                    },
+                ));
+            }
+        }
+        if !resuming && claim.last_progress_seq <= claim.last_renewed_progress_seq {
             let reason = format!(
                 "no observed file progress or pending generation-bound attestation since sequence {}",
                 claim.last_renewed_progress_seq
@@ -1613,19 +1867,93 @@ impl Store {
         let progress_seq = claim.last_progress_seq;
         let next_renewed_count = claim.renewed_count.saturating_add(1);
 
-        let payload = EventPayload::ClaimRenewed(ClaimRenewedData {
+        let mut batch = if claim.status == ClaimStatus::Expired {
+            Self::plan_resume(conn, &claim, &task, &input)?
+        } else {
+            Vec::new()
+        };
+        batch.push(EventPayload::ClaimRenewed(ClaimRenewedData {
             claim_id: claim.claim_id,
             task_id: claim.task_id,
             new_lease_expires_at,
             progress_seq,
-        });
-        let event = self.append_and_project_locked(lock, conn, input.actor, input.now, payload)?;
+        }));
+        let event = self
+            .append_and_project_batch_locked(lock, conn, input.actor, input.now, batch)?
+            .pop()
+            .ok_or(StoreError::ClaimPreparationChanged)?;
         Ok(RenewalOutcome::Renewed {
             event: Box::new(event),
             new_lease_expires_at,
             progress_seq,
             renewed_count: next_renewed_count,
         })
+    }
+
+    /// Simulate expiring just the blocking reservations. The projection sees
+    /// the same events as replay, but no change survives a remaining conflict.
+    fn plan_resume(
+        conn: &mut Connection,
+        claim: &ClaimView,
+        task: &TaskView,
+        input: &RenewClaimInput,
+    ) -> Result<Vec<EventPayload>, StoreError> {
+        claims::check_resume_eligibility(conn, claim, task)?;
+        let mut blockers = std::collections::HashSet::new();
+        claims::visit_claim_conflicts(
+            conn,
+            task,
+            &claim.conflict_files,
+            &claim.conflict_groups,
+            input.now,
+            |other| {
+                if other.stale_reapable {
+                    blockers.insert(other.claim_id);
+                }
+                Ok(())
+            },
+        )?;
+        if blockers.is_empty() && claim.git_context.is_none() {
+            claims::check_resume_reservations(conn, claim, task, input.now)?;
+            return Ok(Vec::new());
+        }
+        let mut batch = Vec::new();
+        for other in projection::find_stale_active_claims(conn, input.now)? {
+            let checkout_conflict = claim
+                .git_context
+                .as_ref()
+                .zip(other.git_context.as_ref())
+                .is_some_and(|(git, active)| {
+                    projection::checkout_overlaps(
+                        git,
+                        claim.branch.as_deref(),
+                        active,
+                        other.branch.as_deref(),
+                    )
+                });
+            if checkout_conflict || blockers.contains(&other.claim_id) {
+                batch.push(Self::reap_payload(input.now, other));
+            }
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (mut seq, mut previous) = projection::load_head(&tx)?;
+        for payload in &batch {
+            seq = seq
+                .checked_add(1)
+                .ok_or(StoreError::ClaimPreparationChanged)?;
+            let event = Event::new(
+                seq,
+                previous,
+                input.now,
+                input.actor.clone(),
+                payload.clone(),
+            )?;
+            projection::apply_event_to_tx(&tx, &event)?;
+            previous = Some(event.id);
+        }
+        claims::check_resume_reservations(&tx, claim, task, input.now)?;
+        tx.rollback()?;
+        Ok(batch)
     }
 
     /// Let the holder voluntarily release an active claim and free its conflict locks.
@@ -1635,6 +1963,28 @@ impl Store {
         reason: impl Into<String>,
         actor: ActorId,
         now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.release_with_policy(claim_id, reason.into(), actor, now, false)
+    }
+
+    /// Explicit operator override. The event records who acted, the time, and why.
+    pub fn force_release_claim(
+        &self,
+        claim_id: &ClaimId,
+        reason: impl Into<String>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.release_with_policy(claim_id, reason.into(), actor, now, true)
+    }
+
+    fn release_with_policy(
+        &self,
+        claim_id: &ClaimId,
+        reason: String,
+        actor: ActorId,
+        now: Timestamp,
+        force: bool,
     ) -> Result<Event, StoreError> {
         let actor_ref = actor.clone();
         self.run_locked_mutation(
@@ -1665,7 +2015,9 @@ impl Store {
                         },
                     ));
                 }
-                if claim.holder != actor {
+                if force {
+                    claims::validate_forced_release_reason(&reason)?;
+                } else if claim.holder != actor {
                     return Err(StoreError::Transition(
                         TransitionError::ClaimInvariantFailed {
                             reason: format!(
@@ -1677,9 +2029,10 @@ impl Store {
                 }
 
                 let payload = EventPayload::ClaimReleased(ClaimReleasedData {
+                    forced: force,
                     claim_id: claim.claim_id,
                     task_id: claim.task_id,
-                    reason: reason.into(),
+                    reason,
                 });
                 self.append_and_project_locked(lock, conn, actor, now, payload)
             },
@@ -1728,29 +2081,37 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        let mut events = Vec::with_capacity(stale.len());
-        for claim in stale {
-            let reason = if now >= claim.max_expires_at {
-                format!(
-                    "hard max-claim-age cutoff reached ({})",
-                    claim.max_expires_at.to_rfc3339_z()
+        stale
+            .into_iter()
+            .map(|claim| {
+                self.append_and_project_locked(
+                    lock,
+                    conn,
+                    actor.clone(),
+                    now,
+                    Self::reap_payload(now, claim),
                 )
-            } else {
-                format!("lease expired ({})", claim.lease_expires_at.to_rfc3339_z())
-            };
-            let payload = EventPayload::ClaimReaped(ClaimReapedData {
-                claim_id: claim.claim_id,
-                task_id: claim.task_id,
-                reason,
-            });
-            let ev = self.append_and_project_locked(lock, conn, actor.clone(), now, payload)?;
-            events.push(ev);
-        }
-
-        Ok(events)
+            })
+            .collect()
     }
 
-    /// Submit completion evidence (`in_progress -> needs_review`) under the strict evidence gate.
+    fn reap_payload(now: Timestamp, claim: ClaimView) -> EventPayload {
+        let reason = if now >= claim.max_expires_at {
+            format!(
+                "hard max-claim-age cutoff reached ({})",
+                claim.max_expires_at.to_rfc3339_z()
+            )
+        } else {
+            format!("lease expired ({})", claim.lease_expires_at.to_rfc3339_z())
+        };
+        EventPayload::ClaimReaped(ClaimReapedData {
+            claim_id: claim.claim_id,
+            task_id: claim.task_id,
+            reason,
+        })
+    }
+
+    /// Submit completion evidence (`claimed | in_progress -> needs_review`) under the strict evidence gate.
     pub fn submit_evidence(
         &self,
         task_id: &TaskId,
@@ -1763,7 +2124,7 @@ impl Store {
     }
 
     /// Losslessly record all command capture attempts and submit completion evidence
-    /// (`in_progress -> needs_review`) in a single locked, fsynced batch (`R003`, `R007`).
+    /// (`claimed | in_progress -> needs_review`) in a single locked, fsynced batch (`R003`, `R007`).
     ///
     /// When claim custody and attempt records are valid, a passing submission writes all
     /// `EvidenceAttemptRecorded` events plus the trailing `EvidenceSubmitted` event in one
@@ -1777,6 +2138,43 @@ impl Store {
         claim_id: &ClaimId,
         attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
         evidence: EvidenceBundle,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.submit_evidence_inner(task_id, claim_id, attempts, evidence, None, actor, now)
+    }
+
+    /// Bind the live submission to the checkout and session that ran the checks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_captured_evidence(
+        &self,
+        claim: &ClaimView,
+        session_id: Option<&str>,
+        attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
+        evidence: EvidenceBundle,
+        commit_sha: Option<String>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.submit_evidence_inner(
+            &claim.task_id,
+            &claim.claim_id,
+            attempts,
+            evidence,
+            Some((claim.generation, session_id, commit_sha)),
+            actor,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_evidence_inner(
+        &self,
+        task_id: &TaskId,
+        claim_id: &ClaimId,
+        mut attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
+        evidence: EvidenceBundle,
+        capture: Option<(u64, Option<&str>, Option<String>)>,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
@@ -1825,6 +2223,24 @@ impl Store {
                         },
                     ));
                 }
+                // Only the live path samples the wall clock. A command can wait
+                // on the writer lock past its deadline. The lower-level event
+                // API retains its explicit timestamp for deterministic replay.
+                let (now, commit_sha) = match capture {
+                    Some((generation, session_id, commit_sha)) => {
+                        claims::verify_claim_discriminator(
+                            &claim,
+                            Some(generation),
+                            session_id.filter(|_| claim.session_id.is_some()),
+                        )?;
+                        let locked_at = now.max(Timestamp::now());
+                        for attempt in &mut attempts {
+                            attempt.now = locked_at;
+                        }
+                        (locked_at, commit_sha)
+                    }
+                    None => (now, None),
+                };
                 if now >= claim.lease_expires_at || now >= claim.max_expires_at {
                     return Err(StoreError::ClaimExpired {
                         claim_id: claim.claim_id.to_string(),
@@ -1840,6 +2256,7 @@ impl Store {
                         payloads.push(EventPayload::EvidenceSubmitted(EvidenceSubmittedData {
                             task_id: task_id.clone(),
                             claim_id: claim_id.clone(),
+                            commit_sha,
                             evidence,
                         }));
                         let mut events =

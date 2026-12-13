@@ -2025,6 +2025,371 @@ fn make_task_input(prd_id: &PrdId, num: usize) -> CreateTaskInput {
     }
 }
 
+fn lease_recovery_fixture(
+    policy: EvidenceGatePolicy,
+) -> (tempfile::TempDir, Store, ClaimTaskInput) {
+    let directory = tempfile::tempdir().unwrap();
+    let now = Timestamp::now();
+    let lead = actor("human:lead");
+    let prd = PrdId::new("PRD-001").unwrap();
+    let store = Store::init(
+        directory.path(),
+        ProjectId::new("folder-overlap").unwrap(),
+        "Folder overlap",
+        lead.clone(),
+        now,
+        policy,
+    )
+    .unwrap();
+    store
+        .create_prd(
+            prd.clone(),
+            "Overlap",
+            sha256_hex(b"overlap"),
+            lead.clone(),
+            now,
+        )
+        .unwrap();
+    store
+        .transition_prd(&prd, PrdStatus::Reviewed, None, None, lead.clone(), now)
+        .unwrap();
+    let authority = ApprovalAuthority::human_confirmed(lead.clone());
+    store
+        .transition_prd(
+            &prd,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            lead.clone(),
+            now,
+        )
+        .unwrap();
+    let task = make_task_input(&prd, 1);
+    let task_id = task.task_id.clone();
+    store.create_task(task, lead.clone(), now).unwrap();
+    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(&task_id, status, None, lead.clone(), now)
+            .unwrap();
+    }
+    let first = ClaimTaskInput {
+        claim_id: ClaimId::new("CLM-FIRST").unwrap(),
+        task_id: task_id.clone(),
+        holder: actor("worker"),
+        identity: ClaimIdentity {
+            session_id: Some("first".into()),
+            ..Default::default()
+        },
+        lease_ttl_secs: 60,
+        max_claim_age_secs: 240,
+        now,
+    };
+    (directory, store, first)
+}
+
+#[test]
+fn reaped_lease_restores_only_its_own_progress_and_submission_on_replay() {
+    let (directory, store, first) = lease_recovery_fixture(EvidenceGatePolicy::default());
+    store.claim_task(first.clone()).unwrap();
+    let id = &first.claim_id;
+    let task = &first.task_id;
+    let worker = first.holder.clone();
+    let resume = |claim_id: &ClaimId, generation, seconds| {
+        let now = first.now.checked_add_secs(seconds).unwrap();
+        store
+            .reap_stale_claims(actor("system:reaper"), now)
+            .unwrap();
+        assert_eq!(store.get_task(task).unwrap().status, TaskStatus::Ready);
+        assert!(
+            store
+                .renew_or_resume_live_claim(RenewClaimInput {
+                    claim_id: claim_id.clone(),
+                    actor: worker.clone(),
+                    expected_generation: Some(generation),
+                    session_id: first.identity.session_id.clone(),
+                    lease_ttl_secs: 60,
+                    now,
+                })
+                .unwrap()
+                .is_renewed()
+        );
+        let resumed = store.get_task(task).unwrap();
+        assert_eq!(resumed.active_claim_id.as_ref(), Some(claim_id));
+        resumed.status
+    };
+    // A note advances the task even though it does not authorize early renewal.
+    store
+        .record_progress(RecordProgressInput {
+            task_id: task.clone(),
+            claim_id: id.clone(),
+            actor: worker.clone(),
+            expected_generation: Some(1),
+            session_id: first.identity.session_id.clone(),
+            phase: "testing".into(),
+            summary: "Checking output".into(),
+            files_touched: vec![],
+            now: first.now,
+        })
+        .unwrap();
+    assert_eq!(resume(id, 1, 61), TaskStatus::InProgress);
+
+    let submitted_at = first.now.checked_add_secs(63).unwrap();
+    let mut evidence = EvidenceBundle {
+        command_proofs: vec![CommandProof {
+            id: ProofId::new("PRF-first").unwrap(),
+            command: "printf 'ok'".into(),
+            exit_code: 0,
+            stdout_sha256: sha256_hex(b"ok"),
+            stderr_sha256: sha256_hex(b""),
+            duration_ms: 1,
+            recorded_at: submitted_at,
+            working_dir_rel: None,
+        }],
+        ..Default::default()
+    };
+    store
+        .submit_evidence(task, id, evidence.clone(), worker.clone(), submitted_at)
+        .unwrap();
+    assert_eq!(resume(id, 1, 123), TaskStatus::NeedsReview);
+    let after_resume = first.now.checked_add_secs(124).unwrap();
+    let submitted = store.canonical_snapshot().unwrap();
+    evidence.command_proofs[0].id = ProofId::new("PRF-replacement").unwrap();
+    assert!(matches!(
+        store.submit_evidence(task, id, evidence, worker.clone(), after_resume),
+        Err(StoreError::Transition(
+            TransitionError::InvalidTaskTransition { .. }
+        ))
+    ));
+    assert_eq!(submitted, store.canonical_snapshot().unwrap());
+
+    // No state from the submission may leak to a subsequent lease for the same task.
+    store
+        .release_claim(id, "handoff", worker.clone(), after_resume)
+        .unwrap();
+    let next_id = ClaimId::new("CLM-NEXT").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            claim_id: next_id.clone(),
+            now: after_resume,
+            ..first.clone()
+        })
+        .unwrap();
+    assert_eq!(resume(&next_id, 2, 186), TaskStatus::Claimed);
+    let before = store.canonical_snapshot().unwrap();
+    let (replayed, _) = Store::replay_from_empty(directory.path()).unwrap();
+    assert_eq!(before, replayed.canonical_snapshot().unwrap());
+}
+
+#[test]
+fn empty_non_strict_submission_still_resumes_under_review() {
+    let (directory, store, first) = lease_recovery_fixture(EvidenceGatePolicy {
+        strict_evidence_gate: false,
+        ..Default::default()
+    });
+    store.claim_task(first.clone()).unwrap();
+    store
+        .submit_evidence(
+            &first.task_id,
+            &first.claim_id,
+            EvidenceBundle::default(),
+            first.holder.clone(),
+            first.now,
+        )
+        .unwrap();
+    let later = first.now.checked_add_secs(61).unwrap();
+    store
+        .reap_stale_claims(actor("system:reaper"), later)
+        .unwrap();
+    store
+        .renew_or_resume_live_claim(RenewClaimInput {
+            claim_id: first.claim_id,
+            actor: first.holder,
+            expected_generation: Some(1),
+            session_id: first.identity.session_id,
+            lease_ttl_secs: 60,
+            now: later,
+        })
+        .unwrap();
+    assert_eq!(
+        store.get_task(&first.task_id).unwrap().status,
+        TaskStatus::NeedsReview
+    );
+    let before = store.canonical_snapshot().unwrap();
+    let (replayed, _) = Store::replay_from_empty(directory.path()).unwrap();
+    assert_eq!(before, replayed.canonical_snapshot().unwrap());
+}
+
+#[test]
+fn a_changed_task_contract_invalidates_a_reaped_lease_even_with_unchanged_files() {
+    let (directory, store, first) = lease_recovery_fixture(EvidenceGatePolicy::default());
+    store.claim_task(first.clone()).unwrap();
+    let later = first.now.checked_add_secs(61).unwrap();
+    let lead = actor("human:lead");
+    store.reap_stale_claims(lead.clone(), later).unwrap();
+    store
+        .revise_task(
+            ReviseTaskInput {
+                task_id: first.task_id.clone(),
+                expected_revision: 1,
+                expected_status: Some(TaskStatus::Ready),
+                expected_updated_at: None,
+                title: None,
+                description: None,
+                priority: None,
+                acceptance_criteria: Some(vec!["The new contract passes".into()]),
+                verification_commands: Some(vec!["printf 'new'".into()]),
+                likely_files: None,
+                note: None,
+            },
+            lead,
+            later,
+        )
+        .unwrap();
+    let before = store.canonical_snapshot().unwrap();
+    assert!(matches!(
+        store.renew_or_resume_live_claim(RenewClaimInput {
+            claim_id: first.claim_id,
+            actor: first.holder,
+            expected_generation: Some(1),
+            session_id: first.identity.session_id,
+            lease_ttl_secs: 60,
+            now: later,
+        }),
+        Err(StoreError::ClaimPreparationChanged)
+    ));
+    assert_eq!(before, store.canonical_snapshot().unwrap());
+    let (replayed, _) = Store::replay_from_empty(directory.path()).unwrap();
+    assert_eq!(before, replayed.canonical_snapshot().unwrap());
+}
+
+#[test]
+fn forced_release_and_lease_recovery_preserve_authority_and_replay() {
+    let (directory, store, first) = lease_recovery_fixture(EvidenceGatePolicy::default());
+    let now = first.now;
+    let lead = actor("human:lead");
+    let task_id = first.task_id.clone();
+    let id = first.claim_id.clone();
+    store.claim_task(first.clone()).unwrap();
+    let before = store.canonical_snapshot().unwrap();
+    assert!(
+        store
+            .release_claim(&id, "handoff", lead.clone(), now)
+            .is_err()
+    );
+    assert!(
+        store
+            .force_release_claim(&id, " ", lead.clone(), now)
+            .is_err()
+    );
+    let mut renewal = RenewClaimInput {
+        claim_id: id.clone(),
+        actor: first.holder.clone(),
+        expected_generation: Some(1),
+        session_id: None,
+        lease_ttl_secs: 60,
+        now: now.checked_add_secs(62).unwrap(),
+    };
+    assert!(matches!(
+        store.renew_or_resume_live_claim(renewal.clone()),
+        Err(StoreError::ClaimSessionMismatch { .. })
+    ));
+    assert_eq!(before, store.canonical_snapshot().unwrap());
+    renewal.session_id = Some("first".into());
+    assert!(
+        store
+            .renew_or_resume_live_claim(renewal.clone())
+            .unwrap()
+            .is_renewed()
+    );
+    let later = now.checked_add_secs(124).unwrap();
+    store.reap_stale_claims(lead.clone(), later).unwrap();
+    assert_eq!(store.get_claim(&id).unwrap().status, ClaimStatus::Expired);
+    renewal.now = later;
+    assert!(
+        store
+            .renew_or_resume_live_claim(renewal.clone())
+            .unwrap()
+            .is_renewed()
+    );
+    assert_eq!(
+        store.get_task(&task_id).unwrap().active_claim_id.as_ref(),
+        Some(&id)
+    );
+    assert_eq!(store.list_conflict_locks().unwrap().len(), 1);
+    let forced = store
+        .force_release_claim(&id, "handoff", lead.clone(), later)
+        .unwrap();
+    assert_eq!(forced.actor, lead);
+    assert!(
+        store
+            .claim_task(ClaimTaskInput {
+                claim_id: ClaimId::new("CLM-UNACKNOWLEDGED").unwrap(),
+                now: later,
+                ..first.clone()
+            })
+            .is_err()
+    );
+    assert_eq!(store.get_task(&task_id).unwrap().active_claim_id, None);
+    let replacement = ClaimId::new("CLM-REPLACEMENT").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            claim_id: replacement.clone(),
+            holder: actor("replacement"),
+            now: later,
+            ..first.clone()
+        })
+        .unwrap();
+    assert!(store.renew_or_resume_live_claim(renewal).is_err());
+    assert_eq!(
+        store.get_task(&task_id).unwrap().active_claim_id,
+        Some(replacement.clone())
+    );
+    let after_reaping = later.checked_add_secs(62).unwrap();
+    store
+        .reap_stale_claims(lead.clone(), after_reaping)
+        .unwrap();
+    let third = ClaimId::new("CLM-THIRD").unwrap();
+    let returning = ClaimTaskInput {
+        claim_id: third.clone(),
+        now: after_reaping,
+        ..first.clone()
+    };
+    let before = store.canonical_snapshot().unwrap();
+    assert!(matches!(
+        store.claim_task(returning.clone()),
+        Err(StoreError::Transition(TransitionError::ClaimInvariantFailed { reason }))
+            if reason.contains(&format!("anvil-rs claim {task_id} --acknowledge-release {id}"))
+                && reason.contains("handoff") && reason.contains(lead.as_str())
+                && reason.contains(&later.to_string())
+    ));
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+    let mut guard = store.lock_claim_preparation(&task_id).unwrap();
+    guard.acknowledge_release(id.clone());
+    store
+        .claim_prepared_task(returning, None, None, 3, &guard)
+        .unwrap();
+    drop(guard);
+    store
+        .release_claim(&third, "done", first.holder, after_reaping)
+        .unwrap();
+    let old_renewal = RenewClaimInput {
+        claim_id: replacement,
+        actor: actor("replacement"),
+        expected_generation: Some(2),
+        session_id: Some("first".into()),
+        lease_ttl_secs: 60,
+        now: after_reaping,
+    };
+    assert!(matches!(
+        store.renew_or_resume_live_claim(old_renewal),
+        Err(StoreError::ClaimGenerationMismatch { .. })
+    ));
+    assert!(store.list_conflict_locks().unwrap().is_empty());
+    let before = store.canonical_snapshot().unwrap();
+    let (replayed, _) = Store::replay_from_empty(directory.path()).unwrap();
+    assert_eq!(before, replayed.canonical_snapshot().unwrap());
+}
+
 #[test]
 fn gap_trust_8_folder_overlap() {
     let directory = tempfile::tempdir().unwrap();

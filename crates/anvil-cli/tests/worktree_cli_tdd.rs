@@ -500,6 +500,8 @@ fn worktree_cli_tdd_reuses_precreated_linked_harness_worktree_without_nesting() 
             "claude-worker",
             "release",
             claim_id,
+            "--session-id",
+            "claude-sess-42",
             "--reason",
             "next task",
         ],
@@ -583,8 +585,14 @@ fn worktree_cli_tdd_dirty_shared_tree_rejected_flag_conflict_and_dirty_isolated_
         let (ok, resp, _, _) = run_cli(&harness, &home, &[], &args);
         assert!(!ok, "dirty shared tree must fail closed: {resp}");
         assert_eq!(resp["ok"], false);
-        assert_eq!(resp["error"]["code"], "dirty_shared_tree");
+        let refusal = anvil_actions::RefusalKind::DirtySharedTree;
+        assert_eq!(resp["error"]["code"], refusal.code());
+        assert_eq!(
+            resp["error"]["next_command"].as_str(),
+            refusal.next_command()
+        );
         let message = resp["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(refusal.message()), "{message}");
         assert!(
             message.contains("src/uncommitted.rs")
                 && message.contains("README.md")

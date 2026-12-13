@@ -334,6 +334,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
         (
             "claim_released",
             EventPayload::ClaimReleased(ClaimReleasedData {
+                forced: false,
                 claim_id: ClaimId::new("CLM-0001").unwrap(),
                 task_id: TaskId::new("T001.2").unwrap(),
                 reason: "handoff".to_owned(),
@@ -367,6 +368,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
             EventPayload::EvidenceSubmitted(EvidenceSubmittedData {
                 task_id: TaskId::new("T001.2").unwrap(),
                 claim_id: ClaimId::new("CLM-0001").unwrap(),
+                commit_sha: None,
                 evidence: sample_evidence_bundle(),
             }),
         ),

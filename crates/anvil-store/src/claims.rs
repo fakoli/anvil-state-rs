@@ -308,7 +308,7 @@ pub fn decode_conflict_group_lock(lock_key: &str) -> Option<&str> {
 }
 
 /// Validate a generation-bound progress attestation payload before persistence.
-pub(crate) fn validate_attestation_fields(
+pub fn validate_attestation_fields(
     generation: u64,
     context_sha256: &str,
     summary: &str,
@@ -367,7 +367,7 @@ pub(crate) fn next_task_generation(conn: &Connection, task_id: &TaskId) -> Resul
 }
 
 /// Fail-fast check enforcing `(task_id, generation)` and `session_id` discrimination on an active claim.
-pub(crate) fn verify_claim_discriminator(
+pub fn verify_claim_discriminator(
     claim: &ClaimView,
     expected_generation: Option<u64>,
     session_id: Option<&str>,
@@ -438,7 +438,7 @@ fn build_holder_diagnostics(
 
 /// Visit conflicts in priority order. Inspection gathers every holder, while a claim
 /// stops at the first refusal inside its write transaction.
-fn visit_claim_conflicts(
+pub(crate) fn visit_claim_conflicts(
     conn: &Connection,
     task: &TaskView,
     normalized_files: &[String],
@@ -640,4 +640,208 @@ fn is_bidi_control(c: char) -> bool {
         c,
         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
+}
+
+/// Validate the operator's explanation before it becomes permanent history.
+pub fn validate_forced_release_reason(reason: &str) -> Result<(), StoreError> {
+    if reason.trim().is_empty()
+        || reason.len() > MAX_ATTESTATION_SUMMARY_BYTES
+        || reason.chars().any(|c| c.is_control() || is_bidi_control(c))
+        || contains_secret_literal(reason)
+    {
+        return Err(StoreError::InvalidClaimMetadata(
+            "forced release requires a short, nonempty, secret-free reason".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Re-acquisition after reaping must pass the same checks as a new claim.
+pub(crate) fn check_resume_eligibility(
+    conn: &Connection,
+    claim: &ClaimView,
+    task: &TaskView,
+) -> Result<(), StoreError> {
+    let latest_generation = next_task_generation(conn, &claim.task_id)? - 1;
+    if latest_generation != claim.generation {
+        return Err(StoreError::ClaimGenerationMismatch {
+            task_id: claim.task_id.to_string(),
+            claim_id: claim.claim_id.to_string(),
+            expected_generation: claim.generation,
+            actual_generation: latest_generation,
+        });
+    }
+    // A reaped task is editable. A changed contract invalidates the old lease
+    // even when its file reservations still match. Use sequence, not wall time.
+    if task.revision > 1 {
+        let revised_since_claim: bool = conn.query_row(
+            "SELECT action='task_revised' FROM events_index
+             WHERE action IN ('task_claimed', 'task_revised')
+             AND json_extract(payload_json, '$.data.task_id')=?1
+             ORDER BY seq DESC LIMIT 1",
+            params![claim.task_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if revised_since_claim {
+            return Err(StoreError::ClaimPreparationChanged);
+        }
+    }
+    let context = projection::load_task_transition_context(conn, &claim.task_id)?;
+    anvil_core::validate_task_claim(&context)?;
+    let files = projection::normalize_unique_paths(&task.conflict_files)?;
+    let groups = normalize_unique_conflict_groups(&task.conflict_groups)?;
+    if files != claim.conflict_files || groups != claim.conflict_groups {
+        return Err(StoreError::ClaimPreparationChanged);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_resume_reservations(
+    conn: &Connection,
+    claim: &ClaimView,
+    task: &TaskView,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    check_claim_contention(
+        conn,
+        task,
+        &claim.conflict_files,
+        &claim.conflict_groups,
+        now,
+    )?;
+    if let Some(git) = &claim.git_context {
+        projection::check_checkout_available(conn, git, claim.branch.as_deref())?;
+    }
+    Ok(())
+}
+
+/// The actor on the event is the operator, distinct from the holder in the claim.
+#[derive(Debug)]
+pub struct ForcedRelease {
+    pub claim_id: ClaimId,
+    pub operator: ActorId,
+    pub released_at: Timestamp,
+    pub reason: String,
+}
+
+impl crate::ReadOnlyStore {
+    /// Hooks must distinguish displaced sessions before matching a sessionless lease.
+    pub fn session_was_displaced(
+        &self,
+        claim: &ClaimView,
+        session_id: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(load_forced_release(
+            &self.conn,
+            &claim.task_id,
+            &claim.holder,
+            None,
+            Some(session_id),
+        )?
+        .is_some())
+    }
+}
+
+impl crate::Store {
+    /// Look up an explicit lease or the latest leases for this holder and session.
+    pub fn forced_release_for_holder(
+        &self,
+        task_id: &TaskId,
+        actor: &ActorId,
+        claim_id: Option<&ClaimId>,
+        session_id: Option<&str>,
+    ) -> Result<Option<ForcedRelease>, StoreError> {
+        let conn = crate::store::open_store_db(&self.db_path(), false)?;
+        load_forced_release(&conn, task_id, actor, claim_id, session_id)
+    }
+
+    /// Return the previous lease duration, independent of progress or reaping
+    /// events that may have advanced the projection's updated_at timestamp.
+    pub fn previous_lease_seconds(&self, claim: &ClaimView) -> Result<i64, StoreError> {
+        let start = if claim.renewed_count == 0 {
+            claim.claimed_at
+        } else {
+            let conn = crate::store::open_store_db(&self.db_path(), false)?;
+            let timestamp: String = conn.query_row(
+                "SELECT timestamp FROM events_index WHERE action='claim_renewed'
+                 AND json_extract(payload_json, '$.data.claim_id')=?1
+                 ORDER BY seq DESC LIMIT 1",
+                params![claim.claim_id.as_str()],
+                |row| row.get(0),
+            )?;
+            Timestamp::parse_rfc3339_z(&timestamp)?
+        };
+        Ok((claim.lease_expires_at.as_datetime() - start.as_datetime()).num_seconds())
+    }
+}
+
+/// Recheck under the writer lock, including for state-only callers.
+pub(crate) fn verify_handoff(
+    conn: &Connection,
+    task: &TaskView,
+    actor: &ActorId,
+    session_id: Option<&str>,
+    acknowledged: Option<&ClaimId>,
+) -> Result<(), StoreError> {
+    let task_id = &task.task_id;
+    match load_forced_release(conn, task_id, actor, None, session_id)? {
+        Some(release) if acknowledged != Some(&release.claim_id) => Err(StoreError::Transition(
+            anvil_core::TransitionError::ClaimInvariantFailed {
+                reason: format!(
+                    "In the original workspace and session, run `anvil-rs claim {task_id} --acknowledge-release {} --actor {actor} --prd {}`. Released at {} by {}. Reason: {}",
+                    release.claim_id,
+                    task.prd_id,
+                    release.released_at,
+                    release.operator,
+                    release.reason
+                ),
+            },
+        )),
+        None if acknowledged.is_some() => Err(StoreError::ClaimPreparationChanged),
+        _ => Ok(()),
+    }
+}
+
+// Select the latest generation *before* filtering for forced release. A voluntary
+// release clears that identity's history, while another holder cannot erase it.
+fn load_forced_release(
+    conn: &Connection,
+    task_id: &TaskId,
+    actor: &ActorId,
+    claim_id: Option<&ClaimId>,
+    session_id: Option<&str>,
+) -> Result<Option<ForcedRelease>, StoreError> {
+    let row: Option<(String, String, String, String)> = conn
+        .query_row(
+            "WITH held AS (
+                SELECT claim_id, generation, session_id FROM claims
+                WHERE task_id=?1 AND holder=?2 AND (?3 IS NULL OR claim_id=?3)
+             )
+             SELECT json_extract(payload_json, '$.data.claim_id'), actor, timestamp,
+                    json_extract(payload_json, '$.data.reason')
+             FROM events_index
+             WHERE action='claim_released'
+             AND (actor<>?2 OR json_extract(payload_json, '$.data.forced')=1)
+             AND json_extract(payload_json, '$.data.claim_id') IN (
+                (SELECT claim_id FROM held ORDER BY generation DESC LIMIT 1),
+                (SELECT claim_id FROM held WHERE session_id=?4 ORDER BY generation DESC LIMIT 1))
+             ORDER BY seq DESC LIMIT 1",
+            params![
+                task_id.as_str(),
+                actor.as_str(),
+                claim_id.map(ClaimId::as_str),
+                session_id.map(str::trim),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    row.map(|(claim_id, operator, released_at, reason)| {
+        Ok(ForcedRelease {
+            claim_id: ClaimId::new(claim_id)?,
+            operator: ActorId::new(operator)?,
+            released_at: Timestamp::parse_rfc3339_z(&released_at)?,
+            reason,
+        })
+    })
+    .transpose()
 }

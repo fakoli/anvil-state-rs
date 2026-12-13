@@ -146,7 +146,7 @@ pub enum Commands {
     Renew(RenewArgs),
     /// Reap all expired or over-age active claims.
     Reap(ReapArgs),
-    /// Voluntarily release an active claim and free its conflict locks.
+    /// Release a claim as its holder, or use --force with a reason.
     Release(ReleaseArgs),
     /// Render compact/full work packet or canonically hashed `--attempt` view.
     Packet(PacketArgs),
@@ -581,7 +581,7 @@ fn handle_status(global: &GlobalOpts, ws: &ResolvedWorkspace) -> Result<(String,
 
     let default_prd_path = ws.default_prd_path();
     let text = format!(
-        "{} ({}) | schema v{} | events={} | prds={} | tasks={} | active_claims={} | locks={}",
+        "{} ({}) | schema v{} | events={} | prds={} | tasks={} | active_claims={} | locks={}\nState folder {} ({})",
         status.name,
         status.project_id,
         status.schema_version,
@@ -590,6 +590,8 @@ fn handle_status(global: &GlobalOpts, ws: &ResolvedWorkspace) -> Result<(String,
         status.task_count,
         status.active_claim_count,
         status.conflict_lock_count,
+        ws.state_dir.display(),
+        ws.state_reason,
     );
 
     let mut payload = json!({
@@ -606,6 +608,7 @@ fn handle_status(global: &GlobalOpts, ws: &ResolvedWorkspace) -> Result<(String,
         "workspace_key": ws.workspace_key,
         "workspace_dir": ws.workspace_dir.display().to_string(),
         "state_dir": ws.state_dir.display().to_string(),
+        "state_reason": ws.state_reason,
         "managed_prds_dir": ws.managed_prds_dir.display().to_string(),
         "prd_path": default_prd_path.display().to_string(),
         "task_counts_by_status": status_counts,

@@ -671,6 +671,69 @@ fn mcp_stdio_honors_global_cli_flags_and_fails_closed_without_polluting_stdout()
 }
 
 #[test]
+fn mcp_submits_the_exact_task_recovered_by_the_cli() {
+    let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, home, repo) = make_temp_workspace();
+    fs::remove_dir(repo.join(".git")).unwrap();
+    fs::write(repo.join("prd.md"), build_batch_prd(1)).unwrap();
+    let cwd = repo.to_str().unwrap();
+    let cli = |actor, args: &[&str]| {
+        let mut command = vec!["--cwd", cwd, "--actor", actor, "--json"];
+        command.extend_from_slice(args);
+        run_cli_ok(&command, &home)
+    };
+    for args in [
+        &["init"][..],
+        &["prd", "parse"],
+        &["prd", "review"],
+        &["prd", "review", "--approve"],
+        &["plan"],
+        &["review", "tasks", "--ready"],
+    ] {
+        cli("human:lead", args);
+    }
+    cli("worker", &["claim", "T001", "--claim-id", "CLM-FIRST"]);
+    cli(
+        "human:lead",
+        &["release", "CLM-FIRST", "--force", "--reason", "handoff"],
+    );
+    cli("human:lead", &["plan", "--qualify"]);
+    let before = cli("worker", &["show", "default:T001"]);
+    let recovered = cli(
+        "worker",
+        &[
+            "claim",
+            "T001",
+            "--prd",
+            "PRD-default",
+            "--acknowledge-release",
+            "CLM-FIRST",
+        ],
+    );
+    let claim = &recovered["data"]["claim"]["claim_id"];
+    let mut client = StdioMcpProcess::spawn(
+        &["--cwd", cwd, "--actor", "worker", "mcp"],
+        &[("HOME", home.to_str().unwrap())],
+        false,
+    );
+    let (task, _) = client.call_ok_timed("get_task", json!({"task_id":"T001","prd":"PRD-default"}));
+    assert_eq!(task["active_claim"]["claim_id"], *claim);
+    client.call_ok_timed(
+        "submit_progress",
+        json!({"task_id":"T001","prd":"PRD-default","claim":claim,
+        "phase":"build","summary":"checked identity","files":["src/bench_001.rs"]}),
+    );
+    let (submitted, _) = client.call_ok_timed(
+        "submit_completion_evidence",
+        json!({"task_id":"T001","prd":"PRD-default","claim":claim,"commands":[":"]}),
+    );
+    assert_eq!(submitted["status"], "needs_review");
+    client.shutdown_cleanly();
+    let sibling = cli("worker", &["show", "default:T001"]);
+    assert_eq!(sibling["data"], before["data"]);
+}
+
+#[test]
 fn latency_p95_ignores_one_stall_but_catches_sustained_slowness() {
     let p95_with_stalls = |stalls: usize| {
         let mut samples = vec![Duration::from_millis(5); MEASURED_ROUNDS];

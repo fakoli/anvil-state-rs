@@ -866,31 +866,14 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 ],
             )?;
             expect_one_row(rows, event.seq, "task_claimed")?;
-            for file_path in &data.conflict_files {
-                tx.execute(
-                    "INSERT INTO conflict_locks (file_path, claim_id, task_id, prd_id)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        file_path,
-                        data.claim_id.as_str(),
-                        data.task_id.as_str(),
-                        data.prd_id.as_str(),
-                    ],
-                )?;
-            }
-            for group in &data.conflict_groups {
-                let lock_key = claims::encode_conflict_group_lock(group);
-                tx.execute(
-                    "INSERT INTO conflict_locks (file_path, claim_id, task_id, prd_id)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        &lock_key,
-                        data.claim_id.as_str(),
-                        data.task_id.as_str(),
-                        data.prd_id.as_str(),
-                    ],
-                )?;
-            }
+            insert_claim_locks(
+                tx,
+                &data.claim_id,
+                &data.task_id,
+                &data.prd_id,
+                &data.conflict_files,
+                &data.conflict_groups,
+            )?;
         }
         EventPayload::ClaimProgressRecorded(data) => {
             let files_json = canonical_json_string(&data.files_touched)?;
@@ -994,6 +977,38 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             expect_one_row(task_rows, event.seq, "progress_attested_task")?;
         }
         EventPayload::ClaimRenewed(data) => {
+            let claim = load_claim(tx, &data.claim_id)?;
+            if claim.holder != event.actor || data.new_lease_expires_at > claim.max_expires_at {
+                return Err(projection_invariant(
+                    event.seq,
+                    "invalid renewal authority or age".to_owned(),
+                ));
+            }
+            if claim.status == ClaimStatus::Expired {
+                let task = load_task(tx, &claim.task_id)?;
+                claims::check_resume_eligibility(tx, &claim, &task)?;
+                claims::check_resume_reservations(tx, &claim, &task, event.timestamp)?;
+                let restored = resumed_task_status(tx, &claim)?;
+                let rows = tx.execute(
+                    "UPDATE tasks SET status = ?4, active_claim_id = ?1, updated_at = ?2
+                     WHERE task_id = ?3 AND status = 'ready' AND active_claim_id IS NULL",
+                    params![
+                        claim.claim_id.as_str(),
+                        &ts_str,
+                        claim.task_id.as_str(),
+                        restored.to_string()
+                    ],
+                )?;
+                expect_one_row(rows, event.seq, "claim_resumed_task")?;
+                insert_claim_locks(
+                    tx,
+                    &claim.claim_id,
+                    &claim.task_id,
+                    &claim.prd_id,
+                    &claim.conflict_files,
+                    &claim.conflict_groups,
+                )?;
+            }
             let prog_seq =
                 i64::try_from(data.progress_seq).map_err(|_| StoreError::CorruptEventLog {
                     line: 0,
@@ -1002,11 +1017,11 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 })?;
             let rows = tx.execute(
                 "UPDATE claims
-                 SET lease_expires_at = ?1,
+                 SET status = 'active', lease_expires_at = ?1,
                      last_renewed_progress_seq = ?2,
                      renewed_count = renewed_count + 1,
                      updated_at = ?3
-                 WHERE claim_id = ?4 AND task_id = ?5 AND status = 'active'",
+                 WHERE claim_id = ?4 AND task_id = ?5 AND status IN ('active', 'expired')",
                 params![
                     data.new_lease_expires_at.to_rfc3339_z(),
                     prog_seq,
@@ -1140,7 +1155,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             }
             let rows = tx.execute(
                 "UPDATE tasks SET status = ?1, updated_at = ?2
-                 WHERE task_id = ?3 AND active_claim_id = ?4 AND status = 'in_progress'",
+                 WHERE task_id = ?3 AND active_claim_id = ?4 AND status IN ('claimed', 'in_progress')",
                 params![
                     TaskStatus::NeedsReview.to_string(),
                     &ts_str,
@@ -1280,6 +1295,46 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
     upsert_meta(tx, "last_event_seq", &event.seq.to_string())?;
     upsert_meta(tx, "last_event_id", event.id.as_str())?;
     Ok(())
+}
+
+// Reaping returns the task to ready, but resuming the same lease must not
+// reopen an existing submission. Look only at this claim's projected history.
+pub(crate) fn resumed_task_status(
+    conn: &Connection,
+    claim: &ClaimView,
+) -> Result<TaskStatus, StoreError> {
+    let ids = params![claim.task_id.as_str(), claim.claim_id.as_str()];
+    let submitted: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_evidence WHERE task_id=?1 AND claim_id=?2)",
+        ids,
+        |row| row.get(0),
+    )?;
+    if submitted {
+        return Ok(TaskStatus::NeedsReview);
+    }
+    // A non-strict policy can admit an empty bundle with no task_evidence rows.
+    if !load_policy(conn)?.strict_evidence_gate
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events_index WHERE action='evidence_submitted'
+             AND json_extract(payload_json, '$.data.task_id')=?1
+             AND json_extract(payload_json, '$.data.claim_id')=?2)",
+            ids,
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(TaskStatus::NeedsReview);
+    }
+    // Notes count as progress even when they do not advance last_progress_seq.
+    let progressed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM progress_entries WHERE task_id=?1 AND claim_id=?2)",
+        ids,
+        |row| row.get(0),
+    )?;
+    Ok(if progressed {
+        TaskStatus::InProgress
+    } else {
+        TaskStatus::Claimed
+    })
 }
 
 fn projection_invariant(seq: u64, reason: impl Into<String>) -> StoreError {
@@ -2011,6 +2066,17 @@ pub(crate) fn latest_claim_for_task(
         .transpose()
 }
 
+pub(crate) fn checkout_overlaps(
+    git: &anvil_core::ClaimGitContext,
+    branch: Option<&str>,
+    other: &anvil_core::ClaimGitContext,
+    other_branch: Option<&str>,
+) -> bool {
+    git.repository_id == other.repository_id
+        && (git.worktree_root == other.worktree_root
+            || (branch.is_some() && branch == other_branch))
+}
+
 pub(crate) fn check_checkout_available(
     conn: &Connection,
     git: &anvil_core::ClaimGitContext,
@@ -2040,10 +2106,12 @@ pub(crate) fn check_checkout_available(
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let active: anvil_core::ClaimGitContext = serde_json::from_str(&row.get::<_, String>(3)?)?;
-        if git.repository_id == active.repository_id
-            && (git.worktree_root == active.worktree_root
-                || (branch.is_some() && row.get::<_, Option<String>>(2)?.as_deref() == branch))
-        {
+        if checkout_overlaps(
+            git,
+            branch,
+            &active,
+            row.get::<_, Option<String>>(2)?.as_deref(),
+        ) {
             return Err(StoreError::InvalidLease(format!(
                 "Git checkout already in use by {} on {}. Use another worktree or finish that claim.",
                 row.get::<_, String>(1)?,
@@ -2596,4 +2664,40 @@ fn parse_claim_status(raw: &str) -> Result<ClaimStatus, StoreError> {
             "unknown Claim status in SQLite projection: {other:?}"
         ))),
     }
+}
+
+fn insert_claim_locks(
+    tx: &Transaction<'_>,
+    claim_id: &ClaimId,
+    task_id: &TaskId,
+    prd_id: &PrdId,
+    files: &[String],
+    groups: &[String],
+) -> Result<(), StoreError> {
+    for file_path in files {
+        tx.execute(
+            "INSERT INTO conflict_locks (file_path, claim_id, task_id, prd_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+            params![
+                file_path,
+                claim_id.as_str(),
+                task_id.as_str(),
+                prd_id.as_str(),
+            ],
+        )?;
+    }
+    for group in groups {
+        let lock_key = claims::encode_conflict_group_lock(group);
+        tx.execute(
+            "INSERT INTO conflict_locks (file_path, claim_id, task_id, prd_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+            params![
+                &lock_key,
+                claim_id.as_str(),
+                task_id.as_str(),
+                prd_id.as_str(),
+            ],
+        )?;
+    }
+    Ok(())
 }

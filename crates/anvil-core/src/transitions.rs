@@ -1,14 +1,11 @@
 //! Pure, zero-I/O state machine transitions and strict default evidence gates (`R002`, `A005`, `OQ003`).
 //!
 //! Design invariants:
-//! - **Zero I/O, zero wall-clock calls**: every pure entity transition follows
-//!   `(entity, context, clock) -> Result<updated_entity, TransitionError>` without
-//!   mutating inputs in place.
+//! - Validators inspect immutable transition inputs without reading state or a clock.
 //! - **Full 12-status task lifecycle**: `proposed`, `drafted`, `reviewed`, `ready`,
 //!   `claimed`, `in_progress`, `blocked`, `needs_review`, `accepted`, `done`, `rejected`,
 //!   `closed` (legacy `stale` task status is permanently absent).
-//! - **Single source of truth**: pure entity transitions and `validate_*` entry points
-//!   share the exact same fail-closed gate helpers so storage backends have zero bypass path.
+//! - The store validates live writes before appending the events used for replay.
 
 use std::collections::BTreeSet;
 
@@ -363,80 +360,6 @@ impl PrdEntity {
     }
 }
 
-/// Pure in-memory task entity operated on by zero-I/O state-machine transitions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskEntity {
-    /// Owning project identifier.
-    pub project_id: ProjectId,
-    /// Task identifier.
-    pub task_id: TaskId,
-    /// Owning PRD identifier.
-    pub prd_id: PrdId,
-    /// Task title.
-    pub title: String,
-    /// Current lifecycle status (one of the 12 valid statuses).
-    pub status: TaskStatus,
-    /// Explicit acceptance criteria required before `drafted -> reviewed`.
-    pub acceptance_criteria: Vec<String>,
-    /// Declarative verification contract.
-    pub verification_contract: VerificationContract,
-    /// Active claim ID, if currently claimed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_claim_id: Option<ClaimId>,
-    /// Active claim holder actor ID, if currently claimed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_claim_holder: Option<ActorId>,
-    /// Accepted `AcceptanceProof` ID while in `accepted` or `done`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accepted_proof_id: Option<ProofId>,
-    /// Audited reason recorded on block, rejection, invalidation, or closure.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status_reason: Option<String>,
-    /// Audited non-success closure metadata when `status == TaskStatus::Closed`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub closure: Option<TaskClosure>,
-    /// Creation timestamp.
-    pub created_at: Timestamp,
-    /// Last update timestamp.
-    pub updated_at: Timestamp,
-}
-
-impl TaskEntity {
-    /// Build a read-only [`TaskTransitionContext`] pairing this task with external world state.
-    #[must_use]
-    pub fn to_transition_context(
-        &self,
-        prd_lineage: PrdApprovalLineage,
-        unmet_dependencies: Vec<TaskId>,
-    ) -> TaskTransitionContext {
-        TaskTransitionContext {
-            project_id: self.project_id.clone(),
-            task_id: self.task_id.clone(),
-            prd_id: self.prd_id.clone(),
-            prd_lineage,
-            title: self.title.clone(),
-            status: self.status,
-            acceptance_criteria: self.acceptance_criteria.clone(),
-            verification_contract: self.verification_contract.clone(),
-            active_claim_id: self.active_claim_id.clone(),
-            active_claim_holder: self.active_claim_holder.clone(),
-            unmet_dependencies,
-        }
-    }
-}
-
-/// External read-only world context passed to pure [`TaskEntity`] transitions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PureTransitionContext {
-    /// Owning PRD's exact revision and digest approval lineage.
-    pub prd_lineage: PrdApprovalLineage,
-    /// Upstream dependency task IDs not yet in `done`.
-    pub unmet_dependencies: Vec<TaskId>,
-    /// Active evidence and approval gate policy (strict ON by default).
-    pub policy: EvidenceGatePolicy,
-}
-
 /// Complete verified inputs for applying a review decision (`needs_review -> accepted | rejected`).
 #[derive(Debug, Clone, Copy)]
 pub struct TaskReviewInput<'a> {
@@ -538,48 +461,6 @@ pub fn validate_prd_transition(
     }
 
     Ok(())
-}
-
-/// Pure PRD transition: `(prd, to, actor, authority, clock) -> Result<PrdEntity, TransitionError>`.
-pub fn transition_prd(
-    prd: &PrdEntity,
-    to: PrdStatus,
-    actor: &ActorId,
-    authority: Option<&ApprovalAuthority>,
-    clock: Timestamp,
-) -> Result<PrdEntity, TransitionError> {
-    validate_prd_transition(prd.status, to, Some(actor), authority)?;
-
-    let mut updated = prd.clone();
-    updated.status = to;
-    updated.updated_at = clock;
-
-    match to {
-        PrdStatus::Reviewed => {
-            updated.last_reviewed_by = Some(actor.clone());
-            updated.last_reviewed_at = Some(clock);
-        }
-        PrdStatus::Approved => {
-            if prd.revision == 0 {
-                return Err(TransitionError::OwningPrdLineageMismatch {
-                    prd_id: prd.prd_id.to_string(),
-                    reason: "cannot approve PRD at revision 0".to_owned(),
-                });
-            }
-            validate_digest_token(&prd.content_sha256, &prd.prd_id, "content_sha256")?;
-            if let Some(ref mat) = prd.material_sha256 {
-                validate_digest_token(mat, &prd.prd_id, "material_sha256")?;
-            }
-            updated.approved_revision = Some(prd.revision);
-            updated.approved_content_sha256 = Some(prd.content_sha256.clone());
-            updated.approved_material_sha256 = prd.material_sha256.clone();
-            updated.last_reviewed_by = Some(actor.clone());
-            updated.last_reviewed_at = Some(clock);
-        }
-        PrdStatus::Draft | PrdStatus::Superseded | PrdStatus::Archived => {}
-    }
-
-    Ok(updated)
 }
 
 /// Pure PRD revision: bumps revision, updates content/material digests, and demotes
@@ -816,7 +697,7 @@ pub fn validate_task_progress(
     Ok(TaskStatus::InProgress)
 }
 
-/// Validate evidence submission (`in_progress -> needs_review`), enforcing the strict evidence gate.
+/// Validate evidence submission (`claimed | in_progress -> needs_review`), enforcing the strict evidence gate.
 pub fn validate_evidence_submission(
     ctx: &TaskTransitionContext,
     claim_id: &ClaimId,
@@ -830,7 +711,7 @@ pub fn validate_evidence_submission(
             attempted_target: TaskStatus::NeedsReview.to_string(),
         });
     }
-    if ctx.status != TaskStatus::InProgress {
+    if !matches!(ctx.status, TaskStatus::Claimed | TaskStatus::InProgress) {
         return Err(TransitionError::InvalidTaskTransition {
             from: ctx.status.to_string(),
             to: TaskStatus::NeedsReview.to_string(),
@@ -1005,323 +886,6 @@ pub fn validate_invalidate_accepted(
     }
 
     Ok(())
-}
-
-// ============================================================================
-// Pure `(entity, context, clock) -> Result<TaskEntity, TransitionError>` API
-// ============================================================================
-
-/// Pure transition: `proposed -> drafted`.
-pub fn transition_task_proposed_to_drafted(
-    task: &TaskEntity,
-    context: &PureTransitionContext,
-    clock: Timestamp,
-) -> Result<TaskEntity, TransitionError> {
-    let ctx = task.to_transition_context(
-        context.prd_lineage.clone(),
-        context.unmet_dependencies.clone(),
-    );
-    validate_task_status_transition(&ctx, TaskStatus::Drafted, None, context.policy)?;
-    let mut updated = task.clone();
-    updated.status = TaskStatus::Drafted;
-    updated.updated_at = clock;
-    Ok(updated)
-}
-
-/// Pure transition: `drafted -> reviewed` (enforces non-empty acceptance criteria and verification commands).
-pub fn transition_task_drafted_to_reviewed(
-    task: &TaskEntity,
-    context: &PureTransitionContext,
-    clock: Timestamp,
-) -> Result<TaskEntity, TransitionError> {
-    let ctx = task.to_transition_context(
-        context.prd_lineage.clone(),
-        context.unmet_dependencies.clone(),
-    );
-    validate_task_status_transition(&ctx, TaskStatus::Reviewed, None, context.policy)?;
-    let mut updated = task.clone();
-    updated.status = TaskStatus::Reviewed;
-    updated.updated_at = clock;
-    Ok(updated)
-}
-
-/// Pure transition: `reviewed -> ready` (enforces approved owning PRD lineage + readiness gate).
-pub fn transition_task_reviewed_to_ready(
-    task: &TaskEntity,
-    context: &PureTransitionContext,
-    clock: Timestamp,
-) -> Result<TaskEntity, TransitionError> {
-    let ctx = task.to_transition_context(
-        context.prd_lineage.clone(),
-        context.unmet_dependencies.clone(),
-    );
-    validate_task_status_transition(&ctx, TaskStatus::Ready, None, context.policy)?;
-    let mut updated = task.clone();
-    updated.status = TaskStatus::Ready;
-    updated.updated_at = clock;
-    Ok(updated)
-}
-
-/// Pure transition: `ready -> claimed` (enforces approved owning PRD lineage + dependencies).
-pub fn transition_task_ready_to_claimed(
-    task: &TaskEntity,
-    context: &PureTransitionContext,
-    claim_id: ClaimId,
-    holder: ActorId,
-    clock: Timestamp,
-) -> Result<TaskEntity, TransitionError> {
-    let ctx = task.to_transition_context(
-        context.prd_lineage.clone(),
-        context.unmet_dependencies.clone(),
-    );
-    validate_task_claim(&ctx)?;
-    let mut updated = task.clone();
-    updated.status = TaskStatus::Claimed;
-    updated.active_claim_id = Some(claim_id);
-    updated.active_claim_holder = Some(holder);
-    updated.updated_at = clock;
-    Ok(updated)
-}
-
-/// Pure transition: `claimed | in_progress -> in_progress`.
-pub fn transition_task_record_progress(
-    task: &TaskEntity,
-    context: &PureTransitionContext,
-    claim_id: &ClaimId,
-    actor: &ActorId,
-    clock: Timestamp,
-) -> Result<TaskEntity, TransitionError> {
-    let ctx = task.to_transition_context(
-        context.prd_lineage.clone(),
-        context.unmet_dependencies.clone(),
-    );
-    let next_status = validate_task_progress(&ctx, claim_id, actor)?;
-    let mut updated = task.clone();
-    updated.status = next_status;
-    updated.updated_at = clock;
-    Ok(updated)
-}
-
-/// Pure transition: `(ready | claimed | in_progress | needs_review) -> blocked`.
-pub fn transition_task_to_blocked(
-    task: &TaskEntity,
-    context: &PureTransitionContext,
-    reason: &str,
-    clock: Timestamp,
-) -> Result<TaskEntity, TransitionError> {
-    let ctx = task.to_transition_context(
-        context.prd_lineage.clone(),
-        context.unmet_dependencies.clone(),
-    );
-    validate_task_status_transition(&ctx, TaskStatus::Blocked, Some(reason), context.policy)?;
-    let mut updated = task.clone();
-    updated.status = TaskStatus::Blocked;
-    updated.status_reason = Some(reason.trim().to_owned());
-    updated.updated_at = clock;
-    Ok(updated)
-}
-
-/// Pure transition: `blocked -> drafted | ready | in_progress`.
-pub fn transition_task_unblock(
-    task: &TaskEntity,
-    context: &PureTransitionContext,
-    target: TaskStatus,
-    clock: Timestamp,
-) -> Result<TaskEntity, TransitionError> {
-    if task.status.is_accepted() {
-        return Err(TransitionError::AcceptedTaskImmutable {
-            task_id: task.task_id.to_string(),
-            attempted_target: target.to_string(),
-        });
-    }
-    if !matches!(
-        target,
-        TaskStatus::Drafted | TaskStatus::Ready | TaskStatus::InProgress
-    ) {
-        return Err(TransitionError::InvalidTaskTransition {
-            from: task.status.to_string(),
-            to: target.to_string(),
-        });
-    }
-    let ctx = task.to_transition_context(
-        context.prd_lineage.clone(),
-        context.unmet_dependencies.clone(),
-    );
-    validate_task_status_transition(&ctx, target, None, context.policy)?;
-    let mut updated = task.clone();
-    updated.status = target;
-    updated.status_reason = None;
-    updated.updated_at = clock;
-    Ok(updated)
-}
-
-/// Pure transition: `in_progress -> needs_review` (enforces strict default evidence gate).
-pub fn transition_task_in_progress_to_needs_review(
-    task: &TaskEntity,
-    context: &PureTransitionContext,
-    claim_id: &ClaimId,
-    actor: &ActorId,
-    evidence: &EvidenceBundle,
-    clock: Timestamp,
-) -> Result<TaskEntity, TransitionError> {
-    let ctx = task.to_transition_context(
-        context.prd_lineage.clone(),
-        context.unmet_dependencies.clone(),
-    );
-    validate_evidence_submission(&ctx, claim_id, actor, evidence, context.policy)?;
-    let mut updated = task.clone();
-    updated.status = TaskStatus::NeedsReview;
-    updated.updated_at = clock;
-    Ok(updated)
-}
-
-/// Pure transition: `needs_review -> accepted | rejected`.
-pub fn transition_task_apply_review(
-    task: &TaskEntity,
-    context: &PureTransitionContext,
-    input: &TaskReviewInput<'_>,
-    clock: Timestamp,
-) -> Result<TaskEntity, TransitionError> {
-    let ctx = task.to_transition_context(
-        context.prd_lineage.clone(),
-        context.unmet_dependencies.clone(),
-    );
-    let target = validate_task_review(&ctx, input, context.policy)?;
-    let mut updated = task.clone();
-    updated.status = target;
-    updated.updated_at = clock;
-    match target {
-        TaskStatus::Accepted => {
-            updated.accepted_proof_id = Some(input.acceptance.id.clone());
-            updated.status_reason = input
-                .acceptance
-                .rationale
-                .as_deref()
-                .map(|r| r.trim().to_owned())
-                .filter(|r| !r.is_empty());
-        }
-        TaskStatus::Rejected => {
-            updated.active_claim_id = None;
-            updated.active_claim_holder = None;
-            updated.accepted_proof_id = None;
-            updated.status_reason = input
-                .acceptance
-                .rationale
-                .as_deref()
-                .map(|r| r.trim().to_owned());
-        }
-        _ => {}
-    }
-    Ok(updated)
-}
-
-/// Pure transition: `accepted -> done`.
-pub fn transition_task_accepted_to_done(
-    task: &TaskEntity,
-    context: &PureTransitionContext,
-    input: &TaskCompletionInput<'_>,
-    clock: Timestamp,
-) -> Result<TaskEntity, TransitionError> {
-    let ctx = task.to_transition_context(
-        context.prd_lineage.clone(),
-        context.unmet_dependencies.clone(),
-    );
-    validate_task_completion(&ctx, input, context.policy)?;
-    if task.accepted_proof_id.as_ref() != Some(&input.acceptance.id) {
-        return Err(TransitionError::EvidenceGateFailed {
-            reason: format!(
-                "completion AcceptanceProof {} does not match recorded accepted proof {:?}",
-                input.acceptance.id, task.accepted_proof_id
-            ),
-        });
-    }
-    let mut updated = task.clone();
-    updated.status = TaskStatus::Done;
-    updated.active_claim_id = None;
-    updated.active_claim_holder = None;
-    updated.updated_at = clock;
-    Ok(updated)
-}
-
-/// Pure explicit `invalidate-accepted` reopen: `accepted -> rejected`.
-pub fn transition_task_invalidate_accepted(
-    task: &TaskEntity,
-    context: &PureTransitionContext,
-    request: &AcceptedInvalidationRequest,
-    clock: Timestamp,
-) -> Result<TaskEntity, TransitionError> {
-    let ctx = task.to_transition_context(
-        context.prd_lineage.clone(),
-        context.unmet_dependencies.clone(),
-    );
-    if task.status != TaskStatus::Accepted {
-        return Err(TransitionError::InvalidTaskTransition {
-            from: task.status.to_string(),
-            to: TaskStatus::Rejected.to_string(),
-        });
-    }
-    let recorded_proof_id = task.accepted_proof_id.as_ref().ok_or_else(|| {
-        TransitionError::AcceptanceInvalidationFailed {
-            reason: "accepted task is missing recorded accepted_proof_id".to_owned(),
-        }
-    })?;
-    validate_invalidate_accepted(&ctx, recorded_proof_id, request)?;
-    let mut updated = task.clone();
-    updated.status = TaskStatus::Rejected;
-    updated.active_claim_id = None;
-    updated.active_claim_holder = None;
-    updated.accepted_proof_id = None;
-    updated.status_reason = Some(request.reason.trim().to_owned());
-    updated.updated_at = clock;
-    Ok(updated)
-}
-
-/// Pure transition: `rejected -> drafted`.
-pub fn transition_task_rejected_to_drafted(
-    task: &TaskEntity,
-    context: &PureTransitionContext,
-    clock: Timestamp,
-) -> Result<TaskEntity, TransitionError> {
-    let ctx = task.to_transition_context(
-        context.prd_lineage.clone(),
-        context.unmet_dependencies.clone(),
-    );
-    validate_task_status_transition(&ctx, TaskStatus::Drafted, None, context.policy)?;
-    let mut updated = task.clone();
-    updated.status = TaskStatus::Drafted;
-    updated.status_reason = None;
-    updated.updated_at = clock;
-    Ok(updated)
-}
-
-/// Pure transition: non-success audited closure (`* -> closed`, forbidden from `accepted`/`done`/`closed`).
-pub fn transition_task_to_closed(
-    task: &TaskEntity,
-    context: &PureTransitionContext,
-    resolution: ClosureResolution,
-    reason: &str,
-    closed_by: ActorId,
-    clock: Timestamp,
-) -> Result<TaskEntity, TransitionError> {
-    let ctx = task.to_transition_context(
-        context.prd_lineage.clone(),
-        context.unmet_dependencies.clone(),
-    );
-    let closure = TaskClosure {
-        resolution,
-        reason: reason.trim().to_owned(),
-        closed_by,
-        closed_at: clock,
-    };
-    validate_task_closure(&ctx, &closure)?;
-    let mut updated = task.clone();
-    updated.status = TaskStatus::Closed;
-    updated.active_claim_id = None;
-    updated.active_claim_holder = None;
-    updated.status_reason = Some(closure.reason.clone());
-    updated.closure = Some(closure);
-    updated.updated_at = clock;
-    Ok(updated)
 }
 
 // ============================================================================
