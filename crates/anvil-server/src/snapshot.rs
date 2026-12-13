@@ -5541,7 +5541,7 @@ impl FrontierRevision {
             }
         }
         if let Some(commit) = commit {
-            hasher.update(commit.change.to_be_bytes());
+            commit.hash_identity(&mut hasher);
         }
         let hex_digest = hex::encode(hasher.finalize());
         Some(hex_digest.chars().take(16).collect())
@@ -5606,6 +5606,10 @@ impl WalCommit {
 
     fn same_commit(&self, old: &Self) -> bool {
         Arc::ptr_eq(&self.index, &old.index) && self.change == old.change
+    }
+
+    fn hash_identity(&self, hasher: &mut Sha256) {
+        hasher.update(self.change.to_be_bytes());
     }
 }
 
@@ -5715,11 +5719,31 @@ impl PortableWalCommit {
         })
     }
 
+    fn hash_identity(&self, hasher: &mut Sha256) {
+        // Distinct WAL generations can have identical iChange and file stamps.
+        hasher.update(self.header);
+    }
+
     fn same_commit(&self, old: &Self) -> bool {
-        self.index_created == old.index_created
-            && self.database_created == old.database_created
-            && self.change == old.change
-            && self.image.zip(old.image).is_none_or(|(a, b)| a == b)
+        if self.index_created != old.index_created
+            || self.database_created != old.database_created
+            || self.change != old.change
+        {
+            return false;
+        }
+        // NTFS can reuse creation times. Require the same validated header
+        // or the exact transition made by SQLite's walRestartHdr: mxFrame
+        // clears, salt-1 increments (big endian), salt-2 is randomized, and
+        // page count, page size and the last committed checksum are preserved.
+        let first_salt = |h: &[u8; 48]| u32::from_be_bytes([h[32], h[33], h[34], h[35]]);
+        let prior = &old.header;
+        let current = &self.header;
+        current == prior
+            || (prior[16..20] != [0; 4]
+                && current[16..20] == [0; 4]
+                && current[..16] == prior[..16]
+                && current[20..32] == prior[20..32]
+                && first_salt(current) == first_salt(prior).wrapping_add(1))
     }
 
     fn projected_image(
@@ -6893,6 +6917,18 @@ mod frontier_tests {
         Ok(())
     }
 
+    fn copy_portable_fixture(source_dir: &Path, dir: &Path) -> std::io::Result<()> {
+        for name in [STATE_DB_FILENAME, "state.db-shm", "state.db-wal"] {
+            let source = source_dir.join(name);
+            if source.exists() {
+                fs::copy(source, dir.join(name))?;
+            } else if dir.join(name).exists() {
+                fs::remove_file(dir.join(name))?;
+            }
+        }
+        Ok(())
+    }
+
     // Exercise the non-Unix observer on inert fixture copies, including on
     // POSIX where using it against an active DB would disturb SQLite's locks.
     fn portable_checkpoint(reopen: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -6910,18 +6946,7 @@ mod frontier_tests {
              UPDATE demo SET value='bravo';
              UPDATE demo SET value='gamma'",
         )?;
-        let copy_state = || -> std::io::Result<()> {
-            for name in [STATE_DB_FILENAME, "state.db-shm", "state.db-wal"] {
-                let source = temp.path().join(name);
-                if source.exists() {
-                    fs::copy(source, dir.join(name))?;
-                } else if dir.join(name).exists() {
-                    fs::remove_file(dir.join(name))?;
-                }
-            }
-            Ok(())
-        };
-        copy_state()?;
+        copy_portable_fixture(temp.path(), dir)?;
         let observed = PortableWalCommit::observe(dir, FrontierRevision::read(dir), None)
             .ok_or("missing original commit")?;
         drop(writer);
@@ -6929,10 +6954,10 @@ mod frontier_tests {
             let reader = anvil_store::open_readonly_connection(&path)?;
             let value: String = reader.query_row("SELECT value FROM demo", [], |row| row.get(0))?;
             assert_eq!(value, "gamma");
-            copy_state()?;
+            copy_portable_fixture(temp.path(), dir)?;
             assert_eq!(dir.join("state.db-wal").metadata()?.len(), 0);
         } else {
-            copy_state()?;
+            copy_portable_fixture(temp.path(), dir)?;
             assert!(!dir.join("state.db-shm").exists());
         }
         let scan = || PortableWalCommit::observe(dir, FrontierRevision::read(dir), Some(&observed));
@@ -6945,7 +6970,7 @@ mod frontier_tests {
         let another = anvil_store::open_connection(&path, false)?;
         another.execute_batch("UPDATE other SET value='later'")?;
         drop(another);
-        copy_state()?;
+        copy_portable_fixture(temp.path(), dir)?;
         assert!(scan().is_none_or(|new| !new.same_commit(&observed)));
         Ok(())
     }
@@ -6961,6 +6986,54 @@ mod frontier_tests {
     }
 
     #[test]
+    fn portable_recreated_index_with_matching_creation_time_is_a_new_generation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(STATE_DB_FILENAME);
+        let copy = tempfile::tempdir()?;
+        let dir = copy.path();
+        let snapshot = || -> Result<PortableWalCommit, Box<dyn std::error::Error>> {
+            copy_portable_fixture(temp.path(), dir)?;
+            let mut current = PortableWalCommit::observe(dir, FrontierRevision::read(dir), None)
+                .ok_or("no sample")?;
+            // NTFS tunneling can restore creation times after delete/recreate.
+            // Model a database too large for the optional whole-image digest.
+            current.index_created = UNIX_EPOCH;
+            current.database_created = UNIX_EPOCH;
+            current.image = None;
+            Ok(current)
+        };
+        let setup = anvil_store::open_connection(&path, true)?;
+        setup.execute_batch("CREATE TABLE demo(value TEXT); INSERT INTO demo VALUES('alpha')")?;
+        drop(setup);
+        let first = anvil_store::open_connection(&path, false)?;
+        first.execute_batch("UPDATE demo SET value='bravo'")?;
+        let observed = snapshot()?;
+        assert!(snapshot()?.same_commit(&observed));
+        first.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        assert!(snapshot()?.same_commit(&observed));
+        drop(first);
+        let second = anvil_store::open_connection(&path, false)?;
+        second.execute_batch("UPDATE demo SET value='gamma'")?;
+        let changed = snapshot()?;
+        second.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let truncated = snapshot()?;
+        assert_eq!(observed.change, changed.change);
+        assert_eq!(observed.change, truncated.change);
+        assert!(truncated.same_commit(&changed));
+        assert!(!truncated.same_commit(&observed));
+        assert!(!changed.same_commit(&observed));
+        let identity = |sample: &PortableWalCommit| {
+            let mut hasher = Sha256::new();
+            sample.hash_identity(&mut hasher);
+            hasher.finalize()
+        };
+        assert_ne!(identity(&changed), identity(&observed));
+        assert_ne!(identity(&truncated), identity(&observed));
+        Ok(())
+    }
+
+    #[test]
     fn portable_checkpoint_validates_wal_and_bounds() -> Result<(), Box<dyn std::error::Error>> {
         for size in [512, 65_536] {
             let temp = tempfile::tempdir()?;
@@ -6972,9 +7045,7 @@ mod frontier_tests {
                 "PRAGMA page_size={size}; PRAGMA journal_mode=WAL;
                  CREATE TABLE demo(value TEXT); INSERT INTO demo VALUES('alpha')"
             ))?;
-            for name in [STATE_DB_FILENAME, "state.db-shm", "state.db-wal"] {
-                fs::copy(source.path().join(name), dir.join(name))?;
-            }
+            copy_portable_fixture(source.path(), dir)?;
             drop(writer);
             let observe = || PortableWalCommit::observe(dir, FrontierRevision::read(dir), None);
             let original = observe().ok_or("no index")?;
