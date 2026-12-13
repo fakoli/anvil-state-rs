@@ -513,7 +513,9 @@ fn planning_compact_work_packet_preserves_verification_proofs_and_scoped_assumpt
     assert!(compact.markdown.contains("A002"));
     assert!(!compact.markdown.contains("A003"));
     assert!(compact.markdown.contains("anvil-rs submit"));
-    assert!(compact.markdown.contains("--actor rust-builder --cmd"));
+    assert!(compact.markdown.contains(
+        "submit T010 --prd PRD-default --claim CLM-C32260B7F --actor rust-builder --cmd"
+    ));
     assert!(canonical_json_bytes(&compact).is_ok());
 
     let mut full_input = input;
@@ -521,7 +523,9 @@ fn planning_compact_work_packet_preserves_verification_proofs_and_scoped_assumpt
     let full = render_work_packet(&full_input);
     assert_eq!(full.variant, PacketVariant::Full);
     assert!(full.markdown.contains("anvil-rs submit"));
-    assert!(full.markdown.contains("--actor rust-builder --cmd"));
+    assert!(full.markdown.contains(
+        "submit T010 --prd PRD-default --claim CLM-C32260B7F --actor rust-builder --cmd"
+    ));
     assert_eq!(full.json.required_proofs, compact.json.required_proofs);
     assert_eq!(
         full.json.dependencies_completed,

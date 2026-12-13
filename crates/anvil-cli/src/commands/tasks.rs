@@ -606,7 +606,7 @@ pub fn handle_next(
         None,
     )?;
     let scope = global.prd.as_deref().map(normalize_prd_input).transpose()?;
-    let offer = claims::next(
+    let task = claims::next(
         &ws.state_dir,
         scope.as_ref(),
         &actor,
@@ -614,28 +614,31 @@ pub fn handle_next(
         now,
         &ws.working_dir,
     )?;
-    let task = offer.as_ref().map(|offer| &offer.task);
-    let text = offer.as_ref().map_or_else(
+    // Preserve the stored ID. A qualified alias can later become a different
+    // task if the same PRD is planned again with --qualify.
+    let required_prd = task
+        .as_ref()
+        .filter(|t| t.task_id.prd_prefix().is_none())
+        .map(|t| &t.prd_id);
+    let text = task.as_ref().map_or_else(
         || "No available work".to_owned(),
-        |offer| {
-            let scope = if offer.requires_scope {
-                format!(" --prd {}", offer.task.prd_id)
-            } else {
-                String::new()
-            };
+        |task| {
+            let scope = required_prd
+                .map(|prd| format!(" --prd {prd}"))
+                .unwrap_or_default();
             format!(
                 "Next eligible task: {}{scope}{} — {}",
-                offer.reference,
-                unplanned_marker(offer.task.unplanned),
-                offer.task.title
+                task.task_id,
+                unplanned_marker(task.unplanned),
+                task.title
             )
         },
     );
     Ok((
         text,
         json!({
-            "offered_task_id": offer.as_ref().map(|offer| &offer.reference),
-            "required_prd": offer.as_ref().filter(|offer|offer.requires_scope).map(|offer| &offer.task.prd_id),
+            "offered_task_id": task.as_ref().map(|task| &task.task_id),
+            "required_prd": required_prd,
             "task": task.as_ref().map(|t| json!({
                 "task_id": t.task_id, "unplanned": t.unplanned, "prd_id": t.prd_id,
                 "title": t.title, "status": t.status,
@@ -685,8 +688,7 @@ pub fn handle_claim(
                     base_ref: args.base_ref.as_deref(),
                 },
             )?
-            .ok_or_else(|| CliError::NotFound("No available work".to_owned()))?
-            .task;
+            .ok_or_else(|| CliError::NotFound("No available work".to_owned()))?;
             (
                 task.task_id.clone(),
                 Some(anvil_store::store::ClaimPrecondition {

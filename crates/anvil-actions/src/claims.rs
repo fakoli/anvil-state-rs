@@ -57,48 +57,6 @@ pub struct CheckoutOptions<'a> {
     pub base_ref: Option<&'a str>,
 }
 
-#[derive(Debug)]
-pub struct TaskOffer {
-    pub task: TaskView,
-    pub reference: TaskId,
-    pub requires_scope: bool,
-}
-
-// A stored bare ID can share a suffix with another PRD or even a qualified
-// sibling in the same PRD. Only suggest an alias if it resolves back exactly.
-fn task_offer(task: &TaskView, all: &[TaskView]) -> TaskOffer {
-    let mut reference = task.task_id.clone();
-    let mut requires_scope = false;
-    if task.task_id.prd_prefix().is_none()
-        && all.iter().any(|other| {
-            other.task_id != task.task_id && other.task_id.bare_part() == task.task_id.as_str()
-        })
-    {
-        let alias = TaskId::qualify(
-            crate::workspace::prd_slug(&task.prd_id),
-            task.task_id.as_str(),
-        );
-        if let Ok(alias) = alias
-            && let Ok(Some(resolved)) = crate::workspace::resolve_scoped_task(&alias, None, |id| {
-                Ok(all
-                    .iter()
-                    .find(|other| other.task_id == *id)
-                    .map(|other| other.prd_id.clone()))
-            })
-            && resolved == task.task_id
-        {
-            reference = alias;
-        } else {
-            requires_scope = true;
-        }
-    }
-    TaskOffer {
-        task: task.clone(),
-        reference,
-        requires_scope,
-    }
-}
-
 /// Select from one consistent read. No lease is consumed or reaped here.
 /// A claim must repeat preflight and recheck under the writer lock.
 pub fn next(
@@ -108,7 +66,7 @@ pub fn next(
     session_id: Option<&str>,
     now: Timestamp,
     working_dir: &Path,
-) -> Result<Option<TaskOffer>, Refusal> {
+) -> Result<Option<TaskView>, Refusal> {
     next_with_checkout(
         state_dir,
         prd,
@@ -128,22 +86,19 @@ pub fn next_with_checkout(
     now: Timestamp,
     working_dir: &Path,
     checkout: CheckoutOptions<'_>,
-) -> Result<Option<TaskOffer>, Refusal> {
+) -> Result<Option<TaskView>, Refusal> {
     let reader = ReadOnlyStore::open_consistent_read(state_dir)?;
-    let all = reader.list_tasks()?;
-    let mut tasks: Vec<_> = all
-        .iter()
-        .filter(|task| {
-            prd.is_none_or(|id| id == &task.prd_id)
-                && matches!(
-                    task.status,
-                    TaskStatus::Ready
-                        | TaskStatus::Claimed
-                        | TaskStatus::InProgress
-                        | TaskStatus::NeedsReview
-                )
-        })
-        .collect();
+    let mut tasks = reader.list_tasks()?;
+    tasks.retain(|task| {
+        prd.is_none_or(|id| id == &task.prd_id)
+            && matches!(
+                task.status,
+                TaskStatus::Ready
+                    | TaskStatus::Claimed
+                    | TaskStatus::InProgress
+                    | TaskStatus::NeedsReview
+            )
+    });
     // The projection already orders ties by task ID. Keep that order stable.
     tasks.sort_by_key(|task| (std::cmp::Reverse(task.priority), task.created_at));
     let reservations = reader
@@ -160,13 +115,13 @@ pub fn next_with_checkout(
     // resumed branch) or all of them. Keep a useful diagnostic on exhaustion.
     let mut checkout_error = None;
     for task in tasks {
-        let availability = reader.claim_availability(task, actor, session_id, now)?;
+        let availability = reader.claim_availability(&task, actor, session_id, now)?;
         if !availability.transition_allowed || availability.handoff.is_some() {
             continue;
         }
         let previous = previous_worktree(&reader, availability.latest, now)?;
-        match checkout_available(repo.as_ref(), task, previous, &reservations, &checkout) {
-            Ok(true) => return Ok(Some(task_offer(task, &all))),
+        match checkout_available(repo.as_ref(), &task, previous, &reservations, &checkout) {
+            Ok(true) => return Ok(Some(task)),
             Ok(false) => continue,
             Err(error)
                 if matches!(

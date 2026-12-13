@@ -7601,7 +7601,7 @@ fn next_reads_released_claims_before_git_context_migration() {
 
 #[test]
 fn next_reference_reclaims_the_offered_task_across_prds() {
-    for same_owner in [false, true] {
+    for (plan_before_offer, plan_after_offer) in [(false, false), (true, false), (false, true)] {
         let temp = ready_project();
         let repo = temp.path();
         plan_source(
@@ -7611,7 +7611,7 @@ fn next_reference_reclaims_the_offered_task_across_prds() {
             &sample_prd_markdown("Other"),
             true,
         );
-        if same_owner {
+        if plan_before_offer {
             lease_command(
                 repo,
                 "lead",
@@ -7623,10 +7623,40 @@ fn next_reference_reclaims_the_offered_task_across_prds() {
         assert_eq!(offer["data"]["task"]["task_id"], "T001");
         let reference = offer["data"]["offered_task_id"].as_str().unwrap();
         let mut args = vec!["claim", reference];
-        if same_owner {
-            args.extend(["--prd", offer["data"]["required_prd"].as_str().unwrap()]);
+        if plan_after_offer {
+            lease_command(
+                repo,
+                "lead",
+                &["plan", "--prd", "default", "--qualify"],
+                true,
+            );
         }
+        assert_eq!(reference, "T001");
+        args.extend(["--prd", offer["data"]["required_prd"].as_str().unwrap()]);
         let claim = lease_command(repo, "worker", &args, true);
         assert_eq!(claim["data"]["claim"]["task_id"], "T001");
+        args[0] = "packet";
+        let packet = lease_command(repo, "worker", &args, true);
+        let markdown = packet["data"]["markdown"].as_str().unwrap();
+        let (prefix, _) = markdown.rsplit_once(" --cmd '<check>'").unwrap();
+        let (_, submit) = prefix.rsplit_once("`anvil-rs ").unwrap();
+        assert!(submit.contains(&format!(
+            "--claim {}",
+            claim["data"]["claim"]["claim_id"].as_str().unwrap()
+        )));
+        let mut command = vec!["--json"];
+        command.extend(submit.split_ascii_whitespace());
+        command.extend(["--cmd", "printf 'core-ok'"]);
+        let mut env = vec![("HOME", repo.to_str().unwrap())];
+        if plan_after_offer {
+            env.push(("ANVIL_PRD", "other"));
+        }
+        let (ok, result, _, err) = run_cli_with_env(Some(repo), &env, &command);
+        assert!(ok, "{command:?} {result} {err}");
+        assert_eq!(result["data"]["task_id"], "T001");
+        assert_eq!(
+            result["data"]["claim_id"],
+            claim["data"]["claim"]["claim_id"]
+        );
     }
 }
