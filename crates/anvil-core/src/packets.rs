@@ -459,6 +459,17 @@ fn sanitize_single_line(text: &str) -> String {
         .collect()
 }
 
+/// Keep terminal previews distinct from the literal commands used for proof matching.
+#[must_use]
+pub fn display_verification_command(command: &str) -> String {
+    let preview = sanitize_single_line(&redact_text(command));
+    if preview == command {
+        preview
+    } else {
+        format!("[display only, see --json for exact checks] {preview}")
+    }
+}
+
 fn sanitize_multiline(text: &str) -> String {
     text.chars()
         .map(|c| {
@@ -916,7 +927,7 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
     if !input.verification.required_commands.is_empty() {
         lines.push("Commands:".to_owned());
         for cmd in &input.verification.required_commands {
-            lines.push(format!("- `{}`", sanitize_single_line(cmd)));
+            lines.push(format!("- `{}`", display_verification_command(cmd)));
         }
         lines.push(String::new());
     }
@@ -944,7 +955,11 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
             lines.push(format!(
                 "- [{}] {}",
                 req.kind,
-                sanitize_single_line(&req.label)
+                if req.command.is_some() {
+                    display_verification_command(&req.label)
+                } else {
+                    sanitize_single_line(&req.label)
+                }
             ));
         }
         lines.push(String::new());

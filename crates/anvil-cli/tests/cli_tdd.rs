@@ -7596,6 +7596,32 @@ fn gap_plan_4_packet_and_task_keep_checks_and_dependencies_without_scores() {
 }
 
 #[test]
+fn displayed_checks_distinguish_literal_commands_from_previews() {
+    let command = "printf 'a\tb\u{2028}c\u{2029}d'";
+    let project =
+        prepare_project(&sample_prd_markdown("Checks").replace("printf 'cli-ok'", command));
+    for action in ["show", "packet"] {
+        let text = lookup_text(project.path(), &[action, "T002"]);
+        assert!(
+            text.contains("display only") && text.contains("--json"),
+            "{text}"
+        );
+        assert!(!text.contains(['\u{2028}', '\u{2029}']), "{text}");
+        if action == "packet" {
+            assert_eq!(text.matches("display only").count(), 2, "{text}");
+        }
+        let output = lease_command(project.path(), "lead", &[action, "T002"], true);
+        let data = &output["data"];
+        let checks = if action == "show" {
+            &data["verification_commands"]
+        } else {
+            &data["packet"]["verification"]["required_commands"]
+        };
+        assert_eq!(checks[0], command);
+    }
+}
+
+#[test]
 fn gap_plan_5_next_omits_review_tiers_risk_ceilings_and_governor_controls() {
     let project = ready_project();
     let repo = project.path();
@@ -7687,8 +7713,9 @@ fn next_reference_reclaims_the_offered_task_across_prds() {
         let mut env = vec![("HOME", repo.to_str().unwrap())];
         if plan_after_offer {
             env.extend([("ANVIL_PRD", "other"), ("ANVIL_SESSION_ID", "ambient")]);
-            let (ok, _, _, _) = run_cli_with_env(Some(repo), &env, &command);
+            let (ok, rejected, _, _) = run_cli_with_env(Some(repo), &env, &command);
             assert!(!ok, "a different session must be refused");
+            assert_eq!(rejected["error"]["code"], "stale_claim");
             assert!(markdown.contains("repeat the same `--session-id`"));
             command.extend(["--session-id", "original"]);
         }

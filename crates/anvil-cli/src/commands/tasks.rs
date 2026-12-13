@@ -430,7 +430,7 @@ pub fn handle_show(
         let _ = write!(
             text,
             "\n  - {}",
-            redact_text(command).replace(char::is_control, " ")
+            anvil_core::packets::display_verification_command(command)
         );
     }
     let overlaps = task_overlaps(task, &tasks, &holders, &mut text);
