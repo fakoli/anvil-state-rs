@@ -873,7 +873,7 @@ textarea {
 }
 
 .lens-header,
-.bundle-card-top {
+.lens-card-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -900,7 +900,7 @@ textarea {
 }
 
 .inbox-item-card,
-.bundle-card {
+.lens-card {
   display: flex;
   flex-direction: column;
   gap: var(--space-xs);

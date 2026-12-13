@@ -2,16 +2,6 @@ import { validateBearerToken, validateHostUrl } from "../state/hosts";
 import type {
   ActionConfirmation,
   ApiV2ErrorEnvelope,
-  BundleCheckpointConfirmRequestV2,
-  BundleCheckpointOutcomeV2,
-  BundleCheckpointPreviewRequestV2,
-  BundleClaimConfirmRequestV2,
-  BundleClaimOutcomeV2,
-  BundleClaimPreviewRequestV2,
-  BundleCreateConfirmRequestV2,
-  BundleCreateOutcomeV2,
-  BundleCreatePreviewRequestV2,
-  BundlesResponseV2,
   CatalogResponseV2,
   ClaimRenewConfirmRequestV2,
   ClaimRenewOutcomeV2,
@@ -62,7 +52,6 @@ import type {
 
 const REPO_ID_RE = /^[0-9a-f]{24}$/;
 const SAFE_PRD_TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const SAFE_BUNDLE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 
 export interface RequestOptions {
   signal?: AbortSignal;
@@ -103,40 +92,11 @@ export function assertValidPrdOrTaskId(value: string, field: "prd_id" | "task_id
   return value;
 }
 
-export function encodeBundleId(bundleId: string): string {
-  if (!SAFE_BUNDLE_ID_RE.test(bundleId) || bundleId.includes("..")) {
-    throw new ApiV2ClientError(400, "invalid_identifier", "Invalid bundle_id identifier.");
-  }
-  return encodeURIComponent(bundleId);
-}
-
 function assertValidJobId(jobId: string): string {
   if (!SAFE_PRD_TASK_ID_RE.test(jobId) || jobId.includes("..")) {
     throw new ApiV2ClientError(400, "invalid_identifier", "Invalid job_id identifier.");
   }
   return encodeURIComponent(jobId);
-}
-
-function assertValidPrUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  if (!trimmed || /\s/.test(trimmed) || trimmed.includes("@")) {
-    throw new ApiV2ClientError(400, "invalid_request", "Invalid PR URL.");
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new ApiV2ClientError(400, "invalid_request", "Malformed PR URL.");
-  }
-  if (
-    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
-    !parsed.hostname ||
-    parsed.username !== "" ||
-    parsed.password !== ""
-  ) {
-    throw new ApiV2ClientError(400, "invalid_request", "PR URL must be http(s) without userinfo.");
-  }
-  return trimmed;
 }
 
 function defaultErrorMessageForStatus(status: number): string {
@@ -148,7 +108,7 @@ function defaultErrorMessageForStatus(status: number): string {
     case 403:
       return "Request blocked by origin, CSRF, or read-only guard.";
     case 404:
-      return "Requested repository, PRD, task, or bundle was not found.";
+      return "Requested repository, PRD, or task was not found.";
     case 405:
       return "Mutations are disabled on this read-only workbench server.";
     case 409:
@@ -421,29 +381,6 @@ export class AnvilApiClient {
     );
   }
 
-  async listBundles(
-    repositoryId: string,
-    params?: { prd_id?: string; after_bundle_id?: string },
-    options?: RequestOptions,
-  ): Promise<BundlesResponseV2> {
-    const repo = assertValidRepoId(repositoryId);
-    const search = new URLSearchParams();
-    if (params?.prd_id !== undefined) {
-      search.set("prd_id", assertValidPrdOrTaskId(params.prd_id, "prd_id"));
-    }
-    if (params?.after_bundle_id !== undefined) {
-      if (!SAFE_BUNDLE_ID_RE.test(params.after_bundle_id) || params.after_bundle_id.includes("..")) {
-        throw new ApiV2ClientError(400, "invalid_identifier", "Invalid after_bundle_id cursor.");
-      }
-      search.set("after_bundle_id", params.after_bundle_id);
-    }
-    const qs = search.toString();
-    const path = qs
-      ? `/api/v2/repositories/${repo}/bundles?${qs}`
-      : `/api/v2/repositories/${repo}/bundles`;
-    return this.requestJson<BundlesResponseV2>("GET", path, undefined, options);
-  }
-
   async getConflicts(
     repositoryId: string,
     params?: { prd_id?: string },
@@ -616,38 +553,6 @@ export class AnvilApiClient {
     );
   }
 
-  async previewBundleClaim(
-    repositoryId: string,
-    bundleId: string,
-    body: BundleClaimPreviewRequestV2 = {},
-    options?: RequestOptions,
-  ): Promise<PreviewResponseV2> {
-    const repo = assertValidRepoId(repositoryId);
-    const bundle = encodeBundleId(bundleId);
-    return this.requestJson<PreviewResponseV2>(
-      "POST",
-      `/api/v2/repositories/${repo}/bundles/${bundle}/claim/preview`,
-      body,
-      options,
-    );
-  }
-
-  async confirmBundleClaim(
-    repositoryId: string,
-    bundleId: string,
-    body: BundleClaimConfirmRequestV2,
-    options?: RequestOptions,
-  ): Promise<BundleClaimOutcomeV2> {
-    const repo = assertValidRepoId(repositoryId);
-    const bundle = encodeBundleId(bundleId);
-    return this.requestJson<BundleClaimOutcomeV2>(
-      "POST",
-      `/api/v2/repositories/${repo}/bundles/${bundle}/claim/confirm`,
-      body,
-      options,
-    );
-  }
-
   async previewPrdCreate(
     repositoryId: string,
     body: PrdCreatePreviewRequestV2,
@@ -808,80 +713,6 @@ export class AnvilApiClient {
     return this.requestJson<ReviewTasksOutcomeV2>(
       "POST",
       `/api/v2/repositories/${repo}/review-tasks/confirm`,
-      body,
-      options,
-    );
-  }
-
-  async previewBundleCreate(
-    repositoryId: string,
-    body: BundleCreatePreviewRequestV2,
-    options?: RequestOptions,
-  ): Promise<PreviewResponseV2> {
-    const repo = assertValidRepoId(repositoryId);
-    encodeBundleId(body.bundle_id);
-    if (body.prd_id !== undefined) {
-      assertValidPrdOrTaskId(body.prd_id, "prd_id");
-    }
-    for (const tid of body.task_ids) {
-      assertValidPrdOrTaskId(tid, "task_id");
-    }
-    return this.requestJson<PreviewResponseV2>(
-      "POST",
-      `/api/v2/repositories/${repo}/bundles/create/preview`,
-      body,
-      options,
-    );
-  }
-
-  async confirmBundleCreate(
-    repositoryId: string,
-    body: BundleCreateConfirmRequestV2,
-    options?: RequestOptions,
-  ): Promise<BundleCreateOutcomeV2> {
-    const repo = assertValidRepoId(repositoryId);
-    return this.requestJson<BundleCreateOutcomeV2>(
-      "POST",
-      `/api/v2/repositories/${repo}/bundles/create/confirm`,
-      body,
-      options,
-    );
-  }
-
-  async previewBundleCheckpoint(
-    repositoryId: string,
-    bundleId: string,
-    body: BundleCheckpointPreviewRequestV2 = {},
-    options?: RequestOptions,
-  ): Promise<PreviewResponseV2> {
-    const repo = assertValidRepoId(repositoryId);
-    const bundle = encodeBundleId(bundleId);
-    const normalizedBody: BundleCheckpointPreviewRequestV2 = {
-      ...body,
-      bundle_id: bundleId,
-    };
-    if (typeof body.pr_url === "string" && body.pr_url.trim().length > 0) {
-      normalizedBody.pr_url = assertValidPrUrl(body.pr_url);
-    }
-    return this.requestJson<PreviewResponseV2>(
-      "POST",
-      `/api/v2/repositories/${repo}/bundles/${bundle}/checkpoint/preview`,
-      normalizedBody,
-      options,
-    );
-  }
-
-  async confirmBundleCheckpoint(
-    repositoryId: string,
-    bundleId: string,
-    body: BundleCheckpointConfirmRequestV2,
-    options?: RequestOptions,
-  ): Promise<BundleCheckpointOutcomeV2> {
-    const repo = assertValidRepoId(repositoryId);
-    const bundle = encodeBundleId(bundleId);
-    return this.requestJson<BundleCheckpointOutcomeV2>(
-      "POST",
-      `/api/v2/repositories/${repo}/bundles/${bundle}/checkpoint/confirm`,
       body,
       options,
     );

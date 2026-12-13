@@ -28,8 +28,8 @@ export function EventFrontierLens({
       ) : (
         <div className="inbox-cards">
           {events.map((evt, idx) => (
-            <div key={`${evt.observed_at}-${idx}`} className="bundle-card">
-              <div className="bundle-card-top">
+            <div key={`${evt.observed_at}-${idx}`} className="lens-card">
+              <div className="lens-card-top">
                 <span className="rev-pill">{evt.observed_at}</span>
                 <span className="pane-muted">{evt.repositories.length} repo(s)</span>
               </div>
