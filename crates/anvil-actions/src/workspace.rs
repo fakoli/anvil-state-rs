@@ -182,6 +182,13 @@ pub fn resolve_scoped_task(
     if scope.is_none() && exact.is_some() {
         return Ok(Some(parsed.clone()));
     }
+    // A future add may allocate this exact ID. Resolving it as an alias
+    // now would silently change the target of the same command later.
+    if prefix == Some(TaskId::SMALL_LIST) && exact.is_none() {
+        return Err(
+            Refusal::new(RefusalKind::NotFound).with_detail(format!("Task '{parsed}' not found."))
+        );
+    }
     let target = normalize_prd_input(raw_target)?;
     if exact.as_ref() == Some(&target) {
         return Ok(Some(parsed.clone()));

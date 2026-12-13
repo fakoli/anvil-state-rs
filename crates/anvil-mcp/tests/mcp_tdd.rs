@@ -3677,7 +3677,7 @@ async fn gap_surface_6_add_task_exposes_checked_unplanned_work_in_every_task_vie
     let state = init_fixture(&repo, &home);
     let mut client = LiveMcpClient::spawn(
         McpServerConfig {
-            project_root: Some(repo),
+            project_root: Some(repo.clone()),
             ..Default::default()
         },
         env,
@@ -3700,7 +3700,8 @@ async fn gap_surface_6_add_task_exposes_checked_unplanned_work_in_every_task_vie
         assert_eq!(response["result"]["isError"], true, "{response}");
     }
     assert_eq!(Store::open(&state).unwrap().status().unwrap().task_count, 0);
-    let check = "test -d .";
+    std::fs::write(repo.join("expected.txt"), "fixture").unwrap();
+    let check = "test -f expected.txt";
     let added = client
         .call_ok(
             "add_task",
@@ -3756,16 +3757,20 @@ async fn add_task_does_not_grant_approval_to_a_managed_prd_named_small() {
         env,
     )
     .await;
+    fs::write(&source, SAMPLE_PRD_SIMPLE).unwrap();
+    let parse = json!({"id":"small","file":source});
+    client.call_ok("parse_prd", parse.clone()).await;
+    prepare_tasks(&state, false);
+    let missing = client
+        .call_tool_err("get_task", json!({"task_id":"small:T001"}))
+        .await;
+    assert_eq!(missing["code"], "not_found");
     let added = client
         .call_ok(
             "add_task",
             json!({"title":"Small change","check":"cargo test"}),
         )
         .await;
-    fs::write(&source, SAMPLE_PRD_SIMPLE).unwrap();
-    let parse = json!({"id":"small","file":source});
-    client.call_ok("parse_prd", parse.clone()).await;
-    prepare_tasks(&state, false);
     fs::write(
         &source,
         SAMPLE_PRD_SIMPLE.replace("Failing and passing evidence", "New contract"),

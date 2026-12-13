@@ -5,7 +5,7 @@
 //! zero CLI subprocess spawning, live optimistic CAS verification inside the serialized
 //! writer, and immediate SSE frontier broadcast upon every committed mutation.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -995,7 +995,7 @@ fn exec_confirm_task_action(
                 ));
             };
             store
-                .record_progress(RecordProgressInput {
+                .record_live_progress(RecordProgressInput {
                     claim_id: active_cid,
                     task_id: tid,
                     actor,
@@ -1006,7 +1006,7 @@ fn exec_confirm_task_action(
                     files_touched: Vec::new(),
                     now,
                 })
-                .map_err(|e| map_store_error(&e, &forbidden))?;
+                .map_err(|error| claim_error(error.into(), &forbidden))?;
             Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
                 ok: true,
             }))
@@ -1026,14 +1026,15 @@ fn exec_confirm_task_action(
             }))
         }
         TaskActionKind::Resume => {
-            let target = if task.active_claim_id.is_some() {
-                TaskStatus::InProgress
+            if let Some(claim_id) = task.active_claim_id {
+                store
+                    .resume_claimed_task(&tid, &claim_id, actor, None, now)
+                    .map_err(|error| claim_error(error.into(), &forbidden))?;
             } else {
-                TaskStatus::Ready
-            };
-            store
-                .transition_task(&tid, target, None, actor, now)
-                .map_err(|e| map_store_error(&e, &forbidden))?;
+                store
+                    .transition_task(&tid, TaskStatus::Ready, None, actor, now)
+                    .map_err(|e| map_store_error(&e, &forbidden))?;
+            }
             Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
                 ok: true,
             }))
@@ -1954,7 +1955,7 @@ fn compute_score_batch_blocking(
     let mut prd_descriptions: HashMap<String, HashMap<String, String>> = HashMap::new();
     for task in tasks {
         let pid_str = task.prd_id.as_str();
-        if !prd_descriptions.contains_key(pid_str) {
+        if !task.unplanned && !prd_descriptions.contains_key(pid_str) {
             let mut map = HashMap::new();
             if let Ok(Some(md)) = read_managed_prd_markdown(&repo.state_dir, pid_str)
                 && let Ok(parsed) = parse_prd(&md)
@@ -2638,7 +2639,7 @@ fn sanitize_proposed_rel_path(raw: &str) -> Option<String> {
 pub(crate) fn parse_llm_proposed_plan_tasks(
     raw_stdout: &str,
     prd_id: &PrdId,
-    existing_ids: &HashSet<String>,
+    existing_ids: &BTreeSet<TaskId>,
     forbidden: &[&Path],
 ) -> (Vec<LlmProposedPlanTask>, Vec<String>) {
     let mut warnings = Vec::new();
@@ -2664,35 +2665,29 @@ pub(crate) fn parse_llm_proposed_plan_tasks(
         return (Vec::new(), warnings);
     };
 
-    let slug = prd_id
-        .as_str()
-        .strip_prefix("PRD-")
-        .unwrap_or(prd_id.as_str());
+    let slug = anvil_actions::workspace::prd_slug(prd_id);
+    let canonical_id = |raw: &str| {
+        let id = TaskId::new(raw.trim().to_owned()).ok()?;
+        if let Some(prefix) = id.prd_prefix()
+            && (anvil_actions::workspace::is_default_prd(prd_id)
+                || (prefix != slug && !(slug == TaskId::SMALL_LIST && prefix == prd_id.as_str())))
+        {
+            return None;
+        }
+        plan::planned_id(prd_id, &id, false, existing_ids).ok()
+    };
     let mut seen = existing_ids.clone();
     let mut proposed = Vec::new();
 
     for item in items.iter().take(MAX_LLM_PLAN_TASKS) {
-        let Some(raw_id) = item.get("id").and_then(Value::as_str).map(str::trim) else {
+        let Some(canonical_tid) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(canonical_id)
+        else {
             continue;
         };
-        let Ok(parsed_tid) = TaskId::new(raw_id.to_owned()) else {
-            continue;
-        };
-        let canonical_tid = if prd_id.as_str() != "PRD-default" {
-            match parsed_tid.prd_prefix() {
-                None => match TaskId::qualify(slug, parsed_tid.as_str()) {
-                    Ok(q) => q,
-                    Err(_) => continue,
-                },
-                Some(prefix) if prefix == slug => parsed_tid,
-                Some(_) => continue,
-            }
-        } else if parsed_tid.prd_prefix().is_none() {
-            parsed_tid
-        } else {
-            continue;
-        };
-        if !seen.insert(canonical_tid.to_string()) {
+        if !seen.insert(canonical_tid.clone()) {
             continue;
         }
         let Some(raw_title) = item.get("title").and_then(Value::as_str).map(str::trim) else {
@@ -2757,7 +2752,7 @@ pub(crate) fn parse_llm_proposed_plan_tasks(
             ));
         }
 
-        let mut seen_deps: HashSet<String> = HashSet::new();
+        let mut seen_deps = BTreeSet::new();
         let depends_on: Vec<TaskId> = item
             .get("depends_on")
             .and_then(Value::as_array)
@@ -2765,26 +2760,9 @@ pub(crate) fn parse_llm_proposed_plan_tasks(
                 arr.iter()
                     .take(16)
                     .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter_map(|raw_d| {
-                        let d = TaskId::new(raw_d.to_owned()).ok()?;
-                        let canonical_d = if prd_id.as_str() != "PRD-default" {
-                            match d.prd_prefix() {
-                                None => TaskId::qualify(slug, d.as_str()).ok()?,
-                                Some(prefix) if prefix == slug => d,
-                                Some(_) => return None,
-                            }
-                        } else if d.prd_prefix().is_none() {
-                            d
-                        } else {
-                            return None;
-                        };
-                        if canonical_d == canonical_tid
-                            || !seen_deps.insert(canonical_d.to_string())
-                        {
-                            return None;
-                        }
-                        Some(canonical_d)
+                    .filter_map(canonical_id)
+                    .filter(|dependency| {
+                        dependency != &canonical_tid && seen_deps.insert(dependency.clone())
                     })
                     .collect()
             })
@@ -2828,6 +2806,62 @@ fn exec_confirm_settings_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unplanned_scoring_ignores_markdown_named_after_the_synthetic_owner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo = EnrolledRepository::new(
+            "Scoring",
+            dir.path().to_owned(),
+            dir.path().join(".anvil-rs"),
+            "scoring",
+        );
+        let actor = ActorId::new("operator")?;
+        let now = Timestamp::now();
+        let store = Store::init(
+            &repo.state_dir,
+            anvil_core::ProjectId::new("scoring")?,
+            "Scoring",
+            actor.clone(),
+            now,
+            anvil_core::EvidenceGatePolicy::default(),
+        )?;
+        let id = store.add_small_task("Standalone", "cargo test", &[], actor, now)?;
+        let task = store.get_task(&id)?;
+        let score = || {
+            compute_score_batch_blocking(&repo, "score", std::slice::from_ref(&task))
+                .map(|batch| batch.entries[0].complexity)
+                .map_err(|error| format!("{error:?}"))
+        };
+        let before = score()?;
+        std::fs::create_dir_all(repo.state_dir.join("prds"))?;
+        let markdown = "# Project: Unrelated
+
+## Summary
+Example.
+
+## Goals
+- Check scoring.
+
+## Requirements
+- R001: Score the correct task.
+
+## Features
+### F001: Scoring
+**Requirements:** R001
+
+## Tasks
+### T001: Different task
+**Feature:** F001
+
+Refactor the architecture.
+";
+        assert_eq!(parse_prd(markdown)?.tasks.len(), 1);
+        std::fs::write(store.managed_prd_path(&task.prd_id), markdown)?;
+        assert_eq!(score()?, before);
+        Ok(())
+    }
 
     fn mk_entry(task_id: &str, prd_id: &str, complexity: u8) -> PersistedTaskScoreEntry {
         PersistedTaskScoreEntry {

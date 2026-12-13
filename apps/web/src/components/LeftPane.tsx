@@ -68,6 +68,7 @@ export function LeftPane({
   const prds = parsedSnapshot?.prds ?? [];
   const activePrd = prds.find((item) => item.prd_id === selectedPrdId) ?? prds[0] ?? null;
 
+  const canScore = parsedSnapshot?.workflowEnabled && !activePrd?.unplanned && onOpenScoreModal;
   const visibleTasks = useMemo(() => {
     const allTasks = parsedSnapshot?.tasks ?? [];
     const prdFiltered = activePrd
@@ -79,7 +80,7 @@ export function LeftPane({
     }
     return prdFiltered.filter(
       (task) =>
-        task.task_id.toLowerCase().includes(trimmed) ||
+        task.id.toLowerCase().includes(trimmed) ||
         task.title.toLowerCase().includes(trimmed) ||
         (task.feature_id?.toLowerCase().includes(trimmed) ?? false),
     );
@@ -142,7 +143,7 @@ export function LeftPane({
                 Plan
               </button>
             )}
-            {parsedSnapshot?.workflowEnabled && !activePrd?.unplanned && onOpenScoreModal && (
+            {canScore && (
               <button type="button" className="btn-secondary" onClick={onOpenScoreModal}>
                 Score
               </button>
@@ -232,7 +233,7 @@ export function LeftPane({
                   </span>
                 )}
             </div>
-            {onOpenScoreModal && (
+            {canScore && (
               <button type="button" className="btn-ghost" onClick={onOpenScoreModal}>
                 Score Details
               </button>

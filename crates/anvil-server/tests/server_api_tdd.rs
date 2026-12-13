@@ -6352,7 +6352,7 @@ async fn host_diagnostics_merges_redacted_events_jsonl_tails_score_jobs_and_cont
 }
 
 #[tokio::test]
-async fn web_cannot_borrow_a_stored_session_to_renew_or_release_a_lease() {
+async fn web_cannot_borrow_a_stored_session_to_start_renew_or_release_a_lease() {
     use serde_json::json;
     let h = TestHarness::new();
     let store = Store::open(&h.state_dir).unwrap();
@@ -6391,7 +6391,33 @@ async fn web_cannot_borrow_a_stored_session_to_renew_or_release_a_lease() {
     )
     .await;
     let task_url = format!("{repo_url}/tasks/default/T001");
+    let (_, inspection): (_, TaskInspectionResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req(&format!("{task_url}/inspection")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(inspection.claim_telemetry.unwrap().session_id.is_some());
+    let board_actions = snapshot.workflow["actions"]["default:T001"]
+        .as_array()
+        .unwrap();
+    for action in ["start", "release", "renew"] {
+        assert!(
+            !board_actions.iter().any(|entry| entry["id"] == action),
+            "{action}"
+        );
+        assert!(
+            !inspection.actions.iter().any(|entry| entry["id"] == action),
+            "{action}"
+        );
+    }
     for (url, input) in [
+        (
+            task_url.clone(),
+            json!({"action":"start","task_version":snapshot.workflow["versions"]["default:T001"]}),
+        ),
         (
             format!("{task_url}/claim/renew"),
             json!({"claim_id":"CLM-BOUND"}),
@@ -6417,6 +6443,41 @@ async fn web_cannot_borrow_a_stored_session_to_renew_or_release_a_lease() {
         assert!(!error.error.message.contains(session));
         assert_eq!(std::fs::read(store.events_log_path()).unwrap(), before);
     }
+    // A blocked task retains the original session-bound claim.
+    store
+        .transition_task(
+            &TaskId::new("T001").unwrap(),
+            TaskStatus::Blocked,
+            Some("Waiting".into()),
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let before = std::fs::read(store.events_log_path()).unwrap();
+    let (_, snapshot): (_, RepositorySnapshotResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req(&format!("{repo_url}/snapshot")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let url = format!("{repo_url}/tasks/default/T001");
+    let preview = post_json_req(
+        &format!("{url}/preview"),
+        csrf,
+        &json!({"action":"resume","task_version":snapshot.workflow["versions"]["default:T001"]}),
+    );
+    let (_, preview): (_, PreviewResponseV2) =
+        read_json(server.router().oneshot(preview).await.unwrap()).await;
+    let confirm = post_json_req(
+        &format!("{url}/confirm"),
+        csrf,
+        &json!({"preview_id":preview.preview_id,"confirmed":true}),
+    );
+    let response = server.router().oneshot(confirm).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(store.events_log_path()).unwrap(), before);
 }
 
 #[tokio::test]
@@ -6552,6 +6613,24 @@ async fn unplanned_tasks_and_a_user_prd_named_small_have_distinct_web_identities
     .await
     .unwrap();
     assert_eq!(confirm.status(), StatusCode::OK);
+    let (_, claimed_board): (_, RepositorySnapshotResponseV2) =
+        read_json(get("snapshot").await.unwrap()).await;
+    let (_, claimed): (_, TaskInspectionResponseV2) =
+        read_json(get(&format!("{path}/inspection")).await.unwrap()).await;
+    assert!(claimed.claim_telemetry.unwrap().session_id.is_none());
+    let board_actions = claimed_board.workflow["actions"][format!("{slug}:T001")]
+        .as_array()
+        .unwrap();
+    for action in ["start", "release"] {
+        assert!(
+            board_actions.iter().any(|entry| entry["id"] == action),
+            "{action}"
+        );
+        assert!(
+            claimed.actions.iter().any(|entry| entry["id"] == action),
+            "{action}"
+        );
+    }
     let claim_id = store.get_task(&id).unwrap().active_claim_id.unwrap();
     assert_eq!(
         store.get_task(&planned[0]).unwrap().status,

@@ -148,7 +148,11 @@ pub fn planned_id(
     existing: &BTreeSet<TaskId>,
 ) -> Result<TaskId, Refusal> {
     let slug = crate::workspace::prd_slug(prd_id);
-    if slug == TaskId::SMALL_LIST && task.prd_prefix().is_none_or(|prefix| prefix == slug) {
+    if slug == TaskId::SMALL_LIST
+        && task
+            .prd_prefix()
+            .is_none_or(|prefix| prefix == slug || prefix == prd_id.as_str())
+    {
         // Older projects may have planned a user PRD called "small" before
         // this namespace was reserved. Keep its IDs and dependencies stable.
         let original = TaskId::qualify(slug, task.bare_part())?;

@@ -154,7 +154,7 @@ function matchesRequiredFields(value: unknown, shape: unknown): boolean {
   );
 }
 
-function validateResponse(schema: keyof JsonResponses, value: unknown): void {
+function validateResponse(schema: keyof JsonResponses, value: unknown, isConfirmation: boolean): void {
   // A partial claim or release cannot fall through to the plain action outcome.
   const record = value && typeof value === "object" ? value : null;
   const lock = record && ("action" in record || "claim_id" in record);
@@ -163,7 +163,9 @@ function validateResponse(schema: keyof JsonResponses, value: unknown): void {
     : schema;
   const invalidAction = name === "TaskLockOutcomeV2" && record && "action" in record &&
     record.action !== "claim" && record.action !== "release";
-  if (invalidAction || !matchesRequiredFields(value, REQUIRED_RESPONSE_FIELDS[name])) {
+  // Confirmation outcomes default to true when omitted. Merge checks can legitimately report false.
+  const invalidOk = isConfirmation && record && "ok" in record && record.ok !== true;
+  if (invalidOk || invalidAction || !matchesRequiredFields(value, REQUIRED_RESPONSE_FIELDS[name])) {
     throw new ApiV2ClientError(502, "invalid_response", `Invalid or missing fields in ${name}.`);
   }
 }
@@ -548,18 +550,26 @@ export class AnvilApiClient {
     prdId: string,
     taskId: string,
     body: ActionConfirmation,
-    options?: RequestOptions,
+    options?: RequestOptions & { expectedAction?: TaskActionPreviewRequestV2["action"] },
   ): Promise<ConfirmTaskActionOutcomeV2> {
     const repo = assertValidRepoId(repositoryId);
     const prd = encodeURIComponent(assertValidPrdOrTaskId(prdId, "prd_id"));
     const task = encodeURIComponent(assertValidPrdOrTaskId(taskId, "task_id"));
-    return this.requestJson(
+    const outcome = await this.requestJson(
       "ConfirmTaskActionOutcomeV2",
       "POST",
       `/api/v2/repositories/${repo}/tasks/${prd}/${task}/confirm`,
       body,
       options,
     );
+    const expected = options?.expectedAction;
+    if (expected) {
+      const expectedLock = expected === "claim" || expected === "release" ? expected : undefined;
+      if (("action" in outcome ? outcome.action : undefined) !== expectedLock) {
+        throw new ApiV2ClientError(502, "invalid_response", "Unexpected task confirmation outcome.");
+      }
+    }
+    return outcome;
   }
 
   async previewPrdAction(
@@ -1022,7 +1032,7 @@ export class AnvilApiClient {
         rawBody: rawText,
       });
     }
-    validateResponse(schema, parsed);
+    validateResponse(schema, parsed, method === "POST" && path.endsWith("/confirm"));
     return parsed as JsonResponses[K];
   }
 }

@@ -1706,6 +1706,7 @@ struct PlanSource {
     digest: String,
     markdown: String,
     prepared: Vec<anvil_store::CreateTaskInput>,
+    existing: BTreeSet<TaskId>,
 }
 
 fn read_plan_source(
@@ -1734,7 +1735,8 @@ fn read_plan_source(
     let parsed =
         parse_prd(&markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
     let mut existing = BTreeSet::new();
-    if anvil_actions::workspace::prd_slug(id) == TaskId::SMALL_LIST {
+    // Assisted confirmation also deduplicates proposals against this campaign.
+    if expected.is_some() || anvil_actions::workspace::prd_slug(id) == TaskId::SMALL_LIST {
         let db_error = |error: rusqlite::Error| {
             ApiError::bad_gateway("db_query_failed", error.to_string(), &forbidden)
         };
@@ -1763,6 +1765,7 @@ fn read_plan_source(
         digest: prd.content_sha256,
         markdown,
         prepared,
+        existing,
     })
 }
 
@@ -1953,13 +1956,10 @@ async fn confirm_plan_prd(
         let (markdown, existing_ids, parsed_summary) = state
             .read_pool
             .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-                let f = [
-                    confirmation_repo.repo_root.as_path(),
-                    confirmation_repo.state_dir.as_path(),
-                ];
                 let PlanSource {
                     markdown: md,
                     prepared,
+                    mut existing,
                     ..
                 } = read_plan_source(
                     conn,
@@ -1967,22 +1967,10 @@ async fn confirm_plan_prd(
                     &canon_prd_c,
                     Some((expected_revision, &expected_sha_c)),
                 )?;
-                let mut existing: HashSet<String> = HashSet::new();
-                let mut stmt = conn
-                    .prepare_cached("SELECT task_id FROM tasks")
-                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &f))?;
-                let rows = stmt
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &f))?;
-                for r in rows {
-                    existing.insert(r.map_err(|e| {
-                        ApiError::bad_gateway("db_query_failed", e.to_string(), &f)
-                    })?);
-                }
                 let mut summary = Vec::with_capacity(prepared.len());
                 for task in prepared {
-                    existing.insert(task.task_id.to_string());
                     summary.push((task.task_id.to_string(), task.title));
+                    existing.insert(task.task_id);
                 }
                 Ok((md, existing, summary))
             })

@@ -7,7 +7,7 @@ import type {
   TaskInspectionResponseV2,
   TaskReviseRequestV2,
 } from "../api/schema.generated";
-import { isTaskAction } from "../api/snapshotTypes";
+import { isWebTaskAction } from "../api/snapshotTypes";
 import { buildTaskDraftKey, useLocalDraft } from "../hooks/useLocalDraft";
 import { AgenticStrip } from "./AgenticStrip";
 import { ClaimTelemetryStrip } from "./ClaimTelemetryStrip";
@@ -280,7 +280,9 @@ export function TaskEditor({
     return fromInspection;
   }, [inspection.claim_telemetry, snapshotClaimTelemetry]);
 
-  const actions = workflowEnabled ? inspection.actions.filter((action) => isTaskAction(action.id)) : [];
+  const actions = workflowEnabled
+    ? inspection.actions.filter((action) => isWebTaskAction(action.id, effectiveClaimTelemetry?.session_id))
+    : [];
   const canReleaseClaim = actions.some((action) => action.id === "release");
 
   return (
@@ -288,8 +290,11 @@ export function TaskEditor({
       <div className="right-editor-header">
         <div className="right-preview-header">
           <span className="task-id-pill">
-            {inspection.task.unplanned ? "Unplanned" : inspection.prd_id}:{inspection.task_id}
+            {inspection.stored_task_id.includes(":")
+              ? inspection.stored_task_id
+              : `${inspection.prd_id}:${inspection.task_id}`}
           </span>
+          {inspection.task.unplanned && <span className="rev-pill">Unplanned</span>}
           <span className="prd-status-pill">{asString(inspection.task.status, "unknown")}</span>
           <span className="rev-pill">v{inspection.revision}</span>
           {dirty && <span className="draft-pill">Unsaved draft</span>}

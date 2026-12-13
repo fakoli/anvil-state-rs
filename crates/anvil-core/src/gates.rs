@@ -483,51 +483,61 @@ fn contains_runner_phrase(lower_cmd: &str, phrase: &str) -> bool {
     false
 }
 
-/// Reject obvious no-ops and explicit failure masking without executing a
-/// command during task creation. Submission still requires its exact exit code.
+/// Accept direct checks and success chains. The runner sees only the shell's
+/// final exit code, so pipelines, fallbacks and detached jobs cannot attest
+/// the selected command. Arbitrary scripts still need independent review.
 #[must_use]
 pub fn is_effective_small_check(check: &str) -> bool {
-    if check.trim_end().ends_with('&') || is_collect_only_test_command(check) {
+    if is_collect_only_test_command(check) {
         return false;
     }
     let normalized = check.to_ascii_lowercase().replace(['\'', '"', '\\'], "");
-    // Inspect executables after common wrappers, options and assignments.
-    // Reject failure masking. A success message after && preserves failure.
-    let mut found = false;
-    let mut after_success = false;
-    for command in normalized.split_inclusive([';', '|', '&']) {
-        let require_prior_success = after_success;
-        after_success = command == "&" && found;
-        let command = command.trim_end_matches([';', '|', '&']);
-        let mut tokens = command.split_whitespace();
-        let executable = tokens.find_map(|token| {
-            let word = token.split(['<', '>']).next()?.trim_matches(['(', ')']);
-            if word.contains('=') || word.starts_with('-') {
-                return None;
-            }
-            let name = word.rsplit('/').next()?;
-            (!matches!(
-                name,
-                "command" | "env" | "exec" | "sh" | "bash" | "dash" | "zsh"
-            ))
-            .then_some(name)
-        });
-        match executable {
-            None => continue,
-            Some("echo" | "printf") if require_prior_success => continue,
-            Some("" | ":" | "true" | "echo" | "printf" | "return") => return false,
-            Some("exit")
-                if tokens
-                    .next()
-                    .is_none_or(|code| code.trim_start_matches('+').bytes().all(|c| c == b'0')) =>
-            {
-                return false;
-            }
-            Some(word) if word.starts_with('#') => return false,
-            Some(_) => found = true,
+    normalized.split("&&").enumerate().all(|(index, command)| {
+        if command.contains([';', '|', '&', '\n', '\r', '`']) {
+            return false;
         }
-    }
-    found
+        let mut tokens = command.split_whitespace();
+        let executable = tokens.find(|word| {
+            !word.contains('=')
+                && !matches!(word.rsplit('/').next(), Some("env" | "exec" | "command"))
+        });
+        let Some(word) = executable else {
+            return false;
+        };
+        if word.starts_with(['#', '!', '(', '{', '-', '$']) || word.contains(['<', '>']) {
+            return false;
+        }
+        match word.rsplit('/').next().unwrap_or_default() {
+            // Printing after a successful check preserves its failure status.
+            "echo" | "printf" => index > 0,
+            "" | ":" | "true" | "return" | "exit" | "eval" => false,
+            // Keep compound logic in a check script, not another shell string.
+            "sh" | "bash" | "dash" | "zsh" | "cmd" | "cmd.exe" | "powershell" | "pwsh" => tokens
+                .next()
+                .is_some_and(|arg| !arg.starts_with(['-', '/']) || arg.ends_with(".sh")),
+            "test" | "[" | "[[" => {
+                // Literal truth tests do not depend on the work being checked.
+                let mut args = tokens.filter(|arg| !matches!(*arg, "]" | "]]"));
+                let Some(first) = args.next() else {
+                    return false;
+                };
+                if first.contains('$') {
+                    return true;
+                }
+                let file_test = first
+                    .strip_prefix('-')
+                    .is_some_and(|flag| flag.len() == 1 && "bcdefghklprsuwx".contains(flag));
+                if file_test {
+                    args.next().is_some_and(|path| {
+                        !path.starts_with('#') && !matches!(path, "." | "./" | "/")
+                    })
+                } else {
+                    args.any(|arg| arg.contains('$'))
+                }
+            }
+            _ => true,
+        }
+    })
 }
 
 /// True iff `cmd` invokes a recognized test runner AND is NOT a collect-only invocation.

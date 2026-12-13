@@ -89,6 +89,15 @@ describe("LeftPane, PRD selector, and StagesView", () => {
               features: [],
               tasks: [
                 {
+                  id: "PRD-small:T001",
+                  ref: { prd_id: "small", task_id: "T001" },
+                  unplanned: false,
+                  local_id: "T001",
+                  title: "Planned change",
+                  status: "ready",
+                },
+                {
+                  id: "small:T001",
                   ref: { prd_id: "anvil-small-list-1", task_id: "T001" },
                   unplanned: true,
                   local_id: "T001",
@@ -135,6 +144,15 @@ describe("LeftPane, PRD selector, and StagesView", () => {
           task_revisions: { "default:T001": 2, "default:T002": 1, "ui:U001": 1 },
           task_editability: {},
           workflow: { enabled: true, versions: {}, actions: {} },
+        });
+      }
+      if (url.endsWith("/tasks/anvil-small-list-1/T001/inspection")) {
+        return jsonResponse({
+          repository_id: REPO_ID, prd_id: "anvil-small-list-1", task_id: "T001",
+          stored_task_id: "small:T001", revision: 1, editable: true,
+          task: { unplanned: true, id: "small:T001", title: "One-off change", status: "ready" },
+          actions: [], execution: {}, evidence: null, attempt_view: {}, evidence_preflight: {},
+          reviews: [], git_diff: { available: false, files_changed_count: 0 },
         });
       }
       if (url.includes(`/tasks/default/T001/inspection`)) {
@@ -219,12 +237,23 @@ describe("LeftPane, PRD selector, and StagesView", () => {
     fireEvent.change(selector, { target: { value: "small" } });
     expect(screen.getByRole("button", { name: "Plan" })).toBeTruthy();
     expect(screen.queryByText("One-off change")).toBeNull();
+    expect(screen.getByText("PRD-small:T001")).toBeTruthy();
     fireEvent.change(selector, { target: { value: "anvil-small-list-1" } });
     expect(screen.getByText("One-off change")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Edit PRD" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Plan" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Promote Ready" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Bundles" })).toBeNull();
+    expect(screen.getByText("small:T001")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const search = await screen.findByLabelText("Search commands, PRDs, and tasks");
+    fireEvent.change(search, { target: { value: "small:T001" } });
+    expect(screen.getByText("PRD-small:T001 — Planned change")).toBeTruthy();
+    expect(screen.getByText("small:T001 — One-off change")).toBeTruthy();
+    expect(screen.queryByText(/anvil-small-list-1/)).toBeNull();
+    fireEvent.click(screen.getByText("small:T001 — One-off change"));
+    expect(await screen.findByText("Unplanned")).toBeTruthy();
+    expect(screen.getAllByText("small:T001")).toHaveLength(2);
     const requests = fetchMock.mock.calls.map(([input]) => new URL(String(input), window.location.href));
     expect(requests.some(({ pathname }) => pathname.split("/").includes("bundles"))).toBe(false);
   });

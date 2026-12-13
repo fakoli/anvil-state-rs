@@ -1,8 +1,13 @@
-import { TASK_ACTIONS, type TaskActionPreviewRequestV2 } from "./schema.generated";
+import { TASK_ACTIONS, type ClaimTelemetryV2, type TaskActionPreviewRequestV2 } from "./schema.generated";
 
 export type TaskActionId = TaskActionPreviewRequestV2["action"];
 
-export function isTaskAction(value: unknown): value is TaskActionId {
+export function normalizePrdTargetKey(prdId: string): string {
+  return prdId.replace(/^PRD-/, "");
+}
+
+export function isWebTaskAction(value: unknown, sessionId?: string | null): value is TaskActionId {
+  if (sessionId != null && (value === "start" || value === "release")) return false;
   return TASK_ACTIONS.some((id) => id === value);
 }
 
@@ -35,6 +40,9 @@ export interface TaskDepRef {
 }
 
 export interface TaskEntry {
+  // The stored public ID can differ from the slug/local key used by workflow and routes.
+  id: string;
+  unplanned: boolean;
   key: string;
   prd_id: string;
   task_id: string;
@@ -121,6 +129,7 @@ function asString(val: unknown, fallback = ""): string {
 export function parseSnapshotData(
   snapshotObj: Record<string, unknown>,
   workflowObj: Record<string, unknown>,
+  claimTelemetry: Record<string, ClaimTelemetryV2> = {},
 ): ParsedSnapshot {
   const payloadObj = asRecord(snapshotObj.payload) ?? snapshotObj;
   const rawPrds = Array.isArray(payloadObj.prds) ? payloadObj.prds : [];
@@ -201,6 +210,8 @@ export function parseSnapshotData(
       : [];
 
     tasks.push({
+      id: asString(rec.id) || taskId,
+      unplanned: rec.unplanned === true,
       key: `${prdId}:${taskId}`,
       prd_id: prdId,
       task_id: taskId,
@@ -242,7 +253,7 @@ export function parseSnapshotData(
       }
       const id = a.id;
       const column = asString(a.column) as KanbanColumnId;
-      if (isTaskAction(id) && column) {
+      if (isWebTaskAction(id, claimTelemetry[k]?.session_id) && column) {
         parsedActions.push({
           id,
           label: asString(a.label, id),

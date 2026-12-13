@@ -9619,6 +9619,16 @@ fn unplanned_work_and_a_prd_named_small_keep_their_own_approval_rules() {
     run(&["prd", "review", "--id", "PRD-small", "--approve"]);
     run(&["plan", "--prd", "small"]);
     run(&["review", "tasks", "--ready", "--prd", "small"]);
+    // Before the second unplanned task exists, never retarget its public ID.
+    assert_eq!(
+        lease_command(repo, "lead", &["show", "small:T002"], false)["error"]["code"],
+        "not_found"
+    );
+    assert_eq!(run(&["show", "PRD-small:T002"])["unplanned"], false);
+    let second = run(&["add", "Another fix", "--check", "cargo test"]);
+    assert_eq!(second["task_id"], "small:T002");
+    assert_eq!(run(&["show", "small:T002"])["unplanned"], true);
+    assert_eq!(run(&["show", "T002", "--prd", "small"])["unplanned"], false);
     assert_eq!(
         run(&["show", "T001", "--prd", "small"])["task_id"],
         "PRD-small:T001"

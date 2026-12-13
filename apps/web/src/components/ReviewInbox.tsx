@@ -1,3 +1,4 @@
+import { normalizePrdTargetKey } from "../api/snapshotTypes";
 import type { InboxResponseV2 } from "../api/schema.generated";
 
 export interface ReviewInboxProps {
@@ -74,16 +75,17 @@ export function ReviewInbox({
                 key={`${task.repository_id}:${task.prd_id}:${task.task_id}`}
                 type="button"
                 className="inbox-item-card"
-                onClick={() => onOpenTask(task.repository_id, task.prd_id, task.task_id)}
+                onClick={() => onOpenTask(task.repository_id, normalizePrdTargetKey(task.prd_id), task.task_id)}
               >
                 <span className="inbox-item-top">
                   <span className="task-id-pill">
-                    {task.repository_label} / {task.unplanned ? "Unplanned" : task.prd_id}:{task.task_id}
+                    {task.repository_label} / {task.stored_task_id}
                   </span>
                   <span className={`priority-pill is-${task.priority}`}>{task.priority}</span>
                 </span>
                 <span className="inbox-item-title">{task.title}</span>
                 <span className="inbox-item-meta">
+                  {task.unplanned && <span>Unplanned</span>}
                   <span>v{task.revision}</span>
                   <span>{task.has_evidence ? "evidence ready" : "missing evidence"}</span>
                 </span>
@@ -104,7 +106,7 @@ export function ReviewInbox({
                 key={`${decision.repository_id}:${decision.prd_id}:${decision.decision_id}`}
                 type="button"
                 className="inbox-item-card"
-                onClick={() => onOpenDecision(decision.repository_id, decision.prd_id)}
+                onClick={() => onOpenDecision(decision.repository_id, normalizePrdTargetKey(decision.prd_id))}
               >
                 <span className="inbox-item-top">
                   <span className="task-id-pill">

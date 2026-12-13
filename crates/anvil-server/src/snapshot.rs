@@ -1198,8 +1198,17 @@ pub fn resolve_stored_task_id_in_conn(
     prd_id: &str,
     task_id: &str,
 ) -> Result<Option<String>, ApiError> {
+    resolve_stored_task_id_with_owner(conn, prd_id, task_id, unplanned_owner(conn)?.as_deref())
+}
+
+fn resolve_stored_task_id_with_owner(
+    conn: &Connection,
+    prd_id: &str,
+    task_id: &str,
+    small_owner: Option<&str>,
+) -> Result<Option<String>, ApiError> {
     let canonical_prd = normalize_prd_id(prd_id)?;
-    let slug = if unplanned_owner(conn)?.as_deref() == Some(canonical_prd.as_str()) {
+    let slug = if small_owner == Some(canonical_prd.as_str()) {
         TaskId::SMALL_LIST
     } else {
         prd_slug(canonical_prd.as_str())
@@ -1347,6 +1356,17 @@ pub fn evaluate_task_editability(
     }
 }
 
+// The browser has no client session authority, even for the same actor.
+fn web_claim_holder(claim: Option<&ActiveClaimBulkRow>) -> Option<&str> {
+    claim
+        .filter(|row| row.session_id.is_none())
+        .map(|row| row.holder.as_str())
+}
+
+fn can_manage_claim(holder: Option<&str>, actor: Option<&str>) -> bool {
+    holder.is_some_and(|holder| actor.is_none_or(|actor| actor == holder))
+}
+
 /// Compute allowed workflow action descriptors purely in-memory from task + PRD + claim state.
 #[must_use]
 pub fn compute_task_actions(
@@ -1386,7 +1406,7 @@ pub fn compute_task_actions(
             ids.push("close");
         }
         "claimed" => {
-            if has_active_claim && (actor.is_none() || claim_holder == actor) {
+            if has_active_claim && can_manage_claim(claim_holder, actor) {
                 ids.push("start");
                 ids.push("release");
             }
@@ -1394,7 +1414,7 @@ pub fn compute_task_actions(
             ids.push("close");
         }
         "in_progress" => {
-            if has_active_claim && (actor.is_none() || claim_holder == actor) {
+            if has_active_claim && can_manage_claim(claim_holder, actor) {
                 ids.push("release");
             }
             ids.push("block");
@@ -1402,7 +1422,7 @@ pub fn compute_task_actions(
         }
         "blocked" => {
             if has_active_claim {
-                if actor.is_none() || claim_holder == actor {
+                if can_manage_claim(claim_holder, actor) {
                     ids.push("resume");
                 }
             } else {
@@ -2119,6 +2139,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
             push_json_str(&mut act_buf, &key_buf);
             act_buf.extend_from_slice(b":[");
             if writable {
+                let can_manage = can_manage_claim(web_claim_holder(active_claim), actor.as_deref());
                 let mut first_act = true;
                 let mut push_act = |slice: &'static [u8]| {
                     if !first_act {
@@ -2146,10 +2167,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                         push_act(ACT_CLOSE);
                     }
                     "claimed" => {
-                        if has_active_claim
-                            && (actor.is_none()
-                                || active_claim.map(|c| c.holder.as_str()) == actor.as_deref())
-                        {
+                        if can_manage {
                             push_act(ACT_START);
                             push_act(ACT_RELEASE);
                         }
@@ -2157,10 +2175,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                         push_act(ACT_CLOSE);
                     }
                     "in_progress" => {
-                        if has_active_claim
-                            && (actor.is_none()
-                                || active_claim.map(|c| c.holder.as_str()) == actor.as_deref())
-                        {
+                        if can_manage {
                             push_act(ACT_RELEASE);
                         }
                         push_act(ACT_BLOCK);
@@ -2168,9 +2183,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                     }
                     "blocked" => {
                         if has_active_claim {
-                            if actor.is_none()
-                                || active_claim.map(|c| c.holder.as_str()) == actor.as_deref()
-                            {
+                            if can_manage {
                                 push_act(ACT_RESUME_ACTIVE);
                             }
                         } else {
@@ -3123,8 +3136,9 @@ pub async fn build_task_inspection(
     let (mut response, diff_hint) = pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
             let forbidden = [repo_clone.repo_root.as_path(), repo_clone.state_dir.as_path()];
+            let small_owner = unplanned_owner(conn)?;
             let Some(stored_task_id) =
-                resolve_stored_task_id_in_conn(conn, &prd_owned, &task_owned)?
+                resolve_stored_task_id_with_owner(conn, &prd_owned, &task_owned, small_owner.as_deref())?
             else {
                 return Err(ApiError::not_found(
                     "task_not_found",
@@ -3196,8 +3210,8 @@ pub async fn build_task_inspection(
             }
             .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
 
-            let unplanned = unplanned_owner(conn)?.as_ref() == Some(&task_row.prd_id);
-            let prd_approved: bool = conn
+            let unplanned = small_owner.as_ref() == Some(&task_row.prd_id);
+            let ready_allowed = unplanned || conn
                 .query_row(
                     "SELECT status = 'approved' FROM prds WHERE prd_id = ?1",
                     params![task_row.prd_id],
@@ -3616,9 +3630,9 @@ pub async fn build_task_inspection(
             );
             let actions = compute_task_actions(
                 &task_row.status,
-                unplanned || prd_approved,
+                ready_allowed,
                 has_active_claim,
-                active_claim.as_ref().map(|c| c.holder.as_str()),
+                web_claim_holder(active_claim.as_ref()),
                 actor.as_deref(),
                 writable,
             );

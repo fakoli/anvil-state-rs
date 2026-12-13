@@ -212,6 +212,17 @@ fn approved_user_prd_small_keeps_its_own_ids_and_dependencies() {
         })
         .unwrap();
         assert_ne!(dependency, unplanned);
+        let canonical = TaskId::new("PRD-small:T001").unwrap();
+        assert_eq!(
+            anvil_actions::plan::planned_id(
+                &prd_id,
+                &canonical,
+                false,
+                &std::collections::BTreeSet::from([dependency.clone()])
+            )
+            .unwrap(),
+            dependency
+        );
         assert_eq!(outcome.existing_tasks.len(), usize::from(has_earlier_plan));
         let dependent = store
             .get_task(&TaskId::new("PRD-small:T002").unwrap())

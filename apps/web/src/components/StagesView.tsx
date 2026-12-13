@@ -95,7 +95,7 @@ export function StagesView({
                         <span className="task-row-content">
                           <span className="task-row-top">
                             <span className="task-row-main">
-                              <span className="task-id-pill">{task.task_id}</span>
+                              <span className="task-id-pill">{task.id}</span>
                               <span className="task-row-title">{task.title}</span>
                             </span>
                             <span className="task-row-meta">

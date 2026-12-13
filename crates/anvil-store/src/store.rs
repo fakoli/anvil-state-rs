@@ -1410,6 +1410,56 @@ impl Store {
         self.transition_task_inner(task_id, to, reason, None, actor, now)
     }
 
+    /// Resume the inspected blocked task under its current lease. The browser
+    /// cannot supply another client's session, even if the actors match.
+    pub fn resume_claimed_task(
+        &self,
+        task_id: &TaskId,
+        claim_id: &ClaimId,
+        actor: ActorId,
+        session_id: Option<&str>,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.run_locked_mutation(
+            &actor.clone(),
+            "task_status_changed",
+            task_id.as_str(),
+            now,
+            |lock, conn| {
+                let ctx = projection::load_task_transition_context(conn, task_id)?;
+                if ctx.active_claim_id.as_ref() != Some(claim_id)
+                    || ctx.active_claim_holder.as_ref() != Some(&actor)
+                {
+                    return Err(StoreError::ClaimPreparationChanged);
+                }
+                let claim = projection::load_claim(conn, claim_id)?;
+                claims::verify_claim_discriminator(&claim, None, session_id)?;
+                let now = now.max(Timestamp::now());
+                if now >= claim.lease_expires_at || now >= claim.max_expires_at {
+                    return Err(StoreError::ClaimExpired {
+                        claim_id: claim_id.to_string(),
+                        expired_at: claim.lease_expires_at.to_rfc3339_z(),
+                    });
+                }
+                let to = TaskStatus::InProgress;
+                validate_task_status_transition(&ctx, to, None, projection::load_policy(conn)?)?;
+                self.append_and_project_locked(
+                    lock,
+                    conn,
+                    actor,
+                    now,
+                    EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                        task_id: task_id.clone(),
+                        from: ctx.status,
+                        to,
+                        reason: None,
+                        closure_resolution: None,
+                    }),
+                )
+            },
+        )
+    }
+
     /// Close a task into terminal `closed` status with an audited [`ClosureResolution`]
     /// disposition and mandatory non-empty rationale (`R002`, `R007`).
     pub fn close_task_with_resolution(

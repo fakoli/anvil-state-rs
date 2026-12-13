@@ -54,6 +54,32 @@ describe("AnvilApiClient", () => {
     await expect(client.confirmPlan(REPO_ID, confirm)).rejects.toMatchObject(invalid);
   });
 
+  it("rejects unsuccessful and mismatched confirmation outcomes even on HTTP 200", async () => {
+    const fetchMock = mockJsonResponses(
+      { ok: false }, { ok: false, action: "claim", claim_id: "C1" },
+      {}, { ok: true, action: "release", claim_id: "C1" },
+      { ok: false, claim_id: "C1", renewed: true, progress_source: "explicit",
+        lease_expires_at: observedAt, last_heartbeat_at: observedAt, renewal_count: 1 },
+      { ok: false, prd_id: "default", tasks: 1, features: 1, conflict_groups: 0 },
+      { ok: false, promoted_to_ready: ["T001"], blocked: [] },
+      { action: "claim", claim_id: "C1" },
+    );
+    const client = new AnvilApiClient({ fetchImpl: fetchMock, csrfToken: "csrf" });
+    const invalid = { status: 502, code: "invalid_response" };
+    const confirm = { preview_id: preview.preview_id, confirmed: true } as const;
+    const claim = () => client.confirmTaskAction(REPO_ID, "default", "T001", confirm, {
+      expectedAction: "claim",
+    });
+    await expect(client.confirmTaskAction(REPO_ID, "default", "T001", confirm)).rejects.toMatchObject(invalid);
+    await expect(claim()).rejects.toMatchObject(invalid);
+    await expect(claim()).rejects.toMatchObject(invalid);
+    await expect(claim()).rejects.toMatchObject(invalid);
+    await expect(client.confirmClaimRenew(REPO_ID, "default", "T001", confirm)).rejects.toMatchObject(invalid);
+    await expect(client.confirmPlan(REPO_ID, confirm)).rejects.toMatchObject(invalid);
+    await expect(client.confirmReviewTasks(REPO_ID, confirm)).rejects.toMatchObject(invalid);
+    await expect(claim()).resolves.toMatchObject({ action: "claim", claim_id: "C1" });
+  });
+
   it("captures CSRF token from getCatalog and injects X-Anvil-CSRF on POST", async () => {
     const fetchMock = vi
       .fn<typeof fetch>()

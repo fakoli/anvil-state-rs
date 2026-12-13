@@ -1,3 +1,4 @@
+import { normalizePrdTargetKey } from "../api/snapshotTypes";
 import type { ConflictsResponseV2, MergeCheckResponseV2 } from "../api/schema.generated";
 import { ClaimTelemetryStrip } from "./ClaimTelemetryStrip";
 import { MergeCheckPanel } from "./MergeCheckPanel";
@@ -5,6 +6,7 @@ import { MergeCheckPanel } from "./MergeCheckPanel";
 export interface ClaimsLensProps {
   repositoryId: string | null;
   selectedPrdId: string | null;
+  unplanned: boolean;
   conflicts: ConflictsResponseV2 | null;
   loading: boolean;
   workflowEnabled: boolean;
@@ -22,6 +24,7 @@ export interface ClaimsLensProps {
 export function ClaimsLens({
   repositoryId,
   selectedPrdId,
+  unplanned,
   conflicts,
   loading,
   workflowEnabled,
@@ -44,7 +47,7 @@ export function ClaimsLens({
         <div>
           <h2 className="pane-heading">Active Claims &amp; Conflicts</h2>
           <p className="pane-muted">
-            Scope: {selectedPrdId ? `PRD ${selectedPrdId}` : "All PRDs"} &middot;{" "}
+            Scope: {unplanned ? "Small tasks (unplanned)" : selectedPrdId ? `PRD ${selectedPrdId}` : "All PRDs"} &middot;{" "}
             {activeClaims.length} active claim(s) &middot; {conflictGroups.length} conflict
             group(s)
           </p>
@@ -78,7 +81,8 @@ export function ClaimsLens({
             ) : (
               <div className="inbox-cards">
                 {activeClaims.map((claim) => {
-                  const taskKey = `${claim.prd_id}:${claim.local_task_id}`;
+                  const prdId = normalizePrdTargetKey(claim.prd_id);
+                  const taskKey = `${prdId}:${claim.local_task_id}`;
                   const scopedKey = `${repositoryId}:${taskKey}`;
                   const canRelease = workflowEnabled && releasableTaskKeys.has(taskKey);
 
@@ -86,7 +90,7 @@ export function ClaimsLens({
                     <div key={claim.claim_id} className="lens-card">
                       <div className="lens-card-top">
                         <div className="claim-detail-badges">
-                          <span className="task-id-pill">{taskKey}</span>
+                          <span className="task-id-pill">{claim.task_id}</span>
                           {claim.branch && (
                             <span className="rev-pill" title={claim.branch}>
                               {claim.branch}
@@ -96,7 +100,7 @@ export function ClaimsLens({
                         <button
                           type="button"
                           className="btn-ghost"
-                          onClick={() => onOpenTask(claim.prd_id, claim.local_task_id)}
+                          onClick={() => onOpenTask(prdId, claim.local_task_id)}
                         >
                           Open Task
                         </button>
@@ -107,11 +111,11 @@ export function ClaimsLens({
                         variant="detail"
                         workflowEnabled={workflowEnabled}
                         onRenew={() =>
-                          onRenewClaim(claim.prd_id, claim.local_task_id, claim.claim_id)
+                          onRenewClaim(prdId, claim.local_task_id, claim.claim_id)
                         }
                         onRelease={
                           canRelease
-                            ? () => onReleaseClaim(claim.prd_id, claim.local_task_id)
+                            ? () => onReleaseClaim(prdId, claim.local_task_id)
                             : undefined
                         }
                       />
@@ -120,7 +124,7 @@ export function ClaimsLens({
                         result={mergeCheckByTaskKey[scopedKey] ?? null}
                         loading={Boolean(mergeCheckLoadingByTaskKey[scopedKey])}
                         error={mergeCheckErrorByTaskKey[scopedKey] ?? null}
-                        onRunCheck={() => onCheckMerge(claim.prd_id, claim.local_task_id)}
+                        onRunCheck={() => onCheckMerge(prdId, claim.local_task_id)}
                       />
                     </div>
                   );

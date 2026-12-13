@@ -1380,6 +1380,15 @@ fn gap_mkt_b_7_cli_and_mcp_add_agree_on_checks_claims_and_conflicting_files() {
     for check in [
         "true",
         "echo cargo test",
+        "test 1",
+        "[ 1 = 1 ]",
+        "false || (exit 0)",
+        "false | cat",
+        "2>/dev/null true",
+        "2>/dev/null echo done",
+        "! false",
+        "sh -c 'echo ok'",
+        "true && true",
         "pytest --collect-only",
         "cargo test || true",
     ] {
@@ -1400,6 +1409,7 @@ fn gap_mkt_b_7_cli_and_mcp_add_agree_on_checks_claims_and_conflicting_files() {
         json!({"title":"Repair","check":check,"files":["src"],"actor":"owner"}),
     );
     assert_eq!(added, other);
+    assert_eq!(added["task_id"], "small:T001");
     let id = added["task_id"].as_str().unwrap();
     let first = cli("owner", &["claim", id], true);
     let (second, _) = mcp.call_ok_timed("claim", json!({"task_id":id,"actor":"owner"}));

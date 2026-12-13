@@ -23,7 +23,7 @@ import type {
   TaskInspectionResponseV2,
   TaskReviseRequestV2,
 } from "./api/schema.generated";
-import { parseSnapshotData } from "./api/snapshotTypes";
+import { normalizePrdTargetKey, parseSnapshotData } from "./api/snapshotTypes";
 import type { TaskEntry, WorkflowActionEntry } from "./api/snapshotTypes";
 import { useFrontierEvents } from "./api/useFrontierEvents";
 import type { UseFrontierEventsOptions } from "./api/useFrontierEvents";
@@ -73,7 +73,14 @@ type RightMode =
   | null;
 
 type PendingModal =
-  | { kind: "task"; repoId: string; prdId: string; taskId: string; preview: ConfirmModalPreview }
+  | {
+      kind: "task";
+      repoId: string;
+      prdId: string;
+      taskId: string;
+      action: WorkflowActionEntry["id"];
+      preview: ConfirmModalPreview;
+    }
   | {
       kind: "prd_action";
       repoId: string;
@@ -111,10 +118,6 @@ interface PendingJump {
   repoId: string;
   prdId: string;
   taskId?: string;
-}
-
-function normalizePrdTargetKey(prdId: string): string {
-  return prdId.replace(/^PRD-/, "");
 }
 
 function formatError(err: unknown, fallback: string): string {
@@ -420,7 +423,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   }, [refreshTick, refreshInbox]);
 
   const parsedSnapshot = useMemo(
-    () => (snapshot ? parseSnapshotData(snapshot.snapshot, snapshot.workflow) : null),
+    () => (snapshot ? parseSnapshotData(snapshot.snapshot, snapshot.workflow, snapshot.claim_telemetry) : null),
     [snapshot],
   );
 
@@ -451,7 +454,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         setSnapshotLoading(false);
         setErrors((prev) => (prev.snapshot === undefined ? prev : { ...prev, snapshot: undefined }));
 
-        const parsed = parseSnapshotData(nextSnapshot.snapshot, nextSnapshot.workflow);
+        const parsed = parseSnapshotData(nextSnapshot.snapshot, nextSnapshot.workflow, nextSnapshot.claim_telemetry);
         const jump = pendingJumpRef.current;
         if (jump && jump.repoId === selectedRepoId) {
           pendingJumpRef.current = null;
@@ -1342,6 +1345,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           repoId,
           prdId: task.prd_id,
           taskId: task.task_id,
+          action: action.id,
           preview,
         });
       } catch (err) {
@@ -1576,6 +1580,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
             pendingModal.prdId,
             pendingModal.taskId,
             payload,
+            { expectedAction: pendingModal.action },
           );
         } else if (pendingModal.kind === "prd_action") {
           const updatedPrd = await client.confirmPrdAction(
@@ -1840,7 +1845,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           const taskVersion = parsedSnapshot?.versions[taskKey];
           if (!taskVersion) {
             setNoticeBanner(
-              `Task ${taskInspection.task_id} is missing a current workflow version token; refresh and retry.`,
+              `Task ${taskInspection.stored_task_id} is missing a current workflow version token; refresh and retry.`,
             );
             return;
           }
@@ -2149,6 +2154,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   const selectedTaskKey =
     rightMode?.kind === "task" ? `${rightMode.prdId}:${rightMode.taskId}` : null;
 
+  const unplannedList = parsedSnapshot?.prds.some((prd) => prd.unplanned && prd.prd_id === selectedPrdId) ?? false;
   const visiblePrdTasks = useMemo(() => {
     const all = parsedSnapshot?.tasks ?? [];
     if (!selectedPrdId) {
@@ -2304,7 +2310,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         category: "Overseer",
         onSelect: () => setCreatePrdModalOpen(true),
       });
-      if (!parsedSnapshot.prds.some((prd) => prd.unplanned && prd.prd_id === selectedPrdId)) {
+      if (!unplannedList) {
         items.push({
           id: "action-score-tasks",
           label: "Score Tasks & Inspect Expansion Queue",
@@ -2347,8 +2353,8 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     for (const task of parsedSnapshot?.tasks ?? []) {
       items.push({
         id: `task-${task.key}`,
-        label: `${task.prd_id}:${task.task_id} — ${task.title}`,
-        category: `Task (${task.status})`,
+        label: `${task.id} — ${task.title}`,
+        category: `${task.unplanned ? "Unplanned" : "Task"} (${task.status})`,
         onSelect: () => {
           setSelectedPrdId(task.prd_id);
           handleSelectTask(task);
@@ -2366,7 +2372,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     handleSelectHost,
     repositories,
     parsedSnapshot,
-    selectedPrdId,
+    unplannedList,
     handleSelectRepository,
     handleSelectPrd,
     handleOpenPrdEditor,
@@ -2398,6 +2404,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       <ClaimsLens
         repositoryId={selectedRepoId}
         selectedPrdId={selectedPrdId}
+        unplanned={unplannedList}
         conflicts={conflicts}
         loading={conflictsLoading}
         workflowEnabled={parsedSnapshot?.workflowEnabled ?? false}
