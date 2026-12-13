@@ -51,7 +51,6 @@ fn should_skip_git_for_known_store_rejection(
     store: &Store,
     task: &TaskView,
     claim_id: &ClaimId,
-    now: Timestamp,
 ) -> Result<bool, Refusal> {
     match store.get_claim(claim_id) {
         Ok(_) => return Ok(true),
@@ -62,10 +61,6 @@ fn should_skip_git_for_known_store_rejection(
         task.status,
         TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::InProgress | TaskStatus::NeedsReview
     ) {
-        return Ok(true);
-    }
-    let conflicts = store.inspect_claim_conflicts(&task.task_id, now)?;
-    if conflicts.iter().any(|c| !c.stale_reapable) {
         return Ok(true);
     }
     if store.get_prd(&task.prd_id)?.status != PrdStatus::Approved {
@@ -215,6 +210,8 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
     };
 
     let latest = store.latest_claim_for_task(&task_id)?;
+    let conflicts = store.inspect_claim_conflicts(&task_id, now)?;
+    let blocker = conflicts.iter().find(|conflict| !conflict.stale_reapable);
     // The displaced holder needs the handoff even when another refusal
     // (a duplicate ID or an overlapping reservation) precludes Git work.
     if latest.is_some()
@@ -225,8 +222,6 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
             input.identity.session_id.as_deref(),
         )?
     {
-        let conflicts = store.inspect_claim_conflicts(&task_id, now)?;
-        let blocker = conflicts.iter().find(|conflict| !conflict.stale_reapable);
         if args.acknowledge_release.as_ref() != Some(&handoff.claim_id) || blocker.is_some() {
             let current = blocker
                 .filter(|conflict| conflict.task_id == task_id)
@@ -251,7 +246,8 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
             "No matching forced release. Retry without --acknowledge-release.",
         ));
     }
-    let skip_git = should_skip_git_for_known_store_rejection(store, &task, &claim_id, now)?;
+    let skip_git =
+        blocker.is_some() || should_skip_git_for_known_store_rejection(store, &task, &claim_id)?;
     let generation = latest
         .as_ref()
         .map_or(0, |claim| claim.generation)

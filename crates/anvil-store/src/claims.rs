@@ -787,8 +787,8 @@ pub(crate) fn verify_handoff(
         Some(release) if acknowledged != Some(&release.claim_id) => Err(StoreError::Transition(
             anvil_core::TransitionError::ClaimInvariantFailed {
                 reason: format!(
-                    "{} released your claim at {}. Reason: {}. To acknowledge, use anvil-rs claim {task_id} --acknowledge-release {}.",
-                    release.operator, release.released_at, release.reason, release.claim_id
+                    "In the original workspace and session, run `anvil-rs claim {task_id} --acknowledge-release {} --actor {actor}`. Released at {} by {}. Reason: {}",
+                    release.claim_id, release.released_at, release.operator, release.reason
                 ),
             },
         )),

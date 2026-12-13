@@ -2089,6 +2089,64 @@ async fn folder_conflicts_report_each_child_without_linking_siblings() {
     }
 }
 
+#[test]
+fn forced_handoff_remedy_survives_workbench_message_limit() {
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let task_id = TaskId::new("T001").unwrap();
+    let now = Timestamp::now();
+    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(&task_id, status, None, h.actor.clone(), now)
+            .unwrap();
+    }
+    let request = ClaimTaskInput {
+        task_id,
+        holder: ActorId::new("worker:build").unwrap(),
+        claim_id: anvil_core::ClaimId::new("CLM-OLD").unwrap(),
+        identity: ClaimIdentity {
+            session_id: Some("original-client".into()),
+            ..Default::default()
+        },
+        lease_ttl_secs: 60,
+        max_claim_age_secs: 240,
+        now,
+    };
+    store.claim_task(request.clone()).unwrap();
+    store
+        .force_release_claim(&request.claim_id, "é".repeat(256), h.actor.clone(), now)
+        .unwrap();
+    let other = ClaimTaskInput {
+        claim_id: anvil_core::ClaimId::new("CLM-OTHER").unwrap(),
+        holder: h.actor.clone(),
+        identity: ClaimIdentity::default(),
+        ..request.clone()
+    };
+    store.claim_task(other.clone()).unwrap();
+    store
+        .release_claim(&other.claim_id, "complete", other.holder, now)
+        .unwrap();
+    let error = store
+        .claim_task(ClaimTaskInput {
+            claim_id: anvil_core::ClaimId::new("CLM-NEXT").unwrap(),
+            ..request
+        })
+        .unwrap_err();
+    let response = anvil_server::error::map_store_error(&error, &[]);
+    assert_eq!(response.status, StatusCode::CONFLICT);
+    assert_eq!(response.code, "state_conflict");
+    assert!(
+        response
+            .message
+            .contains("anvil-rs claim T001 --acknowledge-release CLM-OLD --actor worker:build")
+    );
+    assert!(response.message.contains("session"));
+    assert!(!response.message.contains("original-client"));
+    assert!(response.message.contains("human-reviewer"));
+    assert!(response.message.contains(&now.to_string()));
+    assert!(response.message.ends_with("..."));
+}
+
 #[tokio::test]
 async fn single_writer_actor_serializes_concurrent_claims_without_double_claim() {
     let h = TestHarness::new();
