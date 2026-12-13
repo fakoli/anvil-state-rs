@@ -762,7 +762,7 @@ pub fn is_effective_small_check(check: &str) -> bool {
             is_collect_only_test_command(arg)
                 || arg.starts_with('~')
                 || arg.contains(['*', '?'])
-                || (arg.contains('[') && !matches!(arg.as_str(), "[" | "[["))
+                || (arg.contains('[') && arg != "[")
         }) {
             return false;
         }
@@ -779,9 +779,9 @@ pub fn is_effective_small_check(check: &str) -> bool {
             matches!(
                 arg,
                 "--help" | "--version" | "--versions" | "--list" | "--dry-run"
-            ) || (arg == "-h" && !matches!(program, "test" | "[" | "[["))
+            ) || (arg == "-h" && !matches!(program, "test" | "["))
                 || (arg == "-V" && program != "ctest")
-                || (matches!(program, "rustc" | "cargo")
+                || (program == "cargo"
                     && (arg.starts_with("--explain")
                         || arg.starts_with("--print")
                         || arg.strip_prefix('-').is_some_and(|flags| {
@@ -794,7 +794,23 @@ pub fn is_effective_small_check(check: &str) -> bool {
             "cargo" | "git" | "npm" | "yarn" | "pnpm" | "go" => {
                 has_check_subcommand(program, tokens)
             }
-            "rustc" => tokens.any(|name| check_input(name) && name.ends_with(".rs")),
+            "rustc" => {
+                // Information requests such as -Whelp succeed even when a
+                // source path is supplied and the file does not exist.
+                let mut source = false;
+                for arg in tokens {
+                    match arg {
+                        "--edition=2015" | "--edition=2018" | "--edition=2021"
+                        | "--edition=2024" | "--emit=metadata" | "--test" | "--crate-type=lib"
+                        | "-O" => {}
+                        file if !source && check_input(file) && file.ends_with(".rs") => {
+                            source = true
+                        }
+                        _ => return false,
+                    }
+                }
+                source
+            }
             "cat" | "wc" | "head" | "tail" | "sha256sum" | "sha1sum" | "md5sum" => {
                 has_filter_input(program, tokens)
             }
@@ -828,17 +844,10 @@ pub fn is_effective_small_check(check: &str) -> bool {
             }
             // A project executable named test (including test.sh and
             // test.py) is not the shell's test predicate.
-            predicate @ ("test" | "[" | "[[")
-                if matches!(
-                    word.as_str(),
-                    "test" | "[" | "[[" | "/bin/test" | "/usr/bin/test"
-                ) =>
+            predicate @ ("test" | "[")
+                if matches!(word.as_str(), "test" | "[" | "/bin/test" | "/usr/bin/test") =>
             {
-                let end = match predicate {
-                    "[" => Some("]"),
-                    "[[" => Some("]]"),
-                    _ => None,
-                };
+                let end = (predicate == "[").then_some("]");
                 let (Some(flag), Some(path)) = (tokens.next(), tokens.next()) else {
                     return false;
                 };
