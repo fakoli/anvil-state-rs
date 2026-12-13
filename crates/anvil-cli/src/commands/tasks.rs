@@ -914,8 +914,10 @@ fn should_skip_git_for_known_store_rejection(
         return Ok(true);
     }
     for dep_id in &task.depends_on {
-        if store.get_task(dep_id)?.status != TaskStatus::Done {
-            return Ok(true);
+        match store.get_task(dep_id) {
+            Ok(dependency) if dependency.status == TaskStatus::Done => {}
+            Ok(_) | Err(StoreError::NotFound { .. }) => return Ok(true),
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(false)

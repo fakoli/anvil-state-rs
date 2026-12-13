@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anvil_core::{TaskId, redact_text};
 use anvil_git::{
     DEFAULT_GIT_TIMEOUT_SECS, GitError, GitRepo, MAX_GIT_OUTPUT_BYTES, MergeCheckReport,
-    MergeCheckStatus, WORKTREE_BRANCH_PREFIX, format_agent_branch_name, format_worktree_dir_name,
+    MergeCheckStatus, format_agent_branch_name, format_worktree_dir_name, matches_task_branch,
     merge_check,
 };
 use anvil_store::{Store, TaskView};
@@ -157,11 +157,6 @@ pub fn handle_merge_check(
     Ok((human_text, data))
 }
 
-fn task_branch_prefix(task_id: &TaskId) -> String {
-    let safe_lower = task_id.as_str().to_ascii_lowercase().replace(':', "-");
-    format!("{WORKTREE_BRANCH_PREFIX}{safe_lower}-")
-}
-
 fn find_worktree_for_branch(repo: &GitRepo, branch_name: &str) -> Option<GitRepo> {
     let linked = repo.list_linked_worktrees().ok()?;
     for wt in linked {
@@ -199,7 +194,6 @@ fn resolve_branch_target(
         });
     }
 
-    let prefix = task_branch_prefix(&task.task_id);
     let expected_branch = format_agent_branch_name(&task.task_id, &task.title);
     let expected_wt_dir = format_worktree_dir_name(&task.task_id);
 
@@ -207,7 +201,7 @@ fn resolve_branch_target(
     //    (including linked worktrees or manual task branches), probe it directly.
     let current_head = current_repo.head_info()?;
     if let Some(ref cur_branch) = current_head.branch
-        && (cur_branch == &expected_branch || cur_branch.starts_with(&prefix))
+        && matches_task_branch(&task.task_id, cur_branch)
     {
         return Ok(ResolvedBranchTarget {
             head_ref: cur_branch.clone(),
@@ -235,7 +229,7 @@ fn resolve_branch_target(
                 let branch_matches = wt_head
                     .branch
                     .as_deref()
-                    .is_some_and(|b| b == expected_branch || b.starts_with(&prefix));
+                    .is_some_and(|b| matches_task_branch(&task.task_id, b));
                 if name_matches || branch_matches {
                     let head_ref = wt_head.branch.unwrap_or_else(|| "HEAD".to_owned());
                     return Ok(ResolvedBranchTarget {

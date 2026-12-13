@@ -42,10 +42,10 @@ pub use worktree::{
     OrphanReconciliationReport, OrphanWorktreeStatus, PreparedClaimWorktree, PriorClaimWorktree,
     RemovalBlockReason, RemovedWorktree, WORKTREE_BRANCH_PREFIX, check_shared_tree_clean,
     classify_git_stderr_diagnostic, diagnose_git_mount, format_agent_branch_name,
-    format_worktree_dir_name, inspect_git_mount_health, inspect_orphan_worktrees, merge_check,
-    plan_claim_isolation, prepare_claim_worktree, reconcile_orphan_worktrees,
-    redact_git_diagnostic_text, remove_orphan_worktree, resolve_claim_base,
-    rollback_created_claim_worktree, slugify_title,
+    format_worktree_dir_name, inspect_git_mount_health, inspect_orphan_worktrees,
+    matches_task_branch, merge_check, plan_claim_isolation, prepare_claim_worktree,
+    reconcile_orphan_worktrees, redact_git_diagnostic_text, remove_orphan_worktree,
+    resolve_claim_base, rollback_created_claim_worktree, slugify_title,
 };
 
 /// Domain prefix for deterministic canonical Git repository identifiers.
@@ -423,6 +423,7 @@ impl GitRepo {
             path: raw.to_path_buf(),
             reason: redact_text(&err.to_string()),
         })?;
+        reject_state_components(&canonical_input)?;
         let search_start = if canonical_input.is_file() {
             canonical_input
                 .parent()
@@ -761,6 +762,7 @@ impl GitRepo {
             let raw_base = proxy
                 .base()
                 .map_err(|err| GitError::Gix(redact_text(&err.to_string())))?;
+            reject_state_components(&raw_base)?;
             let exists_on_disk = raw_base.is_dir();
             let worktree_root = if exists_on_disk {
                 fs::canonicalize(&raw_base).unwrap_or(raw_base)
@@ -848,7 +850,20 @@ fn has_checkout_metadata<'a>(parents: impl Iterator<Item = &'a Path>) -> Result<
     Ok(false)
 }
 
+fn reject_state_components(path: &Path) -> Result<(), GitError> {
+    if path.components().any(|part| {
+        let name = part.as_os_str();
+        name.eq_ignore_ascii_case(".anvil") || name.eq_ignore_ascii_case(".anvil-rs")
+    }) {
+        return Err(GitError::InvalidInput(
+            "choose a checkout outside Anvil state directories".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_path_input(path: &Path) -> Result<(), GitError> {
+    reject_state_components(path)?;
     if path.as_os_str().is_empty() {
         return Err(GitError::InvalidInput("path cannot be empty".to_owned()));
     }

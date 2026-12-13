@@ -1961,3 +1961,14 @@ fn local_trunk_supports_two_claims_and_reclaim() {
         assert_eq!(claim["base_sha"], initial);
     }
 }
+
+#[test]
+fn merge_check_rejects_a_longer_task_prefix_as_a_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let first = claim_command(&repo, &home, &["claim", "T001"]);
+    git_cmd(&repo, &["switch", "-c", "agent/t001-t002--other"]);
+    let result = claim_command(&repo, &home, &["merge-check", "T001"]);
+    assert_eq!(result["branch"], first["branch"]);
+    assert_eq!(result["branch_source"], "task_worktree");
+}

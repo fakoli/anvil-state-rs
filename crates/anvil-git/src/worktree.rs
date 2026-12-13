@@ -29,7 +29,10 @@ use anvil_core::{ActorId, TaskId, WorktreeKind, contains_secret_literal, redact_
 use gix::remote::Direction;
 use serde::{Deserialize, Serialize};
 
-use crate::{ANVIL_MANAGED_WORKTREE_MARKER, GitError, GitRepo, StatusOptions, WorkingTreeStatus};
+use crate::{
+    ANVIL_MANAGED_WORKTREE_MARKER, GitError, GitRepo, StatusOptions, WorkingTreeStatus,
+    reject_state_components,
+};
 
 /// Canonical branch prefix for Anvil-managed task worktrees (`agent/<task>-<slug>`).
 pub const WORKTREE_BRANCH_PREFIX: &str = "agent/";
@@ -889,13 +892,28 @@ pub fn slugify_title(title: &str) -> String {
 pub fn format_agent_branch_name(task_id: &TaskId, title: &str) -> String {
     // Claim metadata permits at most 128 bytes. Keep the complete task
     // identifier (at most 113 ASCII bytes) and shorten only its title.
-    let mut branch = format!(
-        "{WORKTREE_BRANCH_PREFIX}{}-{}",
-        task_segment(task_id),
-        slugify_title(title)
-    );
+    let mut branch = format!("{}{}", task_branch_prefix(task_id), slugify_title(title));
     branch.truncate(128);
     branch.trim_end_matches('-').to_owned()
+}
+
+fn task_branch_prefix(task: &TaskId) -> String {
+    // A slug never contains "--". Without this boundary, billing:T001
+    // titled "T002 fix" would collide with billing-t001:T002 titled "fix".
+    let separator = if task.prd_prefix().is_some() {
+        "--"
+    } else {
+        "-"
+    };
+    format!("{WORKTREE_BRANCH_PREFIX}{}{separator}", task_segment(task))
+}
+
+/// Match the complete task portion, even when a PRD name looks like a task.
+#[must_use]
+pub fn matches_task_branch(task: &TaskId, branch: &str) -> bool {
+    branch
+        .strip_prefix(&task_branch_prefix(task))
+        .is_some_and(|slug| !slug.is_empty() && slugify_title(slug) == slug)
 }
 
 /// Format the canonical administrative worktree directory name (`wt-<task>`).
@@ -1205,30 +1223,31 @@ fn registered_task_branches(repo: &GitRepo) -> Result<BTreeSet<String>, GitError
         let Ok(task) = TaskId::new(task) else {
             continue;
         };
-        if marker != managed_marker(&task, branch) || !is_task_branch(&task, branch) {
+        if marker != managed_marker(&task, branch) || !matches_marked_task_branch(&task, branch) {
             continue;
         }
-        let checkout = GitRepo::discover(&entry.worktree_root)?;
-        if checkout.worktree_root() == entry.worktree_root
+        // If a checkout is broken, keep its branch in the candidate set.
+        // Unverifiable custody cannot disambiguate a local default.
+        if let Ok(checkout) = GitRepo::discover(&entry.worktree_root)
+            && checkout.worktree_root() == entry.worktree_root
             && checkout.git_dir() == entry.git_dir
             && checkout.git_common_dir() == repo.git_common_dir()
-            && checkout.head_info()?.branch.as_deref() == Some(branch)
+            && verified_branch_tip(&checkout, branch).is_ok()
         {
-            verified_branch_tip(&checkout, branch)?;
             branches.insert(branch.to_owned());
         }
     }
     Ok(branches)
 }
 
-fn is_task_branch(task: &TaskId, branch: &str) -> bool {
-    // Previously recorded claims used a lowercase segment for every PRD.
+fn matches_marked_task_branch(task: &TaskId, branch: &str) -> bool {
+    // Only accept the earlier lowercase, single-dash form alongside an
+    // exact task marker. Never infer ownership from a legacy alias.
     let previous = task.as_str().to_ascii_lowercase().replace(':', "-");
-    [task_segment(task), previous].iter().any(|segment| {
-        branch
-            .strip_prefix(&format!("{WORKTREE_BRANCH_PREFIX}{segment}-"))
+    matches_task_branch(task, branch)
+        || branch
+            .strip_prefix(&format!("{WORKTREE_BRANCH_PREFIX}{previous}-"))
             .is_some_and(|slug| !slug.is_empty() && slugify_title(slug) == slug)
-    })
 }
 
 fn local_claim_base(
@@ -1264,6 +1283,9 @@ pub fn prepare_claim_worktree(
 ) -> Result<PreparedClaimWorktree, GitError> {
     request.git_config.validate()?;
     claim_path(repo.canonical_repo_root())?;
+    if let Some(target) = &request.isolation.custom_worktree_path {
+        claim_path(target)?;
+    }
     if let Some(diagnostic) = inspect_git_mount_health(repo.worktree_root()) {
         return Err(GitError::MountDiagnostic(Box::new(diagnostic)));
     }
@@ -1387,6 +1409,7 @@ fn requested_claim_base(
 }
 
 fn claim_path(path: &Path) -> Result<&str, GitError> {
+    reject_state_components(path)?;
     path.to_str()
         .filter(|text| text.trim() == *text && !text.chars().any(char::is_control))
         .ok_or_else(|| {
@@ -1443,8 +1466,9 @@ fn verified_managed_checkout(
     task: &TaskId,
 ) -> Result<GitRepo, GitError> {
     let path = &previous.worktree_root;
+    claim_path(path)?;
     if previous.repository_id != repo.repository_id()
-        || !is_task_branch(task, &previous.branch)
+        || !matches_marked_task_branch(task, &previous.branch)
         || !path.is_absolute()
         || fs::canonicalize(path).as_ref().ok() != Some(path)
     {
@@ -1984,6 +2008,16 @@ fn anchor_worktree_target_path(custom: &Path, siblings: &Path) -> Result<PathBuf
         .components()
         .filter(|part| !matches!(part, Component::CurDir))
         .collect();
+    // macOS aliases these exact roots. Only map a verified system alias.
+    #[cfg(target_os = "macos")]
+    for alias in ["/tmp", "/var", "/etc"] {
+        if let Ok(relative) = target.strip_prefix(alias) {
+            let physical = Path::new("/private").join(alias.trim_start_matches('/'));
+            if fs::canonicalize(alias)? == physical {
+                return Ok(physical.join(relative));
+            }
+        }
+    }
     Ok(siblings.join(target))
 }
 
@@ -1994,10 +2028,13 @@ fn validate_target_path_for_creation(
     git_common_dir: &Path,
 ) -> Result<PathBuf, GitError> {
     claim_path(target_path)?;
+    let protected = |target: &Path| {
+        target.starts_with(canonical_repo_root)
+            || target.starts_with(git_dir)
+            || target.starts_with(git_common_dir)
+    };
     if !target_path.is_absolute()
-        || target_path.starts_with(canonical_repo_root)
-        || target_path.starts_with(git_dir)
-        || target_path.starts_with(git_common_dir)
+        || protected(target_path)
         || target_path.components().any(|part| {
             matches!(part, Component::ParentDir) || part.as_os_str().eq_ignore_ascii_case(".git")
         })
@@ -2015,14 +2052,40 @@ fn validate_target_path_for_creation(
             continue;
         }
         match fs::symlink_metadata(&cursor) {
+            Ok(_) if cursor == target_path => break,
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
                 return Err(GitError::InvalidInput(
                     "worktree parents must be directories without symlinks".to_owned(),
                 ));
             }
-            Ok(_) => {}
+            Ok(_) => match fs::symlink_metadata(cursor.join(".git")) {
+                Ok(_) => {
+                    return Err(GitError::InvalidInput(
+                        "choose a destination outside existing checkouts".to_owned(),
+                    ));
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            },
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Ok(target_path.to_owned());
+                // Resolve the existing parent before creating anything. Windows
+                // canonical paths carry a verbatim prefix, and case can differ.
+                let ancestor = cursor.parent().ok_or_else(|| {
+                    GitError::InvalidInput(
+                        "worktree target must have an existing ancestor".to_owned(),
+                    )
+                })?;
+                let tail = target_path
+                    .strip_prefix(ancestor)
+                    .map_err(|_| custody_error())?;
+                let resolved = fs::canonicalize(ancestor)?.join(tail);
+                claim_path(&resolved)?;
+                if protected(&resolved) {
+                    return Err(GitError::InvalidInput(
+                        "choose a worktree path outside the project and Git metadata".to_owned(),
+                    ));
+                }
+                return Ok(resolved);
             }
             Err(error) => return Err(error.into()),
         }

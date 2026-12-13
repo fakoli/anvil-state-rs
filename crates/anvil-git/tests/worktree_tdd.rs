@@ -689,7 +689,7 @@ fn claim_fix_case_distinct_ids_and_long_branches_remain_unique() {
     let title = "Implement payment checks";
     let a = format_agent_branch_name(&lowercase, title);
     let b = format_agent_branch_name(&upper, title);
-    assert_eq!(a, "agent/billing-t123-implement-payment-checks");
+    assert_eq!(a, "agent/billing-t123--implement-payment-checks");
     assert_ne!(a.to_ascii_lowercase(), b.to_ascii_lowercase());
     assert_ne!(
         format_worktree_dir_name(&lowercase).to_ascii_lowercase(),
@@ -715,7 +715,10 @@ fn resume_recognizes_earlier_lowercase_names_for_mixed_case_tasks() {
     let repo = GitRepo::discover(&checkout).unwrap();
     // An older release stored the original task ID but folded the path
     // and branch to lowercase. The exact claim still owns that checkout.
-    let old = prepare_claim_worktree(&repo, &ordinary_claim("billing:T123")).unwrap();
+    let mut old = prepare_claim_worktree(&repo, &ordinary_claim("billing:T123")).unwrap();
+    let branch = "agent/billing-t123-isolated-claim";
+    git_fixture(&old.worktree_root, &["branch", "-m", branch]);
+    old.branch = Some(branch.to_owned());
     let linked = GitRepo::discover(&old.worktree_root).unwrap();
     fs::write(
         linked.git_dir().join(ANVIL_MANAGED_WORKTREE_MARKER),
@@ -872,7 +875,7 @@ fn worktree_isolates_every_claim_and_reuses_linked_harness_without_nesting() {
     );
     assert_eq!(
         format_agent_branch_name(&tid("feature-x:T004"), "Lock fix"),
-        "agent/feature-x-t004-lock-fix"
+        "agent/feature-x-t004--lock-fix"
     );
     assert_eq!(
         format_worktree_dir_name(&tid("feature-x:T004")),
@@ -2331,4 +2334,136 @@ fn worktree_t013_diagnoses_simulated_git_ownership_errors_and_redacts_paths_and_
     );
     assert!(!scrubbed.contains(secret), "secret leaked: {scrubbed}");
     assert!(scrubbed.contains("[REDACTED_PATH]"));
+}
+
+#[test]
+fn disjoint_claims_do_not_confuse_a_task_like_title_with_a_prd_prefix() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("project");
+    init_repo(&checkout);
+    let repo = GitRepo::discover(&checkout).unwrap();
+    for (id, title) in [
+        ("billing:T001", "T002 fix"),
+        ("billing-t001:T002", "fix"),
+        ("T001", "T002 fix"),
+        ("t001:T002", "fix"),
+    ] {
+        let mut request = ordinary_claim(id);
+        request.isolation.task_title = title.to_owned();
+        let claim = prepare_claim_worktree(&repo, &request).unwrap();
+        let resumed = prepare_claim_worktree(&repo, &prior_claim(&claim)).unwrap();
+        assert_eq!(claim.branch, resumed.branch);
+    }
+}
+
+#[test]
+fn claim_target_excludes_reserved_state_and_unrelated_checkouts_before_creation() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let checkout = base.join("project");
+    init_repo(&checkout);
+    let repo = GitRepo::discover(&checkout).unwrap();
+    let other = base.join("other");
+    init_repo(&other);
+    let linked = base.join("linked");
+    git_fixture(
+        &other,
+        &["worktree", "add", "-b", "other", linked.to_str().unwrap()],
+    );
+    for target in [
+        PathBuf::from(".anvil/copy"),
+        base.join("nested/.ANVIL/copy"),
+        base.join("nested/.anvil-rs/copy"),
+        other.join("src/new/copy"),
+        linked.join("new/copy"),
+    ] {
+        let mut request = ordinary_claim("T001");
+        request.isolation.custom_worktree_path = Some(target.clone());
+        assert!(
+            matches!(
+                prepare_claim_worktree(&repo, &request),
+                Err(GitError::InvalidInput(_))
+            ),
+            "{target:?}"
+        );
+        assert!(!base.join("project.anvil-rs-worktrees").exists());
+        assert!(!base.join("nested").exists());
+        assert!(!other.join("src/new").exists());
+        assert!(!linked.join("new").exists());
+        assert!(repo.list_linked_worktrees().unwrap().is_empty());
+        assert_eq!(git_fixture(&checkout, &["branch", "--list", "agent/*"]), "");
+    }
+}
+
+#[test]
+fn claim_target_refuses_reserved_resume_coordinates_before_discovery() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("project");
+    init_repo(&checkout);
+    let repo = GitRepo::discover(&checkout).unwrap();
+    let claim = prepare_claim_worktree(&repo, &ordinary_claim("T001")).unwrap();
+    let mut request = prior_claim(&claim);
+    request.previous.as_mut().unwrap().worktree_root = root.path().join(".Anvil/absent");
+    let error = prepare_claim_worktree(&repo, &request).unwrap_err();
+    assert!(
+        matches!(error, GitError::InvalidInput(reason) if reason.contains("state directories"))
+    );
+    assert_eq!(
+        prepare_claim_worktree(&repo, &prior_claim(&claim))
+            .unwrap()
+            .branch,
+        claim.branch
+    );
+}
+
+#[test]
+fn local_default_survives_a_stale_registration_without_a_branch() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("project");
+    let trunk = init_repo(&checkout);
+    git_fixture(&checkout, &["branch", "-m", "trunk"]);
+    let repo = GitRepo::discover(&checkout).unwrap();
+    let first = prepare_claim_worktree(&repo, &ordinary_claim("T001")).unwrap();
+    // The administrative entry remains, but both the local branch and
+    // the worktree's Git pointer are gone. Only trunk is still a candidate.
+    let reference = format!("refs/heads/{}", first.branch.as_ref().unwrap());
+    git_fixture(&checkout, &["update-ref", "-d", &reference]);
+    fs::write(first.worktree_root.join(".git"), "unreadable registration").unwrap();
+    let fresh = GitRepo::discover(&checkout).unwrap();
+    let second = prepare_claim_worktree(&fresh, &ordinary_claim("T002")).unwrap();
+    assert_eq!(second.base_sha, trunk);
+    assert!(prepare_claim_worktree(&fresh, &prior_claim(&first)).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn absolute_macos_system_alias_resolves_to_its_physical_checkout() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let checkout = root.path().join("project");
+    init_repo(&checkout);
+    let repo = GitRepo::discover(&checkout).unwrap();
+    let mut request = ordinary_claim("T001");
+    request.isolation.custom_worktree_path = Some(root.path().join("alias"));
+    let claim = prepare_claim_worktree(&repo, &request).unwrap();
+    assert_eq!(
+        claim.worktree_root,
+        root.path().canonicalize().unwrap().join("alias")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn claim_accepts_normal_windows_paths_but_never_creates_a_parent_in_the_repository() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("project");
+    init_repo(&checkout);
+    let repo = GitRepo::discover(&checkout).unwrap();
+    let mut request = ordinary_claim("T001");
+    request.isolation.custom_worktree_path = Some(checkout.join("new/inner"));
+    assert!(prepare_claim_worktree(&repo, &request).is_err());
+    assert!(!checkout.join("new").exists());
+    let outside = root.path().join("outside/copy");
+    request.isolation.custom_worktree_path = Some(outside.clone());
+    let created = prepare_claim_worktree(&repo, &request).unwrap();
+    assert_eq!(created.worktree_root, outside.canonicalize().unwrap());
 }
