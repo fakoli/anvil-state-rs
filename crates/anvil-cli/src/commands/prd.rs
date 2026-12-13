@@ -832,20 +832,12 @@ pub fn handle_prd(
             let mut lineage = store.get_prd_lineage(&prd_id)?;
             let managed_path = ws.managed_prd_path(&prd_id);
             let approval_current = lineage.is_approval_current();
-            // All three views use one verified read. Never substitute a checkout draft.
-            let source = if fs::symlink_metadata(&ws.managed_prds_dir)
-                .is_ok_and(|meta| meta.is_dir())
-                && fs::symlink_metadata(&managed_path).is_ok_and(|meta| meta.is_file())
-            {
-                read_and_parse_prd_file(&managed_path)
-                    .ok()
-                    .filter(|(_, parsed)| {
-                        lineage.matches_managed_source(Some(parsed))
-                            && parsed.rich_context.for_display().is_some()
-                    })
-            } else {
-                None
-            };
+            let source = anvil_actions::plan::inspect_for_display(
+                &lineage,
+                &managed_path,
+                profile,
+                |path| read_bounded_utf8_with_limit(path, MAX_PRD_BYTES).ok(),
+            );
             // The revision history retains its original metadata. Expose rich content only
             // once, from the verified current revision, even if an older file reappears.
             for row in &mut lineage.revisions {
@@ -859,25 +851,25 @@ pub fn handle_prd(
                 lineage.title,
                 managed_path.display()
             );
-            let (readiness, open_decisions, context) = if let Some((markdown, parsed)) = source {
-                let readiness = assess_behavioral_readiness_with_profile(&parsed, profile);
-                let decisions =
-                    extract_prd_decisions_from_parsed(prd_id.as_str(), &markdown, &parsed);
+            let (readiness, open_decisions, context) = if let Some(
+                anvil_actions::plan::PrdDisplay {
+                    context,
+                    readiness,
+                    decisions,
+                },
+            ) = source
+            {
                 text.push('\n');
                 text.push_str(&render_readiness(&prd_id, &readiness));
                 text.push('\n');
                 text.push_str(&render_open_decisions(&prd_id, &decisions));
-                for section in &parsed.rich_context.sections {
+                for section in &context.sections {
                     text.push_str(&format!("\n\n## {}\n", section.heading));
                     for block in &section.blocks {
                         text.push_str(&block.markdown);
                     }
                 }
-                (
-                    Some(readiness),
-                    Some(decisions.decisions),
-                    Some(parsed.rich_context),
-                )
+                (Some(readiness), Some(decisions.decisions), Some(context))
             } else {
                 text.push_str("\nReadiness and open decisions unavailable. Rich context unavailable because the managed source is missing, unreadable, out of date or requires redaction.");
                 (None, None, None)

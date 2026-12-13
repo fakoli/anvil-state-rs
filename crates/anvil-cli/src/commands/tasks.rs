@@ -244,7 +244,7 @@ pub struct ListArgs {
     #[arg(long)]
     pub open: bool,
 
-    /// Maximum tasks returned in compact default mode (default: 50; ignored when `--full` unless explicit).
+    /// Maximum rows returned. Compact JSON defaults to 50. Text and full JSON default to all.
     #[arg(long)]
     pub limit: Option<usize>,
 }
@@ -791,7 +791,12 @@ pub fn handle_show(
 ) -> Result<(String, Value), CliError> {
     let store = super::open_lookup(ws)?;
     let tasks = store.list_tasks()?;
-    let task_id = resolve_task_id_from_views(&tasks, &args.task_id, global.prd.as_deref())?;
+    let task_id = resolve_task_id_from_views(
+        &tasks,
+        &args.task_id,
+        global.prd.as_deref(),
+        crate::workspace::task_with_prd,
+    )?;
     let task = tasks
         .iter()
         .find(|task| task.task_id == task_id)
@@ -871,7 +876,7 @@ pub fn handle_list(
     }
 
     let total_count = tasks.len();
-    let effective_limit = if global.full {
+    let effective_limit = if global.full || !global.json {
         args.limit.unwrap_or(total_count)
     } else {
         args.limit.unwrap_or(DEFAULT_LIST_LIMIT)
@@ -2826,7 +2831,12 @@ pub fn handle_conflicts(
 
     let task_conflicts: Option<Value> = match args.task.as_deref() {
         Some(raw_task_id) => {
-            let tid = resolve_task_id_from_views(&all_tasks, raw_task_id, global.prd.as_deref())?;
+            let tid = resolve_task_id_from_views(
+                &all_tasks,
+                raw_task_id,
+                global.prd.as_deref(),
+                |task| task.task_id.to_string(),
+            )?;
             let target = tasks_by_id
                 .get(&tid)
                 .copied()

@@ -821,7 +821,40 @@ fn cli_prd_qualification_and_bare_id_disambiguation_never_cross_targets_default(
     assert!(!ok_amb, "bare T001 must be ambiguous: {amb_json}");
     assert_eq!(amb_json["error"]["code"], "ambiguous_task_id");
     let candidates = amb_json["error"]["candidates"].as_array().unwrap();
-    assert_eq!(candidates.len(), 2);
+    assert_eq!(
+        candidates,
+        &[
+            "default:T001 (prd=PRD-default)",
+            "feature-x:T001 (prd=PRD-feature-x)",
+        ]
+    );
+    for command in [["proof", "export"], ["conflicts", "--task"]] {
+        let (ok, result, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &["--cwd", repo_s, "--json", command[0], command[1], "T001"],
+        );
+        assert!(!ok);
+        assert_eq!(
+            result["error"]["candidates"],
+            serde_json::json!(["default:T001", "feature-x:T001"])
+        );
+        for candidate in result["error"]["candidates"].as_array().unwrap() {
+            let (ok, resolved, _, _) = run_cli_with_env(
+                None,
+                &[("HOME", home)],
+                &[
+                    "--cwd",
+                    repo_s,
+                    "--json",
+                    "show",
+                    candidate.as_str().unwrap(),
+                ],
+            );
+            assert!(ok);
+            assert_eq!(&resolved["data"]["task_id"], candidate);
+        }
+    }
 
     // 2. Bare `show T002` WITHOUT `--prd` resolves uniquely to `feature-x:T002`!
     let (ok_uniq, uniq_json, _, _) = run_cli_with_env(
@@ -9778,6 +9811,22 @@ fn lookup_text(repo: &Path, args: &[&str]) -> String {
         run_cli_with_env(Some(repo), &[("HOME", repo.to_str().unwrap())], args);
     assert!(ok, "{args:?}: {stdout} {stderr}");
     stdout
+}
+
+#[test]
+fn lookup_plain_list_has_no_implicit_page_limit() {
+    let temp = prepare_project(&generate_scale_prd_markdown(51));
+    let repo = temp.path();
+    let rows = lookup_text(repo, &["list"]);
+    assert_eq!(rows.lines().count(), 51);
+    assert!(rows.lines().last().unwrap().starts_with("T0051 "));
+    assert_eq!(
+        lookup_text(repo, &["list", "--limit", "3"]).lines().count(),
+        3
+    );
+    let compact = lease_command(repo, "lead", &["list"], true);
+    assert_eq!(compact["data"]["returned_count"], 50);
+    assert_eq!(compact["data"]["truncated"], true);
 }
 
 #[test]

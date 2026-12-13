@@ -664,10 +664,18 @@ pub fn resolve_task_id(
     }
 
     // Scan all tasks to support unique bare resolution and helpful multi-PRD disambiguation.
-    resolve_bare_task(&store.list_tasks()?, &parsed)
+    resolve_bare_task(&store.list_tasks()?, &parsed, task_with_prd)
 }
 
-fn resolve_bare_task(all_tasks: &[TaskView], parsed: &TaskId) -> Result<TaskId, CliError> {
+pub fn task_with_prd(task: &TaskView) -> String {
+    format!("{} (prd={})", task.task_id, task.prd_id)
+}
+
+fn resolve_bare_task(
+    all_tasks: &[TaskView],
+    parsed: &TaskId,
+    candidate: fn(&TaskView) -> String,
+) -> Result<TaskId, CliError> {
     let matches: Vec<_> = all_tasks
         .iter()
         .filter(|t| t.task_id == *parsed || t.task_id.bare_part() == parsed.as_str())
@@ -677,10 +685,7 @@ fn resolve_bare_task(all_tasks: &[TaskView], parsed: &TaskId) -> Result<TaskId, 
         [] => Err(CliError::NotFound(format!("task '{parsed}' not found"))),
         [only] => Ok(only.task_id.clone()),
         many => {
-            let candidates = many
-                .iter()
-                .map(|t| format!("{} (prd={})", t.task_id, t.prd_id))
-                .collect();
+            let candidates = many.iter().map(|t| candidate(t)).collect();
             Err(CliError::AmbiguousTaskId {
                 bare_id: parsed.to_string(),
                 candidates,
@@ -695,6 +700,7 @@ pub fn resolve_task_id_from_views(
     tasks: &[TaskView],
     raw_task_id: &str,
     explicit_prd: Option<&str>,
+    candidate: fn(&TaskView) -> String,
 ) -> Result<TaskId, CliError> {
     let parsed = TaskId::new(raw_task_id.trim())?;
     if let Some(id) = resolve_scoped_task(&parsed, explicit_prd, |id| {
@@ -706,7 +712,7 @@ pub fn resolve_task_id_from_views(
         return Ok(id);
     }
 
-    resolve_bare_task(tasks, &parsed)
+    resolve_bare_task(tasks, &parsed, candidate)
 }
 
 /// Map a [`TaskId`] to a filesystem/git-safe component (`:` -> `-`) to avoid NTFS ADS issues.

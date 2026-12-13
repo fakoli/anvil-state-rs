@@ -972,6 +972,7 @@ fn handle_proof_export(
             &snap.document.tasks,
             raw,
             global.prd.as_deref(),
+            |task| task.task_id.to_string(),
         )?),
         None => None,
     };

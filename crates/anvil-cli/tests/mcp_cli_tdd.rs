@@ -685,7 +685,13 @@ fn mcp_submits_the_exact_task_recovered_by_the_cli() {
     assert_eq!(event["id"], submitted["event_id"]);
     assert!(!events.contains("claim_progress_recorded"));
     let sibling = cli("worker", &["show", "default:T001"]);
-    assert_eq!(sibling["data"], before["data"]);
+    // The sibling is unchanged. Its overlap now points to the recovered holder.
+    let mut expected = before["data"].clone();
+    assert_eq!(expected["overlaps"].as_array().unwrap().len(), 1);
+    assert_eq!(expected["overlaps"][0]["task_id"], "T001");
+    assert_eq!(expected["overlaps"][0]["holder"], Value::Null);
+    expected["overlaps"][0]["holder"] = json!("worker");
+    assert_eq!(sibling["data"], expected);
 }
 
 #[test]
