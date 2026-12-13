@@ -16,7 +16,6 @@ anvil-git.workspace = true
 anvil-mcp.workspace = true
 anvil-server.workspace = true
 anvil-store.workspace = true
-chrono.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

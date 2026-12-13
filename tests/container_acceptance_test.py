@@ -92,6 +92,14 @@ class FakeDockerClient(ca.DockerClient):
         self.fail_on_cmd_substring = fail_on_cmd_substring
         self.calls: list[list[str]] = []
         self.active_containers: set[str] = set()
+        self.process = mock.Mock()
+        self.process.poll.return_value = None
+        self.process.wait.return_value = 0
+
+    def start_attached(self, args: list[str]) -> Any:
+        self.calls.append(args)
+        self.active_containers.add(args[args.index("--name") + 1])
+        return self.process
 
     def run(
         self,
@@ -220,6 +228,8 @@ class ContainerAcceptanceTests(unittest.TestCase):
         run_calls = [c for c in fake.calls if c and c[0] == "run"]
         self.assertEqual(len(run_calls), 1)
         run_args = run_calls[0]
+        self.assertIn("--rm", run_args)
+        self.assertNotIn("-d", run_args)
         self.assertIn("--read-only", run_args)
         self.assertIn("--cap-drop=ALL", run_args)
         self.assertIn("--security-opt=no-new-privileges:true", run_args)
@@ -227,9 +237,50 @@ class ContainerAcceptanceTests(unittest.TestCase):
         self.assertNotIn("--volume", run_args)
         self.assertNotIn("--mount", run_args)
 
-        # Verify `docker rm -f deadbeef1234` ran in finally despite failure.
+        # Remove the named container and reap its client even when health checks fail.
         rm_calls = [c for c in fake.calls if c[:2] == ["rm", "-f"]]
-        self.assertTrue(any("deadbeef1234" in c for c in rm_calls), fake.calls)
+        self.assertTrue(any("anvil-smoke-testfail123" in c for c in rm_calls), fake.calls)
+        fake.process.wait.assert_called()
+
+    def test_measurement_containers_are_automatically_removed(self) -> None:
+        args = ca.hardened_run_args(image_ref="anvil-rs:test", run_id="measure", port=8780)
+        self.assertIn("--rm", args)
+        self.assertIn("-d", args)
+
+    def test_measurement_releases_volumes_even_if_cleanup_cannot_be_verified(self) -> None:
+        fake = FakeDockerClient()
+        with (
+            mock.patch.object(ca, "run_smoke_suite", return_value={"passed": True}),
+            mock.patch.object(fake, "inspect_image_id", return_value="test"),
+            mock.patch.object(fake, "measure_compressed_layers_bytes", return_value=1),
+            mock.patch.object(ca, "wait_for_healthz", side_effect=RuntimeError("unhealthy")),
+            mock.patch.object(fake, "list_containers_by_label", side_effect=RuntimeError("ps failed")),
+            self.assertRaisesRegex(RuntimeError, "ps failed"),
+        ):
+            ca.run_measure_suite(
+                fake, image_ref="anvil-rs:test", run_id="failed", architecture="linux/amd64",
+                native=True, starts=1, snapshot_reads=1, rss_duration_secs=1, repo_root=REPO_ROOT,
+            )
+        for name in ("anvil-acc-state-failed", "anvil-acc-ws-failed"):
+            self.assertIn(["volume", "rm", "-f", name], fake.calls)
+
+    def test_smoke_checks_process_exit_after_automatic_removal(self) -> None:
+        for exit_code in (0, 42):
+            fake = FakeDockerClient()
+            fake.process.poll.side_effect = [None, exit_code]
+            fake.process.wait.return_value = exit_code
+            with (
+                self.subTest(exit_code=exit_code),
+                mock.patch.object(ca, "wait_for_healthz", return_value=(0, {"status": "ok"})),
+                mock.patch.object(ca, "seed_synthetic_fixture_in_container", return_value="repo"),
+                mock.patch.object(ca, "http_get_raw", return_value=(200, {}, b"{}")),
+            ):
+                result = ca.run_smoke_suite(fake, image_ref="anvil-rs:test", run_id="smoke")
+                self.assertIn(["kill", "--signal=SIGTERM", "anvil-smoke-smoke"], fake.calls)
+                self.assertFalse(any(call[0] == "wait" for call in fake.calls))
+                self.assertEqual(result["checks"]["sigterm_exit_0"], exit_code == 0)
+                fake.process.terminate.assert_not_called()
+                self.assertFalse(fake.active_containers)
 
     def test_cli_evaluate_subcommand_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

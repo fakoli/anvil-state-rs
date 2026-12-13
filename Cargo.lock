@@ -87,7 +87,6 @@ dependencies = [
  "anvil-mcp",
  "anvil-server",
  "anvil-store",
- "chrono",
  "clap",
  "libc",
  "serde",

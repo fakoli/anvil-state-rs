@@ -1975,6 +1975,17 @@ fn guide_sandbox() -> tempfile::TempDir {
     temp
 }
 
+fn sandbox_command(temp: &tempfile::TempDir) -> Command {
+    let home = temp.path().join("home");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_anvil-rs"));
+    command
+        .current_dir(temp.path().join("repo"))
+        .env_clear()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home);
+    command
+}
+
 fn run_prd_guide_command(temp: &tempfile::TempDir, args: &[&str]) -> Value {
     let home = temp.path().join("home");
     let mut command = Command::new(env!("CARGO_BIN_EXE_anvil-rs"));
@@ -2125,14 +2136,7 @@ fn packaging_tdd_fresh_home_init_and_enrollment_use_only_rust_state() {
         ["init", "--layout", "home"],
         ["web", "enroll", "--read-only"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_anvil-rs"))
-            .current_dir(&repo)
-            .env_clear()
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .args(args)
-            .output()
-            .unwrap();
+        let output = sandbox_command(&temp).args(args).output().unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
         assert!(!home.join(".anvil").exists());
         assert!(!repo.join(".anvil").exists());
@@ -2153,6 +2157,110 @@ fn packaging_tdd_importer_fixtures_are_retired() {
     let tests = repo_root().join("crates/anvil-cli/tests");
     assert!(!tests.join("import_tdd.rs").exists());
     assert!(!tests.join("fixtures/import").exists());
+}
+
+#[test]
+fn packaging_tdd_import_is_rejected_without_creating_state() {
+    let temp = guide_sandbox();
+    for args in [
+        &["import"][..],
+        &["import", "--help"],
+        &["import", "--source", "."],
+    ] {
+        let output = sandbox_command(&temp).args(args).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {error}");
+        assert!(
+            error.contains("unrecognized subcommand 'import'"),
+            "{error}"
+        );
+    }
+    for dir in ["home", "repo"] {
+        assert!(temp.path().join(dir).read_dir().unwrap().next().is_none());
+    }
+}
+
+#[test]
+fn packaging_tdd_import_is_absent_from_help_and_describe() {
+    let temp = guide_sandbox();
+    let help = sandbox_command(&temp).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    let describe = sandbox_command(&temp)
+        .args(["describe", "--json"])
+        .output()
+        .unwrap();
+    assert!(describe.status.success());
+    let description: Value = serde_json::from_slice(&describe.stdout).unwrap();
+    let commands = description["data"]["commands"].as_array().unwrap();
+    assert!(!help.split_whitespace().any(|word| word == "import"));
+    assert!(!commands.iter().any(|command| command["path"] == "import"));
+}
+
+#[test]
+fn packaging_tdd_import_command_is_absent_from_production_and_deployment() {
+    let root = repo_root();
+    let mut paths: Vec<_> = [
+        "README.md",
+        "docs",
+        "deploy",
+        "Dockerfile",
+        ".dockerignore",
+        "pyproject.toml",
+        "Cargo.toml",
+        ".github/workflows",
+        "scripts/container_acceptance.py",
+        "apps/web/src",
+    ]
+    .map(|path| root.join(path))
+    .into();
+    for entry in fs::read_dir(root.join("crates")).unwrap() {
+        let dir = entry.unwrap().path();
+        if dir.join("Cargo.toml").is_file() {
+            paths.push(dir.join("Cargo.toml"));
+            paths.push(dir.join("src"));
+        }
+    }
+    let mut violations = Vec::new();
+    while let Some(path) = paths.pop() {
+        assert!(!path.is_symlink(), "refusing to scan symlink {path:?}");
+        if path.is_dir() {
+            paths.extend(fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
+            continue;
+        }
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        let text = String::from_utf8_lossy(&bytes);
+        let relative = path.strip_prefix(&root).unwrap();
+        if ["README.md", "docs", "deploy", "Dockerfile"]
+            .iter()
+            .any(|base| relative.starts_with(base))
+        {
+            reject_legacy_setup(&text).unwrap_or_else(|error| panic!("{relative:?}: {error}"));
+        }
+        // Include quoted argv arrays and options placed before the subcommand.
+        let invokes_import = text.lines().any(|line| {
+            line.split_once("anvil-rs").is_some_and(|(_, args)| {
+                args.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                    .any(|word| word == "import")
+            })
+        });
+        if invokes_import
+            || ["Commands::Import", "mod import;", "handle_import("]
+                .iter()
+                .any(|marker| text.contains(marker))
+        {
+            violations.push(path);
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "retired import command in {violations:?}"
+    );
+    assert!(
+        !root
+            .join("crates/anvil-cli/src/commands/import.rs")
+            .exists()
+    );
 }
 
 #[test]

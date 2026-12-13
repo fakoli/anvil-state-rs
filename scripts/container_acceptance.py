@@ -21,6 +21,7 @@ Zero-dependency Python stdlib CLI used locally and in CI (`v0.4-containerized-an
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import gzip
 import hashlib
 import http.client
@@ -160,6 +161,12 @@ class DockerClient:
     def __init__(self, docker_bin: str = "docker") -> None:
         self.docker_bin = docker_bin
 
+    def start_attached(self, args: list[str]) -> subprocess.Popen[bytes]:
+        # Keep the client attached so its return code survives automatic container removal.
+        return subprocess.Popen(
+            [self.docker_bin, *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL
+        )
+
     def run(
         self,
         args: list[str],
@@ -243,9 +250,8 @@ class DockerClient:
         proc = self.run(
             ["ps", "-a", "--filter", f"label={label_filter}", "--format", "{{.ID}}"],
             timeout=15.0,
+            check=True,
         )
-        if proc.returncode != 0:
-            return []
         return [line.strip() for line in proc.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
 
     def force_remove_container(self, cid: str) -> None:
@@ -298,12 +304,14 @@ def hardened_run_args(
     image_ref: str,
     run_id: str,
     port: int,
+    attached_name: str | None = None,
     state_volume: str | None = None,
     workspaces_volume: str | None = None,
 ) -> list[str]:
     args = [
         "run",
-        "-d",
+        "--rm",
+        *(["--name", attached_name] if attached_name else ["-d"]),
         "--label",
         f"anvil.acceptance.run={run_id}",
         "--user",
@@ -399,23 +407,21 @@ def run_smoke_suite(
 ) -> dict[str, Any]:
     """Execute hardened zero-host-mount container smoke checks with guaranteed cleanup."""
     checks: dict[str, Any] = {}
-    cid: str | None = None
+    cid = f"anvil-smoke-{run_id}"
+    client: subprocess.Popen[bytes] | None = None
     port = pick_ephemeral_loopback_port()
     label_filter = f"anvil.acceptance.run={run_id}"
     error_message: str | None = None
 
     try:
-        proc = docker.run(
-            hardened_run_args(image_ref=image_ref, run_id=run_id, port=port),
-            timeout=30.0,
-            check=True,
+        client = docker.start_attached(
+            hardened_run_args(image_ref=image_ref, run_id=run_id, port=port, attached_name=cid)
         )
-        cid = proc.stdout.decode("utf-8", errors="replace").strip()
-        if not cid:
-            raise RuntimeError("docker run did not return a container ID")
 
         # 1. Healthz + built-in healthcheck subcommand
         _ready_at, healthz = wait_for_healthz(port, timeout_secs=15.0)
+        if client.poll() is not None:
+            raise RuntimeError(f"container exited during startup (exit {client.returncode})")
         checks["healthz_200"] = healthz.get("status") == "ok"
 
         hc = docker.run(["exec", cid, "/usr/local/bin/anvil-rs", "web", "healthcheck"], timeout=15.0)
@@ -474,17 +480,20 @@ def run_smoke_suite(
         # 8. Graceful SIGTERM exit 0 within <= 3s
         t_stop = time.monotonic()
         docker.run(["kill", "--signal=SIGTERM", cid], timeout=10.0, check=True)
-        wait_proc = docker.run(["wait", cid], timeout=10.0, check=True)
-        stop_secs = round(time.monotonic() - t_stop, 3)
-        exit_code_str = wait_proc.stdout.decode("utf-8", errors="replace").strip()
-        checks["sigterm_exit_0"] = exit_code_str == "0"
-        checks["sigterm_duration_secs"] = stop_secs
+        checks["sigterm_exit_0"] = client.wait(timeout=10.0) == 0
+        stop_secs = time.monotonic() - t_stop
+        checks["sigterm_duration_secs"] = round(stop_secs, 3)
         checks["sigterm_within_3s"] = stop_secs <= MAX_SIGTERM_SECS
     except Exception as exc:  # noqa: BLE001
         error_message = str(exc)
     finally:
-        if cid:
-            docker.force_remove_container(cid)
+        if client is not None and client.poll() is None:
+            client.terminate()
+            try:
+                client.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                client.kill()
+                client.wait()
         for leftover in docker.list_containers_by_label(label_filter):
             docker.force_remove_container(leftover)
 
@@ -608,12 +617,13 @@ def run_measure_suite(
     except Exception as exc:  # noqa: BLE001
         measure_error = str(exc)
     finally:
-        if active_cid:
-            docker.force_remove_container(active_cid)
-        for leftover in docker.list_containers_by_label(label_filter):
-            docker.force_remove_container(leftover)
-        docker.remove_volume(state_vol)
-        docker.remove_volume(ws_vol)
+        with ExitStack() as cleanup:
+            cleanup.callback(docker.remove_volume, ws_vol)
+            cleanup.callback(docker.remove_volume, state_vol)
+            if active_cid:
+                docker.force_remove_container(active_cid)
+            for leftover in docker.list_containers_by_label(label_filter):
+                docker.force_remove_container(leftover)
 
     lingering = docker.list_containers_by_label(label_filter)
     startup_p95_ms = (
