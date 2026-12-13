@@ -893,7 +893,7 @@ pub fn handle_prd(
             let store = super::open_lookup(ws)?;
             let prds = store.list_prds()?;
             let mut holders_by_prd = BTreeMap::<PrdId, BTreeSet<String>>::new();
-            for claim in super::live_claims(&store)? {
+            for claim in store.list_blocking_claims(Timestamp::now())? {
                 holders_by_prd
                     .entry(claim.prd_id)
                     .or_default()

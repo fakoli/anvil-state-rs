@@ -4122,7 +4122,17 @@ impl ReadOnlyStore {
 
     /// List only currently active claims ordered by `task_id`, then `claim_id`.
     pub fn list_active_claims(&self) -> Result<Vec<ClaimView>, StoreError> {
-        projection::list_active_claims(&self.conn)
+        let mut active: Vec<ClaimView> = projection::list_claims(&self.conn)?
+            .into_iter()
+            .filter(|c| c.status == ClaimStatus::Active)
+            .collect();
+        active.sort_by(|a, b| a.task_id.cmp(&b.task_id).then(a.claim_id.cmp(&b.claim_id)));
+        Ok(active)
+    }
+
+    /// List active claims that still hold their reservations at the given time.
+    pub fn list_blocking_claims(&self, now: Timestamp) -> Result<Vec<ClaimView>, StoreError> {
+        projection::list_blocking_claims(&self.conn, now)
     }
 
     /// List all active cross-PRD file conflict locks ordered by `file_path`.

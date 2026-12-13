@@ -2185,19 +2185,7 @@ pub(crate) fn check_checkout_available(
 pub(crate) fn list_claims(conn: &Connection) -> Result<Vec<ClaimView>, StoreError> {
     let cols = claim_select_columns(conn)?;
     let sql = format!("SELECT {cols} FROM claims c ORDER BY claim_id ASC");
-    query_claims(conn, &sql)
-}
-
-pub(crate) fn list_active_claims(conn: &Connection) -> Result<Vec<ClaimView>, StoreError> {
-    let cols = claim_select_columns(conn)?;
-    let sql = format!(
-        "SELECT {cols} FROM claims c WHERE c.status = 'active' ORDER BY c.task_id, c.claim_id"
-    );
-    query_claims(conn, &sql)
-}
-
-fn query_claims(conn: &Connection, sql: &str) -> Result<Vec<ClaimView>, StoreError> {
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], read_raw_claim_row)?;
     let mut out = Vec::new();
     for row in rows {
@@ -2630,21 +2618,41 @@ pub(crate) fn find_stale_active_claims(
     conn: &Connection,
     now: Timestamp,
 ) -> Result<Vec<ClaimView>, StoreError> {
+    filter_active_claims(conn, now, true)
+}
+
+pub(crate) fn list_blocking_claims(
+    conn: &Connection,
+    now: Timestamp,
+) -> Result<Vec<ClaimView>, StoreError> {
+    filter_active_claims(conn, now, false)
+}
+
+// An accepted task retains its reservation until completion, even past both
+// deadlines. The reaper and lookup views must agree on this boundary.
+fn filter_active_claims(
+    conn: &Connection,
+    now: Timestamp,
+    stale: bool,
+) -> Result<Vec<ClaimView>, StoreError> {
     let cols = claim_select_columns(conn)?;
     let sql = format!(
-        "SELECT {cols}
+        "SELECT {cols}, t.status NOT IN ('accepted', 'done', 'closed') AS reapable
          FROM claims c
          INNER JOIN tasks t ON t.task_id = c.task_id
          WHERE c.status = 'active'
-           AND t.status NOT IN ('accepted', 'done', 'closed')
          ORDER BY c.claim_id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], read_raw_claim_row)?;
+    let rows = stmt.query_map([], |row| {
+        Ok((read_raw_claim_row(row)?, row.get::<_, bool>("reapable")?))
+    })?;
     let mut out = Vec::new();
     for row in rows {
-        let claim = decode_claim_row(row?)?;
-        if claim.lease_expires_at <= now || claim.max_expires_at <= now {
+        let (raw, reapable) = row?;
+        let claim = decode_claim_row(raw)?;
+        let expired = claim.lease_expires_at <= now || claim.max_expires_at <= now;
+        if (reapable && expired) == stale {
             out.push(claim);
         }
     }

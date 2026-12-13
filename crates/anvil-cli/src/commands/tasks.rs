@@ -885,11 +885,16 @@ pub fn handle_list(
     let slice = &tasks[..total_count.min(effective_limit)];
 
     let holders = super::lookup_holders(&store)?;
-    let mut rows = Vec::with_capacity(slice.len());
+    if !global.json {
+        let rows = slice
+            .iter()
+            .map(|task| task_lookup_row(task, holders.get(&task.task_id)))
+            .collect::<Vec<_>>();
+        return Ok((rows.join("\n"), Value::Null));
+    }
     let mut items = Vec::with_capacity(slice.len());
     for task in slice {
         let holder = holders.get(&task.task_id);
-        rows.push(task_lookup_row(task, holder));
         let mut item = if global.full {
             serde_json::to_value(task)?
         } else {
@@ -906,9 +911,8 @@ pub fn handle_list(
         item["holder"] = json!(holder);
         items.push(item);
     }
-    let text = rows.join("\n");
     Ok((
-        text,
+        String::new(),
         json!({
             "compact": !global.full,
             "total_count": total_count,

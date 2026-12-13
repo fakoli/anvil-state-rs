@@ -349,18 +349,10 @@ fn open_lookup(ws: &ResolvedWorkspace) -> Result<ReadOnlyStore, CliError> {
     Ok(ReadOnlyStore::open_consistent_read(&ws.state_dir)?)
 }
 
-fn live_claims(
-    store: &ReadOnlyStore,
-) -> Result<impl Iterator<Item = anvil_store::ClaimView>, CliError> {
-    let now = Timestamp::now();
-    Ok(store
-        .list_active_claims()?
-        .into_iter()
-        .filter(move |claim| now < claim.lease_expires_at && now < claim.max_expires_at))
-}
-
 fn lookup_holders(store: &ReadOnlyStore) -> Result<BTreeMap<TaskId, String>, CliError> {
-    Ok(live_claims(store)?
+    Ok(store
+        .list_blocking_claims(Timestamp::now())?
+        .into_iter()
         .map(|claim| (claim.task_id, claim.holder.to_string()))
         .collect())
 }
