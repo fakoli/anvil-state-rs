@@ -4035,6 +4035,27 @@ async fn server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with
             Timestamp::now(),
         )
         .expect("sync 1000-task prd");
+    let authority = ApprovalAuthority::human_confirmed(seeded.actor.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            seeded.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            seeded.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
 
     let mut cfg = ServerConfig::loopback(settings_path);
     cfg.allow_writes = true;
@@ -5318,4 +5339,53 @@ async fn server_tdd_v04_t012_minimal_healthz_is_path_free_public_and_rejects_que
         .await
         .expect("forged");
     assert_eq!(forged_host.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn plan_refuses_managed_source_drift_at_preview_and_confirmation() {
+    let seeded = SeededRepo::new("plan-drift", "plan-drift");
+    let settings = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::loopback(settings.path().join("settings.yaml"));
+    cfg.allow_writes = true;
+    cfg.actor = Some(seeded.actor.clone());
+    cfg.repositories = vec![seeded.enrolled.clone()];
+    cfg.enable_fs_watcher = false;
+    let server = AnvilServer::new(cfg).unwrap();
+    let csrf = server.csrf_token().unwrap();
+    let router = server.router();
+    let store = Store::open(&seeded.state_dir).unwrap();
+    let before = store.canonical_snapshot().unwrap();
+    let url = format!("/api/v2/repositories/{}/plan", seeded.enrolled.id);
+    let preview = || {
+        post_json_req_port(
+            &format!("{url}/preview"),
+            8780,
+            csrf,
+            &PlanPreviewRequestV2::default(),
+        )
+    };
+    let (status, token): (_, PreviewResponseV2) =
+        read_json(router.clone().oneshot(preview()).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    std::fs::write(
+        store.managed_prd_path(&PrdId::new("PRD-default").unwrap()),
+        sample_prd_markdown("different"),
+    )
+    .unwrap();
+    let confirm = post_json_req_port(
+        &format!("{url}/confirm"),
+        8780,
+        csrf,
+        &PlanConfirmRequestV2 {
+            preview_id: token.preview_id,
+            confirmed: true,
+        },
+    );
+    for request in [preview(), confirm] {
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let (_, error): (_, ApiV2ErrorEnvelope) = read_json(response).await;
+        assert_eq!(error.error.code, "stale_state");
+    }
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
 }

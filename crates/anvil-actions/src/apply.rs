@@ -9,13 +9,29 @@ use anvil_core::{
     ProofId, ReviewerReceipt, SignerKey, TaskId, TaskStatus, Timestamp, TrustList,
     enforce_evidence_gate, evaluate_delegated_review_receipts, sha256_hex, sign_acceptance_proof,
 };
-use anvil_store::Store;
+use anvil_store::{Store, TransitionTaskInput};
 use std::path::Path;
 
 impl From<anvil_core::SigningError> for Refusal {
     fn from(error: anvil_core::SigningError) -> Self {
         Self::new(RefusalKind::CoreError).with_detail(error.to_string())
     }
+}
+
+/// Historical claims are considered only when explicitly requested.
+pub fn resolve_review_claim(
+    task: &anvil_store::TaskView,
+    explicit_claim: Option<&str>,
+) -> Result<ClaimId, Refusal> {
+    if let Some(raw) = explicit_claim.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(ClaimId::new(raw)?);
+    }
+    task.active_claim_id.clone().ok_or_else(|| {
+        Refusal::new(RefusalKind::NotFound).with_detail(format!(
+            "Task {} has no active claim. Specify the claim ID.",
+            task.task_id
+        ))
+    })
 }
 
 #[derive(Debug)]
@@ -78,6 +94,9 @@ pub fn apply<Export>(
     let latest_vp = store.get_latest_verified_proof(&task_id, &claim_id)?;
 
     // Enforce the exact same shared evidence gate predicate as `evidence-preflight` on approval!
+    let inspected = (decision == AcceptanceDecision::Approved)
+        .then(|| store.inspect_evidence_source(&task, parsed_prd))
+        .transpose()?;
     if decision == AcceptanceDecision::Approved {
         let contract =
             build_task_evidence_contract(&task, parsed_prd, status.policy.strict_evidence_gate);
@@ -193,7 +212,8 @@ pub fn apply<Export>(
     };
     sign_acceptance_proof(signer, &mut acceptance)?;
 
-    let review_ev = store.apply_review(
+    let review_ev = store.apply_inspected_review(
+        inspected.as_ref(),
         acceptance.clone(),
         reviewer_trust,
         verifier_trust,
@@ -235,4 +255,55 @@ pub fn apply<Export>(
         proof_export,
         status: final_status,
     })
+}
+
+/// A non-success closeout resolves every target before the store validates and
+/// appends the transitions as one batch. Clients render their own lookup errors.
+pub fn close_tasks<E>(
+    store: &Store,
+    targets: &[String],
+    reason: &str,
+    actor: ActorId,
+    now: Timestamp,
+    resolve: impl Fn(&str) -> Result<TaskId, E>,
+) -> Result<Vec<(TaskId, EventId)>, CloseError<E>> {
+    let reason = reason.trim();
+    if reason.is_empty() || targets.is_empty() {
+        return Err(CloseError::Refused(
+            Refusal::new(RefusalKind::InvalidInput)
+                .with_detail("Closing tasks requires a target and a non-empty reason."),
+        ));
+    }
+    let mut resolved = Vec::with_capacity(targets.len());
+    let mut failures = Vec::new();
+    for raw in targets {
+        match resolve(raw) {
+            Ok(id) => resolved.push(id),
+            Err(error) => failures.push((raw.clone(), error)),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(CloseError::Unresolved(failures));
+    }
+    let transitions = resolved
+        .iter()
+        .map(|task_id| TransitionTaskInput {
+            task_id: task_id.clone(),
+            to: TaskStatus::Closed,
+            reason: Some(reason.to_owned()),
+        })
+        .collect();
+    let events = store
+        .transition_tasks_batch(transitions, actor, now)
+        .map_err(|error| CloseError::Refused(error.into()))?;
+    Ok(resolved
+        .into_iter()
+        .zip(events.into_iter().map(|event| event.id))
+        .collect())
+}
+
+#[derive(Debug)]
+pub enum CloseError<E> {
+    Unresolved(Vec<(String, E)>),
+    Refused(Refusal),
 }

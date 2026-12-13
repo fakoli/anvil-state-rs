@@ -4,6 +4,10 @@
 pub enum GateDetail {
     RejectedCommand(String),
     Evidence(anvil_core::EvidenceGateReport),
+    Submission {
+        report: EvidenceGateReport,
+        commands: Vec<CommandProof>,
+    },
     Delegated(anvil_core::DelegatedReviewGateReport),
 }
 
@@ -43,6 +47,16 @@ impl From<anvil_core::VerifyError> for Refusal {
     fn from(error: anvil_core::VerifyError) -> Self {
         Self::new(RefusalKind::GateRejected).with_detail(error.to_string())
     }
+}
+
+/// Resolve the per-command timeout before running any caller-supplied checks.
+pub fn command_timeout(requested: Option<u64>, maximum: u64) -> Result<u64, Refusal> {
+    let timeout = requested.unwrap_or(maximum);
+    if !(1..=maximum).contains(&timeout) {
+        return Err(Refusal::new(RefusalKind::InvalidInput)
+            .with_detail(format!("timeout_secs must be between 1 and {maximum}.")));
+    }
+    Ok(timeout)
 }
 
 pub fn build_task_evidence_contract(
@@ -107,6 +121,7 @@ pub struct Submitted {
     pub commit_sha: Option<String>,
     pub evidence_digest: String,
     pub gate_preview: EvidenceGateReport,
+    pub command_proofs: Vec<CommandProof>,
 }
 
 // Inspect the actual HEAD, not a branch or tag inferred from its name. State-only
@@ -149,6 +164,7 @@ pub fn submit(
         parsed_prd,
     } = request;
     let task = store.get_task(task_id)?;
+    let inspected = store.inspect_evidence_source(&task, parsed_prd)?;
     let claim =
         crate::claims::resolve_holder(store, &task, &actor, explicit_claim, None, session_id)?;
     if commands.is_empty() || commands.iter().any(|cmd| cmd.trim().is_empty()) {
@@ -315,54 +331,61 @@ pub fn submit(
         category,
         EvidenceCategory::Completion | EvidenceCategory::PromotionQuality
     );
-    let event_id = if completion {
-        Some(
-            store
-                .submit_captured_evidence(
-                    &claim,
-                    session_id,
-                    attempt_inputs,
-                    bundle.clone(),
-                    commit_sha.clone(),
-                    actor.clone(),
-                    submitted_at,
-                )
-                .map_err(write_error)?
-                .id,
-        )
+    let submission = if completion {
+        match store.submit_captured_evidence(
+            &inspected,
+            &claim,
+            session_id,
+            attempt_inputs,
+            bundle.clone(),
+            commit_sha.clone(),
+            actor.clone(),
+            submitted_at,
+        ) {
+            Ok(event) => Ok(event.id),
+            Err(anvil_store::StoreError::Transition(
+                anvil_core::TransitionError::EvidenceGateFailed { reason },
+            )) => Err(reason),
+            Err(error) => return Err(write_error(error)),
+        }
     } else {
         store
             .record_live_evidence_attempts(attempt_inputs)
             .map_err(write_error)?;
-        None
+        Err(format!(
+            "Evidence category '{category:?}' cannot satisfy completion claims. Command attempts were recorded."
+        ))
     };
-    let gate_preview = preview_evidence_gate(
-        &contract,
-        Some(&EvidenceGateSubmission {
-            evidence_id: event_id
-                .as_ref()
-                .map_or_else(|| format!("NONCOMPLETION-{claim_id}"), ToString::to_string),
-            claim_id: claim_id.clone(),
-            submitted_by: actor,
-            category,
-            bundle,
-            verified_proof: None,
-            commands_run: commands,
-            files_changed: normalized_files,
-            pr_url: None,
-            output_excerpt: None,
-            known_limitations: None,
-        }),
-        None,
-        checkout_root,
-    )?;
-    let Some(event_id) = event_id else {
-        return Err(Refusal::gate_rejected(
-            format!(
-                "Evidence category '{category:?}' cannot satisfy completion claims. Command attempts were recorded."
-            ),
-            GateDetail::Evidence(gate_preview),
-        ));
+    let evidence = EvidenceGateSubmission {
+        evidence_id: match &submission {
+            Ok(id) => id.to_string(),
+            Err(_) if completion => format!("REJECTED-{claim_id}"),
+            Err(_) => format!("NONCOMPLETION-{claim_id}"),
+        },
+        claim_id: claim_id.clone(),
+        submitted_by: actor,
+        category,
+        bundle,
+        verified_proof: None,
+        commands_run: commands,
+        files_changed: normalized_files,
+        pr_url: None,
+        output_excerpt: None,
+        known_limitations: None,
+    };
+    let gate_preview = preview_evidence_gate(&contract, Some(&evidence), None, checkout_root)?;
+    let command_proofs = evidence.bundle.command_proofs;
+    let event_id = match submission {
+        Ok(id) => id,
+        Err(reason) => {
+            return Err(Refusal::gate_rejected(
+                reason,
+                GateDetail::Submission {
+                    report: gate_preview,
+                    commands: command_proofs,
+                },
+            ));
+        }
     };
     Ok(Submitted {
         event_id,
@@ -370,5 +393,6 @@ pub fn submit(
         commit_sha,
         evidence_digest: digest,
         gate_preview,
+        command_proofs,
     })
 }

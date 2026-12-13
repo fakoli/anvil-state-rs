@@ -147,6 +147,7 @@ version = "0.1.0"
 dependencies = [
  "anvil-actions",
  "anvil-core",
+ "anvil-git",
  "anvil-store",
  "libc",
  "rmcp",

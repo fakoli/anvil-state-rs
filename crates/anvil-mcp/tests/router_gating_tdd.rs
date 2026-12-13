@@ -1,13 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anvil_mcp::{
-    AnvilMcpServer, EXECUTION_TOOL_COUNT, EXECUTION_TOOL_NAMES, HARNESS_ENV_VAR, HarnessKind,
-    McpServerConfig, PLANNING_ENV_VAR, PLANNING_TOOL_COUNT, PLANNING_TOOL_NAMES,
-    SurfaceActivationReason, TOTAL_TOOL_COUNT, ToolSurface, ToolSurfaceMode, classify_tool,
-    detect_harness_from_env, parse_planning_env, resolve_surface_with_env,
+    AnvilMcpServer, HARNESS_ENV_VAR, HarnessKind, McpServerConfig, TOTAL_TOOL_COUNT,
+    detect_harness_from_env,
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -25,64 +23,21 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-#[test]
-fn tool_manifests_are_sorted_disjoint_and_complete() {
-    assert_eq!(EXECUTION_TOOL_COUNT, 16);
-    assert_eq!(PLANNING_TOOL_COUNT, 11);
-    assert_eq!(TOTAL_TOOL_COUNT, 27);
-
-    let mut exec_sorted = EXECUTION_TOOL_NAMES.to_vec();
-    exec_sorted.sort_unstable();
-    exec_sorted.dedup();
-    assert_eq!(exec_sorted.as_slice(), &EXECUTION_TOOL_NAMES);
-
-    let mut plan_sorted = PLANNING_TOOL_NAMES.to_vec();
-    plan_sorted.sort_unstable();
-    plan_sorted.dedup();
-    assert_eq!(plan_sorted.as_slice(), &PLANNING_TOOL_NAMES);
-
-    let exec_set: BTreeSet<&str> = EXECUTION_TOOL_NAMES.into_iter().collect();
-    let plan_set: BTreeSet<&str> = PLANNING_TOOL_NAMES.into_iter().collect();
-    assert!(
-        exec_set.is_disjoint(&plan_set),
-        "execution and planning surfaces must be disjoint"
-    );
-    assert_eq!(exec_set.len() + plan_set.len(), TOTAL_TOOL_COUNT);
-
-    for name in EXECUTION_TOOL_NAMES {
-        assert_eq!(classify_tool(name), Some(ToolSurface::Execution));
-    }
-    for name in PLANNING_TOOL_NAMES {
-        assert_eq!(classify_tool(name), Some(ToolSurface::Planning));
-    }
-    assert_eq!(classify_tool("nonexistent_tool"), None);
-}
+const EXPECTED_TOOLS: [&str; 10] = [
+    "apply",
+    "claim",
+    "get_packet",
+    "get_task",
+    "list_tasks",
+    "parse_prd",
+    "release",
+    "show_prd",
+    "status",
+    "submit",
+];
 
 #[test]
-fn parse_planning_env_handles_truthy_falsy_unset_and_fail_closed_invalid() {
-    assert_eq!(parse_planning_env(None), None);
-    assert_eq!(parse_planning_env(Some("")), None);
-    assert_eq!(parse_planning_env(Some("   \t ")), None);
-
-    for truthy in ["1", "true", "TRUE", "Yes", "on", " ON ", " 1 "] {
-        assert_eq!(
-            parse_planning_env(Some(truthy)),
-            Some(true),
-            "expected truthy for {truthy:?}"
-        );
-    }
-
-    for falsy in ["0", "false", "FALSE", "no", "off", "maybe", "2", "invalid"] {
-        assert_eq!(
-            parse_planning_env(Some(falsy)),
-            Some(false),
-            "expected fail-closed false for {falsy:?}"
-        );
-    }
-}
-
-#[test]
-fn harness_detection_and_deferred_loading_capabilities() {
+fn harness_detection_preserves_claim_identity() {
     assert_eq!(detect_harness_from_env(&env_from(&[])), None);
 
     for env_pairs in [
@@ -95,7 +50,6 @@ fn harness_detection_and_deferred_loading_capabilities() {
     ] {
         let detected = detect_harness_from_env(&env_from(env_pairs));
         assert_eq!(detected, Some(HarnessKind::ClaudeCode));
-        assert!(detected.unwrap().supports_deferred_tool_loading());
     }
 
     for env_pairs in [
@@ -108,7 +62,6 @@ fn harness_detection_and_deferred_loading_capabilities() {
     ] {
         let detected = detect_harness_from_env(&env_from(env_pairs));
         assert_eq!(detected, Some(HarnessKind::Antigravity));
-        assert!(detected.unwrap().supports_deferred_tool_loading());
     }
 
     for env_pairs in [
@@ -118,7 +71,6 @@ fn harness_detection_and_deferred_loading_capabilities() {
     ] {
         let detected = detect_harness_from_env(&env_from(env_pairs));
         assert_eq!(detected, Some(HarnessKind::Codex));
-        assert!(!detected.unwrap().supports_deferred_tool_loading());
     }
 
     for env_pairs in [
@@ -129,7 +81,6 @@ fn harness_detection_and_deferred_loading_capabilities() {
     ] {
         let detected = detect_harness_from_env(&env_from(env_pairs));
         assert_eq!(detected, Some(HarnessKind::Pi));
-        assert!(!detected.unwrap().supports_deferred_tool_loading());
     }
 
     // Explicit ANVIL_HARNESS takes precedence over ambient CLAUDE_CODE.
@@ -139,10 +90,8 @@ fn harness_detection_and_deferred_loading_capabilities() {
     ]));
     assert_eq!(overridden, Some(HarnessKind::Codex));
 
-    // Unknown harnesses fail closed to non-deferred.
     let unknown = detect_harness_from_env(&env_from(&[(HARNESS_ENV_VAR, "custom-editor")]));
     assert_eq!(unknown, Some(HarnessKind::Other("custom-editor".into())));
-    assert!(!unknown.unwrap().supports_deferred_tool_loading());
 
     // Hostile ANVIL_HARNESS values (oversized, control chars, interior whitespace, secret literals)
     // are rejected fail-closed.
@@ -171,173 +120,37 @@ fn harness_detection_and_deferred_loading_capabilities() {
 }
 
 #[test]
-fn router_exposes_only_execution_tools_until_planning_is_enabled() {
-    let expected_exec: Vec<String> = EXECUTION_TOOL_NAMES
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    let mut expected_all: Vec<String> = EXECUTION_TOOL_NAMES
-        .iter()
-        .chain(PLANNING_TOOL_NAMES.iter())
-        .map(|s| (*s).to_string())
-        .collect();
-    expected_all.sort();
-
-    // 1. Default lean mode (unset env, no flags) -> 16 tools.
-    let lean = AnvilMcpServer::new_with_env(McpServerConfig::default(), env_from(&[]));
-    assert_eq!(
-        lean.surface_resolution().mode,
-        ToolSurfaceMode::ExecutionOnly
-    );
-    assert_eq!(
-        lean.surface_resolution().reason,
-        SurfaceActivationReason::LeanDefault
-    );
-    assert_eq!(lean.visible_tools().len(), 16);
-    assert_eq!(lean.visible_tool_names(), expected_exec);
-    for tool in PLANNING_TOOL_NAMES {
-        assert!(!lean.has_tool(tool), "lean router must hide {tool}");
+fn all_harnesses_share_the_same_router_even_with_legacy_environment_settings() {
+    assert_eq!(TOTAL_TOOL_COUNT, EXPECTED_TOOLS.len());
+    for harness in ["claude-code", "antigravity", "codex", "pi", "custom-editor"] {
+        for planning in ["1", "0", "invalid"] {
+            let server = AnvilMcpServer::new_with_env(
+                McpServerConfig {
+                    harness_override: Some(harness.to_owned()),
+                    ..Default::default()
+                },
+                env_from(&[("ANVIL_MCP_PLANNING", planning)]),
+            );
+            assert_eq!(server.visible_tool_names(), EXPECTED_TOOLS, "{harness}");
+        }
     }
+}
 
-    // 2. Non-deferred harnesses (Codex, Pi) -> 16 tools by default.
-    for pairs in [
-        &[("CODEX_SESSION_ID", "codex-1")][..],
-        &[("PI_SESSION_ID", "pi-1")][..],
-    ] {
-        let srv = AnvilMcpServer::new_with_env(McpServerConfig::default(), env_from(pairs));
-        assert_eq!(srv.visible_tools().len(), 16);
-        assert_eq!(
-            srv.surface_resolution().reason,
-            SurfaceActivationReason::LeanDefault
-        );
+fn description_chars(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| {
+                if key == "description" {
+                    value.as_str().expect("description string").chars().count()
+                } else {
+                    description_chars(value)
+                }
+            })
+            .sum(),
+        Value::Array(values) => values.iter().map(description_chars).sum(),
+        _ => 0,
     }
-
-    // 3. Deferred-loading harnesses (Claude Code, Antigravity) -> 27 tools automatically.
-    for pairs in [
-        &[("CLAUDE_CODE", "1")][..],
-        &[("CLAUDE_CODE_SESSION_ID", "cc-1")][..],
-        &[("ANTIGRAVITY_SESSION_ID", "agy-1")][..],
-        &[("AGY_SESSION_ID", "agy-2")][..],
-        &[(HARNESS_ENV_VAR, "claude-code")][..],
-        &[(HARNESS_ENV_VAR, "antigravity")][..],
-    ] {
-        let srv = AnvilMcpServer::new_with_env(McpServerConfig::default(), env_from(pairs));
-        assert_eq!(srv.visible_tools().len(), 27);
-        assert_eq!(srv.visible_tool_names(), expected_all);
-        assert_eq!(
-            srv.surface_resolution().mode,
-            ToolSurfaceMode::FullWithPlanning
-        );
-        assert_eq!(
-            srv.surface_resolution().reason,
-            SurfaceActivationReason::DeferredLoadingHarness
-        );
-        assert!(srv.surface_resolution().deferred_loading_supported);
-    }
-
-    // 4. Explicit --planning CLI flag on non-deferred harness -> 27 tools.
-    let cli_planning = AnvilMcpServer::new_with_env(
-        McpServerConfig {
-            planning_override: Some(true),
-            ..Default::default()
-        },
-        env_from(&[("CODEX_SESSION_ID", "codex-1"), (PLANNING_ENV_VAR, "0")]),
-    );
-    assert_eq!(cli_planning.visible_tools().len(), 27);
-    assert_eq!(
-        cli_planning.surface_resolution().reason,
-        SurfaceActivationReason::CliPlanningFlag
-    );
-
-    // 5. Explicit --no-planning CLI flag on deferred-loading harness -> 16 tools.
-    let cli_no_planning = AnvilMcpServer::new_with_env(
-        McpServerConfig {
-            planning_override: Some(false),
-            ..Default::default()
-        },
-        env_from(&[("CLAUDE_CODE", "1"), (PLANNING_ENV_VAR, "1")]),
-    );
-    assert_eq!(cli_no_planning.visible_tools().len(), 16);
-    assert_eq!(
-        cli_no_planning.surface_resolution().reason,
-        SurfaceActivationReason::CliExecutionOnlyFlag
-    );
-
-    // 6. ANVIL_MCP_PLANNING=1 on non-deferred harness -> 27 tools.
-    let env_planning = AnvilMcpServer::new_with_env(
-        McpServerConfig::default(),
-        env_from(&[("PI_SESSION_ID", "pi-1"), (PLANNING_ENV_VAR, "1")]),
-    );
-    assert_eq!(env_planning.visible_tools().len(), 27);
-    assert_eq!(
-        env_planning.surface_resolution().reason,
-        SurfaceActivationReason::PlanningEnvEnabled
-    );
-
-    // 7. ANVIL_MCP_PLANNING=0 or invalid non-empty value fails closed to 16 even on Claude Code.
-    for val in ["0", "false", "off", "bogus"] {
-        let srv = AnvilMcpServer::new_with_env(
-            McpServerConfig::default(),
-            env_from(&[("CLAUDE_CODE", "1"), (PLANNING_ENV_VAR, val)]),
-        );
-        assert_eq!(srv.visible_tools().len(), 16);
-        assert_eq!(
-            srv.surface_resolution().reason,
-            SurfaceActivationReason::PlanningEnvDisabled
-        );
-    }
-
-    // 8. Blank ANVIL_MCP_PLANNING="" is treated as unset (preserves deferred-loading auto 27).
-    let blank_env = resolve_surface_with_env(
-        &McpServerConfig::default(),
-        env_from(&[("ANTIGRAVITY_SESSION_ID", "ag-1"), (PLANNING_ENV_VAR, "  ")]),
-    );
-    assert_eq!(blank_env.mode, ToolSurfaceMode::FullWithPlanning);
-    assert_eq!(
-        blank_env.reason,
-        SurfaceActivationReason::DeferredLoadingHarness
-    );
-
-    // 9. Explicit deferred_loading_override controls 27-vs-16 when planning flags are unset.
-    let explicit_deferred = AnvilMcpServer::new_with_env(
-        McpServerConfig {
-            deferred_loading_override: Some(true),
-            ..Default::default()
-        },
-        env_from(&[("CODEX_SESSION_ID", "codex-1")]),
-    );
-    assert_eq!(explicit_deferred.visible_tools().len(), 27);
-    assert_eq!(
-        explicit_deferred.surface_resolution().reason,
-        SurfaceActivationReason::DeferredLoadingFlag
-    );
-
-    let explicit_no_deferred = AnvilMcpServer::new_with_env(
-        McpServerConfig {
-            deferred_loading_override: Some(false),
-            ..Default::default()
-        },
-        env_from(&[("CLAUDE_CODE", "1")]),
-    );
-    assert_eq!(explicit_no_deferred.visible_tools().len(), 16);
-    assert_eq!(
-        explicit_no_deferred.surface_resolution().reason,
-        SurfaceActivationReason::LeanDefault
-    );
-
-    // 10. Explicit harness_override overrides ambient environment.
-    let harness_override_lean = AnvilMcpServer::new_with_env(
-        McpServerConfig {
-            harness_override: Some("codex".to_string()),
-            ..Default::default()
-        },
-        env_from(&[("CLAUDE_CODE", "1")]),
-    );
-    assert_eq!(harness_override_lean.visible_tools().len(), 16);
-    assert_eq!(
-        harness_override_lean.surface_resolution().detected_harness,
-        Some(HarnessKind::Codex)
-    );
 }
 
 async fn send_json_line(writer: &mut tokio::io::DuplexStream, msg: &Value) {
@@ -360,12 +173,35 @@ async fn recv_json_line(reader: &mut BufReader<tokio::io::DuplexStream>) -> Valu
     serde_json::from_str(&line).expect("parse JSON-RPC response")
 }
 
-async fn assert_bundle_tools_retired(
+async fn assert_retired_tools_rejected(
     writer: &mut tokio::io::DuplexStream,
     reader: &mut BufReader<tokio::io::DuplexStream>,
-    listed: &[Value],
 ) {
     let retired = [
+        "apply_review_decision",
+        "assess_prd",
+        "check_conflicts",
+        "claim_task",
+        "describe_surface",
+        "edit_dependencies",
+        "find_decisions",
+        "generate_work_packet",
+        "get_attempt_view",
+        "get_dependency_graph",
+        "get_next_task",
+        "get_project_status",
+        "get_project_summary",
+        "init_project",
+        "plan_tasks",
+        "read_evidence_preflight",
+        "release_task",
+        "renew_claim",
+        "review_prd",
+        "review_tasks",
+        "score_tasks",
+        "submit_completion_evidence",
+        "submit_progress",
+        "update_task_status",
         "checkpoint_bundle",
         "claim_bundle",
         "create_bundle",
@@ -397,23 +233,28 @@ async fn assert_bundle_tools_retired(
             response["error"]["message"], "tool not found",
             "{name}: {response}"
         );
-        assert_eq!(classify_tool(name), None);
-    }
-    for tool in listed {
-        let name = tool["name"].as_str().expect("tool name");
-        assert!(!name.contains("bundle"), "{name} must not be listed");
     }
 }
 
 #[tokio::test]
-async fn live_mcp_wire_session_enforces_tools_list_and_call_gating() {
-    // --- Session A: Lean 16-tool mode over real rmcp async transport ---
+async fn gap_surface_10_live_clients_receive_identical_strict_tools_with_bounded_descriptions() {
+    let mut reference = None;
+    for client in ["test-client", "claude-code", "antigravity", "codex", "pi"] {
+        let tools = query_tools(client).await;
+        assert_eq!(reference.get_or_insert_with(|| tools.clone()), &tools);
+    }
+}
+
+async fn query_tools(client: &str) -> Value {
     let (client_to_server_w, client_to_server_r) = tokio::io::duplex(64 * 1024);
     let (server_to_client_w, server_to_client_r) = tokio::io::duplex(64 * 1024);
 
-    let lean_server = AnvilMcpServer::new_with_env(McpServerConfig::default(), env_from(&[]));
-    let lean_task = tokio::spawn(async move {
-        lean_server
+    let server = AnvilMcpServer::new_with_env(
+        McpServerConfig::default(),
+        env_from(&[(HARNESS_ENV_VAR, client)]),
+    );
+    let server_task = tokio::spawn(async move {
+        server
             .serve_transport((client_to_server_r, server_to_client_w))
             .await
     });
@@ -430,7 +271,7 @@ async fn live_mcp_wire_session_enforces_tools_list_and_call_gating() {
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": { "name": "test-client", "version": "0.1.0" }
+                "clientInfo": { "name": client, "version": "0.1.0" }
             }
         }),
     )
@@ -460,44 +301,45 @@ async fn live_mcp_wire_session_enforces_tools_list_and_call_gating() {
     .await;
     let list_resp = recv_json_line(&mut client_r).await;
     assert_eq!(list_resp["id"], 2);
-    let lean_tools = list_resp["result"]["tools"]
-        .as_array()
-        .expect("tools array");
-    assert_bundle_tools_retired(&mut client_w, &mut client_r, lean_tools).await;
-    assert_eq!(lean_tools.len(), 16);
-    let lean_names: Vec<&str> = lean_tools
+    let tools = &list_resp["result"]["tools"];
+    let descriptions = description_chars(tools);
+    assert!(
+        descriptions <= 10_000,
+        "{descriptions} description characters"
+    );
+    let listed = tools.as_array().expect("tools array");
+    let names: Vec<&str> = listed
         .iter()
-        .map(|t| t["name"].as_str().expect("tool name"))
+        .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
-    assert_eq!(lean_names, EXECUTION_TOOL_NAMES);
-    for tool in lean_tools {
+    assert_eq!(names, EXPECTED_TOOLS);
+    for tool in listed {
         assert_eq!(tool["inputSchema"]["type"], "object");
-        assert!(
-            tool["description"].as_str().is_some_and(|d| !d.is_empty()),
-            "tool must have non-empty description"
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()));
+        let name = &tool["name"];
+        assert_eq!(
+            tool["annotations"]["openWorldHint"],
+            name == "claim" || name == "submit"
         );
-        assert_eq!(tool["annotations"]["openWorldHint"], false);
+        if name == "submit" || name == "apply" || name == "parse_prd" {
+            assert_eq!(tool["annotations"]["destructiveHint"], true);
+        }
+        send_json_line(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0", "id": name, "method": "tools/call",
+                "params": {"name": name, "arguments": {"unknown_option": true}}
+            }),
+        )
+        .await;
+        let response = recv_json_line(&mut client_r).await;
+        assert_eq!(response["id"], *name);
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(response.to_string().contains("unknown field"), "{response}");
     }
+    assert_retired_tools_rejected(&mut client_w, &mut client_r).await;
 
-    // Calling a gated planning tool in lean mode must be rejected by ToolRouter.
-    send_json_line(
-        &mut client_w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "init_project",
-                "arguments": {}
-            }
-        }),
-    )
-    .await;
-    let blocked_call = recv_json_line(&mut client_r).await;
-    assert_eq!(blocked_call["id"], 3);
-    assert_eq!(blocked_call["error"]["code"], -32602);
-
-    // Calling an active execution tool dispatches cleanly through ToolRouter.
     send_json_line(
         &mut client_w,
         &json!({
@@ -505,7 +347,7 @@ async fn live_mcp_wire_session_enforces_tools_list_and_call_gating() {
             "id": 4,
             "method": "tools/call",
             "params": {
-                "name": "get_project_status",
+                "name": "status",
                 "arguments": {}
             }
         }),
@@ -515,116 +357,17 @@ async fn live_mcp_wire_session_enforces_tools_list_and_call_gating() {
     assert_eq!(status_call["id"], 4);
     assert_eq!(
         status_call["result"]["structuredContent"]["command"],
-        "get_project_status"
+        "status"
     );
 
     drop(client_w);
     drop(client_r);
-    lean_task
+    server_task
         .await
-        .expect("join lean server")
-        .expect("clean lean server shutdown");
+        .expect("join server")
+        .expect("clean server shutdown");
 
-    // --- Session B: Deferred-loading Claude Code 27-tool mode ---
-    let (client_to_server_w, client_to_server_r) = tokio::io::duplex(64 * 1024);
-    let (server_to_client_w, server_to_client_r) = tokio::io::duplex(64 * 1024);
-
-    let full_server = AnvilMcpServer::new_with_env(
-        McpServerConfig::default(),
-        env_from(&[("CLAUDE_CODE_SESSION_ID", "sess-deferred-1")]),
-    );
-    let full_task = tokio::spawn(async move {
-        full_server
-            .serve_transport((client_to_server_r, server_to_client_w))
-            .await
-    });
-
-    let mut client_w = client_to_server_w;
-    let mut client_r = BufReader::new(server_to_client_r);
-
-    send_json_line(
-        &mut client_w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 10,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": { "name": "claude-code", "version": "1.0.0" }
-            }
-        }),
-    )
-    .await;
-    let init_full = recv_json_line(&mut client_r).await;
-    assert_eq!(init_full["id"], 10);
-
-    send_json_line(
-        &mut client_w,
-        &json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        }),
-    )
-    .await;
-
-    send_json_line(
-        &mut client_w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 11,
-            "method": "tools/list"
-        }),
-    )
-    .await;
-    let full_list = recv_json_line(&mut client_r).await;
-    let full_tools = full_list["result"]["tools"]
-        .as_array()
-        .expect("full tools array");
-    assert_bundle_tools_retired(&mut client_w, &mut client_r, full_tools).await;
-    assert_eq!(full_tools.len(), 27);
-
-    let mut expected_all: Vec<&str> = EXECUTION_TOOL_NAMES
-        .iter()
-        .chain(PLANNING_TOOL_NAMES.iter())
-        .copied()
-        .collect();
-    expected_all.sort_unstable();
-    let full_names: Vec<&str> = full_tools
-        .iter()
-        .map(|t| t["name"].as_str().expect("tool name"))
-        .collect();
-    assert_eq!(full_names, expected_all);
-
-    // Calling planning tool `describe_surface` succeeds in full 27-tool mode.
-    send_json_line(
-        &mut client_w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 12,
-            "method": "tools/call",
-            "params": {
-                "name": "describe_surface",
-                "arguments": {}
-            }
-        }),
-    )
-    .await;
-    let describe_resp = recv_json_line(&mut client_r).await;
-    assert_eq!(describe_resp["id"], 12);
-    assert_eq!(describe_resp["result"]["isError"], false);
-    let data = &describe_resp["result"]["structuredContent"]["data"];
-    assert_eq!(data["visible_tool_count"], 27);
-    assert_eq!(data["planning_enabled"], true);
-    assert_eq!(data["detected_harness"], "claude-code");
-    assert_eq!(data["deferred_loading_supported"], true);
-
-    drop(client_w);
-    drop(client_r);
-    full_task
-        .await
-        .expect("join full server")
-        .expect("clean full server shutdown");
+    tools.clone()
 }
 
 #[test]

@@ -32,9 +32,8 @@ a rubric.
 
 Template generation and assessment default to `standard`, including for
 versioned PRDs. Choose the assessment profile separately from the template.
-In planning mode (`anvil-rs mcp --planning`), the MCP tool `assess_prd`
-accepts the same profile names. Use
-`anvil-rs describe --json` to inspect the CLI flags.
+Use `anvil-rs prd assess --help` to inspect the assessment options.
+MCP exposes `parse_prd` and `show_prd` for reading a PRD into the workspace and inspecting its current revision.
 
 ## One interview for `start-prd` and `prd`
 
@@ -95,7 +94,7 @@ paragraph to make the fragment mandatory. Keep both markers before the prose.
 Fence trees, code, request bodies and diagrams to retain indentation and
 literal source. The editor displays diagrams as text.
 
-CLI `packet` and MCP `generate_work_packet` include applicable non-goals,
+CLI `packet` and MCP `get_packet` include applicable non-goals,
 accepted decisions and mandatory fragments in full. Only optional excerpts
 share the **2,048-byte lightweight** or **8,192-byte full** allowance,
 including omission markers. Matching optional blocks come before global

@@ -505,24 +505,6 @@ fn require_task_id_arg(id_flag: Option<String>, pos: Option<String>) -> Result<S
         .ok_or_else(|| CliError::InvalidInput("missing required task ID".to_owned()))
 }
 
-fn resolve_claim_for_task(
-    store: &Store,
-    task: &TaskView,
-    explicit_claim: Option<&str>,
-) -> Result<ClaimId, CliError> {
-    if let Some(raw) = explicit_claim.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(ClaimId::new(raw)?);
-    }
-    if let Some(ref active) = task.active_claim_id {
-        return Ok(active.clone());
-    }
-    let _ = store;
-    Err(CliError::NotFound(format!(
-        "task '{}' has no active claim; pass --claim <CLM-...> or claim the task first",
-        task.task_id
-    )))
-}
-
 pub(crate) use anvil_actions::submit::build_task_evidence_contract;
 
 pub fn handle_task(
@@ -659,65 +641,37 @@ fn handle_batch_close(
     ws: &ResolvedWorkspace,
     now: Timestamp,
 ) -> Result<(String, Value), CliError> {
-    let trimmed_reason = reason.trim();
-    if trimmed_reason.is_empty() {
-        return Err(CliError::InvalidInput(
-            "closing or superseding tasks requires a non-empty --reason".to_owned(),
-        ));
-    }
+    use anvil_actions::apply::{CloseError, close_tasks};
     let store = Store::open(&ws.state_dir)?;
     let actor = resolve_actor(global.actor.as_deref(), "cli:closeout")?;
-    let mut resolved_ids = Vec::with_capacity(raw_task_ids.len());
-    let mut failed = Vec::new();
-
-    for raw in raw_task_ids {
-        match resolve_task_id(&store, raw, global.prd.as_deref()) {
-            Ok(tid) => resolved_ids.push(tid),
-            Err(err) => {
-                failed.push(json!({ "task_id": raw, "error": redact_text(&err.to_string()) }));
+    let results = close_tasks(&store, raw_task_ids, reason, actor, now, |raw| {
+        resolve_task_id(&store, raw, global.prd.as_deref())
+    })
+    .map_err(|error| match error {
+        CloseError::Refused(refusal) => refusal.into(),
+        CloseError::Unresolved(errors) => {
+            let failed: Vec<_> = errors
+                .into_iter()
+                .map(|(raw, error)| json!({"task_id":raw,"error":redact_text(&error.to_string())}))
+                .collect();
+            CliError::BatchPartialFailure {
+                message: format!(
+                    "batch closeout rejected before mutation: {} task(s) failed resolution",
+                    failed.len()
+                ),
+                details: json!({"closed":[],"failed":failed}),
             }
         }
-    }
-
-    if !failed.is_empty() {
-        return Err(CliError::BatchPartialFailure {
-            message: format!(
-                "batch closeout rejected before mutation: {} task(s) failed resolution",
-                failed.len()
-            ),
-            details: json!({ "closed": Vec::<Value>::new(), "failed": failed }),
-        });
-    }
-
-    let transitions: Vec<TransitionTaskInput> = resolved_ids
-        .iter()
-        .map(|tid| TransitionTaskInput {
-            task_id: tid.clone(),
-            to: TaskStatus::Closed,
-            reason: Some(trimmed_reason.to_owned()),
-        })
-        .collect();
-
-    let events = store.transition_tasks_batch(transitions, actor, now)?;
-    let closed: Vec<Value> = resolved_ids
-        .into_iter()
-        .zip(events)
-        .map(|(tid, ev)| {
-            json!({
-                "task_id": tid,
-                "event_id": ev.id,
-                "status": TaskStatus::Closed,
-                "reason": trimmed_reason,
-            })
-        })
-        .collect();
-
+    })?;
+    let closed:Vec<_>=results.into_iter().map(|(task_id,event_id)|json!({
+        "task_id":task_id,"event_id":event_id,"status":TaskStatus::Closed,"reason":reason.trim(),
+    })).collect();
     let text = format!("Closed {} task(s)", closed.len());
     Ok((
         text,
         json!({
             "closed": closed,
-            "failed": failed,
+            "failed": [],
         }),
     ))
 }
@@ -1286,24 +1240,10 @@ pub fn handle_packet(
     if std::fs::symlink_metadata(&ws.managed_prds_dir).is_ok_and(|meta| !meta.is_dir()) {
         return Err(invalid_source().into());
     }
-    let managed_path = ws.managed_prd_path(&task.prd_id);
-    let parsed_prd = match std::fs::symlink_metadata(&managed_path) {
-        Ok(meta) if meta.is_file() => {
-            let (_, parsed) =
-                read_and_parse_prd_file(&managed_path).map_err(|_| invalid_source())?;
-            Some(parsed)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        _ => return Err(invalid_source().into()),
-    };
+    let parsed_prd = managed_evidence_source(ws, &task).map_err(|_| invalid_source())?;
     let lineage = store.get_prd_lineage(&task.prd_id)?;
-    match &parsed_prd {
-        Some(parsed)
-            if lineage.current.material_sha256.as_ref() == Some(&parsed.material_sha256)
-                && lineage.current_rich_context(&parsed.source_sha256)
-                    == Some(&parsed.rich_context) => {}
-        None if lineage.current.material_sha256.is_none() => {}
-        _ => return Err(invalid_source().into()),
+    if !lineage.matches_managed_source(parsed_prd.as_ref()) {
+        return Err(invalid_source().into());
     }
     let parsed_task = parsed_prd.as_ref().and_then(|p| {
         p.tasks
@@ -1554,12 +1494,29 @@ fn action_error(refusal: anvil_actions::Refusal) -> CliError {
     };
     let details = match gate {
         GateDetail::RejectedCommand(command) => json!({"rejected_command": command}),
-        GateDetail::Evidence(report) => json!(report),
+        GateDetail::Evidence(report) | GateDetail::Submission { report, .. } => json!(report),
         GateDetail::Delegated(report) => json!(report),
     };
     CliError::GateRejected {
         message: refusal.to_string(),
         details,
+    }
+}
+
+fn managed_evidence_source(
+    ws: &ResolvedWorkspace,
+    task: &anvil_store::TaskView,
+) -> Result<Option<anvil_core::ParsedPrd>, CliError> {
+    let path = ws.managed_prd_path(&task.prd_id);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            read_and_parse_prd_file(&path).map(|(_, parsed)| Some(parsed))
+        }
+        Ok(_) => Err(CliError::InvalidInput(
+            "Managed PRD must be a regular file.".to_owned(),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -1572,7 +1529,7 @@ pub fn handle_submit(
     let store = Store::open(&ws.state_dir)?;
     let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
-    let parsed_prd = try_load_parsed_prd(ws, &task.prd_id);
+    let parsed_prd = managed_evidence_source(ws, &task)?;
     let session_id = args.session_id.or_else(crate::workspace::detect_session_id);
     let submission = anvil_actions::submit::Submission {
         task_id: &task_id,
@@ -1582,9 +1539,10 @@ pub fn handle_submit(
         commands: args.cmds,
         diff_files: args.diff_files,
         category: args.category.into(),
-        timeout_secs: args
-            .timeout_secs
-            .unwrap_or(ws.config.max_command_timeout_secs),
+        timeout_secs: anvil_actions::submit::command_timeout(
+            args.timeout_secs,
+            ws.config.max_command_timeout_secs,
+        )?,
         working_dir: &ws.working_dir,
         checkout_root: &ws.checkout_root,
         parsed_prd: parsed_prd.as_ref(),
@@ -1616,7 +1574,7 @@ pub fn handle_verify(
     let store = Store::open(&ws.state_dir)?;
     let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
-    let claim_id = resolve_claim_for_task(&store, &task, args.claim.as_deref())?;
+    let claim_id = anvil_actions::apply::resolve_review_claim(&task, args.claim.as_deref())?;
     let verifier = resolve_actor(
         args.verifier.as_deref().or(global.actor.as_deref()),
         "verifier",
@@ -1863,8 +1821,12 @@ fn apply_single_task(
 ) -> Result<Value, CliError> {
     let task_id = resolve_task_id(store, raw_task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
-    let claim_id = resolve_claim_for_task(store, &task, explicit_claim)?;
-    let parsed_prd = try_load_parsed_prd(ws, &task.prd_id);
+    let claim_id = anvil_actions::apply::resolve_review_claim(&task, explicit_claim)?;
+    let parsed_prd = if decision == anvil_core::AcceptanceDecision::Approved {
+        managed_evidence_source(ws, &task)?
+    } else {
+        None
+    };
     validate_proofs_dir_under(&ws.state_dir)?;
     let request = anvil_actions::apply::Review {
         task_id: task_id.clone(),

@@ -43,7 +43,7 @@ use crate::snapshot::{
     TaskView,
 };
 use crate::store::{
-    AuditKind, AuditRecord, EVENTS_LOG_FILENAME, RegularOpenMode, STATE_DB_FILENAME,
+    AuditKind, AuditRecord, EVENTS_LOG_FILENAME, ReadOnlyStore, RegularOpenMode, STATE_DB_FILENAME,
     STATE_LOCK_FILENAME, Store, ensure_real_directory, inspect_regular_file, open_regular_file,
     open_store_db, sync_dir,
 };
@@ -828,6 +828,59 @@ pub struct PrdLineageView {
 }
 
 impl PrdLineageView {
+    fn load(conn: &Connection, prd_id: &PrdId) -> Result<Self, StoreError> {
+        let prd = projection::load_prd(conn, prd_id)?;
+        let revisions = projection::list_prd_revisions(conn, Some(prd_id))?;
+        let all_requirements = projection::list_prd_requirements(conn, Some(prd_id), false)?;
+
+        let mut active_requirements = Vec::new();
+        let mut superseded_requirements = Vec::new();
+        for req in all_requirements {
+            match req.status {
+                PrdRequirementStatus::Active => active_requirements.push(req),
+                PrdRequirementStatus::Superseded => superseded_requirements.push(req),
+            }
+        }
+
+        let current = PrdRevisionLineage {
+            revision: prd.revision,
+            source_sha256: prd.content_sha256,
+            material_sha256: prd.material_sha256,
+            content_event_id: prd.content_event_id,
+        };
+        let approved = prd.approved_revision.map(|rev| PrdRevisionLineage {
+            revision: rev,
+            source_sha256: prd.approved_content_sha256.unwrap_or_default(),
+            material_sha256: prd.approved_material_sha256,
+            content_event_id: prd.approved_content_event_id,
+        });
+
+        Ok(Self {
+            prd_id: prd.prd_id,
+            title: prd.title,
+            status: prd.status,
+            current,
+            approved,
+            revisions,
+            active_requirements,
+            superseded_requirements,
+        })
+    }
+
+    /// Only manually created PRDs may lack a managed source. A parsed
+    /// source must match both the material and the projected rich context.
+    #[must_use]
+    pub fn matches_managed_source(&self, source: Option<&ParsedPrd>) -> bool {
+        match source {
+            Some(parsed) => {
+                self.current.material_sha256.as_ref() == Some(&parsed.material_sha256)
+                    && self.current_rich_context(&parsed.source_sha256)
+                        == Some(&parsed.rich_context)
+            }
+            None => self.current.material_sha256.is_none(),
+        }
+    }
+
     /// Return the current revision's context only if it matches the inspected source.
     /// A changed managed file or a mismatched lineage has no usable projection.
     #[must_use]
@@ -989,6 +1042,26 @@ pub struct RecordEvidenceAttemptInput {
     pub now: Timestamp,
 }
 
+fn list_tasks_for_existing_prd(
+    conn: &Connection,
+    prd_id: &PrdId,
+) -> Result<Vec<TaskView>, StoreError> {
+    projection::load_prd(conn, prd_id)?;
+    projection::list_tasks_for_prd(conn, prd_id)
+}
+
+impl ReadOnlyStore {
+    /// List all tasks partitioned under `prd_id`, ordered by `task_id`.
+    pub fn list_tasks_for_prd(&self, prd_id: &PrdId) -> Result<Vec<TaskView>, StoreError> {
+        list_tasks_for_existing_prd(&self.conn, prd_id)
+    }
+
+    /// Load the complete 4-tuple approval lineage and requirement history for `prd_id`.
+    pub fn get_prd_lineage(&self, prd_id: &PrdId) -> Result<PrdLineageView, StoreError> {
+        PrdLineageView::load(&self.conn, prd_id)
+    }
+}
+
 impl Store {
     /// Return the managed PRD source directory (`<state_dir>/prds`).
     #[must_use]
@@ -1012,8 +1085,7 @@ impl Store {
     /// List all tasks partitioned under `prd_id`, ordered by `task_id`.
     pub fn list_tasks_for_prd(&self, prd_id: &PrdId) -> Result<Vec<TaskView>, StoreError> {
         let conn = open_store_db(&self.db_path(), false)?;
-        let _ = projection::load_prd(&conn, prd_id)?;
-        projection::list_tasks_for_prd(&conn, prd_id)
+        list_tasks_for_existing_prd(&conn, prd_id)
     }
 
     /// List all immutable historical revisions for `prd_id`, ordered by ascending revision.
@@ -1046,42 +1118,7 @@ impl Store {
     /// Load the complete 4-tuple approval lineage and requirement history for `prd_id`.
     pub fn get_prd_lineage(&self, prd_id: &PrdId) -> Result<PrdLineageView, StoreError> {
         let conn = open_store_db(&self.db_path(), false)?;
-        let prd = projection::load_prd(&conn, prd_id)?;
-        let revisions = projection::list_prd_revisions(&conn, Some(prd_id))?;
-        let all_requirements = projection::list_prd_requirements(&conn, Some(prd_id), false)?;
-
-        let mut active_requirements = Vec::new();
-        let mut superseded_requirements = Vec::new();
-        for req in all_requirements {
-            match req.status {
-                PrdRequirementStatus::Active => active_requirements.push(req),
-                PrdRequirementStatus::Superseded => superseded_requirements.push(req),
-            }
-        }
-
-        let current = PrdRevisionLineage {
-            revision: prd.revision,
-            source_sha256: prd.content_sha256,
-            material_sha256: prd.material_sha256,
-            content_event_id: prd.content_event_id,
-        };
-        let approved = prd.approved_revision.map(|rev| PrdRevisionLineage {
-            revision: rev,
-            source_sha256: prd.approved_content_sha256.unwrap_or_default(),
-            material_sha256: prd.approved_material_sha256,
-            content_event_id: prd.approved_content_event_id,
-        });
-
-        Ok(PrdLineageView {
-            prd_id: prd.prd_id,
-            title: prd.title,
-            status: prd.status,
-            current,
-            approved,
-            revisions,
-            active_requirements,
-            superseded_requirements,
-        })
+        PrdLineageView::load(&conn, prd_id)
     }
 
     /// Atomically sync a PRD from an external `--file <path>` source into `<state_dir>/prds/<prd_id>.md`

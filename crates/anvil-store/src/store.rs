@@ -187,6 +187,16 @@ pub enum BatchMutation {
     TransitionTask(TransitionTaskInput),
 }
 
+enum BatchKind<'a> {
+    Mixed,
+    Manual,
+    Plan {
+        inspected: &'a PrdView,
+        planned_count: usize,
+    },
+    Transitions,
+}
+
 /// Input parameters for claiming a task lease.
 #[derive(Debug, Clone)]
 pub struct ClaimTaskInput {
@@ -306,6 +316,13 @@ pub(crate) fn acquire_sidecar_lock(state_dir: &Path) -> Result<SidecarLockGuard,
 #[derive(Debug, Clone)]
 pub struct Store {
     state_dir: PathBuf,
+}
+
+struct EvidenceCapture<'a> {
+    generation: u64,
+    session_id: Option<&'a str>,
+    commit_sha: Option<String>,
+    inspected: &'a PrdView,
 }
 
 impl Store {
@@ -573,8 +590,82 @@ impl Store {
         )
     }
 
+    /// Inspect the current contract once before checking evidence. Only look up
+    /// task origin when the approved Markdown has no entry for this task.
+    pub fn inspect_evidence_source(
+        &self,
+        task: &TaskView,
+        parsed: Option<&anvil_core::ParsedPrd>,
+    ) -> Result<PrdView, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        let prd = projection::load_prd(&conn, &task.prd_id)?;
+        let stale = |reason: &str| TransitionError::OwningPrdLineageMismatch {
+            prd_id: task.prd_id.to_string(),
+            reason: reason.to_owned(),
+        };
+        let Some(source) = parsed else {
+            if prd.material_sha256.is_some() {
+                return Err(
+                    stale("Missing managed PRD. Restore the source or parse it again.").into(),
+                );
+            }
+            return Ok(prd);
+        };
+        if prd.content_sha256 != source.source_sha256
+            || prd.material_sha256.as_ref() != Some(&source.material_sha256)
+            || projection::load_prd_rich_context(&conn, prd.content_event_id.as_ref())?
+                != source.rich_context
+        {
+            return Err(stale("Restore the managed PRD or parse it again.").into());
+        }
+        prd.validate_approval()?;
+        if !source
+            .tasks
+            .iter()
+            .any(|entry| entry.id.as_str() == task.task_id.bare_part())
+        {
+            // Older logs and mixed batches have no origin. If the current
+            // content predates creation, the missing task was never part of
+            // this revision. A later revision makes that inference unsafe.
+            let (origin, added_after_content): (Option<String>, bool) = conn.query_row(
+                "SELECT json_extract(creation.payload_json, '$.data.origin'),
+                        creation.seq > content.seq
+                 FROM events_index AS creation JOIN events_index AS content
+                   ON content.event_id = ?2
+                 WHERE creation.action = 'task_created'
+                   AND json_extract(creation.payload_json, '$.data.task_id') = ?1",
+                params![
+                    task.task_id.as_str(),
+                    prd.content_event_id.as_ref().map(|id| id.as_str())
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let manual =
+                origin.as_deref() == Some("manual") || (origin.is_none() && added_after_content);
+            if !manual {
+                return Err(stale("The approved PRD omits a planned or historical task. Restore the task and approve the revised PRD before proceeding.").into());
+            }
+        }
+        Ok(prd)
+    }
+
     // Compare the snapshot and parsed source under the same lock as the append.
     // Metadata-only PRDs created without parsing have no managed Markdown file.
+    fn check_evidence_source(
+        &self,
+        lock: &SidecarLockGuard,
+        conn: &rusqlite::Connection,
+        prd_id: &PrdId,
+        inspected: &PrdView,
+    ) -> Result<(), StoreError> {
+        let current = projection::load_prd(conn, prd_id)?;
+        self.check_inspected_prd(lock, inspected, &current)?;
+        if current.material_sha256.is_some() {
+            current.validate_approval()?;
+        }
+        Ok(())
+    }
+
     fn check_inspected_prd(
         &self,
         _lock: &SidecarLockGuard,
@@ -650,6 +741,7 @@ impl Store {
             let conflict_files = projection::normalize_unique_paths(&input.conflict_files)?;
             let conflict_groups = claims::normalize_unique_conflict_groups(&input.conflict_groups)?;
             let payload = EventPayload::TaskCreated(TaskCreatedData {
+                origin: Some(anvil_core::TaskOrigin::Manual),
                 task_id: input.task_id,
                 prd_id: input.prd_id,
                 title: input.title,
@@ -944,7 +1036,7 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
-        self.run_batch_mutations(mutations, actor, now, "events_batch", None)
+        self.run_batch_mutations(mutations, actor, now, BatchKind::Mixed)
     }
 
     /// Atomically create multiple tasks in `drafted` state in a single lock, fsync, and SQLite
@@ -960,7 +1052,7 @@ impl Store {
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
         let mutations = inputs.into_iter().map(BatchMutation::CreateTask).collect();
-        self.run_batch_mutations(mutations, actor, now, "task_created_batch", None)
+        self.run_batch_mutations(mutations, actor, now, BatchKind::Manual)
     }
 
     /// Persist a plan only while the inspected PRD and its approval are still current.
@@ -971,15 +1063,39 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
-        if inputs.iter().any(|task| task.prd_id != inspected.prd_id) {
+        self.create_plan_with_extras(inspected, inputs, Vec::new(), actor, now)
+    }
+
+    /// Commit Markdown tasks and independent additions in a single inspected plan.
+    pub fn create_plan_with_extras(
+        &self,
+        inspected: &PrdView,
+        planned: Vec<CreateTaskInput>,
+        extras: Vec<CreateTaskInput>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
+        if planned
+            .iter()
+            .chain(&extras)
+            .any(|task| task.prd_id != inspected.prd_id)
+        {
             return Err(TransitionError::OwningPrdLineageMismatch {
                 prd_id: inspected.prd_id.to_string(),
                 reason: "plan contains tasks for another PRD".to_owned(),
             }
             .into());
         }
-        let mutations = inputs.into_iter().map(BatchMutation::CreateTask).collect();
-        self.run_batch_mutations(mutations, actor, now, "task_created_batch", Some(inspected))
+        let kind = BatchKind::Plan {
+            inspected,
+            planned_count: planned.len(),
+        };
+        let mutations = planned
+            .into_iter()
+            .chain(extras)
+            .map(BatchMutation::CreateTask)
+            .collect();
+        self.run_batch_mutations(mutations, actor, now, kind)
     }
 
     /// Atomically apply multiple task status transitions in a single lock, fsync, and SQLite
@@ -999,7 +1115,7 @@ impl Store {
             .into_iter()
             .map(BatchMutation::TransitionTask)
             .collect();
-        self.run_batch_mutations(mutations, actor, now, "task_status_changed_batch", None)
+        self.run_batch_mutations(mutations, actor, now, BatchKind::Transitions)
     }
 
     fn run_batch_mutations(
@@ -1007,9 +1123,15 @@ impl Store {
         mutations: Vec<BatchMutation>,
         actor: ActorId,
         now: Timestamp,
-        audit_action: &'static str,
-        inspected_plan: Option<&PrdView>,
+        kind: BatchKind<'_>,
     ) -> Result<Vec<Event>, StoreError> {
+        use anvil_core::TaskOrigin;
+        let (audit_action, inspected_plan) = match kind {
+            BatchKind::Mixed => ("events_batch", None),
+            BatchKind::Manual => ("task_created_batch", None),
+            BatchKind::Plan { inspected, .. } => ("task_created_batch", Some(inspected)),
+            BatchKind::Transitions => ("task_status_changed_batch", None),
+        };
         if mutations.is_empty() && inspected_plan.is_none() {
             return Ok(Vec::new());
         }
@@ -1028,7 +1150,7 @@ impl Store {
             let mut project_id: Option<ProjectId> = None;
             let mut payloads = Vec::with_capacity(mutations.len());
 
-            for mutation in mutations {
+            for (index, mutation) in mutations.into_iter().enumerate() {
                 match mutation {
                     BatchMutation::CreateTask(input) => {
                         if !prd_cache.contains_key(&input.prd_id) {
@@ -1064,6 +1186,15 @@ impl Store {
                         );
 
                         payloads.push(EventPayload::TaskCreated(TaskCreatedData {
+                            origin: match kind {
+                                BatchKind::Plan { planned_count, .. } if index < planned_count => {
+                                    Some(TaskOrigin::Planned)
+                                }
+                                BatchKind::Manual | BatchKind::Plan { .. } => {
+                                    Some(TaskOrigin::Manual)
+                                }
+                                BatchKind::Mixed | BatchKind::Transitions => None,
+                            },
                             task_id: input.task_id,
                             prd_id: input.prd_id,
                             title: input.title,
@@ -2148,6 +2279,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub fn submit_captured_evidence(
         &self,
+        inspected: &PrdView,
         claim: &ClaimView,
         session_id: Option<&str>,
         attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
@@ -2161,7 +2293,12 @@ impl Store {
             &claim.claim_id,
             attempts,
             evidence,
-            Some((claim.generation, session_id, commit_sha)),
+            Some(EvidenceCapture {
+                generation: claim.generation,
+                session_id,
+                commit_sha,
+                inspected,
+            }),
             actor,
             now,
         )
@@ -2174,7 +2311,7 @@ impl Store {
         claim_id: &ClaimId,
         mut attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
         evidence: EvidenceBundle,
-        capture: Option<(u64, Option<&str>, Option<String>)>,
+        capture: Option<EvidenceCapture<'_>>,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
@@ -2227,7 +2364,13 @@ impl Store {
                 // on the writer lock past its deadline. The lower-level event
                 // API retains its explicit timestamp for deterministic replay.
                 let (now, commit_sha) = match capture {
-                    Some((generation, session_id, commit_sha)) => {
+                    Some(EvidenceCapture {
+                        generation,
+                        session_id,
+                        commit_sha,
+                        inspected,
+                    }) => {
+                        self.check_evidence_source(lock, conn, &claim.prd_id, inspected)?;
                         claims::verify_claim_discriminator(
                             &claim,
                             Some(generation),
@@ -2353,6 +2496,29 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
+        self.apply_inspected_review(
+            None,
+            acceptance,
+            reviewer_trust,
+            verifier_trust,
+            authority,
+            actor,
+            now,
+        )
+    }
+
+    /// Commit a decision only if the contract inspected by the reviewer is still current.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_inspected_review(
+        &self,
+        inspected: Option<&PrdView>,
+        acceptance: AcceptanceProof,
+        reviewer_trust: &TrustList,
+        verifier_trust: &TrustList,
+        authority: Option<&ApprovalAuthority>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
         let target_id = acceptance.task_id.as_str().to_owned();
         let actor_ref = actor.clone();
         self.run_locked_mutation(
@@ -2363,6 +2529,9 @@ impl Store {
             |lock, conn| {
                 let policy = projection::load_policy(conn)?;
                 let ctx = projection::load_task_transition_context(conn, &acceptance.task_id)?;
+                if let Some(inspected) = inspected {
+                    self.check_evidence_source(lock, conn, &ctx.prd_id, inspected)?;
+                }
                 let submitted_evidence = projection::load_evidence_bundle(
                     conn,
                     &acceptance.task_id,
@@ -3760,6 +3929,11 @@ impl ReadOnlyStore {
         projection::load_task(&self.conn, task_id)
     }
 
+    /// Fetch a single claim by ID.
+    pub fn get_claim(&self, claim_id: &ClaimId) -> Result<ClaimView, StoreError> {
+        projection::load_claim(&self.conn, claim_id)
+    }
+
     /// List all claims ordered by `claim_id`.
     pub fn list_claims(&self) -> Result<Vec<ClaimView>, StoreError> {
         projection::list_claims(&self.conn)
@@ -3896,6 +4070,18 @@ fn load_project_id(conn: &Connection) -> Result<ProjectId, StoreError> {
             id: "meta.project_id".to_owned(),
         })?;
     Ok(ProjectId::new(raw)?)
+}
+
+impl PrdView {
+    /// Read the current PRD in the caller's existing read transaction.
+    pub fn load(conn: &Connection, prd_id: &PrdId) -> Result<Self, StoreError> {
+        projection::load_prd(conn, prd_id)
+    }
+
+    /// Check the complete approval lineage without loading historical revisions.
+    pub fn validate_approval(&self) -> Result<(), TransitionError> {
+        prd_approval_lineage_from_view(self).validate_approved(&self.prd_id)
+    }
 }
 
 fn prd_approval_lineage_from_view(prd: &PrdView) -> PrdApprovalLineage {

@@ -9316,6 +9316,26 @@ fn gap_chk_18_missing_evidence_keeps_the_claim() {
 fn submit_refuses_moved_head_and_does_not_run_again_during_review() {
     let (root, worktree) = claimed_submission();
     let state = root.path().join("state");
+    for timeout in ["0", "18446744073709551615"] {
+        let (ok, reply) = run_json(
+            &state,
+            &[
+                "--cwd",
+                worktree.to_str().unwrap(),
+                "--actor",
+                "author",
+                "submit",
+                "T001",
+                "--cmd",
+                "printf unexpected > side-effect",
+                "--timeout-secs",
+                timeout,
+            ],
+        );
+        assert!(!ok, "{reply}");
+        assert_eq!(reply["error"]["code"], "invalid_input");
+        assert!(!worktree.join("side-effect").exists());
+    }
     let submit = |command: &str| {
         run_json(
             &state,
@@ -9400,7 +9420,8 @@ fn shared_lifecycle_returns_the_expected_code_and_runnable_remedy() {
         data
     };
     run("lead", &["init"], true);
-    run("lead", &["prd", "parse"], true);
+    let parsed = run("lead", &["prd", "parse"], true);
+    let managed = std::path::Path::new(parsed["data"]["managed_prd_path"].as_str().unwrap());
     for (situation, expected) in situations::lifecycle() {
         let (actor, args): (&str, &[&str]) = match situation {
             PlanDraft | Plan | PlanAgain => ("lead", &["plan"]),
@@ -9438,7 +9459,19 @@ fn shared_lifecycle_returns_the_expected_code_and_runnable_remedy() {
                 &["claim", "T001", "--acknowledge-release", "CLM-A"],
             ),
             SubmitWithoutChecks => ("author", &["submit", "T001"]),
-            Submit => ("author", &["submit", "T001", "--cmd", "printf 'core-ok'"]),
+            Submit => {
+                let original = fs::read(managed).unwrap();
+                fs::write(managed, "malformed source").unwrap();
+                let refused = run(
+                    "author",
+                    &["submit", "T001", "--cmd", "echo ran > probe"],
+                    false,
+                );
+                assert_eq!(refused["error"]["code"], "prd_parse_failed", "{refused}");
+                assert!(!checkout.join("probe").exists());
+                fs::write(managed, original).unwrap();
+                ("author", &["submit", "T001", "--cmd", "printf 'core-ok'"])
+            }
         };
         let response = run(actor, args, expected.is_none());
         if let Some(kind) = expected {

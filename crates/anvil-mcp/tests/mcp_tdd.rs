@@ -1,29 +1,119 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! End-to-end TDD test suite for `T014.2`:
-//! - 1:1 CLI-parity MCP tool parameter schemas and `deny_unknown_fields` enforcement,
-//! - Direct delegation to `anvil-core` and `anvil-store` across the full lifecycle,
-//! - `ClaimIdentity` metadata capture (`harness_name`, `session_id`, `session_tag`,
-//!   `worktree_kind`) and conflict diagnostics (`OQ001`),
-//! - Structured advisory evidence-gate pass/fail diagnostics on
-//!   `submit_completion_evidence` and anti-gaming / custody guards (`R006`, `R007`),
-//! - Multi-PRD qualification, human confirmation gates, cycle detection, redaction,
-//!   and symlink fail-closed defenses.
+//! Exercise the public lifecycle over real MCP JSON-RPC frames. Only fixture
+//! initialization, plan approval and independent verification use the store directly.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
-    ActorId, ClaimId, ProofId, ReviewerReceipt, ReviewerReceiptRef, SignerKey, TaskId, Timestamp,
-    TrustList, VerificationOutcome, VerificationRequest, WorktreeKind, load_or_create_signer,
-    verify_task_commands_outcome,
+    ActorId, ApprovalAuthority, ClaimId, DelegatedApprovalPolicy, EvidenceGatePolicy, PrdStatus,
+    ProjectId, ProofId, ReviewerReceipt, ReviewerReceiptRef, SignerKey, StateLayout, TaskId,
+    TaskStatus, Timestamp, TrustList, VerificationOutcome, VerificationRequest, WorktreeKind,
+    load_or_create_signer, verify_task_commands_outcome,
 };
-use anvil_mcp::{AnvilMcpServer, McpServerConfig, TOTAL_TOOL_COUNT, tools::detect_worktree_kind};
+use anvil_mcp::{AnvilMcpServer, McpServerConfig, tools::detect_worktree_kind};
 use anvil_store::Store;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+#[path = "../../anvil-actions/tests/support/situations.rs"]
+mod situations;
+
+fn fixture_actor() -> ActorId {
+    ActorId::new("human:lead").unwrap()
+}
+
+fn init_fixture(repo: &Path, home: &Path) -> PathBuf {
+    init_workspace(
+        repo,
+        &home.join(".anvil-rs"),
+        StateLayout::Home,
+        EvidenceGatePolicy::default(),
+    )
+}
+
+fn init_workspace(
+    repo: &Path,
+    rust_home: &Path,
+    layout: StateLayout,
+    policy: EvidenceGatePolicy,
+) -> PathBuf {
+    let paths = anvil_store::resolve_workspace_paths_in_rust_home(repo, rust_home, layout).unwrap();
+    Store::init(
+        &paths.state_dir,
+        ProjectId::new("mcp-parity-demo").unwrap(),
+        "MCP Real Project",
+        fixture_actor(),
+        Timestamp::now(),
+        policy,
+    )
+    .unwrap();
+    fs::create_dir_all(paths.managed_prds_dir).unwrap();
+    paths.state_dir
+}
+
+fn prepare_tasks(state_dir: &Path, qualify_default: bool) {
+    use anvil_actions::plan::{approve, plan};
+    let store = Store::open(state_dir).unwrap();
+    let authority = ApprovalAuthority::human_confirmed(fixture_actor());
+    for prd in store.list_prds().unwrap() {
+        let id = &prd.prd_id;
+        let now = Timestamp::now();
+        store
+            .transition_prd(id, PrdStatus::Reviewed, None, None, fixture_actor(), now)
+            .unwrap();
+        approve(
+            &store,
+            &store.get_prd(id).unwrap(),
+            None,
+            Some(&authority),
+            fixture_actor(),
+            now,
+        )
+        .unwrap();
+        let approved = store.get_prd(id).unwrap();
+        let source = fs::read_to_string(store.managed_prd_path(id)).unwrap();
+        let qualifications: &[bool] = if qualify_default {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &qualify in qualifications {
+            let planned = plan(&store, &approved, &source, qualify, fixture_actor(), now).unwrap();
+            for task in planned.created_tasks {
+                for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+                    store
+                        .transition_task(&task, status, None, fixture_actor(), now)
+                        .unwrap();
+                }
+            }
+        }
+    }
+}
+
+fn git(repo: &Path, arguments: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["-c", "commit.gpgsign=false"])
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {arguments:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn linked_checkout(repo: &Path) -> PathBuf {
+    init_git_repo_with_commit(repo);
+    let linked = repo.with_file_name("harness-checkout");
+    git(
+        repo,
+        &["worktree", "add", "-b", "tool", linked.to_str().unwrap()],
+    );
+    linked
+}
 
 const SAMPLE_PRD_V1: &str = r#"# PRD: MCP Parity Demo
 
@@ -283,6 +373,10 @@ struct LiveMcpClient {
 impl LiveMcpClient {
     async fn spawn(config: McpServerConfig, env: BTreeMap<String, String>) -> Self {
         let server = AnvilMcpServer::new_with_env(config, move |k| env.get(k).cloned());
+        Self::connect(server).await
+    }
+
+    async fn connect(server: AnvilMcpServer) -> Self {
         let (client_to_server_w, client_to_server_r) = tokio::io::duplex(256 * 1024);
         let (server_to_client_w, server_to_client_r) = tokio::io::duplex(256 * 1024);
         let server_task = tokio::spawn(async move {
@@ -431,11 +525,10 @@ fn make_repo_and_home() -> (TempDir, PathBuf, PathBuf, BTreeMap<String, String>)
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&home).expect("create fake home");
-    fs::create_dir_all(repo.join(".git")).expect("create fake primary .git dir");
+    fs::create_dir_all(&repo).expect("create fixture root");
 
     let mut env = BTreeMap::new();
     env.insert("HOME".to_owned(), home.display().to_string());
-    env.insert("ANVIL_MCP_PLANNING".to_owned(), "1".to_owned());
     (tmp, home, repo, env)
 }
 
@@ -496,16 +589,15 @@ fn record_independent_verification(
 
 #[tokio::test]
 async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
-    let (_tmp, _home, repo, env) = make_repo_and_home();
+    let (tmp, _home, repo, env) = make_repo_and_home();
     let cfg = McpServerConfig {
         project_root: Some(repo.clone()),
-        planning_override: Some(true),
         ..McpServerConfig::default()
     };
     let mut client = LiveMcpClient::spawn(cfg, env).await;
 
     let tools = client.list_tools().await;
-    assert_eq!(tools.len(), TOTAL_TOOL_COUNT);
+    assert_eq!(tools.len(), 10);
 
     let schemas_by_name: BTreeMap<String, Value> = tools
         .into_iter()
@@ -516,27 +608,14 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
         .collect();
 
     let expected_params: &[(&str, &[&str])] = &[
-        ("get_project_status", &["cwd", "state_dir", "prd", "full"]),
-        ("get_project_summary", &["cwd", "state_dir", "prd", "full"]),
+        ("status", &["cwd", "state_dir", "prd", "full"]),
         (
             "list_tasks",
             &["status", "open", "limit", "cwd", "state_dir", "prd", "full"],
         ),
         ("get_task", &["task_id", "cwd", "state_dir", "prd", "full"]),
         (
-            "get_next_task",
-            &[
-                "max_blast",
-                "max_review_risk",
-                "enable_governor",
-                "cwd",
-                "state_dir",
-                "prd",
-                "actor",
-            ],
-        ),
-        (
-            "claim_task",
+            "claim",
             &[
                 "task_id",
                 "claim_id",
@@ -550,18 +629,15 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
                 "state_dir",
                 "prd",
                 "actor",
+                "acknowledge_release",
             ],
         ),
         (
-            "release_task",
-            &["claim_id", "reason", "cwd", "state_dir", "actor"],
-        ),
-        (
-            "renew_claim",
+            "release",
             &[
                 "claim_id",
-                "ttl_secs",
-                "expected_generation",
+                "reason",
+                "force",
                 "session_id",
                 "cwd",
                 "state_dir",
@@ -569,34 +645,18 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
             ],
         ),
         (
-            "generate_work_packet",
-            &["task_id", "write_to_packets_dir", "cwd", "state_dir", "prd"],
-        ),
-        ("get_attempt_view", &["task_id", "cwd", "state_dir", "prd"]),
-        (
-            "read_evidence_preflight",
-            &["task_id", "cwd", "state_dir", "prd"],
-        ),
-        (
-            "submit_progress",
+            "get_packet",
             &[
                 "task_id",
-                "claim",
-                "phase",
-                "summary",
-                "files",
-                "expected_generation",
-                "session_id",
-                "attest",
-                "context_sha256",
+                "renew",
+                "write_to_packets_dir",
                 "cwd",
                 "state_dir",
                 "prd",
-                "actor",
             ],
         ),
         (
-            "submit_completion_evidence",
+            "submit",
             &[
                 "task_id",
                 "claim",
@@ -608,81 +668,16 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
                 "state_dir",
                 "prd",
                 "actor",
-            ],
-        ),
-        (
-            "update_task_status",
-            &[
-                "task_id",
-                "status",
-                "reason",
-                "resolution",
-                "duplicate_of",
-                "cwd",
-                "state_dir",
-                "prd",
-                "actor",
-            ],
-        ),
-        ("check_conflicts", &["task_id", "cwd", "state_dir", "prd"]),
-        ("get_dependency_graph", &["cwd", "state_dir", "prd", "full"]),
-        (
-            "init_project",
-            &[
-                "name",
-                "project_id",
-                "layout",
-                "enable_delegated_approval",
-                "min_independent_reviews",
-                "cwd",
-                "state_dir",
-                "actor",
+                "session_id",
             ],
         ),
         (
             "parse_prd",
             &["id", "file", "cwd", "state_dir", "prd", "actor"],
         ),
+        ("show_prd", &["cwd", "state_dir", "prd"]),
         (
-            "assess_prd",
-            &["id", "file", "cwd", "state_dir", "prd", "profile"],
-        ),
-        (
-            "review_prd",
-            &[
-                "id",
-                "approve",
-                "note",
-                "prds",
-                "all_reviewed",
-                "confirm",
-                "cwd",
-                "state_dir",
-                "prd",
-                "actor",
-            ],
-        ),
-        (
-            "plan_tasks",
-            &["file", "qualify", "cwd", "state_dir", "prd", "actor"],
-        ),
-        (
-            "score_tasks",
-            &[
-                "task_id",
-                "max_blast",
-                "max_review_risk",
-                "cwd",
-                "state_dir",
-                "prd",
-            ],
-        ),
-        (
-            "review_tasks",
-            &["task_ids", "ready", "cwd", "state_dir", "prd", "actor"],
-        ),
-        (
-            "apply_review_decision",
+            "apply",
             &[
                 "task_ids",
                 "task_id",
@@ -703,11 +698,6 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
                 "actor",
             ],
         ),
-        (
-            "edit_dependencies",
-            &["task_id", "add", "remove", "cwd", "state_dir", "prd"],
-        ),
-        ("find_decisions", &["id", "file", "cwd", "state_dir", "prd"]),
     ];
 
     for (tool_name, required_keys) in expected_params {
@@ -730,122 +720,361 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
         );
     }
 
-    let profile = &schemas_by_name["assess_prd"]["properties"]["profile"];
-    assert_eq!(profile["type"], "string");
-    assert_eq!(profile["enum"], json!(["lean", "standard", "rich"]));
-    assert_eq!(profile["default"], "standard");
-    for (name, schema) in &schemas_by_name {
-        assert_eq!(
-            schema["properties"].get("profile").is_some(),
-            name == "assess_prd",
-            "{name}"
+    let before = collect_tree_hashes(tmp.path());
+    for name in schemas_by_name.keys() {
+        let response = client
+            .call_raw(name, json!({"bogus_unknown_flag":true}))
+            .await;
+        assert!(
+            response.to_string().contains("unknown field"),
+            "{name}: {response}"
         );
     }
-    for name in [
-        "parse_prd",
-        "plan_tasks",
-        "find_decisions",
-        "get_project_status",
-    ] {
-        let response = client.call_raw(name, json!({"profile": "lean"})).await;
-        assert!(response.to_string().contains("unknown field"), "{response}");
-    }
-    let unknown = client
-        .call_raw("assess_prd", json!({"profiles":"rich"}))
-        .await;
-    assert!(unknown.to_string().contains("unknown field"), "{unknown}");
-
-    // Unknown parameter must be rejected fail-closed at JSON-RPC parameter deserialization.
-    let bad_resp = client
-        .call_raw(
-            "get_project_status",
-            json!({ "cwd": repo.display().to_string(), "bogus_unknown_flag": true }),
-        )
-        .await;
-    assert!(
-        bad_resp.get("error").is_some() || bad_resp["result"]["isError"] == true,
-        "unknown parameter must fail closed, got: {bad_resp}"
-    );
-
+    assert_eq!(before, collect_tree_hashes(tmp.path()));
     client.shutdown().await;
 }
 
 #[tokio::test]
-async fn assessment_rejects_invalid_profiles_and_withholds_sensitive_rich_context() {
+async fn show_prd_withholds_sensitive_or_outdated_context_across_revisions() {
     let (_tmp, home, repo, env) = make_repo_and_home();
+    init_fixture(&repo, &home);
     let mut client = LiveMcpClient::spawn(
         McpServerConfig {
             project_root: Some(repo.clone()),
-            ..McpServerConfig::default()
+            ..Default::default()
         },
         env,
     )
     .await;
-    for profile in [json!("release"), json!(""), Value::Null, json!(false)] {
-        let error = client
-            .call_tool_err("assess_prd", json!({"profile":profile}))
-            .await;
-        assert_eq!(error["code"], "invalid_input");
-        assert_eq!(
-            error["message"],
-            anvil_core::ReadinessProfileError.to_string()
-        );
-    }
+    let source = repo.join("draft.md");
+    let safe = format!("{SAMPLE_PRD_V1}\n## Problem Statement\n\nVisible narrative.\n");
+    fs::write(&source, &safe).unwrap();
+    let parsed = client.call_ok("parse_prd", json!({"file":source})).await;
+    let shown = client.call_ok("show_prd", json!({})).await;
+    assert!(
+        shown["rich_context"]
+            .to_string()
+            .contains("Visible narrative.")
+    );
+    let managed = Path::new(parsed["managed_prd_path"].as_str().unwrap());
+    fs::write(managed, "Outdated source").unwrap();
+    let stale = client.call_ok("show_prd", json!({})).await;
+    assert_eq!(stale.get("rich_context"), Some(&Value::Null));
+    assert!(!stale.to_string().contains("Visible narrative."));
+    fs::write(managed, &safe).unwrap();
 
-    // Withhold the entire context, including innocuous blocks, when either
-    // Markdown or a resolved reference would require redaction.
     for markdown in [
         "token=synthetic_test_value",
         "[view](https://example.test/map?tok&#101;n=synthetic_test_value)",
         "[view][design]\n\n## Notes\n\n[design]: https://example.test/map?tok&#101;n=synthetic_test_value",
     ] {
-        let source = format!(
-            "{SAMPLE_PRD_V1}\n## Problem Statement\n\nUnrelated narrative.\n\n## Target Users & Journeys\n\n{markdown}\n"
-        );
-        fs::write(repo.join("draft.md"), &source).unwrap();
-        let response = client
-            .call_raw("assess_prd", json!({"file":"draft.md"}))
-            .await;
-        let data = &response["result"]["structuredContent"]["data"];
+        let draft = format!("{safe}\n## Target Users & Journeys\n\n{markdown}\n");
+        fs::write(&source, &draft).unwrap();
+        client.call_ok("parse_prd", json!({"file":source})).await;
+        let data = client.call_ok("show_prd", json!({})).await;
         assert_eq!(
             data["source_sha256"],
-            anvil_core::sha256_hex(source.as_bytes())
+            anvil_core::sha256_hex(draft.as_bytes())
         );
         assert_eq!(data.get("rich_context"), Some(&Value::Null));
-        assert!(data["report"]["findings"].is_array());
-        assert!(!response.to_string().contains("synthetic_test_value"));
-        assert!(!response.to_string().contains("Unrelated narrative."));
+        assert!(!data.to_string().contains("synthetic_test_value"));
+        assert!(!data.to_string().contains("Visible narrative."));
     }
     client.shutdown().await;
-    assert!(!repo.join(".anvil-rs").exists());
-    assert!(!home.join(".anvil-rs").exists());
 }
 
 #[tokio::test]
-async fn full_end_to_end_mcp_workflow_delegates_directly_to_store_and_core() {
-    let (tmp, _home, repo, mut env) = make_repo_and_home();
+async fn explicit_state_and_local_lookup_work_without_a_user_home() {
+    let (_tmp, home, repo, _) = make_repo_and_home();
+    let direct = init_fixture(&repo, &home);
+    let local = init_workspace(
+        &repo,
+        &home,
+        StateLayout::Local,
+        EvidenceGatePolicy::default(),
+    );
+    let config = McpServerConfig {
+        project_root: Some(repo.clone()),
+        ..Default::default()
+    };
+    let mut client = LiveMcpClient::spawn(config.clone(), BTreeMap::new()).await;
+    let status = client.call_ok("status", json!({})).await;
+    assert_eq!(status["state_dir"], json!(local));
+    assert_eq!(
+        status["state_reason"],
+        "The project already has initialized local state."
+    );
+    client.shutdown().await;
+    let env = BTreeMap::from([("ANVIL_RS_STATE_DIR".into(), direct.display().to_string())]);
+    let mut client = LiveMcpClient::spawn(config.clone(), env).await;
+    let status = client.call_ok("status", json!({})).await;
+    assert_eq!(status["state_dir"], json!(direct));
+    assert_eq!(
+        status["state_reason"],
+        "An explicit state directory was provided."
+    );
+    let request = client
+        .call_ok("status", json!({"cwd":repo,"state_dir":".anvil-rs"}))
+        .await;
+    assert_eq!(request["state_dir"], json!(local));
+    assert_eq!(request["state_reason"], status["state_reason"]);
+    client.shutdown().await;
+    let env = BTreeMap::from([("ANVIL_STATE_LAYOUT".into(), "typo".into())]);
+    let mut client = LiveMcpClient::spawn(config, env).await;
+    let invalid = client.call_tool_err("status", json!({})).await;
+    assert_eq!(
+        invalid["code"],
+        anvil_actions::RefusalKind::ConfigError.code()
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_lifecycle_matches_cli_refusals_and_records_the_submitted_head() {
+    use situations::Situation::*;
+    let (_tmp, home, repo, env) = make_repo_and_home();
+    let checkout = linked_checkout(&repo);
+    let state_dir = init_fixture(&repo, &home);
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(checkout.clone()),
+            ..Default::default()
+        },
+        env,
+    )
+    .await;
+    let source = SAMPLE_PRD_SIMPLE.replace("src/other.rs", "src/main.rs");
+    fs::write(repo.join("prd.md"), source).unwrap();
+    client
+        .call_ok("parse_prd", json!({"file":repo.join("prd.md")}))
+        .await;
+    // Planning and approval are CLI-only. Start the MCP rows with the same approved tasks.
+    prepare_tasks(&state_dir, false);
+
+    let renewal = |actor: &str| {
+        json!({"task_id":"T001","renew":{
+            "claim_id":"CLM-A","expected_generation":1,"actor":actor,
+            "session_id":"author-session","ttl_secs":2400
+        }})
+    };
+
+    for (situation, expected) in situations::lifecycle() {
+        let (name, args) = match situation {
+            PlanDraft
+            | ApproveWithoutConfirmation
+            | Approve
+            | PlanOtherRevision
+            | Plan
+            | PlanAgain => continue,
+            ClaimDirtyCheckout => {
+                fs::write(checkout.join("other.md"), "draft").unwrap();
+                ("claim", json!({"task_id":"T001","actor":"author"}))
+            }
+            Claim => {
+                fs::remove_file(checkout.join("other.md")).unwrap();
+                (
+                    "claim",
+                    json!({"task_id":"T001","actor":"author","claim_id":"CLM-A","session_id":"author-session"}),
+                )
+            }
+            CompetingClaim => ("claim", json!({"task_id":"T001","actor":"other"})),
+            OverlappingClaim => ("claim", json!({"task_id":"T002","actor":"other"})),
+            Renew | StaleRenew => ("get_packet", renewal("author")),
+            RenewByOther => ("get_packet", renewal("other")),
+            ReleaseByOther => ("release", json!({"claim_id":"CLM-A","actor":"other"})),
+            ForceWithoutReason => (
+                "release",
+                json!({"claim_id":"CLM-A","actor":"other","force":true}),
+            ),
+            ForceRelease => (
+                "release",
+                json!({"claim_id":"CLM-A","actor":"other","force":true,"reason":"handoff"}),
+            ),
+            ReplacementClaim => (
+                "claim",
+                json!({"task_id":"T001","actor":"other","claim_id":"CLM-B"}),
+            ),
+            Release => ("release", json!({"claim_id":"CLM-B","actor":"other"})),
+            FreshClaim => {
+                let mut args =
+                    json!({"task_id":"T001","actor":"author","session_id":"author-session"});
+                let displaced = client.call_tool_err("claim", args.clone()).await;
+                assert_eq!(displaced["code"], "stale_claim");
+                assert!(displaced.to_string().contains("handoff"), "{displaced}");
+                args["acknowledge_release"] = json!("CLM-A");
+                ("claim", args)
+            }
+            SubmitWithoutChecks => (
+                "submit",
+                json!({"task_id":"T001","actor":"author","session_id":"author-session"}),
+            ),
+            Submit => {
+                git(&checkout, &["commit", "--allow-empty", "-m", "work"]);
+                let submission_head = git(&checkout, &["rev-parse", "HEAD"]);
+                assert_ne!(submission_head, git(&repo, &["rev-parse", "HEAD"]));
+                (
+                    "submit",
+                    json!({"task_id":"T001","actor":"author","session_id":"author-session","commands":["echo verified-t001"]}),
+                )
+            }
+        };
+        if let Some(kind) = expected {
+            let error = client.call_tool_err(name, args).await;
+            if situation == ClaimDirtyCheckout {
+                assert_eq!(error["dirty_paths"], json!(["other.md"]));
+                assert_eq!(error["truncated"], false);
+            }
+            assert_eq!(error["code"], kind.code(), "{situation:?} {error}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(kind.message()),
+                "{situation:?} {error}"
+            );
+            assert_eq!(
+                error["next_command"].as_str(),
+                kind.next_command(),
+                "{situation:?} {error}"
+            );
+            continue;
+        }
+        let result = client.call_ok(name, args).await;
+        match situation {
+            Claim => {
+                assert_eq!(result["claim"]["holder"], "author");
+                assert_eq!(result["claim"]["generation"], 1);
+                assert_eq!(result["worktree_path"], json!(checkout));
+                assert_eq!(result["start_sha"], git(&checkout, &["rev-parse", "HEAD"]));
+                let log = state_dir.join("events.jsonl");
+                let before = fs::read(&log).unwrap();
+                for (key, value) in [
+                    ("session_id", json!("wrong-session")),
+                    ("expected_generation", json!(2)),
+                ] {
+                    let mut args = renewal("author");
+                    args["renew"][key] = value;
+                    let refusal = client.call_tool_err("get_packet", args).await;
+                    assert_eq!(refusal["code"], "stale_claim", "{refusal}");
+                    assert!(!refusal.to_string().contains("wrong-session"));
+                }
+                let bad_release = client
+                    .call_tool_err(
+                        "release",
+                        json!({"claim_id":"CLM-A","actor":"author","session_id":"wrong-session"}),
+                    )
+                    .await;
+                assert_eq!(bad_release["code"], "stale_claim");
+                let bad_submit = client
+                    .call_tool_err(
+                        "submit",
+                        json!({
+                            "task_id":"T001","actor":"author","session_id":"wrong-session",
+                            "commands":["echo should-not-run > probe"]
+                        }),
+                    )
+                    .await;
+                assert_eq!(bad_submit["code"], "stale_claim");
+                assert!(!checkout.join("probe").exists());
+                let mut wrong_task = renewal("author");
+                wrong_task["task_id"] = json!("T002");
+                assert_eq!(
+                    client.call_tool_err("get_packet", wrong_task).await["code"],
+                    "invalid_input"
+                );
+                let wrong_checkout = client
+                    .call_tool_err(
+                        "submit",
+                        json!({
+                            "cwd":repo, "actor":"author", "session_id":"author-session",
+                            "task_id":"T001","commands":["echo unexpected > probe"]
+                        }),
+                    )
+                    .await;
+                assert_eq!(wrong_checkout["code"], "stale_claim");
+                assert!(!repo.join("probe").exists());
+                let mut unknown = renewal("author");
+                unknown["renew"]["unexpected"] = json!(true);
+                let rejected = client.call_raw("get_packet", unknown).await;
+                assert!(rejected.to_string().contains("unknown field"), "{rejected}");
+                let rejected = client.call_raw("release",json!({
+                    "claim_id":"CLM-A","actor":"author","session_id":"author-session","extra":true
+                })).await;
+                assert!(rejected.to_string().contains("unknown field"), "{rejected}");
+                assert_eq!(before, fs::read(log).unwrap());
+            }
+            Renew => {
+                assert_eq!(result["task_id"], "T001");
+                assert_eq!(result["renewal"]["claim"]["claim_id"], "CLM-A");
+                assert_eq!(result["renewal"]["noop"], true);
+                assert_eq!(result["renewal"]["renewed"], false);
+                assert!(result["renewal"]["claim"].get("git_context").is_none());
+
+                let store = Store::open(&state_dir).unwrap();
+                let claim_id = ClaimId::new("CLM-A").unwrap();
+                let task_id = TaskId::new("T001").unwrap();
+                let task = store.get_task(&task_id).unwrap();
+                store
+                    .attest_progress(anvil_store::AttestProgressInput {
+                        task_id,
+                        claim_id: claim_id.clone(),
+                        actor: ActorId::new("author").unwrap(),
+                        generation: 1,
+                        session_id: Some("author-session".into()),
+                        context_sha256: "a".repeat(64),
+                        summary: "Prepared implementation".into(),
+                        now: Timestamp::now(),
+                    })
+                    .unwrap();
+                let path = store.managed_prd_path(&task.prd_id);
+                let original = fs::read(&path).unwrap();
+                let log = state_dir.join("events.jsonl");
+                let before = fs::read(&log).unwrap();
+                fs::remove_file(&path).unwrap();
+                let refused = client.call_tool_err("get_packet", renewal("author")).await;
+                assert_eq!(refused["code"], "packet_error");
+                fs::write(&path, original).unwrap();
+                assert_eq!(
+                    before,
+                    fs::read(&log).unwrap(),
+                    "invalid packet consumed renewal"
+                );
+                let mut request = renewal("author");
+                request["write_to_packets_dir"] = json!(true);
+                let blocked = state_dir.join("packets").join("T001.md");
+                fs::create_dir_all(&blocked).unwrap();
+                let refused = client.call_tool_err("get_packet", request).await;
+                assert_eq!(refused["renewal"]["renewed"], true, "{refused}");
+                assert!(refused["renewal"]["event_id"].is_string());
+                assert_eq!(store.get_claim(&claim_id).unwrap().renewed_count, 1);
+            }
+            FreshClaim => assert_eq!(result["claim"]["generation"], 3),
+            Submit => {
+                assert_eq!(result["status"], "needs_review");
+                let submission_head = git(&checkout, &["rev-parse", "HEAD"]);
+                assert_eq!(result["commit_sha"], submission_head);
+                let log = fs::read_to_string(state_dir.join("events.jsonl")).unwrap();
+                let event: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+                assert_eq!(event["payload"]["data"]["commit_sha"], submission_head);
+                assert!(!log.contains("claim_progress_recorded"));
+            }
+            _ => {}
+        }
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn gitless_submission_requires_independent_verification_before_approval() {
+    let (tmp, home, repo, mut env) = make_repo_and_home();
     env.insert("ANVIL_ACTOR".to_owned(), "builder-mcp".to_owned());
     let cfg = McpServerConfig {
         project_root: Some(repo.clone()),
-        planning_override: Some(true),
         ..McpServerConfig::default()
     };
     let mut client = LiveMcpClient::spawn(cfg, env).await;
 
-    // 1. init_project (HOME layout default)
-    let init_data = client
-        .call_ok(
-            "init_project",
-            json!({ "name": "MCP Parity Demo", "project_id": "mcp-parity-demo" }),
-        )
-        .await;
-    assert_eq!(init_data["project_id"], "mcp-parity-demo");
-    assert_eq!(init_data["layout"], "home");
-    let state_dir = PathBuf::from(init_data["state_dir"].as_str().expect("state_dir"));
-    let workspace_dir = PathBuf::from(init_data["workspace_dir"].as_str().expect("workspace_dir"));
-    assert!(state_dir.is_dir());
-    assert!(workspace_dir.is_dir());
-
+    let state_dir = init_fixture(&repo, &home);
     // Write PRD into repo root and parse via MCP.
     let prd_file = repo.join("prd.md");
     fs::write(&prd_file, SAMPLE_PRD_V1).expect("write prd.md");
@@ -867,50 +1096,17 @@ async fn full_end_to_end_mcp_workflow_delegates_directly_to_store_and_core() {
     );
     assert!(managed_prd.is_file());
 
-    // 2. assess_prd & find_decisions
-    let assess = client.call_ok("assess_prd", json!({})).await;
-    assert_eq!(assess["advisory_only"], true);
-    assert!(assess["report"].is_object());
-
-    let decisions = client.call_ok("find_decisions", json!({})).await;
-    assert_eq!(decisions["decision_count"], 2);
-    assert_eq!(decisions["assumptions_count"], 1);
-
-    // 3. review_prd: draft -> reviewed -> approved
-    let rev1 = client
-        .call_ok("review_prd", json!({ "note": "Reviewed offline" }))
-        .await;
-    assert_eq!(rev1["status"], "reviewed");
-
-    let rev2 = client
-        .call_ok(
-            "review_prd",
-            json!({ "approve": true, "note": "Human approved", "actor": "human:lead" }),
-        )
-        .await;
-    assert_eq!(rev2["status"], "approved");
-
-    // 4. plan_tasks, score_tasks, review_tasks (--ready)
-    let planned = client.call_ok("plan_tasks", json!({})).await;
-    assert_eq!(planned["created_count"], 2);
-
-    let scored = client.call_ok("score_tasks", json!({})).await;
-    assert_eq!(scored["count"], 2);
-
-    let reviewed_tasks = client
-        .call_ok("review_tasks", json!({ "ready": true }))
-        .await;
-    assert_eq!(reviewed_tasks["reviewed_count"], 2);
-    assert_eq!(reviewed_tasks["ready_count"], 2);
-
-    // 5. status, summary, list_tasks, dependency graph, get_next_task
-    let status = client.call_ok("get_project_status", json!({})).await;
+    let shown = client.call_ok("show_prd", json!({"prd":"default"})).await;
+    assert_eq!(shown["prd_id"], parse_data["prd_id"]);
+    assert_eq!(shown["title"], parse_data["title"]);
+    assert_eq!(shown["revision"], 1);
+    assert_eq!(shown["is_approval_current"], false);
+    prepare_tasks(&state_dir, false);
+    let status = client.call_ok("status", json!({})).await;
+    assert_eq!(status["state_dir"], json!(state_dir));
+    assert_eq!(status["state_reason"], "Using the Rust home workspace.");
     assert_eq!(status["task_total"], 2);
     assert_eq!(status["task_counts"]["ready"], 2);
-
-    let summary = client.call_ok("get_project_summary", json!({})).await;
-    assert_eq!(summary["prd_count"], 1);
-    assert_eq!(summary["total_tasks"], 2);
 
     let list = client
         .call_ok("list_tasks", json!({ "open": true, "status": "ready" }))
@@ -918,16 +1114,9 @@ async fn full_end_to_end_mcp_workflow_delegates_directly_to_store_and_core() {
     assert_eq!(list["total"], 2);
     assert_eq!(list["truncated"], false);
 
-    let graph = client.call_ok("get_dependency_graph", json!({})).await;
-    assert_eq!(graph["node_count"], 2);
-
-    let next = client.call_ok("get_next_task", json!({})).await;
-    assert_eq!(next["offered_task_id"], "T001");
-
-    // 6. claim_task & generate_work_packet(write_to_packets_dir: true)
     let claimed = client
         .call_ok(
-            "claim_task",
+            "claim",
             json!({
                 "task_id": "T001",
                 "ttl_secs": 1800,
@@ -940,14 +1129,16 @@ async fn full_end_to_end_mcp_workflow_delegates_directly_to_store_and_core() {
         .expect("claim_id")
         .to_owned();
     assert_eq!(claimed["claim"]["generation"], 1);
+    assert_eq!(claimed.get("worktree_path"), Some(&Value::Null));
 
     let packet = client
         .call_ok(
-            "generate_work_packet",
+            "get_packet",
             json!({ "task_id": "T001", "write_to_packets_dir": true }),
         )
         .await;
     assert_eq!(packet["task_id"], "T001");
+    assert!(packet["renewal"].is_null());
     assert_eq!(
         packet["packet"]["constraints"],
         json!(["Non-goal: No external network calls."])
@@ -961,74 +1152,12 @@ async fn full_end_to_end_mcp_workflow_delegates_directly_to_store_and_core() {
             .contains("T001")
     );
 
-    // 7. submit_progress (files touched) + renew_claim (succeeds, then idempotent no-op)
-    let prog = client
-        .call_ok(
-            "submit_progress",
-            json!({
-                "task_id": "T001",
-                "phase": "implement",
-                "summary": "Implemented handler",
-                "files": ["src/lib.rs"]
-            }),
-        )
-        .await;
-    assert_eq!(prog["attested"], false);
-
-    let renew1 = client
-        .call_ok(
-            "renew_claim",
-            json!({ "claim_id": claim_id, "ttl_secs": 1800, "expected_generation": 1 }),
-        )
-        .await;
-    assert_eq!(renew1["renewed"], true);
-    assert_eq!(renew1["noop"], false);
-
-    let renew_noop = client
-        .call_ok(
-            "renew_claim",
-            json!({ "claim_id": claim_id, "ttl_secs": 1800, "expected_generation": 1 }),
-        )
-        .await;
-    assert_eq!(renew_noop["renewed"], false);
-    assert_eq!(renew_noop["noop"], true);
-
-    // Attestation enables another progress-gated renewal.
-    let attest = client
-        .call_ok(
-            "submit_progress",
-            json!({
-                "task_id": "T001",
-                "phase": "verify",
-                "summary": "Attested checkpoint",
-                "attest": true,
-                "context_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            }),
-        )
-        .await;
-    assert_eq!(attest["attested"], true);
-
-    let renew2 = client
-        .call_ok(
-            "renew_claim",
-            json!({ "claim_id": claim_id, "ttl_secs": 1800 }),
-        )
-        .await;
-    assert_eq!(renew2["renewed"], true);
-
-    // 8. Create passing artifact, run preflight, submit completion evidence, check attempt view.
     fs::create_dir_all(repo.join("artifacts")).expect("create artifacts dir");
     fs::write(repo.join("artifacts/t001.json"), r#"{"status":"ready"}"#).expect("write artifact");
 
-    let preflight_before = client
-        .call_ok("read_evidence_preflight", json!({ "task_id": "T001" }))
-        .await;
-    assert_eq!(preflight_before["advisory_only"], true);
-    assert!(preflight_before["gate_preview"].is_object());
-
     let submitted = client
         .call_ok(
-            "submit_completion_evidence",
+            "submit",
             json!({
                 "task_id": "T001",
                 "commands": ["echo ok-t001"],
@@ -1039,6 +1168,10 @@ async fn full_end_to_end_mcp_workflow_delegates_directly_to_store_and_core() {
     assert_eq!(submitted["status"], "needs_review");
     assert_eq!(submitted["advisory_only"], true);
     assert_eq!(submitted["command_results"][0]["exit_code"], 0);
+    assert_eq!(
+        submitted["evidence_gate_preview"],
+        submitted["evidence_gate"]
+    );
     assert_eq!(submitted["evidence_gate"]["mode"], "advisory_preview");
     // Required command and artifact assertion both passed; only independent verification remains.
     assert_eq!(
@@ -1050,19 +1183,12 @@ async fn full_end_to_end_mcp_workflow_delegates_directly_to_store_and_core() {
         true
     );
 
-    let attempt_view = client
-        .call_ok("get_attempt_view", json!({ "task_id": "T001" }))
-        .await;
-    assert!(attempt_view["attempt_digest"].as_str().is_some());
+    assert_eq!(submitted.get("commit_sha"), Some(&Value::Null));
     assert_eq!(
-        attempt_view["evidence_attempts"]
-            .as_array()
-            .expect("attempts")
-            .len(),
+        client.call_ok("get_task", json!({"task_id":"T001"})).await["evidence_attempt_count"],
         1
     );
-
-    // 9. Reviewer keys & trust lists: approval MUST fail closed before independent VerifiedProof.
+    // Reviewer keys & trust lists: approval MUST fail closed before independent VerifiedProof.
     let reviewer_keys_dir = tmp.path().join("reviewer-keys");
     let reviewer_signer = load_or_create_signer(&reviewer_keys_dir).expect("create reviewer key");
     let reviewer_trust = tmp.path().join("trusted_reviewers.txt");
@@ -1073,7 +1199,7 @@ async fn full_end_to_end_mcp_workflow_delegates_directly_to_store_and_core() {
 
     let apply_before_verify = client
         .call_tool_err(
-            "apply_review_decision",
+            "apply",
             json!({
                 "task_id": "T001",
                 "reviewer": "human:reviewer",
@@ -1085,7 +1211,6 @@ async fn full_end_to_end_mcp_workflow_delegates_directly_to_store_and_core() {
         .await;
     assert_eq!(apply_before_verify["code"], "evidence_gate_failed");
 
-    // Record independent VerifiedProof, verify preflight now passes 100%, then apply_review_decision succeeds -> done!
     record_independent_verification(
         &state_dir,
         &repo,
@@ -1096,22 +1221,9 @@ async fn full_end_to_end_mcp_workflow_delegates_directly_to_store_and_core() {
         &verifier_trust,
     );
 
-    let preflight_verified = client
-        .call_ok("read_evidence_preflight", json!({ "task_id": "T001" }))
-        .await;
-    assert_eq!(preflight_verified["gate_preview"]["passed"], true);
-    assert_eq!(
-        preflight_verified["gate_preview"]["completeness"]["passed"],
-        true
-    );
-    assert_eq!(
-        preflight_verified["gate_preview"]["blocking_reasons"],
-        json!([])
-    );
-
     let applied = client
         .call_ok(
-            "apply_review_decision",
+            "apply",
             json!({
                 "task_id": "T001",
                 "reviewer": "human:reviewer",
@@ -1127,15 +1239,12 @@ async fn full_end_to_end_mcp_workflow_delegates_directly_to_store_and_core() {
     assert_eq!(applied["task_status"], "done");
     assert!(applied["completed_event_id"].is_string());
 
-    // Direct Store verification confirms persistence parity and T002 unblocking.
+    // Direct Store verification confirms persistence parity.
     let store = Store::open(&state_dir).expect("open store");
     let t1 = store
         .get_task(&TaskId::new("T001").expect("T001"))
         .expect("get T001");
     assert_eq!(t1.status.to_string(), "done");
-
-    let next_after = client.call_ok("get_next_task", json!({})).await;
-    assert_eq!(next_after["offered_task_id"], "T002");
 
     client.shutdown().await;
 }
@@ -1147,15 +1256,7 @@ async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfa
     // 1. Primary repo (`repo/.git/` directory)
     // 2. Linked harness worktree (`linked/.git` file pointing to gitdir without marker)
     // 3. Anvil-managed worktree (`wt-t001/.git` file AND custom dir with `anvil-managed` marker)
-    let linked_wt = tmp.path().join("harness-checkout");
-    let linked_gitdir = repo.join(".git/worktrees/harness-checkout");
-    fs::create_dir_all(&linked_wt).expect("create linked wt");
-    fs::create_dir_all(&linked_gitdir).expect("create linked gitdir");
-    fs::write(
-        linked_wt.join(".git"),
-        format!("gitdir: {}\n", linked_gitdir.display()),
-    )
-    .expect("write linked .git pointer");
+    let linked_wt = linked_checkout(&repo);
 
     let anvil_named_wt = tmp.path().join("wt-t001");
     let anvil_named_gitdir = repo.join(".git/worktrees/wt-t001");
@@ -1202,17 +1303,13 @@ async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfa
     let mut client = LiveMcpClient::spawn(
         McpServerConfig {
             project_root: Some(linked_wt.clone()),
-            planning_override: Some(true),
             ..McpServerConfig::default()
         },
         env_claude,
     )
     .await;
 
-    let init = client
-        .call_ok("init_project", json!({ "name": "Metadata Demo" }))
-        .await;
-    let state_dir = PathBuf::from(init["state_dir"].as_str().expect("state_dir"));
+    let state_dir = init_fixture(&repo, &home);
 
     let prd1 = repo.join("prd-default.md");
     let prd2 = repo.join("prd-feature-x.md");
@@ -1228,32 +1325,11 @@ async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfa
             json!({ "id": "feature-x", "file": prd2.display().to_string() }),
         )
         .await;
-    client
-        .call_ok("review_prd", json!({ "id": "default" }))
-        .await;
-    client
-        .call_ok("review_prd", json!({ "id": "feature-x" }))
-        .await;
-    client
-        .call_ok(
-            "review_prd",
-            json!({ "all_reviewed": true, "confirm": true, "actor": "human:lead" }),
-        )
-        .await;
-    client
-        .call_ok("plan_tasks", json!({ "prd": "default" }))
-        .await;
-    client
-        .call_ok("plan_tasks", json!({ "prd": "feature-x" }))
-        .await;
-    client
-        .call_ok("review_tasks", json!({ "ready": true }))
-        .await;
-
+    prepare_tasks(&state_dir, false);
     // Claim `default:T001` from `linked_wt` with auto-detected Claude Code + session metadata.
     let claim_auto = client
         .call_ok(
-            "claim_task",
+            "claim",
             json!({
                 "task_id": "T001",
                 "prd": "default"
@@ -1268,7 +1344,7 @@ async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfa
     assert_eq!(claim_obj["worktree_kind"], "linked_harness");
     let auto_claim_id = claim_obj["claim_id"].as_str().expect("claim_id").to_owned();
 
-    // Verify metadata persisted in Store and exposed via `get_task` and `check_conflicts`.
+    // Verify metadata persisted in Store and exposed via `get_task`.
     let task_view = client
         .call_ok("get_task", json!({ "task_id": "T001", "prd": "default" }))
         .await;
@@ -1277,23 +1353,10 @@ async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfa
     assert_eq!(task_view["active_claim"]["session_tag"], "loop-primary");
     assert_eq!(task_view["active_claim"]["worktree_kind"], "linked_harness");
 
-    let conflict_check = client
-        .call_ok("check_conflicts", json!({ "task_id": "feature-x:T001" }))
-        .await;
-    assert_eq!(conflict_check["task_conflicts"]["has_conflicts"], true);
-    assert_eq!(
-        conflict_check["task_conflicts"]["conflicts"][0]["harness_name"],
-        "claude-code"
-    );
-    assert_eq!(
-        conflict_check["task_conflicts"]["conflicts"][0]["session_tag"],
-        "loop-primary"
-    );
-
     // Competing claim on `feature-x:T001` (same `src/lib.rs`) fails closed with holder metadata.
     let conflict_err = client
         .call_tool_err(
-            "claim_task",
+            "claim",
             json!({
                 "task_id": "feature-x:T001",
                 "actor": "agent-codex",
@@ -1317,7 +1380,7 @@ async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfa
     // Release T001, then claim `feature-x:T001` with explicit metadata overrides and verify persistence.
     client
         .call_ok(
-            "release_task",
+            "release",
             json!({ "claim_id": auto_claim_id, "reason": "handoff to codex" }),
         )
         .await;
@@ -1325,7 +1388,7 @@ async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfa
     // Invalid/secret-like explicit harness override fails closed without leaking the secret.
     let bad_harness_err = client
         .call_tool_err(
-            "claim_task",
+            "claim",
             json!({
                 "task_id": "feature-x:T001",
                 "actor": "agent-codex",
@@ -1342,14 +1405,14 @@ async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfa
 
     let claim_override = client
         .call_ok(
-            "claim_task",
+            "claim",
             json!({
                 "task_id": "feature-x:T001",
                 "actor": "agent-codex",
                 "harness": "agy",
                 "session_id": "agy-sess-99",
                 "session_tag": "loop-secondary",
-                "worktree_kind": "anvil-managed"
+                "worktree_kind":"anvil-managed","cwd":repo
             }),
         )
         .await;
@@ -1438,10 +1501,8 @@ async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfa
     drop(preparation);
     for (tool, args) in [
         ("get_task", json!({"task_id":"T003"})),
-        ("get_project_status", json!({"full":true})),
-        ("check_conflicts", json!({"task_id":"T003"})),
-        ("renew_claim", json!({"claim_id":claim_id})),
-        ("release_task", json!({"claim_id":claim_id})),
+        ("status", json!({"full":true})),
+        ("release", json!({"claim_id":claim_id})),
     ] {
         let response = client.call_ok(tool, args).await.to_string();
         assert!(response.contains("CLM-LOCAL"), "{tool} omitted claim");
@@ -1458,67 +1519,37 @@ async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfa
         store.get_claim(&claim_id).unwrap().git_context,
         Some(coordinates)
     );
-    let unscoped = client
-        .call_ok("claim_task", json!({"task_id":"T003"}))
-        .await;
-    assert_eq!(
-        unscoped["overlap_warning"],
-        anvil_store::UNCHECKED_OVERLAP_WARNING
-    );
-
     client.shutdown().await;
 }
 
 #[tokio::test]
 async fn scoped_mcp_work_uses_the_exact_stored_task_before_qualified_aliases() {
-    let (_tmp, _home, repo, mut env) = make_repo_and_home();
+    let (_tmp, home, repo, mut env) = make_repo_and_home();
     env.insert("ANVIL_ACTOR".to_owned(), "builder-gate".to_owned());
 
     let mut client = LiveMcpClient::spawn(
         McpServerConfig {
             project_root: Some(repo.clone()),
-            planning_override: Some(true),
             ..McpServerConfig::default()
         },
         env,
     )
     .await;
 
-    let init = client
-        .call_ok("init_project", json!({ "name": "Gate Demo" }))
-        .await;
-    let store = Store::open(init["state_dir"].as_str().unwrap()).unwrap();
+    let state_dir = init_fixture(&repo, &home);
+    let store = Store::open(&state_dir).unwrap();
     let prd_file = repo.join("prd.md");
     fs::write(&prd_file, SAMPLE_PRD_SIMPLE).expect("write simple prd");
 
     client.call_ok("parse_prd", json!({})).await;
-    client.call_ok("review_prd", json!({})).await;
-    client
-        .call_ok(
-            "review_prd",
-            json!({ "approve": true, "actor": "human:lead" }),
-        )
-        .await;
-    for qualify in [false, true] {
-        client
-            .call_ok("plan_tasks", json!({ "qualify": qualify }))
-            .await;
-    }
-    client.call_ok("review_tasks", json!({"ready": true})).await;
+    prepare_tasks(&state_dir, true);
     let scoped = json!({"task_id": "T001", "prd": "PRD-default"});
-    let claimed = client.call_ok("claim_task", scoped.clone()).await;
+    let claimed = client.call_ok("claim", scoped.clone()).await;
     assert_eq!(claimed["claim"]["task_id"], "T001");
     let claim = &claimed["claim"]["claim_id"];
     let task = client.call_ok("get_task", scoped).await;
     assert_eq!(task["active_claim"]["claim_id"], *claim);
-    client
-        .call_ok(
-            "submit_progress",
-            json!({"task_id":"T001","prd":"PRD-default","claim":claim,
-        "phase":"build","summary":"checked identity","files":["src/main.rs"]}),
-        )
-        .await;
-    let submitted = client.call_ok("submit_completion_evidence",
+    let submitted = client.call_ok("submit",
         json!({"task_id":"T001","prd":"PRD-default","claim":claim,"commands":["echo verified-t001"]})).await;
     assert_eq!(submitted["status"], "needs_review");
     let sibling = anvil_core::TaskId::new("default:T001").unwrap();
@@ -1530,57 +1561,52 @@ async fn scoped_mcp_work_uses_the_exact_stored_task_before_qualified_aliases() {
 }
 
 #[tokio::test]
-async fn submit_completion_evidence_returns_structured_advisory_gate_verdicts_and_enforces_guards()
-{
-    let (_tmp, _home, repo, mut env) = make_repo_and_home();
+async fn submit_returns_structured_advisory_gate_verdicts_and_enforces_guards() {
+    let (_tmp, home, repo, mut env) = make_repo_and_home();
     env.insert("ANVIL_ACTOR".to_owned(), "builder-gate".to_owned());
 
     let mut client = LiveMcpClient::spawn(
         McpServerConfig {
             project_root: Some(repo.clone()),
-            planning_override: Some(true),
             ..McpServerConfig::default()
         },
         env,
     )
     .await;
 
-    let init = client
-        .call_ok("init_project", json!({ "name": "Gate Demo" }))
-        .await;
-    let state_dir = PathBuf::from(init["state_dir"].as_str().expect("state_dir"));
+    let state_dir = init_fixture(&repo, &home);
     let prd_file = repo.join("prd.md");
     fs::write(&prd_file, SAMPLE_PRD_SIMPLE).expect("write simple prd");
 
     client.call_ok("parse_prd", json!({})).await;
-    client.call_ok("review_prd", json!({})).await;
-    client
-        .call_ok(
-            "review_prd",
-            json!({ "approve": true, "actor": "human:lead" }),
-        )
-        .await;
-    client.call_ok("plan_tasks", json!({})).await;
-    client
-        .call_ok("review_tasks", json!({ "ready": true }))
-        .await;
+    prepare_tasks(&state_dir, false);
 
-    let claimed = client
-        .call_ok("claim_task", json!({ "task_id": "T001" }))
-        .await;
+    let claimed = client.call_ok("claim", json!({ "task_id": "T001" })).await;
     let claim_id = claimed["claim"]["claim_id"]
         .as_str()
         .expect("claim_id")
         .to_owned();
 
-    // Guard 1: Pre-execution custody & status guard (task is `claimed`, NOT `in_progress`,
-    // and non-holder actor MUST NOT execute shell commands).
+    // A non-holder must be rejected before executing any checks.
     let probe_path = repo.join("should-not-exist.txt");
     let side_effect_cmd = format!("echo hacked > {}", probe_path.display());
 
+    for timeout in [0, u64::MAX] {
+        let err = client
+            .call_tool_err(
+                "submit",
+                json!({
+                    "task_id": "T001", "commands": [side_effect_cmd], "timeout_secs": timeout,
+                }),
+            )
+            .await;
+        assert_eq!(err["code"], "invalid_input");
+        assert!(!probe_path.exists());
+    }
+
     let wrong_actor_err = client
         .call_tool_err(
-            "submit_completion_evidence",
+            "submit",
             json!({
                 "task_id": "T001",
                 "actor": "impostor-agent",
@@ -1588,44 +1614,16 @@ async fn submit_completion_evidence_returns_structured_advisory_gate_verdicts_an
             }),
         )
         .await;
-    assert_eq!(wrong_actor_err["code"], "invalid_transition");
+    assert_eq!(wrong_actor_err["code"], "claim_not_holder");
     assert!(
         !probe_path.exists(),
         "impostor actor must never trigger command execution"
     );
 
-    let wrong_status_err = client
-        .call_tool_err(
-            "submit_completion_evidence",
-            json!({
-                "task_id": "T001",
-                "commands": [format!("echo hacked > {}", probe_path.display())]
-            }),
-        )
-        .await;
-    assert_eq!(wrong_status_err["code"], "invalid_transition");
-    assert!(
-        !probe_path.exists(),
-        "completion submit before in_progress must never execute commands"
-    );
-
-    // Move T001 to `in_progress`.
-    client
-        .call_ok(
-            "submit_progress",
-            json!({
-                "task_id": "T001",
-                "phase": "code",
-                "summary": "Started work",
-                "files": ["src/main.rs"]
-            }),
-        )
-        .await;
-
     // Guard 2: Collect-only anti-gaming rejects before running anything.
     let gaming_err = client
         .call_tool_err(
-            "submit_completion_evidence",
+            "submit",
             json!({
                 "task_id": "T001",
                 "commands": ["pytest --collect-only"]
@@ -1643,7 +1641,7 @@ async fn submit_completion_evidence_returns_structured_advisory_gate_verdicts_an
     // and returns structured advisory evidence_gate diagnostics.
     let diag_err = client
         .call_tool_err(
-            "submit_completion_evidence",
+            "submit",
             json!({
                 "task_id": "T001",
                 "commands": ["echo verified-t001"],
@@ -1663,14 +1661,14 @@ async fn submit_completion_evidence_returns_structured_advisory_gate_verdicts_an
     let t1_after_diag = client
         .call_ok("get_task", json!({ "task_id": "T001" }))
         .await;
-    assert_eq!(t1_after_diag["task"]["status"], "in_progress");
+    assert_eq!(t1_after_diag["task"]["status"], "claimed");
     assert_eq!(t1_after_diag["evidence_attempt_count"], 1);
 
     // Case B: Missing/failing required command fails completion gate with structured advisory diagnostics
     // and still persists the failing command attempt losslessly.
     let fail_cmd_err = client
         .call_tool_err(
-            "submit_completion_evidence",
+            "submit",
             json!({
                 "task_id": "T001",
                 "commands": ["false"]
@@ -1687,7 +1685,7 @@ async fn submit_completion_evidence_returns_structured_advisory_gate_verdicts_an
     assert!(
         !fail_cmd_err["details"]["evidence_gate"]["blocking_reasons"]
             .as_array()
-            .expect("blocking_reasons")
+            .unwrap()
             .is_empty()
     );
     let store = Store::open(&state_dir).expect("open store");
@@ -1708,7 +1706,7 @@ async fn submit_completion_evidence_returns_structured_advisory_gate_verdicts_an
     // submits to `needs_review` and returns structured failing assertion diagnostics in response envelope!
     let submit_missing_artifact = client
         .call_ok(
-            "submit_completion_evidence",
+            "submit",
             json!({
                 "task_id": "T001",
                 "commands": ["echo verified-t001"],
@@ -1734,28 +1732,14 @@ async fn submit_completion_evidence_returns_structured_advisory_gate_verdicts_an
             .is_empty()
     );
 
-    // Case D: Create passing artifact and submit T002 -> structured evidence_gate shows passing
-    // assertion & completeness diagnostics matching `read_evidence_preflight`!
+    // Passing artifact assertions are reported on the submission.
     fs::create_dir_all(repo.join("artifacts")).expect("create artifacts dir");
     fs::write(repo.join("artifacts/result.json"), r#"{"status":"ok"}"#).expect("write result.json");
 
-    client
-        .call_ok("claim_task", json!({ "task_id": "T002" }))
-        .await;
-    client
-        .call_ok(
-            "submit_progress",
-            json!({
-                "task_id": "T002",
-                "phase": "code",
-                "summary": "Implemented T002",
-                "files": ["src/other.rs"]
-            }),
-        )
-        .await;
+    client.call_ok("claim", json!({ "task_id": "T002" })).await;
     let submit_ok = client
         .call_ok(
-            "submit_completion_evidence",
+            "submit",
             json!({
                 "task_id": "T002",
                 "commands": ["echo verified-t002"],
@@ -1775,19 +1759,7 @@ async fn submit_completion_evidence_returns_structured_advisory_gate_verdicts_an
         true
     );
 
-    let preflight = client
-        .call_ok("read_evidence_preflight", json!({ "task_id": "T002" }))
-        .await;
-    assert_eq!(
-        preflight["gate_preview"]["passed"],
-        submit_ok["evidence_gate"]["passed"]
-    );
-    assert_eq!(
-        preflight["gate_preview"]["claim_verdict"]["assertion_results"],
-        submit_ok["evidence_gate"]["claim_verdict"]["assertion_results"]
-    );
-
-    // Case E: Task without independent-verification requirement -> `submit_completion_evidence`
+    // Case E: Task without independent-verification requirement -> `submit`
     // directly returns `evidence_gate.passed == true` with zero blocking reasons!
     {
         let store = Store::open(&state_dir).expect("open store");
@@ -1829,23 +1801,10 @@ async fn submit_completion_evidence_returns_structured_advisory_gate_verdicts_an
             .transition_task(&t3, anvil_core::TaskStatus::Ready, None, actor, now)
             .expect("ready T003");
     }
-    client
-        .call_ok("claim_task", json!({ "task_id": "T003" }))
-        .await;
-    client
-        .call_ok(
-            "submit_progress",
-            json!({
-                "task_id": "T003",
-                "phase": "code",
-                "summary": "Implemented T003",
-                "files": ["src/t003.rs"]
-            }),
-        )
-        .await;
+    client.call_ok("claim", json!({ "task_id": "T003" })).await;
     let submit_passed = client
         .call_ok(
-            "submit_completion_evidence",
+            "submit",
             json!({
                 "task_id": "T003",
                 "commands": ["echo verified-t003"],
@@ -1870,32 +1829,28 @@ async fn submit_completion_evidence_returns_structured_advisory_gate_verdicts_an
 }
 
 #[tokio::test]
-async fn security_fail_closed_invariants_multi_prd_delegation_cycles_redaction_and_symlinks() {
-    let (tmp, _home, repo, mut env) = make_repo_and_home();
+async fn security_fail_closed_invariants_multi_prd_delegation_redaction_and_symlinks() {
+    let (tmp, home, repo, mut env) = make_repo_and_home();
     env.insert("ANVIL_ACTOR".to_owned(), "builder-sec".to_owned());
 
     let mut client = LiveMcpClient::spawn(
         McpServerConfig {
             project_root: Some(repo.clone()),
-            planning_override: Some(true),
             ..McpServerConfig::default()
         },
         env,
     )
     .await;
 
-    // Initialize with delegated multi-review enabled (`min_independent_reviews: 3`).
-    let init = client
-        .call_ok(
-            "init_project",
-            json!({
-                "name": "Security Demo",
-                "enable_delegated_approval": true,
-                "min_independent_reviews": 3
-            }),
-        )
-        .await;
-    let state_dir = PathBuf::from(init["state_dir"].as_str().expect("state_dir"));
+    let state_dir = init_workspace(
+        &repo,
+        &home.join(".anvil-rs"),
+        StateLayout::Home,
+        EvidenceGatePolicy {
+            delegated_approval: DelegatedApprovalPolicy::enabled_with_min_reviews(3).unwrap(),
+            ..Default::default()
+        },
+    );
 
     let prd_default = repo.join("prd-default.md");
     let prd_fx = repo.join("prd-fx.md");
@@ -1914,37 +1869,7 @@ async fn security_fail_closed_invariants_multi_prd_delegation_cycles_redaction_a
             json!({ "id": "feature-x", "file": prd_fx.display().to_string() }),
         )
         .await;
-    client
-        .call_ok("review_prd", json!({ "id": "default" }))
-        .await;
-    client
-        .call_ok("review_prd", json!({ "id": "feature-x" }))
-        .await;
-
-    // 1. Bulk PRD approval fails closed without explicit `confirm: true`.
-    let confirm_err = client
-        .call_tool_err("review_prd", json!({ "all_reviewed": true }))
-        .await;
-    assert_eq!(confirm_err["code"], "confirmation_required");
-
-    let bulk_ok = client
-        .call_ok(
-            "review_prd",
-            json!({ "all_reviewed": true, "confirm": true, "actor": "human:lead" }),
-        )
-        .await;
-    assert_eq!(bulk_ok["approved_count"], 2);
-
-    client
-        .call_ok("plan_tasks", json!({ "prd": "default" }))
-        .await;
-    client
-        .call_ok("plan_tasks", json!({ "prd": "feature-x" }))
-        .await;
-    client
-        .call_ok("review_tasks", json!({ "ready": true }))
-        .await;
-
+    prepare_tasks(&state_dir, false);
     // 2. Multi-PRD ambiguity & prefix-vs-prd conflict fail closed.
     let ambig = client
         .call_tool_err("get_task", json!({ "task_id": "T001" }))
@@ -1960,55 +1885,10 @@ async fn security_fail_closed_invariants_multi_prd_delegation_cycles_redaction_a
         .await;
     assert_eq!(conflict_prd["code"], "invalid_input");
 
-    // 3. `edit_dependencies` detects and rejects cycles (`T002` depends on `T001`, adding `T001 -> T002`).
-    let cycle_err = client
-        .call_tool_err(
-            "edit_dependencies",
-            json!({ "task_id": "T001", "prd": "default", "add": ["T002"] }),
-        )
-        .await;
-    assert_eq!(cycle_err["code"], "dependency_error");
-
-    // 4. `update_task_status` blocks direct `accepted`/`done`, empty close reason, and self-duplicate.
-    let direct_done = client
-        .call_tool_err(
-            "update_task_status",
-            json!({ "task_id": "feature-x:T001", "status": "done" }),
-        )
-        .await;
-    assert_eq!(direct_done["code"], "invalid_input");
-
-    let self_dup = client
-        .call_tool_err(
-            "update_task_status",
-            json!({
-                "task_id": "feature-x:T001",
-                "status": "closed",
-                "resolution": "duplicate",
-                "duplicate_of": "feature-x:T001",
-                "reason": "self duplicate test"
-            }),
-        )
-        .await;
-    assert_eq!(self_dup["code"], "invalid_input");
-
-    let closed = client
-        .call_ok(
-            "update_task_status",
-            json!({
-                "task_id": "feature-x:T001",
-                "status": "closed",
-                "resolution": "cancelled",
-                "reason": "no longer needed"
-            }),
-        )
-        .await;
-    assert_eq!(closed["status"], "closed");
-
-    // 5. `apply_review_decision` rejects missing `decision` when `supersede: false`,
+    // 5. `apply` rejects missing `decision` when `supersede: false`,
     //    and supports delegated 3-angle independent reviewer receipts (`N >= 3`).
     let missing_decision = client
-        .call_tool_err("apply_review_decision", json!({ "task_id": "T002" }))
+        .call_tool_err("apply", json!({ "task_id": "T002" }))
         .await;
     assert_eq!(missing_decision["code"], "invalid_input");
 
@@ -2017,27 +1897,15 @@ async fn security_fail_closed_invariants_multi_prd_delegation_cycles_redaction_a
     fs::write(repo.join("artifacts/t001.json"), r#"{"status":"ready"}"#).expect("t001 artifact");
 
     let claimed = client
-        .call_ok("claim_task", json!({ "task_id": "T001", "prd": "default" }))
+        .call_ok("claim", json!({ "task_id": "T001", "prd": "default" }))
         .await;
     let claim_id = claimed["claim"]["claim_id"]
         .as_str()
         .expect("claim_id")
         .to_owned();
-    client
-        .call_ok(
-            "submit_progress",
-            json!({
-                "task_id": "T001",
-                "prd": "default",
-                "phase": "impl",
-                "summary": "done",
-                "files": ["src/lib.rs"]
-            }),
-        )
-        .await;
     let submitted = client
         .call_ok(
-            "submit_completion_evidence",
+            "submit",
             json!({
                 "task_id": "T001",
                 "prd": "default",
@@ -2102,7 +1970,7 @@ async fn security_fail_closed_invariants_multi_prd_delegation_cycles_redaction_a
 
     let delegated_ok = client
         .call_ok(
-            "apply_review_decision",
+            "apply",
             json!({
                 "task_id": "T001",
                 "prd": "default",
@@ -2118,10 +1986,28 @@ async fn security_fail_closed_invariants_multi_prd_delegation_cycles_redaction_a
         .await;
     assert_eq!(delegated_ok["task_status"], "done");
 
+    let log = state_dir.join("events.jsonl");
+    let before = fs::read(&log).unwrap();
+    let missing = client
+        .call_tool_err(
+            "apply",
+            json!({"task_ids":["T002","T999"],"supersede":true}),
+        )
+        .await;
+    assert_eq!(missing["code"], "batch_partial_failure");
+    assert_eq!(missing["details"]["closed"], json!([]));
+    let blank = client
+        .call_tool_err(
+            "apply",
+            json!({"task_id":"T002","supersede":true,"rationale":"  "}),
+        )
+        .await;
+    assert_eq!(blank["code"], "invalid_input");
+    assert_eq!(fs::read(&log).unwrap(), before);
     // Batch supersede closes T002 cleanly.
     let superseded = client
         .call_ok(
-            "apply_review_decision",
+            "apply",
             json!({
                 "task_ids": ["T002"],
                 "supersede": true,
@@ -2135,7 +2021,7 @@ async fn security_fail_closed_invariants_multi_prd_delegation_cycles_redaction_a
     let secret_token = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
     let secret_err = client
         .call_tool_err(
-            "get_project_status",
+            "status",
             json!({ "cwd": format!("/nonexistent/{secret_token}/repo") }),
         )
         .await;
@@ -2155,7 +2041,7 @@ async fn security_fail_closed_invariants_multi_prd_delegation_cycles_redaction_a
     {
         use std::os::unix::fs::symlink;
 
-        // Symlinked packet target refused by `generate_work_packet(write_to_packets_dir: true)`.
+        // Symlinked packet target refused by `get_packet(write_to_packets_dir: true)`.
         let packets_dir = state_dir.join("packets");
         fs::create_dir_all(&packets_dir).expect("create packets dir");
         let victim = tmp.path().join("victim.txt");
@@ -2164,7 +2050,7 @@ async fn security_fail_closed_invariants_multi_prd_delegation_cycles_redaction_a
 
         let pkt_err = client
             .call_tool_err(
-                "generate_work_packet",
+                "get_packet",
                 json!({
                     "task_id": "T001",
                     "prd": "default",
@@ -2194,8 +2080,8 @@ async fn security_fail_closed_invariants_multi_prd_delegation_cycles_redaction_a
         fs::write(&fake_cfg_target, "default_lease_secs: 600\n").expect("write external cfg");
         symlink(&fake_cfg_target, state_dir.join("config.yaml")).expect("symlink config.yaml");
 
-        let cfg_err = client.call_tool_err("get_project_status", json!({})).await;
-        assert_eq!(cfg_err["code"], "invalid_input");
+        let cfg_err = client.call_tool_err("status", json!({})).await;
+        assert_eq!(cfg_err["code"], "config_error");
     }
 
     client.shutdown().await;
@@ -2301,34 +2187,23 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
     // -----------------------------------------------------------------------
     // 2. `discover_project_anchor`: `.git` boundary + non-git HOME-workspace subdir
     // -----------------------------------------------------------------------
-    let mut client = LiveMcpClient::spawn(
-        McpServerConfig {
-            planning_override: Some(true),
-            ..McpServerConfig::default()
-        },
-        env.clone(),
-    )
-    .await;
+    let mut client = LiveMcpClient::spawn(McpServerConfig::default(), env).await;
 
-    // Case 2a: Parent dir has local `.anvil/`, child dir is a separate uninitialized `.git` repo.
-    // Querying inside the child git repo MUST NOT escape `.git` into the parent `.anvil/`.
+    // Case 2a: Parent dir has local `.anvil-rs/`, child dir is a separate uninitialized `.git` repo.
+    // Querying inside the child git repo MUST NOT escape `.git` into the parent `.anvil-rs/`.
     let parent_with_local = tmp.path().join("parent-local");
     fs::create_dir_all(&parent_with_local).expect("create parent");
-    client
-        .call_ok(
-            "init_project",
-            json!({
-                "name": "Parent Local",
-                "layout": "local",
-                "cwd": parent_with_local.display().to_string()
-            }),
-        )
-        .await;
+    init_workspace(
+        &parent_with_local,
+        &home,
+        StateLayout::Local,
+        EvidenceGatePolicy::default(),
+    );
     let child_git_repo = parent_with_local.join("child-git-repo");
     fs::create_dir_all(child_git_repo.join(".git")).expect("create child .git");
     let child_status_err = client
         .call_tool_err(
-            "get_project_status",
+            "status",
             json!({ "cwd": child_git_repo.display().to_string() }),
         )
         .await;
@@ -2338,41 +2213,17 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
     let nongit_proj = tmp.path().join("nongit-home-proj");
     let nongit_subdir = nongit_proj.join("packages/deep/sub");
     fs::create_dir_all(&nongit_subdir).expect("create non-git subdirs");
-    let nongit_init = client
-        .call_ok(
-            "init_project",
-            json!({
-                "name": "NonGit Home Proj",
-                "cwd": nongit_proj.display().to_string()
-            }),
-        )
-        .await;
-    assert_eq!(nongit_init["layout"], "home");
+    let nongit_state = init_fixture(&nongit_proj, &home);
     let subdir_status = client
         .call_ok(
-            "get_project_status",
+            "status",
             json!({ "cwd": nongit_subdir.display().to_string() }),
         )
         .await;
-    assert_eq!(subdir_status["project_id"], nongit_init["project_id"]);
-    assert_eq!(subdir_status["state_dir"], nongit_init["state_dir"]);
-
-    // -----------------------------------------------------------------------
-    // 3. Multi-PRD scoping in `get_project_status`, `get_project_summary`,
-    //    and cross-PRD `Done` dependencies in `get_dependency_graph`
-    // -----------------------------------------------------------------------
+    assert_eq!(subdir_status["state_dir"], json!(nongit_state));
     let scoped_repo = tmp.path().join("scoped-repo");
-    fs::create_dir_all(scoped_repo.join(".git")).expect("create scoped repo");
-    let scoped_init = client
-        .call_ok(
-            "init_project",
-            json!({
-                "name": "Scoped MultiPRD",
-                "cwd": scoped_repo.display().to_string()
-            }),
-        )
-        .await;
-    let scoped_state_dir = PathBuf::from(scoped_init["state_dir"].as_str().expect("state_dir"));
+    fs::create_dir(&scoped_repo).unwrap();
+    let scoped_state_dir = init_fixture(&scoped_repo, &home);
     let prd_def_path = scoped_repo.join("prd-default.md");
     let prd_fx_path = scoped_repo.join("prd-fx.md");
     fs::write(&prd_def_path, SAMPLE_PRD_V1).expect("write def prd");
@@ -2398,81 +2249,11 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
             }),
         )
         .await;
-    client
-        .call_ok(
-            "review_prd",
-            json!({ "cwd": scoped_repo.display().to_string(), "id": "default" }),
-        )
-        .await;
-    client
-        .call_ok(
-            "review_prd",
-            json!({ "cwd": scoped_repo.display().to_string(), "id": "feature-x" }),
-        )
-        .await;
-    client
-        .call_ok(
-            "review_prd",
-            json!({
-                "cwd": scoped_repo.display().to_string(),
-                "all_reviewed": true,
-                "confirm": true,
-                "actor": "human:lead"
-            }),
-        )
-        .await;
-    client
-        .call_ok(
-            "plan_tasks",
-            json!({ "cwd": scoped_repo.display().to_string(), "prd": "default" }),
-        )
-        .await;
-    client
-        .call_ok(
-            "plan_tasks",
-            json!({ "cwd": scoped_repo.display().to_string(), "prd": "feature-x" }),
-        )
-        .await;
-
-    // Create a cross-PRD task `feature-x:T002` depending on `T001` (from `PRD-default`).
-    {
-        let store = Store::open(&scoped_state_dir).expect("open scoped store");
-        let actor = ActorId::new("builder-reg").expect("actor");
-        let now = Timestamp::now();
-        store
-            .create_task(
-                anvil_store::CreateTaskInput {
-                    task_id: TaskId::new("feature-x:T002").expect("fx:T002"),
-                    prd_id: anvil_core::PrdId::new("PRD-feature-x").expect("PRD-feature-x"),
-                    title: "Cross-PRD dependent".to_owned(),
-                    acceptance_criteria: vec!["depends on default T001".to_owned()],
-                    conflict_files: vec!["src/fx_t002.rs".to_owned()],
-                    conflict_groups: Vec::new(),
-                    depends_on: vec![TaskId::new("T001").expect("T001")],
-                    verification_contract: anvil_core::VerificationContract {
-                        required_commands: vec!["echo ok-fx-t002".to_owned()],
-                        require_independent_verification: false,
-                        require_diff_proof: false,
-                        ..anvil_core::VerificationContract::default()
-                    },
-                },
-                actor,
-                now,
-            )
-            .expect("create cross-PRD task");
-    }
-
-    client
-        .call_ok(
-            "review_tasks",
-            json!({ "cwd": scoped_repo.display().to_string(), "ready": true }),
-        )
-        .await;
-
+    prepare_tasks(&scoped_state_dir, false);
     // Claim `default:T001` AND `feature-x:T001` (disjoint files).
     let def_claim = client
         .call_ok(
-            "claim_task",
+            "claim",
             json!({
                 "cwd": scoped_repo.display().to_string(),
                 "task_id": "T001",
@@ -2486,7 +2267,7 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
         .to_owned();
     client
         .call_ok(
-            "claim_task",
+            "claim",
             json!({
                 "cwd": scoped_repo.display().to_string(),
                 "task_id": "feature-x:T001"
@@ -2494,69 +2275,38 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
         )
         .await;
 
-    // `get_project_status(prd: "feature-x")` MUST scope PRDs, tasks, and active_claims to `PRD-feature-x`.
+    // `status(prd: "feature-x")` MUST scope PRDs, tasks, and active_claims to `PRD-feature-x`.
     let fx_status = client
         .call_ok(
-            "get_project_status",
+            "status",
             json!({
                 "cwd": scoped_repo.display().to_string(),
                 "prd": "feature-x"
             }),
         )
         .await;
-    assert_eq!(fx_status["task_total"], 2);
+    assert_eq!(fx_status["task_total"], 1);
     assert_eq!(fx_status["active_claims_count"], 1);
     assert_eq!(fx_status["active_claims"][0]["task_id"], "feature-x:T001");
     assert_eq!(fx_status["prds"].as_array().expect("prds").len(), 1);
     assert_eq!(fx_status["prds"][0]["prd_id"], "PRD-feature-x");
 
-    // `get_project_summary(prd: "feature-x")` MUST scope `total_tasks` & `task_counts` to `PRD-feature-x`.
-    let fx_summary = client
-        .call_ok(
-            "get_project_summary",
-            json!({
-                "cwd": scoped_repo.display().to_string(),
-                "prd": "feature-x"
-            }),
-        )
-        .await;
-    assert_eq!(fx_summary["prd_count"], 1);
-    assert_eq!(fx_summary["total_tasks"], 2);
-    assert_eq!(fx_summary["task_counts"]["claimed"], 1);
-    assert_eq!(fx_summary["task_counts"]["ready"], 1);
-
-    // Complete `T001` (`PRD-default`), then verify `get_dependency_graph(prd: "feature-x")`
-    // sees `T001` as `Done` and marks `feature-x:T002`'s cross-PRD dependency satisfied!
     fs::create_dir_all(scoped_repo.join("artifacts")).expect("artifacts dir");
     fs::write(
         scoped_repo.join("artifacts/t001.json"),
         r#"{"status":"ready"}"#,
     )
     .expect("write t001 artifact");
-    client
-        .call_ok(
-            "submit_progress",
-            json!({
-                "cwd": scoped_repo.display().to_string(),
-                "task_id": "T001",
-                "prd": "default",
-                "phase": "impl",
-                "summary": "done",
-                "files": ["src/lib.rs"]
-            }),
-        )
-        .await;
-
     // -----------------------------------------------------------------------
     // 4. Pre-execution `timeout_secs` and `files_changed` guards on
-    //    `submit_completion_evidence` (must reject BEFORE running commands!)
+    //    `submit` (must reject BEFORE running commands!)
     // -----------------------------------------------------------------------
     let probe = scoped_repo.join("preexec-probe.txt");
     let probe_cmd = format!("echo executed > {}", probe.display());
 
     let zero_timeout_err = client
         .call_tool_err(
-            "submit_completion_evidence",
+            "submit",
             json!({
                 "cwd": scoped_repo.display().to_string(),
                 "task_id": "T001",
@@ -2571,7 +2321,7 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
 
     let over_timeout_err = client
         .call_tool_err(
-            "submit_completion_evidence",
+            "submit",
             json!({
                 "cwd": scoped_repo.display().to_string(),
                 "task_id": "T001",
@@ -2589,7 +2339,7 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
 
     let bad_path_err = client
         .call_tool_err(
-            "submit_completion_evidence",
+            "submit",
             json!({
                 "cwd": scoped_repo.display().to_string(),
                 "task_id": "T001",
@@ -2605,10 +2355,9 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
         "invalid files_changed path must fail closed before running commands"
     );
 
-    // Finish `T001` cleanly and verify cross-PRD dependency satisfaction in `get_dependency_graph(prd: "feature-x")`.
     client
         .call_ok(
-            "submit_completion_evidence",
+            "submit",
             json!({
                 "cwd": scoped_repo.display().to_string(),
                 "task_id": "T001",
@@ -2635,7 +2384,7 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
     write_trust_list_for_signer(&rev_trust, &rev_signer);
     client
         .call_ok(
-            "apply_review_decision",
+            "apply",
             json!({
                 "cwd": scoped_repo.display().to_string(),
                 "task_id": "T001",
@@ -2649,31 +2398,12 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
         )
         .await;
 
-    let fx_graph = client
-        .call_ok(
-            "get_dependency_graph",
-            json!({
-                "cwd": scoped_repo.display().to_string(),
-                "prd": "feature-x"
-            }),
-        )
-        .await;
-    let fx_t2_node = fx_graph["nodes"]
-        .as_array()
-        .expect("nodes")
-        .iter()
-        .find(|n| n["task_id"] == "feature-x:T002")
-        .expect("feature-x:T002 node");
-    assert_eq!(fx_t2_node["dependencies_satisfied"], true);
-    assert_eq!(fx_t2_node["unsatisfied_dependencies"], json!([]));
-
-    let _ = home;
     client.shutdown().await;
 }
 
 #[tokio::test]
-async fn security_regressions_managed_prd_fail_closed_harness_override_and_symlink_prds_dir() {
-    let (tmp, _home, repo, mut env) = make_repo_and_home();
+async fn security_regressions_managed_prd_fail_closed_harness_override() {
+    let (tmp, home, repo, mut env) = make_repo_and_home();
     env.insert("ANVIL_ACTOR".to_owned(), "builder-sec2".to_owned());
     // Ambient Claude Code session is present in env, but explicit invalid `harness_override`
     // MUST fail closed to `None` rather than falling through to `"claude-code"`.
@@ -2685,7 +2415,6 @@ async fn security_regressions_managed_prd_fail_closed_harness_override_and_symli
     let mut client = LiveMcpClient::spawn(
         McpServerConfig {
             project_root: Some(repo.clone()),
-            planning_override: Some(true),
             harness_override: Some("bad harness name".to_owned()),
             ..McpServerConfig::default()
         },
@@ -2693,10 +2422,7 @@ async fn security_regressions_managed_prd_fail_closed_harness_override_and_symli
     )
     .await;
 
-    let init = client
-        .call_ok("init_project", json!({ "name": "Sec2 Demo" }))
-        .await;
-    let state_dir = PathBuf::from(init["state_dir"].as_str().expect("state_dir"));
+    let state_dir = init_fixture(&repo, &home);
     let prd_file = repo.join("prd.md");
     fs::write(&prd_file, SAMPLE_PRD_SIMPLE).expect("write prd");
 
@@ -2706,22 +2432,10 @@ async fn security_regressions_managed_prd_fail_closed_harness_override_and_symli
             .as_str()
             .expect("managed_prd_path"),
     );
-    client.call_ok("review_prd", json!({})).await;
-    client
-        .call_ok(
-            "review_prd",
-            json!({ "approve": true, "actor": "human:lead" }),
-        )
-        .await;
-    client.call_ok("plan_tasks", json!({})).await;
-    client
-        .call_ok("review_tasks", json!({ "ready": true }))
-        .await;
+    prepare_tasks(&state_dir, false);
 
     // 1. Invalid `harness_override` MUST fail closed to `null` (never ambient `"claude-code"`).
-    let claimed = client
-        .call_ok("claim_task", json!({ "task_id": "T001" }))
-        .await;
+    let claimed = client.call_ok("claim", json!({ "task_id": "T001" })).await;
     assert!(
         claimed["claim"]["harness_name"].is_null(),
         "invalid explicit harness_override must fail closed to None, got: {}",
@@ -2736,18 +2450,7 @@ async fn security_regressions_managed_prd_fail_closed_harness_override_and_symli
     // is INTENTIONALLY MISSING (so artifact assertion fails if managed PRD is honored).
     client
         .call_ok(
-            "submit_progress",
-            json!({
-                "task_id": "T001",
-                "phase": "impl",
-                "summary": "code done",
-                "files": ["src/main.rs"]
-            }),
-        )
-        .await;
-    client
-        .call_ok(
-            "submit_completion_evidence",
+            "submit",
             json!({
                 "task_id": "T001",
                 "commands": ["echo verified-t001"],
@@ -2756,21 +2459,7 @@ async fn security_regressions_managed_prd_fail_closed_harness_override_and_symli
         )
         .await;
 
-    // Also move T002 to `in_progress` to test `submit_completion_evidence` fail-closed on tampered PRD.
-    client
-        .call_ok("claim_task", json!({ "task_id": "T002" }))
-        .await;
-    client
-        .call_ok(
-            "submit_progress",
-            json!({
-                "task_id": "T002",
-                "phase": "impl",
-                "summary": "t2 code done",
-                "files": ["src/other.rs"]
-            }),
-        )
-        .await;
+    client.call_ok("claim", json!({ "task_id": "T002" })).await;
 
     let ver_keys = tmp.path().join("sec2-ver-keys");
     let ver_trust = tmp.path().join("sec2-ver-trust.txt");
@@ -2789,10 +2478,10 @@ async fn security_regressions_managed_prd_fail_closed_harness_override_and_symli
     let rev_trust = tmp.path().join("sec2-rev-trust.txt");
     write_trust_list_for_signer(&rev_trust, &rev_signer);
 
-    // Baseline: `apply_review_decision` rejects approval because `artifacts/result.json` is missing.
+    // Baseline: `apply` rejects approval because `artifacts/result.json` is missing.
     let baseline_reject = client
         .call_tool_err(
-            "apply_review_decision",
+            "apply",
             json!({
                 "task_id": "T001",
                 "reviewer": "human:lead",
@@ -2805,20 +2494,56 @@ async fn security_regressions_managed_prd_fail_closed_harness_override_and_symli
         .await;
     assert_eq!(baseline_reject["code"], "evidence_gate_failed");
 
-    // 2a. Corrupt the managed PRD: preflight, submit, and apply MUST ALL fail closed (never drop assertions!).
+    let decision = |verdict: &str| {
+        json!({
+            "task_id": "T001", "reviewer": "human:lead", "decision": verdict,
+            "rationale": "Independent review found missing artifacts.",
+            "keys_dir": rev_keys, "trust_list": rev_trust, "verifier_trust_list": ver_trust
+        })
+    };
+    let log = state_dir.join("events.jsonl");
+    let before = fs::read(&log).unwrap();
+    for revised in [
+        Some(SAMPLE_PRD_SIMPLE.replace("src/main.rs", "src/changed.rs")),
+        None,
+    ] {
+        match revised {
+            Some(text) => fs::write(&managed_prd, text).unwrap(),
+            None => fs::remove_file(&managed_prd).unwrap(),
+        }
+        let refusal = client.call_tool_err("apply", decision("approved")).await;
+        assert_eq!(refusal["code"], "stale_revision", "{refusal}");
+        let submit = client
+            .call_tool_err(
+                "submit",
+                json!({
+                    "task_id": "T002", "commands": ["echo ran > probe"]
+                }),
+            )
+            .await;
+        assert_eq!(submit["code"], "stale_revision", "{submit}");
+        assert!(!repo.join("probe").exists());
+        assert_eq!(before, fs::read(&log).unwrap());
+    }
+
+    // 2a. Corrupt the managed PRD: submit, and apply MUST ALL fail closed (never drop assertions!).
     fs::write(
         &managed_prd,
         "corrupted unparseable markdown without sections\n",
     )
     .expect("corrupt managed prd");
-    let corrupt_preflight = client
-        .call_tool_err("read_evidence_preflight", json!({ "task_id": "T001" }))
+    let corrupt_submit = client
+        .call_tool_err(
+            "submit",
+            json!({"task_id":"T002","commands":["echo ran > probe"]}),
+        )
         .await;
-    assert_eq!(corrupt_preflight["code"], "prd_parse_failed");
+    assert_eq!(corrupt_submit["code"], "prd_parse_failed");
+    assert!(!repo.join("probe").exists());
 
     let corrupt_apply = client
         .call_tool_err(
-            "apply_review_decision",
+            "apply",
             json!({
                 "task_id": "T001",
                 "reviewer": "human:lead",
@@ -2831,7 +2556,7 @@ async fn security_regressions_managed_prd_fail_closed_harness_override_and_symli
         .await;
     assert_eq!(corrupt_apply["code"], "prd_parse_failed");
 
-    // 2b. Replace managed PRD with a symlink (Unix): preflight, submit, and apply MUST ALL fail closed!
+    // 2b. Replace managed PRD with a symlink (Unix): submit, and apply MUST ALL fail closed!
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -2841,14 +2566,9 @@ async fn security_regressions_managed_prd_fail_closed_harness_override_and_symli
         fs::remove_file(&managed_prd).expect("remove managed prd");
         symlink(&external_prd, &managed_prd).expect("symlink managed prd");
 
-        let sym_preflight = client
-            .call_tool_err("read_evidence_preflight", json!({ "task_id": "T001" }))
-            .await;
-        assert_eq!(sym_preflight["code"], "invalid_input");
-
         let sym_submit = client
             .call_tool_err(
-                "submit_completion_evidence",
+                "submit",
                 json!({
                     "task_id": "T002",
                     "commands": ["echo verified-t002"],
@@ -2860,7 +2580,7 @@ async fn security_regressions_managed_prd_fail_closed_harness_override_and_symli
 
         let sym_apply = client
             .call_tool_err(
-                "apply_review_decision",
+                "apply",
                 json!({
                     "task_id": "T001",
                     "reviewer": "human:lead",
@@ -2879,30 +2599,26 @@ async fn security_regressions_managed_prd_fail_closed_harness_override_and_symli
             .get_task(&TaskId::new("T001").expect("T001"))
             .expect("get T001");
         assert_eq!(t1.status.to_string(), "needs_review");
-
-        // 3. `init_project` refuses a symlinked `managed_prds_dir` (`<state_dir>/prds`) before mutation.
-        let symlink_state = tmp.path().join("sym-prds-state/.anvil-rs");
-        fs::create_dir_all(&symlink_state).expect("create sym state dir");
-        let external_dir = tmp.path().join("external-prds-dir");
-        fs::create_dir_all(&external_dir).expect("create external dir");
-        symlink(&external_dir, symlink_state.join("prds")).expect("symlink prds dir");
-
-        let init_sym_err = client
-            .call_tool_err(
-                "init_project",
-                json!({
-                    "name": "Symlink Prds",
-                    "state_dir": symlink_state.display().to_string()
-                }),
-            )
-            .await;
-        assert_eq!(init_sym_err["code"], "invalid_state_root");
-        assert!(
-            !symlink_state.join("state.db").exists(),
-            "symlinked prds directory must fail closed before creating state.db"
-        );
     }
 
+    fs::remove_file(&managed_prd).unwrap();
+    // Parsing a weaker revision makes it current, but does not authorize it.
+    let (prefix, remainder) = SAMPLE_PRD_SIMPLE
+        .split_once("**Claims:** result_ok")
+        .unwrap();
+    let (_, second) = remainder.split_once("### T002:").unwrap();
+    fs::write(&prd_file, format!("{prefix}### T002:{second}")).unwrap();
+    let revised = client.call_ok("parse_prd", json!({})).await;
+    assert_eq!(revised["revision"], 2);
+    let before = fs::read(&log).unwrap();
+    let refusal = client.call_tool_err("apply", decision("approved")).await;
+    assert_eq!(refusal["code"], "prd_not_approved", "{refusal}");
+    assert_eq!(before, fs::read(&log).unwrap());
+    fs::write(&managed_prd, "broken source").unwrap();
+    let rejected = client.call_ok("apply", decision("rejected")).await;
+    assert_eq!(rejected["decision"], "rejected");
+    let repeated = client.call_tool_err("apply", decision("rejected")).await;
+    assert_eq!(repeated["code"], "not_found", "{repeated}");
     client.shutdown().await;
 }
 
@@ -2931,7 +2647,7 @@ async fn mcp_tdd_parse_prd_auto_enroll_non_temp_preserves_config_and_skips_opt_o
     let scratch = non_temp_mcp_scratch();
 
     // 1. AC1: MCP `parse_prd` in a real non-temporary repository auto-enrolls `source: "auto_prd"`
-    //    into `~/.anvil/serve-catalog.json` v2 without touching legacy `~/.anvil/web/`.
+    //    into `~/.anvil-rs/serve-catalog.json` v2 without touching legacy `~/.anvil/web/`.
     let home_ac1 = scratch.path().join("home-ac1");
     let repo_real = scratch.path().join("mcp-real-repo");
     fs::create_dir_all(&home_ac1).expect("create home_ac1");
@@ -2942,21 +2658,17 @@ async fn mcp_tdd_parse_prd_auto_enroll_non_temp_preserves_config_and_skips_opt_o
     env_ac1.insert("ANVIL_ACTOR".to_owned(), "mcp-auto-enroll".to_owned());
 
     let cfg_ac1 = McpServerConfig {
-        planning_override: Some(true),
         project_root: Some(repo_real.clone()),
         ..McpServerConfig::default()
     };
     let mut client = LiveMcpClient::spawn(cfg_ac1, env_ac1).await;
-    let init_data = client
-        .call_ok("init_project", json!({ "name": "MCP Real Project" }))
-        .await;
-    let prd_path = PathBuf::from(init_data["prd_path"].as_str().expect("prd_path"));
+    let prd_path = init_fixture(&repo_real, &home_ac1).join("prds/PRD-default.md");
     fs::write(&prd_path, SAMPLE_PRD_V1).expect("write SAMPLE_PRD_V1");
 
     let catalog_path = home_ac1.join(".anvil-rs").join(SERVE_CATALOG_FILENAME);
     assert!(
         !catalog_path.exists(),
-        "init_project alone must not write serve-catalog.json"
+        "initialization alone must not write serve-catalog.json"
     );
 
     let parse_data = client.call_ok("parse_prd", json!({})).await;
@@ -3047,15 +2759,12 @@ async fn mcp_tdd_parse_prd_auto_enroll_non_temp_preserves_config_and_skips_opt_o
     env_off.insert("ANVIL_ACTOR".to_owned(), "mcp-opt-out".to_owned());
 
     let cfg_off = McpServerConfig {
-        planning_override: Some(true),
-        project_root: Some(repo_off),
+        project_root: Some(repo_off.clone()),
         ..McpServerConfig::default()
     };
     let mut client_off = LiveMcpClient::spawn(cfg_off, env_off).await;
-    let init_off = client_off
-        .call_ok("init_project", json!({ "name": "MCP Opt Out" }))
-        .await;
-    fs::write(init_off["prd_path"].as_str().unwrap(), SAMPLE_PRD_V1).expect("write prd");
+    init_fixture(&repo_off, &home_off);
+    fs::write(repo_off.join("prd.md"), SAMPLE_PRD_V1).unwrap();
     let parse_off = client_off.call_ok("parse_prd", json!({})).await;
     assert_eq!(parse_off["action"], "parsed");
     assert!(
@@ -3080,15 +2789,12 @@ async fn mcp_tdd_parse_prd_auto_enroll_non_temp_preserves_config_and_skips_opt_o
     env_tmp.insert("ANVIL_ACTOR".to_owned(), "mcp-temp-skip".to_owned());
 
     let cfg_tmp = McpServerConfig {
-        planning_override: Some(true),
-        project_root: Some(repo_tmp),
+        project_root: Some(repo_tmp.clone()),
         ..McpServerConfig::default()
     };
     let mut client_tmp = LiveMcpClient::spawn(cfg_tmp, env_tmp).await;
-    let init_tmp = client_tmp
-        .call_ok("init_project", json!({ "name": "MCP Temp Repo" }))
-        .await;
-    fs::write(init_tmp["prd_path"].as_str().unwrap(), SAMPLE_PRD_V1).expect("write prd");
+    init_fixture(&repo_tmp, &home_tmp);
+    fs::write(repo_tmp.join("prd.md"), SAMPLE_PRD_V1).unwrap();
     let parse_tmp = client_tmp.call_ok("parse_prd", json!({})).await;
     assert_eq!(parse_tmp["action"], "parsed");
     assert!(
@@ -3174,19 +2880,9 @@ fn populate_legacy_dot_anvil(dir: &Path, marker: &str) {
 fn init_git_repo_with_commit(repo: &Path) {
     fs::create_dir_all(repo).expect("create git repo dir");
     let run = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .current_dir(repo)
-            .args(args)
-            .output()
-            .expect("run git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        git(repo, args);
     };
-    run(&["init", "-q"]);
+    run(&["init", "-b", "main", "-q"]);
     run(&["config", "user.name", "Anvil Test"]);
     run(&["config", "user.email", "anvil-test@example.test"]);
     fs::write(repo.join("README.md"), "hello\n").expect("write README");
@@ -3255,7 +2951,6 @@ async fn rust_namespace_isolation_ignores_legacy_env_and_preserves_legacy_hashes
 
     let mut client = LiveMcpClient::spawn(
         McpServerConfig {
-            planning_override: Some(true),
             project_root: Some(repo.clone()),
             ..McpServerConfig::default()
         },
@@ -3263,11 +2958,7 @@ async fn rust_namespace_isolation_ignores_legacy_env_and_preserves_legacy_hashes
     )
     .await;
 
-    let init_home = client
-        .call_ok("init_project", json!({ "name": "Namespace Home Demo" }))
-        .await;
-    let home_state_dir = PathBuf::from(init_home["state_dir"].as_str().expect("state_dir"));
-    assert_eq!(init_home["layout"], "home");
+    let home_state_dir = init_fixture(&repo, &home);
     assert!(
         home_state_dir.starts_with(home.join(".anvil-rs").join("workspaces")),
         "default MCP home layout must resolve under ~/.anvil-rs/workspaces, got {}",
@@ -3278,28 +2969,22 @@ async fn rust_namespace_isolation_ignores_legacy_env_and_preserves_legacy_hashes
         Some(".anvil-rs")
     );
 
-    let status_primary = client.call_ok("get_project_status", json!({})).await;
-    assert_eq!(status_primary["workspace_key"], init_home["workspace_key"]);
-    assert_eq!(status_primary["workspace_dir"], init_home["workspace_dir"]);
-    assert_eq!(status_primary["state_dir"], init_home["state_dir"]);
-    assert_eq!(
-        status_primary["managed_prds_dir"],
-        init_home["managed_prds_dir"]
-    );
-    assert_eq!(status_primary["prd_path"], init_home["prd_path"]);
+    let status_primary = client.call_ok("status", json!({})).await;
+    assert_eq!(status_primary["state_dir"], json!(home_state_dir));
+    assert_eq!(status_primary["layout"], "home");
 
     // Linked git worktree resolves the exact same Rust home workspace.
     let status_wt = client
-        .call_ok(
-            "get_project_status",
-            json!({ "cwd": wt.display().to_string() }),
-        )
+        .call_ok("status", json!({ "cwd": wt.display().to_string() }))
         .await;
-    assert_eq!(status_wt["workspace_key"], init_home["workspace_key"]);
-    assert_eq!(status_wt["workspace_dir"], init_home["workspace_dir"]);
-    assert_eq!(status_wt["state_dir"], init_home["state_dir"]);
-    assert_eq!(status_wt["managed_prds_dir"], init_home["managed_prds_dir"]);
-    assert_eq!(status_wt["prd_path"], init_home["prd_path"]);
+    assert_eq!(status_wt["workspace_key"], status_primary["workspace_key"]);
+    assert_eq!(status_wt["workspace_dir"], status_primary["workspace_dir"]);
+    assert_eq!(status_wt["state_dir"], status_primary["state_dir"]);
+    assert_eq!(
+        status_wt["managed_prds_dir"],
+        status_primary["managed_prds_dir"]
+    );
+    assert_eq!(status_wt["prd_path"], status_primary["prd_path"]);
     client.shutdown().await;
 
     // 2. Custom `ANVIL_RS_HOME` layout + auto-enroll writes `$ANVIL_RS_HOME/serve-catalog.json`.
@@ -3310,7 +2995,6 @@ async fn rust_namespace_isolation_ignores_legacy_env_and_preserves_legacy_hashes
     );
     let mut client_rs = LiveMcpClient::spawn(
         McpServerConfig {
-            planning_override: Some(true),
             project_root: Some(repo.clone()),
             ..McpServerConfig::default()
         },
@@ -3318,30 +3002,31 @@ async fn rust_namespace_isolation_ignores_legacy_env_and_preserves_legacy_hashes
     )
     .await;
 
-    let init_rs = client_rs
-        .call_ok("init_project", json!({ "name": "Custom RS Home Demo" }))
-        .await;
-    let rs_state_dir = PathBuf::from(init_rs["state_dir"].as_str().expect("state_dir"));
+    let rs_state_dir = init_workspace(
+        &repo,
+        &custom_rs_home,
+        StateLayout::Home,
+        EvidenceGatePolicy::default(),
+    );
+    let status_rs = client_rs.call_ok("status", json!({})).await;
+    assert_eq!(status_rs["state_dir"], json!(rs_state_dir));
     assert!(
         rs_state_dir.starts_with(custom_rs_home.join("workspaces")),
         "ANVIL_RS_HOME must route state under $ANVIL_RS_HOME/workspaces, got {}",
         rs_state_dir.display()
     );
-    assert_eq!(init_rs["workspace_key"], init_home["workspace_key"]);
+    assert_eq!(status_rs["workspace_key"], status_primary["workspace_key"]);
 
     // Linked worktree matches primary under `ANVIL_RS_HOME`.
     let status_rs_wt = client_rs
-        .call_ok(
-            "get_project_status",
-            json!({ "cwd": wt.display().to_string() }),
-        )
+        .call_ok("status", json!({ "cwd": wt.display().to_string() }))
         .await;
-    assert_eq!(status_rs_wt["state_dir"], init_rs["state_dir"]);
-    assert_eq!(status_rs_wt["workspace_key"], init_rs["workspace_key"]);
+    assert_eq!(status_rs_wt["state_dir"], status_rs["state_dir"]);
+    assert_eq!(status_rs_wt["workspace_key"], status_rs["workspace_key"]);
 
     // `parse_prd` auto-enrolls into `$ANVIL_RS_HOME/serve-catalog.json`, NOT `$HOME/.anvil-rs/`.
     fs::write(
-        init_rs["prd_path"].as_str().expect("prd_path"),
+        status_rs["prd_path"].as_str().expect("prd_path"),
         SAMPLE_PRD_V1,
     )
     .expect("write prd");
@@ -3364,36 +3049,33 @@ async fn rust_namespace_isolation_ignores_legacy_env_and_preserves_legacy_hashes
     // 3. Explicit local layout writes `<repo>/.anvil-rs` while preserving `<repo>/.anvil`.
     let mut client_local = LiveMcpClient::spawn(
         McpServerConfig {
-            planning_override: Some(true),
             project_root: Some(repo.clone()),
             ..McpServerConfig::default()
         },
         env_home,
     )
     .await;
-    let init_local = client_local
-        .call_ok(
-            "init_project",
-            json!({ "name": "Local Rust Demo", "layout": "local" }),
-        )
-        .await;
-    assert_eq!(init_local["layout"], "local");
+    init_workspace(
+        &repo,
+        &home,
+        StateLayout::Local,
+        EvidenceGatePolicy::default(),
+    );
+    let status_local = client_local.call_ok("status", json!({})).await;
+    assert_eq!(status_local["layout"], "local");
     assert_eq!(
-        PathBuf::from(init_local["state_dir"].as_str().expect("state_dir")),
+        PathBuf::from(status_local["state_dir"].as_str().expect("state_dir")),
         fs::canonicalize(&repo)
             .expect("canon repo")
             .join(".anvil-rs")
     );
     let status_local_wt = client_local
-        .call_ok(
-            "get_project_status",
-            json!({ "cwd": wt.display().to_string() }),
-        )
+        .call_ok("status", json!({ "cwd": wt.display().to_string() }))
         .await;
-    assert_eq!(status_local_wt["state_dir"], init_local["state_dir"]);
+    assert_eq!(status_local_wt["state_dir"], status_local["state_dir"]);
     assert_eq!(
         status_local_wt["workspace_key"],
-        init_local["workspace_key"]
+        status_local["workspace_key"]
     );
     client_local.shutdown().await;
 
@@ -3411,7 +3093,7 @@ async fn rust_namespace_isolation_ignores_legacy_env_and_preserves_legacy_hashes
 }
 
 #[tokio::test]
-async fn mcp_legacy_root_rejects_local_init_at_or_below_dot_anvil() {
+async fn mcp_legacy_root_rejects_local_access_at_or_below_dot_anvil() {
     let (_tmp, home, repo, mut env) = make_repo_and_home();
     env.insert("ANVIL_STATE_LAYOUT".into(), "local".into());
     let mut client = LiveMcpClient::spawn(McpServerConfig::default(), env).await;
@@ -3420,11 +3102,8 @@ async fn mcp_legacy_root_rejects_local_init_at_or_below_dot_anvil() {
         fs::create_dir_all(cwd.join(".git")).unwrap();
         let before = collect_tree_hashes(&repo);
         for (tool, args) in [
-            (
-                "init_project",
-                json!({"cwd": cwd, "layout": "local", "name": "Isolation"}),
-            ),
-            ("get_project_status", json!({"cwd": cwd})),
+            ("parse_prd", json!({"cwd":cwd})),
+            ("status", json!({"cwd": cwd})),
         ] {
             let error = client.call_tool_err(tool, args).await;
             assert_eq!(
@@ -3459,11 +3138,10 @@ async fn mcp_legacy_root_rejects_symlink_before_reading_project_config() {
     )
     .await;
     for (tool, args) in [
-        ("init_project", json!({"layout": "local"})),
-        ("init_project", json!({"layout": "home"})),
-        ("get_project_status", json!({})),
-        ("init_project", json!({"state_dir": direct})),
-        ("get_project_status", json!({"state_dir": direct})),
+        ("parse_prd", json!({})),
+        ("status", json!({})),
+        ("parse_prd", json!({"state_dir":direct})),
+        ("status", json!({"state_dir": direct})),
     ] {
         let error = client.call_tool_err(tool, args).await;
         assert_eq!(error["code"], "invalid_state_root", "{tool}: {error}");
@@ -3529,7 +3207,6 @@ async fn rust_namespace_overrides_fail_closed_without_mutating_legacy_state_hash
     env.insert("HOME".to_owned(), home.display().to_string());
     let mut client = LiveMcpClient::spawn(
         McpServerConfig {
-            planning_override: Some(true),
             project_root: Some(repo.clone()),
             ..McpServerConfig::default()
         },
@@ -3558,14 +3235,11 @@ async fn rust_namespace_overrides_fail_closed_without_mutating_legacy_state_hash
 
     for bad_state in &bad_overrides {
         let init_err = client
-            .call_tool_err(
-                "init_project",
-                json!({ "name": "Must Reject", "state_dir": bad_state }),
-            )
+            .call_tool_err("parse_prd", json!({"state_dir":bad_state}))
             .await;
         assert_eq!(
             init_err["code"], "invalid_state_root",
-            "expected invalid_state_root for init_project(state_dir={bad_state:?}), got {init_err}"
+            "expected invalid_state_root for initialization(state_dir={bad_state:?}), got {init_err}"
         );
         let msg = init_err["message"].as_str().expect("error message");
         assert!(msg.len() <= 600, "error message must be bounded: {msg}");
@@ -3575,11 +3249,11 @@ async fn rust_namespace_overrides_fail_closed_without_mutating_legacy_state_hash
         );
 
         let status_err = client
-            .call_tool_err("get_project_status", json!({ "state_dir": bad_state }))
+            .call_tool_err("status", json!({ "state_dir": bad_state }))
             .await;
         assert_eq!(
             status_err["code"], "invalid_state_root",
-            "expected invalid_state_root for get_project_status(state_dir={bad_state:?}), got {status_err}"
+            "expected invalid_state_root for status(state_dir={bad_state:?}), got {status_err}"
         );
     }
     client.shutdown().await;
@@ -3592,20 +3266,17 @@ async fn rust_namespace_overrides_fail_closed_without_mutating_legacy_state_hash
     );
     let mut client_bad_state = LiveMcpClient::spawn(
         McpServerConfig {
-            planning_override: Some(true),
             project_root: Some(repo.clone()),
             ..McpServerConfig::default()
         },
         env_bad_state,
     )
     .await;
-    let env_state_err = client_bad_state
-        .call_tool_err("init_project", json!({ "name": "Env Bad State" }))
-        .await;
+    let env_state_err = client_bad_state.call_tool_err("parse_prd", json!({})).await;
     assert_eq!(env_state_err["code"], "invalid_state_root");
     client_bad_state.shutdown().await;
 
-    // Invalid `ANVIL_RS_HOME` fails closed even when `layout: "local"` or valid `state_dir` is passed.
+    // Invalid `ANVIL_RS_HOME` fails closed even when local state is requested.
     for bad_rs_home in [
         home.join(".anvil").display().to_string(),
         "relative/rust-home".to_owned(),
@@ -3613,21 +3284,16 @@ async fn rust_namespace_overrides_fail_closed_without_mutating_legacy_state_hash
     ] {
         let mut env_bad_home = env.clone();
         env_bad_home.insert("ANVIL_RS_HOME".to_owned(), bad_rs_home.clone());
+        env_bad_home.insert("ANVIL_STATE_LAYOUT".into(), "local".into());
         let mut client_bad_home = LiveMcpClient::spawn(
             McpServerConfig {
-                planning_override: Some(true),
                 project_root: Some(repo.clone()),
                 ..McpServerConfig::default()
             },
             env_bad_home,
         )
         .await;
-        let err = client_bad_home
-            .call_tool_err(
-                "init_project",
-                json!({ "name": "Bad RS Home", "layout": "local" }),
-            )
-            .await;
+        let err = client_bad_home.call_tool_err("parse_prd", json!({})).await;
         assert_eq!(
             err["code"], "invalid_state_root",
             "expected invalid_state_root for ANVIL_RS_HOME={bad_rs_home:?}, got {err}"
@@ -3645,19 +3311,16 @@ async fn rust_namespace_overrides_fail_closed_without_mutating_legacy_state_hash
 
 #[tokio::test]
 async fn mcp_packet_context_is_complete_scoped_and_fails_closed_before_writing() {
-    let (_tmp, _home, repo, env) = make_repo_and_home();
+    let (_tmp, home, repo, env) = make_repo_and_home();
     let mut client = LiveMcpClient::spawn(
         McpServerConfig {
             project_root: Some(repo.clone()),
-            planning_override: Some(true),
             ..McpServerConfig::default()
         },
         env,
     )
     .await;
-    client
-        .call_ok("init_project", json!({"name":"Packets"}))
-        .await;
+    let state_dir = init_fixture(&repo, &home);
     let source = repo.join("source.md");
     let lean = SAMPLE_PRD_SIMPLE
         .replace("## Non-Goals\n\n- None.\n", "")
@@ -3670,10 +3333,8 @@ async fn mcp_packet_context_is_complete_scoped_and_fails_closed_before_writing()
     let parse_args = json!({"prd":"feature-x", "file":source});
     let parsed = client.call_ok("parse_prd", parse_args.clone()).await;
     let managed = Path::new(parsed["managed_prd_path"].as_str().unwrap());
-    client
-        .call_ok("plan_tasks", json!({"prd":"feature-x"}))
-        .await;
-    let tool = "generate_work_packet";
+    prepare_tasks(&state_dir, false);
+    let tool = "get_packet";
     let packet_args = json!({"task_id":"feature-x:T001","write_to_packets_dir":true});
     let initial = client.call_ok(tool, packet_args.clone()).await;
     let written = Path::new(initial["written_path"].as_str().unwrap());
@@ -3811,4 +3472,188 @@ async fn mcp_packet_context_is_complete_scoped_and_fails_closed_before_writing()
     );
     assert_refused(oversized);
     client.shutdown().await;
+}
+
+#[tokio::test]
+async fn task_and_prd_reads_preserve_historical_v2_schema_and_report_invalid_claims() {
+    let (_tmp, home, repo, mut env) = make_repo_and_home();
+    let state_dir = init_fixture(&repo, &home);
+    env.insert("ANVIL_ACTOR".to_owned(), "builder-mcp".to_owned());
+    let source = repo.join("draft.md");
+    fs::write(&source, SAMPLE_PRD_V1).unwrap();
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo),
+            ..Default::default()
+        },
+        env,
+    )
+    .await;
+    client.call_ok("parse_prd", json!({"file":source})).await;
+    prepare_tasks(&state_dir, false);
+    let task_args = json!({"task_id":"T001"});
+    let claimed = client.call_ok("claim", task_args.clone()).await;
+
+    // Simulate an older v2 projection. Opening a writable store would add this column.
+    let projection = anvil_store::open_connection(&state_dir.join("state.db"), false).unwrap();
+    projection
+        .execute_batch("ALTER TABLE claims DROP COLUMN git_context_json")
+        .unwrap();
+    let shown = client.call_ok("show_prd", json!({})).await;
+    assert_eq!(shown["is_approval_current"], true);
+    let listed = client.call_ok("list_tasks", json!({"prd":"default"})).await;
+    assert_eq!(listed["total"], 2);
+    let task = client.call_ok("get_task", task_args.clone()).await;
+    assert_eq!(
+        task["active_claim"]["claim_id"],
+        claimed["claim"]["claim_id"]
+    );
+    let migrated: bool = projection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('claims') WHERE name='git_context_json')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!migrated);
+
+    projection
+        .execute_batch("UPDATE claims SET conflict_files_json = 'invalid'")
+        .unwrap();
+    let error = client.call_tool_err("get_task", task_args).await;
+    assert_eq!(error["code"], "store_error");
+    client.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_rust_home_never_redirects_catalog_enrollment_to_user_home() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let scratch = non_temp_mcp_scratch();
+    let repo = scratch.path().join("project");
+    let home = scratch.path().join("home");
+    let rust_home = scratch
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"native-\xff"));
+    for path in [&repo, &home, &rust_home] {
+        fs::create_dir(path).unwrap();
+    }
+    init_workspace(
+        &repo,
+        &rust_home,
+        StateLayout::Local,
+        EvidenceGatePolicy::default(),
+    );
+    fs::write(repo.join("prd.md"), SAMPLE_PRD_SIMPLE).unwrap();
+    let server = AnvilMcpServer::new_with_os_env(
+        McpServerConfig {
+            project_root: Some(repo),
+            ..Default::default()
+        },
+        |key| match key {
+            "HOME" => Some(home.clone().into_os_string()),
+            "ANVIL_RS_HOME" => Some(rust_home.clone().into_os_string()),
+            "ANVIL_STATE_LAYOUT" => Some("local".into()),
+            _ => None,
+        },
+    );
+    let mut client = LiveMcpClient::connect(server).await;
+    client.call_ok("parse_prd", json!({})).await;
+    assert!(!home.join(".anvil-rs").exists());
+    assert!(rust_home.join("serve-catalog.json").is_file());
+    client.shutdown().await;
+}
+
+#[test]
+fn replay_of_pre_origin_plans_does_not_drop_missing_artifact_checks() {
+    use anvil_store::ParsedPrdSyncMetadata;
+    let (_tmp, home, repo, _) = make_repo_and_home();
+    let state = init_fixture(&repo, &home);
+    let id = anvil_core::PrdId::new("PRD-default").unwrap();
+    let sync = |store: &Store, source: &str| {
+        let parsed = anvil_core::parse_prd(source).unwrap();
+        store
+            .sync_prd_bytes(
+                id.clone(),
+                source.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                fixture_actor(),
+                Timestamp::now(),
+            )
+            .unwrap();
+        parsed
+    };
+    let store = Store::open(&state).unwrap();
+    let original = sync(&store, SAMPLE_PRD_SIMPLE);
+    assert!(!original.tasks[0].artifact_assertions.is_empty());
+    prepare_tasks(&state, false);
+
+    let manual_id = TaskId::new("T004").unwrap();
+    store
+        .create_task(
+            anvil_store::CreateTaskInput {
+                task_id: manual_id.clone(),
+                prd_id: id.clone(),
+                title: "Additional manual check".into(),
+                acceptance_criteria: vec!["reports success".into()],
+                conflict_files: vec![],
+                conflict_groups: vec![],
+                depends_on: vec![],
+                verification_contract: anvil_core::VerificationContract {
+                    required_commands: vec!["printf ok".into()],
+                    ..Default::default()
+                },
+            },
+            fixture_actor(),
+            Timestamp::now(),
+        )
+        .unwrap();
+
+    // Recreate the pre-origin fixture in a separate empty store. Recompute the
+    // hash chain and require canonical replay without touching the source log.
+    let replay = tempfile::tempdir().unwrap();
+    let mut log = Vec::new();
+    let mut parent = None;
+    for line in fs::read_to_string(store.events_log_path()).unwrap().lines() {
+        let mut old: anvil_core::Event = serde_json::from_str(line).unwrap();
+        if let anvil_core::EventPayload::TaskCreated(data) = &mut old.payload {
+            let expected = if data.task_id == manual_id {
+                anvil_core::TaskOrigin::Manual
+            } else {
+                anvil_core::TaskOrigin::Planned
+            };
+            assert_eq!(data.origin.take(), Some(expected));
+        }
+        let event =
+            anvil_core::Event::new(old.seq, parent, old.timestamp, old.actor, old.payload).unwrap();
+        let bytes = anvil_core::canonical_json_bytes(&event).unwrap();
+        let encoded: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(encoded["payload"]["data"].get("origin").is_none());
+        log.extend(bytes);
+        log.push(b'\n');
+        parent = Some(event.id);
+    }
+    fs::write(replay.path().join("events.jsonl"), log).unwrap();
+    let (restored, _) = Store::replay_from_empty(replay.path()).unwrap();
+    let task = restored.get_task(&TaskId::new("T001").unwrap()).unwrap();
+    restored
+        .inspect_evidence_source(&task, Some(&original))
+        .unwrap();
+    let manual = restored.get_task(&manual_id).unwrap();
+    restored
+        .inspect_evidence_source(&manual, Some(&original))
+        .unwrap();
+    let revised = sync(&restored, &SAMPLE_PRD_SIMPLE.replace("T001:", "T003:"));
+    prepare_tasks(replay.path(), false);
+    let result = restored.inspect_evidence_source(&task, Some(&revised));
+    assert!(
+        matches!(
+            result,
+            Err(anvil_store::StoreError::Transition(
+                anvil_core::TransitionError::OwningPrdLineageMismatch { .. }
+            ))
+        ),
+        "{result:?}"
+    );
 }

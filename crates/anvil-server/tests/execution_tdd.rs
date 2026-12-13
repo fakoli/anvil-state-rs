@@ -2374,3 +2374,77 @@ async fn t013_snapshot_git_mount_diagnostics_report_ownership_and_unreachable_wo
         assert!(!mc_own_reason.contains(secret));
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn assisted_plan_requires_approval_before_preview_and_before_model_execution() {
+    let h = ExecHttpHarness::new(false);
+    let bin = h._tmp.path().join("mock-bin");
+    std::fs::create_dir(&bin).unwrap();
+    write_mock_script(
+        &bin,
+        "claude",
+        r#": > model-started
+printf '{"tasks":[]}'"#,
+    );
+    let server = h.build_server(true, Some(bin.into_os_string()));
+    let csrf = server.csrf_token().unwrap();
+    let router = server.router();
+    let store = Store::open(&h.state_dir).unwrap();
+    let url = format!("/api/v2/repositories/{}/plan", h.repo_id);
+    let preview = |name: &str| {
+        http_post_json(
+            &format!("{url}/preview"),
+            Some(csrf),
+            &PlanPreviewRequestV2 {
+                prd_id: Some(name.into()),
+                use_llm: true,
+                no_llm: false,
+                provider: Some(LlmProviderNameV2::AgentSdk),
+                ..Default::default()
+            },
+        )
+    };
+    let (status, token): (_, PreviewResponseV2) =
+        decode_resp(router.clone().oneshot(preview("default")).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    // Approval can lapse without changing the source digest or revision.
+    store
+        .transition_prd(
+            &PrdId::new("PRD-default").unwrap(),
+            PrdStatus::Archived,
+            None,
+            None,
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let draft = PrdId::new("PRD-draft").unwrap();
+    let parsed = parse_prd(EXEC_PRD_MD).unwrap();
+    store
+        .sync_prd_bytes(
+            draft,
+            EXEC_PRD_MD.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let before = store.canonical_snapshot().unwrap();
+    let confirm = http_post_json(
+        &format!("{url}/confirm"),
+        Some(csrf),
+        &PlanConfirmRequestV2 {
+            preview_id: token.preview_id,
+            confirmed: true,
+        },
+    );
+    for request in [confirm, preview("draft")] {
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert!(!h.repo_root.join("model-started").exists());
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let (_, error): (_, ApiV2ErrorEnvelope) = decode_resp(response).await;
+        assert_eq!(error.error.code, "prd_not_approved");
+    }
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+}

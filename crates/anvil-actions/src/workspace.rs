@@ -1,6 +1,7 @@
 //! Rust state discovery shared by clients and hook targets. No workspace
 //! is initialized during resolution.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -98,14 +99,21 @@ pub fn resolve_rust_home_dir() -> Result<PathBuf, Refusal> {
 /// - If `ANVIL_RS_HOME` is explicitly set in the environment and invalid, fails closed!
 /// - If `ANVIL_RS_HOME` is unset and `HOME`/`USERPROFILE` is absent (offline `--state-dir`
 ///   or `--layout local`), returns `Ok(None)`.
-fn resolve_optional_rust_home_for_config() -> Result<Option<PathBuf>, Refusal> {
-    let explicit_set = std::env::var_os(ANVIL_RS_HOME_ENV).is_some_and(|v| !v.is_empty());
-    match resolve_rust_home_dir_from_env() {
+fn optional_home(env: &dyn Fn(&str) -> Option<OsString>) -> Result<Option<PathBuf>, Refusal> {
+    let explicit = env(ANVIL_RS_HOME_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let user = env("HOME")
+        .or_else(|| env("USERPROFILE"))
+        .map(PathBuf::from);
+    match anvil_store::resolve_rust_home_dir(explicit.as_deref(), user.as_deref()) {
         Ok(dir) => {
             validate_path_chars(&dir, ANVIL_RS_HOME_ENV)?;
             Ok(Some(dir))
         }
-        Err(StoreError::Io(err)) if !explicit_set && err.kind() == std::io::ErrorKind::NotFound => {
+        Err(StoreError::Io(err))
+            if explicit.is_none() && err.kind() == std::io::ErrorKind::NotFound =>
+        {
             Ok(None)
         }
         Err(err) => Err(invalid_state(err.to_string())),
@@ -202,8 +210,8 @@ pub fn resolve_scoped_task(
         .with_detail(format!("Task '{parsed}' not found in PRD '{target}'.")))
 }
 
-fn env_layout_override() -> Result<Option<StateLayout>, Refusal> {
-    let Some(raw) = std::env::var_os("ANVIL_STATE_LAYOUT") else {
+fn env_layout_override(value: Option<OsString>) -> Result<Option<StateLayout>, Refusal> {
+    let Some(raw) = value else {
         return Ok(None);
     };
     match raw.to_string_lossy().trim().to_ascii_lowercase().as_str() {
@@ -221,7 +229,11 @@ fn env_layout_override() -> Result<Option<StateLayout>, Refusal> {
 ///
 /// Legacy `.anvil/` directories are intentionally ignored during discovery.
 pub fn discover_project_anchor(start: &Path) -> PathBuf {
-    let rust_home = resolve_rust_home_dir_from_env().ok();
+    let home = resolve_rust_home_dir_from_env().ok();
+    project_anchor(start, home.as_deref())
+}
+
+fn project_anchor(start: &Path, rust_home: Option<&Path>) -> PathBuf {
     // Never walk up through the Python home or use its files as project markers.
     if anvil_store::path_has_legacy_dot_anvil_component(start)
         || fs::canonicalize(start)
@@ -234,7 +246,7 @@ pub fn discover_project_anchor(start: &Path) -> PathBuf {
         if dir.join(".git").exists() || is_initialized_state_dir(&dir.join(ANVIL_STATE_DIRNAME)) {
             return dir.to_path_buf();
         }
-        if let Some(ref rh) = rust_home
+        if let Some(rh) = rust_home
             && let Ok(canon) = fs::canonicalize(dir)
             && let Ok(paths) = resolve_workspace_paths_in_rust_home(&canon, rh, StateLayout::Home)
             && is_initialized_state_dir(&paths.state_dir)
@@ -262,7 +274,19 @@ pub fn resolve_workspace(
     state_dir: Option<&Path>,
     layout_override: Option<StateLayout>,
 ) -> Result<ResolvedWorkspace, Refusal> {
-    resolve(cwd, state_dir, layout_override, None)
+    resolve(cwd, state_dir, layout_override, None, &|key| {
+        std::env::var_os(key)
+    })
+}
+
+/// Resolve an MCP request using the server's environment, including when it
+/// has been isolated from the host process environment.
+pub fn resolve_workspace_with_env(
+    cwd: Option<&Path>,
+    state_dir: Option<&Path>,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<ResolvedWorkspace, Refusal> {
+    resolve(cwd, state_dir, None, None, &env)
 }
 
 /// Read-only diagnostics can report a malformed config while continuing
@@ -272,7 +296,9 @@ pub fn resolve_workspace_lenient_config(
     state_dir: Option<&Path>,
 ) -> Result<(ResolvedWorkspace, Option<ConfigError>), Refusal> {
     let mut error = None;
-    let workspace = resolve(cwd, state_dir, None, Some(&mut error))?;
+    let workspace = resolve(cwd, state_dir, None, Some(&mut error), &|key| {
+        std::env::var_os(key)
+    })?;
     Ok((workspace, error))
 }
 
@@ -281,10 +307,14 @@ fn resolve(
     state_dir: Option<&Path>,
     layout_override: Option<StateLayout>,
     mut diagnostic: Option<&mut Option<ConfigError>>,
+    env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<ResolvedWorkspace, Refusal> {
     let process_cwd = std::env::current_dir()?;
     let working_dir = cwd.map_or_else(|| process_cwd.clone(), |dir| process_cwd.join(dir));
 
+    validate_path_chars(&working_dir, "cwd")?;
+    let home = optional_home(env)?;
+    let rust_home = home.as_deref();
     // Priority 1: Explicit `--state-dir` / `ANVIL_RS_STATE_DIR` (validated direct Rust state dir).
     if let Some(explicit_state) = state_dir {
         let candidate = if explicit_state.is_absolute() {
@@ -306,7 +336,7 @@ fn resolve(
         let managed_prds_dir = state_dir.join(MANAGED_PRDS_DIRNAME);
         let local_state_dir = anvil_store::local_rust_state_dir(&repo_root)
             .map_err(|err| invalid_state(err.to_string()))?;
-        let config = load_config(&local_state_dir, &state_dir, diagnostic)?;
+        let config = load_config(rust_home, &local_state_dir, &state_dir, diagnostic)?;
         return Ok(ResolvedWorkspace {
             working_dir,
             checkout_root,
@@ -327,7 +357,7 @@ fn resolve(
             working_dir.display()
         )));
     }
-    let anchor = discover_project_anchor(&working_dir);
+    let anchor = project_anchor(&working_dir, rust_home);
     let checkout_root = fs::canonicalize(&anchor)?;
     let canonical_repo_root =
         canonicalize_repo_root(&anchor).map_err(|err| invalid_state(err.to_string()))?;
@@ -336,7 +366,7 @@ fn resolve(
     let mut cached_local_config = None;
     let (effective_layout, state_reason) = if let Some(explicit) = layout_override {
         (explicit, "An explicit layout was provided.")
-    } else if let Some(env_layout) = env_layout_override()? {
+    } else if let Some(env_layout) = env_layout_override(env("ANVIL_STATE_LAYOUT"))? {
         (env_layout, "ANVIL_STATE_LAYOUT selected the layout.")
     } else if is_initialized_state_dir(&local_state_dir) {
         (
@@ -345,6 +375,7 @@ fn resolve(
         )
     } else {
         let config = load_config(
+            rust_home,
             &local_state_dir,
             &local_state_dir,
             diagnostic.as_deref_mut(),
@@ -360,13 +391,11 @@ fn resolve(
 
     let paths = match effective_layout {
         StateLayout::Home => {
-            let rust_home = resolve_rust_home_dir()?;
-            resolve_workspace_paths_in_rust_home(
-                &canonical_repo_root,
-                &rust_home,
-                StateLayout::Home,
-            )
-            .map_err(|err| invalid_state(err.to_string()))?
+            let rust_home = rust_home.ok_or_else(|| {
+                invalid_state("HOME / USERPROFILE environment variable is not set".to_owned())
+            })?;
+            resolve_workspace_paths_in_rust_home(&canonical_repo_root, rust_home, StateLayout::Home)
+                .map_err(|err| invalid_state(err.to_string()))?
         }
         StateLayout::Local => resolve_workspace_paths_in_rust_home(
             &canonical_repo_root,
@@ -381,7 +410,7 @@ fn resolve(
     {
         config
     } else {
-        load_config(&local_state_dir, &paths.state_dir, diagnostic)?
+        load_config(rust_home, &local_state_dir, &paths.state_dir, diagnostic)?
     };
     Ok(ResolvedWorkspace {
         working_dir,
@@ -398,6 +427,7 @@ fn resolve(
 }
 
 fn load_config(
+    rust_home: Option<&Path>,
     local_state_dir: &Path,
     state_dir: &Path,
     diagnostic: Option<&mut Option<ConfigError>>,
@@ -412,7 +442,7 @@ fn load_config(
     } else {
         None
     };
-    let global_path = resolve_optional_rust_home_for_config()?
+    let global_path = rust_home
         .map(|rh| rh.join("config.yaml"))
         .filter(|p| fs::symlink_metadata(p).is_ok());
 

@@ -56,3 +56,31 @@ fn shared_resolver_explains_precedence_and_keeps_invalid_config_visible() {
     assert!(error.is_some());
     assert_eq!(diagnostic.state_dir, local);
 }
+
+#[test]
+fn injected_workspace_inputs_are_isolated_from_the_process() {
+    use anvil_actions::workspace::resolve_workspace_with_env;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let cwd = Some(repo.as_path());
+    let home = root.join("rust-home");
+    let env = |key: &str| (key == "ANVIL_RS_HOME").then(|| home.clone().into_os_string());
+    let resolved = resolve_workspace_with_env(cwd, None, env).unwrap();
+    assert!(resolved.state_dir.starts_with(&home));
+    let absent = resolve_workspace_with_env(cwd, None, |_| None).unwrap_err();
+    assert_eq!(absent.kind, RefusalKind::InvalidStateRoot);
+    let local = resolve_workspace_with_env(cwd, None, |key| {
+        (key == "ANVIL_STATE_LAYOUT").then(|| "local".into())
+    })
+    .unwrap();
+    assert_eq!(local.state_dir, repo.join(".anvil-rs"));
+    let invalid = resolve_workspace_with_env(cwd, None, |key| {
+        (key == "ANVIL_STATE_LAYOUT").then(|| "invalid".into())
+    })
+    .unwrap_err();
+    assert_eq!(invalid.kind, RefusalKind::ConfigError);
+    assert!(!home.exists());
+    assert!(!local.state_dir.exists());
+}

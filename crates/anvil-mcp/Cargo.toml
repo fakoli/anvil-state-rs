@@ -4,11 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Built-in rmcp 3.12 stdio MCP server, deferred-loading ToolRouter gating, and 1:1 CLI-parity handlers for Anvil State-RS"
+description = "Built-in rmcp 3.12 stdio MCP server with shared CLI actions for Anvil State-RS"
 
 [dependencies]
 anvil-actions.workspace = true
 anvil-core.workspace = true
+anvil-git.workspace = true
 anvil-store.workspace = true
 rmcp.workspace = true
 serde.workspace = true

@@ -957,10 +957,23 @@ pub struct PrdStatusChangedData {
     pub note: Option<String>,
 }
 
+/// How a task entered the workspace. Older events did not record this fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskOrigin {
+    /// Independently created with a stored verification contract.
+    Manual,
+    /// Created from the approved Markdown.
+    Planned,
+}
+
 /// Payload for `task_created`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskCreatedData {
+    /// Omit historical unknown origins to preserve the original event hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<TaskOrigin>,
     /// Unique task identifier.
     pub task_id: TaskId,
     /// Owning PRD identifier.

@@ -32,7 +32,7 @@ use anvil_protocol::v2::{
     TaskLockActionKind, TaskLockOutcomeV2, TaskReviseRequestV2,
 };
 use anvil_store::{
-    BatchMutation, ClaimIdentity, ClaimTaskInput, CreateTaskInput, ParsedPrdSyncMetadata, PrdView,
+    ClaimIdentity, ClaimTaskInput, CreateTaskInput, ParsedPrdSyncMetadata, PrdView,
     RecordProgressInput, RenewClaimInput, ReviseTaskInput, Store, StoreError, TaskView,
     open_readonly_connection,
 };
@@ -741,7 +741,14 @@ pub(crate) struct PreparedPlanTask {
 pub(crate) fn prepare_validated_plan_tasks(
     pid: &PrdId,
     parsed: &ParsedPrd,
+    expected_source_sha256: &str,
 ) -> Result<Vec<PreparedPlanTask>, ApiError> {
+    if parsed.source_sha256 != expected_source_sha256 {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "Managed PRD differs from the stored revision. Restore or parse it again.",
+        ));
+    }
     let qualify_ids = pid.as_str() != "PRD-default";
     let slug = pid.as_str().strip_prefix("PRD-").unwrap_or(pid.as_str());
     let map_id = |bare: &TaskId| -> Result<TaskId, ApiError> {
@@ -1638,7 +1645,7 @@ fn exec_confirm_plan_prd(
     };
     let parsed =
         parse_prd(&markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-    let prepared = prepare_validated_plan_tasks(&pid, &parsed)?;
+    let prepared = prepare_validated_plan_tasks(&pid, &parsed, expected_source_sha256)?;
 
     let existing_tasks = store
         .list_tasks()
@@ -1655,14 +1662,15 @@ fn exec_confirm_plan_prd(
 
     let now = Timestamp::now();
     let mut created_ids = Vec::with_capacity(parsed.tasks.len() + extra_tasks.len());
-    let mut mutations = Vec::with_capacity(parsed.tasks.len() + extra_tasks.len());
+    let mut planned = Vec::with_capacity(parsed.tasks.len());
+    let mut extras = Vec::with_capacity(extra_tasks.len());
     for (pt, prep) in parsed.tasks.iter().zip(prepared) {
         if !known_ids.insert(prep.task_id.to_string()) {
             continue;
         }
         same_prd_known_ids.insert(prep.task_id.to_string());
         created_ids.push(prep.task_id.to_string());
-        mutations.push(BatchMutation::CreateTask(CreateTaskInput {
+        planned.push(CreateTaskInput {
             task_id: prep.task_id,
             prd_id: pid.clone(),
             title: pt.title.clone(),
@@ -1674,10 +1682,9 @@ fn exec_confirm_plan_prd(
                 required_commands: pt.verification_commands.clone(),
                 ..VerificationContract::default()
             },
-        }));
+        });
     }
 
-    let mut llm_generated: u64 = 0;
     for extra in extra_tasks {
         if !known_ids.insert(extra.task_id.to_string()) {
             continue;
@@ -1694,7 +1701,7 @@ fn exec_confirm_plan_prd(
             .collect();
         same_prd_known_ids.insert(extra.task_id.to_string());
         created_ids.push(extra.task_id.to_string());
-        mutations.push(BatchMutation::CreateTask(CreateTaskInput {
+        extras.push(CreateTaskInput {
             task_id: extra.task_id,
             prd_id: pid.clone(),
             title: extra.title,
@@ -1703,15 +1710,13 @@ fn exec_confirm_plan_prd(
             conflict_groups: Vec::new(),
             depends_on: filtered_deps,
             verification_contract: VerificationContract::default(),
-        }));
-        llm_generated = llm_generated.saturating_add(1);
+        });
     }
 
-    if !mutations.is_empty() {
-        store
-            .append_events_batch(mutations, actor, now)
-            .map_err(|e| map_store_error(&e, &forbidden))?;
-    }
+    let llm_generated = u64::try_from(extras.len()).unwrap_or(u64::MAX);
+    store
+        .create_plan_with_extras(&prd, planned, extras, actor, now)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
 
     let total_tasks = u64::try_from(parsed.tasks.len())
         .unwrap_or(u64::MAX)
