@@ -1211,7 +1211,7 @@ pub fn resolve_stored_task_id_in_conn(
     resolve_stored_task_id_with_owner(conn, prd_id, task_id, unplanned_owner(conn)?.as_deref())
 }
 
-fn resolve_stored_task_id_with_owner(
+pub(crate) fn resolve_stored_task_id_with_owner(
     conn: &Connection,
     prd_id: &str,
     task_id: &str,

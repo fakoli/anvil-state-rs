@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 
 use crate::commands::CommandOutput;
 use crate::commands::prd::{
-    NextArgs, handle_next, read_and_parse_prd_file, score_store_task, try_load_parsed_prd,
+    NextArgs, handle_next, read_and_parse_prd_file, score_store_task, try_load_task_prd,
 };
 use crate::workspace::{
     CliError, GlobalOpts, JsonOkEnvelope, ResolvedWorkspace, build_claim_identity,
@@ -1505,11 +1505,7 @@ pub fn handle_evidence_preflight(
     } else {
         store.get_prd(&task.prd_id)?
     };
-    let parsed_prd = if task.unplanned {
-        None
-    } else {
-        try_load_parsed_prd(ws, &task.prd_id)
-    };
+    let parsed_prd = try_load_task_prd(ws, &task);
 
     let active_claim = task
         .active_claim_id

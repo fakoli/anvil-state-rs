@@ -9554,6 +9554,55 @@ fn submit_stops_between_commands_when_the_claimed_branch_changes() {
 }
 
 #[test]
+fn unplanned_gate_ignores_unrelated_markdown_with_the_same_local_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let call = |args: &[&str]| lease_command(repo, "worker", args, true)["data"].clone();
+    let state = call(&["init"]);
+    let added = call(&["add", "Standalone", "--check", "cargo test", "--claim"]);
+    let id = added["task_id"].as_str().unwrap();
+    let task = call(&["show", id]);
+    let gate = || {
+        let (ok, output, _, err) = run_cli_with_env(
+            Some(repo),
+            &[("HOME", repo.to_str().unwrap())],
+            &["--actor", "worker", "--json", "gate-check"],
+        );
+        assert!(!ok && output["data"]["block"] == true, "{output} {err}");
+        assert_eq!(output["data"]["task"], id);
+        output["data"]["evidence_gate"].clone()
+    };
+    let before = gate();
+    let path = Path::new(state["state_dir"].as_str().unwrap()).join("prds");
+    fs::create_dir_all(&path).unwrap();
+    let source = sample_prd_markdown("Unrelated").replace(
+        "### T002",
+        r#"**Claims:** unrelated
+
+**Artifact assertions:**
+
+```yaml
+- artifact: missing.json
+  claim: unrelated
+  assertions:
+    - path: status
+      op: equals
+      value: ok
+```
+
+### T002"#,
+    );
+    let parsed = anvil_core::parse_prd(&source).unwrap();
+    assert_eq!(parsed.tasks[0].artifact_assertions.len(), 1);
+    fs::write(
+        path.join(format!("{}.md", task["prd_id"].as_str().unwrap())),
+        source,
+    )
+    .unwrap();
+    assert_eq!(gate(), before);
+}
+
+#[test]
 fn small_tasks_are_claimable_and_distinct_from_prd_work() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();

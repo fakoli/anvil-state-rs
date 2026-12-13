@@ -483,39 +483,123 @@ fn contains_runner_phrase(lower_cmd: &str, phrase: &str) -> bool {
     false
 }
 
-/// A command that only reports tool information is not a check. Preserve
-/// case and distinguish global flags from arguments to the actual subcommand.
+/// Identify the operation after global options. Option values (e.g. the path
+/// following `-C`) are never operations themselves.
 fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
     while let Some(arg) = args.next() {
         match (program, arg) {
-            (_, "help" | "version") => return false,
             ("git", "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace")
             | ("cargo", "--color" | "--config" | "-Z" | "-C")
-            | ("npm" | "pnpm" | "yarn", "--prefix" | "--dir" | "--cwd" | "-C" | "--workspace") => {
+            | (
+                "npm" | "pnpm" | "yarn",
+                "--prefix" | "--dir" | "--cwd" | "-C" | "--workspace" | "-w" | "--filter",
+            ) => {
                 args.next();
             }
-            // Only skip known global options. Unknown flags may exit successfully
-            // before dispatch (git -v diff, cargo -vV test).
-            ("cargo", flag)
-                if flag.starts_with('+')
-                    || flag.starts_with("--color=")
-                    || flag.starts_with("--config=") => {}
-            ("cargo", "--verbose" | "--quiet" | "--frozen" | "--locked" | "--offline" | "-q") => {}
-            ("cargo", flag)
-                if flag
-                    .strip_prefix('-')
-                    .is_some_and(|short| !short.is_empty() && short.bytes().all(|b| b == b'v')) => {
+            ("cargo", toolchain) if toolchain.starts_with('+') => {}
+            ("git", "--exec-path" | "--html-path" | "--man-path" | "--info-path" | "-v") => {
+                return false;
             }
-            ("git", "--no-pager" | "-P" | "--no-optional-locks" | "--no-replace-objects") => {}
-            ("git", flag) if flag.starts_with("--git-dir=") || flag.starts_with("--work-tree=") => {
+            (_, flag) if flag.starts_with('-') => {}
+            ("npm" | "pnpm" | "yarn", "run" | "run-script") => {
+                return args.next().is_some_and(check_input);
             }
-            ("npm" | "pnpm" | "yarn", "--silent" | "-s" | "--offline") => {}
-            ("npm" | "pnpm" | "yarn", flag)
-                if flag.starts_with("--prefix=") || flag.starts_with("--dir=") => {}
-            _ => return !arg.is_empty() && !arg.starts_with('-'),
+            ("npm" | "pnpm" | "yarn", op) => {
+                return matches!(
+                    op,
+                    "test"
+                        | "t"
+                        | "tst"
+                        | "audit"
+                        | "ci"
+                        | "lint"
+                        | "build"
+                        | "check"
+                        | "typecheck"
+                );
+            }
+            ("go", op) => return matches!(op, "test" | "vet" | "build" | "run"),
+            ("git", op) => {
+                return matches!(
+                    op,
+                    "diff"
+                        | "diff-index"
+                        | "diff-files"
+                        | "diff-tree"
+                        | "ls-files"
+                        | "fsck"
+                        | "check-ignore"
+                        | "merge-base"
+                        | "verify-commit"
+                        | "verify-tag"
+                );
+            }
+            ("cargo", op) => {
+                return matches!(
+                    op,
+                    "test"
+                        | "check"
+                        | "build"
+                        | "clippy"
+                        | "fmt"
+                        | "bench"
+                        | "run"
+                        | "doc"
+                        | "audit"
+                        | "deny"
+                        | "nextest"
+                        | "llvm-cov"
+                        | "miri"
+                );
+            }
+            _ => return false,
         }
     }
     false
+}
+
+fn check_input(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "." | "./" | "/" | "/dev/null" | "/dev/stdin" | "/dev/fd/0" | "nul" | "nul:"
+        )
+}
+
+/// The runner closes stdin. A filter needs a file operand, not just
+/// options or the value of an option like `head -n 5`.
+fn has_filter_input<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
+    while let Some(arg) = args.next() {
+        if matches!(program, "head" | "tail") && matches!(arg, "-n" | "--lines" | "-c" | "--bytes")
+        {
+            args.next();
+        } else if check_input(arg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn information_only(program: &str, arg: &str) -> bool {
+    let short = arg.strip_prefix('-').filter(|s| !s.starts_with('-'));
+    match program {
+        "npm" | "pnpm" | "yarn" => {
+            short.is_some_and(|flags| flags.contains('v'))
+                || arg.starts_with("--version")
+                || arg.starts_with("--if-present")
+                || arg.starts_with("--ignore-scripts")
+                || arg == "--dry-run"
+        }
+        "cargo" | "rustc" => {
+            short.is_some_and(|flags| flags.trim_start_matches(['v', 'q']).starts_with(['V', 'h']))
+                || arg.starts_with("--explain")
+                || arg.starts_with("--print")
+        }
+        "make" | "gmake" | "ninja" | "gradle" | "gradlew" | "mvn" | "tsc" | "eslint" | "jest"
+        | "vitest" | "npx" | "uv" => matches!(arg, "-v" | "-V"),
+        _ => arg == "-V",
+    }
 }
 
 /// Accept direct checks and success chains. The runner sees only the shell's
@@ -527,7 +611,7 @@ pub fn is_effective_small_check(check: &str) -> bool {
         return false;
     }
     check.split("&&").enumerate().all(|(index, command)| {
-        if command.contains([';', '|', '&', '\n', '\r', '`', '#', '<', '>']) {
+        if command.contains(['$', '%', '^', ';', '|', '&', '\n', '\r', '`', '#', '<', '>']) {
             return false;
         }
         let Some(words) = shlex::split(command) else {
@@ -541,33 +625,35 @@ pub fn is_effective_small_check(check: &str) -> bool {
             return false;
         };
         if word.starts_with(['!', '(', '{', '-'])
-            || word.contains(['*', '?', '%', '^', '$', '[']) && !matches!(word, "[" | "[[")
+            || word.contains(['*', '?', '[']) && !matches!(word, "[" | "[[")
         {
             return false;
         }
         let word = word.to_ascii_lowercase();
         let exe = word.rsplit(['/', '\\']).next().unwrap_or_default();
-        // The runner closes stdin. A bare interpreter, inline snippet,
-        // help or version request cannot stand in for a check script.
         let exe = exe.strip_suffix(".exe").unwrap_or(exe);
+        let program = exe.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        // Arguments after npm's separator belong to the script, e.g. pytest -v.
         if tokens
             .clone()
-            .any(|arg| matches!(arg, "--help" | "--version" | "-h" | "--list"))
+            .any(|arg| matches!(arg, "--help" | "--version" | "--versions" | "-h" | "--list"))
+            || tokens
+                .clone()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| information_only(program, arg))
         {
             return false;
         }
-        let program = exe.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
         match program {
-            "cargo" | "git" | "npm" | "yarn" | "pnpm" | "go" | "rustc" => {
+            "cargo" | "git" | "npm" | "yarn" | "pnpm" | "go" => {
                 has_check_subcommand(program, tokens)
+            }
+            "rustc" => tokens.any(|name| check_input(name) && name.ends_with(".rs")),
+            "cat" | "wc" | "head" | "tail" | "sha256sum" | "sha1sum" | "md5sum" => {
+                has_filter_input(program, tokens)
             }
             // Printing after a successful check preserves its failure status.
             "echo" | "printf" => index > 0,
-            "" | ":" | "true" | "return" | "exit" | "eval" | "exec" | "command" | "env"
-            | "builtin" | "set" | "export" | "alias" | "rem" | "pwd" | "cd" | "sleep" | "unset"
-            | "readonly" | "shift" | "times" | "wait" | "trap" | "umask" | "ulimit" | "hash"
-            | "help" | "break" | "continue" | "if" | "while" | "for" | "until" | "case"
-            | "time" | "nohup" | "timeout" | "nice" | "xargs" => false,
             "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "cmd" | "powershell" | "pwsh"
             | "python" | "pypy" | "node" | "nodejs" | "ruby" | "perl" | "php" | "deno" | "bun"
             | "lua" | "rscript" => {
@@ -576,13 +662,7 @@ pub fn is_effective_small_check(check: &str) -> bool {
                     first => first,
                 };
                 target.is_some_and(|name| {
-                    !name.is_empty()
-                        && !name.starts_with(['-', '$'])
-                        && !name.contains(['%', '`'])
-                        && !matches!(
-                            name.to_ascii_lowercase().as_str(),
-                            "/dev/null" | "/dev/stdin" | "/dev/fd/0" | "nul" | "nul:"
-                        )
+                    check_input(name)
                         && match program {
                             "cmd" => name.ends_with(".cmd") || name.ends_with(".bat"),
                             "powershell" | "pwsh" => name.ends_with(".ps1"),
@@ -601,12 +681,34 @@ pub fn is_effective_small_check(check: &str) -> bool {
                 };
                 flag.strip_prefix('-')
                     .is_some_and(|f| f.len() == 1 && "bcdefghklprsuwx".contains(f))
-                    && !matches!(path, "" | "." | "./" | "/")
-                    && !path.contains('$')
+                    && check_input(path)
                     && tokens.next() == end
                     && tokens.next().is_none()
             }
-            _ => true,
+            "pytest" | "py.test" | "vitest" | "jest" | "mypy" | "ruff" | "eslint" | "tsc"
+            | "make" | "gmake" | "mvn" | "gradle" | "gradlew" | "ctest" | "ninja" | "tox"
+            | "nox" | "false" => true,
+            "dotnet" | "zig" | "swift" => matches!(tokens.next(), Some("test" | "build" | "check")),
+            "npx" => matches!(
+                tokens.next(),
+                Some("jest" | "vitest" | "eslint" | "tsc" | "playwright")
+            ),
+            "uv" => {
+                tokens.next() == Some("run")
+                    && matches!(tokens.next(), Some("pytest" | "ruff" | "mypy"))
+            }
+            "diff" | "cmp" | "grep" | "egrep" | "fgrep" | "rg" | "gcc" | "g++" | "cc" | "c++"
+            | "clang" | "clang++" => tokens.any(check_input),
+            // A project may also supply a custom executable or script.
+            _ => {
+                check_input(&word)
+                    && (word.starts_with("./")
+                        || word.starts_with("scripts/")
+                        || exe.ends_with(".sh")
+                        || exe.ends_with(".py")
+                        || exe.ends_with(".bat")
+                        || exe.ends_with(".cmd"))
+            }
         }
     })
 }

@@ -1389,6 +1389,8 @@ fn gap_mkt_b_7_cli_and_mcp_add_agree_on_checks_claims_and_conflicting_files() {
         "exec test -f Cargo.toml && test -f missing",
         "python3 --version",
         "python3 -cpass",
+        "cat",
+        "npm test -v",
         "node",
     ] {
         let (reply, _) = mcp.call_raw_timed("add_task", json!({"title":"Bad check","check":check}));
