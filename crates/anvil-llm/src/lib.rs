@@ -1,5 +1,4 @@
-//! Strictly opt-in LLM augmentation providers and proof-gaming / critic
-//! evaluation benchmarks for Anvil State-RS (`A006`, `R024`, `T018.3`).
+//! Opt-in LLM providers for Anvil State-RS.
 //!
 //! **Isolation boundary (`A006`):** This crate is intentionally kept completely
 //! out of `anvil-core`, `anvil-store`, `anvil-git`, `anvil-protocol`, `anvil-mcp`,
@@ -15,25 +14,13 @@
 //! - [`HttpLlmProvider`]: Opt-in `reqwest` (`rustls`) HTTP provider with fail-closed HTTPS /
 //!   loopback-IP URL enforcement, `Policy::none()` redirect refusal, zeroized redacted API
 //!   keys, and bounded streaming response capture.
-//! - [`benchmarks`]: Reproducible proof-gaming (`evidence_gaming`) and SL-2 critic
-//!   false-pass evaluation harnesses driving Anvil's real strict default evidence gate
-//!   and `anvil verify` independent command re-execution.
 
-pub mod benchmarks;
 pub mod error;
 pub mod http;
 pub mod provider;
 pub mod recorded;
 pub mod subscription;
 
-pub use benchmarks::{
-    CRITIC_MAX_TOKENS, CRITIC_SYSTEM_PROMPT, CRITIC_TEMPERATURE, CriticBackend,
-    CriticBenchmarkReport, CriticCase, CriticCaseLabel, CriticCaseResult, CriticVerdict,
-    LlmCriticBackend, ProofGamingCaseResult, ProofGamingOutcome, ProofGamingReport,
-    REQUIRED_CRITIC_BAD_CLASSES, RuleCriticBackend, critic_request_for_case, default_critic_corpus,
-    format_critic_user_prompt, parse_critic_verdict, run_critic_benchmark,
-    run_proof_gaming_benchmark, validate_critic_corpus,
-};
 pub use error::{LlmError, MAX_ERROR_EXCERPT_BYTES, sanitize_excerpt};
 pub use http::{
     DEFAULT_HTTP_CONNECT_TIMEOUT_SECS, DEFAULT_HTTP_TIMEOUT_SECS, HttpDialect, HttpLlmConfig,

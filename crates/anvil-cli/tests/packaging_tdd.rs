@@ -1783,13 +1783,43 @@ fn validate_proof_cases(markdown: &str) -> Result<(), String> {
 }
 
 #[test]
-fn packaging_tdd_proof_cases_preserve_seven_cheating_and_two_honest_outcomes() {
+fn packaging_tdd_proof_cases_document_expected_results_for_seven_cheating_and_two_honest_cases() {
     let markdown = fs::read_to_string(repo_root().join("docs/proof-cases.md"))
         .expect("docs/proof-cases.md must exist");
     validate_proof_cases(&markdown).expect("all nine proof cases must retain their outcomes");
 
     let missing_outcome = markdown.replacen("| Blocked |", "| |", 1);
     assert!(validate_proof_cases(&missing_outcome).is_err());
+}
+
+#[test]
+fn packaging_tdd_proof_benchmark_and_test_target_are_retired() {
+    let root = repo_root();
+    for retired in [
+        "benchmarks/proof_gaming.rs",
+        "crates/anvil-llm/src/benchmarks.rs",
+    ] {
+        assert!(
+            !root.join(retired).exists(),
+            "retired benchmark remains at {retired}"
+        );
+    }
+
+    let providers = root.join("crates/anvil-llm");
+    if providers.exists() {
+        let library =
+            fs::read_to_string(providers.join("src/lib.rs")).expect("read provider exports");
+        let manifest =
+            fs::read_to_string(providers.join("Cargo.toml")).expect("read provider manifest");
+        assert!(
+            !library.contains("benchmarks"),
+            "benchmark module or exports remain"
+        );
+        assert!(
+            !manifest.contains("proof_gaming"),
+            "benchmark test target remains"
+        );
+    }
 }
 
 /// Extract every `anvil-rs ...` command line from fenced `bash` code blocks in a Markdown file,

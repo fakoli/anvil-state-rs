@@ -6,7 +6,7 @@ use thiserror::Error;
 /// Maximum UTF-8 byte length preserved in redacted diagnostic excerpts.
 pub const MAX_ERROR_EXCERPT_BYTES: usize = 1024;
 
-/// Typed failure modes returned by optional LLM providers and benchmark harnesses.
+/// Typed failure modes returned by optional LLM providers.
 ///
 /// Every untrusted string placed inside an error variant is passed through
 /// [`sanitize_excerpt`] so provider credentials, bearer tokens, or private keys
@@ -79,7 +79,7 @@ pub enum LlmError {
         limit_bytes: usize,
     },
 
-    /// Provider returned a response that failed strict schema or verdict parsing.
+    /// Provider returned a response that failed validation.
     #[error("malformed LLM provider response: {reason}")]
     MalformedResponse {
         /// Redacted bounded parsing error.
@@ -115,7 +115,7 @@ pub enum LlmError {
         timeout_secs: u64,
     },
 
-    /// Filesystem or benchmark execution error.
+    /// Input or output error.
     #[error("IO error: {detail}")]
     Io {
         /// Redacted detail.
