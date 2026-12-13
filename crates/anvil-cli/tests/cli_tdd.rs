@@ -9834,16 +9834,21 @@ fn lookup_empty_lists_write_zero_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path();
     lease_command(repo, "lead", &["init"], true);
-    for (args, key) in [(&["list"][..], "tasks"), (&["prd", "list"][..], "prds")] {
+    for (args, key) in [
+        (&["list"][..], "tasks"),
+        (&["task", "list"][..], "tasks"),
+        (&["prd", "list"][..], "prds"),
+    ] {
         let result = lease_command(repo, "lead", args, true);
         assert_eq!(result["data"][key], serde_json::json!([]));
     }
     assert_eq!(
         [
             lookup_text(repo, &["list"]),
+            lookup_text(repo, &["task", "list"]),
             lookup_text(repo, &["prd", "list"])
         ],
-        ["", ""]
+        ["", "", ""]
     );
 }
 

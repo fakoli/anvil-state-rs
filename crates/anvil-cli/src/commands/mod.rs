@@ -488,6 +488,13 @@ pub fn dispatch(
         }
         other => {
             let ws = resolve_workspace(global, None)?;
+            let list = matches!(
+                &other,
+                Commands::List(_)
+                    | Commands::Task(TaskArgs {
+                        action: tasks::TaskCommand::List(_)
+                    })
+            );
             let (text, data) = match other {
                 Commands::Status => handle_status(global, &ws)?,
                 Commands::Plan(args) => handle_plan(args, global, &ws, now)?,
@@ -495,10 +502,7 @@ pub fn dispatch(
                 Commands::Review(args) => handle_review(args, global, &ws, now)?,
                 Commands::Next(args) => handle_next(args, global, &ws, now)?,
                 Commands::Show(args) => handle_show(args, global, &ws)?,
-                Commands::List(args) => {
-                    let (text, data) = handle_list(args, global, &ws)?;
-                    return Ok(list_output(text, data, global));
-                }
+                Commands::List(args) => handle_list(args, global, &ws)?,
                 Commands::Task(args) => handle_task(args, global, &ws, now)?,
                 Commands::Add(args) => handle_add(args, global, &ws, now)?,
                 Commands::Claim(args) => handle_claim(args, global, &ws, now)?,
@@ -536,6 +540,9 @@ pub fn dispatch(
                     ));
                 }
             };
+            if list {
+                return Ok(list_output(text, data, global));
+            }
             Ok(CommandOutput::ok(text, data))
         }
     }

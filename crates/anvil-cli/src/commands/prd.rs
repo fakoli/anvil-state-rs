@@ -899,21 +899,24 @@ pub fn handle_prd(
                     .or_default()
                     .insert(claim.holder.to_string());
             }
-            let mut rows = Vec::with_capacity(prds.len());
-            let mut items = Vec::with_capacity(prds.len());
+            let mut rows = Vec::new();
+            let mut items = Vec::new();
             for prd in prds {
                 let holders: Vec<_> = holders_by_prd
                     .remove(&prd.prd_id)
                     .unwrap_or_default()
                     .into_iter()
                     .collect();
-                rows.push(super::lookup_row(
-                    prd.prd_id.as_str(),
-                    &prd.status.to_string(),
-                    &holders,
-                    &prd.title,
-                    false,
-                ));
+                if !global.json {
+                    rows.push(super::lookup_row(
+                        prd.prd_id.as_str(),
+                        &prd.status.to_string(),
+                        &holders,
+                        &prd.title,
+                        false,
+                    ));
+                    continue;
+                }
                 let mut item = if global.full {
                     serde_json::to_value(&prd)?
                 } else {
@@ -930,8 +933,11 @@ pub fn handle_prd(
                 item["holders"] = json!(holders);
                 items.push(item);
             }
+            if !global.json {
+                return Ok((rows.join("\n"), Value::Null));
+            }
             Ok((
-                rows.join("\n"),
+                String::new(),
                 json!({
                     "compact": !global.full,
                     "managed_prds_dir": ws.managed_prds_dir.display().to_string(),
