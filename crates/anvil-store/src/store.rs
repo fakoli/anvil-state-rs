@@ -251,6 +251,7 @@ pub(crate) struct SidecarLockGuard {
 }
 
 pub(crate) fn acquire_sidecar_lock(state_dir: &Path) -> Result<SidecarLockGuard, StoreError> {
+    crate::prd_store::validate_native_state_path(state_dir)?;
     let lock_path = state_dir.join(STATE_LOCK_FILENAME);
     let (file, created) = open_regular_file(&lock_path, RegularOpenMode::ReadWriteOrCreate)?;
     if created {
@@ -278,6 +279,7 @@ impl Store {
         policy: EvidenceGatePolicy,
     ) -> Result<Self, StoreError> {
         let dir = state_dir.as_ref().to_path_buf();
+        crate::prd_store::validate_native_state_path(&dir)?;
         fs::create_dir_all(&dir)?;
         let lock = acquire_sidecar_lock(&dir)?;
 
@@ -305,6 +307,7 @@ impl Store {
     /// Open an existing initialized v2 state directory.
     pub fn open(state_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         let dir = state_dir.as_ref().to_path_buf();
+        crate::prd_store::validate_native_state_path(&dir)?;
         let events_path = dir.join(EVENTS_LOG_FILENAME);
         let audit_path = dir.join(AUDIT_LOG_FILENAME);
         let lock_path = dir.join(STATE_LOCK_FILENAME);
@@ -2005,6 +2008,7 @@ impl Store {
         state_dir: impl AsRef<Path>,
     ) -> Result<(Self, ReplayReport), StoreError> {
         let dir = state_dir.as_ref().to_path_buf();
+        crate::prd_store::validate_native_state_path(&dir)?;
         let events_path = dir.join(EVENTS_LOG_FILENAME);
         if !inspect_regular_file(&events_path)? {
             return Err(StoreError::NotInitialized(dir.display().to_string()));
@@ -3249,6 +3253,7 @@ impl ReadOnlyStore {
     /// Open an initialized v2 state directory strictly read-only (`SQLITE_OPEN_READ_ONLY`).
     pub fn open(state_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         let dir = state_dir.as_ref().to_path_buf();
+        crate::prd_store::validate_native_state_path(&dir)?;
         let events_path = dir.join(EVENTS_LOG_FILENAME);
         let db_path = dir.join(STATE_DB_FILENAME);
         let events_exists = inspect_regular_file(&events_path)?;

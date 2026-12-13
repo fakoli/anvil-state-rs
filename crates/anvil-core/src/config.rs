@@ -150,10 +150,10 @@ impl Default for YamlLimits {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StateLayout {
-    /// Shared per-project workspace under `~/.anvil/workspaces/<name>-<hash8>/.anvil/`.
+    /// Shared per-project workspace under `~/.anvil-rs/workspaces/<name>-<hash8>/.anvil-rs/`.
     #[default]
     Home,
-    /// Legacy in-repository `<repo>/.anvil/` layout.
+    /// Explicit in-repository `<repo>/.anvil-rs/` layout.
     Local,
 }
 
@@ -1209,12 +1209,25 @@ fn is_effectively_empty_yaml(yaml: &str) -> bool {
 /// On Unix, opens with `O_NONBLOCK` so named pipes (FIFOs) cannot hang the loader
 /// before the regular-file check rejects them.
 pub fn read_bounded_utf8_file(path: &Path, limits: YamlLimits) -> Result<String, ConfigError> {
+    read_config_text(path, limits, false)
+}
+
+fn read_config_text(
+    path: &Path,
+    limits: YamlLimits,
+    no_follow: bool,
+) -> Result<String, ConfigError> {
+    if no_follow && fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(ConfigError::NotRegularFile {
+            path: path.display().to_string(),
+        });
+    }
     let mut open_opts = fs::OpenOptions::new();
     open_opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        open_opts.custom_flags(libc::O_NONBLOCK);
+        open_opts.custom_flags(libc::O_NONBLOCK | if no_follow { libc::O_NOFOLLOW } else { 0 });
     }
 
     let file = open_opts.open(path).map_err(|err| {
@@ -1268,6 +1281,15 @@ pub fn load_config_layer_from_path(
     limits: YamlLimits,
 ) -> Result<ConfigLayer, ConfigError> {
     let text = read_bounded_utf8_file(path, limits)?;
+    load_config_layer_from_str(&text, limits)
+}
+
+/// Load a native state layer without following a redirected config file.
+pub fn load_workspace_config_layer(
+    path: &Path,
+    limits: YamlLimits,
+) -> Result<ConfigLayer, ConfigError> {
+    let text = read_config_text(path, limits, true)?;
     load_config_layer_from_str(&text, limits)
 }
 
@@ -1727,8 +1749,22 @@ pub fn load_config_with_checker(
     opts: &ConfigLoadOptions<'_>,
     checker: &dyn RepoProvenanceChecker,
 ) -> Result<AnvilConfig, ConfigError> {
+    load_layers(opts, checker, load_config_layer_from_path)
+}
+
+/// Native workspaces never follow configuration symlinks. The general-purpose
+/// loader still supports Git provenance checks for explicitly supplied links.
+pub fn load_workspace_config(opts: &ConfigLoadOptions<'_>) -> Result<AnvilConfig, ConfigError> {
+    load_layers(opts, &GitProvenanceChecker, load_workspace_config_layer)
+}
+
+fn load_layers(
+    opts: &ConfigLoadOptions<'_>,
+    checker: &dyn RepoProvenanceChecker,
+    read_layer: fn(&Path, YamlLimits) -> Result<ConfigLayer, ConfigError>,
+) -> Result<AnvilConfig, ConfigError> {
     let global_layer = match opts.global_path {
-        Some(path) => match load_config_layer_from_path(path, opts.limits) {
+        Some(path) => match read_layer(path, opts.limits) {
             Ok(layer) => layer,
             Err(ConfigError::FileNotFound { .. }) => ConfigLayer::default(),
             Err(err) => return Err(err),
@@ -1737,7 +1773,7 @@ pub fn load_config_with_checker(
     };
 
     let project_layer = match opts.project_path {
-        Some(path) => match load_config_layer_from_path(path, opts.limits) {
+        Some(path) => match read_layer(path, opts.limits) {
             Ok(layer) => {
                 let forbidden = layer.forbidden_tracked_keys();
                 if !forbidden.is_empty() && checker.is_repository_controlled(path) {

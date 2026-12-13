@@ -407,16 +407,28 @@ def cleanup_containers(
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         errors.append(f"container lookup failed: {exc}")
         leftovers = [known_container] if known_container else []
+    removal_errors: list[str] = []
     for container in leftovers:
         try:
             docker.force_remove_container(container)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-            errors.append(f"cannot remove container {container}: {exc}")
+            removal_errors.append(f"cannot remove container {container}: {exc}")
+    # A concurrent --rm can win the race with explicit removal. Only a verified
+    # empty label query resolves that error. Never retry a failed inspection.
     try:
-        return len(docker.list_containers_by_label(label_filter))
+        remaining = docker.list_containers_by_label(label_filter)
+        for _ in range(10):
+            if not remaining:
+                return 0
+            time.sleep(0.1)
+            remaining = docker.list_containers_by_label(label_filter)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        errors.extend(removal_errors)
         errors.append(f"container cleanup could not be verified: {exc}")
         return None
+    if remaining:
+        errors.extend(removal_errors)
+    return len(remaining)
 
 
 def run_smoke_suite(

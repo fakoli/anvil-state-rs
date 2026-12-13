@@ -247,6 +247,25 @@ class ContainerAcceptanceTests(unittest.TestCase):
         self.assertIn("--rm", args)
         self.assertIn("-d", args)
 
+    def test_cleanup_waits_for_automatic_removal_and_fails_closed_on_persistent_errors(self) -> None:
+        for final_count in (0, 1, None):
+            fake = FakeDockerClient()
+            errors: list[str] = []
+            seen = ["removing"]
+            final = {0: [], 1: seen, None: RuntimeError("ps failed")}[final_count]
+            with (
+                self.subTest(final_count=final_count),
+                mock.patch.object(fake, "list_containers_by_label", side_effect=[seen, seen] + [final] * 20),
+                mock.patch.object(fake, "force_remove_container", side_effect=RuntimeError("removal in progress")),
+                mock.patch.object(ca.time, "sleep") as sleep,
+            ):
+                count = ca.cleanup_containers(fake, "run=test", "removing", errors)
+                self.assertEqual(count, final_count)
+                self.assertEqual(bool(errors), final_count != 0)
+                self.assertLessEqual(sleep.call_count, 10)
+                if final_count is None:
+                    self.assertIn("ps failed", " ".join(errors))
+
     def test_smoke_reports_inspection_failures_and_attempts_named_cleanup(self) -> None:
         for first_scan in (RuntimeError("ps failed"), ["anvil-smoke-failed"]):
             fake = FakeDockerClient()

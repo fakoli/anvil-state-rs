@@ -21,8 +21,7 @@ use anvil_core::{
     ClosureResolution, ConfigError, ConfigLayer, DependencyEdit, DependencyGraph, EventPayload,
     MIN_DELEGATED_REVIEW_RECEIPTS, ParsedPrd, PrdId, PrdStatus, ProofId, ScoringInput, TaskId,
     TaskStatus, Timestamp, TrustList, VerificationContract, YamlLimits, apply_dependency_edits,
-    load_config_layer_from_path, load_or_create_signer, normalize_conflict_path, parse_prd,
-    score_task, sign_acceptance_proof,
+    load_or_create_signer, normalize_conflict_path, parse_prd, score_task, sign_acceptance_proof,
 };
 use anvil_protocol::v2::{
     API_V2_VERSION, ActionOutcomeV2, BundleCheckpointOutcomeV2, BundleClaimOutcomeV2,
@@ -995,17 +994,18 @@ fn resolve_signing_and_trust_paths(
 ) -> Result<(PathBuf, PathBuf), ApiError> {
     ensure_no_symlink_under(&repo.state_dir, Path::new("config.yaml"))?;
     let cfg_path = repo.state_dir.join("config.yaml");
-    let layer = match load_config_layer_from_path(&cfg_path, YamlLimits::default()) {
-        Ok(layer) => layer,
-        Err(ConfigError::FileNotFound { .. }) => ConfigLayer::default(),
-        Err(err) => {
-            return Err(ApiError::bad_gateway(
-                "config_error",
-                err.to_string(),
-                forbidden,
-            ));
-        }
-    };
+    let layer =
+        match anvil_core::config::load_workspace_config_layer(&cfg_path, YamlLimits::default()) {
+            Ok(layer) => layer,
+            Err(ConfigError::FileNotFound { .. }) => ConfigLayer::default(),
+            Err(err) => {
+                return Err(ApiError::bad_gateway(
+                    "config_error",
+                    err.to_string(),
+                    forbidden,
+                ));
+            }
+        };
 
     let keys_dir = match layer.keys_dir {
         Some(custom) => {

@@ -8114,3 +8114,45 @@ fn cli_packet_context_preserves_controls_and_refuses_unverified_source_or_unsafe
     ));
     refuses();
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_rejects_legacy_config_file_symlinks_before_loading_any_layer() {
+    for layer in ["global", "project", "home-workspace"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        let legacy = home.join(".anvil");
+        let sentinel = legacy.join("config.yaml");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(&sentinel, "state_layout: SymlinkGuard\n").unwrap();
+        let config_dir = match layer {
+            "global" => home.join(".anvil-rs"),
+            "project" => repo.join(".anvil-rs"),
+            _ => {
+                anvil_store::resolve_workspace_paths(&repo, &home, anvil_core::StateLayout::Home)
+                    .unwrap()
+                    .state_dir
+            }
+        };
+        fs::create_dir_all(&config_dir).unwrap();
+        let config = config_dir.join("config.yaml");
+        std::os::unix::fs::symlink(&sentinel, &config).unwrap();
+        for args in [
+            &["--json", "status"][..],
+            &["--json", "web", "enroll", "--read-only"],
+        ] {
+            let (ok, json, _, stderr) =
+                run_cli_with_env(Some(&repo), &[("HOME", home.to_str().unwrap())], args);
+            assert!(!ok, "{layer} {args:?} {json}");
+            assert_eq!(
+                json["error"]["code"], "config_error",
+                "{layer} {args:?} {json} {stderr}"
+            );
+            assert!(!json.to_string().contains("SymlinkGuard"), "{layer} {json}");
+            assert!(!stderr.contains("SymlinkGuard"));
+        }
+        assert_eq!(fs::read_link(config).unwrap(), sentinel);
+    }
+}

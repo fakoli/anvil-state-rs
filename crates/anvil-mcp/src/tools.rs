@@ -27,10 +27,9 @@ use anvil_core::{
     TransitionError, TrustList, VerificationContract, WorkPacketInput, WorktreeKind, YamlLimits,
     assess_behavioral_readiness_with_profile, canonical_json_bytes_with_limits, derive_review_tier,
     diagnose_next_offer, enforce_evidence_gate, evaluate_delegated_review_receipts,
-    is_collect_only_test_command, load_config, normalize_conflict_path, parse_prd,
-    preview_evidence_gate, project_evidence_preflight, redact_json_value, redact_text,
-    render_attempt_view, render_work_packet, score_task, sha256_hex, sign_acceptance_proof,
-    within_risk_ceiling,
+    is_collect_only_test_command, normalize_conflict_path, parse_prd, preview_evidence_gate,
+    project_evidence_preflight, redact_json_value, redact_text, render_attempt_view,
+    render_work_packet, score_task, sha256_hex, sign_acceptance_proof, within_risk_ceiling,
 };
 use anvil_store::is_initialized_state_dir;
 use anvil_store::{
@@ -1367,14 +1366,12 @@ fn regular_config_if_present(path: &Path) -> Result<Option<PathBuf>, ToolError> 
 }
 
 fn load_config_best_effort(
-    repo_root: &Path,
+    local_state_dir: &Path,
     state_dir: &Path,
     env: &EnvLookup,
 ) -> Result<AnvilConfig, ToolError> {
     let state_cfg = state_dir.join("config.yaml");
-    let repo_cfg = anvil_store::local_rust_state_dir(repo_root)
-        .map_err(|err| ToolError::InvalidStateRoot(bound_error_message(&err.to_string())))?
-        .join("config.yaml");
+    let repo_cfg = local_state_dir.join("config.yaml");
     // Fail closed if any candidate `config.yaml` is a symlink, FIFO, or non-regular file.
     let project_path = match regular_config_if_present(&state_cfg)? {
         Some(p) => Some(p),
@@ -1386,7 +1383,7 @@ fn load_config_best_effort(
             None => None,
         };
 
-    let cfg = load_config(&ConfigLoadOptions {
+    let cfg = anvil_core::config::load_workspace_config(&ConfigLoadOptions {
         global_path: global_path.as_deref(),
         project_path: project_path.as_deref(),
         cli_overrides: ConfigLayer::default(),
@@ -1416,7 +1413,7 @@ fn resolve_from_repo_path(
     } else if is_initialized_state_dir(&local_state_dir) {
         StateLayout::Local
     } else {
-        let cfg = load_config_best_effort(&canonical_repo_root, &local_state_dir, env)?;
+        let cfg = load_config_best_effort(&local_state_dir, &local_state_dir, env)?;
         let layout = cfg.state_layout;
         cached_local_config = Some(cfg);
         layout
@@ -1445,7 +1442,7 @@ fn resolve_from_repo_path(
     {
         cfg
     } else {
-        load_config_best_effort(&paths.canonical_repo_root, &paths.state_dir, env)?
+        load_config_best_effort(&local_state_dir, &paths.state_dir, env)?
     };
     Ok(ResolvedWorkspace {
         working_dir: working_dir.to_path_buf(),
@@ -1534,7 +1531,9 @@ fn resolve_workspace(
             .map(Path::to_path_buf)
             .unwrap_or_else(|| state_dir.clone());
         let managed_prds_dir = state_dir.join(MANAGED_PRDS_DIRNAME);
-        let config = load_config_best_effort(&repo_root, &state_dir, env)?;
+        let local_state_dir = anvil_store::local_rust_state_dir(&repo_root)
+            .map_err(|err| ToolError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
+        let config = load_config_best_effort(&local_state_dir, &state_dir, env)?;
         return Ok(ResolvedWorkspace {
             working_dir,
             checkout_root,

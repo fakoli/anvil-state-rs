@@ -284,6 +284,16 @@ fn reject_legacy_root(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Guard each native store open, including state paths retained between web requests.
+/// Do not read database contents here. Opening and replay have their own integrity checks.
+pub(crate) fn validate_native_state_path(path: &Path) -> Result<(), StoreError> {
+    validate_path_syntax(path, "state directory")?;
+    reject_legacy_root(path)?;
+    let absolute = std::path::absolute(path)?;
+    reject_legacy_root(&absolute)?;
+    validate_directory_target_no_symlinks(&absolute, "state directory")
+}
+
 /// Validate the local configuration directory before discovery, even for home or direct layouts.
 pub fn local_rust_state_dir(canonical_root: &Path) -> Result<PathBuf, StoreError> {
     reject_legacy_root(canonical_root)?;

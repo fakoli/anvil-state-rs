@@ -953,3 +953,53 @@ fn audit_jsonl_redacts_secrets_from_rejected_errors_and_noops_before_truncation(
     assert_eq!(parsed[0].kind, AuditKind::Rejection);
     assert_eq!(parsed[1].kind, AuditKind::IdempotentNoOp);
 }
+
+#[test]
+fn legacy_state_roots_reject_initialization_and_reopening() {
+    let parent = TempDir::new().unwrap();
+    let staged = TempDir::new_in(parent.path()).unwrap();
+    let _store = init_store(&staged);
+    let legacy = parent.path().join(".anvil");
+    let nested = legacy.join("nested");
+    let init = Store::init(
+        &nested,
+        ProjectId::new("refuse").unwrap(),
+        "Refuse",
+        actor("human:lead"),
+        ts("2026-01-01T00:00:00Z"),
+        EvidenceGatePolicy::default(),
+    );
+    assert!(init.is_err());
+    assert!(!legacy.exists());
+    fs::rename(staged.path(), &legacy).unwrap();
+    let before = fs::read(legacy.join(EVENTS_LOG_FILENAME)).unwrap();
+    assert!(Store::open(&legacy).is_err());
+    assert!(anvil_store::ReadOnlyStore::open(&legacy).is_err());
+    assert!(Store::replay_from_empty(&legacy).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&legacy, _store.state_dir()).unwrap();
+        assert!(_store.verify_head_parity().is_err());
+    }
+    assert_eq!(before, fs::read(legacy.join(EVENTS_LOG_FILENAME)).unwrap());
+}
+
+#[test]
+fn snapshot_paths_never_create_legacy_directories() {
+    let tmp = TempDir::new().unwrap();
+    let store = init_store(&tmp);
+    let legacy = tmp.path().join(".anvil");
+    let safe = tmp.path().join("backup");
+    let now = ts("2026-01-02T00:00:00Z");
+    assert!(
+        store
+            .create_online_snapshot_backup(legacy.join("backup"), now)
+            .is_err()
+    );
+    assert!(!legacy.exists());
+    store.create_online_snapshot_backup(&safe, now).unwrap();
+    assert!(anvil_store::restore_from_snapshot_backup(&safe, legacy.join("restore")).is_err());
+    assert!(!legacy.exists());
+    fs::rename(&safe, &legacy).unwrap();
+    assert!(anvil_store::verify_snapshot_backup(&legacy).is_err());
+}
