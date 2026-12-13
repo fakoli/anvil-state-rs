@@ -116,24 +116,37 @@ jobs:
             --skip cli_tdd_batched_plan_score_review_tasks_1000_tasks_under_1000ms_and_replay_identical \
             --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
             --skip server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
+            --skip store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
             --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
 
-      - name: Verify release SLOs (<10ms cold start, <20ms MCP p95, <50ms 1k snapshot, <1s 1k plan)
+      - name: Check batch replay and latency without competing store tests (debug)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p anvil-store --test store_tdd --color never -- \
+            --exact --test-threads=1 \
+            store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            | tee "$RUNNER_TEMP/store-batch.log"
+          # An exact filter that matches no tests also exits successfully.
+          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/store-batch.log"
+
+      - name: Verify release SLOs (<10ms cold start, <20ms MCP p95, <50ms 1k snapshot, <1s 1k plan and store batches)
         shell: bash
         env:
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           set -euo pipefail
-          cargo test --locked --release -p anvil-cli -p anvil-server \
+          cargo test --locked --release -p anvil-cli -p anvil-server -p anvil-store \
             --test cli_tdd --test mcp_cli_tdd --test serve_cli_tdd \
-            --test server_tdd --test snapshot_perf_tdd -- \
+            --test server_tdd --test snapshot_perf_tdd --test store_tdd -- \
             --exact --test-threads=1 --nocapture \
             cli_tdd_v02_parity_describe_cold_start_and_all_eight_capabilities_end_to_end \
             cli_tdd_batched_plan_score_review_tasks_1000_tasks_under_1000ms_and_replay_identical \
             mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
             serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path \
             server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
+            store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
             thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
 
   web-workbench:

@@ -520,6 +520,27 @@ fn ci_workflow_enforces_workspace_tests_clippy_and_dependency_policy_guards() {
         release_slo_script.contains("--nocapture"),
         "ci.yml release SLO step must print the measured latencies when it passes"
     );
+    let store_test = "store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks";
+    assert!(debug_test_script.contains(&format!("--skip {store_test}")));
+    let runs_store_test_serially = |script: &str| {
+        script.contains("-p anvil-store")
+            && script.contains("--test store_tdd")
+            && script.contains("--exact")
+            && script.contains("--test-threads=1")
+            && !script.contains("--skip")
+            && script.split_whitespace().any(|arg| arg == store_test)
+    };
+    assert!(
+        runs_store_test_serially(release_slo_script),
+        "release SLOs must run {store_test} serially"
+    );
+    assert!(
+        runs.iter().any(|(job, _, script)| job == "check"
+            && script.contains("cargo test")
+            && !script.contains("--release")
+            && runs_store_test_serially(script)),
+        "debug CI must run {store_test} serially"
+    );
     let tokens: Vec<&str> = debug_test_script.split_whitespace().collect();
     for pair in tokens.windows(2) {
         if pair[0] == "--skip" {
@@ -1947,7 +1968,7 @@ fn split_shell_tokens(line: &str) -> Vec<String> {
     tokens
 }
 
-fn prd_guide_sandbox() -> tempfile::TempDir {
+fn guide_sandbox() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir(temp.path().join("home")).unwrap();
     fs::create_dir(temp.path().join("repo")).unwrap();
@@ -2034,7 +2055,7 @@ fn packaging_tdd_prd_guide_examples_parse_and_assess_without_findings() {
     );
 
     // The scaffold is assessable even before init. Its prompts may still raise advisories.
-    let draft = prd_guide_sandbox();
+    let draft = guide_sandbox();
     let generated = run_prd_guide_command(&draft, template);
     let assessment = run_prd_guide_command(&draft, assess_file);
     assert_eq!(assessment["report"]["profile"], "rich");
@@ -2050,7 +2071,7 @@ fn packaging_tdd_prd_guide_examples_parse_and_assess_without_findings() {
             .unwrap_or_else(|| panic!("missing {profile} PRD example"));
         let (body, _) = rest.split_once("\n````\n").expect("unclosed PRD example");
         let markdown = format!("{body}\n");
-        let temp = prd_guide_sandbox();
+        let temp = guide_sandbox();
         let run = |args: &[&str]| run_prd_guide_command(&temp, args);
         fs::write(temp.path().join("repo/draft.md"), &markdown).unwrap();
         fs::create_dir(temp.path().join("repo/.anvil-rs")).unwrap();
@@ -2091,6 +2112,47 @@ fn packaging_tdd_prd_guide_examples_parse_and_assess_without_findings() {
             }
         }
     }
+}
+
+#[test]
+fn packaging_tdd_fresh_home_init_and_enrollment_use_only_rust_state() {
+    let temp = guide_sandbox();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    let rust_home = home.join(".anvil-rs");
+    assert!(home.read_dir().unwrap().next().is_none());
+    for args in [
+        ["init", "--layout", "home"],
+        ["web", "enroll", "--read-only"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_anvil-rs"))
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(!home.join(".anvil").exists());
+        assert!(!repo.join(".anvil").exists());
+        assert!(!repo.join(".anvil-rs").exists());
+    }
+    let catalog: Value =
+        serde_json::from_slice(&fs::read(rust_home.join("serve-catalog.json")).unwrap()).unwrap();
+    let entry = &catalog["repositories"][0];
+    assert_eq!(entry["native_writer"], false);
+    let state = Path::new(entry["state_dir"].as_str().unwrap());
+    assert!(state.starts_with(rust_home.join("workspaces").canonicalize().unwrap()));
+    assert!(state.join("state.db").is_file());
+    assert!(state.join("events.jsonl").is_file());
+}
+
+#[test]
+fn packaging_tdd_importer_fixtures_are_retired() {
+    let tests = repo_root().join("crates/anvil-cli/tests");
+    assert!(!tests.join("import_tdd.rs").exists());
+    assert!(!tests.join("fixtures/import").exists());
 }
 
 #[test]
@@ -2232,6 +2294,28 @@ fn validate_ci_container_smoke_policy(ci_raw: &str) -> Result<(), String> {
     let doc: Value =
         serde_saphyr::from_str(ci_raw).map_err(|e| format!("ci.yml is not valid YAML 1.2: {e}"))?;
 
+    // CI may use Python for packaging, but must start without Python Anvil state or fixtures.
+    let lower = ci_raw.to_ascii_lowercase();
+    for marker in [
+        "anvil-rs import",
+        "import_tdd",
+        "fixtures/import",
+        "anvil_home",
+        "anvil_root",
+        "anvil_legacy_home_dir",
+        "/host-anvil",
+    ] {
+        if lower.contains(marker) {
+            return Err(format!("ci.yml references retired setup `{marker}`"));
+        }
+    }
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-')
+        .any(|part| part == ".anvil")
+    {
+        return Err("ci.yml must not depend on Python .anvil state".to_owned());
+    }
+
     // 1. Top-level permissions stay strictly read-only (`contents: read` only); no package publish perms.
     let perms = doc
         .get("permissions")
@@ -2250,6 +2334,19 @@ fn validate_ci_container_smoke_policy(ci_raw: &str) -> Result<(), String> {
 
     // 2. Every job must forbid permission escalation and enforce `persist-credentials: false` on checkout.
     for (job_name, job_val) in jobs {
+        for name in [
+            job_name.as_str(),
+            job_val["name"].as_str().unwrap_or_default(),
+        ] {
+            if name
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| {
+                    word.eq_ignore_ascii_case("import") || word.eq_ignore_ascii_case("importer")
+                })
+            {
+                return Err(format!("ci.yml must not include importer job `{name}`"));
+            }
+        }
         if job_val.get("permissions").is_some() {
             return Err(format!(
                 "ci.yml job `{job_name}` must not declare job-level permissions escalation"
@@ -2385,6 +2482,28 @@ fn packaging_tdd_ci_container_smoke_policy_and_negative_mutations() {
     // Live `.github/workflows/ci.yml` must pass all container-smoke, least-privilege, and isolation guards.
     validate_ci_container_smoke_policy(&ci_raw)
         .unwrap_or_else(|e| panic!("ci.yml failed container smoke policy audit: {e}"));
+
+    let importer_job = ci_raw.replacen(
+        "jobs:",
+        "jobs:\n  legacy-import:\n    steps:\n      - run: echo legacy",
+        1,
+    );
+    assert!(validate_ci_container_smoke_policy(&importer_job).is_err());
+    for step in [
+        "anvil-rs import --source /host-anvil",
+        "cargo test --test import_tdd",
+        "test -d $HOME/.anvil",
+    ] {
+        let with_legacy_step = ci_raw.replacen(
+            "run: python3 scripts/container_acceptance.py",
+            &format!("run: {step} && python3 scripts/container_acceptance.py"),
+            1,
+        );
+        assert!(
+            validate_ci_container_smoke_policy(&with_legacy_step).is_err(),
+            "CI must reject `{step}`"
+        );
+    }
 
     // Negative mutation 1: removing `persist-credentials: false` must fail the audit.
     let no_persist_false =
