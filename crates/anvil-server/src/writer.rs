@@ -1685,7 +1685,6 @@ fn exec_confirm_plan_prd(
         });
     }
 
-    let mut llm_generated: u64 = 0;
     for extra in extra_tasks {
         if !known_ids.insert(extra.task_id.to_string()) {
             continue;
@@ -1712,9 +1711,9 @@ fn exec_confirm_plan_prd(
             depends_on: filtered_deps,
             verification_contract: VerificationContract::default(),
         });
-        llm_generated = llm_generated.saturating_add(1);
     }
 
+    let llm_generated = u64::try_from(extras.len()).unwrap_or(u64::MAX);
     store
         .create_plan_with_extras(&prd, planned, extras, actor, now)
         .map_err(|e| map_store_error(&e, &forbidden))?;

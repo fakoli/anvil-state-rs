@@ -1694,6 +1694,55 @@ async fn confirm_prd_action(
     Ok(Json(doc))
 }
 
+struct PlanSource {
+    revision: u64,
+    digest: String,
+    markdown: String,
+    parsed: anvil_core::ParsedPrd,
+    prepared: Vec<crate::writer::PreparedPlanTask>,
+}
+
+fn read_plan_source(
+    conn: &rusqlite::Connection,
+    repo: &EnrolledRepository,
+    id: &anvil_core::PrdId,
+    expected: Option<(u64, &str)>,
+) -> Result<PlanSource, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let prd = anvil_store::PrdView::load(conn, id)
+        .map_err(|error| crate::error::map_store_error(&error, &forbidden))?;
+    if expected
+        .is_some_and(|(revision, digest)| revision != prd.revision || digest != prd.content_sha256)
+    {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "PRD changed since plan preview. Preview again.",
+        ));
+    }
+    let markdown = read_managed_prd_markdown(&repo.state_dir, id.as_str())?.ok_or_else(|| {
+        ApiError::conflict(
+            "content_unavailable",
+            "Managed PRD markdown is unavailable for planning.",
+        )
+    })?;
+    let parsed =
+        parse_prd(&markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
+    let prepared = prepare_validated_plan_tasks(id, &parsed, &prd.content_sha256)?;
+    prd.validate_approval().map_err(|_| {
+        ApiError::conflict(
+            "prd_not_approved",
+            "Approve the current PRD revision before planning.",
+        )
+    })?;
+    Ok(PlanSource {
+        revision: prd.revision,
+        digest: prd.content_sha256,
+        markdown,
+        parsed,
+        prepared,
+    })
+}
+
 async fn preview_plan_prd(
     State(state): State<Arc<AppState>>,
     AxumPath(repository_id): AxumPath<String>,
@@ -1743,36 +1792,12 @@ async fn preview_plan_prd(
         (None, None)
     };
 
-    let pid_c = canon_prd.to_string();
-    let canon_prd_c = canon_prd.clone();
-    let raw_pid = prd_id.clone();
-    let repo_root_c = repo.repo_root.clone();
-    let state_dir_c = repo.state_dir.clone();
+    let preview_repo = repo.clone();
     let (rev, sha, task_count) = state
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
-            let row: Option<(i64, String)> = conn
-                .query_row(
-                    "SELECT revision, content_sha256 FROM prds WHERE prd_id = ?1 OR prd_id = ?2 LIMIT 1",
-                    params![pid_c, raw_pid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let Some((r, sha)) = row else {
-                return Err(ApiError::not_found("prd_not_found", "PRD does not exist."));
-            };
-            let Some(md) = read_managed_prd_markdown(&state_dir_c, &pid_c)? else {
-                return Err(ApiError::conflict(
-                    "content_unavailable",
-                    "Managed PRD markdown is unavailable for planning.",
-                ));
-            };
-            let parsed = parse_prd(&md)
-                .map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-            let _ = prepare_validated_plan_tasks(&canon_prd_c, &parsed, &sha)?;
-            Ok((u64::try_from(r).unwrap_or(1), sha, parsed.tasks.len()))
+            let plan = read_plan_source(conn, &preview_repo, &canon_prd, None)?;
+            Ok((plan.revision, plan.digest, plan.prepared.len()))
         })
         .await?;
 
@@ -1906,42 +1931,27 @@ async fn confirm_plan_prd(
 
         // Read PRD & verify live CAS BEFORE spawning the local CLI subprocess.
         let canon_prd = normalize_prd_id(&prd_id)?;
-        let pid_c = canon_prd.to_string();
-        let raw_pid = prd_id.clone();
         let canon_prd_c = canon_prd.clone();
         let expected_sha_c = expected_source_sha256.clone();
-        let repo_root_c = repo.repo_root.clone();
-        let state_dir_c = repo.state_dir.clone();
+        let confirmation_repo = repo.clone();
         let (markdown, existing_ids, parsed_summary) = state
             .read_pool
             .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-                let f = [repo_root_c.as_path(), state_dir_c.as_path()];
-                let row: Option<(i64, String)> = conn
-                    .query_row(
-                        "SELECT revision, content_sha256 FROM prds WHERE prd_id = ?1 OR prd_id = ?2 LIMIT 1",
-                        params![pid_c, raw_pid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &f))?;
-                let Some((r, sha)) = row else {
-                    return Err(ApiError::not_found("prd_not_found", "PRD does not exist."));
-                };
-                if u64::try_from(r).unwrap_or(0) != expected_revision || sha != expected_sha_c {
-                    return Err(ApiError::conflict(
-                        "stale_state",
-                        "PRD changed since plan preview. Preview again.",
-                    ));
-                }
-                let Some(md) = read_managed_prd_markdown(&state_dir_c, &pid_c)? else {
-                    return Err(ApiError::conflict(
-                        "content_unavailable",
-                        "Managed PRD markdown is unavailable for planning.",
-                    ));
-                };
-                let parsed = parse_prd(&md)
-                    .map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-                let prepared = prepare_validated_plan_tasks(&canon_prd_c, &parsed, &sha)?;
+                let f = [
+                    confirmation_repo.repo_root.as_path(),
+                    confirmation_repo.state_dir.as_path(),
+                ];
+                let PlanSource {
+                    markdown: md,
+                    parsed,
+                    prepared,
+                    ..
+                } = read_plan_source(
+                    conn,
+                    &confirmation_repo,
+                    &canon_prd_c,
+                    Some((expected_revision, &expected_sha_c)),
+                )?;
                 let mut existing: HashSet<String> = HashSet::new();
                 let mut stmt = conn
                     .prepare_cached("SELECT task_id FROM tasks")
@@ -1950,9 +1960,9 @@ async fn confirm_plan_prd(
                     .query_map([], |row| row.get::<_, String>(0))
                     .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &f))?;
                 for r in rows {
-                    existing.insert(
-                        r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &f))?,
-                    );
+                    existing.insert(r.map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &f)
+                    })?);
                 }
                 let mut summary = Vec::with_capacity(parsed.tasks.len());
                 for (pt, prep) in parsed.tasks.iter().zip(prepared) {

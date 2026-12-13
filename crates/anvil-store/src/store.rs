@@ -618,7 +618,7 @@ impl Store {
         {
             return Err(stale("Restore the managed PRD or parse it again.").into());
         }
-        prd_approval_lineage_from_view(&prd).validate_approved(&prd.prd_id)?;
+        prd.validate_approval()?;
         if !source
             .tasks
             .iter()
@@ -661,7 +661,7 @@ impl Store {
         let current = projection::load_prd(conn, prd_id)?;
         self.check_inspected_prd(lock, inspected, &current)?;
         if current.material_sha256.is_some() {
-            prd_approval_lineage_from_view(&current).validate_approved(prd_id)?;
+            current.validate_approval()?;
         }
         Ok(())
     }
@@ -4070,6 +4070,18 @@ fn load_project_id(conn: &Connection) -> Result<ProjectId, StoreError> {
             id: "meta.project_id".to_owned(),
         })?;
     Ok(ProjectId::new(raw)?)
+}
+
+impl PrdView {
+    /// Read the current PRD in the caller's existing read transaction.
+    pub fn load(conn: &Connection, prd_id: &PrdId) -> Result<Self, StoreError> {
+        projection::load_prd(conn, prd_id)
+    }
+
+    /// Check the complete approval lineage without loading historical revisions.
+    pub fn validate_approval(&self) -> Result<(), TransitionError> {
+        prd_approval_lineage_from_view(self).validate_approved(&self.prd_id)
+    }
 }
 
 fn prd_approval_lineage_from_view(prd: &PrdView) -> PrdApprovalLineage {
