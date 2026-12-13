@@ -109,14 +109,21 @@ export function SettingsModal({ open, client, onClose }: SettingsModalProps) {
             </button>
           </div>
         </div>
-        <p className="pane-muted">Read-only web settings for this host. Project settings can differ.</p>
+        <p className="pane-muted">
+          Read-only web settings. These values do not control claim leases or verification timeouts.
+        </p>
         {loading && <p role="status">Loading settings…</p>}
         {error && <div className="status-banner" role="alert">{error}</div>}
         {settings && (
           <div className="settings-body">
+            <p>
+              {settings.exists
+                ? "Saved values from web-settings.yaml. Missing fields use built-in defaults."
+                : "No web-settings.yaml file found. Showing built-in defaults."}
+            </p>
             <dl className="settings-fields-grid">
               <div className="host-diag-card">
-                <dt className="editor-label">Default claim lease</dt>
+                <dt className="editor-label">Lease duration</dt>
                 <dd>{settings.default_lease_secs} seconds</dd>
               </div>
               <div className="host-diag-card">
@@ -125,7 +132,7 @@ export function SettingsModal({ open, client, onClose }: SettingsModalProps) {
               </div>
             </dl>
             <p className="pane-muted">
-              {settings.exists ? "Web settings file" : "Built-in defaults"} · digest {settings.config_digest.slice(0, 12)}
+              Settings digest {settings.config_digest.slice(0, 12)}
             </p>
           </div>
         )}

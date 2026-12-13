@@ -13,11 +13,10 @@ use anvil_core::{
     CapturedCommandProof, ClaimId, ClaimStatus, CommandProof, EvidenceCategory,
     EvidenceGateSubmission, EvidencePreflightInput, LocalCommandRunner, PacketClaimRef,
     PacketDependencyRef, PacketError, ProofId, ProofKind, RequiredProofSpec, ReviewerReceipt,
-    TaskId, TaskPriority, TaskStatus, TaskType, Timestamp, TrustList, VerificationOutcome,
-    VerificationRequest, WorkPacketInput, WorktreeKind, canonical_json_bytes,
-    load_or_create_signer, normalize_conflict_path, preview_evidence_gate,
-    project_evidence_preflight, redact_json_value, redact_text, render_attempt_view,
-    render_work_packet, sha256_hex, verify_task_commands_outcome,
+    TaskId, TaskStatus, TaskType, Timestamp, TrustList, VerificationOutcome, VerificationRequest,
+    WorkPacketInput, WorktreeKind, canonical_json_bytes, load_or_create_signer,
+    normalize_conflict_path, preview_evidence_gate, project_evidence_preflight, redact_json_value,
+    redact_text, render_attempt_view, render_work_packet, sha256_hex, verify_task_commands_outcome,
 };
 use anvil_git::{ClaimIsolationMode, IsolationAction};
 use anvil_store::{Store, TaskView, normalize_conflict_group_id};
@@ -124,7 +123,7 @@ pub struct ClaimArgs {
     pub claim_id: Option<String>,
 
     /// Acknowledge the forced release of your previous claim before reclaiming this task.
-    #[arg(long, value_name = "CLAIM_ID")]
+    #[arg(long, value_name = "CLAIM_ID", requires = "task_id")]
     pub acknowledge_release: Option<String>,
 
     /// Lease TTL in seconds (defaults to configured `default_lease_secs`).
@@ -598,7 +597,6 @@ pub fn handle_next(
     ws: &ResolvedWorkspace,
     now: Timestamp,
 ) -> Result<(String, Value), CliError> {
-    let store = Store::open(&ws.state_dir)?;
     let actor = resolve_actor(global.actor.as_deref(), "agent")?;
     let identity = build_claim_identity(
         &ws.working_dir,
@@ -609,7 +607,7 @@ pub fn handle_next(
     )?;
     let scope = global.prd.as_deref().map(normalize_prd_input).transpose()?;
     let task = claims::next(
-        &store,
+        &ws.state_dir,
         scope.as_ref(),
         &actor,
         identity.session_id.as_deref(),
@@ -620,7 +618,7 @@ pub fn handle_next(
         || "No available work".to_owned(),
         |t| {
             format!(
-                "Next ready task: {}{} — {}",
+                "Next eligible task: {}{} — {}",
                 t.task_id,
                 unplanned_marker(t.unplanned),
                 t.title
@@ -660,7 +658,7 @@ pub fn handle_claim(
         None => {
             let scope = global.prd.as_deref().map(normalize_prd_input).transpose()?;
             let task = claims::next(
-                &store,
+                &ws.state_dir,
                 scope.as_ref(),
                 &holder,
                 identity.session_id.as_deref(),
@@ -1004,7 +1002,7 @@ pub fn handle_packet(
         prd_id: task.prd_id.clone(),
         title: task.title.clone(),
         status: task.status,
-        priority: parsed_task.map_or(TaskPriority::Medium, |t| t.priority),
+        priority: task.priority,
         task_type: parsed_task.map_or(TaskType::Feature, |t| t.task_type),
         description: parsed_task
             .map(|t| t.description.clone())

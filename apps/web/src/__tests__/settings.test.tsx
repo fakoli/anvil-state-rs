@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { AnvilApiClient } from "../api/client";
@@ -38,7 +38,7 @@ function sampleSettings(): GlobalSettingsResponseV2 {
 }
 
 describe("SettingsModal and Global Settings integration", () => {
-  it("shows only read-only lease and timeout settings and clears stale values on a failed refresh", async () => {
+  it("identifies saved web settings as inactive and clears stale values on a failed refresh", async () => {
     let failed = false;
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => {
       return failed
@@ -49,6 +49,9 @@ describe("SettingsModal and Global Settings integration", () => {
     render(<SettingsModal open client={client} onClose={vi.fn()} />);
     const dialog = within(await screen.findByRole("dialog", { name: /global settings/i }));
     expect(await dialog.findByText(/digest aaaaaaaaaaaa/)).toBeTruthy();
+    expect(dialog.getByText(/Saved values from web-settings.yaml/)).toBeTruthy();
+    expect(dialog.getByText(/Missing fields use built-in defaults/)).toBeTruthy();
+    expect(dialog.getByText(/do not control claim leases or verification timeouts/)).toBeTruthy();
     expect(dialog.queryByText(/Score Ceiling|Model Override|Auto Expand|Reasoning Effort/i)).toBeNull();
     expect(dialog.getByText("3600 seconds")).toBeTruthy();
     expect(dialog.getByText("120 seconds")).toBeTruthy();
@@ -56,9 +59,28 @@ describe("SettingsModal and Global Settings integration", () => {
     fireEvent.click(dialog.getByRole("button", { name: "Refresh" }));
     expect((await dialog.findByRole("alert")).textContent).toContain("line 3");
     expect(dialog.queryByText("3600 seconds")).toBeNull();
+    expect(dialog.queryByText(/Saved values from/)).toBeNull();
     expect(dialog.queryByRole("button", { name: /Preview Changes|Confirm Save/ })).toBeNull();
     expect(dialog.getByText(/Read-only/i)).toBeTruthy();
     expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
+  });
+
+  it("identifies built-in defaults when the host has no web settings file", async () => {
+    const client = new AnvilApiClient({
+      fetchImpl: async () => jsonResponse({
+        ...sampleSettings(),
+        exists: false,
+        default_lease_secs: 14400,
+        max_command_timeout_secs: 60,
+      }),
+    });
+    render(<SettingsModal open client={client} onClose={vi.fn()} />);
+    const dialog = within(screen.getByRole("dialog", { name: /global settings/i }));
+    expect(await dialog.findByText("No web-settings.yaml file found. Showing built-in defaults.")).toBeTruthy();
+    expect(dialog.queryByText(/Saved values from/)).toBeNull();
+    expect(dialog.getByText(/do not control claim leases or verification timeouts/)).toBeTruthy();
+    expect(dialog.getByText("14400 seconds")).toBeTruthy();
+    expect(dialog.getByText("60 seconds")).toBeTruthy();
   });
 
   it("opens from the NavigationRail Settings button inside App", async () => {

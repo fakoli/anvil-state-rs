@@ -336,7 +336,7 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
 
     // Offline, target-path hook, and read-only diagnostic commands dispatch before `resolve_workspace`.
     match command {
-        Commands::Hook(args) => Ok(handle_hook(args, global, now)),
+        Commands::Hook(args) => handle_hook(args, global, now),
         Commands::Doctor(args) => handle_doctor(args, global, now),
         Commands::Mcp(args) => Ok(handle_mcp(args, global)),
         Commands::Install(args) => handle_install(args, global, now),

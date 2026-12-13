@@ -7027,7 +7027,7 @@ fn lookup_empty_lists_write_zero_bytes() {
 }
 
 #[test]
-fn lookup_task_rows_identify_live_holders_and_unplanned_work() {
+fn gap_new_4_list_rows_identify_live_holders_and_unplanned_work() {
     let temp = claimed_project();
     let repo = temp.path();
     let data = |args: &[&str]| lease_command(repo, "lead", args, true)["data"].clone();
@@ -7197,7 +7197,7 @@ fn lookup_prd_show_reports_managed_readiness_and_open_decisions() {
 }
 
 #[test]
-fn lean_help_lists_everyday_commands_first_and_keeps_a_bounded_surface() {
+fn gap_surface_5_help_lists_everyday_commands_first_and_keeps_a_bounded_surface() {
     let temp = tempfile::tempdir().unwrap();
     let help = lookup_text(temp.path(), &["--help"]);
     let (_, commands) = help
@@ -7326,8 +7326,8 @@ fn lean_removed_commands_refuse_with_specific_replacements_before_state_access()
         ("task create", "add"),
         ("task show", "show"),
         ("task list", "list"),
-        ("progress", "claim"),
-        ("renew", "claim"),
+        ("progress", "submit"),
+        ("renew", "hook heartbeat"),
         ("reap", "status"),
         ("describe", "--help"),
     ] {
@@ -7375,6 +7375,33 @@ fn lean_plan_promotes_all_tasks_and_implicit_claim_skips_unmet_dependencies() {
 }
 
 #[test]
+fn implicit_claim_never_consumes_a_forced_release_acknowledgment() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    lease_command(repo, "lead", &["init"], true);
+    for ready in [false, true] {
+        if ready {
+            lease_command(
+                repo,
+                "lead",
+                &["add", "Check output", "--check", "cargo test"],
+                true,
+            );
+        }
+        let before = lease_command(repo, "lead", &["status"], true);
+        let (ok, _, _, err) = run_cli_with_env(
+            Some(repo),
+            &[("HOME", repo.to_str().unwrap())],
+            &["claim", "--acknowledge-release", "CLM-OLD"],
+        );
+        assert!(!ok);
+        assert!(err.contains("TASK_ID"), "{err}");
+        let after = lease_command(repo, "lead", &["status"], true);
+        assert_eq!(before, after);
+    }
+}
+
+#[test]
 fn lean_implicit_claim_empty_queue_writes_no_lease_or_event() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path();
@@ -7397,7 +7424,7 @@ fn lean_implicit_claim_empty_queue_writes_no_lease_or_event() {
 }
 
 #[test]
-fn lean_next_and_implicit_claim_agree_on_priority_age_contention_and_draft_prds() {
+fn gap_chk_11_next_and_implicit_claim_agree_on_priority_age_contention_and_draft_prds() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path();
     let run = |args: &[&str]| lease_command(repo, "lead", args, true)["data"].clone();
@@ -7463,7 +7490,7 @@ fn lean_next_and_implicit_claim_agree_on_priority_age_contention_and_draft_prds(
 }
 
 #[test]
-fn lean_removed_settings_fail_closed_with_key_and_line() {
+fn gap_surface_9_removed_settings_fail_closed_with_key_and_line() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path();
     let init = lease_command(repo, "lead", &["init"], true);
@@ -7485,7 +7512,7 @@ fn lean_removed_settings_fail_closed_with_key_and_line() {
         findings.contains("review_tier_max_min") && findings.contains("line 3"),
         "{findings}"
     );
-    for args in [&["status"][..], &["list"], &["claim"]] {
+    for args in [&["status"][..], &["list"], &["claim"], &["hook", "smoke"]] {
         let result = lease_command(repo, "lead", args, false);
         let message = result["error"]["message"].as_str().unwrap();
         assert!(
@@ -7496,7 +7523,7 @@ fn lean_removed_settings_fail_closed_with_key_and_line() {
 }
 
 #[test]
-fn lean_packet_and_task_keep_checks_and_dependencies_without_scores() {
+fn gap_plan_4_packet_and_task_keep_checks_and_dependencies_without_scores() {
     let project = ready_project();
     let run = |args: &[&str]| lease_command(project.path(), "lead", args, true)["data"].clone();
     let output = run(&["packet", "T002"]);
@@ -7509,9 +7536,27 @@ fn lean_packet_and_task_keep_checks_and_dependencies_without_scores() {
         task["verification_contract"]["required_commands"][0],
         "printf 'cli-ok'"
     );
-    for view in [&output, packet, &task] {
+    for view in [packet, &output, &task] {
         for key in ["score", "scores", "review_tier", "governor", "risk_ceiling"] {
             assert!(view.get(key).is_none(), "unexpected {key}: {view}");
         }
+    }
+}
+
+#[test]
+fn gap_plan_5_next_omits_review_tiers_risk_ceilings_and_governor_controls() {
+    let project = ready_project();
+    let repo = project.path();
+    let next = lease_command(repo, "lead", &["next"], true);
+    let data = &next["data"];
+    assert_eq!(data["offered_task_id"], "T001");
+    for view in [data, &data["task"]] {
+        for key in ["review_tier", "risk_ceiling", "governor"] {
+            assert!(view.get(key).is_none(), "unexpected {key}: {view}");
+        }
+    }
+    let help = lookup_text(repo, &["next", "--help"]);
+    for flag in ["--max-blast", "--max-review-risk", "--enable-governor"] {
+        assert!(!help.contains(flag), "unexpected {flag}: {help}");
     }
 }

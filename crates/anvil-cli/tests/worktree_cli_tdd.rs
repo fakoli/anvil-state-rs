@@ -536,6 +536,8 @@ fn worktree_cli_tdd_dirty_shared_tree_rejected_flag_conflict_and_dirty_isolated_
     fs::write(harness.join("src/uncommitted.rs"), "pub fn dirty() {}\n").unwrap();
     fs::write(harness.join("README.md"), "dirty edit").unwrap();
 
+    assert!(claim_command(&harness, &home, &["next"])["offered_task_id"].is_null());
+    assert!(!run_cli(&harness, &home, &[], &["--json", "claim"]).0);
     for extra_args in [&[][..], &["--shared-tree"][..]] {
         let mut args = vec!["--json", "--actor", "dirty-tester", "claim", "T001"];
         args.extend_from_slice(extra_args);
@@ -1326,6 +1328,15 @@ fn resume_refuses_a_missing_checkout_and_preserves_branch_tip() {
         claim_command(&repo, &home, &["show", "T001"])["status"],
         "ready"
     );
+    assert_eq!(
+        claim_command(&repo, &home, &["next"])["offered_task_id"],
+        "T002"
+    );
+    assert_eq!(
+        claim_command(&repo, &home, &["claim"])["claim"]["task_id"],
+        "T002"
+    );
+    assert!(!path.exists());
 }
 
 #[test]
@@ -1625,4 +1636,72 @@ fn gap_mkt_a_4_add_and_claim_need_no_prd_or_intermediate_command() {
         git_cmd(checkout, &["rev-parse", "HEAD"])
     );
     assert!(git_cmd(&repo, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn next_skips_unavailable_fresh_git_destinations_without_writing() {
+    for conflict in ["branch", "directory"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, home) = claim_fixture(tmp.path());
+        let task = TaskId::new("T001").unwrap();
+        let branch = anvil_git::format_agent_branch_name(&task, "First task");
+        let target = tmp
+            .path()
+            .join("repo.anvil-rs-worktrees")
+            .join(anvil_git::format_worktree_dir_name(&task));
+        if conflict == "branch" {
+            git_cmd(&repo, &["branch", &branch]);
+        } else {
+            fs::create_dir_all(&target).unwrap();
+        }
+        let before = git_cmd(&repo, &["branch", "--list"]);
+        assert_eq!(
+            claim_command(&repo, &home, &["next"])["offered_task_id"],
+            "T002",
+            "{conflict}"
+        );
+        assert_eq!(git_cmd(&repo, &["branch", "--list"]), before);
+        assert_eq!(target.exists(), conflict == "directory");
+        assert_eq!(
+            claim_command(&repo, &home, &["claim"])["claim"]["task_id"],
+            "T002"
+        );
+    }
+}
+
+#[test]
+fn next_in_dirty_harness_skips_fresh_tasks_but_can_resume_managed_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let task = claim_command(&repo, &home, &["claim", "T002"]);
+    let managed = Path::new(task["worktree_path"].as_str().unwrap());
+    fs::write(managed.join("pending"), "in progress").unwrap();
+    release_task(&repo, &home, &task);
+    let harness = tmp.path().join("tool");
+    git_cmd(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "tool/session",
+            harness.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        claim_command(&harness, &home, &["next"])["offered_task_id"],
+        "T001"
+    );
+    fs::write(harness.join("README.md"), "dirty").unwrap();
+    assert_eq!(
+        claim_command(&harness, &home, &["next"])["offered_task_id"],
+        "T002"
+    );
+    let claimed = claim_command(&harness, &home, &["claim"]);
+    assert_eq!(claimed["claim"]["task_id"], "T002");
+    assert_eq!(claimed["worktree_path"], task["worktree_path"]);
+    assert_eq!(
+        fs::read_to_string(managed.join("pending")).unwrap(),
+        "in progress"
+    );
 }

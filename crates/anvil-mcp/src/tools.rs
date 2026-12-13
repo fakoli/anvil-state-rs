@@ -15,9 +15,9 @@ use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
     AcceptanceDecision, ActorId, CanonicalLimits, ClaimId, EvidenceCategory, MAX_PRD_BYTES,
     PacketClaimRef, PacketDependencyRef, PacketError, ParsedPrd, PrdId, ProofKind,
-    RequiredProofSpec, ReviewerReceipt, TaskId, TaskPriority, TaskStatus, TaskType, Timestamp,
-    TrustList, WorkPacketInput, WorktreeKind, canonical_json_bytes_with_limits, parse_prd,
-    redact_json_value, redact_text, render_work_packet,
+    RequiredProofSpec, ReviewerReceipt, TaskId, TaskStatus, TaskType, Timestamp, TrustList,
+    WorkPacketInput, WorktreeKind, canonical_json_bytes_with_limits, parse_prd, redact_json_value,
+    redact_text, render_work_packet,
 };
 use anvil_store::is_initialized_state_dir;
 use anvil_store::{
@@ -1946,7 +1946,7 @@ fn deliver_packet(
         prd_id: task.prd_id.clone(),
         title: task.title.clone(),
         status: task.status,
-        priority: parsed_task.map_or(TaskPriority::Medium, |t| t.priority),
+        priority: task.priority,
         task_type: parsed_task.map_or(TaskType::Feature, |t| t.task_type),
         description: parsed_task
             .map(|t| t.description.clone())

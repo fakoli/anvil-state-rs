@@ -8,8 +8,8 @@ use anvil_core::{
 };
 use anvil_git::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitError,
-    GitRepo, PreparedClaimWorktree, PriorClaimWorktree, plan_claim_isolation,
-    prepare_claim_worktree, rollback_created_claim_worktree,
+    GitRepo, PreparedClaimWorktree, PriorClaimWorktree, prepare_claim_worktree,
+    rollback_created_claim_worktree, worktree::available_claim_checkout,
 };
 use anvil_store::{
     ClaimIdentity, ClaimTaskInput, ClaimView, ReadOnlyStore, RenewClaimInput, RenewalOutcome,
@@ -52,14 +52,14 @@ fn invalid_input(detail: impl Into<String>) -> Refusal {
 /// Select from one consistent read. No lease is consumed or reaped here.
 /// A claim must repeat preflight and recheck under the writer lock.
 pub fn next(
-    store: &Store,
+    state_dir: &Path,
     prd: Option<&PrdId>,
     actor: &ActorId,
     session_id: Option<&str>,
     now: Timestamp,
     working_dir: &Path,
 ) -> Result<Option<TaskView>, Refusal> {
-    let reader = ReadOnlyStore::open_consistent_read(store.state_dir())?;
+    let reader = ReadOnlyStore::open_consistent_read(state_dir)?;
     let mut tasks = reader.list_tasks()?;
     tasks.retain(|task| {
         prd.is_none_or(|id| id == &task.prd_id)
@@ -107,34 +107,21 @@ fn checkout_available(
     let Some(repo) = repo else {
         return Ok(previous.is_none());
     };
-    if previous
-        .as_ref()
-        .is_some_and(|prior| prior.repository_id != repo.repository_id())
-    {
+    let mut request = ClaimWorktreeRequest::new(ClaimIsolationInput {
+        task_id: task.task_id.clone(),
+        task_title: task.title.clone(),
+        mode: ClaimIsolationMode::Auto,
+        custom_worktree_path: None,
+    });
+    request.previous = previous;
+    let Some(plan) = available_claim_checkout(repo, &request)? else {
         return Ok(false);
-    }
-    if reservations.is_empty() {
-        return Ok(true);
-    }
-    let (root, branch) = if let Some(prior) = previous {
-        (prior.worktree_root, Some(prior.branch))
-    } else {
-        let plan = plan_claim_isolation(
-            repo,
-            &ClaimIsolationInput {
-                task_id: task.task_id.clone(),
-                task_title: task.title.clone(),
-                mode: ClaimIsolationMode::Auto,
-                custom_worktree_path: None,
-            },
-        )?;
-        (plan.target_path, plan.branch)
     };
     Ok(!reservations.iter().any(|(other, other_branch)| {
         anvil_store::checkout_overlaps(
             repo.repository_id(),
-            root.as_os_str(),
-            branch.as_deref(),
+            plan.target_path.as_os_str(),
+            plan.branch.as_deref(),
             other,
             other_branch.as_deref(),
         )
@@ -283,8 +270,7 @@ pub fn claim_with_precondition(
         i64::try_from(args.config.default_lease_secs)
             .map_err(|_| invalid_input("The configured lease duration is too large."))?,
     );
-    let default_max_age = i64::try_from(anvil_core::DEFAULT_MAX_CLAIM_AGE_SECS)
-        .map_err(|_| invalid_input("The configured maximum claim age is too large."))?
+    let default_max_age = anvil_core::DEFAULT_MAX_CLAIM_AGE_SECS
         .max(lease_ttl_secs)
         .min(lease_ttl_secs.saturating_mul(4));
     let max_claim_age_secs = args.max_age_secs.unwrap_or(default_max_age);

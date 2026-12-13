@@ -90,34 +90,36 @@ fn replacement(args: impl Iterator<Item = std::ffi::OsString>) -> Option<&'stati
             "--json" | "--full" => continue,
             _ => {}
         }
-        return Some(match (group, word) {
-            (None, "task" | "prd" | "review" | "snapshot") => {
-                group = Some(word.to_owned());
-                continue;
+        if group.is_none() && matches!(word, "task" | "prd" | "review") {
+            group = Some(word.to_owned());
+            continue;
+        }
+        return Some(match (group.as_deref(), word) {
+            (None, "graph" | "conflicts" | "score") => {
+                "Inspect dependencies and overlaps with `anvil-rs show <task>`."
             }
-            (None, "graph" | "conflicts" | "score") => "show",
-            (None, "progress" | "renew") => "claim",
-            (None, "reap") => "status",
-            (None, "describe") => "--help",
-            (None, "drift" | "merge-check" | "gate-check") => "doctor",
-            (None, "mcp-config") => "install",
-            (Some(g), action) => match (g.as_str(), action) {
-                ("task", "create") => "add",
-                ("task", "list") => "list",
-                ("task", "show" | "review") | ("review", "task") => "show",
-                ("task", "ready") | ("review", "tasks") => "plan",
-                ("task", "next") => "next",
-                ("task", "claim") => "claim",
-                ("task", "submit") => "submit",
-                ("task", "release") => "release",
-                ("task", "packet") => "packet",
-                ("task", "apply") => "apply",
-                ("prd", "review" | "approve-bulk") => "prd approve",
-                ("prd", "create" | "resolve-decision") => "prd parse",
-                ("prd", "assess" | "find-decisions") => "prd show",
-                ("snapshot", "state") => "status --full",
-                _ => return None,
-            },
+            (None, "progress") => {
+                "Submit checks directly with `anvil-rs submit <task> --cmd <check>`. Edit hooks record progress."
+            }
+            (None, "renew") => {
+                "Use `anvil-rs hook heartbeat` through the harness after fresh progress, or renew through MCP get_packet."
+            }
+            (None, "reap") => {
+                "Inspect tasks with `anvil-rs status --full --json`. A successful claim automatically reaps eligible expired leases."
+            }
+            (None, "describe") => "Use `anvil-rs --help`.",
+            (Some("task"), "create") => "Use `anvil-rs add <title> --check <command>`.",
+            (Some("task"), "list") => "Use `anvil-rs list`.",
+            (Some("task"), "show") | (Some("review"), "task") => "Use `anvil-rs show <task>`.",
+            (Some("review"), "tasks") => {
+                "Use `anvil-rs plan` for new tasks. For existing drafts use Make ready in a writable Workbench (`anvil-rs web`)."
+            }
+            (Some("prd"), "review") => {
+                "Use `anvil-rs prd approve` to approve the current revision."
+            }
+            (Some("prd"), "assess" | "find-decisions") => {
+                "Use `anvil-rs prd show` for the managed revision."
+            }
             _ => return None,
         });
     }
@@ -127,9 +129,9 @@ fn replacement(args: impl Iterator<Item = std::ffi::OsString>) -> Option<&'stati
 fn main() -> ExitCode {
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         if error.use_stderr()
-            && let Some(command) = replacement(std::env::args_os().skip(1))
+            && let Some(guidance) = replacement(std::env::args_os().skip(1))
         {
-            eprintln!("This command was removed. Use `anvil-rs {command}`.");
+            eprintln!("This command was removed. {guidance}");
             std::process::exit(2);
         }
         error.exit()
@@ -240,10 +242,21 @@ mod tests {
             |words: &[&str]| replacement(words.iter().map(std::ffi::OsString::from));
         assert_eq!(
             replacement_for(&["--actor", "task", "--cwd=review", "prd", "--json", "assess"]),
-            Some("prd show")
+            Some("Use `anvil-rs prd show` for the managed revision.")
         );
         assert_eq!(replacement_for(&["--actor", "score", "plan"]), None);
         assert_eq!(replacement_for(&["claim", "review"]), None);
+        for args in [
+            &["task", "ready"][..],
+            &["merge-check"],
+            &["gate-check"],
+            &["mcp-config"],
+        ] {
+            assert_eq!(replacement_for(args), None);
+        }
+        assert!(
+            Cli::try_parse_from(["anvil-rs", "claim", "--acknowledge-release", "CLM-OLD"]).is_err()
+        );
         assert_eq!(replacement_for(&["--prd", "task", "prd", "approve"]), None);
     }
 }

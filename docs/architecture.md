@@ -33,9 +33,11 @@ Claim the same eligible task again after release or expiration. To return a reje
 
 Every lease advances the generation. A state-only lease leaves the previous verified checkout available for recovery. A legacy branch name alone cannot authorize reuse. Anvil checks the repository, checkout registration, branch and task marker before reuse. It reports private commits and uncommitted paths. Only a clean checkout with no private commits can fast-forward to a newer default. If the checkout is missing or its identity changed, inspect `git worktree list` and restore the original worktree before retrying. Keep any existing branch and edits intact.
 
-Unless you supply `--branch`, `merge-check` checks the recorded task checkout first, including a tool's own branch. It uses branch names to find manual work only when the task has no recorded checkout. If the checkout is gone, restore it or select the surviving branch explicitly. For an older PRD-qualified branch without a verified checkout, use `anvil-rs merge-check billing:T001 --branch agent/billing-t001-fix-payment` to identify the branch explicitly.
+Use **Merge Check** in the Workbench review cockpit to compare the task branch with the base and active siblings. Before merging, check the pull request’s base and head against the task branch and the intended integration branch. Recheck required reviews and CI after any new commit. If the recorded checkout is missing, restore it before resuming the claim.
 
-Merge checks use the local default branch without fetching. If the default is ambiguous and no conventional remote base is available, specify the integration branch with `--base`. A short branch name takes precedence over a tag of the same name. Use `refs/tags/<name>` to inspect a tag explicitly.
+For an existing draft with its checks in place and its PRD approved, choose **Make ready** in a writable Workbench. Planning creates new tasks and leaves existing ones alone.
+
+A harness sends the current directory and actor identity in the hook payload on standard input to `anvil-rs hook stop-gate`. Missing verification evidence blocks the stop with exit code 2. This hook allows the session to continue on read failure. Use the submission and verification results for the delivery decision.
 
 ## Proposed closing procedure
 

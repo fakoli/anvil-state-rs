@@ -6034,8 +6034,9 @@ async fn harnesses_probe_local_executables_only() {
     assert!(!by_id(HarnessIdV2::Codex).configured);
     assert!(!by_id(HarnessIdV2::Agy).available);
 
-    // 3. Live GET /api/v2/harnesses matches live PATH executable probing!
-    let h = TestHarness::new();
+    // The server probes its configured execution path, independent of installed tools.
+    let mut h = TestHarness::new();
+    h.mock_bin_path = path_os.to_owned();
     let server = h.build_server(false);
     let (status, live): (_, HarnessesResponseV2) = read_json(
         server
@@ -6046,34 +6047,7 @@ async fn harnesses_probe_local_executables_only() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let live_path = std::env::var_os("PATH");
-    let expected_claude = find_executable_in_path("claude", live_path.as_deref()).is_some();
-    let expected_codex = find_executable_in_path("codex", live_path.as_deref()).is_some();
-    let expected_agy = find_executable_in_path("agy", live_path.as_deref()).is_some();
-    assert_eq!(
-        live.harnesses
-            .iter()
-            .find(|c| c.id == HarnessIdV2::AgentSdk)
-            .expect("agent-sdk")
-            .available,
-        expected_claude
-    );
-    assert_eq!(
-        live.harnesses
-            .iter()
-            .find(|c| c.id == HarnessIdV2::Codex)
-            .expect("codex")
-            .available,
-        expected_codex
-    );
-    assert_eq!(
-        live.harnesses
-            .iter()
-            .find(|c| c.id == HarnessIdV2::Agy)
-            .expect("agy")
-            .available,
-        expected_agy
-    );
+    assert_eq!(live, env_resp);
 }
 
 #[tokio::test]

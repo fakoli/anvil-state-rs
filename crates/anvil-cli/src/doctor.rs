@@ -817,7 +817,7 @@ fn probe_claims(ro: &ReadOnlyStore, now: Timestamp, findings: &mut Vec<DoctorFin
                     "claims",
                     Severity::Error,
                     format!(
-                        "{} stale/expired active claim(s) detected out of {} active (run `anvil-rs reap`)",
+                        "{} stale/expired active claim(s) detected out of {} active. A successful `anvil-rs claim <task>` automatically reaps eligible expired leases.",
                         stale.len(),
                         active.len()
                     ),

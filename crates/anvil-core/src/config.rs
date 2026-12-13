@@ -57,7 +57,7 @@ pub const MAX_YAML_SCALAR_BYTES: usize = 128 * 1024;
 pub const DEFAULT_LEASE_SECS: u64 = 14_400;
 
 /// Default hard upper claim age in seconds (`24` hours).
-pub const DEFAULT_MAX_CLAIM_AGE_SECS: u64 = 86_400;
+pub const DEFAULT_MAX_CLAIM_AGE_SECS: i64 = 86_400;
 
 /// Default heartbeat interval in seconds (`5` minutes).
 pub const DEFAULT_HEARTBEAT_SECS: u64 = 300;

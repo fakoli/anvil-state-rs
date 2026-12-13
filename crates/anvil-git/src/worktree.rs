@@ -1307,12 +1307,31 @@ fn local_claim_base(
     ))
 }
 
-/// Prepare an isolated checkout for a new claim, or resume the same task's
-/// registered worktree. Never infer custody from a matching path or branch.
-pub fn prepare_claim_worktree(
+/// Check local claim prerequisites without fetching, creating or moving a checkout.
+/// A stale or occupied destination disqualifies only that task. Report other I/O failures.
+pub fn available_claim_checkout(
     repo: &GitRepo,
     request: &ClaimWorktreeRequest,
-) -> Result<PreparedClaimWorktree, GitError> {
+) -> Result<Option<ClaimIsolationPlan>, GitError> {
+    match inspect_claim_checkout(repo, request) {
+        Ok((plan, _)) => Ok(Some(plan)),
+        Err(
+            GitError::DirtySharedTree { .. }
+            | GitError::BranchAlreadyExists { .. }
+            | GitError::WorktreeAlreadyExists { .. }
+            | GitError::UnbornHead { .. }
+            | GitError::InvalidInput(_),
+        ) => Ok(None),
+        Err(GitError::NotARepository { .. }) if request.previous.is_some() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+// Claim repeats this inspection even when the task came from an offer.
+fn inspect_claim_checkout(
+    repo: &GitRepo,
+    request: &ClaimWorktreeRequest,
+) -> Result<(ClaimIsolationPlan, Option<GitRepo>), GitError> {
     request.git_config.validate()?;
     claim_path(repo.canonical_repo_root())?;
     if let Some(target) = &request.isolation.custom_worktree_path {
@@ -1321,7 +1340,7 @@ pub fn prepare_claim_worktree(
     if let Some(diagnostic) = inspect_git_mount_health(repo.worktree_root()) {
         return Err(GitError::MountDiagnostic(Box::new(diagnostic)));
     }
-    let plan = plan_claim_isolation(repo, &request.isolation)?;
+    let mut plan = plan_claim_isolation(repo, &request.isolation)?;
     if let Some(previous) = &request.previous {
         if request.isolation.mode == ClaimIsolationMode::SharedTree
             || (request.isolation.custom_worktree_path.is_some()
@@ -1332,25 +1351,36 @@ pub fn prepare_claim_worktree(
             ));
         }
         let existing = verified_managed_checkout(repo, previous, &request.isolation.task_id)?;
-        return prepare_existing_checkout(&existing, request, IsolationAction::ReuseAnvilWorktree);
+        plan.action = IsolationAction::ReuseAnvilWorktree;
+        plan.target_path.clone_from(&previous.worktree_root);
+        plan.branch = Some(previous.branch.clone());
+        plan.target_worktree_kind = WorktreeKind::AnvilManaged;
+        plan.auto_enabled_worktree = false;
+        return Ok((plan, Some(existing)));
     }
     if plan.action == IsolationAction::ReuseLinkedHarness {
         verify_linked_checkout(repo, repo, &plan.target_path)?;
-        return prepare_existing_checkout(repo, request, plan.action);
+        require_clean_checkout(repo, StatusOptions::default())?;
+        let branch = plan.branch.as_deref().ok_or_else(|| {
+            GitError::InvalidInput(
+                "the worktree has no branch. Switch to its branch and retry the claim".to_owned(),
+            )
+        })?;
+        verified_branch_tip(repo, branch)?;
+        return Ok((plan, None));
     }
 
-    let branch = plan.branch.ok_or_else(|| {
+    let branch = plan.branch.as_deref().ok_or_else(|| {
         GitError::InvalidInput("missing branch name for worktree creation".to_owned())
     })?;
-    validate_branch_for_creation(repo, &branch)?;
-    let base = requested_claim_base(repo, request)?;
+    validate_branch_for_creation(repo, branch)?;
     let target = validate_target_path_for_creation(
         &plan.target_path,
         repo.canonical_repo_root(),
         repo.git_dir(),
         repo.git_common_dir(),
     )?;
-    let path = claim_path(&target)?;
+    claim_path(&target)?;
     if repo
         .list_linked_worktrees()?
         .iter()
@@ -1360,6 +1390,26 @@ pub fn prepare_claim_worktree(
             "choose a destination outside existing worktrees".to_owned(),
         ));
     }
+    plan.target_path = target;
+    Ok((plan, None))
+}
+
+/// Prepare an isolated checkout for a new claim, or resume the same task's
+/// registered worktree. Never infer custody from a matching path or branch.
+pub fn prepare_claim_worktree(
+    repo: &GitRepo,
+    request: &ClaimWorktreeRequest,
+) -> Result<PreparedClaimWorktree, GitError> {
+    let (plan, existing) = inspect_claim_checkout(repo, request)?;
+    if plan.action != IsolationAction::CreateAnvilWorktree {
+        return prepare_existing_checkout(existing.as_ref().unwrap_or(repo), request, plan.action);
+    }
+    let branch = plan.branch.ok_or_else(|| {
+        GitError::InvalidInput("missing branch name for worktree creation".to_owned())
+    })?;
+    let base = requested_claim_base(repo, request)?;
+    let target = plan.target_path;
+    let path = claim_path(&target)?;
     ensure_worktree_parent_dir(&target)?;
 
     let args = [
@@ -1555,9 +1605,6 @@ fn prepare_existing_checkout(
     action: IsolationAction,
 ) -> Result<PreparedClaimWorktree, GitError> {
     let managed = action == IsolationAction::ReuseAnvilWorktree;
-    if !managed {
-        require_clean_checkout(repo, StatusOptions::default())?;
-    }
     let branch = repo.head_info()?.branch.ok_or_else(|| {
         GitError::InvalidInput(
             "the worktree has no branch. Switch to its branch and retry the claim".to_owned(),

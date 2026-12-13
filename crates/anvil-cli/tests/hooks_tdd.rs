@@ -940,6 +940,8 @@ fn hooks_doctor_runs_readonly_probes_detects_stale_claims_replay_tamper_and_pref
         Some(1),
         "expired claim must fail doctor gate: {stale_doc}"
     );
+    assert!(!stale_doc.to_string().contains("anvil-rs reap"));
+    assert!(stale_doc.to_string().contains("anvil-rs claim"));
     assert_eq!(stale_doc["data"]["healthy"], false);
     assert_eq!(stale_doc["data"]["worst_severity"], "error");
     assert!(

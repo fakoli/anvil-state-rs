@@ -1014,8 +1014,13 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
     lines.push("## Update protocol".to_owned());
     lines.push(String::new());
 
+    let actor = input
+        .active_claim
+        .as_ref()
+        .map(|claim| format!(" --actor {}", claim.claimed_by))
+        .unwrap_or_default();
     lines.push(format!(
-        "- Run `anvil-rs submit {} --cmd <check>` with one `--cmd` for each required check.",
+        "- Run `anvil-rs submit {}{actor} --cmd '<check>'` with one `--cmd` for each required check.",
         input.task_id
     ));
     if variant == PacketVariant::Full {

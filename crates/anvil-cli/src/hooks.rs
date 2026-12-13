@@ -67,35 +67,37 @@ pub enum HookCommand {
 }
 
 /// Dispatch hooks before workspace resolution so uninitialized directories remain silent.
-pub fn handle_hook(args: HookArgs, global: &GlobalOpts, now: Timestamp) -> CommandOutput {
-    match args.action {
-        HookCommand::Smoke => handle_smoke(global),
+pub fn handle_hook(
+    args: HookArgs,
+    global: &GlobalOpts,
+    now: Timestamp,
+) -> Result<CommandOutput, CliError> {
+    Ok(match args.action {
+        HookCommand::Smoke => return handle_smoke(global),
         HookCommand::SessionStart => handle_session_start(global),
         HookCommand::PreEdit => handle_pre_edit(global),
         HookCommand::PostEdit => handle_post_edit(global, now),
         HookCommand::PostBash => handle_post_bash(global, now),
         HookCommand::Heartbeat => handle_heartbeat(global, now),
         HookCommand::StopGate => handle_stop_gate(global),
-    }
+    })
 }
 
-fn handle_smoke(global: &GlobalOpts) -> CommandOutput {
+fn handle_smoke(global: &GlobalOpts) -> Result<CommandOutput, CliError> {
     let start = Instant::now();
-    let workspace = resolve_workspace(global, None).ok();
-    let initialized = workspace
-        .as_ref()
-        .is_some_and(|ws| ws.state_dir.join(STATE_DB_FILENAME).is_file());
+    let workspace = resolve_workspace(global, None)?;
+    let initialized = workspace.state_dir.join(STATE_DB_FILENAME).is_file();
     let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
     let text = format!("hook:smoke ok ({elapsed_us}us)");
-    CommandOutput::ok(
+    Ok(CommandOutput::ok(
         text,
         json!({
             "hook": "smoke",
             "state_initialized": initialized,
-            "state_dir": workspace.as_ref().map(|ws| ws.state_dir.display().to_string()),
+            "state_dir": workspace.state_dir.display().to_string(),
             "elapsed_us": elapsed_us,
         }),
-    )
+    ))
 }
 
 fn handle_session_start(global: &GlobalOpts) -> CommandOutput {

@@ -327,7 +327,7 @@ fn lean_next_observes_contention_handoff_and_lease_expiry_without_writes() {
         claim_id
     };
     let offer = |actor: &ActorId, now| {
-        next(&store, None, actor, None, now, dir.path())
+        next(store.state_dir(), None, actor, None, now, dir.path())
             .unwrap()
             .map(|task| task.task_id)
     };
@@ -392,7 +392,7 @@ fn lean_next_orders_by_priority_then_age_skipping_unmet_dependencies_and_draft_o
     create("demo:T006", 2, vec![]);
     let offer = || {
         next(
-            &store,
+            store.state_dir(),
             Some(&first.prd_id),
             &actor(),
             None,
@@ -468,16 +468,24 @@ fn lean_next_skips_a_leased_linked_checkout_until_it_expires() {
         worktree_kind: None,
     };
     let first = claim(&store, request(0, Timestamp::now())).unwrap().claim;
-    let offer =
-        |now| anvil_actions::claims::next(&store, None, &actor(), None, now, &linked).unwrap();
+    let offer = |now| {
+        anvil_actions::claims::next(store.state_dir(), None, &actor(), None, now, &linked).unwrap()
+    };
     let before = store.canonical_snapshot().unwrap();
     assert!(offer(first.claimed_at).is_none());
     let primary = dir.path().join("repo");
     assert_eq!(
-        anvil_actions::claims::next(&store, None, &actor(), None, first.claimed_at, &primary)
-            .unwrap()
-            .unwrap()
-            .task_id,
+        anvil_actions::claims::next(
+            store.state_dir(),
+            None,
+            &actor(),
+            None,
+            first.claimed_at,
+            &primary
+        )
+        .unwrap()
+        .unwrap()
+        .task_id,
         tasks[1]
     );
     assert_eq!(offer(first.lease_expires_at).unwrap().task_id, tasks[0]);
