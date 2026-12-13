@@ -26,6 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anvil_core::{ActorId, TaskId, WorktreeKind, contains_secret_literal, redact_text};
+use gix::remote::Direction;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -1050,11 +1051,29 @@ pub fn resolve_claim_base(
     config: &GitCommandConfig,
 ) -> Result<ClaimBase, GitError> {
     config.validate()?;
-    let Some(remote) = repo.repo.remote_default_name(gix::remote::Direction::Fetch) else {
-        return local_claim_base(repo, None, None, ClaimBaseFallback::NoRemote);
+    let remotes = repo.repo.remote_names();
+    let branch = local_default_branch(repo, &remotes)?;
+    let local = |advertised, reason| local_claim_base(repo, advertised, branch.as_deref(), reason);
+    // A configured upstream takes precedence over the checkout's tracking branch,
+    // push defaults and an origin fork. Never pass a raw branch.*.remote to Git.
+    let upstream = branch
+        .as_deref()
+        .and_then(|branch| repo.repo.branch_remote_name(branch, Direction::Fetch));
+    let remote = match &upstream {
+        Some(name) => name.as_symbol(),
+        None if remotes.len() == 1 => remotes
+            .first()
+            .and_then(|name| std::str::from_utf8(name).ok()),
+        None => None,
     };
-    let remote = std::str::from_utf8(&remote)
-        .map_err(|_| GitError::InvalidInput("non-UTF-8 Git remote name".to_owned()))?;
+    let Some(remote) = remote.filter(|name| {
+        gix::remote::name::validated(*name).is_ok()
+            && repo.repo.try_find_remote(*name).is_some_and(|result| {
+                result.is_ok_and(|remote| remote.url(Direction::Fetch).is_some())
+            })
+    }) else {
+        return local(None, ClaimBaseFallback::NoRemote);
+    };
     let mut config = config.clone();
     config.timeout_secs = config.timeout_secs.min(CLAIM_FETCH_TIMEOUT_SECS);
     let deadline = Instant::now() + Duration::from_secs(config.timeout_secs);
@@ -1068,7 +1087,7 @@ pub fn resolve_claim_base(
         .and_then(|(output, _)| parse_remote_head(&output));
     let (branch, base_sha) = match advertised {
         Ok(head) => head,
-        Err(error) => return local_claim_base(repo, Some(remote), None, fetch_fallback(error)),
+        Err(error) => return local(None, fetch_fallback(error)),
     };
 
     // Fetch by the advertised ID, not a mutable ref. Ignore configured ref mappings
@@ -1092,7 +1111,7 @@ pub fn resolve_claim_base(
             base_sha,
             fallback_reason: None,
         }),
-        Err(error) => local_claim_base(repo, Some(remote), Some(&branch), fetch_fallback(error)),
+        Err(error) => local(Some(&branch), fetch_fallback(error)),
     }
 }
 
@@ -1119,38 +1138,82 @@ fn fetch_fallback(error: GitError) -> ClaimBaseFallback {
     }
 }
 
-fn local_claim_base(
+fn local_default_branch(
     repo: &GitRepo,
-    remote: Option<&str>,
-    advertised_branch: Option<&str>,
-    reason: ClaimBaseFallback,
-) -> Result<ClaimBase, GitError> {
-    // A renamed remote default may not exist locally yet. Use the cached
-    // symbolic target as a branch name only, never as a fallback commit.
-    let cached_branch = if let Some(remote) = remote {
-        let prefix = format!("refs/remotes/{remote}/");
+    remotes: &gix::remote::Names,
+) -> Result<Option<String>, GitError> {
+    let git_error = |error: gix::Error| GitError::Gix(redact_text(&error.to_string()));
+    let exists = |branch: &str| {
         repo.repo
+            .try_find_reference(format!("refs/heads/{branch}").as_str())
+            .map(|reference| reference.is_some())
+            .map_err(git_error)
+    };
+    // Cached symbolic HEADs describe the project more reliably than a user's
+    // init.defaultBranch. Only use their names, never the cached commit.
+    let mut defaults = BTreeSet::new();
+    for remote in remotes {
+        let Ok(remote) = std::str::from_utf8(remote) else {
+            continue;
+        };
+        if gix::remote::name::validated(remote).is_err() {
+            continue;
+        }
+        let prefix = format!("refs/remotes/{remote}/");
+        if let Some(branch) = repo
+            .repo
             .try_find_reference(format!("{prefix}HEAD").as_str())
-            .map_err(|error| GitError::Gix(redact_text(&error.to_string())))?
+            .map_err(git_error)?
             .as_ref()
             .and_then(|head| head.inner().target.try_name())
             .and_then(|name| std::str::from_utf8(name.as_bstr()).ok())
             .and_then(|name| name.strip_prefix(&prefix))
-            .map(str::to_owned)
-    } else {
-        None
-    };
+            && exists(branch)?
+        {
+            defaults.insert(branch.to_owned());
+        }
+    }
+    if defaults.len() == 1 {
+        return Ok(defaults.pop_first());
+    }
     let configured = repo.repo.config_snapshot().string("init.defaultBranch");
     let candidates = [
-        advertised_branch,
-        cached_branch.as_deref(),
         configured
             .as_ref()
             .and_then(|name| std::str::from_utf8(name).ok()),
         Some("main"),
         Some("master"),
     ];
-    for branch in candidates.into_iter().flatten() {
+    for name in candidates.into_iter().flatten() {
+        if exists(name)? {
+            return Ok(Some(name.to_owned()));
+        }
+    }
+
+    // A local-only repository may have been initialized with any branch name.
+    // In a clone, a lone local branch can instead be a feature tracking a fork.
+    if remotes.is_empty() {
+        let references = repo.repo.references().map_err(git_error)?;
+        let mut branches = references.local_branches().map_err(git_error)?;
+        if let Some(branch) = branches.next().transpose().map_err(git_error)?
+            && branches.next().transpose().map_err(git_error)?.is_none()
+        {
+            let name = std::str::from_utf8(branch.name().shorten())
+                .map_err(|_| GitError::InvalidInput("non-UTF-8 local branch name".to_owned()))?;
+            return Ok(Some(name.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+fn local_claim_base(
+    repo: &GitRepo,
+    advertised_branch: Option<&str>,
+    local_branch: Option<&str>,
+    reason: ClaimBaseFallback,
+) -> Result<ClaimBase, GitError> {
+    // A renamed remote default may not exist locally yet.
+    for branch in advertised_branch.into_iter().chain(local_branch) {
         let Some(mut reference) = repo
             .repo
             .try_find_reference(format!("refs/heads/{branch}").as_str())
