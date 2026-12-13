@@ -283,7 +283,7 @@ pub struct ClaimArgs {
     #[arg(long, conflicts_with = "worktree")]
     pub shared_tree: bool,
 
-    /// Explicit destination path for an Anvil-managed worktree (implies `--worktree`; conflicts with `--shared-tree`).
+    /// Destination outside existing checkouts. Relative paths use the sibling worktree directory.
     #[arg(long, conflicts_with = "shared_tree")]
     pub worktree_path: Option<PathBuf>,
 
@@ -957,7 +957,7 @@ fn prepare_claim_git_isolation(
     let repo = match GitRepo::discover(ws.working_dir.canonicalize()?) {
         Ok(repo) => repo,
         Err(GitError::NotARepository { .. })
-            if mode != ClaimIsolationMode::Worktree
+            if mode == ClaimIsolationMode::Auto
                 && args.base_ref.is_none()
                 && previous.is_none() =>
         {
@@ -1064,24 +1064,13 @@ pub fn handle_claim(
         now,
     };
 
-    if should_skip_git_for_known_store_rejection(&store, &task, &claim_id, now)? {
-        // The original refusal may have cleared. Never grant an unprepared lease.
-        store.reject_unprepared_claim(input, &preparation)?;
-        return Err(CliError::InvalidInput(
-            "Claim state changed during preparation. Retry the claim.".to_owned(),
-        ));
-    }
+    let skip_git = should_skip_git_for_known_store_rejection(&store, &task, &claim_id, now)?;
     let latest = store.latest_claim_for_task(&task_id)?;
     let generation = latest
         .as_ref()
         .map_or(0, |claim| claim.generation)
         .checked_add(1)
         .ok_or_else(|| CliError::InvalidInput("Claim generation overflow".to_owned()))?;
-    let previous = latest
-        .as_ref()
-        .map(|claim| previous_worktree(claim, now))
-        .transpose()?
-        .flatten();
     let mode = if args.shared_tree {
         ClaimIsolationMode::SharedTree
     } else if args.worktree || args.worktree_path.is_some() {
@@ -1090,22 +1079,46 @@ pub fn handle_claim(
         ClaimIsolationMode::Auto
     };
     let git_config = GitCommandConfig::default();
-    let git = prepare_claim_git_isolation(&task, &args, ws, mode, previous, &git_config)?;
+    let git = if skip_git {
+        None
+    } else {
+        // Count every lease for generation checks, but resume only an actual
+        // checkout. A state-only lease can neither grant nor erase custody.
+        let checkout = match latest {
+            Some(lease) if lease.git_context.is_none() => {
+                store.latest_git_claim_for_task(&task_id)?
+            }
+            other => other,
+        };
+        let previous = checkout
+            .as_ref()
+            .map(|claim| previous_worktree(claim, now))
+            .transpose()?
+            .flatten();
+        prepare_claim_git_isolation(&task, &args, ws, mode, previous, &git_config)?
+    };
     let prepared = git.as_ref().map(|(_, prepared)| prepared);
     if let Some(worktree) = prepared {
         input.identity.worktree_kind = Some(worktree.worktree_kind);
         // A bounded fetch may still take longer than a short requested lease.
         input.now = now.max(Timestamp::now());
     }
-    let acquired = prepared
-        .map(claim_git_context)
-        .transpose()
-        .and_then(|context| {
-            let branch = prepared.and_then(|worktree| worktree.branch.clone());
-            store
-                .claim_prepared_task(input, branch, context, generation, &preparation)
-                .map_err(CliError::from)
-        });
+    let acquired = if skip_git {
+        // If contention cleared after preflight, require a retry with Git preparation.
+        store
+            .reject_unprepared_claim(input, &preparation)
+            .map_err(CliError::from)
+    } else {
+        prepared
+            .map(claim_git_context)
+            .transpose()
+            .and_then(|context| {
+                let branch = prepared.and_then(|worktree| worktree.branch.clone());
+                store
+                    .claim_prepared_task(input, branch, context, generation, &preparation)
+                    .map_err(CliError::from)
+            })
+    };
     let ev = match acquired {
         Ok(ev) => ev,
         Err(primary) => {

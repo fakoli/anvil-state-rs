@@ -887,45 +887,38 @@ pub fn slugify_title(title: &str) -> String {
 /// Format the canonical `agent/<task>-<slug>` branch name for a task worktree (`R019`).
 #[must_use]
 pub fn format_agent_branch_name(task_id: &TaskId, title: &str) -> String {
-    let task_part = sanitize_task_segment(task_id);
-    let slug = slugify_title(title);
-    let candidate = format!("{WORKTREE_BRANCH_PREFIX}{task_part}-{slug}");
-    if candidate.ends_with(".lock") {
-        format!("{candidate}-wt")
-    } else {
-        candidate
-    }
+    // Claim metadata permits at most 128 bytes. Keep the complete task
+    // identifier (at most 113 ASCII bytes) and shorten only its title.
+    let mut branch = format!(
+        "{WORKTREE_BRANCH_PREFIX}{}-{}",
+        task_segment(task_id),
+        slugify_title(title)
+    );
+    branch.truncate(128);
+    branch.trim_end_matches('-').to_owned()
 }
 
 /// Format the canonical administrative worktree directory name (`wt-<task>`).
 #[must_use]
 pub fn format_worktree_dir_name(task_id: &TaskId) -> String {
-    format!("wt-{}", sanitize_task_segment(task_id))
+    format!("wt-{}", task_segment(task_id))
 }
 
-fn sanitize_task_segment(task_id: &TaskId) -> String {
-    let mut out = String::new();
-    let mut prev_dot = false;
-    for ch in task_id.as_str().chars() {
-        let mapped = match ch {
-            ':' => '-',
-            c if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') => {
-                c.to_ascii_lowercase()
-            }
-            _ => '-',
-        };
-        if mapped == '.' && prev_dot {
-            continue;
-        }
-        prev_dot = mapped == '.';
-        out.push(mapped);
+fn task_segment(task_id: &TaskId) -> String {
+    let Some((prefix, bare)) = task_id.as_str().split_once(':') else {
+        return task_id.as_str().to_ascii_lowercase();
+    };
+    // A validated PRD prefix has up to 64 ASCII letters, digits, '-' or '_'.
+    // Preserve the original capitalization even on case-insensitive filesystems
+    // without changing existing lowercase names. '.' cannot occur in a prefix.
+    let uppercase = prefix.bytes().fold(0u64, |bits, byte| {
+        (bits << 1) | u64::from(byte.is_ascii_uppercase())
+    });
+    let mut segment = prefix.to_ascii_lowercase();
+    if uppercase != 0 {
+        segment.push_str(&format!(".u{uppercase:x}"));
     }
-    let trimmed = out.trim_matches(|c| matches!(c, '.' | '-'));
-    if trimmed.is_empty() {
-        "task".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    format!("{segment}-{}", bare.to_ascii_lowercase())
 }
 
 /// Check that the shared working tree is clean while ignoring `.worktrees/` (`OQ001`, `R019`).
@@ -995,11 +988,11 @@ pub fn plan_claim_isolation(
         })?
         .to_owned();
     parent.push(".anvil-rs-worktrees");
-    let default_target = root
-        .with_file_name(parent)
-        .join(format_worktree_dir_name(&input.task_id));
-    let target_path =
-        anchor_worktree_target_path(input.custom_worktree_path.as_deref(), root, default_target)?;
+    let siblings = root.with_file_name(parent);
+    let target_path = match input.custom_worktree_path.as_deref() {
+        Some(custom) => anchor_worktree_target_path(custom, &siblings)?,
+        None => siblings.join(format_worktree_dir_name(&input.task_id)),
+    };
     Ok(ClaimIsolationPlan {
         action: IsolationAction::CreateAnvilWorktree,
         auto_enabled_worktree: input.mode == ClaimIsolationMode::Auto,
@@ -1175,17 +1168,67 @@ fn local_default_branch(
     // A local-only repository may have been initialized with any branch name.
     // In a clone, a lone local branch can instead be a feature tracking a fork.
     if remotes.is_empty() {
+        let managed = registered_task_branches(repo)?;
         let references = repo.repo.references().map_err(git_error)?;
-        let mut branches = references.local_branches().map_err(git_error)?;
-        if let Some(branch) = branches.next().transpose().map_err(git_error)?
-            && branches.next().transpose().map_err(git_error)?.is_none()
-        {
+        let mut candidate = None;
+        for branch in references.local_branches().map_err(git_error)? {
+            let branch = branch.map_err(git_error)?;
             let name = std::str::from_utf8(branch.name().shorten())
                 .map_err(|_| GitError::InvalidInput("non-UTF-8 local branch name".to_owned()))?;
-            return Ok(Some(name.to_owned()));
+            if !managed.contains(name) && candidate.replace(name.to_owned()).is_some() {
+                return Ok(None);
+            }
         }
+        return Ok(candidate);
     }
     Ok(None)
+}
+
+// A local-only repository with one default branch must still have one
+// identifiable default after the first claim. A prefix alone is not proof.
+fn registered_task_branches(repo: &GitRepo) -> Result<BTreeSet<String>, GitError> {
+    let mut branches = BTreeSet::new();
+    for entry in repo.list_linked_worktrees()? {
+        if !entry.exists_on_disk || entry.worktree_kind != WorktreeKind::AnvilManaged {
+            continue;
+        }
+        let marker_path = entry.git_dir.join(ANVIL_MANAGED_WORKTREE_MARKER);
+        let Ok(marker) = read_small_regular_file_nofollow(&marker_path, 512) else {
+            continue;
+        };
+        let mut lines = marker.lines();
+        let (Some("anvil-managed-worktree:v2"), Some(task), Some(branch)) =
+            (lines.next(), lines.next(), lines.next())
+        else {
+            continue;
+        };
+        let Ok(task) = TaskId::new(task) else {
+            continue;
+        };
+        if marker != managed_marker(&task, branch) || !is_task_branch(&task, branch) {
+            continue;
+        }
+        let checkout = GitRepo::discover(&entry.worktree_root)?;
+        if checkout.worktree_root() == entry.worktree_root
+            && checkout.git_dir() == entry.git_dir
+            && checkout.git_common_dir() == repo.git_common_dir()
+            && checkout.head_info()?.branch.as_deref() == Some(branch)
+        {
+            verified_branch_tip(&checkout, branch)?;
+            branches.insert(branch.to_owned());
+        }
+    }
+    Ok(branches)
+}
+
+fn is_task_branch(task: &TaskId, branch: &str) -> bool {
+    // Previously recorded claims used a lowercase segment for every PRD.
+    let previous = task.as_str().to_ascii_lowercase().replace(':', "-");
+    [task_segment(task), previous].iter().any(|segment| {
+        branch
+            .strip_prefix(&format!("{WORKTREE_BRANCH_PREFIX}{segment}-"))
+            .is_some_and(|slug| !slug.is_empty() && slugify_title(slug) == slug)
+    })
 }
 
 fn local_claim_base(
@@ -1254,12 +1297,16 @@ pub fn prepare_claim_worktree(
         repo.git_common_dir(),
     )?;
     let path = claim_path(&target)?;
-    ensure_worktree_parent_dir(
-        &target,
-        repo.canonical_repo_root(),
-        repo.git_dir(),
-        repo.git_common_dir(),
-    )?;
+    if repo
+        .list_linked_worktrees()?
+        .iter()
+        .any(|entry| target.starts_with(&entry.worktree_root))
+    {
+        return Err(GitError::InvalidInput(
+            "choose a destination outside existing worktrees".to_owned(),
+        ));
+    }
+    ensure_worktree_parent_dir(&target)?;
 
     let args = [
         "worktree".to_owned(),
@@ -1397,7 +1444,7 @@ fn verified_managed_checkout(
 ) -> Result<GitRepo, GitError> {
     let path = &previous.worktree_root;
     if previous.repository_id != repo.repository_id()
-        || !previous.branch.starts_with(WORKTREE_BRANCH_PREFIX)
+        || !is_task_branch(task, &previous.branch)
         || !path.is_absolute()
         || fs::canonicalize(path).as_ref().ok() != Some(path)
     {
@@ -1920,61 +1967,24 @@ fn validate_branch_for_creation(repo: &GitRepo, branch: &str) -> Result<(), GitE
     Ok(())
 }
 
-fn anchor_worktree_target_path(
-    custom_worktree_path: Option<&Path>,
-    canonical_repo_root: &Path,
-    default_target: PathBuf,
-) -> Result<PathBuf, GitError> {
-    let Some(custom) = custom_worktree_path else {
-        return Ok(default_target);
-    };
-    if custom.as_os_str().is_empty() {
-        return Err(GitError::InvalidInput(
-            "worktree target path cannot be empty".to_owned(),
-        ));
-    }
-    if custom.to_string_lossy().chars().any(|c| c.is_control()) {
-        return Err(GitError::InvalidInput(
-            "worktree target path cannot contain control characters".to_owned(),
-        ));
-    }
-    if custom
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
+fn anchor_worktree_target_path(custom: &Path, siblings: &Path) -> Result<PathBuf, GitError> {
+    if custom.file_name().is_none()
+        || custom
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+        || (!custom.is_absolute()
+            && (custom.has_root()
+                || matches!(custom.components().next(), Some(Component::Prefix(_)))))
     {
         return Err(GitError::InvalidInput(
-            "worktree target path cannot contain '..' traversal segments".to_owned(),
+            "choose a worktree directory without parent traversal".to_owned(),
         ));
     }
-
-    let anchored = if custom.is_absolute() {
-        normalize_cur_dir_components(custom)
-    } else if custom.has_root() {
-        return Err(GitError::InvalidInput(format!(
-            "worktree target path must be relative to repository root or fully absolute: {}",
-            custom.display()
-        )));
-    } else {
-        let mut base = canonical_repo_root.to_path_buf();
-        for comp in custom.components() {
-            if !matches!(comp, Component::CurDir) {
-                base.push(comp.as_os_str());
-            }
-        }
-        base
-    };
-
-    Ok(anchored)
-}
-
-fn normalize_cur_dir_components(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        if !matches!(comp, Component::CurDir) {
-            out.push(comp.as_os_str());
-        }
-    }
-    out
+    let target: PathBuf = custom
+        .components()
+        .filter(|part| !matches!(part, Component::CurDir))
+        .collect();
+    Ok(siblings.join(target))
 }
 
 fn validate_target_path_for_creation(
@@ -1983,208 +1993,54 @@ fn validate_target_path_for_creation(
     git_dir: &Path,
     git_common_dir: &Path,
 ) -> Result<PathBuf, GitError> {
-    if target_path.as_os_str().is_empty() {
-        return Err(GitError::InvalidInput(
-            "worktree target path cannot be empty".to_owned(),
-        ));
-    }
-    if target_path
-        .to_string_lossy()
-        .chars()
-        .any(|c| c.is_control())
+    claim_path(target_path)?;
+    if !target_path.is_absolute()
+        || target_path.starts_with(canonical_repo_root)
+        || target_path.starts_with(git_dir)
+        || target_path.starts_with(git_common_dir)
+        || target_path.components().any(|part| {
+            matches!(part, Component::ParentDir) || part.as_os_str().eq_ignore_ascii_case(".git")
+        })
     {
         return Err(GitError::InvalidInput(
-            "worktree target path cannot contain control characters".to_owned(),
+            "choose a worktree path outside the project and Git metadata".to_owned(),
         ));
     }
-    if !target_path.is_absolute() {
-        return Err(GitError::InvalidInput(format!(
-            "worktree target path must be absolute: {}",
-            target_path.display()
-        )));
-    }
-    if target_path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(GitError::InvalidInput(
-            "worktree target path cannot contain '..' traversal segments".to_owned(),
-        ));
-    }
-
-    let normalized = normalize_cur_dir_components(target_path);
-    if normalized == canonical_repo_root {
-        return Err(GitError::WorktreeAlreadyExists { path: normalized });
-    }
-    if normalized.starts_with(git_dir) || normalized.starts_with(git_common_dir) {
-        return Err(GitError::InvalidInput(format!(
-            "refusing worktree target inside git metadata directory: {}",
-            normalized.display()
-        )));
-    }
-    if fs::symlink_metadata(&normalized).is_ok() {
-        return Err(GitError::WorktreeAlreadyExists { path: normalized });
-    }
-    if normalized.parent().is_none() {
-        return Err(GitError::InvalidInput(format!(
-            "worktree target has no parent directory: {}",
-            normalized.display()
-        )));
-    }
-
-    // Walk up to the nearest existing ancestor while collecting missing tail segments.
-    // Using `symlink_metadata` catches dangling symlinks and non-directory files before
-    // any parent directories are created.
-    let mut cursor = normalized.as_path();
-    let mut missing_tail: Vec<OsString> = Vec::new();
-    let (nearest_existing, nearest_meta) = loop {
-        match fs::symlink_metadata(cursor) {
-            Ok(meta) => break (cursor.to_path_buf(), meta),
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                let Some(name) = cursor.file_name() else {
-                    return Err(GitError::InvalidInput(format!(
-                        "worktree target has no existing ancestor directory: {}",
-                        normalized.display()
-                    )));
-                };
-                missing_tail.push(name.to_os_string());
-                let Some(parent) = cursor.parent() else {
-                    return Err(GitError::InvalidInput(format!(
-                        "worktree target has no existing ancestor directory: {}",
-                        normalized.display()
-                    )));
-                };
-                cursor = parent;
-            }
-            Err(err) => {
-                return Err(GitError::InvalidInput(format!(
-                    "cannot inspect worktree ancestor {}: {err}",
-                    cursor.display()
-                )));
-            }
-        }
-    };
-
-    if nearest_meta.file_type().is_symlink() || !nearest_meta.is_dir() {
-        return Err(GitError::InvalidInput(format!(
-            "refusing symlink or non-directory worktree ancestor: {}",
-            nearest_existing.display()
-        )));
-    }
-
-    // Reject any symlinked or non-directory component inside `canonical_repo_root`
-    // (including when reached via an external symlink to the repository root).
-    let mut prefix = PathBuf::new();
-    for comp in nearest_existing.components() {
-        let prev = prefix.clone();
-        prefix.push(comp.as_os_str());
-        if prev.as_os_str().is_empty() {
+    // Walk every existing component. Checking only the nearest parent would
+    // accept an alias such as sibling/link/existing-dir/new-worktree.
+    let mut cursor = PathBuf::new();
+    for component in target_path.components() {
+        cursor.push(component);
+        if !matches!(component, Component::Normal(_)) {
             continue;
         }
-        let parent_inside_repo = fs::canonicalize(&prev)
-            .is_ok_and(|canon_parent| canon_parent.starts_with(canonical_repo_root));
-        if parent_inside_repo {
-            match fs::symlink_metadata(&prefix) {
-                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                    return Err(GitError::InvalidInput(format!(
-                        "refusing symlink or non-directory worktree ancestor inside repository: {}",
-                        prefix.display()
-                    )));
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    return Err(GitError::InvalidInput(format!(
-                        "cannot inspect repository worktree ancestor {}: {err}",
-                        prefix.display()
-                    )));
-                }
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(GitError::InvalidInput(
+                    "worktree parents must be directories without symlinks".to_owned(),
+                ));
             }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(target_path.to_owned());
+            }
+            Err(error) => return Err(error.into()),
         }
     }
-
-    // Canonicalize the nearest existing ancestor and re-attach missing tail segments
-    // so external symlink prefixes pointing into the repo or `.git` cannot bypass guards.
-    let mut resolved_target = fs::canonicalize(&nearest_existing).map_err(|err| {
-        GitError::InvalidInput(format!(
-            "cannot canonicalize worktree ancestor {}: {err}",
-            nearest_existing.display()
-        ))
-    })?;
-    for segment in missing_tail.iter().rev() {
-        resolved_target.push(segment);
-    }
-
-    if resolved_target == canonical_repo_root {
-        return Err(GitError::WorktreeAlreadyExists {
-            path: resolved_target,
-        });
-    }
-    if resolved_target.starts_with(git_dir) || resolved_target.starts_with(git_common_dir) {
-        return Err(GitError::InvalidInput(format!(
-            "refusing worktree target resolving inside git metadata directory: {}",
-            resolved_target.display()
-        )));
-    }
-    if fs::symlink_metadata(&resolved_target).is_ok() {
-        return Err(GitError::WorktreeAlreadyExists {
-            path: resolved_target,
-        });
-    }
-
-    Ok(resolved_target)
+    Err(GitError::WorktreeAlreadyExists {
+        path: target_path.to_owned(),
+    })
 }
 
-fn ensure_worktree_parent_dir(
-    target_path: &Path,
-    canonical_repo_root: &Path,
-    git_dir: &Path,
-    git_common_dir: &Path,
-) -> Result<(), GitError> {
-    let Some(parent) = target_path.parent() else {
-        return Err(GitError::InvalidInput(format!(
-            "worktree target has no parent directory: {}",
-            target_path.display()
-        )));
-    };
-    // Verify no intermediate directory inside `canonical_repo_root` (such as `.worktrees`)
-    // is a symlink or non-directory before creating missing subdirectories.
-    if let Ok(rel) = parent.strip_prefix(canonical_repo_root) {
-        let mut cursor = canonical_repo_root.to_path_buf();
-        for comp in rel.components() {
-            cursor.push(comp);
-            if let Ok(meta) = fs::symlink_metadata(&cursor)
-                && (meta.file_type().is_symlink() || !meta.is_dir())
-            {
-                return Err(GitError::InvalidInput(format!(
-                    "refusing symlink or non-directory worktree ancestor: {}",
-                    cursor.display()
-                )));
-            }
-        }
-    }
-    if let Ok(meta) = fs::symlink_metadata(parent) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(GitError::InvalidInput(format!(
-                "refusing symlink or non-directory worktree parent: {}",
-                parent.display()
-            )));
-        }
-    } else {
-        fs::create_dir_all(parent)?;
-        let meta = fs::symlink_metadata(parent)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(GitError::InvalidInput(format!(
-                "refusing symlink or non-directory worktree parent: {}",
-                parent.display()
-            )));
-        }
-    }
-    let canonical_parent = fs::canonicalize(parent)?;
-    if canonical_parent.starts_with(git_dir) || canonical_parent.starts_with(git_common_dir) {
-        return Err(GitError::InvalidInput(format!(
-            "refusing worktree parent resolving inside git metadata directory: {}",
-            canonical_parent.display()
-        )));
+fn ensure_worktree_parent_dir(target: &Path) -> Result<(), GitError> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| GitError::InvalidInput("worktree target must have a parent".to_owned()))?;
+    fs::create_dir_all(parent)?;
+    if fs::canonicalize(parent)? != parent {
+        return Err(GitError::InvalidInput(
+            "worktree parent changed during preparation".to_owned(),
+        ));
     }
     Ok(())
 }

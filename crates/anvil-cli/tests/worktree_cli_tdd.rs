@@ -641,21 +641,16 @@ fn worktree_cli_tdd_rollback_cleans_up_on_git_and_claim_failures_and_fails_close
     let non_git = tmp.path().join("plain-dir");
     fs::create_dir_all(&non_git).unwrap();
     bootstrap_ready_tasks(&non_git, &home, &[("T001", "Non Git Task", "src/alpha.rs")]);
-    let (ok_ng_wt, ng_wt_j, _, _) = run_cli(
-        &non_git,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "ng-worker",
-            "claim",
-            "T001",
-            "--worktree",
-        ],
-    );
-    assert!(!ok_ng_wt, "--worktree in non-git dir must fail closed");
-    assert_eq!(ng_wt_j["error"]["code"], "not_a_git_repository");
+    for flag in ["--worktree", "--shared-tree"] {
+        let (ok, response, _, _) = run_cli(
+            &non_git,
+            &home,
+            &[],
+            &["--json", "--actor", "ng-worker", "claim", "T001", flag],
+        );
+        assert!(!ok, "{flag} in non-git dir must fail closed");
+        assert_eq!(response["error"]["code"], "not_a_git_repository");
+    }
 
     let (ok_ng_auto, ng_auto_j, _, err_ng_auto) = run_cli(
         &non_git,
@@ -1003,10 +998,8 @@ fn worktree_cli_tdd_custom_path_base_ref_sibling_from_anvil_wt_contradiction_and
         ],
     );
     let wt1 = PathBuf::from(created["worktree_path"].as_str().unwrap());
-    assert_eq!(
-        wt1,
-        repo.canonicalize().unwrap().join(".worktrees/custom-t001")
-    );
+    assert_eq!(wt1, managed_worktree(&repo, ".worktrees/custom-t001"));
+    assert!(!repo.join(".worktrees").exists());
     assert_eq!(created["base_sha"], c2);
     assert_eq!(created["worktree_kind"], "anvil_managed");
     assert_eq!(
@@ -1907,4 +1900,64 @@ fn resume_rejected_task_requires_explicit_review_and_ready() {
     assert_eq!(resumed["branch"], first["branch"]);
     assert_eq!(resumed["worktree_path"], first["worktree_path"]);
     assert_eq!(resumed["commits_ahead"], 1);
+}
+
+#[test]
+fn state_only_leases_neither_establish_nor_erase_managed_custody() {
+    use anvil_core::{ActorId, ClaimId, TaskId, Timestamp, WorktreeKind};
+    use anvil_store::{ClaimIdentity, ClaimTaskInput, Store};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let status = claim_command(&repo, &home, &["status"]);
+    let store = Store::open(status["state_dir"].as_str().unwrap()).unwrap();
+    let state_only = |id: &str, kind| {
+        let lease = ClaimId::new(id).unwrap();
+        let actor = ActorId::new("state-client").unwrap();
+        store
+            .claim_task(ClaimTaskInput {
+                task_id: TaskId::new("T001").unwrap(),
+                claim_id: lease.clone(),
+                holder: actor.clone(),
+                lease_ttl_secs: 60,
+                max_claim_age_secs: 120,
+                identity: ClaimIdentity {
+                    worktree_kind: kind,
+                    ..Default::default()
+                },
+                now: Timestamp::now(),
+            })
+            .unwrap();
+        store
+            .release_claim(&lease, "handoff", actor, Timestamp::now())
+            .unwrap();
+    };
+    state_only("CLM-STATE-1", Some(WorktreeKind::AnvilManaged));
+    let first = claim_command(&repo, &home, &["claim", "T001"]);
+    assert_eq!(first["claim"]["generation"], 2);
+    let path = Path::new(first["worktree_path"].as_str().unwrap());
+    fs::write(path.join("draft.txt"), "keep").unwrap();
+    release_task(&repo, &home, &first);
+    state_only("CLM-STATE-2", None);
+    let resumed = claim_command(&repo, &home, &["claim", "T001"]);
+    assert_eq!(resumed["claim"]["generation"], 4);
+    assert_eq!(resumed["worktree_path"], first["worktree_path"]);
+    assert_eq!(resumed["branch"], first["branch"]);
+    assert_eq!(fs::read_to_string(path.join("draft.txt")).unwrap(), "keep");
+}
+
+#[test]
+fn local_trunk_supports_two_claims_and_reclaim() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    git_cmd(&repo, &["branch", "-m", "trunk"]);
+    let initial = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let first = claim_command(&repo, &home, &["claim", "T001"]);
+    let second = claim_command(&repo, &home, &["claim", "T002"]);
+    release_task(&repo, &home, &first);
+    let resumed = claim_command(&repo, &home, &["claim", "T001"]);
+    assert_eq!(resumed["worktree_path"], first["worktree_path"]);
+    for claim in [first, second, resumed] {
+        assert_eq!(claim["base_sha"], initial);
+    }
 }

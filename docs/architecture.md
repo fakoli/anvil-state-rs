@@ -21,9 +21,9 @@ A [PRD](prd-template.md) defines the user outcome and the checks that make it ob
 
 ### How the CLI isolates a claim
 
-Run `anvil-rs claim T001` in the project and work in the checkout it reports. In a Git repository, the first claim and later claims each get a branch. The default destination is a sibling directory named `<project>.anvil-rs-worktrees`. A relative `--worktree-path` explicitly chooses a destination under the project. An existing clean tool checkout keeps its branch. If that checkout has edits, save them before retrying or claim from the main checkout. A project without Git can still use state-only claims.
+Run `anvil-rs claim T001` in the project and work in the checkout it reports. In a Git repository, the first claim and later claims each get a branch. The default destination is a sibling directory named `<project>.anvil-rs-worktrees`. A relative `--worktree-path` resolves under that sibling directory. Absolute destinations must stay outside existing checkouts and Git metadata. An existing clean tool checkout keeps its branch. If that checkout has edits, save them before retrying or claim from the main checkout. In a project without Git, omit `--shared-tree` and `--worktree` to claim without a checkout.
 
-The [Git resolver](../crates/anvil-git/src/worktree.rs) fetches the remote default branch with a ten-second budget. If the server is unavailable, the CLI reports why it used the local default. A claim records both the default tip and the actual starting commit. Worktree preparation holds a per-task lock so unrelated tasks can proceed during fetch. The [store](../crates/anvil-store/src/store.rs) checks eligibility, ownership and the next claim generation again under its writer lock.
+The [Git resolver](../crates/anvil-git/src/worktree.rs) fetches the remote default branch with a ten-second budget. If the server is unavailable, the CLI reports why it used the local default. A claim records both the default tip and the actual starting commit. Worktree preparation hashes the task ID into a bounded set of locks. Other tasks can proceed during fetch unless they share the same lock. The [store](../crates/anvil-store/src/store.rs) checks eligibility, ownership and the next claim generation again under its writer lock.
 
 A reservation for `src` conflicts with `src/lib.rs` in either order. A reservation for `src2` remains independent. With no files listed, Anvil warns that it cannot check file overlap. Explicit conflict groups still apply.
 
@@ -31,7 +31,7 @@ A reservation for `src` conflicts with `src/lib.rs` in either order. A reservati
 
 Claim the same eligible task again after release or expiration. After a rejection, use `anvil-rs task review T001` and then `anvil-rs task ready T001` before reclaiming. The original review remains in the event log.
 
-Anvil checks the repository, checkout registration, branch and task marker before reuse. It reports private commits and uncommitted paths. Only a clean checkout with no private commits can fast-forward to a newer default. If the checkout is missing or its identity changed, inspect `git worktree list` and restore the original worktree before retrying. Keep any existing branch and edits intact.
+Every lease advances the generation. A state-only lease leaves the previous verified checkout available for recovery. A legacy branch name alone cannot authorize reuse. Anvil checks the repository, checkout registration, branch and task marker before reuse. It reports private commits and uncommitted paths. Only a clean checkout with no private commits can fast-forward to a newer default. If the checkout is missing or its identity changed, inspect `git worktree list` and restore the original worktree before retrying. Keep any existing branch and edits intact.
 
 ## Proposed closing procedure
 

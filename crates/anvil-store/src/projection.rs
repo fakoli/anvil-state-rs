@@ -1994,10 +1994,17 @@ pub(crate) fn load_claim(conn: &Connection, claim_id: &ClaimId) -> Result<ClaimV
 pub(crate) fn latest_claim_for_task(
     conn: &Connection,
     task_id: &TaskId,
+    require_checkout: bool,
 ) -> Result<Option<ClaimView>, StoreError> {
     let cols = claim_select_columns(conn)?;
-    let sql =
-        format!("SELECT {cols} FROM claims c WHERE task_id = ?1 ORDER BY generation DESC LIMIT 1");
+    let checkout_filter = if require_checkout {
+        " AND c.git_context_json IS NOT NULL"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT {cols} FROM claims c WHERE task_id = ?1{checkout_filter} ORDER BY generation DESC LIMIT 1"
+    );
     conn.query_row(&sql, params![task_id.as_str()], read_raw_claim_row)
         .optional()?
         .map(decode_claim_row)

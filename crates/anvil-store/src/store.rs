@@ -1161,11 +1161,13 @@ impl Store {
         self.commit_claim(input, branch, ClaimPlan::StateOnly, &preparation)
     }
 
-    /// Serialize Git work for one task, including rollback, without blocking other tasks.
+    /// Serialize Git work for one task, including rollback, outside the state lock.
     pub fn lock_claim_preparation(&self, task_id: &TaskId) -> Result<ClaimPreparation, StoreError> {
         crate::prd_store::validate_native_state_path(&self.state_dir)?;
         let key = anvil_core::sha256_hex(task_id.as_str().as_bytes());
-        let path = self.state_dir.join(format!("claim-{key}.lock"));
+        // Never unlink a live lock file. A waiter might still hold the old inode.
+        // At most 4096 stripes. Collisions only serialize the affected preparations.
+        let path = self.state_dir.join(format!("claim-{key:.3}.lock"));
         let (file, _) = open_regular_file(&path, RegularOpenMode::ReadWriteOrCreate)?;
         file.lock()?;
         Ok(ClaimPreparation {
@@ -1297,12 +1299,7 @@ impl Store {
 
                 let generation = claims::next_task_generation(&tx, &input.task_id)?;
                 let git_context = match plan {
-                    ClaimPlan::RefuseIfCleared => {
-                        return Err(StoreError::InvalidLease(
-                            "claim conditions changed before Git isolation. Retry the claim."
-                                .to_owned(),
-                        ));
-                    }
+                    ClaimPlan::RefuseIfCleared => return Err(StoreError::ClaimPreparationChanged),
                     ClaimPlan::StateOnly => None,
                     ClaimPlan::Prepared {
                         expected_generation,
@@ -2164,10 +2161,20 @@ impl Store {
         projection::load_task(&conn, task_id)
     }
 
-    /// Most recent lease, including inactive leases, for safe worktree resumption.
+    /// Most recent lease of any kind, for generation checks.
     pub fn latest_claim_for_task(&self, task_id: &TaskId) -> Result<Option<ClaimView>, StoreError> {
         let conn = open_store_db(&self.db_path(), false)?;
-        projection::latest_claim_for_task(&conn, task_id)
+        projection::latest_claim_for_task(&conn, task_id, false)
+    }
+
+    /// Most recent checkout recorded during Git preparation. State-only leases
+    /// can carry a worktree kind as a hint but have no checkout to hand off.
+    pub fn latest_git_claim_for_task(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<ClaimView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::latest_claim_for_task(&conn, task_id, true)
     }
 
     /// Fetch a single claim by ID.

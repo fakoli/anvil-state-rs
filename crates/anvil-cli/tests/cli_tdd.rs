@@ -4880,7 +4880,6 @@ fn cli_tdd_proof_auto_export_0600_batch_apply_and_deterministic_export_regenerat
                 "agent:worker",
                 "claim",
                 tid,
-                "--shared-tree",
             ],
         );
         assert!(ok, "claim {tid} failed: {j} / {e}");
@@ -5319,7 +5318,6 @@ fn cli_tdd_proof_export_and_auto_export_refuse_symlinks_and_invalid_inputs_fail_
             "agent:worker",
             "claim",
             "T001",
-            "--shared-tree",
         ],
         vec![
             "--cwd",
@@ -5976,16 +5974,7 @@ fn cli_tdd_graph_json_mermaid_text_cross_prd_done_resolution_and_readonly_lock_f
         None,
         &[("HOME", home)],
         &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "default",
-            "--json",
-            "--actor",
-            "worker",
-            "claim",
-            "T001",
-            "--shared-tree",
+            "--cwd", repo_s, "--prd", "default", "--json", "--actor", "worker", "claim", "T001",
         ],
     );
     assert!(ok, "claim T001 failed: {j}");
@@ -6376,7 +6365,6 @@ fn assert_lock_free_conflicts(reserved: &str) {
             "wave3",
             "claim",
             "T001",
-            "--shared-tree",
             "--harness",
             "codex",
             "--session-id",

@@ -648,6 +648,154 @@ fn claim_base_recognizes_a_sole_local_trunk_and_rejects_ambiguous_local_branches
 }
 
 #[test]
+fn claim_fix_repeated_trunk_claims_skip_only_verified_managed_branches() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("repo");
+    let initial = init_repo(&checkout);
+    git_fixture(&checkout, &["branch", "-m", "trunk"]);
+    let repo = GitRepo::discover(&checkout).unwrap();
+    let first = prepare_claim_worktree(&repo, &ordinary_claim("T001")).unwrap();
+    let second = prepare_claim_worktree(&repo, &ordinary_claim("T002")).unwrap();
+    assert_eq!(second.base_sha, initial);
+    let resumed = prepare_claim_worktree(&repo, &prior_claim(&first)).unwrap();
+    assert_eq!(resumed.start_sha, initial);
+    assert_eq!(resumed.worktree_root, first.worktree_root);
+
+    // A user's branch looks like a managed branch but has no managed checkout.
+    git_fixture(&checkout, &["branch", "agent/t003-isolated-claim"]);
+    let ambiguous = || {
+        let repo = GitRepo::discover(&checkout).unwrap();
+        assert!(matches!(
+            resolve_claim_base(&repo, &GitCommandConfig::default()),
+            Err(GitError::InvalidInput(_))
+        ));
+    };
+    ambiguous();
+    git_fixture(&checkout, &["branch", "-d", "agent/t003-isolated-claim"]);
+    let linked = GitRepo::discover(&first.worktree_root).unwrap();
+    let marker = linked.git_dir().join(ANVIL_MANAGED_WORKTREE_MARKER);
+    fs::write(
+        marker,
+        "anvil-managed-worktree:v2\nT002\nagent/t001-isolated-claim\n",
+    )
+    .unwrap();
+    ambiguous();
+}
+
+#[test]
+fn claim_fix_case_distinct_ids_and_long_branches_remain_unique() {
+    let lowercase = tid("billing:T123");
+    let upper = tid("Billing:T123");
+    let title = "Implement payment checks";
+    let a = format_agent_branch_name(&lowercase, title);
+    let b = format_agent_branch_name(&upper, title);
+    assert_eq!(a, "agent/billing-t123-implement-payment-checks");
+    assert_ne!(a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    assert_ne!(
+        format_worktree_dir_name(&lowercase).to_ascii_lowercase(),
+        format_worktree_dir_name(&upper).to_ascii_lowercase()
+    );
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("repo");
+    init_repo(&checkout);
+    let repo = GitRepo::discover(&checkout).unwrap();
+    for id in [lowercase, upper] {
+        let claim = prepare_claim_worktree(&repo, &ordinary_claim(id.as_str())).unwrap();
+        let resumed = prepare_claim_worktree(&repo, &prior_claim(&claim)).unwrap();
+        assert_eq!(resumed.branch, claim.branch);
+    }
+}
+
+#[test]
+fn resume_recognizes_earlier_lowercase_names_for_mixed_case_tasks() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("repo");
+    init_repo(&checkout);
+    git_fixture(&checkout, &["branch", "-m", "trunk"]);
+    let repo = GitRepo::discover(&checkout).unwrap();
+    // An older release stored the original task ID but folded the path
+    // and branch to lowercase. The exact claim still owns that checkout.
+    let old = prepare_claim_worktree(&repo, &ordinary_claim("billing:T123")).unwrap();
+    let linked = GitRepo::discover(&old.worktree_root).unwrap();
+    fs::write(
+        linked.git_dir().join(ANVIL_MANAGED_WORKTREE_MARKER),
+        "anvil-managed-worktree:v2\nBilling:T123\nagent/billing-t123-isolated-claim\n",
+    )
+    .unwrap();
+    let mut request = prior_claim(&old);
+    assert!(prepare_claim_worktree(&repo, &request).is_err());
+    request.isolation.task_id = tid("Billing:T123");
+    let resumed = prepare_claim_worktree(&repo, &request).unwrap();
+    assert_eq!(resumed.branch, old.branch);
+    assert_eq!(resumed.worktree_root, old.worktree_root);
+}
+
+#[test]
+fn claim_fix_long_branch_trims_title_only() {
+    let prefix = "A".repeat(64);
+    let a = tid(&format!("{prefix}:T123456789.1234.1234.1234.1234"));
+    let b = tid(&format!("{prefix}:T123456789.1234.1234.1234.1235"));
+    let title = "A long title with more than forty bytes of text";
+    let first = format_agent_branch_name(&a, title);
+    let second = format_agent_branch_name(&b, title);
+    assert!(first.len() <= 128, "{first}");
+    assert!(second.len() <= 128, "{second}");
+    assert_ne!(first.to_ascii_lowercase(), second.to_ascii_lowercase());
+}
+
+#[test]
+fn claim_fix_absolute_target_refuses_primary_and_accepts_external_path() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("repo");
+    init_repo(&checkout);
+    let repo = GitRepo::discover(&checkout).unwrap();
+    let mut request = ordinary_claim("T001");
+    request.isolation.custom_worktree_path = Some(repo.canonical_repo_root().join("src/inner"));
+    assert!(matches!(
+        prepare_claim_worktree(&repo, &request),
+        Err(GitError::InvalidInput(_))
+    ));
+    assert!(!checkout.join("src/inner").exists());
+    let outside = root.path().canonicalize().unwrap().join("external/copy");
+    request.isolation.custom_worktree_path = Some(outside.clone());
+    let claim = prepare_claim_worktree(&repo, &request).unwrap();
+    assert_eq!(claim.worktree_root, outside);
+
+    for path in [
+        outside.join("nested"),
+        PathBuf::from("../escape"),
+        PathBuf::from("nested/.git/alias"),
+    ] {
+        let mut sibling = ordinary_claim("T002");
+        sibling.isolation.custom_worktree_path = Some(path);
+        assert!(matches!(
+            prepare_claim_worktree(&repo, &sibling),
+            Err(GitError::InvalidInput(_))
+        ));
+    }
+    assert!(!outside.join("nested").exists());
+    assert!(git_fixture(&checkout, &["status", "--porcelain"]).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn claim_fix_external_alias_to_existing_nested_parent_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("repo");
+    init_repo(&checkout);
+    let repo = GitRepo::discover(&checkout).unwrap();
+    let alias = root.path().canonicalize().unwrap().join("alias");
+    std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+    let mut request = ordinary_claim("T001");
+    request.isolation.custom_worktree_path = Some(alias.join("src/inner"));
+    assert!(matches!(
+        prepare_claim_worktree(&repo, &request),
+        Err(GitError::InvalidInput(_))
+    ));
+    assert!(!checkout.join("src/inner").exists());
+}
+
+#[test]
 fn claim_base_with_an_unreachable_remote_uses_the_local_branch_not_the_tracking_tip() {
     let root = tempfile::tempdir().unwrap();
     let server = root.path().join("server");
@@ -1457,7 +1605,7 @@ fn worktree_timeout_wrapper_symlink_guards_and_serde_contracts_fail_closed() {
 }
 
 #[test]
-fn worktree_relative_custom_path_anchors_to_repo_root_and_rejects_git_metadata_bypasses() {
+fn claim_fix_relative_custom_path_anchors_beside_project_and_rejects_metadata_bypasses() {
     let root = tempfile::tempdir().unwrap();
     let repo_dir = root.path().join("rel-repo");
     let _c1 = init_repo(&repo_dir);
@@ -1468,7 +1616,10 @@ fn worktree_relative_custom_path_anchors_to_repo_root_and_rejects_git_metadata_b
     let nested_repo = GitRepo::discover(&nested_dir).unwrap();
 
     // 1. Relative `custom_worktree_path` from a nested subdir (and unrelated process CWD)
-    //    MUST anchor to `canonical_repo_root`, never process CWD or the nested subdir.
+    //    must use the sibling worktree directory, never the project or process CWD.
+    let siblings = primary
+        .canonical_repo_root()
+        .with_file_name("rel-repo.anvil-rs-worktrees");
     let rel_input = ClaimIsolationInput {
         task_id: tid("T401"),
         task_title: "Relative path from nested dir".to_owned(),
@@ -1481,10 +1632,7 @@ fn worktree_relative_custom_path_anchors_to_repo_root_and_rejects_git_metadata_b
         "planned target path must always be absolute, got {}",
         plan.target_path.display()
     );
-    assert_eq!(
-        plan.target_path,
-        primary.canonical_repo_root().join(".worktrees/rel-nested")
-    );
+    assert_eq!(plan.target_path, siblings.join(".worktrees/rel-nested"));
 
     let prepared =
         prepare_claim_worktree(&nested_repo, &ClaimWorktreeRequest::new(rel_input)).unwrap();
@@ -1492,7 +1640,7 @@ fn worktree_relative_custom_path_anchors_to_repo_root_and_rejects_git_metadata_b
     assert_eq!(prepared.worktree_kind, WorktreeKind::AnvilManaged);
     assert_eq!(
         prepared.worktree_root,
-        primary.canonical_repo_root().join(".worktrees/rel-nested")
+        siblings.join(".worktrees/rel-nested")
     );
     assert!(
         !nested_dir.join(".worktrees").exists(),
@@ -1508,7 +1656,7 @@ fn worktree_relative_custom_path_anchors_to_repo_root_and_rejects_git_metadata_b
     );
 
     // 2. Relative `./.worktrees/...` from inside a linked Anvil worktree also anchors to
-    //    `canonical_repo_root` (creating a sibling, never nested inside the linked worktree).
+    //    the sibling worktree directory, never inside the linked worktree.
     let sibling = prepare_claim_worktree(
         &created_wt_repo,
         &ClaimWorktreeRequest::new(ClaimIsolationInput {
@@ -1521,9 +1669,7 @@ fn worktree_relative_custom_path_anchors_to_repo_root_and_rejects_git_metadata_b
     .unwrap();
     assert_eq!(
         sibling.worktree_root,
-        primary
-            .canonical_repo_root()
-            .join(".worktrees/rel-from-linked")
+        siblings.join(".worktrees/rel-from-linked")
     );
     assert!(!sibling.worktree_root.starts_with(&prepared.worktree_root));
 
@@ -1571,7 +1717,7 @@ fn worktree_relative_custom_path_anchors_to_repo_root_and_rejects_git_metadata_b
     assert!(matches!(err_from_linked, GitError::InvalidInput(_)));
     assert!(!primary.git_dir().join("from-linked").exists());
 
-    // Relative `.` anchors to `canonical_repo_root` and fails closed with `WorktreeAlreadyExists`.
+    // A bare dot cannot identify an individual worktree.
     let err_dot = prepare_claim_worktree(
         &primary,
         &ClaimWorktreeRequest::new(ClaimIsolationInput {
@@ -1582,7 +1728,8 @@ fn worktree_relative_custom_path_anchors_to_repo_root_and_rejects_git_metadata_b
         }),
     )
     .unwrap_err();
-    assert!(matches!(err_dot, GitError::WorktreeAlreadyExists { .. }));
+    assert!(matches!(err_dot, GitError::InvalidInput(_)));
+    assert!(git_fixture(&repo_dir, &["status", "--porcelain"]).is_empty());
 }
 
 #[cfg(unix)]

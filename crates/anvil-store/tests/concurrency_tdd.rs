@@ -2158,11 +2158,10 @@ fn claim_preparation_preserves_custody_and_coordinates_across_replay() {
     let other = store.lock_claim_preparation(&second).unwrap();
     // A cleared contention check cannot bypass preparation or accidentally grant a lease.
     let first_input = input(&first, "CLM-1", 7);
-    assert!(
-        store
-            .reject_unprepared_claim(first_input.clone(), &preparation)
-            .is_err()
-    );
+    assert!(matches!(
+        store.reject_unprepared_claim(first_input.clone(), &preparation),
+        Err(anvil_store::StoreError::ClaimPreparationChanged)
+    ));
     assert!(
         store
             .claim_prepared_task(

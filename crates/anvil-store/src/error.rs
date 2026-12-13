@@ -192,6 +192,10 @@ pub enum StoreError {
     #[error("invalid progress attestation: {0}")]
     InvalidAttestation(String),
 
+    /// Coordination state cleared between Git preflight and the final check.
+    #[error("claim conditions changed before Git isolation. Retry the claim.")]
+    ClaimPreparationChanged,
+
     /// Invalid lease parameters (for example, non-positive TTL or max_age > 4x ttl).
     #[error("invalid lease configuration: {0}")]
     InvalidLease(String),
