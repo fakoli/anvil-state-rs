@@ -37,14 +37,22 @@ pub struct Review<'a> {
 }
 
 #[derive(Debug)]
-pub struct Applied {
+pub struct Applied<Export> {
     pub review_event_id: EventId,
     pub completion_event_id: Option<EventId>,
     pub acceptance: AcceptanceProof,
+    pub proof_export: Export,
     pub status: TaskStatus,
 }
 
-pub fn apply(store: &Store, request: Review<'_>, now: Timestamp) -> Result<Applied, Refusal> {
+/// Persist the decision, export its signed proof, then complete eligible approvals.
+/// An export failure leaves the review available for proof regeneration.
+pub fn apply<Export>(
+    store: &Store,
+    request: Review<'_>,
+    now: Timestamp,
+    export_proof: impl FnOnce(&EventId, &AcceptanceProof) -> Result<Export, Refusal>,
+) -> Result<Applied<Export>, Refusal> {
     let Review {
         task_id,
         claim_id,
@@ -163,9 +171,7 @@ pub fn apply(store: &Store, request: Review<'_>, now: Timestamp) -> Result<Appli
 
     let proof_id = ProofId::new(format!(
         "PRF-acc-{}",
-        sha256_hex(format!("{task_id}:{claim_id}:{}", now.to_rfc3339_z()).as_bytes())
-            .get(..12)
-            .unwrap_or("000000000000")
+        &sha256_hex(format!("{task_id}:{claim_id}:{}", now.to_rfc3339_z()).as_bytes())[..12]
     ))?;
 
     let mut acceptance = AcceptanceProof {
@@ -195,6 +201,7 @@ pub fn apply(store: &Store, request: Review<'_>, now: Timestamp) -> Result<Appli
         reviewer.clone(),
         now,
     )?;
+    let proof_export = export_proof(&review_ev.id, &acceptance)?;
 
     let mut final_status = match decision {
         AcceptanceDecision::Approved => TaskStatus::Accepted,
@@ -219,6 +226,7 @@ pub fn apply(store: &Store, request: Review<'_>, now: Timestamp) -> Result<Appli
         review_event_id: review_ev.id,
         completion_event_id,
         acceptance,
+        proof_export,
         status: final_status,
     })
 }

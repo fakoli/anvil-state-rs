@@ -16,7 +16,7 @@ use anvil_core::{
     normalize_conflict_path, preview_evidence_gate, sha256_hex,
 };
 use anvil_git::{GitError, GitRepo};
-use anvil_store::{ClaimView, RecordEvidenceAttemptInput, Store, TaskView};
+use anvil_store::{ClaimView, RecordEvidenceAttemptInput, Store, StoreError, TaskView};
 use std::{path::Path, time::Duration};
 
 impl Refusal {
@@ -201,7 +201,7 @@ pub fn submit(
             exec.duration_ms
         );
         let short = sha256_hex(seed.as_bytes());
-        let suffix = short.get(..12).unwrap_or("000000000000");
+        let suffix = &short[..12];
         let proof_id = ProofId::new(format!("PRF-cmd-{suffix}"))?;
         let attempt_id = ProofId::new(format!("PRF-att-{suffix}"))?;
         let stdout_sha256 = sha256_hex(&exec.stdout);
@@ -235,20 +235,36 @@ pub fn submit(
         });
     }
 
-    // Capture the actual end of execution for the lease check under the store
-    // lock. An expired or replaced claim cannot submit with the start time.
+    let write_error = |error: StoreError| {
+        // A forced release can win the writer lock after the command starts.
+        match crate::claims::handoff_refusal(store, task_id, &actor, Some(&claim_id)) {
+            Ok(Some(handoff)) => handoff,
+            Ok(None) => Refusal::from(error),
+            Err(lookup) => lookup,
+        }
+    };
     let submitted_at = Timestamp::now().max(now);
     for attempt in &mut attempt_inputs {
         attempt.now = submitted_at;
     }
-    match checked_commit(&claim, working_dir) {
-        Ok(current) if current == commit_sha => {}
-        other => {
-            store.record_evidence_attempts_batch(attempt_inputs)?;
-            other?;
-            return Err(Refusal::new(RefusalKind::StaleClaim)
-                .with_detail("The checked commit changed while the commands ran."));
+    let checkout_error = match checked_commit(&claim, working_dir) {
+        Ok(current) if current == commit_sha => None,
+        Ok(_) => Some(
+            Refusal::new(RefusalKind::StaleClaim)
+                .with_detail("The checked commit changed while the commands ran."),
+        ),
+        Err(error) => Some(error),
+    };
+    if let Some(error) = checkout_error {
+        if let Err(recording) = store.record_evidence_attempts_batch(attempt_inputs) {
+            let failure = write_error(recording);
+            let detail = format!(
+                "{} Checks could not be recorded. {failure}",
+                error.detail().unwrap_or(error.message())
+            );
+            return Err(error.with_detail(detail));
         }
+        return Err(error);
     }
 
     let mut diff_proofs = Vec::new();
@@ -256,7 +272,7 @@ pub fn submit(
         let digest = sha256_hex(normalized_files.join("\n").as_bytes());
         let diff_seed = format!("{task_id}:{claim_id}:diff:{}:{digest}", now.to_rfc3339_z());
         let diff_hash = sha256_hex(diff_seed.as_bytes());
-        let diff_suffix = diff_hash.get(..12).unwrap_or("000000000000");
+        let diff_suffix = &diff_hash[..12];
 
         let base_commit = claim
             .git_context
@@ -292,18 +308,21 @@ pub fn submit(
         Some(
             store
                 .submit_captured_evidence(
-                    task_id,
-                    &claim_id,
+                    &claim,
+                    session_id,
                     attempt_inputs,
                     bundle.clone(),
                     commit_sha.clone(),
                     actor.clone(),
                     submitted_at,
-                )?
+                )
+                .map_err(write_error)?
                 .id,
         )
     } else {
-        store.record_evidence_attempts_batch(attempt_inputs)?;
+        store
+            .record_evidence_attempts_batch(attempt_inputs)
+            .map_err(write_error)?;
         None
     };
     let gate_preview = preview_evidence_gate(

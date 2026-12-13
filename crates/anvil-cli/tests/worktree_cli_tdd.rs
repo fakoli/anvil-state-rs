@@ -500,6 +500,8 @@ fn worktree_cli_tdd_reuses_precreated_linked_harness_worktree_without_nesting() 
             "claude-worker",
             "release",
             claim_id,
+            "--session-id",
+            "claude-sess-42",
             "--reason",
             "next task",
         ],

@@ -367,7 +367,7 @@ pub(crate) fn next_task_generation(conn: &Connection, task_id: &TaskId) -> Resul
 }
 
 /// Fail-fast check enforcing `(task_id, generation)` and `session_id` discrimination on an active claim.
-pub(crate) fn verify_claim_discriminator(
+pub fn verify_claim_discriminator(
     claim: &ClaimView,
     expected_generation: Option<u64>,
     session_id: Option<&str>,

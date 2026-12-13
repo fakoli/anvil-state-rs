@@ -64,6 +64,34 @@ fn recovery_respects_file_locks_session_generation_and_last_lease_duration() {
     let first = claim(&store, request(0, "first", Timestamp::now()))
         .unwrap()
         .claim;
+    let active = store.get_task(&first.task_id).unwrap();
+    let check_active = |generation, session| {
+        check_holder_with_identity(
+            &store,
+            &active,
+            &first.holder,
+            Some(first.claim_id.as_str()),
+            first.claimed_at,
+            Some(generation),
+            session,
+        )
+    };
+    let before = store.canonical_snapshot().unwrap();
+    for (generation, session) in [
+        (first.generation, None),
+        (first.generation, Some("different-session")),
+        (first.generation + 1, first.session_id.as_deref()),
+    ] {
+        let refusal = check_active(generation, session).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::StaleClaim);
+        assert!(!refusal.to_string().contains("different-session"));
+        assert!(!refusal.to_string().contains("claim-session"));
+    }
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+    assert_eq!(
+        check_active(first.generation, first.session_id.as_deref()).unwrap(),
+        first.claim_id
+    );
     let first_return = first.lease_expires_at.checked_add_secs(1).unwrap();
     let renewal = RenewClaimInput {
         claim_id: first.claim_id.clone(),
@@ -104,6 +132,7 @@ fn recovery_respects_file_locks_session_generation_and_last_lease_duration() {
         other.holder,
         second_return,
         false,
+        other.session_id.as_deref(),
     )
     .unwrap();
     let free = store.canonical_snapshot().unwrap();

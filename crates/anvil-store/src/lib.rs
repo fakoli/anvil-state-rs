@@ -24,7 +24,7 @@ pub use claims::{
     ConflictKind, MAX_ATTESTATION_SUMMARY_BYTES, MAX_CLAIM_AGE_MULTIPLIER,
     MAX_CONFLICT_GROUP_BYTES, MAX_IDENTITY_FIELD_BYTES, RenewalOutcome, decode_conflict_group_lock,
     encode_conflict_group_lock, normalize_branch_name, normalize_conflict_group_id,
-    normalize_unique_conflict_groups, validate_lease_window,
+    normalize_unique_conflict_groups, validate_lease_window, verify_claim_discriminator,
 };
 pub use error::{EventLogCorruptionKind, StoreError};
 pub use prd_store::{

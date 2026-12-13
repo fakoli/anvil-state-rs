@@ -2028,7 +2028,7 @@ fn make_task_input(prd_id: &PrdId, num: usize) -> CreateTaskInput {
 #[test]
 fn forced_release_and_lease_recovery_preserve_authority_and_replay() {
     let directory = tempfile::tempdir().unwrap();
-    let now = ts("2026-12-08T14:00:00Z");
+    let now = Timestamp::now();
     let lead = actor("human:lead");
     let prd = PrdId::new("PRD-001").unwrap();
     let store = Store::init(
@@ -2105,14 +2105,14 @@ fn forced_release_and_lease_recovery_preserve_authority_and_replay() {
         now: now.checked_add_secs(62).unwrap(),
     };
     assert!(matches!(
-        store.renew_or_resume_claim(renewal.clone()),
+        store.renew_or_resume_live_claim(renewal.clone()),
         Err(StoreError::ClaimSessionMismatch { .. })
     ));
     assert_eq!(before, store.canonical_snapshot().unwrap());
     renewal.session_id = Some("first".into());
     assert!(
         store
-            .renew_or_resume_claim(renewal.clone())
+            .renew_or_resume_live_claim(renewal.clone())
             .unwrap()
             .is_renewed()
     );
@@ -2122,7 +2122,7 @@ fn forced_release_and_lease_recovery_preserve_authority_and_replay() {
     renewal.now = later;
     assert!(
         store
-            .renew_or_resume_claim(renewal.clone())
+            .renew_or_resume_live_claim(renewal.clone())
             .unwrap()
             .is_renewed()
     );
@@ -2154,7 +2154,7 @@ fn forced_release_and_lease_recovery_preserve_authority_and_replay() {
             ..first.clone()
         })
         .unwrap();
-    assert!(store.renew_or_resume_claim(renewal).is_err());
+    assert!(store.renew_or_resume_live_claim(renewal).is_err());
     assert_eq!(
         store.get_task(&task_id).unwrap().active_claim_id,
         Some(replacement.clone())
@@ -2183,7 +2183,7 @@ fn forced_release_and_lease_recovery_preserve_authority_and_replay() {
         now: after_reaping,
     };
     assert!(matches!(
-        store.renew_or_resume_claim(old_renewal),
+        store.renew_or_resume_live_claim(old_renewal),
         Err(StoreError::ClaimGenerationMismatch { .. })
     ));
     assert!(store.list_conflict_locks().unwrap().is_empty());

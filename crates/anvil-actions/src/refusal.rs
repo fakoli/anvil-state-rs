@@ -235,6 +235,8 @@ impl Refusal {
         kind: RefusalKind,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
+        // Clients borrow the diagnostic as text and downcast the original
+        // error separately to expose structured fields such as dirty paths.
         let mut refusal = Self::new(kind).with_detail(source.to_string());
         refusal.source = Some(Box::new(source));
         refusal
@@ -260,19 +262,15 @@ impl std::error::Error for Refusal {
     }
 }
 
-impl From<StoreError> for Refusal {
-    fn from(error: StoreError) -> Self {
+impl From<&StoreError> for RefusalKind {
+    fn from(error: &StoreError) -> Self {
         use RefusalKind as Kind;
-        let kind = match &error {
+        match error {
             StoreError::FileConflict { .. } => Kind::FileConflict,
             StoreError::ClaimConflict { .. } => Kind::ClaimConflict,
             StoreError::ClaimPreparationChanged => Kind::ClaimPreparationChanged,
-            StoreError::ClaimGenerationMismatch { .. } => Kind::StaleClaim,
-            StoreError::ClaimSessionMismatch { .. } => {
-                // Session identifiers are authority metadata. Never echo them.
-                return Self::new(Kind::StaleClaim)
-                    .with_detail("Resume in the original claim session.");
-            }
+            StoreError::ClaimGenerationMismatch { .. }
+            | StoreError::ClaimSessionMismatch { .. } => Kind::StaleClaim,
             StoreError::ClaimExpired { .. } => Kind::ClaimExpired,
             StoreError::MaxClaimAgeExceeded { .. } => Kind::MaxClaimAgeExceeded,
             StoreError::NotFound { .. } => Kind::NotFound,
@@ -292,7 +290,17 @@ impl From<StoreError> for Refusal {
                 Kind::GateRejected
             }
             _ => Kind::StoreError,
-        };
+        }
+    }
+}
+
+impl From<StoreError> for Refusal {
+    fn from(error: StoreError) -> Self {
+        let kind = RefusalKind::from(&error);
+        if matches!(error, StoreError::ClaimSessionMismatch { .. }) {
+            // Session identifiers are authority metadata. Never echo them.
+            return Self::new(kind).with_detail("Resume in the original claim session.");
+        }
         let holder = error.conflict_holder().map(|holder| holder.actor.clone());
         let mut refusal = Self::caused_by(kind, error);
         refusal.holder = holder;
@@ -300,10 +308,10 @@ impl From<StoreError> for Refusal {
     }
 }
 
-impl From<GitError> for Refusal {
-    fn from(error: GitError) -> Self {
+impl From<&GitError> for RefusalKind {
+    fn from(error: &GitError) -> Self {
         use RefusalKind as Kind;
-        let kind = match &error {
+        match error {
             GitError::DirtySharedTree { .. } => Kind::DirtySharedTree,
             GitError::NotARepository { .. } => Kind::NotAGitRepository,
             GitError::BareRepositoryUnsupported { .. } => Kind::BareRepositoryUnsupported,
@@ -317,7 +325,13 @@ impl From<GitError> for Refusal {
             GitError::GitCommandFailed { .. } => Kind::GitCommandFailed,
             GitError::InvalidInput(_) => Kind::InvalidInput,
             _ => Kind::GitError,
-        };
+        }
+    }
+}
+
+impl From<GitError> for Refusal {
+    fn from(error: GitError) -> Self {
+        let kind = RefusalKind::from(&error);
         Self::caused_by(kind, error)
     }
 }

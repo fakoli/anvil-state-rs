@@ -987,6 +987,95 @@ fn gap_surface_12_claim_and_renew_return_the_holder_and_a_runnable_remedy() {
 }
 
 #[test]
+fn active_session_rejects_same_actor_before_submission_or_release() {
+    let temp = ready_project();
+    let repo = temp.path();
+    let run = |args: &[&str], success| lease_command(repo, "worker-a", args, success);
+    run(
+        &[
+            "claim",
+            "T001",
+            "--claim-id",
+            "CLM-A",
+            "--session-id",
+            "original",
+        ],
+        true,
+    );
+    let status = run(&["status"], true);
+    let events = Path::new(status["data"]["state_dir"].as_str().unwrap()).join("events.jsonl");
+    let before = fs::read(&events).unwrap();
+    let submit = [
+        "submit",
+        "T001",
+        "--cmd",
+        "mkdir session-check-ran",
+        "--cmd",
+        "printf 'core-ok'",
+    ];
+    for session in [&[][..], &["--session-id", "unrelated"]] {
+        for command in [&submit[..], &["release", "CLM-A"]] {
+            let mut args = command.to_vec();
+            args.extend_from_slice(session);
+            let refusal = run(&args, false);
+            assert!(!repo.join("session-check-ran").exists());
+            assert_eq!(refusal["error"]["code"], "stale_claim", "{refusal}");
+            assert_eq!(fs::read(&events).unwrap(), before);
+        }
+    }
+    let mut authorized = submit.to_vec();
+    authorized.extend(["--session-id", "original"]);
+    run(&authorized, true);
+    assert!(repo.join("session-check-ran").is_dir());
+    run(&["release", "CLM-A", "--session-id", "original"], true);
+}
+
+#[test]
+fn active_sessionless_claim_remains_usable_from_a_harness() {
+    let temp = claimed_project();
+    let repo = temp.path();
+    for args in [
+        &["submit", "T001", "--cmd", "printf 'core-ok'"][..],
+        &["release", "CLM-A"],
+    ] {
+        let mut command = vec!["--json", "--actor", "worker-a"];
+        command.extend_from_slice(args);
+        let (ok, result, _, stderr) = run_cli_with_env(
+            Some(repo),
+            &[
+                ("HOME", repo.to_str().unwrap()),
+                ("ANVIL_SESSION_ID", "later-harness"),
+            ],
+            &command,
+        );
+        assert!(ok, "{args:?} {result} {stderr}");
+    }
+}
+
+#[test]
+fn active_session_force_release_requires_a_reason_even_for_the_same_actor() {
+    let temp = ready_project();
+    let run = |args: &[&str], success| lease_command(temp.path(), "worker-a", args, success);
+    run(
+        &[
+            "claim",
+            "T001",
+            "--claim-id",
+            "CLM-A",
+            "--session-id",
+            "original",
+        ],
+        true,
+    );
+    let missing = run(&["release", "CLM-A", "--force"], false);
+    assert_eq!(missing["error"]["code"], "force_reason_required");
+    run(
+        &["release", "CLM-A", "--force", "--reason", "session ended"],
+        true,
+    );
+}
+
+#[test]
 fn progress_only_revives_an_expired_lease_for_the_same_holder_generation_and_session() {
     use anvil_core::{ActorId, ClaimId, TaskId, Timestamp};
     use anvil_store::{ClaimIdentity, ClaimTaskInput, Store};
@@ -1309,7 +1398,7 @@ fn cli_captures_harness_session_and_worktree_identity_and_rich_conflict_diagnost
     let clm_id = claim_json["data"]["claim"]["claim_id"].as_str().unwrap();
     let (ok_rel, rel_json, _, err) = run_cli_with_env(
         None,
-        &[("HOME", home)],
+        &[("HOME", home), ("ANVIL_SESSION_ID", "sess-alpha-99")],
         &[
             "--cwd", repo_s, "--json", "--actor", "worker-a", "release", clm_id, "--reason",
             "handoff",
@@ -5084,6 +5173,91 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
     );
 }
 
+fn verified_project() -> (tempfile::TempDir, std::path::PathBuf) {
+    let repo = claimed_project();
+    let path = repo.path();
+    let status = lease_command(path, "worker-a", &["status"], true);
+    let state = Path::new(status["data"]["state_dir"].as_str().unwrap()).to_owned();
+    let keys = lease_command(path, "verifier", &["keygen"], true);
+    let public_key = keys["data"]["public_key"].as_str().unwrap();
+    for name in ["trusted_verifiers.txt", "trusted_reviewers.txt"] {
+        fs::write(state.join(name), format!("{public_key}\n")).unwrap();
+    }
+    lease_command(
+        path,
+        "worker-a",
+        &["submit", "T001", "--cmd", "printf 'core-ok'"],
+        true,
+    );
+    lease_command(path, "verifier", &["verify", "T001"], true);
+    (repo, state)
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_apply_export_failure_keeps_the_review_without_completing_the_task() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (repo, state) = verified_project();
+    let proofs = state.join("proofs");
+    let original = fs::metadata(&proofs).unwrap().permissions();
+    fs::set_permissions(&proofs, fs::Permissions::from_mode(0o500)).unwrap();
+    // Privileged test users may bypass directory permissions.
+    if tempfile::tempfile_in(&proofs).is_ok() {
+        fs::set_permissions(&proofs, original).unwrap();
+        return;
+    }
+    let (ok, result, _, stderr) = run_cli_with_env(
+        Some(repo.path()),
+        &[("HOME", repo.path().to_str().unwrap())],
+        &[
+            "--json",
+            "--actor",
+            "human:reviewer",
+            "apply",
+            "T001",
+            "--decision",
+            "approved",
+        ],
+    );
+    fs::set_permissions(&proofs, original).unwrap();
+    assert!(!ok, "{result} / {stderr}");
+    assert_eq!(result["error"]["code"], "io_error", "{result}");
+    let task = lease_command(repo.path(), "human:reviewer", &["show", "T001"], true);
+    assert_eq!(task["data"]["status"], "accepted");
+    assert_eq!(task["data"]["active_claim_id"], "CLM-A");
+    assert_eq!(proofs.read_dir().unwrap().count(), 1);
+    lease_command(
+        repo.path(),
+        "human:reviewer",
+        &["proof", "export", "T001"],
+        true,
+    );
+    assert_eq!(proofs.read_dir().unwrap().count(), 2);
+}
+
+#[test]
+fn cli_apply_exports_the_signed_decision_even_without_completion() {
+    for (decision, status) in [("approved", "accepted"), ("rejected", "rejected")] {
+        let (repo, _) = verified_project();
+        let mut args = vec!["apply", "T001", "--decision", decision];
+        if decision == "approved" {
+            args.push("--no-complete");
+        } else {
+            args.extend(["--rationale", "Needs another test"]);
+        }
+        let result = lease_command(repo.path(), "human:reviewer", &args, true);
+        let applied = &result["data"];
+        assert_eq!(applied["task_status"], status);
+        assert!(applied["completion_event_id"].is_null());
+        let proof = fs::read(applied["proof_path"].as_str().unwrap()).unwrap();
+        let signed: Value = serde_json::from_slice(&proof).unwrap();
+        assert_eq!(signed["id"], applied["acceptance_proof_id"]);
+        assert_eq!(signed["decision"], decision);
+        assert!(!signed["signature"].as_str().unwrap().is_empty());
+    }
+}
+
 #[test]
 fn cli_tdd_proof_auto_export_0600_batch_apply_and_deterministic_export_regeneration() {
     let temp = tempfile::tempdir().unwrap();
@@ -6879,7 +7053,7 @@ fn assert_lock_free_conflicts(reserved: &str) {
     // 5. Phase D: Releasing & closing `T001` clears both active locks and planned overlaps.
     let (ok_rel, rel_j, _, _) = run_cli_with_env(
         None,
-        &[("HOME", home)],
+        &[("HOME", home), ("ANVIL_SESSION_ID", "sess-alpha")],
         &[
             "--cwd", repo_s, "--json", "--actor", "worker-a", "release", &claim_id,
         ],

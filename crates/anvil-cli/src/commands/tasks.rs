@@ -362,6 +362,10 @@ pub struct ReleaseArgs {
     /// Claim ID to release.
     pub claim_id: String,
 
+    /// Override the detected session ID for a session-bound claim.
+    #[arg(long)]
+    pub session_id: Option<String>,
+
     /// Allow an operator to release another holder's claim. Requires --reason.
     #[arg(long)]
     pub force: bool,
@@ -399,6 +403,10 @@ pub struct SubmitArgs {
     /// Active claim ID (auto-resolved from task's active claim if omitted).
     #[arg(long)]
     pub claim: Option<String>,
+
+    /// Override the detected session ID for a session-bound claim.
+    #[arg(long)]
+    pub session_id: Option<String>,
 
     /// Verification commands to execute and attach as CommandProofs (repeatable).
     #[arg(long = "cmd", visible_alias = "commands")]
@@ -1133,7 +1141,16 @@ pub fn handle_release(
     let store = Store::open(&ws.state_dir)?;
     let claim_id = ClaimId::new(args.claim_id)?;
     let actor = resolve_actor(global.actor.as_deref(), "agent")?;
-    let ev = claims::release(&store, &claim_id, args.reason, actor, now, args.force)?;
+    let session_id = args.session_id.or_else(crate::workspace::detect_session_id);
+    let ev = claims::release(
+        &store,
+        &claim_id,
+        args.reason,
+        actor,
+        now,
+        args.force,
+        session_id.as_deref(),
+    )?;
     let claim = store.get_claim(&claim_id)?;
     let text = format!("Released {} (task {})", claim.claim_id, claim.task_id);
     Ok((
@@ -1538,7 +1555,7 @@ pub fn handle_submit(
     let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
     let parsed_prd = try_load_parsed_prd(ws, &task.prd_id);
-    let session_id = crate::workspace::detect_session_id();
+    let session_id = args.session_id.or_else(crate::workspace::detect_session_id);
     let submission = anvil_actions::submit::Submission {
         task_id: &task_id,
         claim: args.claim.as_deref(),
@@ -1847,20 +1864,26 @@ fn apply_single_task(
         checkout_root: &ws.checkout_root,
         parsed_prd: parsed_prd.as_ref(),
     };
-    let applied = anvil_actions::apply::apply(store, request, now).map_err(action_error)?;
-    let proof_path = export_proof_to_state_dir(
-        &ws.state_dir,
-        &task_id,
-        &applied.review_event_id,
-        &applied.acceptance,
-    )?;
+    let applied = anvil_actions::apply::apply(store, request, now, |event_id, proof| {
+        use anvil_actions::{Refusal, RefusalKind};
+        export_proof_to_state_dir(&ws.state_dir, &proof.task_id, event_id, proof).map_err(|error| {
+            match error {
+                CliError::Io(source) => source.into(),
+                CliError::InvalidInput(detail) => {
+                    Refusal::new(RefusalKind::InvalidInput).with_detail(detail)
+                }
+                other => Refusal::new(RefusalKind::CoreError).with_detail(other.to_string()),
+            }
+        })
+    })
+    .map_err(action_error)?;
     Ok(json!({
         "task_id": task_id,
         "claim_id": claim_id,
         "review_event_id": applied.review_event_id,
         "completion_event_id": applied.completion_event_id,
         "acceptance_proof_id": applied.acceptance.id,
-        "proof_path": proof_path.display().to_string(),
+        "proof_path": applied.proof_export.display().to_string(),
         "task_status": applied.status,
     }))
 }

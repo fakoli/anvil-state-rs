@@ -1617,7 +1617,7 @@ impl Store {
 
     /// Permit a returning holder to resume an expired lease, within its original
     /// age limit. Never allow an older generation to take over a newer lease.
-    pub fn renew_or_resume_claim(
+    pub fn renew_or_resume_live_claim(
         &self,
         input: RenewClaimInput,
     ) -> Result<RenewalOutcome, StoreError> {
@@ -1641,7 +1641,14 @@ impl Store {
             "claim_renewed",
             &target_id,
             now,
-            |lock, conn| self.renew_claim_locked(lock, conn, input, allow_resume),
+            |lock, conn| {
+                let mut input = input;
+                if allow_resume {
+                    // A live caller can wait for both the checkout and writer locks.
+                    input.now = input.now.max(Timestamp::now());
+                }
+                self.renew_claim_locked(lock, conn, input, allow_resume)
+            },
         )
     }
 
@@ -1944,18 +1951,40 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        self.submit_captured_evidence(task_id, claim_id, attempts, evidence, None, actor, now)
+        self.submit_evidence_inner(task_id, claim_id, attempts, evidence, None, actor, now)
     }
 
-    /// Bind a command-only submission to the checked commit without inventing a diff proof.
+    /// Bind the live submission to the checkout and session that ran the checks.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_captured_evidence(
         &self,
-        task_id: &TaskId,
-        claim_id: &ClaimId,
+        claim: &ClaimView,
+        session_id: Option<&str>,
         attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
         evidence: EvidenceBundle,
         commit_sha: Option<String>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.submit_evidence_inner(
+            &claim.task_id,
+            &claim.claim_id,
+            attempts,
+            evidence,
+            Some((claim.generation, session_id, commit_sha)),
+            actor,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_evidence_inner(
+        &self,
+        task_id: &TaskId,
+        claim_id: &ClaimId,
+        mut attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
+        evidence: EvidenceBundle,
+        capture: Option<(u64, Option<&str>, Option<String>)>,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
@@ -2004,6 +2033,24 @@ impl Store {
                         },
                     ));
                 }
+                // Only the live path samples the wall clock. A command can wait
+                // on the writer lock past its deadline. The lower-level event
+                // API retains its explicit timestamp for deterministic replay.
+                let (now, commit_sha) = match capture {
+                    Some((generation, session_id, commit_sha)) => {
+                        claims::verify_claim_discriminator(
+                            &claim,
+                            Some(generation),
+                            session_id.filter(|_| claim.session_id.is_some()),
+                        )?;
+                        let locked_at = now.max(Timestamp::now());
+                        for attempt in &mut attempts {
+                            attempt.now = locked_at;
+                        }
+                        (locked_at, commit_sha)
+                    }
+                    None => (now, None),
+                };
                 if now >= claim.lease_expires_at || now >= claim.max_expires_at {
                     return Err(StoreError::ClaimExpired {
                         claim_id: claim.claim_id.to_string(),

@@ -13,7 +13,7 @@ use anvil_git::{
 };
 use anvil_store::{
     ClaimIdentity, ClaimTaskInput, ClaimView, RenewClaimInput, RenewalOutcome, Store, StoreError,
-    TaskView, validate_lease_window,
+    TaskView, validate_lease_window, verify_claim_discriminator,
 };
 
 use crate::{Refusal, RefusalKind};
@@ -187,16 +187,17 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
         None => {
             let seed = format!("{task_id}:{holder}:{}", now.to_rfc3339_z());
             let digest = sha256_hex(seed.as_bytes());
-            let short = digest.get(..12).unwrap_or("000000000000");
+            let short = &digest[..12];
             ClaimId::new(format!("CLM-{short}"))?
         }
     };
 
-    let lease_ttl_secs = args
-        .ttl_secs
-        .unwrap_or_else(|| i64::try_from(args.config.default_lease_secs).unwrap_or(1800));
+    let lease_ttl_secs = args.ttl_secs.unwrap_or(
+        i64::try_from(args.config.default_lease_secs)
+            .map_err(|_| invalid_input("The configured lease duration is too large."))?,
+    );
     let default_max_age = i64::try_from(args.config.max_claim_age_secs)
-        .unwrap_or(7200)
+        .map_err(|_| invalid_input("The configured maximum claim age is too large."))?
         .max(lease_ttl_secs)
         .min(lease_ttl_secs.saturating_mul(4));
     let max_claim_age_secs = args.max_age_secs.unwrap_or(default_max_age);
@@ -231,6 +232,8 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
         }
         preparation.acknowledge_release(prior.claim_id.clone());
     } else if args.acknowledge_release.is_some() && !skip_git {
+        // A known rejection skips checkout preparation and always refuses the
+        // request. In that case report the current holder and handoff instead.
         return Err(invalid_input(
             "No matching forced release. Retry without --acknowledge-release.",
         ));
@@ -325,7 +328,7 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
     })
 }
 
-fn handoff_refusal(
+pub(crate) fn handoff_refusal(
     store: &Store,
     task_id: &TaskId,
     actor: &ActorId,
@@ -408,9 +411,12 @@ pub fn check_holder_with_identity(
         return Err(invalid_input("The claim belongs to a different task."));
     }
     verify_holder(store, &claim, actor, explicit.is_some())?;
+    // An ambient harness session does not bind an originally sessionless lease.
+    let session_id = session_id.filter(|_| claim.session_id.is_some());
+    verify_claim_discriminator(&claim, expected_generation, session_id)?;
     if claim.status == ClaimStatus::Expired || now >= claim.lease_expires_at {
         let ttl = store.previous_lease_seconds(&claim)?;
-        store.renew_or_resume_claim(RenewClaimInput {
+        store.renew_or_resume_live_claim(RenewClaimInput {
             claim_id: claim.claim_id.clone(),
             actor: actor.clone(),
             expected_generation,
@@ -425,7 +431,7 @@ pub fn check_holder_with_identity(
 pub fn renew(store: &Store, input: RenewClaimInput) -> Result<RenewalOutcome, Refusal> {
     let claim = store.get_claim(&input.claim_id)?;
     verify_holder(store, &claim, &input.actor, true)?;
-    Ok(store.renew_or_resume_claim(input)?)
+    Ok(store.renew_or_resume_live_claim(input)?)
 }
 
 pub fn release(
@@ -435,6 +441,7 @@ pub fn release(
     actor: ActorId,
     now: Timestamp,
     force: bool,
+    session_id: Option<&str>,
 ) -> Result<Event, Refusal> {
     let claim = store.get_claim(claim_id)?;
     if !force || claim.status != ClaimStatus::Active {
@@ -448,6 +455,9 @@ pub fn release(
             })?;
         Ok(store.force_release_claim(claim_id, reason, actor, now)?)
     } else {
+        if claim.session_id.is_some() {
+            verify_claim_discriminator(&claim, None, session_id)?;
+        }
         Ok(store.release_claim(
             claim_id,
             reason.unwrap_or_else(|| "released by holder".into()),
