@@ -1454,6 +1454,25 @@ pub struct LocalCliProbe {
     pub pi: bool,
 }
 
+impl LocalCliProbe {
+    fn available(self, harness: LocalHarnessCli) -> bool {
+        match harness {
+            LocalHarnessCli::Claude => self.claude,
+            LocalHarnessCli::Codex => self.codex,
+            LocalHarnessCli::Agy => self.agy,
+            LocalHarnessCli::Pi => self.pi,
+        }
+    }
+
+    pub(crate) fn automatic_harness(self) -> LocalHarnessCli {
+        LocalHarnessCli::ALL
+            .into_iter()
+            .find(|&harness| self.available(harness))
+            // Preserve the plan preview's missing-CLI diagnostic on an empty PATH.
+            .unwrap_or(LocalHarnessCli::Claude)
+    }
+}
+
 fn is_safe_binary_name(binary: &str) -> bool {
     !binary.is_empty()
         && binary.len() <= 128
@@ -1546,54 +1565,47 @@ pub fn probe_local_cli_binaries(path_var: Option<&OsStr>) -> LocalCliProbe {
 #[must_use]
 pub fn probe_harnesses(path: Option<&OsStr>) -> HarnessesResponseV2 {
     let cli = probe_local_cli_binaries(path);
-    let active_provider = "agent-sdk".to_owned();
-    let cli_entry = |id: HarnessIdV2,
-                     id_str: &str,
-                     binary: &str,
-                     label: &str,
-                     found: bool,
-                     effort: bool,
-                     tiers: bool| HarnessCapabilityV2 {
-        id,
-        label: label.to_owned(),
-        billing_mode: HarnessBillingModeV2::Subscription,
-        recommended: true,
-        available: found,
-        configured: found && active_provider == id_str,
-        status_detail: if found {
-            format!("{binary} CLI found on PATH (subscription)")
-        } else {
-            format!("Install {binary} CLI and sign in to subscription")
-        },
-        supports_reasoning_effort: effort,
-        supports_tiers: tiers,
-    };
+    let active = cli.automatic_harness();
+    let cli_entry =
+        |id: HarnessIdV2, harness: LocalHarnessCli, label: &str, effort: bool, tiers: bool| {
+            let binary = harness.binary_name();
+            let found = cli.available(harness);
+            HarnessCapabilityV2 {
+                id,
+                label: label.to_owned(),
+                billing_mode: HarnessBillingModeV2::Subscription,
+                recommended: true,
+                available: found,
+                configured: found && active == harness,
+                status_detail: if found {
+                    format!("{binary} CLI found on PATH (subscription)")
+                } else {
+                    format!("Install {binary} CLI and sign in to subscription")
+                },
+                supports_reasoning_effort: effort,
+                supports_tiers: tiers,
+            }
+        };
 
     let harnesses = vec![
         cli_entry(
             HarnessIdV2::AgentSdk,
-            "agent-sdk",
-            "claude",
+            LocalHarnessCli::Claude,
             "Claude Code (Subscription)",
-            cli.claude,
             false,
             true,
         ),
         cli_entry(
             HarnessIdV2::Codex,
-            "codex",
-            "codex",
+            LocalHarnessCli::Codex,
             "Codex CLI (Subscription)",
-            cli.codex,
             true,
             false,
         ),
         cli_entry(
             HarnessIdV2::Agy,
-            "agy",
-            "agy",
+            LocalHarnessCli::Agy,
             "Antigravity CLI (Subscription)",
-            cli.agy,
             true,
             false,
         ),
@@ -1601,7 +1613,7 @@ pub fn probe_harnesses(path: Option<&OsStr>) -> HarnessesResponseV2 {
 
     HarnessesResponseV2 {
         api_version: API_V2_VERSION.to_owned(),
-        active_provider,
+        active_provider: active.provider_id().to_owned(),
         llm_allow_api: false,
         harnesses,
     }

@@ -112,7 +112,7 @@ fn replacement(args: impl Iterator<Item = std::ffi::OsString>) -> Option<&'stati
             (Some("task"), "list") => "Use `anvil-rs list`.",
             (Some("task"), "show") | (Some("review"), "task") => "Use `anvil-rs show <task>`.",
             (Some("review"), "tasks") => {
-                "Use `anvil-rs plan` for new tasks. For existing drafts use Make ready in a writable Workbench (`anvil-rs web`)."
+                "Use `anvil-rs plan` for new tasks. For existing drafts use Make ready in a writable Workbench (`anvil-rs web --allow-writes --actor <name>`)."
             }
             (Some("prd"), "review") => {
                 "Use `anvil-rs prd approve` to approve the current revision."

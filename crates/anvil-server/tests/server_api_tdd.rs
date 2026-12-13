@@ -5948,6 +5948,71 @@ async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfa
 }
 
 #[tokio::test]
+async fn harnesses_match_automatic_assisted_plan_preview() {
+    for (binary, provider, configured) in [
+        ("codex", "codex", Some(HarnessIdV2::Codex)),
+        ("agy", "agy", Some(HarnessIdV2::Agy)),
+        // Pi can run plans but has no HarnessIdV2 entry.
+        ("pi", "pi", None),
+        // The empty path still previews the default CLI as missing.
+        ("claude", "agent-sdk", None),
+    ] {
+        let mut harness = TestHarness::new();
+        let bin_dir = TempDir::new().expect("tempdir");
+        let availability = if provider == "agent-sdk" {
+            harness.mock_bin_path.clear();
+            "missing"
+        } else {
+            let executable = bin_dir.path().join(binary);
+            std::fs::write(&executable, "").expect("write probe fixture");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            }
+            harness.mock_bin_path = bin_dir.path().as_os_str().to_owned();
+            "available"
+        };
+        let server = harness.build_server(true);
+        let (status, response): (_, HarnessesResponseV2) = read_json(
+            server
+                .router()
+                .oneshot(get_req("/api/v2/harnesses"))
+                .await
+                .expect("harnesses"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response.active_provider, provider);
+        assert_eq!(response.harnesses.len(), 3);
+        for entry in response.harnesses {
+            assert_eq!(entry.available, Some(entry.id) == configured);
+            assert_eq!(entry.configured, Some(entry.id) == configured);
+        }
+        let (status, preview): (_, PreviewResponseV2) = read_json(
+            server
+                .router()
+                .oneshot(post_json_req(
+                    &format!("/api/v2/repositories/{}/plan/preview", harness.repo_id),
+                    server.csrf_token().expect("csrf"),
+                    &PlanPreviewRequestV2 {
+                        use_llm: true,
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .expect("automatic plan preview"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(preview.details.contains(&format!(
+            "Mode: bounded local CLI ({binary}, {availability} on PATH)"
+        )));
+    }
+}
+
+#[tokio::test]
 async fn harnesses_probe_local_executables_only() {
     use anvil_server::security::{
         find_executable_in_path, probe_harnesses, probe_local_cli_binaries,

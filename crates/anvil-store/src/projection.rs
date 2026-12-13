@@ -2113,6 +2113,10 @@ pub(crate) fn latest_claim_for_task(
 ) -> Result<Option<ClaimView>, StoreError> {
     let cols = claim_select_columns(conn)?;
     let checkout_filter = if require_checkout {
+        // Read-only v2 projections may predate checkout tracking.
+        if !schema::table_column_names(conn, "claims")?.contains("git_context_json") {
+            return Ok(None);
+        }
         " AND c.git_context_json IS NOT NULL"
     } else {
         ""

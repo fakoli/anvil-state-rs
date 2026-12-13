@@ -653,17 +653,30 @@ pub fn handle_claim(
         global.session_tag.as_deref(),
         worktree_kind,
     )?;
+    let mode = if args.shared_tree {
+        ClaimIsolationMode::SharedTree
+    } else if args.worktree || args.worktree_path.is_some() {
+        ClaimIsolationMode::Worktree
+    } else {
+        ClaimIsolationMode::Auto
+    };
     let (task_id, precondition) = match args.task_id {
         Some(raw) => (resolve_task_id(&store, &raw, global.prd.as_deref())?, None),
         None => {
             let scope = global.prd.as_deref().map(normalize_prd_input).transpose()?;
-            let task = claims::next(
+            let task = claims::next_with_checkout(
                 &ws.state_dir,
                 scope.as_ref(),
                 &holder,
                 identity.session_id.as_deref(),
                 now,
                 &ws.working_dir,
+                claims::CheckoutOptions {
+                    mode,
+                    worktree_path: args.worktree_path.as_deref(),
+                    worktree_kind,
+                    base_ref: args.base_ref.as_deref(),
+                },
             )?
             .ok_or_else(|| CliError::NotFound("No available work".to_owned()))?;
             (
@@ -674,13 +687,6 @@ pub fn handle_claim(
                 }),
             )
         }
-    };
-    let mode = if args.shared_tree {
-        ClaimIsolationMode::SharedTree
-    } else if args.worktree || args.worktree_path.is_some() {
-        ClaimIsolationMode::Worktree
-    } else {
-        ClaimIsolationMode::Auto
     };
     let result = claims::claim_with_precondition(
         &store,

@@ -1022,17 +1022,9 @@ pub fn plan_claim_isolation(
     })
 }
 
-/// Resolve the project's default branch independently of the caller's checkout.
-/// Discovery and fetch share one ten-second budget. Fetch the objects without
-/// updating local branches or sharing a mutable FETCH_HEAD with concurrent claims.
-pub fn resolve_claim_base(
-    repo: &GitRepo,
-    config: &GitCommandConfig,
-) -> Result<ClaimBase, GitError> {
-    config.validate()?;
+fn claim_base_sources(repo: &GitRepo) -> Result<(Option<String>, Option<String>), GitError> {
     let remotes = repo.repo.remote_names();
     let branch = local_default_branch(repo, &remotes)?;
-    let local = |advertised, reason| local_claim_base(repo, advertised, branch.as_deref(), reason);
     // A configured upstream takes precedence over the checkout's tracking branch,
     // push defaults and an origin fork. Never pass a raw branch.*.remote to Git.
     let upstream = branch
@@ -1045,12 +1037,38 @@ pub fn resolve_claim_base(
             .and_then(|name| std::str::from_utf8(name).ok()),
         None => None,
     };
-    let Some(remote) = remote.filter(|name| {
-        gix::remote::name::validated(*name).is_ok()
-            && repo.repo.try_find_remote(*name).is_some_and(|result| {
-                result.is_ok_and(|remote| remote.url(Direction::Fetch).is_some())
-            })
-    }) else {
+    let remote = remote
+        .filter(|name| {
+            gix::remote::name::validated(*name).is_ok()
+                && repo.repo.try_find_remote(*name).is_some_and(|result| {
+                    result.is_ok_and(|remote| remote.url(Direction::Fetch).is_some())
+                })
+        })
+        .map(str::to_owned);
+    Ok((branch, remote))
+}
+
+/// Check what can be established offline. Only preparation contacts a remote.
+pub fn check_claim_base_available(repo: &GitRepo, assertion: Option<&str>) -> Result<(), GitError> {
+    let (branch, remote) = claim_base_sources(repo)?;
+    if remote.is_none() {
+        let base = local_claim_base(repo, None, branch.as_deref(), ClaimBaseFallback::NoRemote)?;
+        check_requested_base(repo, assertion, &base)?;
+    }
+    Ok(())
+}
+
+/// Resolve the project's default branch independently of the caller's checkout.
+/// Discovery and fetch share one ten-second budget. Fetch the objects without
+/// updating local branches or sharing a mutable FETCH_HEAD with concurrent claims.
+pub fn resolve_claim_base(
+    repo: &GitRepo,
+    config: &GitCommandConfig,
+) -> Result<ClaimBase, GitError> {
+    config.validate()?;
+    let (branch, remote) = claim_base_sources(repo)?;
+    let local = |advertised, reason| local_claim_base(repo, advertised, branch.as_deref(), reason);
+    let Some(remote) = remote.as_deref() else {
         return local(None, ClaimBaseFallback::NoRemote);
     };
     let mut config = config.clone();
@@ -1314,7 +1332,14 @@ pub fn available_claim_checkout(
     request: &ClaimWorktreeRequest,
 ) -> Result<Option<ClaimIsolationPlan>, GitError> {
     match inspect_claim_checkout(repo, request) {
-        Ok((plan, _)) => Ok(Some(plan)),
+        Ok((plan, existing)) => {
+            if let Some(managed) = existing
+                && managed.status(&StatusOptions::default())?.truncated
+            {
+                return Ok(None);
+            }
+            Ok(Some(plan))
+        }
         Err(
             GitError::DirtySharedTree { .. }
             | GitError::BranchAlreadyExists { .. }
@@ -1374,8 +1399,13 @@ fn inspect_claim_checkout(
         GitError::InvalidInput("missing branch name for worktree creation".to_owned())
     })?;
     validate_branch_for_creation(repo, branch)?;
+    plan.target_path = fresh_claim_target(repo, &plan.target_path)?;
+    Ok((plan, None))
+}
+
+fn fresh_claim_target(repo: &GitRepo, path: &Path) -> Result<PathBuf, GitError> {
     let target = validate_target_path_for_creation(
-        &plan.target_path,
+        path,
         repo.canonical_repo_root(),
         repo.git_dir(),
         repo.git_common_dir(),
@@ -1390,8 +1420,7 @@ fn inspect_claim_checkout(
             "choose a destination outside existing worktrees".to_owned(),
         ));
     }
-    plan.target_path = target;
-    Ok((plan, None))
+    Ok(target)
 }
 
 /// Prepare an isolated checkout for a new claim, or resume the same task's
@@ -1408,7 +1437,8 @@ pub fn prepare_claim_worktree(
         GitError::InvalidInput("missing branch name for worktree creation".to_owned())
     })?;
     let base = requested_claim_base(repo, request)?;
-    let target = plan.target_path;
+    // A fetch may take seconds. Recheck the destination before creating parents.
+    let target = fresh_claim_target(repo, &plan.target_path)?;
     let path = claim_path(&target)?;
     ensure_worktree_parent_dir(&target)?;
 
@@ -1479,7 +1509,16 @@ fn requested_claim_base(
     request: &ClaimWorktreeRequest,
 ) -> Result<ClaimBase, GitError> {
     let base = resolve_claim_base(repo, &request.git_config)?;
-    if let Some(spec) = &request.base_ref
+    check_requested_base(repo, request.base_ref.as_deref(), &base)?;
+    Ok(base)
+}
+
+fn check_requested_base(
+    repo: &GitRepo,
+    assertion: Option<&str>,
+    base: &ClaimBase,
+) -> Result<(), GitError> {
+    if let Some(spec) = assertion
         && repo.rev_parse_commit(spec)? != base.base_sha
     {
         return Err(GitError::InvalidInput(
@@ -1487,7 +1526,7 @@ fn requested_claim_base(
                 .to_owned(),
         ));
     }
-    Ok(base)
+    Ok(())
 }
 
 fn claim_path(path: &Path) -> Result<&str, GitError> {

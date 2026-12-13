@@ -72,15 +72,71 @@ pub fn handle_hook(
     global: &GlobalOpts,
     now: Timestamp,
 ) -> Result<CommandOutput, CliError> {
-    Ok(match args.action {
-        HookCommand::Smoke => return handle_smoke(global),
-        HookCommand::SessionStart => handle_session_start(global),
-        HookCommand::PreEdit => handle_pre_edit(global),
-        HookCommand::PostEdit => handle_post_edit(global, now),
-        HookCommand::PostBash => handle_post_bash(global, now),
-        HookCommand::Heartbeat => handle_heartbeat(global, now),
-        HookCommand::StopGate => handle_stop_gate(global),
-    })
+    if matches!(args.action, HookCommand::Smoke) {
+        return handle_smoke(global);
+    }
+    let payload = read_bounded_stdin_json();
+    if matches!(args.action, HookCommand::StopGate)
+        && payload.get("stop_hook_active").and_then(Value::as_bool) == Some(true)
+    {
+        // Never re-block a continuation triggered by the gate itself.
+        return Ok(CommandOutput::silent(0));
+    }
+    let target_file = extract_file_path(&payload);
+    let target = match args.action {
+        HookCommand::PreEdit | HookCommand::PostEdit => {
+            hook_file_directory(global, &payload, target_file.as_deref())
+        }
+        HookCommand::PostBash => {
+            extract_tool_cwd(&payload).or_else(|| extract_payload_cwd(&payload))
+        }
+        _ => extract_payload_cwd(&payload),
+    };
+    let workspace = match target {
+        Some(dir) => resolve_workspace_for_target(global, &dir),
+        None => resolve_workspace(global, None),
+    };
+    let ws = match workspace {
+        Ok(ws) if is_initialized_state_dir(&ws.state_dir) => ws,
+        Err(CliError::Action(error)) if error.kind == anvil_actions::RefusalKind::ConfigError => {
+            return Err(error.into());
+        }
+        _ => return Ok(CommandOutput::silent(0)),
+    };
+    let antigravity = is_antigravity_payload(&payload);
+    match args.action {
+        HookCommand::Smoke => handle_smoke(global),
+        HookCommand::SessionStart => Ok(handle_session_start(&ws, antigravity)),
+        HookCommand::PreEdit => Ok(handle_pre_edit(&ws, antigravity)),
+        HookCommand::PostEdit => {
+            let _ = run_coalesced_post_edit(
+                &ws,
+                global,
+                &payload,
+                target_file.as_deref(),
+                antigravity,
+                now,
+            );
+            Ok(hook_ack(antigravity))
+        }
+        HookCommand::PostBash => {
+            let _ = run_coalesced_post_bash(&ws, global, &payload, antigravity, now);
+            Ok(hook_ack(antigravity))
+        }
+        HookCommand::Heartbeat => {
+            handle_heartbeat(&ws, global, &payload, now);
+            Ok(hook_ack(antigravity))
+        }
+        HookCommand::StopGate => Ok(handle_stop_gate(&ws, global, &payload)),
+    }
+}
+
+fn hook_ack(antigravity: bool) -> CommandOutput {
+    if antigravity {
+        CommandOutput::raw("{}".to_owned(), 0)
+    } else {
+        CommandOutput::silent(0)
+    }
 }
 
 fn handle_smoke(global: &GlobalOpts) -> Result<CommandOutput, CliError> {
@@ -100,16 +156,7 @@ fn handle_smoke(global: &GlobalOpts) -> Result<CommandOutput, CliError> {
     ))
 }
 
-fn handle_session_start(global: &GlobalOpts) -> CommandOutput {
-    let payload = read_bounded_stdin_json();
-    let antigravity = is_antigravity_payload(&payload);
-    let Some(ws) = resolve_hook_workspace_from_cwd(global, &payload) else {
-        return CommandOutput::silent(0);
-    };
-    if !is_initialized_state_dir(&ws.state_dir) {
-        return CommandOutput::silent(0);
-    }
-
+fn handle_session_start(ws: &ResolvedWorkspace, antigravity: bool) -> CommandOutput {
     let Ok(ro) = ReadOnlyStore::open(&ws.state_dir) else {
         return CommandOutput::silent(0);
     };
@@ -155,48 +202,11 @@ fn handle_session_start(global: &GlobalOpts) -> CommandOutput {
     }
 }
 
-fn handle_pre_edit(global: &GlobalOpts) -> CommandOutput {
-    let payload = read_bounded_stdin_json();
-    let antigravity = is_antigravity_payload(&payload);
-    let target_file = extract_file_path(&payload);
-    let Some(ws) = resolve_hook_workspace_for_file(global, &payload, target_file.as_deref()) else {
-        return CommandOutput::silent(0);
-    };
-    if !is_initialized_state_dir(&ws.state_dir) {
-        return CommandOutput::silent(0);
-    }
-
+fn handle_pre_edit(ws: &ResolvedWorkspace, antigravity: bool) -> CommandOutput {
     // Strictly non-blocking read-only check; never blocks edits (`A004`).
     let _ = ReadOnlyStore::open(&ws.state_dir);
     if antigravity {
         CommandOutput::raw(r#"{"decision":"allow"}"#.to_owned(), 0)
-    } else {
-        CommandOutput::silent(0)
-    }
-}
-
-fn handle_post_edit(global: &GlobalOpts, now: Timestamp) -> CommandOutput {
-    let payload = read_bounded_stdin_json();
-    let antigravity = is_antigravity_payload(&payload);
-    let target_file = extract_file_path(&payload);
-    let Some(ws) = resolve_hook_workspace_for_file(global, &payload, target_file.as_deref()) else {
-        return CommandOutput::silent(0);
-    };
-    if !is_initialized_state_dir(&ws.state_dir) {
-        return CommandOutput::silent(0);
-    }
-
-    let _ = run_coalesced_post_edit(
-        &ws,
-        global,
-        &payload,
-        target_file.as_deref(),
-        antigravity,
-        now,
-    );
-
-    if antigravity {
-        CommandOutput::raw("{}".to_owned(), 0)
     } else {
         CommandOutput::silent(0)
     }
@@ -288,25 +298,6 @@ fn renew_hook_claim(
     Ok(())
 }
 
-fn handle_post_bash(global: &GlobalOpts, now: Timestamp) -> CommandOutput {
-    let payload = read_bounded_stdin_json();
-    let antigravity = is_antigravity_payload(&payload);
-    let Some(ws) = resolve_hook_workspace_for_bash(global, &payload) else {
-        return CommandOutput::silent(0);
-    };
-    if !is_initialized_state_dir(&ws.state_dir) {
-        return CommandOutput::silent(0);
-    }
-
-    let _ = run_coalesced_post_bash(&ws, global, &payload, antigravity, now);
-
-    if antigravity {
-        CommandOutput::raw("{}".to_owned(), 0)
-    } else {
-        CommandOutput::silent(0)
-    }
-}
-
 fn run_coalesced_post_bash(
     ws: &ResolvedWorkspace,
     global: &GlobalOpts,
@@ -388,18 +379,14 @@ fn run_coalesced_post_bash(
     Ok(())
 }
 
-fn handle_heartbeat(global: &GlobalOpts, now: Timestamp) -> CommandOutput {
-    let payload = read_bounded_stdin_json();
-    let antigravity = is_antigravity_payload(&payload);
-    let Some(ws) = resolve_hook_workspace_from_cwd(global, &payload) else {
-        return CommandOutput::silent(0);
-    };
-    if !is_initialized_state_dir(&ws.state_dir) {
-        return CommandOutput::silent(0);
-    }
-
-    let session_id = extract_effective_session_id(&payload);
-    if let Some(actor) = resolve_hook_actor(global, &payload)
+fn handle_heartbeat(
+    ws: &ResolvedWorkspace,
+    global: &GlobalOpts,
+    payload: &Map<String, Value>,
+    now: Timestamp,
+) {
+    let session_id = extract_effective_session_id(payload);
+    if let Some(actor) = resolve_hook_actor(global, payload)
         && let Ok(ro) = ReadOnlyStore::open(&ws.state_dir)
         && let Ok(claims) =
             matching_hook_claims(&ro, &actor, global.prd.as_deref(), session_id.as_deref())
@@ -407,37 +394,18 @@ fn handle_heartbeat(global: &GlobalOpts, now: Timestamp) -> CommandOutput {
     {
         for claim in claims {
             if claim.last_progress_seq > claim.last_renewed_progress_seq {
-                let _ = renew_hook_claim(&store, &ws, &claim, &actor, session_id.as_deref(), now);
+                let _ = renew_hook_claim(&store, ws, &claim, &actor, session_id.as_deref(), now);
             }
         }
     }
-
-    if antigravity {
-        CommandOutput::raw("{}".to_owned(), 0)
-    } else {
-        CommandOutput::silent(0)
-    }
 }
 
-fn handle_stop_gate(global: &GlobalOpts) -> CommandOutput {
-    let payload = read_bounded_stdin_json();
-    // Loop guard: never re-block inside a continuation turn already triggered by stop-gate.
-    if payload
-        .get("stop_hook_active")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return CommandOutput::silent(0);
-    }
-
-    let Some(ws) = resolve_hook_workspace_from_cwd(global, &payload) else {
-        return CommandOutput::silent(0);
-    };
-    if !is_initialized_state_dir(&ws.state_dir) {
-        return CommandOutput::silent(0);
-    }
-
-    let Some(actor) = resolve_hook_actor(global, &payload) else {
+fn handle_stop_gate(
+    ws: &ResolvedWorkspace,
+    global: &GlobalOpts,
+    payload: &Map<String, Value>,
+) -> CommandOutput {
+    let Some(actor) = resolve_hook_actor(global, payload) else {
         return CommandOutput::silent(0);
     };
 
@@ -455,7 +423,7 @@ fn handle_stop_gate(global: &GlobalOpts) -> CommandOutput {
     };
 
     // Allow on read failure so the stop hook cannot brick a session.
-    let Ok(Some(instruction)) = evaluate_actor_gate_readonly(&ws, &actor, prd_filter.as_ref())
+    let Ok(Some(instruction)) = evaluate_actor_gate_readonly(ws, &actor, prd_filter.as_ref())
     else {
         return CommandOutput::silent(0);
     };
@@ -905,21 +873,11 @@ fn extract_bash_io(payload: &Map<String, Value>, antigravity: bool) -> (String, 
     (stdout, stderr, duration_ms)
 }
 
-fn resolve_hook_workspace_from_cwd(
-    global: &GlobalOpts,
-    payload: &Map<String, Value>,
-) -> Option<ResolvedWorkspace> {
-    if let Some(dir) = extract_payload_cwd(payload) {
-        return resolve_workspace_for_target(global, &dir).ok();
-    }
-    resolve_workspace(global, None).ok()
-}
-
-fn resolve_hook_workspace_for_file(
+fn hook_file_directory(
     global: &GlobalOpts,
     payload: &Map<String, Value>,
     target_file: Option<&str>,
-) -> Option<ResolvedWorkspace> {
+) -> Option<PathBuf> {
     if let Some(raw) = target_file.map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(raw);
         let full = if p.is_absolute() {
@@ -928,20 +886,9 @@ fn resolve_hook_workspace_for_file(
             let base = extract_tool_or_payload_cwd(global, payload)?;
             base.join(p)
         };
-        let target_dir = full.parent().unwrap_or(full.as_path());
-        return resolve_workspace_for_target(global, target_dir).ok();
+        return Some(full.parent().unwrap_or(full.as_path()).to_path_buf());
     }
-    resolve_hook_workspace_from_cwd(global, payload)
-}
-
-fn resolve_hook_workspace_for_bash(
-    global: &GlobalOpts,
-    payload: &Map<String, Value>,
-) -> Option<ResolvedWorkspace> {
-    if let Some(dir) = extract_tool_cwd(payload).or_else(|| extract_payload_cwd(payload)) {
-        return resolve_workspace_for_target(global, &dir).ok();
-    }
-    resolve_workspace(global, None).ok()
+    extract_payload_cwd(payload)
 }
 
 fn resolve_hook_actor(global: &GlobalOpts, payload: &Map<String, Value>) -> Option<ActorId> {

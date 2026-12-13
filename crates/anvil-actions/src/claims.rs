@@ -9,7 +9,8 @@ use anvil_core::{
 use anvil_git::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitError,
     GitRepo, PreparedClaimWorktree, PriorClaimWorktree, prepare_claim_worktree,
-    rollback_created_claim_worktree, worktree::available_claim_checkout,
+    rollback_created_claim_worktree,
+    worktree::{available_claim_checkout, check_claim_base_available},
 };
 use anvil_store::{
     ClaimIdentity, ClaimTaskInput, ClaimView, ReadOnlyStore, RenewClaimInput, RenewalOutcome,
@@ -49,6 +50,14 @@ fn invalid_input(detail: impl Into<String>) -> Refusal {
     Refusal::new(RefusalKind::InvalidInput).with_detail(detail)
 }
 
+#[derive(Debug, Default)]
+pub struct CheckoutOptions<'a> {
+    pub mode: ClaimIsolationMode,
+    pub worktree_path: Option<&'a Path>,
+    pub worktree_kind: Option<WorktreeKind>,
+    pub base_ref: Option<&'a str>,
+}
+
 /// Select from one consistent read. No lease is consumed or reaped here.
 /// A claim must repeat preflight and recheck under the writer lock.
 pub fn next(
@@ -58,6 +67,26 @@ pub fn next(
     session_id: Option<&str>,
     now: Timestamp,
     working_dir: &Path,
+) -> Result<Option<TaskView>, Refusal> {
+    next_with_checkout(
+        state_dir,
+        prd,
+        actor,
+        session_id,
+        now,
+        working_dir,
+        CheckoutOptions::default(),
+    )
+}
+
+pub fn next_with_checkout(
+    state_dir: &Path,
+    prd: Option<&PrdId>,
+    actor: &ActorId,
+    session_id: Option<&str>,
+    now: Timestamp,
+    working_dir: &Path,
+    checkout: CheckoutOptions<'_>,
 ) -> Result<Option<TaskView>, Refusal> {
     let reader = ReadOnlyStore::open_consistent_read(state_dir)?;
     let mut tasks = reader.list_tasks()?;
@@ -89,34 +118,49 @@ pub fn next(
             continue;
         }
         let previous = previous_worktree(&reader, availability.latest, now)?;
-        if checkout_available(repo.as_ref(), &task, previous, &reservations)? {
+        if checkout_available(repo.as_ref(), &task, previous, &reservations, &checkout)? {
+            if let Some(repo) = &repo {
+                check_claim_base_available(repo, checkout.base_ref)?;
+            }
             return Ok(Some(task));
         }
     }
     Ok(None)
 }
 
-// The default claim resumes a managed worktree before considering the
+// A claim resumes a managed worktree before considering the
 // caller's checkout. Plan the target without fetching or changing Git state.
 fn checkout_available(
     repo: Option<&GitRepo>,
     task: &TaskView,
     previous: Option<PriorClaimWorktree>,
     reservations: &[(ClaimGitContext, Option<String>)],
+    checkout: &CheckoutOptions<'_>,
 ) -> Result<bool, Refusal> {
     let Some(repo) = repo else {
-        return Ok(previous.is_none());
+        return Ok(previous.is_none()
+            && checkout.mode == ClaimIsolationMode::Auto
+            && checkout.base_ref.is_none()
+            && checkout
+                .worktree_kind
+                .is_none_or(|kind| kind == WorktreeKind::Primary));
     };
     let mut request = ClaimWorktreeRequest::new(ClaimIsolationInput {
         task_id: task.task_id.clone(),
         task_title: task.title.clone(),
-        mode: ClaimIsolationMode::Auto,
-        custom_worktree_path: None,
+        mode: checkout.mode,
+        custom_worktree_path: checkout.worktree_path.map(Path::to_path_buf),
     });
     request.previous = previous;
     let Some(plan) = available_claim_checkout(repo, &request)? else {
         return Ok(false);
     };
+    if checkout
+        .worktree_kind
+        .is_some_and(|kind| kind != plan.target_worktree_kind)
+    {
+        return Ok(false);
+    }
     Ok(!reservations.iter().any(|(other, other_branch)| {
         anvil_store::checkout_overlaps(
             repo.repository_id(),

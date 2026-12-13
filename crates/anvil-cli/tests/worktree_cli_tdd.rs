@@ -1705,3 +1705,71 @@ fn next_in_dirty_harness_skips_fresh_tasks_but_can_resume_managed_work() {
         "in progress"
     );
 }
+
+#[test]
+fn next_and_claim_refuse_ambiguous_local_only_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    git_cmd(&repo, &["branch", "-m", "trunk"]);
+    git_cmd(&repo, &["branch", "feature"]);
+    git_cmd(&repo, &["config", "init.defaultBranch", "missing"]);
+    let before = git_cmd(&repo, &["branch", "--list"]);
+    for args in [
+        &["--json", "claim", "T001"][..],
+        &["--json", "next"],
+        &["--json", "claim"],
+    ] {
+        let (ok, output, _, stderr) = run_cli(&repo, &home, &[], args);
+        assert!(
+            !ok && output
+                .to_string()
+                .contains("cannot determine the local default branch"),
+            "{args:?} {output} {stderr}"
+        );
+    }
+    assert_eq!(git_cmd(&repo, &["branch", "--list"]), before);
+}
+
+#[test]
+fn implicit_claim_checks_the_requested_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let target =
+        tmp.path()
+            .join("repo.anvil-rs-worktrees")
+            .join(anvil_git::format_worktree_dir_name(
+                &TaskId::new("T001").unwrap(),
+            ));
+    fs::create_dir_all(&target).unwrap();
+    let created = claim_command(
+        &repo,
+        &home,
+        &["claim", "--worktree-path", ".worktrees/custom-t001"],
+    );
+    assert_eq!(created["claim"]["task_id"], "T001");
+    assert_eq!(
+        PathBuf::from(created["worktree_path"].as_str().unwrap()),
+        managed_worktree(&repo, ".worktrees/custom-t001")
+    );
+}
+
+#[test]
+fn next_skips_managed_checkout_when_dirty_paths_cannot_be_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let task = claim_command(&repo, &home, &["claim", "T001"]);
+    let managed = Path::new(task["worktree_path"].as_str().unwrap());
+    release_task(&repo, &home, &task);
+    for index in 0..=anvil_git::DEFAULT_MAX_STATUS_ENTRIES {
+        fs::write(managed.join(format!("pending-{index}")), "").unwrap();
+    }
+    assert_eq!(
+        claim_command(&repo, &home, &["next"])["offered_task_id"],
+        "T002"
+    );
+    assert_eq!(
+        claim_command(&repo, &home, &["claim"])["claim"]["task_id"],
+        "T002"
+    );
+    assert!(managed.join("pending-0").exists());
+}

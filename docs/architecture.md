@@ -35,9 +35,9 @@ Every lease advances the generation. A state-only lease leaves the previous veri
 
 Use **Merge Check** in the Workbench review cockpit to compare the task branch with the base and active siblings. Before merging, check the pull request’s base and head against the task branch and the intended integration branch. Recheck required reviews and CI after any new commit. If the recorded checkout is missing, restore it before resuming the claim.
 
-For an existing draft with its checks in place and its PRD approved, choose **Make ready** in a writable Workbench. Planning creates new tasks and leaves existing ones alone.
+For an existing draft with its checks in place and its PRD approved, choose **Make ready** in a writable Workbench (`anvil-rs web --allow-writes --actor <name>`). Planning creates new tasks and leaves existing ones alone.
 
-A harness sends the current directory and actor identity in the hook payload on standard input to `anvil-rs hook stop-gate`. Missing verification evidence blocks the stop with exit code 2. This hook allows the session to continue on read failure. Use the submission and verification results for the delivery decision.
+Run `anvil-rs hook stop-gate --actor <holder>` for an explicit claim holder. The hook reads the current directory and optional session identifier (`session_id` or `conversationId`) from JSON on standard input. Missing verification evidence blocks the stop with exit code 2. This hook allows the session to continue on read failure. Use the submission and verification results for the delivery decision.
 
 ## Proposed closing procedure
 

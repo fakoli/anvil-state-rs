@@ -33,8 +33,8 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::error::{ApiError, ServerError, map_store_error, sanitize_message};
-use crate::execution::{LocalHarnessCli, probe_harness_capabilities};
-use crate::security::HostLogRing;
+use crate::execution::LocalHarnessCli;
+use crate::security::{HostLogRing, probe_local_cli_binaries};
 use crate::settings::{
     ensure_no_symlink_target, ensure_no_symlink_under, reject_secret_or_control,
 };
@@ -1461,11 +1461,7 @@ pub(crate) fn resolve_llm_provider_to_cli(
         return Ok(cli);
     }
 
-    let caps = probe_harness_capabilities(path_var);
-    if let Some(first) = caps.into_iter().find(|c| c.available) {
-        return Ok(first.harness);
-    }
-    Ok(LocalHarnessCli::Claude)
+    Ok(probe_local_cli_binaries(path_var).automatic_harness())
 }
 
 /// Resolve an optional free-form execution provider string strictly against the closed local CLI allowlist.

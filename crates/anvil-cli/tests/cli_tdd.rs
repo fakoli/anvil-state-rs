@@ -7337,6 +7337,12 @@ fn lean_removed_commands_refuse_with_specific_replacements_before_state_access()
             &[("HOME", temp.path().to_str().unwrap())],
             &args,
         );
+        if retired == "review tasks" {
+            assert!(
+                stderr.contains("anvil-rs web --allow-writes --actor <name>"),
+                "{stderr}"
+            );
+        }
         if ok || !stderr.contains(&format!("anvil-rs {replacement}")) {
             failures.push(format!("{retired} -> {replacement}: {stdout} {stderr}"));
         }
@@ -7512,7 +7518,18 @@ fn gap_surface_9_removed_settings_fail_closed_with_key_and_line() {
         findings.contains("review_tier_max_min") && findings.contains("line 3"),
         "{findings}"
     );
-    for args in [&["status"][..], &["list"], &["claim"], &["hook", "smoke"]] {
+    for args in [
+        &["status"][..],
+        &["list"],
+        &["claim"],
+        &["hook", "smoke"],
+        &["hook", "heartbeat"],
+        &["hook", "session-start"],
+        &["hook", "stop-gate"],
+        &["hook", "pre-edit"],
+        &["hook", "post-edit"],
+        &["hook", "post-bash"],
+    ] {
         let result = lease_command(repo, "lead", args, false);
         let message = result["error"]["message"].as_str().unwrap();
         assert!(
@@ -7559,4 +7576,23 @@ fn gap_plan_5_next_omits_review_tiers_risk_ceilings_and_governor_controls() {
     for flag in ["--max-blast", "--max-review-risk", "--enable-governor"] {
         assert!(!help.contains(flag), "unexpected {flag}: {help}");
     }
+}
+
+#[test]
+fn next_reads_released_claims_before_git_context_migration() {
+    let temp = claimed_project();
+    let repo = temp.path();
+    lease_command(repo, "worker-a", &["release", "CLM-A"], true);
+    let data = lease_command(repo, "lead", &["status"], true);
+    let projection = anvil_store::open_connection(
+        &Path::new(data["data"]["state_dir"].as_str().unwrap()).join("state.db"),
+        false,
+    )
+    .unwrap();
+    projection
+        .execute_batch("ALTER TABLE claims DROP COLUMN git_context_json")
+        .unwrap();
+    let offer = lease_command(repo, "lead", &["next"], true);
+    assert_eq!(offer["data"]["offered_task_id"], "T001");
+    assert!(!projection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('claims') WHERE name='git_context_json')", [], |row| row.get::<_,bool>(0)).unwrap());
 }
