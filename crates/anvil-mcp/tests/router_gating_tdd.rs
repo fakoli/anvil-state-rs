@@ -317,8 +317,14 @@ async fn query_tools(client: &str) -> Value {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()));
-        assert_eq!(tool["annotations"]["openWorldHint"], false);
         let name = &tool["name"];
+        assert_eq!(
+            tool["annotations"]["openWorldHint"],
+            name == "claim" || name == "submit"
+        );
+        if name == "submit" || name == "apply" {
+            assert_eq!(tool["annotations"]["destructiveHint"], true);
+        }
         send_json_line(
             &mut client_w,
             &json!({

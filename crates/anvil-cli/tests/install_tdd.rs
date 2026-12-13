@@ -289,6 +289,57 @@ fn install_mcp_config_emits_absolute_binary_and_one_tool_set_for_all_targets() {
 }
 
 #[test]
+fn install_pins_explicit_or_process_cwd_despite_legacy_root() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let legacy = tmp.path().join("legacy");
+    let project = tmp.path().join("project");
+    let nested = project.join("nested");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&legacy).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    let inherited = [("ANVIL_ROOT", legacy.to_str().unwrap())];
+
+    for (expected, extra_args) in [(&project, &[][..]), (&nested, &["--cwd", "nested"][..])] {
+        let mut args = vec!["install", "pi", "--pin-root", "--write"];
+        args.extend_from_slice(extra_args);
+        let installed = run_json_ok(&home, &project, &args, &inherited);
+        let canonical_root = fs::canonicalize(expected).unwrap();
+        assert_eq!(installed["project_root"], json!(canonical_root));
+        let config: Value =
+            serde_json::from_slice(&fs::read(expected.join(".pi/mcp.json")).unwrap()).unwrap();
+        assert_eq!(
+            config["mcpServers"]["anvil"]["args"],
+            json!(["mcp", "--harness", "pi", "--cwd", canonical_root])
+        );
+    }
+    assert_eq!(fs::read_dir(legacy).unwrap().count(), 0);
+}
+
+#[test]
+fn mcp_pins_require_existing_directories() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    fs::write(tmp.path().join("file"), "").unwrap();
+
+    for invalid in ["missing", "file"] {
+        for args in [
+            &["mcp-config", "pi", "--cwd", invalid][..],
+            &["install", "pi", "--pin-root", "--write", "--cwd", invalid][..],
+        ] {
+            let error = run_json_err(&home, tmp.path(), args, &[]);
+            let message = error["message"].as_str().unwrap();
+            assert!(
+                message.contains("project root") && message.contains(invalid),
+                "{message}"
+            );
+        }
+    }
+    assert!(!tmp.path().join("missing").exists());
+}
+
+#[test]
 fn install_generated_configs_launch_live_stdio_mcp_with_expected_tools() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");

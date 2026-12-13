@@ -425,7 +425,7 @@ impl AnvilMcpServer {
         annotations(
             read_only_hint = false,
             destructive_hint = false,
-            open_world_hint = false
+            open_world_hint = true
         )
     )]
     async fn claim(&self, Parameters(params): Parameters<ClaimTaskParams>) -> CallToolResult {
@@ -457,8 +457,8 @@ impl AnvilMcpServer {
         description = "Run verification commands and submit evidence for the claimed task at the current commit.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
+            destructive_hint = true,
+            open_world_hint = true
         )
     )]
     async fn submit(
@@ -476,7 +476,7 @@ impl AnvilMcpServer {
         description = "Apply an acceptance or rejection verdict with strict evidence-gate enforcement.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             open_world_hint = false
         )
     )]

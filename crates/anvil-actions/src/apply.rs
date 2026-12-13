@@ -9,7 +9,7 @@ use anvil_core::{
     ProofId, ReviewerReceipt, SignerKey, TaskId, TaskStatus, Timestamp, TrustList,
     enforce_evidence_gate, evaluate_delegated_review_receipts, sha256_hex, sign_acceptance_proof,
 };
-use anvil_store::Store;
+use anvil_store::{Store, TransitionTaskInput};
 use std::path::Path;
 
 impl From<anvil_core::SigningError> for Refusal {
@@ -79,6 +79,7 @@ pub fn apply<Export>(
 
     // Enforce the exact same shared evidence gate predicate as `evidence-preflight` on approval!
     if decision == AcceptanceDecision::Approved {
+        crate::submit::require_current_source(store, &task, parsed_prd)?;
         let contract =
             build_task_evidence_contract(&task, parsed_prd, status.policy.strict_evidence_gate);
         let cmds: Vec<String> = evidence
@@ -235,4 +236,55 @@ pub fn apply<Export>(
         proof_export,
         status: final_status,
     })
+}
+
+/// A non-success closeout resolves every target before the store validates and
+/// appends the transitions as one batch. Clients render their own lookup errors.
+pub fn close_tasks<E>(
+    store: &Store,
+    targets: &[String],
+    reason: &str,
+    actor: ActorId,
+    now: Timestamp,
+    resolve: impl Fn(&str) -> Result<TaskId, E>,
+) -> Result<Vec<(TaskId, EventId)>, CloseError<E>> {
+    let reason = reason.trim();
+    if reason.is_empty() || targets.is_empty() {
+        return Err(CloseError::Refused(
+            Refusal::new(RefusalKind::InvalidInput)
+                .with_detail("Closing tasks requires a target and a non-empty reason."),
+        ));
+    }
+    let mut resolved = Vec::with_capacity(targets.len());
+    let mut failures = Vec::new();
+    for raw in targets {
+        match resolve(raw) {
+            Ok(id) => resolved.push(id),
+            Err(error) => failures.push((raw.clone(), error)),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(CloseError::Unresolved(failures));
+    }
+    let transitions = resolved
+        .iter()
+        .map(|task_id| TransitionTaskInput {
+            task_id: task_id.clone(),
+            to: TaskStatus::Closed,
+            reason: Some(reason.to_owned()),
+        })
+        .collect();
+    let events = store
+        .transition_tasks_batch(transitions, actor, now)
+        .map_err(|error| CloseError::Refused(error.into()))?;
+    Ok(resolved
+        .into_iter()
+        .zip(events.into_iter().map(|event| event.id))
+        .collect())
+}
+
+#[derive(Debug)]
+pub enum CloseError<E> {
+    Unresolved(Vec<(String, E)>),
+    Refused(Refusal),
 }

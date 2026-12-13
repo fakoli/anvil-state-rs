@@ -3760,6 +3760,11 @@ impl ReadOnlyStore {
         projection::load_task(&self.conn, task_id)
     }
 
+    /// Fetch a single claim by ID.
+    pub fn get_claim(&self, claim_id: &ClaimId) -> Result<ClaimView, StoreError> {
+        projection::load_claim(&self.conn, claim_id)
+    }
+
     /// List all claims ordered by `claim_id`.
     pub fn list_claims(&self) -> Result<Vec<ClaimView>, StoreError> {
         projection::list_claims(&self.conn)

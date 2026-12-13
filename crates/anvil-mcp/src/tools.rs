@@ -95,6 +95,12 @@ pub enum ToolError {
     #[error("{0}")]
     InvalidInput(String),
 
+    #[error("Packet delivery failed after lease processing: {source}")]
+    PacketAfterRenewal {
+        source: Box<ToolError>,
+        renewal: Value,
+    },
+
     #[error("{message}")]
     BatchPartialFailure { message: String, details: Value },
 }
@@ -104,6 +110,7 @@ impl ToolError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
+            Self::PacketAfterRenewal { source, .. } => source.code(),
             Self::Action(error) => error.code(),
             Self::InvalidStateRoot(_) => "invalid_state_root",
             Self::AmbiguousTaskId { .. } => "ambiguous_task_id",
@@ -146,7 +153,7 @@ impl ToolError {
                 }) = std::error::Error::source(error)
                     .and_then(|cause| cause.downcast_ref::<anvil_git::GitError>())
                 {
-                    obj.insert("repo_root".into(), json!(repo_root));
+                    obj.insert("repo_root".into(), json!(repo_root.display().to_string()));
                     obj.insert("dirty_paths".into(), json!(dirty_paths));
                     obj.insert("truncated".into(), json!(truncated));
                 }
@@ -180,6 +187,9 @@ impl ToolError {
             }
             Self::PrdParseFailed { diagnostics, .. } => {
                 obj.insert("diagnostics".to_owned(), redact_json_value(diagnostics));
+            }
+            Self::PacketAfterRenewal { renewal, .. } => {
+                obj.insert("renewal".to_owned(), renewal.clone());
             }
             Self::BatchPartialFailure { details, .. } => {
                 obj.insert("details".to_owned(), redact_json_value(details));
@@ -930,10 +940,9 @@ pub fn detect_worktree_kind(working_dir: &Path) -> WorktreeKind {
 }
 
 /// Build validated [`ClaimIdentity`] (`harness_name`, `session_id`, `session_tag`, `worktree_kind`)
-/// combining explicit MCP parameters with server config, environment lookup, and worktree detection.
+/// combining explicit MCP parameters with server config, environment lookup, and the requested worktree kind.
 fn build_claim_identity(
     server: &AnvilMcpServer,
-    working_dir: &Path,
     explicit_harness: Option<&str>,
     explicit_session_id: Option<&str>,
     explicit_session_tag: Option<&str>,
@@ -980,7 +989,7 @@ fn build_claim_identity(
                 .filter(|s| !s.is_empty())
         });
 
-    let worktree_kind = explicit_worktree_kind.unwrap_or_else(|| detect_worktree_kind(working_dir));
+    let worktree_kind = explicit_worktree_kind.unwrap_or(WorktreeKind::Primary);
 
     let identity = ClaimIdentity {
         harness_name,
@@ -1090,7 +1099,10 @@ fn normalize_prd_input(raw: &str) -> Result<PrdId, ToolError> {
     Ok(anvil_actions::workspace::normalize_prd_input(raw)?)
 }
 
-fn resolve_target_prd(store: &Store, explicit_prd: Option<&str>) -> Result<PrdId, ToolError> {
+fn resolve_target_prd(
+    store: &ReadOnlyStore,
+    explicit_prd: Option<&str>,
+) -> Result<PrdId, ToolError> {
     if let Some(raw) = explicit_prd.map(str::trim).filter(|s| !s.is_empty()) {
         return normalize_prd_input(raw);
     }
@@ -1501,7 +1513,7 @@ pub(crate) fn handle_list_tasks(
         ..ScopeArgs::default()
     };
     let ws = resolve_workspace(server, &scope)?;
-    let store = Store::open(&ws.state_dir)?;
+    let store = ReadOnlyStore::open(&ws.state_dir)?;
     let mut tasks = match effective_prd(scope.prd, server.env_lookup()) {
         Some(raw) => {
             let pid = normalize_prd_input(&raw)?;
@@ -1568,14 +1580,15 @@ pub(crate) fn handle_get_task(
         ..ScopeArgs::default()
     };
     let ws = resolve_workspace(server, &scope)?;
-    let store = Store::open(&ws.state_dir)?;
+    let store = ReadOnlyStore::open(&ws.state_dir)?;
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
     let task = store.get_task(&task_id)?;
     let active_claim = task
         .active_claim_id
         .as_ref()
-        .and_then(|cid| store.get_claim(cid).ok());
+        .map(|claim_id| store.get_claim(claim_id))
+        .transpose()?;
     let parsed_prd = load_managed_prd_if_present(server, &ws, &task.prd_id)?;
     let scores = score_store_task(&task, parsed_prd.as_ref());
     let review_tier = derive_review_tier(
@@ -1617,13 +1630,13 @@ pub(crate) fn handle_claim_task(
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
     let holder = resolve_actor(server, scope.actor, "agent")?;
+    let worktree_kind = params.worktree_kind.map(WorktreeKind::from);
     let identity = build_claim_identity(
         server,
-        &ws.working_dir,
         params.harness.as_deref(),
         params.session_id.as_deref(),
         scope.session_tag,
-        params.worktree_kind.map(WorktreeKind::from),
+        worktree_kind,
     )?;
 
     let result = claims::claim(
@@ -1642,7 +1655,7 @@ pub(crate) fn handle_claim_task(
             mode: anvil_git::ClaimIsolationMode::Auto,
             worktree_path: None,
             base_ref: None,
-            worktree_kind: params.worktree_kind.map(WorktreeKind::from),
+            worktree_kind,
         },
     )?;
     let worktree = result.worktree.as_ref();
@@ -1650,7 +1663,7 @@ pub(crate) fn handle_claim_task(
         "event_id": result.event.id,
         "overlap_warning": result.claim.overlap_warning(),
         "branch": result.claim.branch,
-        "worktree_path": worktree.map(|w|&w.worktree_root),
+        "worktree_path": worktree.map(|w|w.worktree_root.display().to_string()),
         "base_sha": worktree.map(|w|&w.base_sha),
         "start_sha": worktree.map(|w|&w.start_sha),
         "fallback_reason": worktree.and_then(|w|w.fallback_reason),
@@ -1701,7 +1714,7 @@ fn renew_packet_claim(
     task_id: &TaskId,
     ws: &ResolvedWorkspace,
     params: RenewClaimParams,
-) -> Result<Value, ToolError> {
+) -> Result<(ClaimId, Value), ToolError> {
     let claim_id = ClaimId::new(params.claim_id)?;
     if store.get_claim(&claim_id)?.task_id != *task_id {
         return Err(ToolError::InvalidInput(
@@ -1729,26 +1742,24 @@ fn renew_packet_claim(
             now,
         },
     )?;
-    let claim = store.get_claim(&claim_id)?;
-    match outcome {
-        RenewalOutcome::Renewed { event, .. } => Ok(json!({
+    let outcome = match outcome {
+        RenewalOutcome::Renewed { event, .. } => json!({
             "renewed": true,
             "noop": false,
             "event_id": event.id,
-            "claim": mcp_claim(claim),
-        })),
+        }),
         RenewalOutcome::NoOp {
             last_renewed_progress_seq,
             reason,
             ..
-        } => Ok(json!({
+        } => json!({
             "renewed": false,
             "noop": true,
             "reason": reason,
             "last_renewed_progress_seq": last_renewed_progress_seq,
-            "claim": mcp_claim(claim),
-        })),
-    }
+        }),
+    };
+    Ok((claim_id, outcome))
 }
 
 pub(crate) fn handle_generate_work_packet(
@@ -1767,11 +1778,60 @@ pub(crate) fn handle_generate_work_packet(
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
 
-    let renewal = params
-        .renew
-        .map(|request| renew_packet_claim(server, &store, &task_id, &ws, request))
-        .transpose()?;
-    let task = store.get_task(&task_id)?;
+    // Check the source, render and bound the frame before consuming progress.
+    // A renewal can restore a claim, so build the delivered packet from fresh state.
+    let Some(request) = params.renew else {
+        return deliver_packet(
+            server,
+            &store,
+            &ws,
+            &task_id,
+            request_id,
+            None,
+            params.write_to_packets_dir,
+        );
+    };
+    deliver_packet(
+        server,
+        &store,
+        &ws,
+        &task_id,
+        request_id.clone(),
+        None,
+        false,
+    )?;
+    let (claim_id, mut renewal) = renew_packet_claim(server, &store, &task_id, &ws, request)?;
+    let result = store
+        .get_claim(&claim_id)
+        .map_err(ToolError::from)
+        .and_then(|claim| {
+            renewal["claim"] = json!(mcp_claim(claim));
+            deliver_packet(
+                server,
+                &store,
+                &ws,
+                &task_id,
+                request_id,
+                Some(&renewal),
+                params.write_to_packets_dir,
+            )
+        });
+    result.map_err(|source| ToolError::PacketAfterRenewal {
+        source: Box::new(source),
+        renewal,
+    })
+}
+
+fn deliver_packet(
+    server: &AnvilMcpServer,
+    store: &Store,
+    ws: &ResolvedWorkspace,
+    task_id: &TaskId,
+    request_id: RequestId,
+    renewal: Option<&Value>,
+    write_to_packets_dir: bool,
+) -> Result<CallToolResult, ToolError> {
+    let task = store.get_task(task_id)?;
     let snap = store.canonical_snapshot()?;
     // A manually created PRD has no material hash and needs no source.
     // A parsed PRD must match the managed file and the current event projection.
@@ -1784,15 +1844,10 @@ pub(crate) fn handle_generate_work_packet(
         return Err(invalid_source().into());
     }
     let parsed_prd =
-        load_managed_prd_if_present(server, &ws, &task.prd_id).map_err(|_| invalid_source())?;
+        load_managed_prd_if_present(server, ws, &task.prd_id).map_err(|_| invalid_source())?;
     let lineage = store.get_prd_lineage(&task.prd_id)?;
-    match &parsed_prd {
-        Some(parsed)
-            if lineage.current.material_sha256.as_ref() == Some(&parsed.material_sha256)
-                && lineage.current_rich_context(&parsed.source_sha256)
-                    == Some(&parsed.rich_context) => {}
-        None if lineage.current.material_sha256.is_none() => {}
-        _ => return Err(invalid_source().into()),
+    if !lineage.matches_managed_source(parsed_prd.as_ref()) {
+        return Err(invalid_source().into());
     }
     let parsed_task = parsed_prd.as_ref().and_then(|p| {
         p.tasks
@@ -1825,17 +1880,19 @@ pub(crate) fn handle_generate_work_packet(
         })
         .collect();
 
-    let active_claim = task.active_claim_id.as_ref().and_then(|cid| {
-        let c = store.get_claim(cid).ok()?;
-        Some(PacketClaimRef {
+    let active_claim = task
+        .active_claim_id
+        .as_ref()
+        .map(|cid| store.get_claim(cid))
+        .transpose()?
+        .map(|c| PacketClaimRef {
             claim_id: c.claim_id,
             claimed_by: c.holder,
             generation: u32::try_from(c.generation).unwrap_or(u32::MAX),
             lease_expires_at: c.lease_expires_at,
             branch: None,
             worktree_path: None,
-        })
-    });
+        });
 
     let required_proofs: Vec<RequiredProofSpec> = task
         .verification_contract
@@ -1890,7 +1947,7 @@ pub(crate) fn handle_generate_work_packet(
         Some(prd) => render_work_packet_with_prd(&input, prd)?,
         None => render_work_packet(&input),
     };
-    let written_path = params.write_to_packets_dir.then(|| {
+    let written_path = write_to_packets_dir.then(|| {
         ws.state_dir
             .join("packets")
             .join(format!("{}.md", safe_task_filename(&task.task_id)))
@@ -1938,8 +1995,12 @@ fn command_results(commands: &[anvil_core::CommandProof]) -> Vec<Value> {
     commands
         .iter()
         .map(|proof| {
-            json!({"command": proof.command,"exit_code": proof.exit_code,
-        "passed": proof.exit_code==0,"duration_ms": proof.duration_ms})
+            json!({
+                "command": proof.command,
+                "exit_code": proof.exit_code,
+                "passed": proof.exit_code == 0,
+                "duration_ms": proof.duration_ms,
+            })
         })
         .collect()
 }
@@ -2090,7 +2151,7 @@ pub(crate) fn handle_show_prd(
             ..Default::default()
         },
     )?;
-    let store = Store::open(&ws.state_dir)?;
+    let store = ReadOnlyStore::open(&ws.state_dir)?;
     let prd_id = resolve_target_prd(
         &store,
         effective_prd(params.prd.as_deref(), server.env_lookup()).as_deref(),
@@ -2119,7 +2180,7 @@ pub(crate) fn handle_show_prd(
         "revision": lineage.current.revision,
         "source_sha256": lineage.current.source_sha256,
         "rich_context": context,
-        "managed_prd_path": managed,
+        "managed_prd_path": managed.display().to_string(),
         "is_approval_current": approval_current,
         "lineage": lineage,
     }))
@@ -2131,14 +2192,10 @@ pub(crate) fn handle_apply_review_decision(
     now: Timestamp,
 ) -> Result<Value, ToolError> {
     let mut target_ids = params.task_ids;
-    if let Some(single) = params.task_id
-        && !single.trim().is_empty()
-    {
-        target_ids.push(single);
-    }
-    if target_ids.is_empty() {
+    target_ids.extend(params.task_id);
+    if target_ids.is_empty() || target_ids.iter().any(|id| id.trim().is_empty()) {
         return Err(ToolError::InvalidInput(
-            "apply requires at least one task ID (`task_id` or `task_ids`)".to_owned(),
+            "apply requires one or more non-empty task IDs (`task_id` or `task_ids`)".to_owned(),
         ));
     }
 
@@ -2154,46 +2211,43 @@ pub(crate) fn handle_apply_review_decision(
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
 
     if params.supersede {
+        use anvil_actions::apply::{CloseError, close_tasks};
         let reason = params
             .rationale
             .as_deref()
-            .unwrap_or("Superseded via MCP closeout");
-        let actor = resolve_actor(server, scope.actor, "human:reviewer")?;
-        let mut closed = Vec::new();
-        let mut failed = Vec::new();
-        for raw_tid in &target_ids {
-            match resolve_task_id(&store, raw_tid, prd_opt.as_deref()).and_then(|tid| {
-                let ev = store.transition_task(
-                    &tid,
-                    TaskStatus::Closed,
-                    Some(format!("[obsolete] {}", reason.trim())),
-                    actor.clone(),
-                    now,
-                )?;
-                Ok(json!({
-                    "task_id": tid,
-                    "status": TaskStatus::Closed,
-                    "event_id": ev.id,
-                }))
-            }) {
-                Ok(val) => closed.push(val),
-                Err(err) => failed.push(json!({
-                    "task_id": raw_tid,
-                    "error": err.to_error_json(),
-                })),
+            .unwrap_or("Superseded via batch closeout");
+        let actor = resolve_actor(server, scope.actor, "cli:closeout")?;
+        let results = close_tasks(&store, &target_ids, reason, actor, now, |raw| {
+            resolve_task_id(&store, raw, prd_opt.as_deref())
+        })
+        .map_err(|error| match error {
+            CloseError::Refused(refusal) => ToolError::from(refusal),
+            CloseError::Unresolved(errors) => {
+                let failed: Vec<_> = errors
+                    .into_iter()
+                    .map(|(raw, error)| json!({"task_id":raw,"error":error.to_error_json()}))
+                    .collect();
+                ToolError::BatchPartialFailure {
+                    message: format!(
+                        "batch closeout rejected before mutation: {} task(s) failed resolution",
+                        failed.len()
+                    ),
+                    details: json!({"closed":[],"failed":failed}),
+                }
             }
-        }
-        if !failed.is_empty() {
-            return Err(ToolError::BatchPartialFailure {
-                message: format!(
-                    "batch supersede completed with {} closed and {} failed",
-                    closed.len(),
-                    failed.len()
-                ),
-                details: json!({ "closed": closed, "failed": failed }),
-            });
-        }
-        return Ok(json!({ "closed": closed, "failed": failed }));
+        })?;
+        let closed: Vec<_> = results
+            .into_iter()
+            .map(|(task_id, event_id)| {
+                json!({
+                    "task_id": task_id,
+                    "event_id": event_id,
+                    "status": TaskStatus::Closed,
+                    "reason": reason.trim(),
+                })
+            })
+            .collect();
+        return Ok(json!({"closed": closed, "failed": []}));
     }
 
     let decision: AcceptanceDecision = params
@@ -2332,7 +2386,11 @@ fn apply_single_task(
     let task = store.get_task(&task_id)?;
     let claim_id = resolve_claim_for_task(store, &task, explicit_claim)?;
 
-    let parsed = load_managed_prd_if_present(server, ws, &task.prd_id)?;
+    let parsed = if decision == AcceptanceDecision::Approved {
+        load_managed_prd_if_present(server, ws, &task.prd_id)?
+    } else {
+        None
+    };
     let proofs = ws.state_dir.join("proofs");
     if fs::symlink_metadata(&proofs).is_ok_and(|m| !m.is_dir()) {
         return Err(ToolError::InvalidInput(
@@ -2380,6 +2438,6 @@ fn apply_single_task(
         "proof_id": result.acceptance.id,
         "review_event_id": result.review_event_id,
         "completed_event_id": result.completion_event_id,
-        "proof_path": result.proof_export,
+        "proof_path": result.proof_export.display().to_string(),
     }))
 }

@@ -49,6 +49,22 @@ impl From<anvil_core::VerifyError> for Refusal {
     }
 }
 
+/// Never drop a parsed task's claim and artifact checks on missing or stale input.
+pub(crate) fn require_current_source(
+    store: &Store,
+    task: &TaskView,
+    parsed: Option<&ParsedPrd>,
+) -> Result<(), Refusal> {
+    if !store
+        .get_prd_lineage(&task.prd_id)?
+        .matches_managed_source(parsed)
+    {
+        return Err(Refusal::new(RefusalKind::StaleRevision)
+            .with_detail("Restore the managed PRD or parse it again."));
+    }
+    Ok(())
+}
+
 pub fn build_task_evidence_contract(
     task: &TaskView,
     parsed_prd: Option<&ParsedPrd>,
@@ -154,6 +170,7 @@ pub fn submit(
         parsed_prd,
     } = request;
     let task = store.get_task(task_id)?;
+    require_current_source(store, &task, parsed_prd)?;
     let claim =
         crate::claims::resolve_holder(store, &task, &actor, explicit_claim, None, session_id)?;
     if commands.is_empty() || commands.iter().any(|cmd| cmd.trim().is_empty()) {

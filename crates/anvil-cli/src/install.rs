@@ -66,7 +66,6 @@ const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 const PGID_REAP_GRACE: Duration = Duration::from_millis(250);
 const ANVIL_PI_PACKAGE_ENV: &str = "ANVIL_PI_PACKAGE";
 const ANVIL_ANTIGRAVITY_PLUGIN_ENV: &str = "ANVIL_ANTIGRAVITY_PLUGIN";
-const ANVIL_ROOT_ENV: &str = "ANVIL_ROOT";
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -466,7 +465,10 @@ pub fn handle_install(
     let target = InstallTarget::parse(&args.target)?;
     validate_target_specific_flags(target, &args)?;
 
-    let project_root = resolve_install_project_root(global)?;
+    let project_root = match global.cwd.as_deref() {
+        Some(cwd) => resolve_project_root(cwd)?,
+        None => resolve_project_root(&std::env::current_dir()?)?,
+    };
     let home_dir = resolve_home_dir()?;
 
     if args.rollback {
@@ -2100,54 +2102,15 @@ fn resolve_anvil_binary_path(override_bin: Option<&Path>) -> Result<PathBuf, Cli
 }
 
 fn resolve_pinned_root(raw: &Path) -> Result<PathBuf, CliError> {
-    let raw_str = raw.to_string_lossy();
-    if raw_str.trim().is_empty()
-        || raw_str.chars().any(|c| c.is_control())
-        || contains_secret_literal(&raw_str)
-        || raw.components().any(|c| matches!(c, Component::ParentDir))
-    {
+    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(CliError::InvalidInput(
-            "invalid project root path (cannot be empty, contain '..' or control characters, or embed secrets)"
-                .to_owned(),
+            "invalid project root path (cannot contain '..')".to_owned(),
         ));
     }
-    let abs = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(raw)
-    };
-    match fs::symlink_metadata(&abs) {
-        Ok(_) => {
-            let canon = fs::canonicalize(&abs).map_err(|err| {
-                CliError::InvalidInput(format!(
-                    "project root {} cannot be resolved (possibly dangling symlink): {err}",
-                    abs.display()
-                ))
-            })?;
-            if !canon.is_dir() {
-                return Err(CliError::InvalidInput(format!(
-                    "project root is not a directory: {}",
-                    canon.display()
-                )));
-            }
-            Ok(canon)
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(abs),
-        Err(err) => Err(CliError::Io(err)),
-    }
+    resolve_project_root(raw)
 }
 
-fn resolve_install_project_root(global: &GlobalOpts) -> Result<PathBuf, CliError> {
-    let raw = if let Some(ref cwd) = global.cwd {
-        cwd.clone()
-    } else if let Ok(env_root) = std::env::var(ANVIL_ROOT_ENV)
-        && !env_root.trim().is_empty()
-    {
-        PathBuf::from(env_root.trim())
-    } else {
-        std::env::current_dir()?
-    };
-
+fn resolve_project_root(raw: &Path) -> Result<PathBuf, CliError> {
     let raw_str = raw.to_string_lossy();
     if raw_str.trim().is_empty()
         || raw_str.chars().any(|c| c.is_control())
@@ -2157,15 +2120,10 @@ fn resolve_install_project_root(global: &GlobalOpts) -> Result<PathBuf, CliError
             "invalid project root path".to_owned(),
         ));
     }
-    let abs = if raw.is_absolute() {
-        raw
-    } else {
-        std::env::current_dir()?.join(raw)
-    };
-    let canon = fs::canonicalize(&abs).map_err(|err| {
+    let canon = fs::canonicalize(raw).map_err(|err| {
         CliError::InvalidInput(format!(
             "project root {} does not exist or cannot be resolved: {err}",
-            abs.display()
+            raw.display()
         ))
     })?;
     if !canon.is_dir() {

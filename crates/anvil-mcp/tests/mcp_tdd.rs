@@ -1005,6 +1005,44 @@ async fn shared_lifecycle_matches_cli_refusals_and_records_the_submitted_head() 
                 assert_eq!(result["renewal"]["noop"], true);
                 assert_eq!(result["renewal"]["renewed"], false);
                 assert!(result["renewal"]["claim"].get("git_context").is_none());
+
+                let store = Store::open(&state_dir).unwrap();
+                let claim_id = ClaimId::new("CLM-A").unwrap();
+                let task_id = TaskId::new("T001").unwrap();
+                let task = store.get_task(&task_id).unwrap();
+                store
+                    .attest_progress(anvil_store::AttestProgressInput {
+                        task_id,
+                        claim_id: claim_id.clone(),
+                        actor: ActorId::new("author").unwrap(),
+                        generation: 1,
+                        session_id: Some("author-session".into()),
+                        context_sha256: "a".repeat(64),
+                        summary: "Prepared implementation".into(),
+                        now: Timestamp::now(),
+                    })
+                    .unwrap();
+                let path = store.managed_prd_path(&task.prd_id);
+                let original = fs::read(&path).unwrap();
+                let log = state_dir.join("events.jsonl");
+                let before = fs::read(&log).unwrap();
+                fs::remove_file(&path).unwrap();
+                let refused = client.call_tool_err("get_packet", renewal("author")).await;
+                assert_eq!(refused["code"], "packet_error");
+                fs::write(&path, original).unwrap();
+                assert_eq!(
+                    before,
+                    fs::read(&log).unwrap(),
+                    "invalid packet consumed renewal"
+                );
+                let mut request = renewal("author");
+                request["write_to_packets_dir"] = json!(true);
+                let blocked = state_dir.join("packets").join("T001.md");
+                fs::create_dir_all(&blocked).unwrap();
+                let refused = client.call_tool_err("get_packet", request).await;
+                assert_eq!(refused["renewal"]["renewed"], true, "{refused}");
+                assert!(refused["renewal"]["event_id"].is_string());
+                assert_eq!(store.get_claim(&claim_id).unwrap().renewed_count, 1);
             }
             FreshClaim => assert_eq!(result["claim"]["generation"], 3),
             Submit => {
@@ -1931,6 +1969,24 @@ async fn security_fail_closed_invariants_multi_prd_delegation_redaction_and_syml
         .await;
     assert_eq!(delegated_ok["task_status"], "done");
 
+    let log = state_dir.join("events.jsonl");
+    let before = fs::read(&log).unwrap();
+    let missing = client
+        .call_tool_err(
+            "apply",
+            json!({"task_ids":["T002","T999"],"supersede":true}),
+        )
+        .await;
+    assert_eq!(missing["code"], "batch_partial_failure");
+    assert_eq!(missing["details"]["closed"], json!([]));
+    let blank = client
+        .call_tool_err(
+            "apply",
+            json!({"task_id":"T002","supersede":true,"rationale":"  "}),
+        )
+        .await;
+    assert_eq!(blank["code"], "invalid_input");
+    assert_eq!(fs::read(&log).unwrap(), before);
     // Batch supersede closes T002 cleanly.
     let superseded = client
         .call_ok(
@@ -2421,6 +2477,38 @@ async fn security_regressions_managed_prd_fail_closed_harness_override() {
         .await;
     assert_eq!(baseline_reject["code"], "evidence_gate_failed");
 
+    let decision = |verdict: &str| {
+        json!({
+            "task_id": "T001", "reviewer": "human:lead", "decision": verdict,
+            "rationale": "Independent review found missing artifacts.",
+            "keys_dir": rev_keys, "trust_list": rev_trust, "verifier_trust_list": ver_trust
+        })
+    };
+    let log = state_dir.join("events.jsonl");
+    let before = fs::read(&log).unwrap();
+    for revised in [
+        Some(SAMPLE_PRD_SIMPLE.replace("src/main.rs", "src/changed.rs")),
+        None,
+    ] {
+        match revised {
+            Some(text) => fs::write(&managed_prd, text).unwrap(),
+            None => fs::remove_file(&managed_prd).unwrap(),
+        }
+        let refusal = client.call_tool_err("apply", decision("approved")).await;
+        assert_eq!(refusal["code"], "stale_revision", "{refusal}");
+        let submit = client
+            .call_tool_err(
+                "submit",
+                json!({
+                    "task_id": "T002", "commands": ["echo ran > probe"]
+                }),
+            )
+            .await;
+        assert_eq!(submit["code"], "stale_revision", "{submit}");
+        assert!(!repo.join("probe").exists());
+        assert_eq!(before, fs::read(&log).unwrap());
+    }
+
     // 2a. Corrupt the managed PRD: submit, and apply MUST ALL fail closed (never drop assertions!).
     fs::write(
         &managed_prd,
@@ -2496,6 +2584,10 @@ async fn security_regressions_managed_prd_fail_closed_harness_override() {
         assert_eq!(t1.status.to_string(), "needs_review");
     }
 
+    fs::remove_file(&managed_prd).unwrap();
+    fs::write(&managed_prd, "broken source").unwrap();
+    let rejected = client.call_ok("apply", decision("rejected")).await;
+    assert_eq!(rejected["decision"], "rejected");
     client.shutdown().await;
 }
 
@@ -3348,5 +3440,56 @@ async fn mcp_packet_context_is_complete_scoped_and_fails_closed_before_writing()
         anvil_core::PacketError::DeliveryLimit.to_string()
     );
     assert_refused(oversized);
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn task_and_prd_reads_preserve_historical_v2_schema_and_report_invalid_claims() {
+    let (_tmp, home, repo, mut env) = make_repo_and_home();
+    let state_dir = init_fixture(&repo, &home);
+    env.insert("ANVIL_ACTOR".to_owned(), "builder-mcp".to_owned());
+    let source = repo.join("draft.md");
+    fs::write(&source, SAMPLE_PRD_V1).unwrap();
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo),
+            ..Default::default()
+        },
+        env,
+    )
+    .await;
+    client.call_ok("parse_prd", json!({"file":source})).await;
+    prepare_tasks(&state_dir, false);
+    let task_args = json!({"task_id":"T001"});
+    let claimed = client.call_ok("claim", task_args.clone()).await;
+
+    // Simulate an older v2 projection. Opening a writable store would add this column.
+    let projection = anvil_store::open_connection(&state_dir.join("state.db"), false).unwrap();
+    projection
+        .execute_batch("ALTER TABLE claims DROP COLUMN git_context_json")
+        .unwrap();
+    let shown = client.call_ok("show_prd", json!({})).await;
+    assert_eq!(shown["is_approval_current"], true);
+    let listed = client.call_ok("list_tasks", json!({"prd":"default"})).await;
+    assert_eq!(listed["total"], 2);
+    let task = client.call_ok("get_task", task_args.clone()).await;
+    assert_eq!(
+        task["active_claim"]["claim_id"],
+        claimed["claim"]["claim_id"]
+    );
+    let migrated: bool = projection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('claims') WHERE name='git_context_json')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!migrated);
+
+    projection
+        .execute_batch("UPDATE claims SET conflict_files_json = 'invalid'")
+        .unwrap();
+    let error = client.call_tool_err("get_task", task_args).await;
+    assert_eq!(error["code"], "store_error");
     client.shutdown().await;
 }

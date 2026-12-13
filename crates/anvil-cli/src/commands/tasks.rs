@@ -659,65 +659,37 @@ fn handle_batch_close(
     ws: &ResolvedWorkspace,
     now: Timestamp,
 ) -> Result<(String, Value), CliError> {
-    let trimmed_reason = reason.trim();
-    if trimmed_reason.is_empty() {
-        return Err(CliError::InvalidInput(
-            "closing or superseding tasks requires a non-empty --reason".to_owned(),
-        ));
-    }
+    use anvil_actions::apply::{CloseError, close_tasks};
     let store = Store::open(&ws.state_dir)?;
     let actor = resolve_actor(global.actor.as_deref(), "cli:closeout")?;
-    let mut resolved_ids = Vec::with_capacity(raw_task_ids.len());
-    let mut failed = Vec::new();
-
-    for raw in raw_task_ids {
-        match resolve_task_id(&store, raw, global.prd.as_deref()) {
-            Ok(tid) => resolved_ids.push(tid),
-            Err(err) => {
-                failed.push(json!({ "task_id": raw, "error": redact_text(&err.to_string()) }));
+    let results = close_tasks(&store, raw_task_ids, reason, actor, now, |raw| {
+        resolve_task_id(&store, raw, global.prd.as_deref())
+    })
+    .map_err(|error| match error {
+        CloseError::Refused(refusal) => refusal.into(),
+        CloseError::Unresolved(errors) => {
+            let failed: Vec<_> = errors
+                .into_iter()
+                .map(|(raw, error)| json!({"task_id":raw,"error":redact_text(&error.to_string())}))
+                .collect();
+            CliError::BatchPartialFailure {
+                message: format!(
+                    "batch closeout rejected before mutation: {} task(s) failed resolution",
+                    failed.len()
+                ),
+                details: json!({"closed":[],"failed":failed}),
             }
         }
-    }
-
-    if !failed.is_empty() {
-        return Err(CliError::BatchPartialFailure {
-            message: format!(
-                "batch closeout rejected before mutation: {} task(s) failed resolution",
-                failed.len()
-            ),
-            details: json!({ "closed": Vec::<Value>::new(), "failed": failed }),
-        });
-    }
-
-    let transitions: Vec<TransitionTaskInput> = resolved_ids
-        .iter()
-        .map(|tid| TransitionTaskInput {
-            task_id: tid.clone(),
-            to: TaskStatus::Closed,
-            reason: Some(trimmed_reason.to_owned()),
-        })
-        .collect();
-
-    let events = store.transition_tasks_batch(transitions, actor, now)?;
-    let closed: Vec<Value> = resolved_ids
-        .into_iter()
-        .zip(events)
-        .map(|(tid, ev)| {
-            json!({
-                "task_id": tid,
-                "event_id": ev.id,
-                "status": TaskStatus::Closed,
-                "reason": trimmed_reason,
-            })
-        })
-        .collect();
-
+    })?;
+    let closed:Vec<_>=results.into_iter().map(|(task_id,event_id)|json!({
+        "task_id":task_id,"event_id":event_id,"status":TaskStatus::Closed,"reason":reason.trim(),
+    })).collect();
     let text = format!("Closed {} task(s)", closed.len());
     Ok((
         text,
         json!({
             "closed": closed,
-            "failed": failed,
+            "failed": [],
         }),
     ))
 }
@@ -1297,13 +1269,8 @@ pub fn handle_packet(
         _ => return Err(invalid_source().into()),
     };
     let lineage = store.get_prd_lineage(&task.prd_id)?;
-    match &parsed_prd {
-        Some(parsed)
-            if lineage.current.material_sha256.as_ref() == Some(&parsed.material_sha256)
-                && lineage.current_rich_context(&parsed.source_sha256)
-                    == Some(&parsed.rich_context) => {}
-        None if lineage.current.material_sha256.is_none() => {}
-        _ => return Err(invalid_source().into()),
+    if !lineage.matches_managed_source(parsed_prd.as_ref()) {
+        return Err(invalid_source().into());
     }
     let parsed_task = parsed_prd.as_ref().and_then(|p| {
         p.tasks
