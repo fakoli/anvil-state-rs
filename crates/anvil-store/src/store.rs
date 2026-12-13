@@ -999,15 +999,6 @@ impl Store {
                             ),
                         });
                     }
-                    if task.unplanned
-                        && (cmds.is_empty()
-                            || cmds.iter().any(|cmd| !anvil_core::gates::is_effective_small_check(cmd)))
-                    {
-                        return Err(StoreError::InvalidTaskRevision {
-                            task_id: task.task_id.to_string(),
-                            reason: SMALL_CHECK_HINT.into(),
-                        });
-                    }
                     let mut clean = Vec::with_capacity(cmds.len());
                     for cmd in cmds {
                         clean.push(validate_single_line_task_text(
@@ -1016,6 +1007,15 @@ impl Store {
                             &cmd,
                             MAX_COMMAND_BYTES,
                         )?);
+                    }
+                    if task.unplanned
+                        && (clean.is_empty()
+                            || clean.iter().any(|cmd| !anvil_core::gates::is_effective_small_check(cmd)))
+                    {
+                        return Err(StoreError::InvalidTaskRevision {
+                            task_id: task.task_id.to_string(),
+                            reason: SMALL_CHECK_HINT.into(),
+                        });
                     }
                     Some(clean)
                 }

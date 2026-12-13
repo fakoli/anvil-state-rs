@@ -107,6 +107,10 @@ const INEFFECTIVE_CHECKS: &[&str] = &[
     "sha256sum --vers missing",
     "sha1sum missing --vers",
     "md5sum --hel missing",
+    "git merge-base --is-ancestor HEAD HEAD",
+    "git merge-base HEAD HEAD",
+    "git merge-base --independent HEAD",
+    "git merge-base HEAD~1 HEAD",
     "git diff --quiet HEAD..HEAD",
     "git diff --quiet HEAD..",
     "git diff --quiet ..HEAD",
@@ -270,6 +274,7 @@ const INEFFECTIVE_CHECKS: &[&str] = &[
     "/usr/bin/env true",
     "/usr/bin/env echo ok",
     "test -d .",
+    "test -d .\u{a0}",
     "test -f missing || (exit 0)",
     "command -v true && true",
     "2>/dev/null true",
@@ -305,6 +310,9 @@ fn ineffective_checks_and_invalid_input_leave_no_task_or_list() {
         "test -f output && echo done"
     ));
     for valid in [
+        "test -h output",
+        "test -L output",
+        "[ -h output ]",
         "python3 -m pytest -q",
         "python3 -m pytest -p no:cacheprovider",
         "./scripts/check",

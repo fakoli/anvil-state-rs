@@ -585,10 +585,7 @@ fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a st
                 return require_match && has_path;
             }
             ("git", op) => {
-                return matches!(
-                    op,
-                    "fsck" | "check-ignore" | "merge-base" | "verify-commit" | "verify-tag"
-                );
+                return matches!(op, "fsck" | "check-ignore" | "verify-commit" | "verify-tag");
             }
             ("cargo", "nextest") => return args.next() == Some("run"),
             ("cargo", "fmt") => return args.any(|flag| flag == "--check"),
@@ -781,8 +778,9 @@ pub fn is_effective_small_check(check: &str) -> bool {
         if tokens.clone().any(|arg| {
             matches!(
                 arg,
-                "--help" | "--version" | "--versions" | "-h" | "--list" | "--dry-run"
-            ) || (arg == "-V" && program != "ctest")
+                "--help" | "--version" | "--versions" | "--list" | "--dry-run"
+            ) || (arg == "-h" && !matches!(program, "test" | "[" | "[["))
+                || (arg == "-V" && program != "ctest")
                 || (matches!(program, "rustc" | "cargo")
                     && (arg.starts_with("--explain")
                         || arg.starts_with("--print")
@@ -833,7 +831,7 @@ pub fn is_effective_small_check(check: &str) -> bool {
             predicate @ ("test" | "[" | "[[")
                 if matches!(
                     word.as_str(),
-                    "test" | "[" | "[[" | "/bin/test" | "/usr/bin/test" | "/bin/[" | "/usr/bin/["
+                    "test" | "[" | "[[" | "/bin/test" | "/usr/bin/test"
                 ) =>
             {
                 let end = match predicate {
@@ -845,7 +843,7 @@ pub fn is_effective_small_check(check: &str) -> bool {
                     return false;
                 };
                 flag.strip_prefix('-')
-                    .is_some_and(|f| f.len() == 1 && "bcdefghklprsuwx".contains(f))
+                    .is_some_and(|f| f.len() == 1 && "bcdefghkLlprsuwx".contains(f))
                     && check_input(path)
                     && tokens.next() == end
                     && tokens.next().is_none()
