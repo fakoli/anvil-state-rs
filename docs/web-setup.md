@@ -37,7 +37,17 @@ The readiness envelope reports `url`, `host`, `port`, `allow_writes`, `catalog_p
 - `$ANVIL_RS_HOME/web-settings.yaml`: Web UI settings (`0600`), kept strictly separate from CLI `$ANVIL_RS_HOME/config.yaml`.
 - `$ANVIL_RS_HOME/workspaces/<key>/.anvil-rs/`: home-managed Rust project state directories (or `<repo>/.anvil-rs/` when using explicit `--layout local`).
 
-Legacy Python `~/.anvil/` configuration and state files are never read as a fallback or mutated at startup. Use `anvil-rs import --source <path>` to explicitly import selected legacy state or configuration.
+### Start a fresh workspace
+
+From the root of a repository without Rust state, run these commands with the same account and `ANVIL_RS_HOME` as the web server.
+
+```bash
+anvil-rs init --layout home
+anvil-rs web enroll --read-only
+anvil-rs web list
+```
+
+The first command creates project state in the Rust home and prints its path. Enrollment adds the repository to the catalog. Check that the list includes your repository. For an existing Rust workspace, skip initialization. Startup and discovery ignore Python `.anvil` state.
 
 ### Persisted Fields & Limits
 
@@ -245,37 +255,9 @@ curl -fsSN --max-time 3 http://127.0.0.1:8780/api/v2/events
 
 If startup fails before binding, check `anvil-rs --json web config` and `anvil-rs doctor --json` for invalid catalog paths, symlink rejections, WAL mount diagnostics, or origin/host count limits, and inspect service logs (`journalctl --user -u anvil-web.service` on Linux or `launchctl print` on macOS).
 
-## Explicit One-Way Import & Handoff from Legacy Anvil
-
-Anvil State-RS keeps all Rust state and configuration isolated under `$ANVIL_RS_HOME` (default `~/.anvil-rs/`) and `<repo>/.anvil-rs/`. When a repository or worktree has no resolved Rust workspace yet, you can either initialize fresh Rust state explicitly (`anvil-rs init`) or run the supported explicit importer:
-
-```bash
-# 1. Read-only inventory and preview (writes 0 files; reports mappings, conflicts, and active claims)
-anvil-rs import --source /srv/legacy-anvil
-
-# 2. Optional: convert only home/project configuration files (config.yaml, web-settings.yaml, serve-catalog.json)
-anvil-rs import --source /srv/legacy-anvil --config-only --apply
-
-# 3. Optional: stage and verify conversion without modifying the final destination
-anvil-rs import --source /srv/legacy-anvil --stage
-
-# 4. Explicitly apply validated projects into isolated Rust state ($ANVIL_RS_HOME)
-anvil-rs import --source /srv/legacy-anvil --apply
-
-# 5. Explicitly replace a modified Rust target after reviewing `--replace` preview and revision
-anvil-rs import --source /srv/legacy-anvil --replace --apply --expected-revision <revision-id>
-```
-
-### Independent-State Guarantees & Limits
-
-- **No silent migration or fallback:** `anvil-rs` never silently opens legacy `.anvil/` state or reads legacy `~/.anvil/` settings. Discovery creates zero files until you run `anvil-rs init` or `anvil-rs import --apply`.
-- **No-overwrite default & idempotent receipts:** Applying to an existing Rust destination returns a no-op (`unchanged`) only if the destination still matches its recorded `import-receipt.json` revision and the selected source is unchanged. Subsequent Rust edits or changed sources refuse with a conflict unless you explicitly pass `--replace --apply` (which backs up the entire destination as a unit, verifies the backup, excludes active target writers/claims, and never merges two event histories).
-- **Active source claims & dependency closure:** PRDs or projects with active, stale, or unverifiable source claims are reported in preview and refused on `--apply` without creating the destination or changing source claims. Release or finish those source claims and re-run; unrelated PRDs with complete dependency closure can be imported selectively with `--prd <id>`. No legacy claim lease or session token becomes a Rust claim.
-- **Independent operation after import:** Legacy `.anvil` and Rust `.anvil-rs` operate completely independently after import. Neither engine synchronizes edits or claims to the other, and `anvil-rs import` never retires or deletes legacy `.anvil` directories. Any final in-place consolidation or retirement of legacy directories is a separate, deliberate future cutover outside this release.
-
 ## CLI Reference Summary
 
-Run `anvil-rs web --help`, `anvil-rs import --help`, or `anvil-rs describe --json` for the complete live flag schema:
+Run `anvil-rs web --help` for server options or `anvil-rs describe --json` for the full command schema.
 
 | Command | Role |
 | --- | --- |
@@ -288,4 +270,3 @@ Run `anvil-rs web --help`, `anvil-rs import --help`, or `anvil-rs describe --jso
 | `anvil-rs web host-list` | List configured remote gateway hosts without network calls. |
 | `anvil-rs web host-remove <id>` | Remove a remote gateway host by ID. |
 | `anvil-rs web config` | Inspect or persist catalog `port` (`--port`, `--clear-port`) and `allowed_https_origins` (`--add-origin`, `--remove-origin`, `--clear-origins`). |
-| `anvil-rs import --source <path>` | Preview (default), convert config (`--config-only --apply`), stage (`--stage`), apply (`--apply`), or explicitly back up and replace (`--replace --apply --expected-revision <rev>`) selected legacy state into isolated Rust state (`--project`, `--map-path`, `--target-root`, `--layout`, `--prd`). |

@@ -65,7 +65,7 @@ struct WatchedDirEntry {
 /// Background parent-directory `notify 9.0` watcher with hot workspace watch reload
 /// and periodic rescan fallback.
 ///
-/// Watches each enrolled repository's `.anvil/` parent directory (plus the optional
+/// Watches each enrolled repository's `.anvil-rs/` parent directory (plus the optional
 /// `serve-catalog.json` parent directory) non-recursively so atomic `events.jsonl`
 /// renames, non-zero WAL writes, and dynamic workspace open/close mutations are detected
 /// immediately without losing watch descriptors. Shuts down deterministically on [`Drop`].
@@ -141,7 +141,7 @@ impl FrontierWatcher {
         })
     }
 
-    /// Hot-reload watched `.anvil/` directories immediately after a workspace open or close.
+    /// Hot-reload watched `.anvil-rs/` directories immediately after a workspace open or close.
     pub fn reload_workspaces(&self) {
         // Set durable flag first so channel saturation never drops a watch reload.
         self.reload_pending.store(true, Ordering::Release);
@@ -594,23 +594,17 @@ fn refresh_catalog_watch(
     let Some(parent) = cat_path.parent() else {
         return;
     };
+    let valid_parent = anvil_store::is_system_directory_alias(parent)
+        || (ensure_no_symlink_target(parent).is_ok()
+            && std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.is_dir()));
     if let Some(existing) = watched_catalog_parent.as_ref() {
-        let invalid = ensure_no_symlink_target(parent).is_err()
-            || std::fs::symlink_metadata(&existing.raw_dir)
-                .map_or(true, |m| m.file_type().is_symlink() || !m.is_dir());
-        if invalid {
+        if !valid_parent || existing.raw_dir != parent {
             let _ = w.unwatch(&existing.raw_dir);
             *watched_catalog_parent = None;
         }
         return;
     }
-    if ensure_no_symlink_target(parent).is_err() {
-        return;
-    }
-    let Ok(meta) = std::fs::symlink_metadata(parent) else {
-        return;
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if !valid_parent {
         return;
     }
     let canonical = std::fs::canonicalize(parent).ok();

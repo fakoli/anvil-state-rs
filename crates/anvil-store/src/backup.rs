@@ -129,6 +129,7 @@ impl Store {
         now: Timestamp,
     ) -> Result<BackupReport, StoreError> {
         let dir = backup_dir.as_ref().to_path_buf();
+        crate::prd_store::validate_native_state_path(self.state_dir())?;
         if dir.as_os_str().is_empty() {
             return Err(StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -293,6 +294,7 @@ pub fn verify_snapshot_backup(
     backup_dir: impl AsRef<Path>,
 ) -> Result<SnapshotBackupManifest, StoreError> {
     let dir = backup_dir.as_ref();
+    crate::prd_store::validate_native_state_path(dir)?;
     ensure_real_directory(dir)?;
 
     let manifest_path = dir.join(SNAPSHOT_MANIFEST_FILENAME);
@@ -572,6 +574,7 @@ impl Drop for RestoreStagingGuard {
 }
 
 fn ensure_backup_directory(dir: &Path) -> Result<(), StoreError> {
+    crate::prd_store::validate_native_state_path(dir)?;
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {

@@ -3,7 +3,6 @@
 
 pub mod bundle;
 pub mod git;
-pub mod import;
 pub mod prd;
 pub mod tasks;
 
@@ -23,7 +22,6 @@ use serde_json::{Value, json};
 
 use crate::commands::bundle::{BundleArgs, handle_bundle};
 use crate::commands::git::{MergeCheckArgs, handle_merge_check};
-use crate::commands::import::{IMPORT_LONG_ABOUT, ImportArgs, handle_import};
 use crate::commands::prd::{
     NextArgs, PlanArgs, PrdAction, PrdArgs, ReviewArgs, ScoreArgs, handle_next, handle_plan,
     handle_prd, handle_review, handle_score,
@@ -190,11 +188,6 @@ pub enum Commands {
     McpConfig(McpConfigArgs),
     /// Crash-safe multi-harness installer & rollback (`pi`, `claude-code`, `codex`, `antigravity`; dry-run unless `--write`).
     Install(InstallArgs),
-    #[command(
-        about = "Preview or explicitly import legacy `.anvil` homes, project states, or standalone PRDs into isolated Rust `.anvil-rs` state",
-        long_about = IMPORT_LONG_ABOUT
-    )]
-    Import(ImportArgs),
     /// Serve the loopback Axum API v2 HTTP/SSE server and embedded Web UI (`127.0.0.1` only), or manage catalog enrollment (`enroll`, `list`, `unenroll`).
     #[command(visible_alias = "web")]
     Serve(ServeArgs),
@@ -340,7 +333,6 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
         Commands::Mcp(_) => "mcp",
         Commands::McpConfig(_) => "mcp-config",
         Commands::Install(_) => "install",
-        Commands::Import(_) => "import",
         Commands::Serve(_) => "serve",
     }
 }
@@ -371,7 +363,6 @@ pub fn dispatch(
         Commands::Mcp(args) => Ok(handle_mcp(args, global)),
         Commands::McpConfig(args) => handle_mcp_config(args, global),
         Commands::Install(args) => handle_install(args, global, now),
-        Commands::Import(args) => handle_import(args, global),
         Commands::Serve(args) => handle_serve(args, global),
         Commands::Prd(args) => {
             let (text, data) = match args.action {
@@ -497,7 +488,6 @@ pub fn dispatch(
                 | Commands::Mcp(_)
                 | Commands::McpConfig(_)
                 | Commands::Install(_)
-                | Commands::Import(_)
                 | Commands::Serve(_)
                 | Commands::Graph(_)
                 | Commands::Conflicts(_) => {

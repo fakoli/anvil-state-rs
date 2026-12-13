@@ -144,6 +144,12 @@ impl StoredGlobalSettings {
 /// and all existing ancestor directories (allowing only standard depth-1 Unix OS root symlinks
 /// such as `/var -> /private/var`, `/tmp -> /private/tmp`, and `/etc -> /private/etc`).
 pub fn ensure_no_symlink_target(target: &Path) -> Result<(), ApiError> {
+    if anvil_store::path_has_legacy_dot_anvil_component(target) {
+        return Err(ApiError::bad_request(
+            "invalid_path",
+            "Refusing a legacy `.anvil` configuration or state path.",
+        ));
+    }
     let raw_text = target.to_string_lossy();
     if raw_text.trim().is_empty() {
         return Err(ApiError::bad_request(
@@ -172,7 +178,6 @@ pub fn ensure_no_symlink_target(target: &Path) -> Result<(), ApiError> {
 
     let mut prefix = std::path::PathBuf::new();
     let mut normal_depth: usize = 0;
-    let is_abs = target.is_absolute();
     let total_normals = target
         .components()
         .filter(|c| matches!(c, Component::Normal(_)))
@@ -188,7 +193,7 @@ pub fn ensure_no_symlink_target(target: &Path) -> Result<(), ApiError> {
         // On Unix (notably macOS), depth-1 OS directories like `/var`, `/tmp`, `/etc`
         // may be system symlinks to `/private/*`. Every deeper ancestor and the final
         // target itself MUST never be a symlink.
-        if is_abs && !is_final && normal_depth == 1 {
+        if !is_final && normal_depth == 1 && anvil_store::is_system_directory_alias(&prefix) {
             continue;
         }
         match fs::symlink_metadata(&prefix) {
@@ -224,47 +229,16 @@ pub fn ensure_no_symlink_target(target: &Path) -> Result<(), ApiError> {
 
 /// Refuse symlinks on every component of `relative` under `base_dir` (including `base_dir` itself).
 pub fn ensure_no_symlink_under(base_dir: &Path, relative: &Path) -> Result<(), ApiError> {
-    if let Ok(meta) = fs::symlink_metadata(base_dir)
-        && meta.file_type().is_symlink()
+    if relative
+        .components()
+        .any(|comp| !matches!(comp, Component::Normal(_) | Component::CurDir))
     {
         return Err(ApiError::bad_request(
-            "symlink_refused",
-            "Refusing to access symlinked state directory.",
+            "invalid_path",
+            "Unsafe relative path component.",
         ));
     }
-    let mut cur = base_dir.to_path_buf();
-    for comp in relative.components() {
-        match comp {
-            Component::Normal(part) => {
-                cur.push(part);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        return Err(ApiError::bad_request(
-                            "symlink_refused",
-                            "Refusing to access symlinked state path.",
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(err) if err.kind() == ErrorKind::NotFound => break,
-                    Err(err) => {
-                        return Err(ApiError::bad_gateway(
-                            "io_error",
-                            err.to_string(),
-                            &[base_dir],
-                        ));
-                    }
-                }
-            }
-            Component::CurDir => {}
-            _ => {
-                return Err(ApiError::bad_request(
-                    "invalid_path",
-                    "Unsafe relative path component.",
-                ));
-            }
-        }
-    }
-    Ok(())
+    ensure_no_symlink_target(&base_dir.join(relative))
 }
 
 /// Load global settings YAML strictly symlink-safely (`O_NOFOLLOW`, bounded bytes).

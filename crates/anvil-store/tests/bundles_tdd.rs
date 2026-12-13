@@ -21,7 +21,7 @@ fn ts(s: &str) -> Timestamp {
 
 fn setup_store_with_approved_prd() -> (tempfile::TempDir, Store, PrdId) {
     let dir = tempfile::tempdir().unwrap();
-    let state_dir = dir.path().join(".anvil");
+    let state_dir = dir.path().join(anvil_store::ANVIL_STATE_DIRNAME);
     let t0 = ts("2026-12-08T10:00:00Z");
     let lead = ActorId::new("lead").unwrap();
     let store = Store::init(

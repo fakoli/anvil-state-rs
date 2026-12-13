@@ -12,14 +12,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anvil_core::{
     ActorId, AnvilConfig, ConfigLayer, ConfigLoadOptions, EventId, PrdId, StateLayout, TaskId,
-    WorktreeKind, YamlLimits, canonical_json_bytes, load_config, redact_json_value, redact_text,
+    WorktreeKind, YamlLimits, canonical_json_bytes, redact_json_value, redact_text,
 };
 use anvil_git::GitError;
 use anvil_server::ServerError;
+pub(crate) use anvil_store::is_initialized_state_dir;
 use anvil_store::{
     ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, ClaimIdentity, ConflictHolderDiagnostics,
-    EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME, Store, StoreError, TaskView,
-    canonicalize_repo_root, resolve_rust_home_dir_from_env, resolve_workspace_paths_in_rust_home,
+    MANAGED_PRDS_DIRNAME, Store, StoreError, TaskView, canonicalize_repo_root,
+    resolve_rust_home_dir_from_env, resolve_workspace_paths_in_rust_home,
     validate_direct_rust_state_dir, workspace_key_for_root,
 };
 use clap::Args;
@@ -369,10 +370,6 @@ impl ResolvedWorkspace {
     }
 }
 
-pub(crate) fn is_initialized_state_dir(dir: &Path) -> bool {
-    dir.join(EVENTS_LOG_FILENAME).is_file() || dir.join(STATE_DB_FILENAME).is_file()
-}
-
 pub(crate) fn env_home_dir() -> Result<PathBuf, CliError> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -468,6 +465,13 @@ fn env_layout_override() -> Option<StateLayout> {
 /// Legacy `.anvil/` directories are intentionally ignored during discovery.
 pub(crate) fn discover_project_anchor(start: &Path) -> PathBuf {
     let rust_home = resolve_rust_home_dir_from_env().ok();
+    // Never walk up through the Python home or use its files as project markers.
+    if anvil_store::path_has_legacy_dot_anvil_component(start)
+        || fs::canonicalize(start)
+            .is_ok_and(|path| anvil_store::path_has_legacy_dot_anvil_component(&path))
+    {
+        return start.to_path_buf();
+    }
     let mut cur = Some(start);
     while let Some(dir) = cur {
         if dir.join(".git").exists() || is_initialized_state_dir(&dir.join(ANVIL_STATE_DIRNAME)) {
@@ -532,7 +536,9 @@ pub fn resolve_workspace(
             .map(Path::to_path_buf)
             .unwrap_or_else(|| state_dir.clone());
         let managed_prds_dir = state_dir.join(MANAGED_PRDS_DIRNAME);
-        let config = load_config_best_effort(&repo_root, &state_dir)?;
+        let local_state_dir = anvil_store::local_rust_state_dir(&repo_root)
+            .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
+        let config = load_config_best_effort(&local_state_dir, &state_dir)?;
         return Ok(ResolvedWorkspace {
             working_dir,
             checkout_root,
@@ -659,8 +665,10 @@ fn resolve_workspace_with_default_config(opts: &GlobalOpts) -> Result<ResolvedWo
     };
 
     let checkout_root = fs::canonicalize(&anchor)?;
-    let canonical_repo_root = canonicalize_repo_root(&anchor)?;
-    let local_state_dir = canonical_repo_root.join(ANVIL_STATE_DIRNAME);
+    let canonical_repo_root = canonicalize_repo_root(&anchor)
+        .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
+    let local_state_dir = anvil_store::local_rust_state_dir(&canonical_repo_root)
+        .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
     let effective_layout = if let Some(env_layout) = env_layout_override() {
         env_layout
     } else if is_initialized_state_dir(&local_state_dir) {
@@ -704,10 +712,11 @@ fn resolve_from_repo_path(
     layout_override: Option<StateLayout>,
 ) -> Result<ResolvedWorkspace, CliError> {
     let checkout_root = fs::canonicalize(repo_candidate)?;
-    let canonical_repo_root = canonicalize_repo_root(repo_candidate)?;
-    let local_state_dir = canonical_repo_root.join(ANVIL_STATE_DIRNAME);
-    let preliminary_config = load_config_best_effort(&canonical_repo_root, &local_state_dir)?;
-
+    let canonical_repo_root = canonicalize_repo_root(repo_candidate)
+        .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
+    let local_state_dir = anvil_store::local_rust_state_dir(&canonical_repo_root)
+        .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
+    let mut cached_local_config = None;
     let effective_layout = if let Some(explicit) = layout_override {
         explicit
     } else if let Some(env_layout) = env_layout_override() {
@@ -715,7 +724,10 @@ fn resolve_from_repo_path(
     } else if is_initialized_state_dir(&local_state_dir) {
         StateLayout::Local
     } else {
-        preliminary_config.state_layout
+        let config = load_config_best_effort(&local_state_dir, &local_state_dir)?;
+        let layout = config.state_layout;
+        cached_local_config = Some(config);
+        layout
     };
 
     let paths = match effective_layout {
@@ -736,7 +748,13 @@ fn resolve_from_repo_path(
         .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?,
     };
 
-    let config = load_config_best_effort(&paths.canonical_repo_root, &paths.state_dir)?;
+    let config = if paths.state_dir == local_state_dir
+        && let Some(config) = cached_local_config
+    {
+        config
+    } else {
+        load_config_best_effort(&local_state_dir, &paths.state_dir)?
+    };
     Ok(ResolvedWorkspace {
         working_dir: working_dir.to_path_buf(),
         checkout_root,
@@ -750,11 +768,13 @@ fn resolve_from_repo_path(
     })
 }
 
-fn load_config_best_effort(repo_root: &Path, state_dir: &Path) -> Result<AnvilConfig, CliError> {
+fn load_config_best_effort(
+    local_state_dir: &Path,
+    state_dir: &Path,
+) -> Result<AnvilConfig, CliError> {
     let state_cfg = state_dir.join("config.yaml");
-    let repo_cfg = repo_root.join(ANVIL_STATE_DIRNAME).join("config.yaml");
-    // Use `symlink_metadata` (not `.is_file()`) so symlinks, FIFOs, and non-regular files
-    // at `config.yaml` are handed to `load_config` and rejected fail-closed.
+    let repo_cfg = local_state_dir.join("config.yaml");
+    // Include non-regular entries so the native loader can reject them.
     let project_path = if fs::symlink_metadata(&state_cfg).is_ok() {
         Some(state_cfg)
     } else if fs::symlink_metadata(&repo_cfg).is_ok() {
@@ -766,7 +786,7 @@ fn load_config_best_effort(repo_root: &Path, state_dir: &Path) -> Result<AnvilCo
         .map(|rh| rh.join("config.yaml"))
         .filter(|p| fs::symlink_metadata(p).is_ok());
 
-    let cfg = load_config(&ConfigLoadOptions {
+    let cfg = anvil_core::config::load_workspace_config(&ConfigLoadOptions {
         global_path: global_path.as_deref(),
         project_path: project_path.as_deref(),
         cli_overrides: ConfigLayer::default(),

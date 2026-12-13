@@ -654,7 +654,7 @@ mod prd_lineage {
     #[test]
     fn multi_prd_partitioning_and_exact_four_tuple_approval_lineage() {
         let dir = tempfile::tempdir().unwrap();
-        let state_dir = dir.path().join(".anvil");
+        let state_dir = dir.path().join(anvil_store::ANVIL_STATE_DIRNAME);
         let t0 = ts("2026-12-08T10:00:00Z");
 
         let store = Store::init(
@@ -768,7 +768,7 @@ mod prd_lineage {
     fn atomic_file_sync_demotes_approval_preserves_active_claims_and_supersedes_requirements_nondestructively()
      {
         let dir = tempfile::tempdir().unwrap();
-        let state_dir = dir.path().join(".anvil");
+        let state_dir = dir.path().join(anvil_store::ANVIL_STATE_DIRNAME);
         let prd_file = dir.path().join("external-prd.md");
         let t0 = ts("2026-12-08T10:00:00Z");
 
@@ -1054,7 +1054,7 @@ mod prd_lineage {
     #[test]
     fn atomic_file_sync_refuses_symlinks_archived_prds_oversized_and_fifo_sources_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
-        let state_dir = dir.path().join(".anvil");
+        let state_dir = dir.path().join(anvil_store::ANVIL_STATE_DIRNAME);
         let t0 = ts("2026-12-08T10:00:00Z");
 
         let store = Store::init(
@@ -1218,7 +1218,7 @@ mod prd_lineage {
     #[test]
     fn lossless_evidence_attempts_retain_over_50_passing_and_failing_runs_with_exact_durations() {
         let dir = tempfile::tempdir().unwrap();
-        let state_dir = dir.path().join(".anvil");
+        let state_dir = dir.path().join(anvil_store::ANVIL_STATE_DIRNAME);
         let t0 = ts("2026-12-08T10:00:00Z");
 
         let store = Store::init(

@@ -1230,7 +1230,7 @@ fn serve_cli_tdd_v2_catalog_compat_preserves_additive_fields_and_live_workspace_
     let mut full_repos = Vec::with_capacity(64);
     for idx in 0..64usize {
         let fake_root = scratch.path().join(format!("slot-{idx:02}"));
-        let fake_state = fake_root.join(".anvil");
+        let fake_state = fake_root.join(".anvil-rs");
         full_repos.push(serde_json::json!({
             "id": format!("{idx:024x}"),
             "label": format!("Slot {idx}"),
@@ -2429,7 +2429,7 @@ fn serve_cli_tdd_t009_deploy_templates_and_web_setup_docs_hygiene_and_cli_parity
     }
     for cmd in desc_j["data"]["commands"].as_array().unwrap() {
         if cmd["path"].as_str().is_some_and(|p| {
-            p == "serve" || p.starts_with("serve ") || p == "import" || p == "init" || p == "doctor"
+            p == "serve" || p.starts_with("serve ") || p == "init" || p == "doctor"
         }) && let Some(flags) = cmd["flags"].as_array()
         {
             for flag in flags {
@@ -5220,4 +5220,82 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
         "subsequent invocation without --allow-unsafe-wal-mount must still refuse: {j_again}"
     );
     assert_eq!(j_again["error"]["code"], "invalid_server_config");
+}
+
+#[test]
+fn web_rejects_legacy_catalog_paths_before_reading_or_creating_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let legacy = home.join(".anvil");
+    fs::create_dir_all(&legacy).unwrap();
+    let config = legacy.join("serve-catalog.json");
+    let file = config.to_str().unwrap();
+    for command in [&["list"][..], &["config", "--port", "8790"]] {
+        let mut args = vec!["--json", "web", "--config", file];
+        args.extend_from_slice(command);
+        let (ok, json, _, stderr) = run_cli(tmp.path(), &home, &[], &args);
+        assert!(!ok, "{json}");
+        assert!(json.to_string().contains("legacy"), "{json} {stderr}");
+        assert!(legacy.read_dir().unwrap().next().is_none());
+    }
+    assert!(
+        anvil_server::settings::ensure_no_symlink_target(&legacy.join("web-settings.yaml"))
+            .is_err()
+    );
+    assert!(anvil_mcp::serve_catalog::ensure_no_symlink_target(&config).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn state_access_checks_ancestors_again_after_registration() {
+    use anvil_server::settings::ensure_no_symlink_under;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("project");
+    let state = repo.join(".anvil-rs");
+    fs::create_dir_all(&state).unwrap();
+    assert!(ensure_no_symlink_under(&state, Path::new("events.jsonl")).is_ok());
+    let legacy = tmp.path().join(".anvil");
+    fs::rename(&repo, &legacy).unwrap();
+    std::os::unix::fs::symlink(&legacy, &repo).unwrap();
+    assert!(ensure_no_symlink_under(&state, Path::new("events.jsonl")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn native_state_and_catalog_accept_system_alias_ancestors_only() {
+    use anvil_mcp::serve_catalog;
+    use anvil_server::workspaces;
+
+    // Keep /tmp literal. On macOS its canonical path is /private/tmp.
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+    let path = catalog.path();
+    let state = path.with_extension("state");
+    assert!(!state.exists());
+    assert_eq!(
+        anvil_store::resolve_rust_home_dir(Some(&state), None).unwrap(),
+        state
+    );
+    let repo =
+        anvil_server::EnrolledRepository::new("sample", temp.path().to_path_buf(), state, "sample");
+    workspaces::WorkspaceRegistry::new(vec![repo], None, None).unwrap();
+    serve_catalog::save_serve_catalog(path, &Default::default()).unwrap();
+    workspaces::save_serve_catalog(path, &Default::default()).unwrap();
+    let (ok, _, stdout, stderr) = run_cli(
+        temp.path(),
+        temp.path(),
+        &[],
+        &["--json", "web", "--config", path.to_str().unwrap(), "list"],
+    );
+    assert!(ok, "{stdout} {stderr}");
+
+    let link = temp.path().join("tmp");
+    std::os::unix::fs::symlink("/tmp", &link).unwrap();
+    let redirected = link.join(path.file_name().unwrap());
+    assert!(anvil_store::resolve_rust_home_dir(Some(&link.join("state")), None).is_err());
+    assert!(serve_catalog::save_serve_catalog(&redirected, &Default::default()).is_err());
+    assert!(workspaces::save_serve_catalog(&redirected, &Default::default()).is_err());
+    if fs::symlink_metadata("/tmp").unwrap().is_symlink() {
+        assert!(anvil_store::resolve_rust_home_dir(Some(Path::new("/tmp")), None).is_err());
+    }
 }

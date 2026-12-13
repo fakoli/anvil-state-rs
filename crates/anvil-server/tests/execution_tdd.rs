@@ -1071,7 +1071,7 @@ impl ExecHttpHarness {
     fn new(create_initial_task: bool) -> Self {
         let tmp = TempDir::new().expect("tempdir");
         let repo_root = tmp.path().join("repo");
-        let state_dir = repo_root.join(".anvil");
+        let state_dir = repo_root.join(anvil_store::ANVIL_STATE_DIRNAME);
         let settings_path = tmp.path().join("settings.yaml");
         std::fs::create_dir_all(&repo_root).expect("mkdir repo");
 

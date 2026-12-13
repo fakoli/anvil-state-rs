@@ -3,7 +3,7 @@
  * Self-contained ephemeral E2E fixture server for Playwright Workbench v2 tests.
  *
  * Pure Node.js + compiled `anvil-rs` binary (zero Python dependency).
- * Seeds isolated temporary Git repositories and `~/.anvil/` state under `os.tmpdir()`
+ * Seeds isolated temporary Git repositories and `~/.anvil-rs/` state under `os.tmpdir()`
  * (never touching the host user's `~/.anvil`), enrolls them via `anvil-rs web enroll`,
  * optionally registers gateway-managed remote hosts via `anvil-rs web host-add`,
  * spawns `anvil-rs --json web --host 127.0.0.1 --allow-writes ...`, and cleans up
@@ -791,8 +791,8 @@ async function main() {
   fs.mkdirSync(fakeHome, { recursive: true, mode: 0o700 });
   fs.mkdirSync(workspacesRoot, { recursive: true, mode: 0o700 });
 
-  const catalogPath = path.join(fakeHome, ".anvil", "serve-catalog.json");
-  const settingsPath = path.join(fakeHome, ".config", "anvil", "web-settings.yaml");
+  const catalogPath = path.join(fakeHome, ".anvil-rs", "serve-catalog.json");
+  const settingsPath = path.join(fakeHome, ".anvil-rs", "web-settings.yaml");
   const env = buildIsolatedEnv(fakeHome, actor);
 
   let serverProc = null;

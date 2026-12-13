@@ -41,7 +41,7 @@ fn actor() -> ActorId {
 fn init_sample_repo(dir: &Path, project_id: &str) -> (EnrolledRepository, Store) {
     let repo_root = dir.join(project_id);
     fs::create_dir_all(&repo_root).expect("create repo root");
-    let state_dir = repo_root.join(".anvil");
+    let state_dir = repo_root.join(anvil_store::ANVIL_STATE_DIRNAME);
     let now = Timestamp::parse_rfc3339_z("2026-12-08T12:00:00Z").expect("ts");
     let store = Store::init(
         &state_dir,

@@ -133,7 +133,7 @@ impl TestHarness {
     fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo_root = tmp.path().join("repo");
-        let state_dir = repo_root.join(".anvil");
+        let state_dir = repo_root.join(anvil_store::ANVIL_STATE_DIRNAME);
         let settings_path = tmp.path().join("config.yaml");
         std::fs::create_dir_all(&repo_root).expect("mkdir repo");
 
@@ -757,6 +757,80 @@ async fn enforces_origin_host_csrf_read_only_and_body_limit_guards() {
             .status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn task_confirmation_refuses_repo_replaced_by_symlink_into_legacy_state() {
+    let h = TestHarness::new();
+    let server = h.build_server(true);
+    let router = server.router();
+    let csrf = server.csrf_token().expect("csrf");
+    let repo_uri = format!("/api/v2/repositories/{}", h.repo_id);
+    let task_uri = format!("{repo_uri}/tasks/default/T001");
+    let (_, snapshot): (_, RepositorySnapshotResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!("{repo_uri}/snapshot")))
+            .await
+            .expect("snapshot"),
+    )
+    .await;
+    let (status, preview): (_, PreviewResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!("{task_uri}/preview"),
+                csrf,
+                &TaskActionPreviewRequestV2 {
+                    action: TaskActionKind::Ready,
+                    task_version: snapshot.workflow["versions"]["default:T001"]
+                        .as_str()
+                        .expect("task version")
+                        .to_owned(),
+                    snapshot_digest: None,
+                },
+            ))
+            .await
+            .expect("preview"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Keep the exact previewed state and version. Only its parent path changes.
+    let legacy_repo = h._tmp.path().join(".anvil/repo");
+    std::fs::create_dir(h._tmp.path().join(".anvil")).expect("legacy directory");
+    std::fs::rename(&h.repo_root, &legacy_repo).expect("move repo");
+    std::os::unix::fs::symlink(&legacy_repo, &h.repo_root).expect("redirect repo");
+    let events = legacy_repo
+        .join(anvil_store::ANVIL_STATE_DIRNAME)
+        .join(anvil_store::EVENTS_LOG_FILENAME);
+    let before = std::fs::read(&events).expect("events before confirmation");
+    let response = router
+        .oneshot(post_json_req(
+            &format!("{task_uri}/confirm"),
+            csrf,
+            &ActionConfirmation {
+                preview_id: preview.preview_id,
+                confirmed: true,
+                reason: None,
+                resolution: None,
+                duplicate_of: None,
+            },
+        ))
+        .await
+        .expect("confirm");
+    let after = std::fs::read(&events).expect("events after confirmation");
+    assert!(
+        before == after,
+        "confirmation returned {} and changed the legacy event log from {} to {} bytes",
+        response.status(),
+        before.len(),
+        after.len()
+    );
+    let (status, error): (_, ApiV2ErrorEnvelope) = read_json(response).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(error.error.code, "store_error");
 }
 
 #[tokio::test]
