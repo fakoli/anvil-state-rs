@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import type {
   PrdActionPreviewRequestV2,
   PrdDocumentResponseV2,
@@ -232,7 +232,7 @@ export function PrdEditor({
     return () => onRegisterCasHandlers(null);
   }, [markdown, markSavedRevision, onRegisterCasHandlers]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (shortcutDisabled) {
       return;
     }
