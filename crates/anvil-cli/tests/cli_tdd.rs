@@ -1392,6 +1392,62 @@ fn gap_chk_23_immediate_reclaim_requires_the_latest_forced_release_id() {
 }
 
 #[test]
+fn handoff_command_reclaims_the_correct_task_across_prds() {
+    let temp = claimed_project();
+    let repo = temp.path();
+    force_handoff(repo, "CLM-A");
+    let prd = "PRD-other";
+    for args in [
+        &["prd", "create", "--id", prd, "--title", "Other"][..],
+        &["prd", "review", "--id", prd],
+        &["prd", "review", "--id", prd, "--approve"],
+        &[
+            "task",
+            "create",
+            "--id",
+            "other:T001",
+            "--prd",
+            prd,
+            "--title",
+            "Other task",
+            "--acceptance-criterion",
+            "Passes check",
+            "--verify-cmd",
+            "printf ok",
+        ],
+    ] {
+        lease_command(repo, "lead", args, true);
+    }
+    let status = lease_command(repo, "lead", &["status"], true);
+    let store = anvil_store::Store::open(status["data"]["state_dir"].as_str().unwrap()).unwrap();
+    let task = anvil_core::TaskId::new("T001").unwrap();
+    let error = store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: task.clone(),
+            holder: anvil_core::ActorId::new("worker-a").unwrap(),
+            claim_id: anvil_core::ClaimId::new("CLM-RETRY").unwrap(),
+            identity: Default::default(),
+            lease_ttl_secs: 60,
+            max_claim_age_secs: 240,
+            now: anvil_core::Timestamp::now(),
+        })
+        .unwrap_err();
+    let message = error.to_string();
+    let remedy = message.split('`').nth(1).unwrap();
+    assert!(remedy.contains("--prd PRD-default"));
+    let mut words = remedy.split_whitespace();
+    assert_eq!(words.next(), Some("anvil-rs"));
+    let args: Vec<_> = words.collect();
+    let (ok, _, _, stderr) = run_cli_with_env(
+        Some(repo),
+        &[("HOME", repo.to_str().unwrap()), ("ANVIL_PRD", prd)],
+        &args,
+    );
+    assert!(ok, "{remedy}: {stderr}");
+    assert!(store.get_task(&task).unwrap().active_claim_id.is_some());
+}
+
+#[test]
 fn handoff_survives_an_overlapping_reservation_and_duplicate_id() {
     let source = sample_prd_markdown("Overlap")
         .replace("**Dependencies:** T001", "")

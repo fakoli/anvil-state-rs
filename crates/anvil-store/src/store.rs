@@ -1441,7 +1441,7 @@ impl Store {
                 if generation > 1 || preparation.acknowledged_release.is_some() {
                     claims::verify_handoff(
                         &tx,
-                        &input.task_id,
+                        &task,
                         &input.holder,
                         identity.session_id.as_deref(),
                         preparation.acknowledged_release.as_ref(),

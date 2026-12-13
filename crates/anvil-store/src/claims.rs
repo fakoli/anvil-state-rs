@@ -778,17 +778,22 @@ impl crate::Store {
 /// Recheck under the writer lock, including for state-only callers.
 pub(crate) fn verify_handoff(
     conn: &Connection,
-    task_id: &TaskId,
+    task: &TaskView,
     actor: &ActorId,
     session_id: Option<&str>,
     acknowledged: Option<&ClaimId>,
 ) -> Result<(), StoreError> {
+    let task_id = &task.task_id;
     match load_forced_release(conn, task_id, actor, None, session_id)? {
         Some(release) if acknowledged != Some(&release.claim_id) => Err(StoreError::Transition(
             anvil_core::TransitionError::ClaimInvariantFailed {
                 reason: format!(
-                    "In the original workspace and session, run `anvil-rs claim {task_id} --acknowledge-release {} --actor {actor}`. Released at {} by {}. Reason: {}",
-                    release.claim_id, release.released_at, release.operator, release.reason
+                    "In the original workspace and session, run `anvil-rs claim {task_id} --acknowledge-release {} --actor {actor} --prd {}`. Released at {} by {}. Reason: {}",
+                    release.claim_id,
+                    task.prd_id,
+                    release.released_at,
+                    release.operator,
+                    release.reason
                 ),
             },
         )),
