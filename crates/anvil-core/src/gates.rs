@@ -599,6 +599,35 @@ fn has_filter_input<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) 
     false
 }
 
+// Make accepts options and variable assignments even after a target.
+// Keep direct invocations to targets, build location, concurrency and output
+// controls. Other flags may skip recipes or mask their failure.
+fn direct_make_check<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    while let Some(arg) = args.next() {
+        match arg {
+            "-C" | "--directory" | "-f" | "--file" | "--makefile" => {
+                if !args.next().is_some_and(check_input) {
+                    return false;
+                }
+            }
+            "-j"
+            | "--jobs"
+            | "-s"
+            | "--silent"
+            | "--no-print-directory"
+            | "-k"
+            | "--keep-going" => {}
+            jobs if jobs
+                .strip_prefix("-j")
+                .or_else(|| jobs.strip_prefix("--jobs="))
+                .is_some_and(|count| count.parse::<u32>().is_ok()) => {}
+            value if value.starts_with('-') || value.contains('=') => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 fn information_only(program: &str, arg: &str) -> bool {
     let short = arg.strip_prefix('-').filter(|s| !s.starts_with('-'));
     if matches!(
@@ -620,12 +649,6 @@ fn information_only(program: &str, arg: &str) -> bool {
                 || arg.starts_with("--explain")
                 || arg.starts_with("--print")
         }
-        "make" | "gmake" => short.is_some_and(|flags| {
-            flags
-                .chars()
-                .take_while(|c| !"CfjloW".contains(*c))
-                .any(|c| "vhn".contains(c))
-        }),
         "grep" | "egrep" | "fgrep" | "rg" | "diff" | "cmp" => {
             short.is_some_and(|flags| flags.contains('V'))
         }
@@ -655,16 +678,17 @@ pub fn is_effective_small_check(check: &str) -> bool {
         };
         if words.iter().any(|arg| {
             is_collect_only_test_command(arg)
-                || arg.contains(['*', '?', '~'])
+                || arg.starts_with('~')
+                || arg.contains(['*', '?'])
                 || (arg.contains('[') && !matches!(arg.as_str(), "[" | "[["))
         }) {
             return false;
         }
         let mut tokens = words.iter().map(String::as_str);
-        let Some(word) = tokens.find(|word| !word.contains('=')) else {
+        let Some(word) = tokens.next() else {
             return false;
         };
-        if word.starts_with(['!', '(', '{', '-']) {
+        if word.contains('=') || word.starts_with(['!', '(', '{', '-']) {
             return false;
         }
         let word = word.to_ascii_lowercase();
@@ -723,9 +747,9 @@ pub fn is_effective_small_check(check: &str) -> bool {
                     && tokens.next() == end
                     && tokens.next().is_none()
             }
+            "make" | "gmake" => direct_make_check(tokens),
             "pytest" | "py.test" | "vitest" | "jest" | "mypy" | "ruff" | "eslint" | "tsc"
-            | "make" | "gmake" | "mvn" | "gradle" | "gradlew" | "ctest" | "ninja" | "tox"
-            | "nox" | "false" => true,
+            | "mvn" | "gradle" | "gradlew" | "ctest" | "ninja" | "tox" | "nox" | "false" => true,
             "dotnet" | "zig" | "swift" => matches!(tokens.next(), Some("test" | "build" | "check")),
             "npx" => matches!(
                 tokens.next(),

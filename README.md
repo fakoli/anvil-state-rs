@@ -18,7 +18,7 @@ The [architecture guide](docs/architecture.md) explains how claims, approvals an
 
 In an initialized project, run `anvil-rs add "Fix the parser" --check "cargo test" --file src/parser.rs --claim`. Commit the fix in the returned checkout, then run `anvil-rs submit small:T001 --cmd "cargo test"` there, using the ID Anvil gave you.
 
-Use a direct check such as `cargo test`, `npm test`, `pytest`, `git diff --check` or `test -f output`. Join checks with `&&`. Anvil recognizes common test, build and file checks. It rejects unknown commands, shell expansions, pipelines, fallbacks and common no-ops. For a custom tool or complex check, use a project script such as `./scripts/check` that exits nonzero on failure. The reviewer still needs to check what the script verifies.
+Use a direct check such as `cargo test`, `npm test`, `pytest`, `git diff --check` or `test -f output`. Join checks with `&&`. Anvil recognizes common test, build and file checks. It rejects unknown commands, inline environment assignments, shell expansions, pipelines, fallbacks and common no-ops. For a custom tool or complex check, use a project script such as `./scripts/check` that exits nonzero on failure. The reviewer still needs to check what the script verifies.
 
 Anvil marks these tasks as unplanned. Omit `--claim` to leave the task ready. If another worker holds the file, the refusal includes the new task ID so you can claim it later. Ordinary PRD tasks still need approval.
 

@@ -2346,6 +2346,11 @@ async fn pre_v03_task_previews_use_revision_one_until_writer_upgrade() {
             .unwrap(),
     )
     .await;
+    // The public digest helper must agree with the API on legacy projections.
+    assert_eq!(
+        anvil_server::snapshot::compute_snapshot_digest_in_conn(&db, &[]).unwrap(),
+        snapshot.snapshot["digest"]
+    );
     let version = &snapshot.workflow["versions"]["default:T001"];
     let claim = post_json_req(
         &format!("{task_url}/preview"),
