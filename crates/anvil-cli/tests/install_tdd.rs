@@ -1314,6 +1314,22 @@ fn install_native_cli_failure_and_missing_binary_preserve_retryable_state() {
     assert!(!msg.contains("sk-ant-api03-secretvalue1234567890"));
     assert!(proj.join("AGENTS.md").is_file());
 
+    // A failed add may mean that a registration was already present.
+    let unowned = run_json_ok(
+        &home,
+        &proj,
+        &["install", "codex", "--rollback"],
+        &[("PATH", custom_path)],
+    );
+    assert!(unowned["native"].as_array().unwrap().is_empty());
+    assert!(!proj.join("AGENTS.md").exists());
+    run_json_ok(
+        &home,
+        &proj,
+        &["install", "codex", "--write"],
+        &[("PATH", custom_path)],
+    );
+
     // 2. Rollback with missing `codex` on PATH strips `AGENTS.md` AND preserves install record for retry!
     let rb_missing = run_json_ok(&home, &proj, &["install", "codex", "--rollback"], &[]);
     assert_eq!(rb_missing["record_preserved"], true);
@@ -1642,7 +1658,7 @@ fn install_rollback_skips_unmergeable_table_and_rejects_tampered_manifest_and_ed
                     "installed_at": "2026-12-08T00:00:00Z",
                     "paths": [],
                     "native_mode": "pi",
-                    "native_started": true,
+                    "native_owned": true,
                     "native_package": "git:example.test/anvil-pi@v1",
                     "native_cwd": canon_proj.display().to_string()
                 }
@@ -1985,4 +2001,123 @@ fn install_manifest_accepts_a_rust_home_below_the_system_tmp_alias() {
         &env,
     );
     assert!(!project.join(".mcp.json").exists());
+}
+
+#[test]
+fn reject_oversize_install_outputs_before_mutating_live_files() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("project");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&project).unwrap();
+    let config = project.join(".mcp.json");
+    let page = project.join("CLAUDE.md");
+    let almost_full = "a".repeat(2 * 1024 * 1024 - 64);
+    for (path, text) in [
+        (&page, almost_full.clone()),
+        (&config, json!({"keep": almost_full}).to_string()),
+    ] {
+        fs::write(path, &text).unwrap();
+        for args in [
+            vec!["install", "claude-code"],
+            vec!["install", "claude-code", "--write"],
+        ] {
+            run_json_err(&home, &project, &args, &[]);
+        }
+        assert_eq!(fs::read_to_string(path).unwrap(), text);
+        assert_eq!(fs::read_dir(&project).unwrap().count(), 1);
+        assert!(!home.join(".anvil-rs/install-log.json").exists());
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn rollback_retries_keep_the_original_entry_and_backup_until_completion() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("project");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&project).unwrap();
+    let config = project.join(".mcp.json");
+    let backup = project.join(".mcp.json.anvil-rs-bak");
+    let install = ["install", "claude-code", "--write"];
+    let rollback = ["install", "claude-code", "--rollback"];
+    run_json_ok(&home, &project, &install, &[]);
+    let original = fs::read(&config).unwrap();
+    run_json_ok(&home, &project, &rollback, &[]);
+    fs::write(&config, &original).unwrap();
+    run_json_ok(&home, &project, &install, &[]);
+    fs::remove_file(&backup).unwrap();
+    run_json_err(&home, &project, &rollback, &[]);
+    assert_eq!(fs::read(&config).unwrap(), original);
+    assert!(project.join("CLAUDE.md").exists());
+    fs::write(&backup, &original).unwrap();
+    run_json_ok(&home, &project, &rollback, &[]);
+    assert_eq!(fs::read(&config).unwrap(), original);
+    assert!(!backup.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_after_failed_pin_replacement_restores_original_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("project");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&project).unwrap();
+    let config = project.join(".mcp.json");
+    fs::write(&config, "{}").unwrap();
+    run_json_ok(&home, &project, &["install", "claude-code", "--write"], &[]);
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o555)).unwrap();
+    let failed = run_cli(
+        &home,
+        &project,
+        &["install", "claude-code", "--write", "--pin-root"],
+        &[],
+    );
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+    if failed.status.success() {
+        // Privileged users can still write into a read-only directory.
+        return;
+    }
+    run_json_ok(
+        &home,
+        &project,
+        &["install", "claude-code", "--rollback"],
+        &[],
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), "{}");
+    assert!(!project.join(".mcp.json.anvil-rs-bak").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_after_second_rollback_write_fails_keeps_identical_pi_config() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("project");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&project).unwrap();
+    let config = project.join(".pi/mcp.json");
+    let backup = project.join(".pi/mcp.json.anvil-rs-bak");
+    let install = ["install", "pi", "--write"];
+    let rollback = ["install", "pi", "--rollback"];
+    run_json_ok(&home, &project, &install, &[]);
+    let original = fs::read(&config).unwrap();
+    run_json_ok(&home, &project, &rollback, &[]);
+    fs::write(&config, &original).unwrap();
+    run_json_ok(&home, &project, &install, &[]);
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o555)).unwrap();
+    let attempt = run_cli(&home, &project, &rollback, &[]);
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+    if !attempt.status.success() {
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert!(project.join("AGENTS.md").is_file());
+        run_json_ok(&home, &project, &rollback, &[]);
+    }
+    assert_eq!(fs::read(config).unwrap(), original);
+    assert!(!backup.exists());
+    assert!(!project.join("AGENTS.md").exists());
 }

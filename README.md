@@ -28,7 +28,7 @@ The Rust server registers as `anvil-rs`. The install record and lock live under 
 
 The default Pi and Antigravity setups merge an MCP entry. Native delegation uses `--package` or `ANVIL_RS_PI_PACKAGE` for Pi and `--plugin-dir` or `ANVIL_RS_ANTIGRAVITY_PLUGIN` for Antigravity. The plugin must declare the name `anvil-rs` in `plugin.json`. Use a dedicated package or plugin. The installer ignores Python's package and plugin overrides.
 
-An identical repeat write skips unchanged files and previously successful native commands. The reported change count covers agent files and completed registrations. It does not check external tools for later edits. If a registration was removed outside Anvil, reconcile it with the agent before reinstalling. A missing executable leaves the native step pending. Restore the executable and repeat the write.
+An identical repeat write skips unchanged files and previously successful native commands. The reported change count covers agent files and completed registrations. It does not check external tools for later edits. If a registration was removed outside Anvil, reconcile it with the agent before reinstalling. A missing executable leaves the native step pending. Restore the executable and repeat the write. Only a successful native registration permits automatic removal. If a command fails or is interrupted, check the agent for partial changes before retrying.
 
 ## Small tasks
 

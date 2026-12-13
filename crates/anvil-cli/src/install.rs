@@ -266,9 +266,9 @@ struct InstallRecord {
     /// Only set after the native installer completed successfully.
     #[serde(default)]
     registered_command_digest: Option<String>,
-    /// A launched command may have partially applied even on nonzero exit.
+    /// Only a successful native registration grants removal rights.
     #[serde(default)]
-    native_started: bool,
+    native_owned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -282,6 +282,9 @@ struct PathRecord {
     target_client: Option<String>,
     #[serde(default)]
     entry: Option<Value>,
+    /// The confirmed entry remains valid for rollback until replacement commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_entry: Option<Value>,
     refs: Vec<String>,
 }
 
@@ -340,12 +343,12 @@ impl NativePlan {
         }
     }
 
-    fn commands(&self) -> Vec<(Vec<String>, Option<PathBuf>)> {
+    fn command(&self) -> Option<(Vec<String>, Option<PathBuf>)> {
         match self {
-            Self::None => Vec::new(),
-            Self::Codex { argv } | Self::AntigravityPlugin { argv } => vec![(argv.clone(), None)],
+            Self::None => None,
+            Self::Codex { argv } | Self::AntigravityPlugin { argv } => Some((argv.clone(), None)),
             Self::ClaudeCodeProject { argv, cwd } | Self::PiPackage { argv, cwd, .. } => {
-                vec![(argv.clone(), Some(cwd.clone()))]
+                Some((argv.clone(), Some(cwd.clone())))
             }
         }
     }
@@ -425,7 +428,7 @@ pub fn handle_install(
         let mcp_write = plan_mcp_write(target, &spec, &native_plan, &project_root, &home_dir)?;
         let instr_write = plan_instruction_write(target, &args, &project_root)?;
         let native_results = native_plan
-            .commands()
+            .command()
             .into_iter()
             .map(|(argv, _)| NativeCommandOutcome {
                 cmd: format_argv_display(&argv),
@@ -735,6 +738,7 @@ fn plan_mcp_write(
     let full_path = validate_scoped_target_path(&scope_root, &rel_subdirs, &filename, scope)?;
     let existing = read_optional_regular_utf8(&full_path)?;
     let merged = merge_json_mcp_config(&full_path, existing.as_deref(), target, spec)?;
+    check_install_size(&full_path, merged.len())?;
 
     Ok(Some(PlannedFileWrite {
         scope,
@@ -772,6 +776,7 @@ fn plan_instruction_write(
         validate_scoped_target_path(project_root, &[], &filename, TargetScope::Project)?;
     let existing = read_optional_regular_utf8(&full_path)?;
     let spliced = splice_instruction_block(existing.as_deref(), ANVIL_INSTRUCTION_BODY)?;
+    check_install_size(&full_path, spliced.len())?;
 
     Ok(Some(PlannedFileWrite {
         scope: TargetScope::Project,
@@ -831,21 +836,20 @@ fn apply_install_writes_locked(
         }
     }
 
-    let previously_started = existing.is_some_and(|record| record.native_started);
+    let previously_owned = existing.is_some_and(|record| record.native_owned);
     if let Some(spec) = &new_native_pkg
-        && !previously_started
+        && !previously_owned
         && pi_package_absent_in_settings(project_root, spec) != Some(true)
     {
         return Err(CliError::InvalidInput(
             "cannot verify that the Pi package is absent. Refusing to claim an existing package for rollback".to_owned(),
         ));
     }
-    let native_cmds = native_plan.commands();
-    let requested_digest = if native_cmds.is_empty() {
-        None
-    } else {
-        Some(anvil_core::sha256_hex(&serde_json::to_vec(&native_cmds)?))
-    };
+    let native_command = native_plan.command();
+    let requested_digest = native_command
+        .as_ref()
+        .map(|command| serde_json::to_vec(command).map(|bytes| anvil_core::sha256_hex(&bytes)))
+        .transpose()?;
     let registered = existing.and_then(|record| record.registered_command_digest.clone());
     let already_registered = requested_digest.is_some() && registered == requested_digest;
     let files_unchanged = planned_writes.iter().all(|write| {
@@ -857,7 +861,7 @@ fn apply_install_writes_locked(
                 .get(path.as_ref())
                 .is_some_and(|record| record.refs.contains(&key))
     });
-    if files_unchanged && (native_cmds.is_empty() || already_registered) {
+    if files_unchanged && (native_command.is_none() || already_registered) {
         return Ok(Vec::new());
     }
     // A different pinned binary or project root cannot silently replace a shared registration.
@@ -880,7 +884,7 @@ fn apply_install_writes_locked(
     ) && manifest.installs.iter().any(|(other, record)| {
         *other != key
             && record.native_mode.as_deref() == new_native_mode
-            && record.native_started
+            && record.native_owned
             && record.registered_command_digest != requested_digest
     }) {
         return Err(CliError::InvalidInput("another project uses a different global registration; roll it back before replacing it".to_owned()));
@@ -917,6 +921,7 @@ fn apply_install_writes_locked(
                 scope: write.scope.as_str().to_owned(),
                 target_client: write.target_client.clone(),
                 entry: write.entry.clone(),
+                previous_entry: None,
                 refs: Vec::new(),
             });
 
@@ -930,6 +935,14 @@ fn apply_install_writes_locked(
             rec.refs.push(key.clone());
         }
         if let Some(ref entry) = write.entry {
+            if rec.entry.as_ref() != Some(entry) && write.action == "merged" {
+                let live_entry = read_optional_regular_utf8(&write.full_path)?
+                    .and_then(|text| split_anvil_from_json_doc(&text, target.mcp_top_key()))
+                    .and_then(|(_, value, _)| value);
+                rec.previous_entry = live_entry.filter(|live| {
+                    Some(live) == rec.entry.as_ref() || Some(live) == rec.previous_entry.as_ref()
+                });
+            }
             rec.entry = Some(entry.clone());
         }
         if let Some(ref client) = write.target_client {
@@ -945,13 +958,8 @@ fn apply_install_writes_locked(
     for (write, backup) in backups {
         pending_backups.push(create_first_touch_backup(write, backup)?);
     }
-    // Resolve once. A missing native tool must not acquire rollback rights.
-    let executable = native_cmds
-        .first()
-        .and_then(|(argv, _)| argv.first())
-        .and_then(|program| find_executable_on_path(program));
     // Persist install record BEFORE writing live files or spawning native CLIs (crash-safe).
-    if !merged_path_keys.is_empty() || !native_cmds.is_empty() {
+    if !merged_path_keys.is_empty() || native_command.is_some() {
         manifest.installs.insert(
             key.clone(),
             InstallRecord {
@@ -963,9 +971,20 @@ fn apply_install_writes_locked(
                 native_package: new_native_pkg,
                 native_cwd: native_plan.native_cwd(),
                 registered_command_digest: registered.clone(),
-                native_started: previously_started,
+                native_owned: previously_owned,
             },
         );
+        if let Some(digest) = &requested_digest {
+            // Reserve enough space to persist successful registration before launching.
+            let mut completed = manifest.clone();
+            if let Some(record) = completed.installs.get_mut(&key) {
+                record.registered_command_digest = Some(digest.clone());
+            }
+            check_install_size(
+                &rust_home.join(INSTALL_LOG_FILENAME),
+                serde_json::to_vec_pretty(&completed)?.len() + 1,
+            )?;
+        }
         save_install_manifest(rust_home, &manifest)?;
     }
 
@@ -985,61 +1004,58 @@ fn apply_install_writes_locked(
         )?;
     }
 
+    // There is at most one direct MCP file per target.
+    if let Some(config) = planned_writes.iter().find(|write| write.entry.is_some())
+        && let Some(record) = manifest
+            .paths
+            .get_mut(config.full_path.to_string_lossy().as_ref())
+        && record.previous_entry.take().is_some()
+    {
+        save_install_manifest(rust_home, &manifest)?;
+    }
+
     if already_registered {
         return Ok(Vec::new());
     }
-    let mut native_results = Vec::with_capacity(native_cmds.len());
-    for (argv, cwd) in native_cmds {
-        if executable.is_some() {
-            let record = manifest
-                .installs
-                .get_mut(&key)
-                .ok_or_else(|| CliError::InvalidInput("missing install record".to_owned()))?;
-            record.native_started = true;
-            // A failed replacement can leave the agent in an unknown state.
-            record.registered_command_digest = None;
-            save_install_manifest(rust_home, &manifest)?;
-        }
-        let outcome = run_resolved_native_command(&argv, cwd.as_deref(), executable.as_deref());
-        if !outcome.ran && executable.is_some() {
-            // The child never started. Restore the previous rollback rights and pin.
-            let record = manifest
-                .installs
-                .get_mut(&key)
-                .ok_or_else(|| CliError::InvalidInput("missing install record".to_owned()))?;
-            record.native_started = previously_started;
-            record.registered_command_digest = registered.clone();
-            save_install_manifest(rust_home, &manifest)?;
-        }
-        if outcome.ok == Some(false) {
-            let detail = if outcome.detail.is_empty() {
-                "command exited non-zero".to_owned()
-            } else {
-                outcome.detail.clone()
-            };
-            return Err(CliError::InvalidInput(format!(
-                "native {} installer command failed (`{}`): {} — run `anvil-rs install {} --rollback` to undo",
-                target.display_name(),
-                outcome.cmd,
-                detail,
-                target.as_str()
-            )));
-        }
-        native_results.push(outcome);
-    }
-    if !native_results.is_empty()
-        && native_results
-            .iter()
-            .all(|outcome| outcome.ok == Some(true))
-    {
+    let Some((argv, cwd)) = native_command else {
+        return Ok(Vec::new());
+    };
+    let executable = argv
+        .first()
+        .and_then(|program| find_executable_on_path(program));
+    if executable.is_some() && registered.is_some() {
+        // A partially applied replacement invalidates the repeat shortcut.
         let record = manifest
             .installs
             .get_mut(&key)
             .ok_or_else(|| CliError::InvalidInput("missing install record".to_owned()))?;
-        record.registered_command_digest = requested_digest;
+        record.registered_command_digest = None;
         save_install_manifest(rust_home, &manifest)?;
     }
-    Ok(native_results)
+    let outcome = run_resolved_native_command(&argv, cwd.as_deref(), executable.as_deref());
+    if outcome.ok == Some(true) || (!outcome.ran && executable.is_some() && registered.is_some()) {
+        let record = manifest
+            .installs
+            .get_mut(&key)
+            .ok_or_else(|| CliError::InvalidInput("missing install record".to_owned()))?;
+        if outcome.ran {
+            record.native_owned = true;
+            record.registered_command_digest = requested_digest;
+        } else {
+            record.registered_command_digest = registered;
+        }
+        save_install_manifest(rust_home, &manifest)?;
+    }
+    if outcome.ok == Some(false) {
+        return Err(CliError::InvalidInput(format!(
+            "native {} installer command failed (`{}`): {} — run `anvil-rs install {} --rollback` for managed files. Check the agent for partial changes before retrying",
+            target.display_name(),
+            outcome.cmd,
+            outcome.detail,
+            target.as_str()
+        )));
+    }
+    Ok(vec![outcome])
 }
 
 fn handle_install_rollback(
@@ -1129,6 +1145,16 @@ fn handle_install_rollback(
         }
         if let Some(ref bp) = rec.backup {
             validate_backup_path_for_target(scope_root, &target_path, Path::new(bp), scope)?;
+            let backup = read_optional_regular_utf8(Path::new(bp))?.ok_or_else(|| {
+                CliError::InvalidInput(format!(
+                    "missing recorded backup {bp}. Restore it before retrying rollback"
+                ))
+            })?;
+            if rec.kind == "instruction" {
+                scan_instruction_markers(&backup)?;
+            } else if !backup.trim().is_empty() {
+                serde_json::from_str::<StrictUniqueJson>(&backup)?;
+            }
         }
         let has_other_refs = rec.refs.iter().any(|r| r.as_str() != key.as_str());
         if !has_other_refs
@@ -1142,6 +1168,8 @@ fn handle_install_rollback(
     // Undo file-side footprint now that all fail-closed validations succeeded.
     let mut restored_items = Vec::new();
     let mut paths_to_drop = Vec::new();
+    let mut backups_to_remove = Vec::new();
+    let mut pending_paths = Vec::new();
 
     for path_str in &entry.paths {
         let Some(rec) = manifest.paths.get_mut(path_str) else {
@@ -1199,12 +1227,20 @@ fn handle_install_rollback(
                 rec.created,
                 client,
                 rec.entry.as_ref(),
+                rec.previous_entry.as_ref(),
                 scope == TargetScope::Home,
             )?
         };
 
+        if rec.kind == "config" && outcome["action"] == "skipped" {
+            pending_paths.push(path_str.clone());
+        } else {
+            if let Some(backup) = bak_path {
+                backups_to_remove.push(backup);
+            }
+            paths_to_drop.push(path_str.clone());
+        }
         restored_items.push(outcome);
-        paths_to_drop.push(path_str.clone());
     }
 
     for p in paths_to_drop {
@@ -1216,11 +1252,14 @@ fn handle_install_rollback(
     let mut note: Option<String> = None;
     let mut keep_install_record = false;
 
+    if entry.native_mode.is_some() && !entry.native_owned {
+        note = Some("No successful registration recorded. Check the agent for partial changes. No native removal attempted".to_owned());
+    }
     if let Some(ref native_mode) = entry.native_mode
-        && entry.native_started
+        && entry.native_owned
     {
         let other_projects_use_mode = manifest.installs.iter().any(|(k, r)| {
-            k != &key && r.native_started && r.native_mode.as_deref() == Some(native_mode.as_str())
+            k != &key && r.native_owned && r.native_mode.as_deref() == Some(native_mode.as_str())
         });
 
         match native_mode.as_str() {
@@ -1362,17 +1401,21 @@ fn handle_install_rollback(
         }
     }
 
-    if keep_install_record {
-        // Keep the install entry (with remaining paths cleared since file-side rollback succeeded)
-        // so the operator can re-run rollback once the native CLI/settings issue is resolved.
+    if keep_install_record || !pending_paths.is_empty() {
         let mut kept = entry;
-        kept.paths.clear();
+        kept.paths = pending_paths;
+        kept.native_owned = keep_install_record;
+        keep_install_record = true;
         kept.registered_command_digest = None;
         manifest.installs.insert(key, kept);
     } else {
         manifest.installs.remove(&key);
     }
     save_install_manifest(rust_home, &manifest)?;
+    // A failed rollback can be retried against the same first-touch backups.
+    for backup in backups_to_remove {
+        remove_regular_file_if_present(&backup)?;
+    }
 
     let mut lines = Vec::new();
     lines.push(format!(
@@ -1707,9 +1750,6 @@ fn rollback_instruction_file(
     bak_path: Option<&Path>,
 ) -> Result<Value, CliError> {
     let Some(existing) = read_optional_regular_utf8(path)? else {
-        if let Some(bp) = bak_path {
-            let _ = remove_regular_file_if_present(bp);
-        }
         return Ok(json!({"path": path.display().to_string(), "action": "absent"}));
     };
 
@@ -1743,10 +1783,6 @@ fn rollback_instruction_file(
             Some("no managed Anvil block found; left user file untouched"),
         ),
     };
-
-    if let Some(bp) = bak_path {
-        let _ = remove_regular_file_if_present(bp);
-    }
 
     let mut obj = Map::new();
     obj.insert("path".to_owned(), Value::String(path.display().to_string()));
@@ -1943,13 +1979,11 @@ fn rollback_json_config_file(
     created_by_anvil: bool,
     client: InstallTarget,
     installed_entry: Option<&Value>,
+    previous_entry: Option<&Value>,
     private_mode: bool,
 ) -> Result<Value, CliError> {
     let top_key = client.mcp_top_key();
     let Some(live_text) = read_optional_regular_utf8(path)? else {
-        if let Some(bp) = bak_path {
-            let _ = remove_regular_file_if_present(bp);
-        }
         return Ok(json!({"path": path.display().to_string(), "action": "absent"}));
     };
 
@@ -1963,9 +1997,6 @@ fn rollback_json_config_file(
         && let Some(ref raw_bak) = bak_bytes
     {
         write_atomic_file_under(scope_root, rel_subdirs, filename, raw_bak, private_mode)?;
-        if let Some(bp) = bak_path {
-            let _ = remove_regular_file_if_present(bp);
-        }
         return Ok(json!({"path": path.display().to_string(), "action": "restored"}));
     }
 
@@ -2001,7 +2032,19 @@ fn rollback_json_config_file(
         }));
     }
 
-    if live_entry.as_ref() != installed_entry {
+    if live_entry.as_ref() != installed_entry
+        && !(previous_entry.is_some() && live_entry.as_ref() == previous_entry)
+    {
+        // A previous rollback may have restored the entry and preserved sibling edits
+        // before a later file operation failed.
+        if bak_bytes
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| split_anvil_from_json_doc(text, top_key))
+            .is_some_and(|(_, original, mergeable)| mergeable && original == live_entry)
+        {
+            return Ok(json!({"path":path.display().to_string(), "action":"restored"}));
+        }
         return Ok(
             json!({"path": path.display().to_string(), "action": "skipped",
             "note": "MCP entry edited after installation. Preserved the file and any backup"}),
@@ -2016,7 +2059,6 @@ fn rollback_json_config_file(
 
     // Case 2: Pre-existing backup exists; check whether user made post-install edits.
     let mut note: Option<String> = None;
-    let mut keep_backup = false;
     if let Some(ref raw_bak) = bak_bytes {
         let bak_split = std::str::from_utf8(raw_bak)
             .ok()
@@ -2025,20 +2067,14 @@ fn rollback_json_config_file(
             let unchanged = bak_mergeable && doc_without_anvil == bak_doc;
             if unchanged {
                 write_atomic_file_under(scope_root, rel_subdirs, filename, raw_bak, private_mode)?;
-                if let Some(bp) = bak_path {
-                    let _ = remove_regular_file_if_present(bp);
-                }
                 return Ok(json!({"path": path.display().to_string(), "action": "restored"}));
             }
-            if !bak_mergeable || !live_mergeable {
-                keep_backup = true;
-                if let Some(bp) = bak_path {
-                    note = Some(format!(
-                        "pre-install backup could not be merged cleanly and was kept at {}",
-                        bp.display()
-                    ));
-                }
-            } else if let Some(user_prev_entry) = bak_entry {
+            if !bak_mergeable {
+                return Err(CliError::InvalidInput(
+                    "cannot merge recorded MCP backup".to_owned(),
+                ));
+            }
+            if let Some(user_prev_entry) = bak_entry {
                 let servers = doc_without_anvil
                     .entry(top_key.to_owned())
                     .or_insert_with(|| Value::Object(Map::new()));
@@ -2050,13 +2086,9 @@ fn rollback_json_config_file(
                 ));
             }
         } else {
-            keep_backup = true;
-            if let Some(bp) = bak_path {
-                note = Some(format!(
-                    "pre-install backup was not plain JSON and was kept at {}",
-                    bp.display()
-                ));
-            }
+            return Err(CliError::InvalidInput(
+                "invalid recorded MCP backup".to_owned(),
+            ));
         }
     }
 
@@ -2069,9 +2101,6 @@ fn rollback_json_config_file(
         rewritten.as_bytes(),
         private_mode,
     )?;
-    if !keep_backup && let Some(bp) = bak_path {
-        let _ = remove_regular_file_if_present(bp);
-    }
 
     let mut out = Map::new();
     out.insert("path".to_owned(), Value::String(path.display().to_string()));
@@ -2509,13 +2538,18 @@ fn read_optional_regular_bytes(path: &Path) -> Result<Option<Vec<u8>>, CliError>
     let mut buf = Vec::new();
     file.take(MAX_INSTALL_FILE_BYTES + 1)
         .read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_INSTALL_FILE_BYTES {
+    check_install_size(path, buf.len())?;
+    Ok(Some(buf))
+}
+
+fn check_install_size(path: &Path, size: usize) -> Result<(), CliError> {
+    if size as u64 > MAX_INSTALL_FILE_BYTES {
         return Err(CliError::InvalidInput(format!(
             "file {} exceeds maximum supported size ({MAX_INSTALL_FILE_BYTES} bytes)",
             path.display()
         )));
     }
-    Ok(Some(buf))
+    Ok(())
 }
 
 fn read_optional_regular_utf8(path: &Path) -> Result<Option<String>, CliError> {
@@ -2563,6 +2597,7 @@ fn write_atomic_file_under(
     bytes: &[u8],
     private_mode: bool,
 ) -> Result<PathBuf, CliError> {
+    check_install_size(&scope_root.join(filename), bytes.len())?;
     let root_meta = fs::symlink_metadata(scope_root)?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return Err(CliError::InvalidInput(format!(
