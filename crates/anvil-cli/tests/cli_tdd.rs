@@ -7519,12 +7519,42 @@ fn gap_surface_9_removed_settings_fail_closed_with_key_and_line() {
         "{findings}"
     );
     for args in [
+        &["--json", "mcp"][..],
+        &["--cwd", repo.to_str().unwrap(), "mcp"],
+        &["--state-dir", state.to_str().unwrap(), "mcp"],
+    ] {
+        let (ok, _, stdout, stderr) =
+            run_cli_with_env(Some(repo), &[("HOME", repo.to_str().unwrap())], args);
+        assert!(!ok && stdout.is_empty(), "{args:?} {stdout} {stderr}");
+        assert!(
+            stderr.contains("review_tier_max_min") && stderr.contains("line 3"),
+            "{args:?} {stderr}"
+        );
+    }
+    for args in [
         &["status"][..],
         &["list"],
         &["claim"],
         &["hook", "smoke"],
         &["install", "claude-code", "--write"],
         &["prd", "template"],
+        &["web", "list"],
+        &["proof", "inspect", "example.json"],
+        &[
+            "proof",
+            "verify",
+            "example.json",
+            "--trust-list",
+            "trust.txt",
+        ],
+        &[
+            "snapshot",
+            "restore",
+            "backup",
+            "--target-state-dir",
+            "restored",
+        ],
+        &["keygen", "--keys-dir", "keys"],
         &["hook", "heartbeat"],
         &["hook", "session-start"],
         &["hook", "stop-gate"],

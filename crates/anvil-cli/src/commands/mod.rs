@@ -334,22 +334,38 @@ fn list_output(text: String, data: Value, global: &GlobalOpts) -> CommandOutput 
 pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput, CliError> {
     let now = Timestamp::now();
 
-    // Offline tools need no initialized state or HOME. If an existing configuration
-    // is actually read and rejected, report it before writing any output files.
-    if matches!(
-        &command,
+    // Commands with no required workspace must still reject a retired setting
+    // when one is present. Keep recovery usable without an initialized home.
+    // Hooks, doctor and enrollment resolve their own targets. MCP reserves stdout
+    // for protocol frames, including when --json was supplied.
+    let optional_workspace = match &command {
         Commands::Install(_)
-            | Commands::Prd(PrdArgs {
-                action: PrdAction::Template { .. },
-                ..
-            })
-            | Commands::Keygen(KeygenArgs {
-                keys_dir: Some(_),
-                ..
-            })
-    ) && let Err(CliError::Action(error)) = resolve_workspace(global, None)
+        | Commands::Mcp(_)
+        | Commands::Prd(PrdArgs {
+            action: PrdAction::Template { .. },
+            ..
+        })
+        | Commands::Keygen(KeygenArgs {
+            keys_dir: Some(_), ..
+        })
+        | Commands::Snapshot(SnapshotArgs {
+            action: SnapshotCommand::Restore { .. },
+        })
+        | Commands::Proof(ProofArgs {
+            action: ProofCommand::Inspect { .. } | ProofCommand::Verify { .. },
+        }) => true,
+        Commands::Serve(args) => {
+            matches!(args.action, Some(ref action) if !matches!(action, crate::serve::ServeCommand::Enroll {..}))
+        }
+        _ => false,
+    };
+    if optional_workspace
+        && let Err(CliError::Action(error)) = resolve_workspace(global, None)
         && error.kind == anvil_actions::RefusalKind::ConfigError
     {
+        if matches!(command, Commands::Mcp(_)) {
+            return Ok(crate::mcp::mcp_stderr_error(&error.to_string()));
+        }
         return Err(error.into());
     }
     match command {

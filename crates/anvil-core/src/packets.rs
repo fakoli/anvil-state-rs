@@ -1014,6 +1014,9 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
     lines.push("## Update protocol".to_owned());
     lines.push(String::new());
 
+    if input.active_claim.is_some() {
+        lines.push("- Submit from the claimed checkout and session. If session detection is unavailable, repeat the original `--session-id` override.".to_owned());
+    }
     let lease = input
         .active_claim
         .as_ref()
