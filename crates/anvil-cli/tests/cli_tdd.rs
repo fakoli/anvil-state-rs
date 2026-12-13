@@ -821,7 +821,40 @@ fn cli_prd_qualification_and_bare_id_disambiguation_never_cross_targets_default(
     assert!(!ok_amb, "bare T001 must be ambiguous: {amb_json}");
     assert_eq!(amb_json["error"]["code"], "ambiguous_task_id");
     let candidates = amb_json["error"]["candidates"].as_array().unwrap();
-    assert_eq!(candidates.len(), 2);
+    assert_eq!(
+        candidates,
+        &[
+            "default:T001 (prd=PRD-default)",
+            "feature-x:T001 (prd=PRD-feature-x)",
+        ]
+    );
+    for command in [["proof", "export"], ["conflicts", "--task"]] {
+        let (ok, result, _, _) = run_cli_with_env(
+            None,
+            &[("HOME", home)],
+            &["--cwd", repo_s, "--json", command[0], command[1], "T001"],
+        );
+        assert!(!ok);
+        assert_eq!(
+            result["error"]["candidates"],
+            serde_json::json!(["default:T001", "feature-x:T001"])
+        );
+        for candidate in result["error"]["candidates"].as_array().unwrap() {
+            let (ok, resolved, _, _) = run_cli_with_env(
+                None,
+                &[("HOME", home)],
+                &[
+                    "--cwd",
+                    repo_s,
+                    "--json",
+                    "show",
+                    candidate.as_str().unwrap(),
+                ],
+            );
+            assert!(ok);
+            assert_eq!(&resolved["data"]["task_id"], candidate);
+        }
+    }
 
     // 2. Bare `show T002` WITHOUT `--prd` resolves uniquely to `feature-x:T002`!
     let (ok_uniq, uniq_json, _, _) = run_cli_with_env(
@@ -1172,6 +1205,15 @@ fn progress_only_revives_an_expired_lease_for_the_same_holder_generation_and_ses
         .unwrap();
     let expired = store.get_claim(&claim_id).unwrap();
     assert!(expired.lease_expires_at < Timestamp::now());
+    let lookup = |args: &[&str]| lease_command(repo, "lead", args, true)["data"].clone();
+    assert_eq!(
+        lookup(&["list"])["tasks"][0].get("holder"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        lookup(&["prd", "list"])["prds"][0]["holders"],
+        serde_json::json!([])
+    );
     let progress = |actor: &str, generation: &str, session: &str, success| {
         lease_command(
             repo,
@@ -2012,6 +2054,8 @@ fn cli_rich_prd_show_withholds_markdown_when_resolved_destinations_need_redactio
             data["rich_context"].is_null(),
             "resolved link must suppress the context"
         );
+        assert_eq!(data.get("readiness"), Some(&Value::Null));
+        assert_eq!(data.get("open_decisions"), Some(&Value::Null));
         assert!(human.contains("Rich context unavailable"));
         for output in [json, human] {
             assert!(!output.contains("synthetic_test_value"));
@@ -7240,6 +7284,20 @@ fn assert_lock_free_conflicts(reserved: &str) {
         assert!(ok, "ready {tid}: {j}");
     }
 
+    let (ok, shown, _, err) = run_cli_with_env(
+        None,
+        &[("HOME", home)],
+        &["--cwd", repo_s, "--prd", "v2", "--json", "show", "T001"],
+    );
+    assert!(ok, "{shown} / {err}");
+    let overlaps = shown["data"]["overlaps"].as_array().unwrap();
+    assert_eq!(overlaps.len(), 1);
+    assert_eq!(overlaps[0]["task_id"], "T001");
+    assert_eq!(
+        overlaps[0]["conflict_groups"],
+        serde_json::json!(["cg-auth"])
+    );
+
     // 2. Phase A (no active claims yet): planned cross-PRD overlaps MUST be reported!
     let (ok_pre, pre_json, _, err_pre) = run_cli_with_env(
         None,
@@ -9746,4 +9804,220 @@ fn unplanned_work_and_a_prd_named_small_keep_their_own_approval_rules() {
     let denied = lease_command(repo, "lead", &["claim", "T001", "--prd", "small"], false);
     assert_eq!(denied["error"]["code"], "prd_not_approved", "{denied}");
     assert_eq!(run(&["claim", "small:T001"])["unplanned"], true);
+}
+
+fn lookup_text(repo: &Path, args: &[&str]) -> String {
+    let (ok, _, stdout, stderr) =
+        run_cli_with_env(Some(repo), &[("HOME", repo.to_str().unwrap())], args);
+    assert!(ok, "{args:?}: {stdout} {stderr}");
+    stdout
+}
+
+#[test]
+fn lookup_plain_list_has_no_implicit_page_limit() {
+    let temp = prepare_project(&generate_scale_prd_markdown(51));
+    let repo = temp.path();
+    let rows = lookup_text(repo, &["list"]);
+    assert_eq!(rows.lines().count(), 51);
+    assert!(rows.lines().last().unwrap().starts_with("T0051 "));
+    assert_eq!(
+        lookup_text(repo, &["list", "--limit", "3"]).lines().count(),
+        3
+    );
+    let compact = lease_command(repo, "lead", &["list"], true);
+    assert_eq!(compact["data"]["returned_count"], 50);
+    assert_eq!(compact["data"]["truncated"], true);
+}
+
+#[test]
+fn lookup_empty_lists_write_zero_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    lease_command(repo, "lead", &["init"], true);
+    for (args, key) in [
+        (&["list"][..], "tasks"),
+        (&["task", "list"][..], "tasks"),
+        (&["prd", "list"][..], "prds"),
+    ] {
+        let result = lease_command(repo, "lead", args, true);
+        assert_eq!(result["data"][key], serde_json::json!([]));
+    }
+    assert_eq!(
+        [
+            lookup_text(repo, &["list"]),
+            lookup_text(repo, &["task", "list"]),
+            lookup_text(repo, &["prd", "list"])
+        ],
+        ["", "", ""]
+    );
+}
+
+#[test]
+fn lookup_task_rows_identify_live_holders_and_unplanned_work() {
+    let temp = claimed_project();
+    let repo = temp.path();
+    let data = |args: &[&str]| lease_command(repo, "lead", args, true)["data"].clone();
+    assert_eq!(
+        lookup_text(repo, &["list"]),
+        "T001 [claimed] holder=worker-a Build core module\nT002 [ready] holder=- Wire CLI consumer\n"
+    );
+    for (full, list) in [(false, data(&["list"])), (true, data(&["--full", "list"]))] {
+        assert_eq!(list["compact"], !full);
+        assert_eq!(list["returned_count"], 2);
+        let rows = &list["tasks"];
+        assert_eq!(rows[0]["active_claim_id"], "CLM-A");
+        assert_eq!(rows[0]["holder"], "worker-a");
+        assert_eq!(rows[1].get("holder"), Some(&Value::Null));
+        if full {
+            assert_eq!(rows[1]["depends_on"], serde_json::json!(["T001"]));
+        } else {
+            assert_eq!(rows[1]["depends_on_count"], 1);
+        }
+    }
+    lease_command(repo, "worker-a", &["release", "CLM-A"], true);
+    assert_eq!(
+        data(&["list"])["tasks"][0].get("holder"),
+        Some(&Value::Null)
+    );
+    let added = data(&["add", "Fix typo", "--check", "cargo test"]);
+    let id = added["task_id"].as_str().unwrap();
+    assert!(
+        lookup_text(repo, &["list"])
+            .lines()
+            .any(|row| row == format!("{id} [ready] holder=- [unplanned] Fix typo"))
+    );
+}
+
+#[test]
+fn lookup_prd_rows_group_live_holders_by_prd() {
+    let temp = prepare_project(&sample_prd_markdown("Core").replace("**Dependencies:** T001", ""));
+    let repo = temp.path();
+    let data = |args: &[&str]| lease_command(repo, "lead", args, true)["data"].clone();
+    lease_command(
+        repo,
+        "worker-b",
+        &["claim", "T001", "--claim-id", "CLM-B"],
+        true,
+    );
+    lease_command(repo, "worker-a", &["claim", "T002"], true);
+    fs::write(repo.join("extra.md"), sample_prd_markdown("Review design")).unwrap();
+    data(&["--prd", "extra", "prd", "parse", "--file", "extra.md"]);
+    assert_eq!(
+        lookup_text(repo, &["prd", "list"]),
+        "PRD-default [approved] holder=worker-a,worker-b Core\nPRD-extra [draft] holder=- Review design\n"
+    );
+    for (full, list) in [
+        (false, data(&["prd", "list"])),
+        (true, data(&["--full", "prd", "list"])),
+    ] {
+        assert_eq!(list["compact"], !full);
+        let rows = &list["prds"];
+        assert_eq!(
+            rows[0]["holders"],
+            serde_json::json!(["worker-a", "worker-b"])
+        );
+        assert_eq!(rows[1]["holders"], serde_json::json!([]));
+        assert_eq!(rows[0]["approved_revision"], 1);
+        assert!(rows[0]["managed_prd_path"].is_string());
+        assert_eq!(rows[0]["content_sha256"].is_string(), full);
+    }
+    lease_command(repo, "worker-b", &["release", "CLM-B"], true);
+    assert_eq!(
+        data(&["prd", "list"])["prds"][0]["holders"],
+        serde_json::json!(["worker-a"])
+    );
+}
+
+#[test]
+fn lookup_show_reports_dependency_and_folder_overlap_in_both_directions() {
+    let temp = prepare_project(&sample_prd_markdown("Core").replace("src/core.rs", "src"));
+    let repo = temp.path();
+    let data = |args: &[&str]| lease_command(repo, "lead", args, true)["data"].clone();
+    lease_command(
+        repo,
+        "worker-a",
+        &["claim", "T001", "--claim-id", "CLM-A"],
+        true,
+    );
+    data(&["add", "Separate", "--check", "cargo test", "--file", "src2"]);
+    let human = lookup_text(repo, &["show", "T002"]);
+    for expected in [
+        "Dependencies: T001",
+        "Overlaps:",
+        "T001 (held by worker-a)",
+        "src/cli.rs and src",
+    ] {
+        assert!(human.contains(expected), "{expected}: {human}");
+    }
+    for shown in [data(&["show", "T002"]), data(&["--full", "show", "T002"])] {
+        assert_eq!(shown["depends_on"], serde_json::json!(["T001"]));
+        assert_eq!(shown.get("holder"), Some(&Value::Null));
+        let overlaps = shown["overlaps"].as_array().unwrap();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0]["task_id"], "T001");
+        assert_eq!(overlaps[0]["holder"], "worker-a");
+        assert_eq!(
+            overlaps[0]["file_paths"],
+            serde_json::json!([{"path": "src/cli.rs", "other_path": "src"}])
+        );
+    }
+    let owner = data(&["--full", "--prd", "default", "show", "T001"]);
+    assert_eq!(owner["holder"], "worker-a");
+    assert_eq!(owner["active_claim"]["claim_id"], "CLM-A");
+    assert_eq!(owner["evidence_attempts"], serde_json::json!([]));
+    assert_eq!(owner["overlaps"].as_array().unwrap().len(), 1);
+    assert_eq!(owner["overlaps"][0]["task_id"], "T002");
+    lease_command(repo, "worker-a", &["release", "CLM-A"], true);
+    assert_eq!(
+        data(&["show", "T002"])["overlaps"][0].get("holder"),
+        Some(&Value::Null)
+    );
+}
+
+#[test]
+fn lookup_prd_show_reports_managed_readiness_and_open_decisions() {
+    let temp = rich_prd_checkout();
+    let source = format!(
+        "{}\n## Open Questions\n\n- Should we support two layouts?\n",
+        sample_prd_markdown("Draft")
+    );
+    fs::write(temp.path().join("repo/draft.md"), source).unwrap();
+    let run = |args: &[&str]| run_rich_prd(&temp, args);
+    let (parsed, _) = run(&["--json", "prd", "parse", "--file", "draft.md"]);
+    let managed = parsed["managed_prd_path"].as_str().unwrap();
+    let (shown, _) = run(&["--json", "prd", "show"]);
+    assert_eq!(shown["managed_prd_path"], managed);
+    assert_eq!(shown["readiness"]["profile"], "standard");
+    assert_eq!(shown["readiness"]["advisory_only"], true);
+    assert_eq!(shown["open_decisions"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["open_decisions"][0]["id"], "OQ001");
+    let (rich, _) = run(&["--json", "prd", "show", "--profile", "rich"]);
+    assert_eq!(rich["readiness"]["profile"], "rich");
+    let (_, human) = run(&["prd", "show"]);
+    for expected in [
+        managed,
+        "PRD readiness assessment",
+        "BR-001",
+        "1 open decision(s)",
+        "OQ001",
+        "Should we support two layouts?",
+    ] {
+        assert!(human.contains(expected), "{expected}: {human}");
+    }
+    fs::write(
+        managed,
+        format!(
+            "{}\n## Open Questions\n\n- Unverified question?\n",
+            sample_prd_markdown("Stale")
+        ),
+    )
+    .unwrap();
+    let (stale, json) = run(&["--json", "prd", "show"]);
+    for key in ["readiness", "open_decisions"] {
+        assert_eq!(stale.get(key), Some(&Value::Null));
+    }
+    for output in [json, run(&["prd", "show"]).1] {
+        assert!(!output.contains("Unverified question?"));
+        assert!(!output.contains("Should we support two layouts?"));
+    }
 }

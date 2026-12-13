@@ -1,4 +1,4 @@
-//! PRD approval and deterministic planning shared by write-capable clients.
+//! PRD lookup, approval and deterministic planning shared by clients.
 
 use std::collections::BTreeSet;
 
@@ -9,6 +9,44 @@ use anvil_core::{
 use anvil_store::{CreateTaskInput, PrdView, Store, StoreError};
 
 use crate::{Refusal, RefusalKind};
+
+/// Every source-derived field must refer to the same verified revision.
+#[derive(Debug)]
+pub struct PrdDisplay {
+    pub context: anvil_core::PrdRichContext,
+    pub readiness: anvil_core::ReadinessReport,
+    pub decisions: anvil_core::PrdDecisionsReport,
+}
+
+/// Read the managed file once through the client's bounded reader. Missing,
+/// stale or sensitive sources withhold all derived fields together.
+pub fn inspect_for_display(
+    lineage: &anvil_store::PrdLineageView,
+    managed: &std::path::Path,
+    profile: anvil_core::ReadinessProfile,
+    read: impl FnOnce(&std::path::Path) -> Option<String>,
+) -> Option<PrdDisplay> {
+    if !managed.parent()?.symlink_metadata().ok()?.is_dir()
+        || !managed.symlink_metadata().ok()?.is_file()
+    {
+        return None;
+    }
+    let markdown = read(managed)?;
+    let parsed = parse_prd(&markdown).ok()?;
+    if !lineage.matches_managed_source(Some(&parsed)) {
+        return None;
+    }
+    parsed.rich_context.for_display()?;
+    Some(PrdDisplay {
+        readiness: anvil_core::assess_behavioral_readiness_with_profile(&parsed, profile),
+        decisions: anvil_core::extract_prd_decisions_from_parsed(
+            lineage.prd_id.as_str(),
+            &markdown,
+            &parsed,
+        ),
+        context: parsed.rich_context,
+    })
+}
 
 /// A confirmation must come from the caller. The store validates its actor and
 /// the inspected revision together before it writes the approval event.

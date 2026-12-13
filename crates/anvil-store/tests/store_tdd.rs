@@ -31,6 +31,37 @@ fn actor(s: &str) -> ActorId {
 }
 
 #[test]
+fn lookup_reads_share_one_projection_across_concurrent_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Timestamp::now();
+    let store = Store::init(
+        dir.path(),
+        ProjectId::new("lookup").unwrap(),
+        "Lookup",
+        actor("owner"),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    let mut reader = ReadOnlyStore::open_consistent_read(dir.path()).unwrap();
+    assert!(reader.list_tasks().unwrap().is_empty());
+    store
+        .add_small_task("First", "cargo test", &[], actor("worker"), now)
+        .unwrap();
+    assert!(reader.list_tasks().unwrap().is_empty());
+    assert!(
+        reader
+            .canonical_snapshot()
+            .unwrap()
+            .document
+            .tasks
+            .is_empty()
+    );
+    let fresh = ReadOnlyStore::open(dir.path()).unwrap();
+    assert_eq!(fresh.list_tasks().unwrap().len(), 1);
+}
+
+#[test]
 fn sqlite_uses_wal_foreign_keys_v2_schema_and_sidecar_lock() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::init(

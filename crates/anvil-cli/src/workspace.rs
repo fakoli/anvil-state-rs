@@ -627,7 +627,11 @@ pub fn resolve_target_prd(store: &Store, explicit_prd: Option<&str>) -> Result<P
     if let Some(raw) = explicit_prd.map(str::trim).filter(|s| !s.is_empty()) {
         return normalize_prd_input(raw);
     }
-    let prds = store.list_prds()?;
+    resolve_target_prd_from_views(store.list_prds()?)
+}
+
+/// Select the implicit PRD using the same rules for readers and writers.
+pub fn resolve_target_prd_from_views(prds: Vec<anvil_store::PrdView>) -> Result<PrdId, CliError> {
     if prds.len() == 1 {
         return Ok(prds[0].prd_id.clone());
     }
@@ -660,20 +664,28 @@ pub fn resolve_task_id(
     }
 
     // Scan all tasks to support unique bare resolution and helpful multi-PRD disambiguation.
-    let all_tasks = store.list_tasks()?;
+    resolve_bare_task(&store.list_tasks()?, &parsed, task_with_prd)
+}
+
+pub fn task_with_prd(task: &TaskView) -> String {
+    format!("{} (prd={})", task.task_id, task.prd_id)
+}
+
+fn resolve_bare_task(
+    all_tasks: &[TaskView],
+    parsed: &TaskId,
+    candidate: fn(&TaskView) -> String,
+) -> Result<TaskId, CliError> {
     let matches: Vec<_> = all_tasks
-        .into_iter()
-        .filter(|t| t.task_id == parsed || t.task_id.bare_part() == parsed.as_str())
+        .iter()
+        .filter(|t| t.task_id == *parsed || t.task_id.bare_part() == parsed.as_str())
         .collect();
 
     match matches.as_slice() {
         [] => Err(CliError::NotFound(format!("task '{parsed}' not found"))),
         [only] => Ok(only.task_id.clone()),
         many => {
-            let candidates = many
-                .iter()
-                .map(|t| format!("{} (prd={})", t.task_id, t.prd_id))
-                .collect();
+            let candidates = many.iter().map(|t| candidate(t)).collect();
             Err(CliError::AmbiguousTaskId {
                 bare_id: parsed.to_string(),
                 candidates,
@@ -688,6 +700,7 @@ pub fn resolve_task_id_from_views(
     tasks: &[TaskView],
     raw_task_id: &str,
     explicit_prd: Option<&str>,
+    candidate: fn(&TaskView) -> String,
 ) -> Result<TaskId, CliError> {
     let parsed = TaskId::new(raw_task_id.trim())?;
     if let Some(id) = resolve_scoped_task(&parsed, explicit_prd, |id| {
@@ -699,21 +712,7 @@ pub fn resolve_task_id_from_views(
         return Ok(id);
     }
 
-    let matches: Vec<&TaskView> = tasks
-        .iter()
-        .filter(|t| t.task_id == parsed || t.task_id.bare_part() == parsed.as_str())
-        .collect();
-    match matches.len() {
-        0 => Err(CliError::NotFound(format!("task '{parsed}' not found"))),
-        1 => Ok(matches[0].task_id.clone()),
-        _ => {
-            let candidates = matches.into_iter().map(|t| t.task_id.to_string()).collect();
-            Err(CliError::AmbiguousTaskId {
-                bare_id: parsed.to_string(),
-                candidates,
-            })
-        }
-    }
+    resolve_bare_task(tasks, &parsed, candidate)
 }
 
 /// Map a [`TaskId`] to a filesystem/git-safe component (`:` -> `-`) to avoid NTFS ADS issues.

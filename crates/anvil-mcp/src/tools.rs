@@ -18,7 +18,7 @@ use anvil_core::{
     RequiredProofSpec, ReviewTierThresholds, ReviewerReceipt, ScoringInput, TaskId, TaskPriority,
     TaskStatus, TaskType, Timestamp, TrustList, WorkPacketInput, WorktreeKind,
     canonical_json_bytes_with_limits, derive_review_tier, parse_prd, redact_json_value,
-    redact_text, render_work_packet, score_task, sha256_hex,
+    redact_text, render_work_packet, score_task,
 };
 use anvil_store::is_initialized_state_dir;
 use anvil_store::{
@@ -2215,7 +2215,7 @@ pub(crate) fn handle_show_prd(
             ..Default::default()
         },
     )?;
-    let store = ReadOnlyStore::open(&ws.state_dir)?;
+    let store = ReadOnlyStore::open_consistent_read(&ws.state_dir)?;
     let prd_id = resolve_target_prd(
         &store,
         effective_prd(params.prd.as_deref(), server.env_lookup()).as_deref(),
@@ -2223,17 +2223,12 @@ pub(crate) fn handle_show_prd(
     let mut lineage = store.get_prd_lineage(&prd_id)?;
     let managed = ws.managed_prd_path(&prd_id);
     let approval_current = lineage.is_approval_current();
-    let context = if fs::symlink_metadata(&ws.managed_prds_dir).is_ok_and(|m| m.is_dir())
-        && fs::symlink_metadata(&managed).is_ok_and(|m| m.is_file())
-    {
-        read_bounded_utf8_with_limit(&managed, MAX_PRD_BYTES)
-            .ok()
-            .and_then(|source| lineage.current_rich_context(&sha256_hex(source.as_bytes())))
-            .and_then(anvil_core::PrdRichContext::for_display)
-            .cloned()
-    } else {
-        None
-    };
+    let display = anvil_actions::plan::inspect_for_display(
+        &lineage,
+        &managed,
+        anvil_core::ReadinessProfile::Standard,
+        |path| read_bounded_utf8_with_limit(path, MAX_PRD_BYTES).ok(),
+    );
     for row in &mut lineage.revisions {
         row.rich_context = Default::default();
     }
@@ -2243,7 +2238,9 @@ pub(crate) fn handle_show_prd(
         "status": lineage.status,
         "revision": lineage.current.revision,
         "source_sha256": lineage.current.source_sha256,
-        "rich_context": context,
+        "rich_context": display.as_ref().map(|view| &view.context),
+        "readiness": display.as_ref().map(|view| &view.readiness),
+        "open_decisions": display.as_ref().map(|view| &view.decisions.decisions),
         "managed_prd_path": managed.display().to_string(),
         "is_approval_current": approval_current,
         "lineage": lineage,

@@ -5,7 +5,7 @@ pub mod git;
 pub mod prd;
 pub mod tasks;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -345,6 +345,40 @@ fn resolve_offline_path(global: &GlobalOpts, path: &Path) -> PathBuf {
     }
 }
 
+fn open_lookup(ws: &ResolvedWorkspace) -> Result<ReadOnlyStore, CliError> {
+    Ok(ReadOnlyStore::open_consistent_read(&ws.state_dir)?)
+}
+
+fn lookup_holders(store: &ReadOnlyStore) -> Result<BTreeMap<TaskId, String>, CliError> {
+    Ok(store
+        .list_blocking_claims(Timestamp::now())?
+        .into_iter()
+        .map(|claim| (claim.task_id, claim.holder.to_string()))
+        .collect())
+}
+
+fn lookup_row(id: &str, status: &str, holders: &[String], title: &str, unplanned: bool) -> String {
+    let holder = if holders.is_empty() {
+        "-".to_owned()
+    } else {
+        holders.join(",")
+    };
+    let marker = if unplanned { " [unplanned]" } else { "" };
+    let title = title.replace(
+        |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+        " ",
+    );
+    format!("{id} [{status}] holder={holder}{marker} {title}")
+}
+
+fn list_output(text: String, data: Value, global: &GlobalOpts) -> CommandOutput {
+    if text.is_empty() && !global.json {
+        CommandOutput::silent(0)
+    } else {
+        CommandOutput::ok(text, data)
+    }
+}
+
 pub fn dispatch(
     command: Commands,
     global: &GlobalOpts,
@@ -381,7 +415,12 @@ pub fn dispatch(
                 }
                 PrdAction::Managed(action) => {
                     let ws = resolve_workspace(global, None)?;
-                    handle_prd(action, global, &ws, now)?
+                    let list = matches!(action, prd::PrdCommand::List);
+                    let (text, data) = handle_prd(action, global, &ws, now)?;
+                    if list {
+                        return Ok(list_output(text, data, global));
+                    }
+                    (text, data)
                 }
             };
             Ok(CommandOutput::ok(text, data))
@@ -449,6 +488,13 @@ pub fn dispatch(
         }
         other => {
             let ws = resolve_workspace(global, None)?;
+            let list = matches!(
+                &other,
+                Commands::List(_)
+                    | Commands::Task(TaskArgs {
+                        action: tasks::TaskCommand::List(_)
+                    })
+            );
             let (text, data) = match other {
                 Commands::Status => handle_status(global, &ws)?,
                 Commands::Plan(args) => handle_plan(args, global, &ws, now)?,
@@ -494,6 +540,9 @@ pub fn dispatch(
                     ));
                 }
             };
+            if list {
+                return Ok(list_output(text, data, global));
+            }
             Ok(CommandOutput::ok(text, data))
         }
     }
@@ -922,6 +971,7 @@ fn handle_proof_export(
             &snap.document.tasks,
             raw,
             global.prd.as_deref(),
+            |task| task.task_id.to_string(),
         )?),
         None => None,
     };

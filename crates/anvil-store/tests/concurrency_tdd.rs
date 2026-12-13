@@ -1859,6 +1859,15 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
 
     // Long after lease & max_age expire (+500s), Accepted task's claim MUST NOT be auto-reaped!
     let way_later = acc_t.checked_add_secs(500).unwrap();
+    let reader = anvil_store::ReadOnlyStore::open_consistent_read(state_dir.path()).unwrap();
+    assert!(
+        reader
+            .list_blocking_claims(way_later)
+            .unwrap()
+            .iter()
+            .any(|claim| claim.claim_id == clm_acc)
+    );
+    drop(reader);
     let blocked_err = store
         .claim_task(ClaimTaskInput {
             task_id: t_acc_blocked.clone(),
