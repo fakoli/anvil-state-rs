@@ -7,9 +7,7 @@ members = [
     "crates/anvil-git",
     "crates/anvil-mcp",
     "crates/anvil-server",
-    "crates/anvil-sync",
     "crates/anvil-cli",
-    "crates/anvil-llm",
 ]
 exclude = [
     "apps/desktop",
@@ -29,7 +27,6 @@ anvil-mcp = { path = "crates/anvil-mcp" }
 anvil-protocol = { path = "crates/anvil-protocol" }
 anvil-server = { path = "crates/anvil-server" }
 anvil-store = { path = "crates/anvil-store" }
-anvil-sync = { path = "crates/anvil-sync" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 ed25519-dalek = { version = "3.0", features = ["pem", "pkcs8", "zeroize"] }
