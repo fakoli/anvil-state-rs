@@ -1015,7 +1015,7 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
     lines.push(String::new());
 
     if input.active_claim.is_some() {
-        lines.push("- Submit from the claimed checkout and session. If session detection is unavailable, repeat the original `--session-id` override.".to_owned());
+        lines.push("- Submit from the claimed checkout and session. If you claimed with `--session-id`, repeat the same `--session-id` value on submit, even when a session is detected.".to_owned());
     }
     let lease = input
         .active_claim

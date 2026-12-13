@@ -422,6 +422,17 @@ pub fn handle_show(
             &dependencies
         }
     );
+    text.push_str("\nChecks:");
+    if task.verification_contract.required_commands.is_empty() {
+        text.push_str(" none");
+    }
+    for command in &task.verification_contract.required_commands {
+        let _ = write!(
+            text,
+            "\n  - {}",
+            redact_text(command).replace(char::is_control, " ")
+        );
+    }
     let overlaps = task_overlaps(task, &tasks, &holders, &mut text);
 
     let mut payload = if global.full {

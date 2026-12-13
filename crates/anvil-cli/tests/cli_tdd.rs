@@ -7578,6 +7578,9 @@ fn gap_plan_4_packet_and_task_keep_checks_and_dependencies_without_scores() {
     let output = run(&["packet", "T002"]);
     let packet = &output["packet"];
     let task = run(&["--full", "show", "T002"]);
+    let text = lookup_text(project.path(), &["show", "T002"]);
+    assert!(text.contains("Dependencies: T001"));
+    assert!(text.contains("Checks:\n  - printf 'cli-ok'"), "{text}");
     assert_eq!(packet["dependencies_open"][0]["id"], "T001");
     assert_eq!(packet["required_proofs"][0]["command"], "printf 'cli-ok'");
     assert_eq!(task["depends_on"], serde_json::json!(["T001"]));
@@ -7663,7 +7666,11 @@ fn next_reference_reclaims_the_offered_task_across_prds() {
         }
         assert_eq!(reference, "T001");
         args.extend(["--prd", offer["data"]["required_prd"].as_str().unwrap()]);
-        let claim = lease_command(repo, "worker", &args, true);
+        let mut claim_args = args.clone();
+        if plan_after_offer {
+            claim_args.extend(["--session-id", "original"]);
+        }
+        let claim = lease_command(repo, "worker", &claim_args, true);
         assert_eq!(claim["data"]["claim"]["task_id"], "T001");
         args[0] = "packet";
         let packet = lease_command(repo, "worker", &args, true);
@@ -7679,7 +7686,11 @@ fn next_reference_reclaims_the_offered_task_across_prds() {
         command.extend(["--cmd", "printf 'core-ok'"]);
         let mut env = vec![("HOME", repo.to_str().unwrap())];
         if plan_after_offer {
-            env.push(("ANVIL_PRD", "other"));
+            env.extend([("ANVIL_PRD", "other"), ("ANVIL_SESSION_ID", "ambient")]);
+            let (ok, _, _, _) = run_cli_with_env(Some(repo), &env, &command);
+            assert!(!ok, "a different session must be refused");
+            assert!(markdown.contains("repeat the same `--session-id`"));
+            command.extend(["--session-id", "original"]);
         }
         let (ok, result, _, err) = run_cli_with_env(Some(repo), &env, &command);
         assert!(ok, "{command:?} {result} {err}");
