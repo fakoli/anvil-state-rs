@@ -1512,6 +1512,23 @@ fn action_error(refusal: anvil_actions::Refusal) -> CliError {
     }
 }
 
+fn managed_evidence_source(
+    ws: &ResolvedWorkspace,
+    task: &anvil_store::TaskView,
+) -> Result<Option<anvil_core::ParsedPrd>, CliError> {
+    let path = ws.managed_prd_path(&task.prd_id);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            read_and_parse_prd_file(&path).map(|(_, parsed)| Some(parsed))
+        }
+        Ok(_) => Err(CliError::InvalidInput(
+            "Managed PRD must be a regular file.".to_owned(),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn handle_submit(
     args: SubmitArgs,
     global: &GlobalOpts,
@@ -1521,7 +1538,7 @@ pub fn handle_submit(
     let store = Store::open(&ws.state_dir)?;
     let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
-    let parsed_prd = try_load_parsed_prd(ws, &task.prd_id);
+    let parsed_prd = managed_evidence_source(ws, &task)?;
     let session_id = args.session_id.or_else(crate::workspace::detect_session_id);
     let submission = anvil_actions::submit::Submission {
         task_id: &task_id,
@@ -1814,7 +1831,11 @@ fn apply_single_task(
     let task_id = resolve_task_id(store, raw_task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
     let claim_id = anvil_actions::apply::resolve_review_claim(&task, explicit_claim)?;
-    let parsed_prd = try_load_parsed_prd(ws, &task.prd_id);
+    let parsed_prd = if decision == anvil_core::AcceptanceDecision::Approved {
+        managed_evidence_source(ws, &task)?
+    } else {
+        None
+    };
     validate_proofs_dir_under(&ws.state_dir)?;
     let request = anvil_actions::apply::Review {
         task_id: task_id.clone(),

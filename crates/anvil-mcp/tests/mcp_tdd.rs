@@ -3564,3 +3564,66 @@ async fn native_rust_home_never_redirects_catalog_enrollment_to_user_home() {
     assert!(rust_home.join("serve-catalog.json").is_file());
     client.shutdown().await;
 }
+
+#[test]
+fn replay_of_pre_origin_plans_does_not_drop_missing_artifact_checks() {
+    use anvil_store::ParsedPrdSyncMetadata;
+    let (_tmp, home, repo, _) = make_repo_and_home();
+    let state = init_fixture(&repo, &home);
+    let id = anvil_core::PrdId::new("PRD-default").unwrap();
+    let sync = |store: &Store, source: &str| {
+        let parsed = anvil_core::parse_prd(source).unwrap();
+        store
+            .sync_prd_bytes(
+                id.clone(),
+                source.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                fixture_actor(),
+                Timestamp::now(),
+            )
+            .unwrap();
+        parsed
+    };
+    let store = Store::open(&state).unwrap();
+    let original = sync(&store, SAMPLE_PRD_SIMPLE);
+    assert!(!original.tasks[0].artifact_assertions.is_empty());
+    prepare_tasks(&state, false);
+
+    // Recreate the pre-origin fixture in a separate empty store. Recompute the
+    // hash chain and require canonical replay without touching the source log.
+    let replay = tempfile::tempdir().unwrap();
+    let mut log = Vec::new();
+    let mut parent = None;
+    for line in fs::read_to_string(store.events_log_path()).unwrap().lines() {
+        let mut old: anvil_core::Event = serde_json::from_str(line).unwrap();
+        if let anvil_core::EventPayload::TaskCreated(data) = &mut old.payload {
+            assert_eq!(data.origin.take(), Some(anvil_core::TaskOrigin::Planned));
+        }
+        let event =
+            anvil_core::Event::new(old.seq, parent, old.timestamp, old.actor, old.payload).unwrap();
+        let bytes = anvil_core::canonical_json_bytes(&event).unwrap();
+        let encoded: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(encoded["payload"]["data"].get("origin").is_none());
+        log.extend(bytes);
+        log.push(b'\n');
+        parent = Some(event.id);
+    }
+    fs::write(replay.path().join("events.jsonl"), log).unwrap();
+    let (restored, _) = Store::replay_from_empty(replay.path()).unwrap();
+    let task = restored.get_task(&TaskId::new("T001").unwrap()).unwrap();
+    restored
+        .inspect_evidence_source(&task, Some(&original))
+        .unwrap();
+    let revised = sync(&restored, &SAMPLE_PRD_SIMPLE.replace("T001:", "T003:"));
+    prepare_tasks(replay.path(), false);
+    let result = restored.inspect_evidence_source(&task, Some(&revised));
+    assert!(
+        matches!(
+            result,
+            Err(anvil_store::StoreError::Transition(
+                anvil_core::TransitionError::OwningPrdLineageMismatch { .. }
+            ))
+        ),
+        "{result:?}"
+    );
+}

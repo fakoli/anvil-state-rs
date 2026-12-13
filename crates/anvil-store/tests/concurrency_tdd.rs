@@ -1924,7 +1924,7 @@ fn concurrency_replay_rejects_smuggled_conflict_group_path_and_zero_generation()
             t0.checked_add_secs(2).unwrap(),
             actor("human:lead"),
             anvil_core::EventPayload::TaskCreated(anvil_core::TaskCreatedData {
-                planned_from: None,
+                origin: None,
                 task_id: TaskId::new("T001").unwrap(),
                 prd_id: PrdId::new("PRD-001").unwrap(),
                 title: "Task".to_owned(),

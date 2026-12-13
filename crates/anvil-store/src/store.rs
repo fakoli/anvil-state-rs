@@ -614,15 +614,15 @@ impl Store {
             .iter()
             .any(|entry| entry.id.as_str() == task.task_id.bare_part())
         {
-            let planned: bool = conn.query_row(
-                "SELECT json_extract(payload_json, '$.data.planned_from') IS NOT NULL
+            let origin: Option<String> = conn.query_row(
+                "SELECT json_extract(payload_json, '$.data.origin')
                  FROM events_index WHERE action = 'task_created'
                  AND json_extract(payload_json, '$.data.task_id') = ?1",
                 [task.task_id.as_str()],
                 |row| row.get(0),
             )?;
-            if planned {
-                return Err(stale("The planned task was removed from the approved PRD.").into());
+            if origin.as_deref() != Some("manual") {
+                return Err(stale("The approved PRD omits a planned or historical task. Restore the task and approve the revised PRD before proceeding.").into());
             }
         }
         Ok(prd)
@@ -720,7 +720,7 @@ impl Store {
             let conflict_files = projection::normalize_unique_paths(&input.conflict_files)?;
             let conflict_groups = claims::normalize_unique_conflict_groups(&input.conflict_groups)?;
             let payload = EventPayload::TaskCreated(TaskCreatedData {
-                planned_from: None,
+                origin: Some(anvil_core::TaskOrigin::Manual),
                 task_id: input.task_id,
                 prd_id: input.prd_id,
                 title: input.title,
@@ -1135,8 +1135,11 @@ impl Store {
                         );
 
                         payloads.push(EventPayload::TaskCreated(TaskCreatedData {
-                            planned_from: inspected_plan
-                                .and_then(|prd| prd.content_event_id.clone()),
+                            origin: Some(if inspected_plan.is_some() {
+                                anvil_core::TaskOrigin::Planned
+                            } else {
+                                anvil_core::TaskOrigin::Manual
+                            }),
                             task_id: input.task_id,
                             prd_id: input.prd_id,
                             title: input.title,
