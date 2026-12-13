@@ -322,7 +322,7 @@ async fn query_tools(client: &str) -> Value {
             tool["annotations"]["openWorldHint"],
             name == "claim" || name == "submit"
         );
-        if name == "submit" || name == "apply" {
+        if name == "submit" || name == "apply" || name == "parse_prd" {
             assert_eq!(tool["annotations"]["destructiveHint"], true);
         }
         send_json_line(

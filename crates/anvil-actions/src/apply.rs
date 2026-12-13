@@ -78,8 +78,10 @@ pub fn apply<Export>(
     let latest_vp = store.get_latest_verified_proof(&task_id, &claim_id)?;
 
     // Enforce the exact same shared evidence gate predicate as `evidence-preflight` on approval!
+    let inspected = (decision == AcceptanceDecision::Approved)
+        .then(|| crate::submit::require_current_source(store, &task, parsed_prd))
+        .transpose()?;
     if decision == AcceptanceDecision::Approved {
-        crate::submit::require_current_source(store, &task, parsed_prd)?;
         let contract =
             build_task_evidence_contract(&task, parsed_prd, status.policy.strict_evidence_gate);
         let cmds: Vec<String> = evidence
@@ -194,7 +196,8 @@ pub fn apply<Export>(
     };
     sign_acceptance_proof(signer, &mut acceptance)?;
 
-    let review_ev = store.apply_review(
+    let review_ev = store.apply_inspected_review(
+        inspected.as_ref(),
         acceptance.clone(),
         reviewer_trust,
         verifier_trust,

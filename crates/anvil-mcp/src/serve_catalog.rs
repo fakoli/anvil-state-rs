@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anvil_core::{ProjectId, Timestamp, contains_secret_literal, sha256_hex};
 use anvil_store::{ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, resolve_rust_home_dir};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use thiserror::Error;
 
 /// Canonical clean-slate catalog filename under `~/.anvil/`.
@@ -913,14 +914,18 @@ pub fn save_serve_catalog(
 /// - `"1" | "true" | "yes" | "on"` (ASCII case-insensitive) -> enabled (`true`).
 /// - `"0" | "false" | "no" | "off"` or any other non-empty value -> disabled (`false`, fail-closed).
 #[must_use]
-pub fn is_auto_enroll_enabled_from_env<F>(env_get: &F) -> bool
+pub fn is_auto_enroll_enabled_from_env<F, S>(env_get: &F) -> bool
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<S>,
+    S: AsRef<OsStr>,
 {
     let Some(raw) = env_get(WEB_AUTO_ENROLL_ENV_VAR) else {
         return true;
     };
-    let trimmed = raw.trim();
+    let Some(value) = raw.as_ref().to_str() else {
+        return false;
+    };
+    let trimmed = value.trim();
     if trimmed.is_empty() {
         return true;
     }
@@ -946,18 +951,16 @@ fn push_unique_temp_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) {
 
 /// Collect system temporary root directories (both raw and canonicalized) for test/temp exclusion.
 #[must_use]
-pub fn collect_system_temp_roots<F>(env_get: &F) -> Vec<PathBuf>
+pub fn collect_system_temp_roots<F, S>(env_get: &F) -> Vec<PathBuf>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<S>,
+    S: AsRef<OsStr>,
 {
     let mut roots = Vec::new();
     push_unique_temp_root(&mut roots, std::env::temp_dir());
     for key in ["TMPDIR", "TEMP", "TMP"] {
         if let Some(val) = env_get(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                push_unique_temp_root(&mut roots, PathBuf::from(trimmed));
-            }
+            push_unique_temp_root(&mut roots, PathBuf::from(val.as_ref()));
         }
     }
     #[cfg(unix)]
@@ -989,13 +992,14 @@ pub fn is_under_temp_roots(path: &Path, temp_roots: &[PathBuf]) -> bool {
     false
 }
 
-fn resolve_safe_rust_home_dir<F>(env_get: &F) -> Result<Option<PathBuf>, ServeCatalogError>
+fn resolve_safe_rust_home_dir<F, S>(env_get: &F) -> Result<Option<PathBuf>, ServeCatalogError>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<S>,
+    S: AsRef<OsStr>,
 {
     let explicit = env_get(ANVIL_RS_HOME_ENV)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+        .map(|value| PathBuf::from(value.as_ref()))
+        .filter(|path| !path.as_os_str().is_empty());
     if let Some(explicit_home) = explicit {
         return resolve_rust_home_dir(Some(explicit_home.as_path()), None)
             .map(Some)
@@ -1012,11 +1016,10 @@ where
         Some(v) => v,
         None => return Ok(None),
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+    let home = PathBuf::from(raw.as_ref());
+    if home.to_string_lossy().chars().any(char::is_control) {
         return Ok(None);
     }
-    let home = PathBuf::from(trimmed);
     if !home.is_absolute() || home.components().any(|c| matches!(c, Component::ParentDir)) {
         return Ok(None);
     }
@@ -1062,7 +1065,7 @@ fn is_path_inside_home(path: &Path, home: &Path) -> bool {
 /// - Never touches Python `~/.anvil/web/`.
 /// - Never overwrites existing `source: "config"` (including v1 entries) or `source: "web_ui"` entries.
 /// - Respects the 64-workspace cap and preserves additive v2 fields (`port`, `allowed_https_origins`, `remote_hosts`).
-pub fn auto_enroll_prd_workspace<F>(
+pub fn auto_enroll_prd_workspace<F, S>(
     repo_root: &Path,
     checkout_root: &Path,
     state_dir: &Path,
@@ -1072,7 +1075,8 @@ pub fn auto_enroll_prd_workspace<F>(
     env_get: &F,
 ) -> Result<AutoEnrollOutcome, ServeCatalogError>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<S>,
+    S: AsRef<OsStr>,
 {
     if !is_auto_enroll_enabled_from_env(env_get) {
         return Ok(AutoEnrollOutcome::DisabledByEnv);

@@ -27,9 +27,13 @@ use anvil_store::ClaimTaskInput;
 use anvil_store::Store;
 use project::{SOURCE, actor, fixture, reviewed};
 
+fn reviewed_source() -> String {
+    SOURCE.replace("cargo test", "printf ok")
+}
+
 fn claimed_task(now: Timestamp) -> (tempfile::TempDir, Store, TaskId, ClaimId) {
     let (dir, store) = fixture();
-    let source = SOURCE.replace("cargo test", "printf ok");
+    let source = reviewed_source();
     let prd = reviewed(&store, &source);
     let authority = ApprovalAuthority::human_confirmed(actor());
     approve(&store, &prd, None, Some(&authority), actor(), now).unwrap();
@@ -57,11 +61,46 @@ fn claimed_task(now: Timestamp) -> (tempfile::TempDir, Store, TaskId, ClaimId) {
 }
 
 #[test]
+fn a_changed_source_invalidates_the_inspected_contract_under_the_writer_lock() {
+    let now = Timestamp::now();
+    let (_dir, store, task, claim_id) = claimed_task(now);
+    let claim = store.get_claim(&claim_id).unwrap();
+    let inspected = store.get_prd(&claim.prd_id).unwrap();
+    std::fs::write(store.managed_prd_path(&claim.prd_id), SOURCE).unwrap();
+    let before = store.canonical_snapshot().unwrap();
+    let result = store.submit_captured_evidence(
+        &inspected,
+        &claim,
+        None,
+        vec![],
+        anvil_core::EvidenceBundle::default(),
+        None,
+        actor(),
+        now,
+    );
+    assert!(
+        matches!(
+            result,
+            Err(anvil_store::StoreError::Transition(
+                anvil_core::TransitionError::OwningPrdLineageMismatch { .. }
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+    assert_eq!(
+        store.get_task(&task).unwrap().active_claim_id,
+        Some(claim_id)
+    );
+}
+
+#[test]
 fn state_only_submission_keeps_the_lease_on_refusal_and_never_fabricates_a_commit() {
     let now = Timestamp::now();
     let (dir, store, task_id, claim_id) = claimed_task(now);
     let task_id = &task_id;
-    let run = |commands| {
+    let parsed = anvil_core::parse_prd(&reviewed_source()).unwrap();
+    let run = |commands, parsed_prd| {
         submit(
             &store,
             Submission {
@@ -75,13 +114,18 @@ fn state_only_submission_keeps_the_lease_on_refusal_and_never_fabricates_a_commi
                 timeout_secs: 5,
                 working_dir: dir.path(),
                 checkout_root: dir.path(),
-                parsed_prd: None,
+                parsed_prd,
             },
             now,
         )
     };
+    let before = store.canonical_snapshot().unwrap();
+    let missing = run(vec!["echo ran > probe".to_owned()], None).unwrap_err();
+    assert_eq!(missing.kind, RefusalKind::StaleRevision);
+    assert!(!dir.path().join("probe").exists());
+    assert_eq!(before, store.canonical_snapshot().unwrap());
     for commands in [vec![], vec![" ".to_owned()]] {
-        let issue = run(commands).unwrap_err();
+        let issue = run(commands, Some(&parsed)).unwrap_err();
         assert_eq!(issue.kind, RefusalKind::MissingEvidence);
         assert_eq!(issue.next_command(), None);
         assert_eq!(
@@ -89,7 +133,7 @@ fn state_only_submission_keeps_the_lease_on_refusal_and_never_fabricates_a_commi
             Some(&claim_id)
         );
     }
-    let submitted = run(vec!["printf ok".to_owned()]).unwrap();
+    let submitted = run(vec!["printf ok".to_owned()], Some(&parsed)).unwrap();
     assert_eq!(submitted.claim_id, claim_id);
     assert!(submitted.commit_sha.is_none());
     assert_eq!(
@@ -130,6 +174,7 @@ fn live_writer_rejects_a_lease_that_expired_after_the_supplied_check_time() {
             .is_empty()
     );
     let result = store.submit_captured_evidence(
+        &store.get_prd(&claim.prd_id).unwrap(),
         &claim,
         None,
         vec![],
@@ -176,7 +221,7 @@ fn forced_release_while_checks_run_returns_the_audited_handoff() {
                 timeout_secs: 10,
                 working_dir: &path,
                 checkout_root: &path,
-                parsed_prd: None,
+                parsed_prd: Some(&anvil_core::parse_prd(&reviewed_source()).unwrap()),
             },
             Timestamp::now(),
         )
@@ -379,7 +424,7 @@ fn duplicate_work_cannot_restore_a_submitted_lease() {
                 timeout_secs: 5,
                 working_dir: dir.path(),
                 checkout_root: dir.path(),
-                parsed_prd: None,
+                parsed_prd: Some(&anvil_core::parse_prd(&reviewed_source()).unwrap()),
             },
             now,
         );

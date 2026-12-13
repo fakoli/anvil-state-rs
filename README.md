@@ -22,7 +22,7 @@ Run `anvil-rs mcp` over stdio. Every harness gets the same tools.
 - Use `claim`, `submit`, `apply` and `release` to deliver a task. Run checks from the checkout returned by `claim`. Submission records its Git commit and needs no progress call.
 - Use `parse_prd` and `show_prd` to register and inspect a PRD. Approve and plan through the CLI.
 
-For an existing client, run `anvil-rs mcp-config codex` with your harness name and update its launch arguments. Remove the old planning and deferred-loading switches. A harness name identifies the caller and leaves tool availability unchanged.
+For an existing client, run `anvil-rs mcp-config codex` with your harness name and update its launch arguments. To keep a client pinned to one project, run `anvil-rs mcp-config codex --cwd /path/to/project` and replace the old `ANVIL_ROOT` setting with the generated arguments. Remove the old planning and deferred-loading switches. A harness name identifies the caller and leaves tool availability unchanged.
 
 To request a lease renewal with a packet, pass the task ID and a nested `renew` object containing the claim ID. For example, use `{"task_id":"T001","renew":{"claim_id":"CLM-A"}}`. An ordinary packet request leaves the lease unchanged.
 

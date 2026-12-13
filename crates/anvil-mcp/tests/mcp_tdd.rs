@@ -373,6 +373,10 @@ struct LiveMcpClient {
 impl LiveMcpClient {
     async fn spawn(config: McpServerConfig, env: BTreeMap<String, String>) -> Self {
         let server = AnvilMcpServer::new_with_env(config, move |k| env.get(k).cloned());
+        Self::connect(server).await
+    }
+
+    async fn connect(server: AnvilMcpServer) -> Self {
         let (client_to_server_w, client_to_server_r) = tokio::io::duplex(256 * 1024);
         let (server_to_client_w, server_to_client_r) = tokio::io::duplex(256 * 1024);
         let server_task = tokio::spawn(async move {
@@ -2585,6 +2589,18 @@ async fn security_regressions_managed_prd_fail_closed_harness_override() {
     }
 
     fs::remove_file(&managed_prd).unwrap();
+    // Parsing a weaker revision makes it current, but does not authorize it.
+    let (prefix, remainder) = SAMPLE_PRD_SIMPLE
+        .split_once("**Claims:** result_ok")
+        .unwrap();
+    let (_, second) = remainder.split_once("### T002:").unwrap();
+    fs::write(&prd_file, format!("{prefix}### T002:{second}")).unwrap();
+    let revised = client.call_ok("parse_prd", json!({})).await;
+    assert_eq!(revised["revision"], 2);
+    let before = fs::read(&log).unwrap();
+    let refusal = client.call_tool_err("apply", decision("approved")).await;
+    assert_eq!(refusal["code"], "prd_not_approved", "{refusal}");
+    assert_eq!(before, fs::read(&log).unwrap());
     fs::write(&managed_prd, "broken source").unwrap();
     let rejected = client.call_ok("apply", decision("rejected")).await;
     assert_eq!(rejected["decision"], "rejected");
@@ -3491,5 +3507,45 @@ async fn task_and_prd_reads_preserve_historical_v2_schema_and_report_invalid_cla
         .unwrap();
     let error = client.call_tool_err("get_task", task_args).await;
     assert_eq!(error["code"], "store_error");
+    client.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_rust_home_never_redirects_catalog_enrollment_to_user_home() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let scratch = non_temp_mcp_scratch();
+    let repo = scratch.path().join("project");
+    let home = scratch.path().join("home");
+    let rust_home = scratch
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"native-\xff"));
+    for path in [&repo, &home, &rust_home] {
+        fs::create_dir(path).unwrap();
+    }
+    init_workspace(
+        &repo,
+        &rust_home,
+        StateLayout::Local,
+        EvidenceGatePolicy::default(),
+    );
+    fs::write(repo.join("prd.md"), SAMPLE_PRD_SIMPLE).unwrap();
+    let server = AnvilMcpServer::new_with_os_env(
+        McpServerConfig {
+            project_root: Some(repo),
+            ..Default::default()
+        },
+        |key| match key {
+            "HOME" => Some(home.clone().into_os_string()),
+            "ANVIL_RS_HOME" => Some(rust_home.clone().into_os_string()),
+            "ANVIL_STATE_LAYOUT" => Some("local".into()),
+            _ => None,
+        },
+    );
+    let mut client = LiveMcpClient::connect(server).await;
+    client.call_ok("parse_prd", json!({})).await;
+    assert!(!home.join(".anvil-rs").exists());
+    assert!(rust_home.join("serve-catalog.json").is_file());
     client.shutdown().await;
 }

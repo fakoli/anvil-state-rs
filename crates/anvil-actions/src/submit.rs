@@ -54,15 +54,27 @@ pub(crate) fn require_current_source(
     store: &Store,
     task: &TaskView,
     parsed: Option<&ParsedPrd>,
-) -> Result<(), Refusal> {
-    if !store
-        .get_prd_lineage(&task.prd_id)?
-        .matches_managed_source(parsed)
+) -> Result<anvil_store::PrdView, Refusal> {
+    let inspected = store.get_prd(&task.prd_id)?;
+    let lineage = store.get_prd_lineage(&task.prd_id)?;
+    if inspected.content_event_id != lineage.current.content_event_id
+        || !lineage.matches_managed_source(parsed)
     {
         return Err(Refusal::new(RefusalKind::StaleRevision)
             .with_detail("Restore the managed PRD or parse it again."));
     }
-    Ok(())
+    if parsed.is_some() && !lineage.is_approval_current() {
+        return Err(Refusal::new(RefusalKind::PrdNotApproved));
+    }
+    if parsed.is_some_and(|prd| {
+        !prd.tasks
+            .iter()
+            .any(|item| item.id.as_str() == task.task_id.bare_part())
+    }) {
+        return Err(Refusal::new(RefusalKind::StaleRevision)
+            .with_detail("The task is missing from the approved PRD."));
+    }
+    Ok(inspected)
 }
 
 pub fn build_task_evidence_contract(
@@ -170,7 +182,7 @@ pub fn submit(
         parsed_prd,
     } = request;
     let task = store.get_task(task_id)?;
-    require_current_source(store, &task, parsed_prd)?;
+    let inspected = require_current_source(store, &task, parsed_prd)?;
     let claim =
         crate::claims::resolve_holder(store, &task, &actor, explicit_claim, None, session_id)?;
     if commands.is_empty() || commands.iter().any(|cmd| cmd.trim().is_empty()) {
@@ -339,6 +351,7 @@ pub fn submit(
     );
     let submission = if completion {
         match store.submit_captured_evidence(
+            &inspected,
             &claim,
             session_id,
             attempt_inputs,

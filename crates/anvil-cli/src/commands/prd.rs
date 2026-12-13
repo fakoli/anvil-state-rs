@@ -594,7 +594,7 @@ pub fn handle_prd(
                     &status.project_id,
                     &status.name,
                     now,
-                    &|key| std::env::var(key).ok(),
+                    &|key| std::env::var_os(key),
                 );
             }
 

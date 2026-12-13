@@ -1196,12 +1196,8 @@ fn resolve_claim_for_task(
     if let Some(ref active) = task.active_claim_id {
         return Ok(active.clone());
     }
-    let snap = store.canonical_snapshot()?;
-    snap.document
-        .claims
-        .into_iter()
-        .rev()
-        .find(|c| c.task_id == task.task_id)
+    store
+        .latest_claim_for_task(&task.task_id)?
         .map(|c| c.claim_id)
         .ok_or_else(|| {
             ToolError::NotFound(format!(
@@ -1832,7 +1828,6 @@ fn deliver_packet(
     write_to_packets_dir: bool,
 ) -> Result<CallToolResult, ToolError> {
     let task = store.get_task(task_id)?;
-    let snap = store.canonical_snapshot()?;
     // A manually created PRD has no material hash and needs no source.
     // A parsed PRD must match the managed file and the current event projection.
     let invalid_source = || {
@@ -1858,12 +1853,12 @@ fn deliver_packet(
         let fid = parsed_task.map(|t| t.feature_id.as_str())?;
         p.features.iter().find(|f| f.id == fid).cloned()
     });
-    let task_map: BTreeMap<&TaskId, &TaskView> = snap
-        .document
-        .tasks
-        .iter()
-        .map(|t| (&t.task_id, t))
-        .collect();
+    let tasks = if task.depends_on.is_empty() {
+        Vec::new()
+    } else {
+        store.list_tasks()?
+    };
+    let task_map: BTreeMap<&TaskId, &TaskView> = tasks.iter().map(|t| (&t.task_id, t)).collect();
     let dependencies: Vec<PacketDependencyRef> = task
         .depends_on
         .iter()
@@ -2107,7 +2102,7 @@ pub(crate) fn handle_parse_prd(
             &status.project_id,
             &status.name,
             now,
-            &|key| server.env_lookup().get(key),
+            &|key| server.env_lookup().get_os(key),
         );
     }
 

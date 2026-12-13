@@ -511,7 +511,7 @@ impl AnvilMcpServer {
         description = "Parse a Markdown PRD document offline and atomically sync it into managed state.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             open_world_hint = false
         )
     )]

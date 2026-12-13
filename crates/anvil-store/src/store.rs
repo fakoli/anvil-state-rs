@@ -308,6 +308,13 @@ pub struct Store {
     state_dir: PathBuf,
 }
 
+struct EvidenceCapture<'a> {
+    generation: u64,
+    session_id: Option<&'a str>,
+    commit_sha: Option<String>,
+    inspected: &'a PrdView,
+}
+
 impl Store {
     /// Initialize a brand-new v2 state directory (`events.jsonl`, `state.db`, `state.lock`).
     pub fn init(
@@ -575,6 +582,21 @@ impl Store {
 
     // Compare the snapshot and parsed source under the same lock as the append.
     // Metadata-only PRDs created without parsing have no managed Markdown file.
+    fn check_evidence_source(
+        &self,
+        lock: &SidecarLockGuard,
+        conn: &rusqlite::Connection,
+        prd_id: &PrdId,
+        inspected: &PrdView,
+    ) -> Result<(), StoreError> {
+        let current = projection::load_prd(conn, prd_id)?;
+        self.check_inspected_prd(lock, inspected, &current)?;
+        if current.material_sha256.is_some() {
+            prd_approval_lineage_from_view(&current).validate_approved(prd_id)?;
+        }
+        Ok(())
+    }
+
     fn check_inspected_prd(
         &self,
         _lock: &SidecarLockGuard,
@@ -2148,6 +2170,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub fn submit_captured_evidence(
         &self,
+        inspected: &PrdView,
         claim: &ClaimView,
         session_id: Option<&str>,
         attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
@@ -2161,7 +2184,12 @@ impl Store {
             &claim.claim_id,
             attempts,
             evidence,
-            Some((claim.generation, session_id, commit_sha)),
+            Some(EvidenceCapture {
+                generation: claim.generation,
+                session_id,
+                commit_sha,
+                inspected,
+            }),
             actor,
             now,
         )
@@ -2174,7 +2202,7 @@ impl Store {
         claim_id: &ClaimId,
         mut attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
         evidence: EvidenceBundle,
-        capture: Option<(u64, Option<&str>, Option<String>)>,
+        capture: Option<EvidenceCapture<'_>>,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
@@ -2227,7 +2255,13 @@ impl Store {
                 // on the writer lock past its deadline. The lower-level event
                 // API retains its explicit timestamp for deterministic replay.
                 let (now, commit_sha) = match capture {
-                    Some((generation, session_id, commit_sha)) => {
+                    Some(EvidenceCapture {
+                        generation,
+                        session_id,
+                        commit_sha,
+                        inspected,
+                    }) => {
+                        self.check_evidence_source(lock, conn, &claim.prd_id, inspected)?;
                         claims::verify_claim_discriminator(
                             &claim,
                             Some(generation),
@@ -2353,6 +2387,29 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
+        self.apply_inspected_review(
+            None,
+            acceptance,
+            reviewer_trust,
+            verifier_trust,
+            authority,
+            actor,
+            now,
+        )
+    }
+
+    /// Commit a decision only if the contract inspected by the reviewer is still current.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_inspected_review(
+        &self,
+        inspected: Option<&PrdView>,
+        acceptance: AcceptanceProof,
+        reviewer_trust: &TrustList,
+        verifier_trust: &TrustList,
+        authority: Option<&ApprovalAuthority>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
         let target_id = acceptance.task_id.as_str().to_owned();
         let actor_ref = actor.clone();
         self.run_locked_mutation(
@@ -2363,6 +2420,9 @@ impl Store {
             |lock, conn| {
                 let policy = projection::load_policy(conn)?;
                 let ctx = projection::load_task_transition_context(conn, &acceptance.task_id)?;
+                if let Some(inspected) = inspected {
+                    self.check_evidence_source(lock, conn, &ctx.prd_id, inspected)?;
+                }
                 let submitted_evidence = projection::load_evidence_bundle(
                     conn,
                     &acceptance.task_id,
