@@ -63,6 +63,20 @@ fn ineffective_checks_and_invalid_input_leave_no_task_or_list() {
     assert!(anvil_core::gates::is_effective_small_check(
         "test -f output && echo done"
     ));
+    for valid in [
+        "python3 -m pytest -q",
+        "python3 -m pytest -p no:cacheprovider",
+        "python3 tests/check.py",
+        "node scripts/check.mjs",
+        "sh ./checks.sh",
+        "cargo test -p anvil-core",
+        "git diff --check",
+    ] {
+        assert!(
+            anvil_core::gates::is_effective_small_check(valid),
+            "{valid}"
+        );
+    }
     let before = store.canonical_snapshot().unwrap();
     for check in [
         "",
@@ -75,6 +89,25 @@ fn ineffective_checks_and_invalid_input_leave_no_task_or_list() {
         "[ 1 = 1 ]",
         "false || (exit 0)",
         "false | cat",
+        "python3",
+        "node",
+        "python3 --version",
+        "python3 -cpass",
+        "python3 -",
+        "node --help",
+        "cargo -V",
+        "git version",
+        "pytest --collect'-only'",
+        "powershell Write-Output ok",
+        "node -e0",
+        "ruby -e0",
+        "perl -e1",
+        "sh -",
+        "sh /dev/null",
+        "python3 /dev/null",
+        "python3.12 -cpass",
+        "python3 -m pytest --help",
+        "python3 -m pytest --collect-only",
         "export MODE=test && echo ok",
         "python3 -c 'pass'",
         "timeout 5 true",
@@ -122,6 +155,7 @@ fn ineffective_checks_and_invalid_input_leave_no_task_or_list() {
         "e'c'ho ok",
         "sh -c 'true'",
         "pytest --co",
+        "pytest --collect-only",
         "cargo test || true",
         "cargo test; echo done",
         "test -f file || exit 0",
@@ -316,6 +350,10 @@ fn revision_cannot_replace_a_small_check_with_a_masked_failure() {
     let id = add(&store, request("cargo test")).unwrap().task_id;
     let task = store.get_task(&id).unwrap();
     for check in [
+        "python3",
+        "python3 -cpass",
+        "python3 --version",
+        "node --help",
         "exec test -d src && test -f missing",
         "[ -f missing -o -d . ]",
     ] {

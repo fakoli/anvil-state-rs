@@ -502,15 +502,33 @@ pub fn is_effective_small_check(check: &str) -> bool {
             let Some(words) = shlex::split(command) else {
                 return false;
             };
+            if words.iter().any(|arg| is_collect_only_test_command(arg)) {
+                return false;
+            }
             let mut tokens = words.iter().map(String::as_str);
             let Some(word) = tokens.find(|word| !word.contains('=')) else {
                 return false;
             };
-            if word.starts_with(['!', '(', '{', '-', '$']) || word.contains(['*', '?', '%', '^']) {
+            if word.starts_with(['!', '(', '{', '-'])
+                || word.contains(['*', '?', '%', '^', '$', '[']) && !matches!(word, "[" | "[[")
+            {
                 return false;
             }
             let exe = word.rsplit(['/', '\\']).next().unwrap_or_default();
-            match exe.strip_suffix(".exe").unwrap_or(exe) {
+            // The runner closes stdin. A bare interpreter, inline snippet,
+            // help or version request cannot stand in for a check script.
+            let exe = exe.strip_suffix(".exe").unwrap_or(exe);
+            if tokens
+                .clone()
+                .any(|arg| matches!(arg, "--help" | "--version" | "-h"))
+            {
+                return false;
+            }
+            let program = exe.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+            match program {
+                "cargo" | "git" | "npm" | "yarn" | "pnpm" | "go" | "rustc" => tokens
+                    .next()
+                    .is_some_and(|arg| !matches!(arg, "help" | "version" | "-v")),
                 // Printing after a successful check preserves its failure status.
                 "echo" | "printf" => index > 0,
                 "" | ":" | "true" | "return" | "exit" | "eval" | "exec" | "command" | "env"
@@ -518,14 +536,27 @@ pub fn is_effective_small_check(check: &str) -> bool {
                 | "unset" | "readonly" | "shift" | "times" | "wait" | "trap" | "umask"
                 | "ulimit" | "hash" | "help" | "break" | "continue" | "if" | "while" | "for"
                 | "until" | "case" | "time" | "nohup" | "timeout" | "nice" | "xargs" => false,
-                // Keep compound logic in a check script, not another shell string.
-                "sh" | "bash" | "dash" | "zsh" | "cmd" | "powershell" | "pwsh" => {
-                    tokens.next().is_some_and(|arg| {
-                        !arg.starts_with('-') && (!arg.starts_with('/') || arg.ends_with(".sh"))
+                "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "cmd" | "powershell" | "pwsh"
+                | "python" | "pypy" | "node" | "nodejs" | "ruby" | "perl" | "php" | "deno"
+                | "bun" | "lua" | "rscript" => {
+                    let target = match tokens.next() {
+                        Some("-m") if matches!(program, "python" | "pypy") => tokens.next(),
+                        first => first,
+                    };
+                    target.is_some_and(|name| {
+                        !name.is_empty()
+                            && !name.starts_with(['-', '$'])
+                            && !name.contains(['%', '`'])
+                            && !matches!(
+                                name,
+                                "/dev/null" | "/dev/stdin" | "/dev/fd/0" | "nul" | "nul:"
+                            )
+                            && match program {
+                                "cmd" => name.ends_with(".cmd") || name.ends_with(".bat"),
+                                "powershell" | "pwsh" => name.ends_with(".ps1"),
+                                _ => true,
+                            }
                     })
-                }
-                "python" | "python3" | "node" | "ruby" | "perl" | "php" | "deno" | "bun" => {
-                    tokens.all(|arg| !matches!(arg, "-c" | "-e" | "--eval" | "-p" | "--print"))
                 }
                 predicate @ ("test" | "[" | "[[") => {
                     let end = match predicate {
@@ -543,7 +574,7 @@ pub fn is_effective_small_check(check: &str) -> bool {
                         && tokens.next() == end
                         && tokens.next().is_none()
                 }
-                _ => !tokens.any(|arg| matches!(arg, "--help" | "--version")),
+                _ => true,
             }
         })
 }

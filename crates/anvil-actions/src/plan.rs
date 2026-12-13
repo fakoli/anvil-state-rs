@@ -36,6 +36,16 @@ pub fn require_approved(inspected: &PrdView) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Preview and write validate the same source and expose the same refusal codes.
+pub fn parse_approved_source(inspected: &PrdView, markdown: &str) -> Result<ParsedPrd, Refusal> {
+    require_approved(inspected)?;
+    if anvil_core::sha256_hex(markdown.as_bytes()) != inspected.content_sha256 {
+        return Err(Refusal::new(RefusalKind::StaleRevision));
+    }
+    parse_prd(markdown)
+        .map_err(|error| Refusal::new(RefusalKind::InvalidInput).with_detail(error.summary()))
+}
+
 /// Plan only the bytes of the approved revision. Keep parsing and graph validation
 /// outside the write lock and check the revision again inside the batch write.
 pub fn plan(
@@ -75,12 +85,7 @@ pub fn plan_with_extras(
     actor: ActorId,
     now: Timestamp,
 ) -> Result<ExtendedPlanOutcome, Refusal> {
-    require_approved(inspected)?;
-    if anvil_core::sha256_hex(markdown.as_bytes()) != inspected.content_sha256 {
-        return Err(Refusal::new(RefusalKind::StaleRevision));
-    }
-    let parsed = parse_prd(markdown)
-        .map_err(|error| Refusal::new(RefusalKind::InvalidInput).with_detail(error.summary()))?;
+    let parsed = parse_approved_source(inspected, markdown)?;
     let feature_count = parsed.features.len();
     let prd_id = &inspected.prd_id;
     let mut known: BTreeSet<TaskId> = store

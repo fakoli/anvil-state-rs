@@ -2048,7 +2048,7 @@ async fn prd_plan_review_score_and_execution_flows_preserve_store_parity() {
         .as_str()
         .expect("t1 ver")
         .to_owned();
-    let (_, exec_prev): (_, ExecutionPreviewResponseV2) = read_json(
+    let (status, wire): (_, Value) = read_json(
         router
             .clone()
             .oneshot(post_json_req(
@@ -2068,6 +2068,9 @@ async fn prd_plan_review_score_and_execution_flows_preserve_store_parity() {
             .expect("exec prev"),
     )
     .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(wire.get("options").is_none(), "{wire}");
+    let exec_prev: ExecutionPreviewResponseV2 = serde_json::from_value(wire).unwrap();
     let (st, exec_out): (_, ExecutionStatusResponseV2) = read_json(
         router
             .clone()
@@ -3983,23 +3986,40 @@ Second task.
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let (st_cyc_plan, cyc_err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/plan/preview", h.repo_id),
-                &csrf,
-                &PlanPreviewRequestV2 {
-                    prd_id: Some("cyc".to_owned()),
-                    ..Default::default()
-                },
-            ))
-            .await
-            .expect("cyc plan prev"),
-    )
-    .await;
-    assert_eq!(st_cyc_plan, StatusCode::BAD_REQUEST);
-    assert_eq!(cyc_err.error.code, "dependency_cycle");
+    let store = Store::open(&h.state_dir).unwrap();
+    let prd_id = PrdId::new("PRD-cyc").unwrap();
+    let authority = anvil_core::ApprovalAuthority::human_confirmed(h.actor.clone());
+    let request = || {
+        post_json_req(
+            &format!("/api/v2/repositories/{}/plan/preview", h.repo_id),
+            &csrf,
+            &PlanPreviewRequestV2 {
+                prd_id: Some("cyc".to_owned()),
+                ..Default::default()
+            },
+        )
+    };
+    let (status, draft_error): (_, ApiV2ErrorEnvelope) =
+        read_json(router.clone().oneshot(request()).await.unwrap()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(draft_error.error.code, "prd_not_approved");
+    for state in [PrdStatus::Reviewed, PrdStatus::Approved] {
+        store
+            .transition_prd(
+                &prd_id,
+                state,
+                None,
+                (state == PrdStatus::Approved).then_some(&authority),
+                h.actor.clone(),
+                Timestamp::now(),
+            )
+            .unwrap();
+    }
+    let (status, approved_error): (_, ApiV2ErrorEnvelope) =
+        read_json(router.clone().oneshot(request()).await.unwrap()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(approved_error.error.code, "invalid_input");
+    assert!(store.list_tasks_for_prd(&prd_id).unwrap().is_empty());
 
     // 2. Non-default PRD `auth-v2` with already-prefixed `auth-v2:T010` + bare `T011` and trailing `/`.
     let auth_md = r#"# Project: Auth V2

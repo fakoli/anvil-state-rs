@@ -1725,17 +1725,14 @@ fn read_plan_source(
     {
         return Err(action_error(Refusal::new(RefusalKind::StaleRevision)));
     }
+    plan::require_approved(&prd).map_err(action_error)?;
     let markdown = read_managed_prd_markdown(&repo.state_dir, id.as_str())?.ok_or_else(|| {
         ApiError::conflict(
             "content_unavailable",
             "Managed PRD markdown is unavailable for planning.",
         )
     })?;
-    if sha256_hex(markdown.as_bytes()) != prd.content_sha256 {
-        return Err(action_error(Refusal::new(RefusalKind::StaleRevision)));
-    }
-    let parsed =
-        parse_prd(&markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
+    let parsed = plan::parse_approved_source(&prd, &markdown).map_err(action_error)?;
     let mut existing = BTreeSet::new();
     // Assisted confirmation also deduplicates proposals against this campaign.
     if expected.is_some() || anvil_actions::workspace::prd_slug(id) == TaskId::SMALL_LIST {
@@ -1754,14 +1751,7 @@ fn read_plan_source(
             })?);
         }
     }
-    let prepared = plan::prepare_tasks(id, parsed, false, &existing).map_err(|error| {
-        if error.kind == RefusalKind::InvalidInput {
-            ApiError::bad_request("dependency_cycle", error.to_string())
-        } else {
-            action_error(error)
-        }
-    })?;
-    plan::require_approved(&prd).map_err(action_error)?;
+    let prepared = plan::prepare_tasks(id, parsed, false, &existing).map_err(action_error)?;
     Ok(PlanSource {
         revision: prd.revision,
         digest: prd.content_sha256,

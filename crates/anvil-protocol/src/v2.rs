@@ -939,7 +939,7 @@ pub struct ExecutionPreviewResponseV2 {
     pub operation: ExecutionOperation,
     pub title: String,
     pub details: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<ExecutionOptions>,
     #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
     pub requires_confirmation: bool,
