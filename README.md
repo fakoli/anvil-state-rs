@@ -18,7 +18,7 @@ The [architecture guide](docs/architecture.md) explains how claims, approvals an
 
 In an initialized project, run `anvil-rs add "Fix the parser" --check "cargo test" --file src/parser.rs --claim`. Commit the fix in the returned checkout, then run `anvil-rs submit small:T001 --cmd "cargo test"` there, using the ID Anvil gave you.
 
-Use a direct check such as `cargo test`, `npm test`, `pytest` or `test -f output`. For a single commit, `git diff --check HEAD~1 HEAD` checks that commit for whitespace errors. Join checks with `&&`.
+Use a direct check such as `cargo test`, `npm test`, `pytest` or `test -f output`. For a single commit, `git diff --check HEAD~1 HEAD` checks that commit for whitespace errors. For two revisions, use `HEAD~N HEAD` with a positive number and put any file paths after `--`. Join checks with `&&`.
 
 Direct checks support a limited set of commands and options. Examples include `make test`, `ruff check .` and `ctest --output-on-failure`. Anvil rejects common no-ops, inline environment assignments, shell expansions, pipelines and fallbacks. For a custom tool or unsupported options, put the command and its arguments in a project script such as `./scripts/check`. Invoke the script without arguments and have it exit nonzero on failure. The reviewer still needs to check what the script verifies.
 

@@ -107,6 +107,13 @@ const INEFFECTIVE_CHECKS: &[&str] = &[
     "sha256sum --vers missing",
     "sha1sum missing --vers",
     "md5sum --hel missing",
+    "git diff --quiet HEAD..HEAD",
+    "git diff --quiet HEAD..",
+    "git diff --quiet ..HEAD",
+    "git diff --check HEAD...HEAD",
+    "git diff --quiet HEAD HEAD~0",
+    "git diff --check HEAD @",
+    "git diff --quiet --no-index -- file file",
     "git diff --quiet HEAD HEAD",
     "git diff --check main main -- README.md",
     "diff file file",
@@ -301,6 +308,11 @@ fn ineffective_checks_and_invalid_input_leave_no_task_or_list() {
         "python3 -m pytest -q",
         "python3 -m pytest -p no:cacheprovider",
         "./scripts/check",
+        "./scripts/test.sh",
+        "./scripts/test.py",
+        "./scripts/test",
+        "tests/test.cmd",
+        "./scripts/test.bat",
         "make test",
         "make -C . test",
         "pytest tests -q",
@@ -332,6 +344,8 @@ fn ineffective_checks_and_invalid_input_leave_no_task_or_list() {
         "git diff --quiet HEAD -- file",
         "git diff --exit-code",
         "git diff --check HEAD~1 HEAD",
+        "git diff --check HEAD~2 HEAD -- file",
+        "git diff --check -- file..ext",
         "git diff-index --quiet HEAD",
         "npm run build",
         "npm --workspaces test",
@@ -561,25 +575,28 @@ fn direct_submit_requires_the_exact_passing_check_after_replay() {
 fn revision_cannot_replace_a_small_check_with_a_masked_failure() {
     let (_dir, store) = fixture();
     let id = add(&store, request("cargo test")).unwrap().task_id;
-    let task = store.get_task(&id).unwrap();
-    for &check in INEFFECTIVE_CHECKS {
-        let revised = store.revise_task(
+    let revise = |commands, revision| {
+        store.revise_task(
             anvil_store::ReviseTaskInput {
                 task_id: id.clone(),
-                expected_revision: task.revision,
+                expected_revision: revision,
                 expected_status: None,
                 expected_updated_at: None,
                 title: None,
                 description: None,
                 priority: None,
                 acceptance_criteria: None,
-                verification_commands: Some(vec![check.into()]),
+                verification_commands: Some(commands),
                 likely_files: None,
                 note: None,
             },
             actor(),
             Timestamp::now(),
-        );
+        )
+    };
+    let task = store.get_task(&id).unwrap();
+    for &check in INEFFECTIVE_CHECKS {
+        let revised = revise(vec![check.into()], task.revision);
         assert!(
             matches!(
                 revised,
@@ -589,4 +606,23 @@ fn revision_cannot_replace_a_small_check_with_a_masked_failure() {
         );
         assert_eq!(store.get_task(&id).unwrap(), task);
     }
+
+    store
+        .transition_task(
+            &id,
+            TaskStatus::Blocked,
+            Some("waiting".into()),
+            actor(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    store
+        .transition_task(&id, TaskStatus::Drafted, None, actor(), Timestamp::now())
+        .unwrap();
+    let draft = store.get_task(&id).unwrap();
+    assert!(matches!(
+        revise(Vec::new(), draft.revision),
+        Err(anvil_store::StoreError::InvalidTaskRevision { .. })
+    ));
+    assert_eq!(store.get_task(&id).unwrap(), draft);
 }

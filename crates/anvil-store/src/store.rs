@@ -999,14 +999,17 @@ impl Store {
                             ),
                         });
                     }
+                    if task.unplanned
+                        && (cmds.is_empty()
+                            || cmds.iter().any(|cmd| !anvil_core::gates::is_effective_small_check(cmd)))
+                    {
+                        return Err(StoreError::InvalidTaskRevision {
+                            task_id: task.task_id.to_string(),
+                            reason: SMALL_CHECK_HINT.into(),
+                        });
+                    }
                     let mut clean = Vec::with_capacity(cmds.len());
                     for cmd in cmds {
-                        if task.unplanned && !anvil_core::gates::is_effective_small_check(&cmd) {
-                            return Err(StoreError::InvalidTaskRevision {
-                                task_id: task.task_id.to_string(),
-                                reason: SMALL_CHECK_HINT.into(),
-                            });
-                        }
                         clean.push(validate_single_line_task_text(
                             &task.task_id,
                             "verification_commands item",

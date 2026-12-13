@@ -545,22 +545,30 @@ fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a st
             // exit code. Flags after the path separator are file names.
             ("git", "diff" | "diff-index" | "diff-files" | "diff-tree") => {
                 let mut checks = false;
-                let mut first_operand = None;
+                // Accept the working tree, one named revision, or the last
+                // N commits. Arbitrary ranges, aliases and no-index paths
+                // can silently compare an input to itself.
+                let mut revisions = Vec::new();
                 for flag in args.take_while(|arg| *arg != "--") {
                     match flag {
                         "--check" | "--exit-code" | "--quiet" => checks = true,
                         "--staged" | "--cached" | "--no-ext-diff" | "--no-color"
-                        | "--name-only" | "--stat" | "--no-index" => {}
-                        // Unsupported options can consume the apparent check
-                        // as a value, for example `-G --exit-code`.
-                        option if option.starts_with('-') => return false,
-                        operand if first_operand == Some(operand) => return false,
-                        operand => {
-                            first_operand.get_or_insert(operand);
+                        | "--name-only" | "--stat" => {}
+                        operand if !operand.starts_with('-') && !operand.contains("..") => {
+                            revisions.push(operand);
                         }
+                        _ => return false,
                     }
                 }
-                return checks;
+                let supported = match revisions.as_slice() {
+                    [] | [_] => true,
+                    [ancestor, "HEAD"] => ancestor
+                        .strip_prefix("HEAD~")
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .is_some_and(|n| n > 0),
+                    _ => false,
+                };
+                return checks && supported;
             }
             ("git", "ls-files") => {
                 let mut require_match = false;
@@ -820,7 +828,14 @@ pub fn is_effective_small_check(check: &str) -> bool {
                         }
                 })
             }
-            predicate @ ("test" | "[" | "[[") => {
+            // A project executable named test (including test.sh and
+            // test.py) is not the shell's test predicate.
+            predicate @ ("test" | "[" | "[[")
+                if matches!(
+                    word.as_str(),
+                    "test" | "[" | "[[" | "/bin/test" | "/usr/bin/test" | "/bin/[" | "/usr/bin/["
+                ) =>
+            {
                 let end = match predicate {
                     "[" => Some("]"),
                     "[[" => Some("]]"),
