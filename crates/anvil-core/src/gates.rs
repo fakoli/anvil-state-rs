@@ -527,7 +527,11 @@ fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a st
                 for flag in args.take_while(|arg| *arg != "--") {
                     match flag {
                         "--check" | "--exit-code" | "--quiet" => checks = true,
-                        "--no-check" | "--no-exit-code" | "--no-quiet" => return false,
+                        "--staged" | "--cached" | "--no-ext-diff" | "--no-color"
+                        | "--name-only" | "--stat" | "--no-index" => {}
+                        // Unsupported options can consume the apparent check
+                        // as a value, for example `-G --exit-code`.
+                        option if option.starts_with('-') => return false,
                         _ => {}
                     }
                 }
@@ -540,7 +544,8 @@ fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a st
                     match arg {
                         "--" => return require_match && (has_path || args.any(check_input)),
                         "--error-unmatch" => require_match = true,
-                        "--no-error-unmatch" => return false,
+                        "--cached" | "--full-name" | "-z" => {}
+                        option if option.starts_with('-') => return false,
                         _ => has_path |= check_input(arg),
                     }
                 }
@@ -648,16 +653,18 @@ pub fn is_effective_small_check(check: &str) -> bool {
         let Some(words) = shlex::split(command) else {
             return false;
         };
-        if words.iter().any(|arg| is_collect_only_test_command(arg)) {
+        if words.iter().any(|arg| {
+            is_collect_only_test_command(arg)
+                || arg.contains(['*', '?', '~'])
+                || (arg.contains('[') && !matches!(arg.as_str(), "[" | "[["))
+        }) {
             return false;
         }
         let mut tokens = words.iter().map(String::as_str);
         let Some(word) = tokens.find(|word| !word.contains('=')) else {
             return false;
         };
-        if word.starts_with(['!', '(', '{', '-'])
-            || word.contains(['*', '?', '[']) && !matches!(word, "[" | "[[")
-        {
+        if word.starts_with(['!', '(', '{', '-']) {
             return false;
         }
         let word = word.to_ascii_lowercase();

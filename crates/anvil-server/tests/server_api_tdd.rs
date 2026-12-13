@@ -2225,7 +2225,12 @@ fn forced_handoff_remedy_survives_workbench_message_limit() {
     assert!(response.message.ends_with("..."));
 }
 
-async fn preview_claim(h: &TestHarness, server: &AnvilServer, store: &Store) -> Request<Body> {
+async fn preview_claim(
+    h: &TestHarness,
+    server: &AnvilServer,
+    store: &Store,
+    bind_snapshot: bool,
+) -> Request<Body> {
     use serde_json::json;
     let task_id = TaskId::new("T001").unwrap();
     let now = Timestamp::now();
@@ -2246,11 +2251,13 @@ async fn preview_claim(h: &TestHarness, server: &AnvilServer, store: &Store) -> 
             .unwrap(),
     )
     .await;
-    let preview = post_json_req(
-        &format!("{task_url}/preview"),
-        csrf,
-        &json!({"action":"claim","task_version":snapshot.workflow["versions"]["default:T001"]}),
-    );
+    let mut request =
+        json!({"action":"claim","task_version":snapshot.workflow["versions"]["default:T001"]});
+    if bind_snapshot {
+        request["snapshot_digest"] = snapshot.snapshot["digest"].clone();
+        assert!(request["snapshot_digest"].is_string());
+    }
+    let preview = post_json_req(&format!("{task_url}/preview"), csrf, &request);
     let (_, preview): (_, PreviewResponseV2) =
         read_json(server.router().oneshot(preview).await.unwrap()).await;
     post_json_req(
@@ -2283,6 +2290,10 @@ fn revise_previewed_files(h: &TestHarness, store: &Store) -> Vec<u8> {
             now,
         )
         .unwrap();
+    assert_eq!(
+        store.get_task(&task_id).unwrap().conflict_files,
+        ["src/revised.rs"]
+    );
     std::fs::read(store.events_log_path()).unwrap()
 }
 
@@ -2297,10 +2308,6 @@ async fn assert_stale_claim(
     assert_eq!(error.error.code, "stale_state");
     assert_eq!(std::fs::read(store.events_log_path()).unwrap(), revised_log);
     assert!(store.latest_claim_for_task(&task_id).unwrap().is_none());
-    assert_eq!(
-        store.get_task(&task_id).unwrap().conflict_files,
-        ["src/revised.rs"]
-    );
 }
 
 #[tokio::test]
@@ -2394,7 +2401,7 @@ async fn web_claim_rejects_same_timestamp_revision_before_confirmation() {
     let h = TestHarness::new();
     let store = Store::open(&h.state_dir).unwrap();
     let server = h.build_server(true);
-    let confirm = preview_claim(&h, &server, &store).await;
+    let confirm = preview_claim(&h, &server, &store, false).await;
     let revised_log = revise_previewed_files(&h, &store);
     let response = server.router().oneshot(confirm).await.unwrap();
     assert_stale_claim(response, &store, revised_log).await;
@@ -2403,6 +2410,18 @@ async fn web_claim_rejects_same_timestamp_revision_before_confirmation() {
 #[cfg(unix)]
 #[tokio::test]
 async fn web_claim_rejects_task_revised_during_checkout_and_rolls_back_git() {
+    claim_during_checkout(false, true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn web_claim_honors_optional_board_precondition_through_checkout() {
+    claim_during_checkout(true, false).await;
+    claim_during_checkout(false, false).await;
+}
+
+#[cfg(unix)]
+async fn claim_during_checkout(bind_snapshot: bool, revise_task: bool) {
     use std::os::unix::fs::PermissionsExt;
 
     let h = TestHarness::new();
@@ -2430,7 +2449,7 @@ done
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
     let store = Store::open(&h.state_dir).unwrap();
     let server = h.build_server(true);
-    let confirm = preview_claim(&h, &server, &store).await;
+    let confirm = preview_claim(&h, &server, &store, bind_snapshot).await;
     let pending = tokio::spawn(server.router().oneshot(confirm));
     tokio::time::timeout(Duration::from_secs(5), async {
         while !hook.with_extension("started").exists() {
@@ -2439,9 +2458,32 @@ done
     })
     .await
     .expect("confirmation did not reach checkout");
-    let revised_log = revise_previewed_files(&h, &store);
+    let revised_log = if revise_task {
+        revise_previewed_files(&h, &store)
+    } else {
+        store
+            .add_small_task(
+                "Unrelated",
+                "cargo test",
+                &[],
+                h.actor.clone(),
+                Timestamp::now(),
+            )
+            .unwrap();
+        std::fs::read(store.events_log_path()).unwrap()
+    };
     std::fs::write(hook.with_extension("resume"), "").unwrap();
     let response = pending.await.unwrap().unwrap();
+    if !bind_snapshot && !revise_task {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            store
+                .latest_claim_for_task(&TaskId::new("T001").unwrap())
+                .unwrap()
+                .is_some()
+        );
+        return;
+    }
     assert_stale_claim(response, &store, revised_log).await;
     assert_eq!(git(&["worktree", "list", "--porcelain"]), worktrees);
     assert_eq!(git(&["branch", "--list"]), branches);

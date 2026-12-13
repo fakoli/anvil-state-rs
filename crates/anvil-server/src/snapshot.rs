@@ -172,14 +172,19 @@ pub fn compute_snapshot_digest_in_conn(
     conn: &Connection,
     forbidden: &[&Path],
 ) -> Result<String, ApiError> {
-    snapshot_digest_with_revision(conn, forbidden, task_revision_sql(conn))
+    Ok(snapshot_stamp(conn, forbidden, task_revision_sql(conn))?.digest)
 }
 
-pub(crate) fn snapshot_digest_with_revision(
+pub(crate) struct SnapshotStamp {
+    pub digest: String,
+    pub head: (u64, Option<anvil_core::EventId>),
+}
+
+pub(crate) fn snapshot_stamp(
     conn: &Connection,
     forbidden: &[&Path],
     revision: &'static str,
-) -> Result<String, ApiError> {
+) -> Result<SnapshotStamp, ApiError> {
     let frontier: Option<(i64, String)> = conn
         .query_row(
             "SELECT seq, event_id FROM events_index ORDER BY seq DESC LIMIT 1",
@@ -253,7 +258,14 @@ pub(crate) fn snapshot_digest_with_revision(
         );
         snap_hasher.update(ver.as_bytes());
     }
-    Ok(hex::encode(snap_hasher.finalize()))
+    let event_id = last_event_id
+        .map(anvil_core::EventId::new)
+        .transpose()
+        .map_err(|error| ApiError::bad_gateway("db_query_failed", error.to_string(), forbidden))?;
+    Ok(SnapshotStamp {
+        digest: hex::encode(snap_hasher.finalize()),
+        head: (last_event_seq, event_id),
+    })
 }
 
 /// Normalize an API v2 `prd_id` slug (`"default"`, `"auth-v2"`, or `"PRD-auth-v2"`) into
@@ -304,14 +316,27 @@ fn resolve_dep_ref<'a>(
         return (s, l);
     }
     if let Some((raw_prd, raw_local)) = dep.split_once(':') {
-        // A missing small:T001 is not a reference to PRD-small:T001. Keep
-        // the public ID intact as an unresolved dependency of this task.
-        if raw_prd == TaskId::SMALL_LIST {
+        // Missing small:T001 and PRD-small:T001 can each have an unrelated
+        // namesake. Only an exact stored ID may resolve to either task.
+        if prd_slug(raw_prd) == TaskId::SMALL_LIST {
             return (owner_slug, dep);
         }
         return (prd_slug(raw_prd), raw_local);
     }
     (owner_slug, dep)
+}
+
+#[test]
+fn missing_qualified_small_dependency_does_not_alias_a_legacy_slug() {
+    let legacy = HashMap::from([("small:T001", ("small", "T001"))]);
+    assert_eq!(
+        resolve_dep_ref("PRD-small:T001", "other", &legacy),
+        ("other", "PRD-small:T001")
+    );
+    assert_eq!(
+        resolve_dep_ref("small:T001", "other", &legacy),
+        ("small", "T001")
+    );
 }
 
 fn normalize_closure_resolution(raw: &str) -> Option<&'static str> {

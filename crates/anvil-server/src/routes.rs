@@ -61,9 +61,9 @@ use crate::snapshot::{
     build_repository_snapshot_json_bytes_with_source, build_task_inspection,
     compute_selection_digest, compute_task_version, extract_prd_decisions, normalize_prd_id,
     read_managed_prd_markdown, read_task_revision, resolve_stored_task_id_in_conn,
-    resolve_stored_task_id_with_owner, snapshot_digest_with_revision, starter_prd_markdown,
-    task_id_matches, task_revision_sql, unplanned_owner, validate_entity_id, validate_job_id,
-    validate_repo_id, validate_sha256_hex, validate_task_id_param,
+    resolve_stored_task_id_with_owner, snapshot_stamp, starter_prd_markdown, task_id_matches,
+    task_revision_sql, unplanned_owner, validate_entity_id, validate_job_id, validate_repo_id,
+    validate_sha256_hex, validate_task_id_param,
 };
 use crate::sse::{FrontierWatcher, build_sse_response};
 use crate::workspaces::{
@@ -919,7 +919,7 @@ async fn preview_task_action(
             let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
             let revision_sql = task_revision_sql(conn);
             if let Some(ref expected_sd) = req_sd {
-                let live_sd = snapshot_digest_with_revision(conn, &forbidden, revision_sql)?;
+                let live_sd = snapshot_stamp(conn, &forbidden, revision_sql)?.digest;
                 if &live_sd != expected_sd {
                     return Err(ApiError::conflict(
                         "stale_state",

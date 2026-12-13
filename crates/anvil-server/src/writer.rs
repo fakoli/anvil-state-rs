@@ -51,9 +51,10 @@ use crate::settings::{
     reject_secret_or_control, save_global_settings, validate_and_apply_settings_patch,
 };
 use crate::snapshot::{
-    apply_prd_decision_resolution, compute_selection_digest, compute_snapshot_digest_in_conn,
-    compute_task_version, normalize_prd_id, project_prd_document, read_managed_prd_markdown,
-    resolve_stored_task_id_in_conn, task_id_matches, validate_task_id_param,
+    apply_prd_decision_resolution, compute_selection_digest, compute_task_version,
+    normalize_prd_id, project_prd_document, read_managed_prd_markdown,
+    resolve_stored_task_id_in_conn, snapshot_stamp, task_id_matches, task_revision_sql,
+    validate_task_id_param,
 };
 use crate::{EnrolledRepository, FrontierNotification};
 
@@ -845,18 +846,26 @@ fn exec_confirm_task_action(
     let tid = TaskId::new(stored_task_id.to_owned())
         .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
 
-    if let Some(exp_sd) = expected_snapshot_digest {
-        let ro_conn = open_readonly_connection(&store.db_path()).map_err(|e| {
+    let board_head = if let Some(exp_sd) = expected_snapshot_digest {
+        let mut ro_conn = open_readonly_connection(&store.db_path()).map_err(|e| {
             ApiError::bad_gateway("repository_unavailable", e.to_string(), &forbidden)
         })?;
-        let live_sd = compute_snapshot_digest_in_conn(&ro_conn, &forbidden)?;
-        if live_sd != exp_sd {
+        // Pin the digest and its event frontier to one read snapshot. Drop
+        // the read transaction before the potentially slow Git checkout.
+        let tx = ro_conn.transaction().map_err(|error| {
+            ApiError::bad_gateway("db_query_failed", error.to_string(), &forbidden)
+        })?;
+        let stamp = snapshot_stamp(&tx, &forbidden, task_revision_sql(&tx))?;
+        if stamp.digest != exp_sd {
             return Err(ApiError::conflict(
                 "stale_state",
                 "Repository snapshot changed since preview. Refresh and preview the action again.",
             ));
         }
-    }
+        Some(stamp.head)
+    } else {
+        None
+    };
 
     let task = store
         .get_task(&tid)
@@ -966,7 +975,7 @@ fn exec_confirm_task_action(
                     base_ref: None,
                     worktree_kind: None,
                 },
-                Some(task),
+                Some(anvil_store::store::ClaimPrecondition { task, board_head }),
             )
             .map_err(|error| {
                 if error.kind == RefusalKind::ClaimPreparationChanged {
