@@ -5552,17 +5552,15 @@ impl FrontierRevision {
 // and SQLite data_version, iChange advances on commit but not on checkpoint.
 // These native-endian headers are only a deduplication witness. An unknown
 // format, a torn update or a replaced file must never hide a real change.
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 struct WalCommit {
-    #[cfg(unix)]
     index: Arc<std::fs::File>,
-    #[cfg(not(unix))]
-    created: std::time::SystemTime,
     change: u32,
 }
 
+#[cfg(unix)]
 impl WalCommit {
-    #[cfg(unix)]
     fn observe(
         state_dir: &Path,
         revision: FrontierRevision,
@@ -5573,7 +5571,7 @@ impl WalCommit {
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() => {
                 let index = wal_index_file(&path, &meta, previous)?;
-                let (change, frames) = Self::read_header(&index)?;
+                let WalIndexHeader { change, frames, .. } = read_wal_index(&index)?;
                 // A Workbench read can recreate an empty index between
                 // last-writer close and this poll. It has no commits of its
                 // own, so validate the previous generation below.
@@ -5599,75 +5597,275 @@ impl WalCommit {
         {
             return None;
         }
-        let (change, _) = Self::read_header(old)?;
+        let change = read_wal_index(old)?.change;
         Some(Self {
             index: Arc::clone(old),
             change,
         })
     }
 
-    #[cfg(not(unix))]
-    fn observe(
-        state_dir: &Path,
-        _revision: FrontierRevision,
-        _previous: Option<&Self>,
-    ) -> Option<Self> {
-        // Do not hold a Windows handle across scans. A pending deletion can
-        // otherwise prevent the next writer from opening a fresh index.
-        ensure_no_symlink_under(state_dir, Path::new("state.db-shm")).ok()?;
-        let path = state_dir.join("state.db-shm");
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        if !meta.is_file() {
+    fn same_commit(&self, old: &Self) -> bool {
+        Arc::ptr_eq(&self.index, &old.index) && self.change == old.change
+    }
+}
+
+#[cfg(not(unix))]
+type WalCommit = PortableWalCommit;
+
+// A Windows handle retained past SQLite's close can prevent the next
+// writer from recreating its index. Keep only a fingerprint of the expected
+// checkpoint. Never open the database this way on Unix (POSIX record locks).
+#[cfg(any(not(unix), test))]
+#[derive(Debug, Clone)]
+struct PortableWalCommit {
+    index_created: std::time::SystemTime,
+    database_created: std::time::SystemTime,
+    header: [u8; 48],
+    change: u32,
+    image: Option<[u8; 32]>,
+}
+
+#[cfg(any(not(unix), test))]
+impl PortableWalCommit {
+    // At most 64 MiB each of committed frames and logical page data.
+    // The page-to-frame map needs at most 512 KiB, even with 512-byte pages.
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+    fn open(state_dir: &Path, name: &str) -> Option<std::fs::File> {
+        ensure_no_symlink_under(state_dir, Path::new(name)).ok()?;
+        let path = state_dir.join(name);
+        if !std::fs::symlink_metadata(&path).ok()?.is_file() {
             return None;
         }
-        let index = std::fs::File::open(path).ok()?;
-        let created = index.metadata().ok()?.created().ok()?;
-        if created != meta.created().ok()? {
-            return None;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
         }
-        let (change, _) = Self::read_header(&index)?;
-        Some(Self { created, change })
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = opts.open(path).ok()?;
+        file.metadata().ok()?.is_file().then_some(file)
     }
 
-    fn read_header(index: &std::fs::File) -> Option<(u32, u32)> {
-        let mut bytes = [0u8; 96];
-        #[cfg(unix)]
-        std::os::unix::fs::FileExt::read_exact_at(index, &mut bytes, 0).ok()?;
-        #[cfg(not(unix))]
-        {
-            let mut reader = index;
-            reader.read_exact(&mut bytes).ok()?;
-        }
-        let (header, duplicate) = bytes.split_at(48);
-        if header != duplicate || header[..4] != 3_007_000u32.to_ne_bytes() || header[12] != 1 {
-            return None;
-        }
-        let word = |offset| {
-            u32::from_ne_bytes([
-                header[offset],
-                header[offset + 1],
-                header[offset + 2],
-                header[offset + 3],
-            ])
+    fn observe(
+        state_dir: &Path,
+        revision: FrontierRevision,
+        previous: Option<&Self>,
+    ) -> Option<Self> {
+        let database = Self::open(state_dir, STATE_DB_FILENAME)?;
+        let meta = database.metadata().ok()?;
+        let database_created = meta.created().ok()?;
+        let index_path = state_dir.join("state.db-shm");
+        let live = match std::fs::symlink_metadata(index_path) {
+            Ok(_) => {
+                let index = Self::open(state_dir, "state.db-shm")?;
+                let header = read_wal_index(&index)?;
+                Some((index, header))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            _ => return None,
         };
-        let (mut a, mut b) = (0u32, 0u32);
-        for i in (0..40).step_by(8) {
-            a = a.wrapping_add(word(i)).wrapping_add(b);
-            b = b.wrapping_add(word(i + 4)).wrapping_add(a);
+        // Last close removes the index. A subsequent read can create a
+        // fresh empty one. Neither can identify the old generation. Only a
+        // byte-for-byte checkpoint of the same database proves no change.
+        if revision.wal.is_none()
+            && live
+                .as_ref()
+                .is_none_or(|(_, h)| (h.change, h.frames) == (0, 0))
+        {
+            let old = previous?;
+            let expected = old.image?;
+            if database_created != old.database_created || meta.len() > Self::MAX_BYTES {
+                return None;
+            }
+            let mut hash = Sha256::new();
+            let mut reader = database.take(meta.len());
+            let mut buffer = [0u8; 16_384];
+            while reader.limit() > 0 {
+                let count = reader.read(&mut buffer).ok()?;
+                if count == 0 {
+                    return None;
+                }
+                hash.update(&buffer[..count]);
+            }
+            return (hash.finalize()[..] == expected).then(|| old.clone());
         }
-        if (a, b) != (word(40), word(44)) {
+        let (index, header) = live?;
+        let index_created = index.metadata().ok()?.created().ok()?;
+        if let Some(old) = previous
+            && old.index_created == index_created
+            && old.database_created == database_created
+            && old.header == header.raw
+        {
+            return Some(old.clone());
+        }
+        let image = Self::projected_image(state_dir, database, &header);
+        if read_wal_index(&index)?.raw != header.raw {
             return None;
         }
-        Some((word(8), word(16)))
+        Some(Self {
+            index_created,
+            database_created,
+            header: header.raw,
+            change: header.change,
+            image,
+        })
     }
 
     fn same_commit(&self, old: &Self) -> bool {
-        #[cfg(unix)]
-        let same_index = Arc::ptr_eq(&self.index, &old.index);
-        #[cfg(not(unix))]
-        let same_index = self.created == old.created;
-        same_index && self.change == old.change
+        self.index_created == old.index_created
+            && self.database_created == old.database_created
+            && self.change == old.change
+            && self.image.zip(old.image).is_none_or(|(a, b)| a == b)
     }
+
+    fn projected_image(
+        state_dir: &Path,
+        mut database: std::fs::File,
+        index: &WalIndexHeader,
+    ) -> Option<[u8; 32]> {
+        use std::io::{Seek, SeekFrom};
+        let raw = &index.raw;
+        let size = match u16::from_ne_bytes([raw[14], raw[15]]) {
+            1 => 65_536,
+            n if n >= 512 && n.is_power_of_two() => u64::from(n),
+            _ => return None,
+        };
+        let pages = u32::from_ne_bytes(raw[20..24].try_into().ok()?);
+        let stride = 24 + size;
+        let end = 32 + u64::from(index.frames) * stride;
+        if pages == 0
+            || index.frames == 0
+            || u64::from(pages) * size > Self::MAX_BYTES
+            || end > Self::MAX_BYTES
+        {
+            return None;
+        }
+        let mut wal = Self::open(state_dir, "state.db-wal")?;
+        if wal.metadata().ok()?.len() < end {
+            return None;
+        }
+        let mut header = [0; 32];
+        wal.read_exact(&mut header).ok()?;
+        let word = |bytes: &[u8]| Some(u32::from_be_bytes(bytes.try_into().ok()?));
+        let big = match word(&header[..4])? {
+            0x377f0682 => false,
+            0x377f0683 => true,
+            _ => return None,
+        };
+        if word(&header[4..8])? != 3_007_000
+            || u64::from(word(&header[8..12])?) != size
+            || raw[13] != u8::from(big)
+            || header[16..24] != raw[32..40]
+        {
+            return None;
+        }
+        let mut checksum = wal_checksum(&header[..24], big, [0, 0]);
+        if checksum != [word(&header[24..28])?, word(&header[28..32])?] {
+            return None;
+        }
+        let mut offsets = vec![0u32; pages as usize];
+        let mut page = vec![0u8; size as usize];
+        let mut frame = [0u8; 24];
+        // Only the committed prefix is part of the image. Repeated updates
+        // to a page use its last frame. Discard pages removed by a shrink.
+        for number in 0..index.frames {
+            wal.read_exact(&mut frame).ok()?;
+            let page_no = word(&frame[..4])?.checked_sub(1)?;
+            if let Some(offset) = offsets.get_mut(page_no as usize) {
+                *offset = u32::try_from(32 + u64::from(number) * stride + 24).ok()?;
+            }
+            wal.read_exact(&mut page).ok()?;
+            checksum = wal_checksum(&frame[..8], big, checksum);
+            checksum = wal_checksum(&page, big, checksum);
+            if frame[8..16] != raw[32..40]
+                || checksum != [word(&frame[16..20])?, word(&frame[20..])?]
+            {
+                return None;
+            }
+        }
+        if word(&frame[4..8])? != pages
+            || checksum[0].to_ne_bytes() != raw[24..28]
+            || checksum[1].to_ne_bytes() != raw[28..32]
+        {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        for (page_no, offset) in offsets.into_iter().enumerate() {
+            let (reader, start) = if offset == 0 {
+                (&mut database, page_no as u64 * size)
+            } else {
+                (&mut wal, u64::from(offset))
+            };
+            reader.seek(SeekFrom::Start(start)).ok()?;
+            reader.read_exact(&mut page).ok()?;
+            hash.update(&page);
+        }
+        Some(hash.finalize().into())
+    }
+}
+
+struct WalIndexHeader {
+    change: u32,
+    frames: u32,
+    #[cfg(any(not(unix), test))]
+    raw: [u8; 48],
+}
+
+// SQLite walChecksumBytes. WAL checksums use the order in the file's
+// magic number. The shared-memory index uses native endianness.
+fn wal_checksum(bytes: &[u8], big: bool, [mut a, mut b]: [u32; 2]) -> [u32; 2] {
+    let decode = if big {
+        u32::from_be_bytes
+    } else {
+        u32::from_le_bytes
+    };
+    for pair in bytes.as_chunks::<8>().0 {
+        a = a
+            .wrapping_add(decode([pair[0], pair[1], pair[2], pair[3]]))
+            .wrapping_add(b);
+        b = b
+            .wrapping_add(decode([pair[4], pair[5], pair[6], pair[7]]))
+            .wrapping_add(a);
+    }
+    [a, b]
+}
+
+fn read_wal_index(index: &std::fs::File) -> Option<WalIndexHeader> {
+    let mut bytes = [0u8; 96];
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::read_exact_at(index, &mut bytes, 0).ok()?;
+    #[cfg(not(unix))]
+    {
+        use std::io::Seek;
+        let mut reader = index;
+        reader.rewind().ok()?;
+        reader.read_exact(&mut bytes).ok()?;
+    }
+    let (header, duplicate) = bytes.split_at(48);
+    if header != duplicate || header[..4] != 3_007_000u32.to_ne_bytes() || header[12] != 1 {
+        return None;
+    }
+    let word = |offset| {
+        u32::from_ne_bytes([
+            header[offset],
+            header[offset + 1],
+            header[offset + 2],
+            header[offset + 3],
+        ])
+    };
+    if wal_checksum(&header[..40], cfg!(target_endian = "big"), [0, 0]) != [word(40), word(44)] {
+        return None;
+    }
+    Some(WalIndexHeader {
+        change: word(8),
+        frames: word(16),
+        #[cfg(any(not(unix), test))]
+        raw: header.try_into().ok()?,
+    })
 }
 
 #[cfg(unix)]
@@ -6695,6 +6893,135 @@ mod frontier_tests {
         Ok(())
     }
 
+    // Exercise the non-Unix observer on inert fixture copies, including on
+    // POSIX where using it against an active DB would disturb SQLite's locks.
+    fn portable_checkpoint(reopen: bool) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(STATE_DB_FILENAME);
+        let copy = tempfile::tempdir()?;
+        let dir = copy.path();
+        let writer = anvil_store::open_connection(&path, true)?;
+        writer.execute_batch(
+            "CREATE TABLE demo(value TEXT);
+             CREATE TABLE other(value TEXT);
+             INSERT INTO demo VALUES('alpha');
+             INSERT INTO other VALUES('first');
+             PRAGMA wal_checkpoint(TRUNCATE);
+             UPDATE demo SET value='bravo';
+             UPDATE demo SET value='gamma'",
+        )?;
+        let copy_state = || -> std::io::Result<()> {
+            for name in [STATE_DB_FILENAME, "state.db-shm", "state.db-wal"] {
+                let source = temp.path().join(name);
+                if source.exists() {
+                    fs::copy(source, dir.join(name))?;
+                } else if dir.join(name).exists() {
+                    fs::remove_file(dir.join(name))?;
+                }
+            }
+            Ok(())
+        };
+        copy_state()?;
+        let observed = PortableWalCommit::observe(dir, FrontierRevision::read(dir), None)
+            .ok_or("missing original commit")?;
+        drop(writer);
+        if reopen {
+            let reader = anvil_store::open_readonly_connection(&path)?;
+            let value: String = reader.query_row("SELECT value FROM demo", [], |row| row.get(0))?;
+            assert_eq!(value, "gamma");
+            copy_state()?;
+            assert_eq!(dir.join("state.db-wal").metadata()?.len(), 0);
+        } else {
+            copy_state()?;
+            assert!(!dir.join("state.db-shm").exists());
+        }
+        let scan = || PortableWalCommit::observe(dir, FrontierRevision::read(dir), Some(&observed));
+        assert!(
+            scan().is_some_and(|new| new.same_commit(&observed)),
+            "checkpoint duplicated"
+        );
+        // A new writer changes a different page with the same database
+        // length. Checking only the last WAL frame would miss this commit.
+        let another = anvil_store::open_connection(&path, false)?;
+        another.execute_batch("UPDATE other SET value='later'")?;
+        drop(another);
+        copy_state()?;
+        assert!(scan().is_none_or(|new| !new.same_commit(&observed)));
+        Ok(())
+    }
+
+    #[test]
+    fn portable_writer_close() -> Result<(), Box<dyn std::error::Error>> {
+        portable_checkpoint(false)
+    }
+
+    #[test]
+    fn portable_read_after_writer_close() -> Result<(), Box<dyn std::error::Error>> {
+        portable_checkpoint(true)
+    }
+
+    #[test]
+    fn portable_checkpoint_validates_wal_and_bounds() -> Result<(), Box<dyn std::error::Error>> {
+        for size in [512, 65_536] {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path();
+            let source = tempfile::tempdir()?;
+            let path = source.path().join(STATE_DB_FILENAME);
+            let writer = Connection::open(&path)?;
+            writer.execute_batch(&format!(
+                "PRAGMA page_size={size}; PRAGMA journal_mode=WAL;
+                 CREATE TABLE demo(value TEXT); INSERT INTO demo VALUES('alpha')"
+            ))?;
+            for name in [STATE_DB_FILENAME, "state.db-shm", "state.db-wal"] {
+                fs::copy(source.path().join(name), dir.join(name))?;
+            }
+            drop(writer);
+            let observe = || PortableWalCommit::observe(dir, FrontierRevision::read(dir), None);
+            let original = observe().ok_or("no index")?;
+            let expected: [u8; 32] = Sha256::digest(fs::read(&path)?).into();
+            assert_eq!(original.image, Some(expected));
+            let wal = dir.join("state.db-wal");
+            let mut bytes = fs::read(&wal)?;
+            // Magic, header salt, frame salt, frame checksum, page data.
+            for offset in [0, 16, 40, 48, 56] {
+                bytes[offset] ^= 1;
+                fs::write(&wal, &bytes)?;
+                assert!(observe().and_then(|commit| commit.image).is_none());
+                bytes[offset] ^= 1;
+            }
+            fs::write(&wal, &bytes[..bytes.len() - 1])?;
+            assert!(observe().and_then(|commit| commit.image).is_none());
+            fs::write(&wal, &bytes)?;
+            let mut index =
+                read_wal_index(&File::open(dir.join("state.db-shm"))?).ok_or("index")?;
+            for offset in [14, 20, 24] {
+                // Invalid page size, excessive image size, mismatched final checksum.
+                index.raw[offset..offset + 4].fill(0xff);
+                assert!(
+                    PortableWalCommit::projected_image(
+                        dir,
+                        File::open(dir.join(STATE_DB_FILENAME))?,
+                        &index
+                    )
+                    .is_none()
+                );
+                index.raw = original.header;
+            }
+            index.frames = u32::MAX;
+            assert!(
+                PortableWalCommit::projected_image(
+                    dir,
+                    File::open(dir.join(STATE_DB_FILENAME))?,
+                    &index
+                )
+                .is_none()
+            );
+            fs::write(dir.join("state.db-shm"), [0; 96])?;
+            assert!(observe().is_none());
+        }
+        Ok(())
+    }
+
     #[test]
     fn read_after_last_writer_close_does_not_repeat_a_commit()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -6721,12 +7048,7 @@ mod frontier_tests {
         assert_eq!(dir.join("state.db-wal").metadata()?.len(), 0);
         assert!(dir.join("state.db-shm").is_file());
         let after = scan_single_repo_frontier("db", dir, Some(&first)).ok_or("checkpoint")?;
-        #[cfg(unix)]
         assert_eq!(after.state, first.state);
-        // Without the unlinked index we cannot rule out a later writer's
-        // complete lifetime. Invalidate once, then deduplicate normally.
-        #[cfg(not(unix))]
-        assert_ne!(after.state, first.state);
         let stable = scan_single_repo_frontier("db", dir, Some(&after)).ok_or("stable")?;
         assert_eq!(stable.state, after.state);
         let writer = anvil_store::open_connection(&path, false)?;
@@ -6783,10 +7105,7 @@ mod frontier_tests {
             assert!(!dir.join(name).exists());
         }
         let after = scan_single_repo_frontier("db", &dir, Some(&before)).ok_or("no sample")?;
-        #[cfg(unix)]
         assert_eq!(after.state, before.state);
-        #[cfg(not(unix))]
-        assert_ne!(after.state, before.state);
         for name in ["state.db-wal", "state.db-shm"] {
             assert!(!dir.join(name).exists());
         }
