@@ -35,15 +35,16 @@ use thiserror::Error;
 pub mod worktree;
 
 pub use worktree::{
-    ClaimIsolationInput, ClaimIsolationMode, ClaimIsolationPlan, ClaimWorktreeRequest,
-    DEFAULT_GIT_TIMEOUT_SECS, GitCommandConfig, GitMountDiagnostic, GitMountDiagnosticKind,
-    IsolationAction, MAX_GIT_OUTPUT_BYTES, MAX_GIT_TIMEOUT_SECS, MAX_SLUG_BYTES, MergeCheckReport,
-    MergeCheckStatus, OperatorForceConfirmation, OrphanReconciliationReport, OrphanWorktreeStatus,
-    PreparedClaimWorktree, RemovalBlockReason, RemovedWorktree, WORKTREE_BRANCH_PREFIX,
-    check_shared_tree_clean, classify_git_stderr_diagnostic, diagnose_git_mount,
-    format_agent_branch_name, format_worktree_dir_name, inspect_git_mount_health,
-    inspect_orphan_worktrees, merge_check, plan_claim_isolation, prepare_claim_worktree,
-    reconcile_orphan_worktrees, redact_git_diagnostic_text, remove_orphan_worktree,
+    ClaimBase, ClaimBaseFallback, ClaimIsolationInput, ClaimIsolationMode, ClaimIsolationPlan,
+    ClaimWorktreeRequest, DEFAULT_GIT_TIMEOUT_SECS, GitCommandConfig, GitMountDiagnostic,
+    GitMountDiagnosticKind, IsolationAction, MAX_GIT_OUTPUT_BYTES, MAX_GIT_TIMEOUT_SECS,
+    MAX_SLUG_BYTES, MergeCheckReport, MergeCheckStatus, OperatorForceConfirmation,
+    OrphanReconciliationReport, OrphanWorktreeStatus, PreparedClaimWorktree, RemovalBlockReason,
+    RemovedWorktree, WORKTREE_BRANCH_PREFIX, check_shared_tree_clean,
+    classify_git_stderr_diagnostic, diagnose_git_mount, format_agent_branch_name,
+    format_worktree_dir_name, inspect_git_mount_health, inspect_orphan_worktrees, merge_check,
+    plan_claim_isolation, prepare_claim_worktree, reconcile_orphan_worktrees,
+    redact_git_diagnostic_text, remove_orphan_worktree, resolve_claim_base,
     rollback_created_claim_worktree, slugify_title,
 };
 
