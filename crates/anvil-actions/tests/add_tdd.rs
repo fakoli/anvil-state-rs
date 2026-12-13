@@ -75,6 +75,28 @@ fn ineffective_checks_and_invalid_input_leave_no_task_or_list() {
         "[ 1 = 1 ]",
         "false || (exit 0)",
         "false | cat",
+        "export MODE=test && echo ok",
+        "python3 -c 'pass'",
+        "timeout 5 true",
+        "cargo test --help",
+        "node -e 'process.exit(0)'",
+        "set -e && echo ok",
+        r#"test "$?" -eq 0"#,
+        "exec test -f Cargo.toml && test -f missing",
+        "[ -f missing -o -d . ]",
+        "test -f missing -o 1",
+        "true.exe",
+        "false # && echo ok",
+        "command echo pass",
+        "env -i true",
+        "test -d . && echo ok",
+        "test -f $0",
+        "echo 'test -f missing'",
+        r#"echo "a && b""#,
+        r#"MODE="unit suite" true"#,
+        "test -f missing -o -d .",
+        "test -f missing -o $HOME",
+        "test -n $HOME -o 1",
         "cargo test | tee results.log",
         "/usr/bin/env true",
         "/usr/bin/env echo ok",
@@ -286,4 +308,38 @@ fn direct_submit_requires_the_exact_passing_check_after_replay() {
         store.get_task(&task_id).unwrap().status,
         TaskStatus::NeedsReview
     );
+}
+
+#[test]
+fn revision_cannot_replace_a_small_check_with_a_masked_failure() {
+    let (_dir, store) = fixture();
+    let id = add(&store, request("cargo test")).unwrap().task_id;
+    let task = store.get_task(&id).unwrap();
+    for check in [
+        "exec test -d src && test -f missing",
+        "[ -f missing -o -d . ]",
+    ] {
+        let revised = store.revise_task(
+            anvil_store::ReviseTaskInput {
+                task_id: id.clone(),
+                expected_revision: task.revision,
+                expected_status: None,
+                expected_updated_at: None,
+                title: None,
+                description: None,
+                priority: None,
+                acceptance_criteria: None,
+                verification_commands: Some(vec![check.into()]),
+                likely_files: None,
+                note: None,
+            },
+            actor(),
+            Timestamp::now(),
+        );
+        assert!(matches!(
+            revised,
+            Err(anvil_store::StoreError::InvalidTaskRevision { .. })
+        ));
+        assert_eq!(store.get_task(&id).unwrap(), task);
+    }
 }

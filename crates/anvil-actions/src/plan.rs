@@ -106,6 +106,13 @@ pub fn plan_with_extras(
         if known.contains(&task_id) {
             continue;
         }
+        // An advisory ID can also belong to another PRD. Skip it without
+        // admitting it into this plan's aliases or dependencies.
+        match store.get_task(&task_id) {
+            Ok(_) => continue,
+            Err(StoreError::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
         let mut seen = BTreeSet::new();
         let mut depends_on = Vec::new();
         for dependency in extra.depends_on {

@@ -212,7 +212,7 @@ pub fn compute_snapshot_digest_in_conn(
 
     let mut stmt = conn
         .prepare_cached(
-            "SELECT task_id, prd_id, title, status, updated_at, active_claim_id
+            "SELECT task_id, prd_id, title, status, updated_at, active_claim_id, revision
              FROM tasks ORDER BY prd_id, task_id",
         )
         .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
@@ -225,11 +225,12 @@ pub fn compute_snapshot_digest_in_conn(
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                read_task_revision(row, 6)?,
             ))
         })
         .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
     for r in rows {
-        let (tid, pid, title, status, updated_at, active_claim) =
+        let (tid, pid, title, status, updated_at, active_claim, revision) =
             r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
         let ev_seq = latest_evidence_seq.get(&tid).copied();
         let ver = compute_task_version(
@@ -239,6 +240,7 @@ pub fn compute_snapshot_digest_in_conn(
             &status,
             &updated_at,
             active_claim.as_deref(),
+            revision,
             ev_seq,
         );
         snap_hasher.update(ver.as_bytes());
@@ -1260,8 +1262,14 @@ pub fn repository_summary(repo: &EnrolledRepository, allow_writes: bool) -> Repo
     repository_summary_with_source(repo, allow_writes, RepositorySourceV2::Config)
 }
 
+pub(crate) fn read_task_revision(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let revision: i64 = row.get(index)?;
+    u64::try_from(revision).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, revision))
+}
+
 /// Compute a deterministic 64-hex SHA-256 CAS version digest for a task row.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn compute_task_version(
     task_id: &str,
     prd_id: &str,
@@ -1269,6 +1277,7 @@ pub fn compute_task_version(
     status: &str,
     updated_at: &str,
     active_claim_id: Option<&str>,
+    revision: u64,
     latest_evidence_seq: Option<u64>,
 ) -> String {
     let mut hasher = Sha256::new();
@@ -1284,6 +1293,8 @@ pub fn compute_task_version(
         hasher.update((field.len() as u64).to_be_bytes());
         hasher.update(field.as_bytes());
     }
+    // File and contract edits can share the preceding timestamp.
+    hasher.update(revision.to_be_bytes());
     hasher.update(latest_evidence_seq.unwrap_or(0).to_be_bytes());
     hex::encode(hasher.finalize())
 }
@@ -2069,6 +2080,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                 &t.status,
                 &t.updated_at,
                 t.active_claim_id.as_deref(),
+                t.revision,
                 ev_seq,
             );
             snap_hasher.update(version.as_bytes());

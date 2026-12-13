@@ -2222,6 +2222,142 @@ fn forced_handoff_remedy_survives_workbench_message_limit() {
     assert!(response.message.ends_with("..."));
 }
 
+async fn preview_claim(h: &TestHarness, server: &AnvilServer, store: &Store) -> Request<Body> {
+    use serde_json::json;
+    let task_id = TaskId::new("T001").unwrap();
+    let now = Timestamp::now();
+    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(&task_id, status, None, h.actor.clone(), now)
+            .unwrap();
+    }
+
+    let csrf = server.csrf_token().unwrap();
+    let repo_url = format!("/api/v2/repositories/{}", h.repo_id);
+    let task_url = format!("{repo_url}/tasks/default/T001");
+    let (_, snapshot): (_, RepositorySnapshotResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req(&format!("{repo_url}/snapshot")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let preview = post_json_req(
+        &format!("{task_url}/preview"),
+        csrf,
+        &json!({"action":"claim","task_version":snapshot.workflow["versions"]["default:T001"]}),
+    );
+    let (_, preview): (_, PreviewResponseV2) =
+        read_json(server.router().oneshot(preview).await.unwrap()).await;
+    post_json_req(
+        &format!("{task_url}/confirm"),
+        csrf,
+        &json!({"preview_id":preview.preview_id,"confirmed":true}),
+    )
+}
+
+fn revise_previewed_files(h: &TestHarness, store: &Store) -> Vec<u8> {
+    let task_id = TaskId::new("T001").unwrap();
+    // Reuse the timestamp to ensure revision alone invalidates the preview.
+    let now = store.get_task(&task_id).unwrap().updated_at;
+    store
+        .revise_task(
+            anvil_store::ReviseTaskInput {
+                task_id: task_id.clone(),
+                expected_revision: 1,
+                expected_status: Some(TaskStatus::Ready),
+                expected_updated_at: None,
+                title: None,
+                description: None,
+                priority: None,
+                acceptance_criteria: None,
+                verification_commands: None,
+                likely_files: Some(vec!["src/revised.rs".to_owned()]),
+                note: None,
+            },
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+    std::fs::read(store.events_log_path()).unwrap()
+}
+
+async fn assert_stale_claim(
+    response: axum::response::Response,
+    store: &Store,
+    revised_log: Vec<u8>,
+) {
+    let task_id = TaskId::new("T001").unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let (_, error): (_, ApiV2ErrorEnvelope) = read_json(response).await;
+    assert_eq!(error.error.code, "stale_state");
+    assert_eq!(std::fs::read(store.events_log_path()).unwrap(), revised_log);
+    assert!(store.latest_claim_for_task(&task_id).unwrap().is_none());
+    assert_eq!(
+        store.get_task(&task_id).unwrap().conflict_files,
+        ["src/revised.rs"]
+    );
+}
+
+#[tokio::test]
+async fn web_claim_rejects_same_timestamp_revision_before_confirmation() {
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let server = h.build_server(true);
+    let confirm = preview_claim(&h, &server, &store).await;
+    let revised_log = revise_previewed_files(&h, &store);
+    let response = server.router().oneshot(confirm).await.unwrap();
+    assert_stale_claim(response, &store, revised_log).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn web_claim_rejects_task_revised_during_checkout_and_rolls_back_git() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = TestHarness::new();
+    let git = |args: &[&str]| run_git_cmd(&h.repo_root, args);
+    git(&["init", "-b", "main"]);
+    git(&["commit", "--allow-empty", "-m", "base"]);
+    let worktrees = git(&["worktree", "list", "--porcelain"]);
+    let branches = git(&["branch", "--list"]);
+
+    // Pause the real checkout after preflight, before the lease can be written.
+    let hook = h.repo_root.join(".git/hooks/post-checkout");
+    std::fs::write(
+        &hook,
+        r#"#!/bin/sh
+touch "$0.started"
+attempt=0
+until test -f "$0.resume"; do
+    attempt=$((attempt + 1))
+    test "$attempt" -le 1000 || exit 1
+    sleep 0.01
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(&h.state_dir).unwrap();
+    let server = h.build_server(true);
+    let confirm = preview_claim(&h, &server, &store).await;
+    let pending = tokio::spawn(server.router().oneshot(confirm));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !hook.with_extension("started").exists() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("confirmation did not reach checkout");
+    let revised_log = revise_previewed_files(&h, &store);
+    std::fs::write(hook.with_extension("resume"), "").unwrap();
+    let response = pending.await.unwrap().unwrap();
+    assert_stale_claim(response, &store, revised_log).await;
+    assert_eq!(git(&["worktree", "list", "--porcelain"]), worktrees);
+    assert_eq!(git(&["branch", "--list"]), branches);
+}
+
 #[tokio::test]
 async fn single_writer_actor_serializes_concurrent_claims_without_double_claim() {
     let h = TestHarness::new();

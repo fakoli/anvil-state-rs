@@ -705,6 +705,10 @@ fn handle_batch_close(
     ))
 }
 
+fn unplanned_marker(unplanned: bool) -> &'static str {
+    if unplanned { " [unplanned]" } else { "" }
+}
+
 pub fn handle_show(
     args: ShowArgs,
     global: &GlobalOpts,
@@ -715,7 +719,7 @@ pub fn handle_show(
     let task = store.get_task(&task_id)?;
     let managed_prd_path =
         (!task.unplanned).then(|| ws.managed_prd_path(&task.prd_id).display().to_string());
-    let marker = if task.unplanned { " [unplanned]" } else { "" };
+    let marker = unplanned_marker(task.unplanned);
     let text = format!("{} [{}]{marker} {}", task.task_id, task.status, task.title);
 
     if global.full {
@@ -814,7 +818,7 @@ pub fn handle_list(
 
     let mut text = format!("{total_count} task(s)");
     for task in slice {
-        let marker = if task.unplanned { " [unplanned]" } else { "" };
+        let marker = unplanned_marker(task.unplanned);
         let _ = write!(
             text,
             "\n{} [{}]{marker} {}",
@@ -1321,8 +1325,11 @@ pub fn handle_packet(
             rejections: Vec::new(),
         })?;
         let text = format!(
-            "Attempt view for {} (status={}, digest={})",
-            view.task_id, view.task_status, view.digest_sha256
+            "Attempt view for {}{} (status={}, digest={})",
+            view.task_id,
+            unplanned_marker(task.unplanned),
+            view.task_status,
+            view.digest_sha256
         );
         return Ok((
             text,
@@ -2114,8 +2121,9 @@ fn render_graph_mermaid(
     for t in tasks {
         let nid = mermaid_node_id(t.task_id.as_str());
         let label = format!(
-            "{}<br/>{}<br/>({})",
+            "{}{}<br/>{}<br/>({})",
             escape_mermaid_label(t.task_id.as_str()),
+            unplanned_marker(t.unplanned),
             escape_mermaid_label(&t.title),
             t.status
         );
@@ -2127,8 +2135,9 @@ fn render_graph_mermaid(
         let nid = mermaid_node_id(dep.as_str());
         if let Some(ext) = all_tasks_by_id.get(dep) {
             let label = format!(
-                "{}<br/>{}<br/>({})",
+                "{}{}<br/>{}<br/>({})",
                 escape_mermaid_label(ext.task_id.as_str()),
+                unplanned_marker(ext.unplanned),
                 escape_mermaid_label(&ext.title),
                 ext.status
             );
@@ -2162,7 +2171,7 @@ fn render_graph_mermaid(
 fn render_graph_text(
     tasks: &[&TaskView],
     edge_count: usize,
-    ready_to_claim: &[&TaskId],
+    ready_to_claim: &[&TaskView],
     cycle: Option<&[TaskId]>,
 ) -> String {
     if tasks.is_empty() {
@@ -2193,7 +2202,10 @@ fn render_graph_text(
     if ready_to_claim.is_empty() {
         out.push_str("\nReady to claim: (none)\n");
     } else {
-        let joined: Vec<&str> = ready_to_claim.iter().map(|id| id.as_str()).collect();
+        let joined: Vec<String> = ready_to_claim
+            .iter()
+            .map(|task| format!("{}{}", task.task_id, unplanned_marker(task.unplanned)))
+            .collect();
         let _ = writeln!(&mut out, "\nReady to claim: {}", joined.join(", "));
     }
 
@@ -2253,7 +2265,7 @@ pub fn handle_graph(
     }
 
     let mut nodes: Vec<Value> = Vec::with_capacity(tasks.len());
-    let mut ready_to_claim: Vec<&TaskId> = Vec::new();
+    let mut ready_to_claim: Vec<&TaskView> = Vec::new();
     for t in &tasks {
         let mut sorted_deps: Vec<&TaskId> = t.depends_on.iter().collect();
         sorted_deps.sort();
@@ -2267,7 +2279,7 @@ pub fn handle_graph(
             && !active_claim_tasks.contains(&t.task_id)
             && dependencies_satisfied
         {
-            ready_to_claim.push(&t.task_id);
+            ready_to_claim.push(t);
         }
         nodes.push(json!({
             "unplanned": t.unplanned,
@@ -2302,7 +2314,7 @@ pub fn handle_graph(
         "edge_count": edges.len(),
         "has_cycle": cycle.is_some(),
         "cycle": cycle,
-        "ready_to_claim": ready_to_claim,
+        "ready_to_claim": ready_to_claim.iter().map(|task| &task.task_id).collect::<Vec<_>>(),
         "nodes": nodes,
         "edges": edges,
         "diagram": diagram,

@@ -86,17 +86,21 @@ export function schemaToTs(schema, indent = "  ") {
   }
 }
 
-// Emit just the required fields of successful JSON responses. Keep optional
-// extensions open, including nullable properties absent from older responses.
+// Missing optional fields are valid. When present, their nested records must
+// still satisfy the same response contract as required fields.
 function requiredShape(schema, schemas) {
   if (schema.$ref) return requiredShape(schemas[schemaToTs(schema)], schemas);
+  if (schema.anyOf?.length === 2 && schema.anyOf[1].type === "null") {
+    return { $nullable: requiredShape(schema.anyOf[0], schemas) };
+  }
   if (schema.type === "array") return [requiredShape(schema.items, schemas)];
   if (schema.type === "object") {
     if (typeof schema.additionalProperties === "object") {
       return { $values: requiredShape(schema.additionalProperties, schemas) };
     }
-    return Object.fromEntries((schema.required ?? []).map((key) => [
-      key, requiredShape(schema.properties[key], schemas),
+    const required = new Set(schema.required);
+    return Object.fromEntries(Object.entries(schema.properties ?? {}).map(([key, field]) => [
+      required.has(key) ? key : key + "?", requiredShape(field, schemas),
     ]));
   }
   if (["string", "number", "integer", "boolean"].includes(schema.type)) return schema.type;

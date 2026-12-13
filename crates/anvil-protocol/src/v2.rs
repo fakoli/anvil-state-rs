@@ -788,7 +788,7 @@ pub struct PreviewResponseV2 {
     pub requires_confirmation: bool,
     #[serde(default)]
     pub requires_reason: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolutions: Option<Vec<PreviewResolutionV2>>,
 }
 

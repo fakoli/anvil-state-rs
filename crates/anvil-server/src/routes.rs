@@ -60,7 +60,7 @@ use crate::snapshot::{
     build_conflicts, build_host_diagnostics, build_inbox, build_merge_check, build_prd_document,
     build_repository_snapshot_json_bytes_with_source, build_task_inspection,
     compute_selection_digest, compute_snapshot_digest_in_conn, compute_task_version,
-    extract_prd_decisions, normalize_prd_id, read_managed_prd_markdown,
+    extract_prd_decisions, normalize_prd_id, read_managed_prd_markdown, read_task_revision,
     resolve_stored_task_id_in_conn, starter_prd_markdown, task_id_matches, unplanned_owner,
     validate_entity_id, validate_job_id, validate_repo_id, validate_sha256_hex,
     validate_task_id_param,
@@ -932,18 +932,19 @@ async fn preview_task_action(
                     "Task does not exist in this campaign.",
                 ));
             };
-            let (stored_prd, title, status, updated_at, active_claim, no_files): (
+            let (stored_prd, title, status, updated_at, active_claim, revision, no_files): (
                 String,
                 String,
                 String,
                 String,
                 Option<String>,
+                u64,
                 bool,
             ) = conn
                 .query_row(
-                    "SELECT prd_id, title, status, updated_at, active_claim_id, json_array_length(conflict_files_json) = 0 FROM tasks WHERE task_id = ?1",
+                    "SELECT prd_id, title, status, updated_at, active_claim_id, revision, json_array_length(conflict_files_json) = 0 FROM tasks WHERE task_id = ?1",
                     params![stored],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, read_task_revision(r, 5)?, r.get(6)?)),
                 )
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             if req_action == TaskActionKind::Ready {
@@ -994,6 +995,7 @@ async fn preview_task_action(
                 &status,
                 &updated_at,
                 active_claim.as_deref(),
+                revision,
                 ev_seq,
             );
             Ok((stored, ver, title, no_files))
@@ -2511,17 +2513,18 @@ async fn preview_execution(
             let Some(stored) = resolve_stored_task_id_in_conn(conn, &prd_c, &task_c)? else {
                 return Err(ApiError::not_found("task_not_found", "Task does not exist."));
             };
-            let (stored_prd, title, status, updated_at, active_claim): (
+            let (stored_prd, title, status, updated_at, active_claim, revision): (
                 String,
                 String,
                 String,
                 String,
                 Option<String>,
+                u64,
             ) = conn
                 .query_row(
-                    "SELECT prd_id, title, status, updated_at, active_claim_id FROM tasks WHERE task_id = ?1",
+                    "SELECT prd_id, title, status, updated_at, active_claim_id, revision FROM tasks WHERE task_id = ?1",
                     params![stored],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, read_task_revision(r, 5)?)),
                 )
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let ev_seq: Option<u64> = conn
@@ -2540,6 +2543,7 @@ async fn preview_execution(
                 &status,
                 &updated_at,
                 active_claim.as_deref(),
+                revision,
                 ev_seq,
             );
             Ok((stored, ver))

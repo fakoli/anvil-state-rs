@@ -9579,6 +9579,18 @@ fn small_tasks_are_claimable_and_distinct_from_prd_work() {
     let packet = call(&["packet", id]);
     assert_eq!(packet["packet"]["unplanned"], true);
     assert!(packet["markdown"].as_str().unwrap().contains("[unplanned]"));
+    for args in [
+        &["graph"][..],
+        &["graph", "--format", "mermaid"],
+        &["packet", id, "--attempt"],
+    ] {
+        let (ok, _, output, error) =
+            run_cli_with_env(Some(repo), &[("HOME", repo.to_str().unwrap())], args);
+        assert!(
+            ok && output.contains("[unplanned]"),
+            "{args:?} {output} {error}"
+        );
+    }
     let claim = call(&["claim", id]);
     assert_eq!(claim["claim"]["task_id"], id);
     assert_eq!(claim["unplanned"], true);

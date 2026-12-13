@@ -145,13 +145,18 @@ function matchesRequiredFields(value: unknown, shape: unknown): boolean {
   }
   if (shape === "integer") return Number.isInteger(value);
   if (typeof shape === "string") return typeof value === shape;
-  if (!value || typeof value !== "object" || Array.isArray(value) || !shape) return false;
-  if (typeof shape === "object" && "$values" in shape) {
+  if (!shape || typeof shape !== "object") return false;
+  if ("$nullable" in shape) return value === null || matchesRequiredFields(value, shape.$nullable);
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  if ("$values" in shape) {
     return Object.values(value).every((item) => matchesRequiredFields(item, shape.$values));
   }
-  return Object.entries(shape).every(([key, field]) =>
-    matchesRequiredFields((value as Record<string, unknown>)[key], field),
-  );
+  return Object.entries(shape).every(([name, field]) => {
+    const optional = name.endsWith("?");
+    const key = optional ? name.slice(0, -1) : name;
+    if (!Object.hasOwn(value, key)) return optional;
+    return matchesRequiredFields((value as Record<string, unknown>)[key], field);
+  });
 }
 
 function validateResponse(schema: keyof JsonResponses, value: unknown, isConfirmation: boolean): void {

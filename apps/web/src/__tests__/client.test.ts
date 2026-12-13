@@ -322,6 +322,28 @@ describe("AnvilApiClient", () => {
     });
   });
 
+  it("checks required fields inside optional containers only when present", async () => {
+    const conflicts = { repository_id: REPO_ID, project_id: "demo", conflict_groups: [], count: 0 };
+    const missingPrd = {
+      claim_id: "C1", claimed_by: "dev", task_id: "T001", local_task_id: "T001",
+      created_at: observedAt, last_heartbeat_at: observedAt, lease_expires_at: observedAt, renewal_count: 0,
+    };
+    const client = new AnvilApiClient({ fetchImpl: mockJsonResponses(
+      conflicts, { ...conflicts, active_claims: [missingPrd] },
+      {
+        observed_at: observedAt, machine: { id: "local", label: "dev" },
+        repository: { id: REPO_ID, label: "Demo", project_id: "demo",
+          expected_schema_version: 2, writable: true, native_writer: true },
+        snapshot: { payload: { tasks: [] } }, task_revisions: {}, task_editability: {},
+        workflow: { enabled: true }, claim_telemetry: { T001: {} },
+      },
+    ) });
+    await expect(client.getConflicts(REPO_ID)).resolves.toEqual(conflicts);
+    const invalid = { status: 502, code: "invalid_response" };
+    await expect(client.getConflicts(REPO_ID)).rejects.toMatchObject(invalid);
+    await expect(client.getRepositorySnapshot(REPO_ID)).rejects.toMatchObject(invalid);
+  });
+
   it("supports conflicts, merge-check, and claim renew preview/confirm with identifier validation", async () => {
     const conflicts = { repository_id: REPO_ID, project_id: "demo", conflict_groups: [], count: 0 };
     const fetchMock = mockJsonResponses(

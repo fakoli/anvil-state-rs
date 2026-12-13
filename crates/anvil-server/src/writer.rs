@@ -322,10 +322,7 @@ fn emit_frontier(
     });
 }
 
-fn live_task_version_from_store(store: &Store, task_id: &TaskId) -> Result<String, ApiError> {
-    let task = store
-        .get_task(task_id)
-        .map_err(|e| map_store_error(&e, &[store.state_dir()]))?;
+fn live_task_version_from_store(store: &Store, task: &TaskView) -> String {
     let latest_ev_seq = anvil_store::open_readonly_connection(&store.db_path())
         .ok()
         .and_then(|conn| {
@@ -338,15 +335,16 @@ fn live_task_version_from_store(store: &Store, task_id: &TaskId) -> Result<Strin
             .flatten()
             .and_then(|v| u64::try_from(v).ok())
         });
-    Ok(compute_task_version(
+    compute_task_version(
         task.task_id.as_str(),
         task.prd_id.as_str(),
         &task.title,
         &task.status.to_string(),
         &task.updated_at.to_rfc3339_z(),
         task.active_claim_id.as_ref().map(ClaimId::as_str),
+        task.revision,
         latest_ev_seq,
-    ))
+    )
 }
 
 fn handle_command(
@@ -860,17 +858,18 @@ fn exec_confirm_task_action(
         }
     }
 
-    let live_ver = live_task_version_from_store(&store, &tid)?;
-    if live_ver != expected_task_version {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "Task state changed since preview. Refresh and preview the action again.",
-        ));
-    }
-
     let task = store
         .get_task(&tid)
         .map_err(|e| map_store_error(&e, &forbidden))?;
+    let stale_preview = || {
+        ApiError::conflict(
+            "stale_state",
+            "Task state changed since preview. Refresh and preview the action again.",
+        )
+    };
+    if live_task_version_from_store(&store, &task) != expected_task_version {
+        return Err(stale_preview());
+    }
     let canon_prd = normalize_prd_id(prd_id)?;
     if task.prd_id != canon_prd && task.prd_id.as_str() != prd_id {
         return Err(ApiError::not_found(
@@ -946,7 +945,7 @@ fn exec_confirm_task_action(
             .map_err(|error| {
                 ApiError::bad_gateway("config_error", error.to_string(), &forbidden)
             })?;
-            let result = claims::claim(
+            let result = claims::claim_with_precondition(
                 &store,
                 claims::ClaimRequest {
                     task_id: tid,
@@ -967,8 +966,15 @@ fn exec_confirm_task_action(
                     base_ref: None,
                     worktree_kind: None,
                 },
+                Some(task),
             )
-            .map_err(|error| claim_error(error, &forbidden))?;
+            .map_err(|error| {
+                if error.kind == RefusalKind::ClaimPreparationChanged {
+                    stale_preview()
+                } else {
+                    claim_error(error, &forbidden)
+                }
+            })?;
             Ok(ConfirmTaskActionOutcomeV2::Lock(TaskLockOutcomeV2 {
                 ok: true,
                 action: TaskLockActionKind::Claim,
@@ -2285,16 +2291,15 @@ fn exec_prepare_execution_context(
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
     let tid = TaskId::new(stored_task_id.to_owned())
         .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
-    let live_ver = live_task_version_from_store(&store, &tid)?;
-    if live_ver != expected_task_version {
+    let task = store
+        .get_task(&tid)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    if live_task_version_from_store(&store, &task) != expected_task_version {
         return Err(ApiError::conflict(
             "stale_state",
             "Task state changed since execution preview. Preview again.",
         ));
     }
-    let task = store
-        .get_task(&tid)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
     Ok(PreparedExecutionContext {
         task_id: task.task_id.to_string(),
         prd_id: task.prd_id.to_string(),
@@ -2752,7 +2757,6 @@ pub(crate) fn parse_llm_proposed_plan_tasks(
             ));
         }
 
-        let mut seen_deps = BTreeSet::new();
         let depends_on: Vec<TaskId> = item
             .get("depends_on")
             .and_then(Value::as_array)
@@ -2761,9 +2765,6 @@ pub(crate) fn parse_llm_proposed_plan_tasks(
                     .take(16)
                     .filter_map(Value::as_str)
                     .filter_map(canonical_id)
-                    .filter(|dependency| {
-                        dependency != &canonical_tid && seen_deps.insert(dependency.clone())
-                    })
                     .collect()
             })
             .unwrap_or_default();

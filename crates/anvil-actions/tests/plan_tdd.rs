@@ -237,3 +237,83 @@ fn approved_user_prd_small_keeps_its_own_ids_and_dependencies() {
         );
     }
 }
+
+#[test]
+fn assisted_plan_skips_foreign_ids_without_adopting_their_dependencies() {
+    use anvil_actions::plan::{ExtraTask, plan_with_extras};
+    use anvil_core::{PrdId, PrdStatus, TaskId, parse_prd};
+    use anvil_store::{CreateTaskInput, ParsedPrdSyncMetadata};
+
+    let (_dir, store) = fixture();
+    let now = Timestamp::now();
+    let other = reviewed(&store, SOURCE);
+    let foreign_id = TaskId::new("T003").unwrap();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: foreign_id.clone(),
+                prd_id: other.prd_id.clone(),
+                title: "Foreign task".into(),
+                acceptance_criteria: vec!["Preserve identity".into()],
+                conflict_files: vec![],
+                conflict_groups: vec![],
+                depends_on: vec![],
+                verification_contract: Default::default(),
+            },
+            actor(),
+            now,
+        )
+        .unwrap();
+    let prd_id = PrdId::new("PRD-default").unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            SOURCE.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(SOURCE).unwrap()),
+            actor(),
+            now,
+        )
+        .unwrap();
+    store
+        .transition_prd(&prd_id, PrdStatus::Reviewed, None, None, actor(), now)
+        .unwrap();
+    approve(
+        &store,
+        &store.get_prd(&prd_id).unwrap(),
+        None,
+        Some(&ApprovalAuthority::human_confirmed(actor())),
+        actor(),
+        now,
+    )
+    .unwrap();
+    let suggested = |id: &str| ExtraTask {
+        task_id: TaskId::new(id).unwrap(),
+        title: "Proposal".into(),
+        acceptance_criteria: vec!["Check the result".into()],
+        conflict_files: vec![],
+        depends_on: vec![foreign_id.clone()],
+    };
+    let result = plan_with_extras(
+        &store,
+        &store.get_prd(&prd_id).unwrap(),
+        SOURCE,
+        false,
+        vec![suggested("T003"), suggested("T004")],
+        actor(),
+        now,
+    )
+    .unwrap();
+    assert_eq!(result.added_extras, 1);
+    assert_eq!(
+        result.outcome.created_tasks,
+        [TaskId::new("T001").unwrap(), TaskId::new("T004").unwrap()]
+    );
+    assert_eq!(store.get_task(&foreign_id).unwrap().prd_id, other.prd_id);
+    assert!(
+        store
+            .get_task(&TaskId::new("T004").unwrap())
+            .unwrap()
+            .depends_on
+            .is_empty()
+    );
+}

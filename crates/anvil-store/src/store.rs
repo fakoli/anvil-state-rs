@@ -264,10 +264,16 @@ pub struct ClaimPreparation {
     state_dir: PathBuf,
     task_id: TaskId,
     acknowledged_release: Option<ClaimId>,
+    expected_task: Option<TaskView>,
     live: bool,
 }
 
 impl ClaimPreparation {
+    /// Bind the lease to the task inspected before Git preparation.
+    pub fn require_unchanged_task(&mut self, task: TaskView) {
+        self.expected_task = Some(task);
+    }
+
     /// A returning holder must explicitly acknowledge a forced handoff.
     /// The writer will verify this against the latest generation.
     pub fn acknowledge_release(&mut self, claim_id: ClaimId) {
@@ -1569,6 +1575,7 @@ impl Store {
             state_dir: self.state_dir.clone(),
             task_id: task_id.clone(),
             acknowledged_release: None,
+            expected_task: None,
             live: false,
         })
     }
@@ -1651,6 +1658,13 @@ impl Store {
             }
 
             let initial_task = projection::load_task(conn, &input.task_id)?;
+            // Reject stale preparations under the writer lock, before appending
+            // even a stale-lease reap event.
+            if let Some(expected) = &preparation.expected_task
+                && expected != &initial_task
+            {
+                return Err(StoreError::ClaimPreparationChanged);
+            }
             if matches!(
                 initial_task.status,
                 TaskStatus::Ready

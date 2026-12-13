@@ -2158,3 +2158,21 @@ fn prd_document_accepts_legacy_responses_and_roundtrips_rich_sections_and_readin
     document["rich_context"]["sections"][0]["kind"] = json!("invalid");
     assert!(serde_json::from_value::<PrdDocumentResponseV2>(document).is_err());
 }
+
+#[test]
+fn preview_without_resolutions_omits_the_optional_array() {
+    let preview = PreviewResponseV2 {
+        preview_id: PREVIEW_ID.to_string(),
+        title: "Move task".into(),
+        details: Vec::new(),
+        requires_confirmation: true,
+        requires_reason: false,
+        resolutions: None,
+    };
+    let wire = serde_json::to_value(&preview).unwrap();
+    assert!(wire.get("resolutions").is_none());
+    assert_eq!(
+        serde_json::from_value::<PreviewResponseV2>(wire).unwrap(),
+        preview
+    );
+}
