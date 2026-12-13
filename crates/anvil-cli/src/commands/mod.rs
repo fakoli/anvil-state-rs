@@ -239,7 +239,7 @@ pub enum SnapshotCommand {
         #[arg(long)]
         target_state_dir: PathBuf,
     },
-    /// Emit canonical zero-skip-list state snapshot summary (`--full` includes all 15 tables).
+    /// Emit canonical zero-skip-list state snapshot summary (`--full` includes every projected table).
     State,
 }
 
