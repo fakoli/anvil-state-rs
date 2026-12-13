@@ -2121,3 +2121,72 @@ fn retry_after_second_rollback_write_fails_keeps_identical_pi_config() {
     assert!(!backup.exists());
     assert!(!project.join("AGENTS.md").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn retry_after_stripping_an_installer_created_config_preserves_python_sibling() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("project");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&project).unwrap();
+    let config = project.join(".pi/mcp.json");
+    let rollback = ["install", "pi", "--rollback"];
+    run_json_ok(&home, &project, &["install", "pi", "--write"], &[]);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    doc["mcpServers"]["anvil"] = json!({"command":"anvil","args":["mcp"]});
+    fs::write(&config, doc.to_string()).unwrap();
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o555)).unwrap();
+    let attempt = run_cli(&home, &project, &rollback, &[]);
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+    let stripped = fs::read(&config).unwrap();
+    doc["mcpServers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("anvil-rs");
+    assert_eq!(serde_json::from_slice::<Value>(&stripped).unwrap(), doc);
+    if !attempt.status.success() {
+        assert_eq!(
+            run_json_ok(&home, &project, &rollback, &[])["record_preserved"],
+            false
+        );
+    }
+    assert_eq!(fs::read(config).unwrap(), stripped);
+    assert!(!project.join("AGENTS.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_backup_removal_is_retried_without_replacing_live_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("project");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&project).unwrap();
+    let config = project.join(".mcp.json");
+    let backup = project.join(".mcp.json.anvil-rs-bak");
+    let install = ["install", "claude-code", "--write", "--no-instructions"];
+    let rollback = ["install", "claude-code", "--rollback"];
+    fs::write(&config, "{}").unwrap();
+    run_json_ok(&home, &project, &install, &[]);
+    fs::write(&config, "{}").unwrap();
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o555)).unwrap();
+    let attempt = run_cli(&home, &project, &rollback, &[]);
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+    if !attempt.status.success() {
+        assert!(backup.exists());
+        let edited = r#"{"mcpServers":{"anvil-rs":{"command":"edited"}}}"#;
+        fs::write(&config, edited).unwrap();
+        run_json_err(&home, &project, &install, &[]);
+        fs::write(&backup, "replacement").unwrap();
+        run_json_err(&home, &project, &rollback, &[]);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "replacement");
+        fs::write(&backup, "{}").unwrap();
+        run_json_ok(&home, &project, &rollback, &[]);
+        assert_eq!(fs::read_to_string(&config).unwrap(), edited);
+    }
+    assert!(!backup.exists());
+    run_json_ok(&home, &project, &install, &[]);
+}

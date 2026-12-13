@@ -285,6 +285,11 @@ struct PathRecord {
     /// The confirmed entry remains valid for rollback until replacement commits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_entry: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_digest: Option<String>,
+    /// Once restored, retry only deletion of the original backup.
+    #[serde(default)]
+    cleanup_pending: bool,
     refs: Vec<String>,
 }
 
@@ -836,6 +841,21 @@ fn apply_install_writes_locked(
         }
     }
 
+    if planned_writes.iter().any(|write| {
+        manifest
+            .paths
+            .get(write.full_path.to_string_lossy().as_ref())
+            .is_some_and(|path| path.cleanup_pending)
+    }) || merged_path_keys.iter().any(|path| {
+        manifest
+            .paths
+            .get(path)
+            .is_some_and(|record| record.cleanup_pending)
+    }) {
+        return Err(CliError::InvalidInput(
+            "pending backup cleanup. Retry the original rollback before installing".to_owned(),
+        ));
+    }
     let previously_owned = existing.is_some_and(|record| record.native_owned);
     if let Some(spec) = &new_native_pkg
         && !previously_owned
@@ -922,13 +942,15 @@ fn apply_install_writes_locked(
                 target_client: write.target_client.clone(),
                 entry: write.entry.clone(),
                 previous_entry: None,
+                backup_digest: None,
+                cleanup_pending: false,
                 refs: Vec::new(),
             });
 
         // First-touch-wins backup for pre-existing files (never clobber the user's pristine copy).
         if !rec.created && rec.backup.is_none() && existed {
             let bak_path = first_touch_backup_path(write)?;
-            backups.push((write, bak_path.clone()));
+            backups.push((write, bak_path.clone(), path_str.clone()));
             rec.backup = Some(bak_path.display().to_string());
         }
         if !rec.refs.contains(&key) {
@@ -955,8 +977,14 @@ fn apply_install_writes_locked(
 
     // Until the manifest owns the backups, remove only the ones we created on error.
     let mut pending_backups = Vec::new();
-    for (write, backup) in backups {
-        pending_backups.push(create_first_touch_backup(write, backup)?);
+    for (write, backup, path) in backups {
+        let (guard, digest) = create_first_touch_backup(write, backup)?;
+        pending_backups.push(guard);
+        let record = manifest
+            .paths
+            .get_mut(&path)
+            .ok_or_else(|| CliError::InvalidInput("missing first-touch path record".to_owned()))?;
+        record.backup_digest = Some(digest);
     }
     // Persist install record BEFORE writing live files or spawning native CLIs (crash-safe).
     if !merged_path_keys.is_empty() || native_command.is_some() {
@@ -1145,11 +1173,24 @@ fn handle_install_rollback(
         }
         if let Some(ref bp) = rec.backup {
             validate_backup_path_for_target(scope_root, &target_path, Path::new(bp), scope)?;
-            let backup = read_optional_regular_utf8(Path::new(bp))?.ok_or_else(|| {
-                CliError::InvalidInput(format!(
+            let Some(backup) = read_optional_regular_utf8(Path::new(bp))? else {
+                if rec.cleanup_pending {
+                    continue;
+                }
+                return Err(CliError::InvalidInput(format!(
                     "missing recorded backup {bp}. Restore it before retrying rollback"
-                ))
-            })?;
+                )));
+            };
+            if rec.backup_digest.as_deref()
+                != Some(anvil_core::sha256_hex(backup.as_bytes()).as_str())
+            {
+                return Err(CliError::InvalidInput(format!(
+                    "recorded backup changed at {bp}. Restore the original backup or move aside a replacement pending cleanup"
+                )));
+            }
+            if rec.cleanup_pending {
+                continue;
+            }
             if rec.kind == "instruction" {
                 scan_instruction_markers(&backup)?;
             } else if !backup.trim().is_empty() {
@@ -1203,6 +1244,12 @@ fn handle_install_rollback(
             validate_backup_path_for_target(scope_root, &target_path, bp, scope)?;
         }
 
+        if rec.cleanup_pending
+            && let Some(backup) = &bak_path
+        {
+            backups_to_remove.push((path_str.clone(), backup.clone()));
+            continue;
+        }
         let outcome = if rec.kind == "instruction" {
             rollback_instruction_file(
                 scope_root,
@@ -1234,10 +1281,12 @@ fn handle_install_rollback(
 
         if rec.kind == "config" && outcome["action"] == "skipped" {
             pending_paths.push(path_str.clone());
+        } else if let Some(backup) = bak_path {
+            rec.cleanup_pending = true;
+            rec.entry = None;
+            rec.previous_entry = None;
+            backups_to_remove.push((path_str.clone(), backup));
         } else {
-            if let Some(backup) = bak_path {
-                backups_to_remove.push(backup);
-            }
             paths_to_drop.push(path_str.clone());
         }
         restored_items.push(outcome);
@@ -1401,21 +1450,44 @@ fn handle_install_rollback(
         }
     }
 
-    if keep_install_record || !pending_paths.is_empty() {
-        let mut kept = entry;
-        kept.paths = pending_paths;
-        kept.native_owned = keep_install_record;
-        keep_install_record = true;
-        kept.registered_command_digest = None;
+    // Commit completed operations before unlinking their backups. A retry can
+    // finish cleanup even if the process stopped after removing just one file.
+    let mut kept = entry;
+    kept.paths = pending_paths;
+    kept.native_owned = keep_install_record;
+    kept.registered_command_digest = None;
+    if !backups_to_remove.is_empty() {
+        let mut cleanup = kept.clone();
+        cleanup
+            .paths
+            .extend(backups_to_remove.iter().map(|(path, _)| path.clone()));
+        manifest.installs.insert(key.clone(), cleanup);
+        save_install_manifest(rust_home, &manifest)?;
+        for (path, backup) in backups_to_remove {
+            if let Some(bytes) = read_optional_regular_bytes(&backup)? {
+                if manifest
+                    .paths
+                    .get(&path)
+                    .and_then(|record| record.backup_digest.as_deref())
+                    != Some(anvil_core::sha256_hex(&bytes).as_str())
+                {
+                    return Err(CliError::InvalidInput(format!(
+                        "backup changed during cleanup. Inspect {} before retrying rollback",
+                        backup.display()
+                    )));
+                }
+                remove_regular_file_if_present(&backup)?;
+            }
+            manifest.paths.remove(&path);
+        }
+    }
+    keep_install_record |= !kept.paths.is_empty();
+    if keep_install_record {
         manifest.installs.insert(key, kept);
     } else {
         manifest.installs.remove(&key);
     }
     save_install_manifest(rust_home, &manifest)?;
-    // A failed rollback can be retried against the same first-touch backups.
-    for backup in backups_to_remove {
-        remove_regular_file_if_present(&backup)?;
-    }
 
     let mut lines = Vec::new();
     lines.push(format!(
@@ -2032,6 +2104,10 @@ fn rollback_json_config_file(
         }));
     }
 
+    if created_by_anvil && bak_bytes.is_none() && live_entry.is_none() {
+        // The first attempt may already have removed our entry while retaining siblings.
+        return Ok(json!({"path": path.display().to_string(), "action":"absent"}));
+    }
     if live_entry.as_ref() != installed_entry
         && !(previous_entry.is_some() && live_entry.as_ref() == previous_entry)
     {
@@ -2737,7 +2813,7 @@ fn first_touch_backup_path(write: &PlannedFileWrite) -> Result<PathBuf, CliError
 fn create_first_touch_backup(
     write: &PlannedFileWrite,
     backup: PathBuf,
-) -> Result<AtomicTempGuard, CliError> {
+) -> Result<(AtomicTempGuard, String), CliError> {
     let Some(orig_bytes) = read_optional_regular_bytes(&write.full_path)? else {
         return Err(CliError::InvalidInput(format!(
             "cannot back up missing source file {}",
@@ -2754,7 +2830,7 @@ fn create_first_touch_backup(
     let guard = AtomicTempGuard::new(backup);
     file.write_all(&orig_bytes)?;
     file.sync_all()?;
-    Ok(guard)
+    Ok((guard, anvil_core::sha256_hex(&orig_bytes)))
 }
 
 // ---------------------------------------------------------------------------
