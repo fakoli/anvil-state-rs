@@ -26,6 +26,30 @@ function passiveSource(): FrontierEventSourceLike {
   };
 }
 
+async function saveOnFirstDraftRender(openEditor: HTMLElement, fieldLabel: string, expectedValue: string) {
+  // A normal findBy* can yield until after passive effects install the shortcut.
+  // Dispatch once, as soon as the editor appears, and capture the draft before saving.
+  let firstRender: { value: string; dirty: boolean; shortcutPrevented: boolean } | undefined;
+  const observer = new MutationObserver(() => {
+    const field = screen.queryByLabelText<HTMLInputElement | HTMLTextAreaElement>(fieldLabel);
+    if (!field) return;
+    observer.disconnect();
+    firstRender = {
+      value: field.value,
+      dirty: Boolean(screen.queryByText("Unsaved draft")),
+      shortcutPrevented: !fireEvent.keyDown(window, { key: "s", metaKey: true }),
+    };
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+  try {
+    fireEvent.click(openEditor);
+    await waitFor(() => expect(firstRender).toBeDefined());
+    expect(firstRender).toEqual({ value: expectedValue, dirty: true, shortcutPrevented: true });
+  } finally {
+    observer.disconnect();
+  }
+}
+
 describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 recovery", () => {
   beforeEach(() => {
     window.localStorage.clear();
@@ -326,20 +350,18 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     // Unmount and remount ("reload") -> local draft is restored cleanly
     firstRender.unmount();
     render(<App client={client} createEventSource={passiveSource} />);
-    fireEvent.click(await screen.findByRole("button", { name: /T001/ }));
-    await waitFor(() => {
-      expect(((screen.getByLabelText("Title")) as HTMLInputElement).value).toBe(
-        "Edited local title",
-      );
-      expect(screen.getByText("Unsaved draft")).toBeTruthy();
-    });
+    await saveOnFirstDraftRender(
+      await screen.findByRole("button", { name: /T001/ }),
+      "Title",
+      "Edited local title",
+    );
 
-    // Trigger Cmd+S -> CAS saves v1 -> v2 and clears draft
-    fireEvent.keyDown(window, { key: "s", metaKey: true });
+    // Cmd+S saves v1 -> v2 and clears the draft
     await waitFor(() => {
       expect(screen.getByText("v2")).toBeTruthy();
       expect(screen.queryByText("Unsaved draft")).toBeNull();
     });
+    expect(savedBodies).toHaveLength(1);
     expect(savedBodies[0]?.expected_revision).toBe(1);
     expect(savedBodies[0]?.title).toBe("Edited local title");
 
@@ -555,7 +577,7 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     });
   });
 
-  it("saves PRD revisions cleanly when server returns canonical PRD-default id for slug default", async () => {
+  it("saves PRD revisions by button and Cmd+S on reload with canonical PRD-default id for slug default", async () => {
     let prdRevision = 1;
     let prdMarkdown = "# Spec\nInitial body.\n";
     const reviseBodies: Array<Record<string, unknown>> = [];
@@ -662,7 +684,7 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     });
 
     const client = new AnvilApiClient({ fetchImpl: fetchMock });
-    render(<App client={client} createEventSource={passiveSource} />);
+    const firstRender = render(<App client={client} createEventSource={passiveSource} />);
 
     fireEvent.click(await screen.findByRole("button", { name: "Edit PRD" }));
     const textarea = await screen.findByLabelText("PRD markdown document");
@@ -675,5 +697,25 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     });
     expect(reviseBodies).toHaveLength(1);
     expect(reviseBodies[0]?.expected_revision).toBe(1);
+
+    const draft = "# Spec\nRestored draft.\n";
+    fireEvent.change(screen.getByLabelText("PRD markdown document"), { target: { value: draft } });
+    firstRender.unmount();
+    render(<App client={client} createEventSource={passiveSource} />);
+    await saveOnFirstDraftRender(
+      await screen.findByRole("button", { name: "Edit PRD" }),
+      "PRD markdown document",
+      draft,
+    );
+    await waitFor(() => {
+      expect(screen.getByText("v3")).toBeTruthy();
+      expect(screen.queryByText("Unsaved draft")).toBeNull();
+    });
+    expect(reviseBodies).toHaveLength(2);
+    expect(reviseBodies[1]).toEqual({
+      expected_revision: 2,
+      expected_source_digest: "sha256:rev-2",
+      markdown: draft,
+    });
   });
 });

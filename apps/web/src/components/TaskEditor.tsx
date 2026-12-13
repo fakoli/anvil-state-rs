@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import type {
   ClaimTelemetryV2,
   ExecutionOptions,
@@ -238,7 +238,7 @@ export function TaskEditor({
     return () => onRegisterCasHandlers(null);
   }, [draft, markSavedRevision, onRegisterCasHandlers]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (shortcutDisabled) {
       return;
     }
