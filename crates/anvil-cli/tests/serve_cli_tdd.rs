@@ -1230,7 +1230,7 @@ fn serve_cli_tdd_v2_catalog_compat_preserves_additive_fields_and_live_workspace_
     let mut full_repos = Vec::with_capacity(64);
     for idx in 0..64usize {
         let fake_root = scratch.path().join(format!("slot-{idx:02}"));
-        let fake_state = fake_root.join(".anvil");
+        let fake_state = fake_root.join(".anvil-rs");
         full_repos.push(serde_json::json!({
             "id": format!("{idx:024x}"),
             "label": format!("Slot {idx}"),
@@ -5220,4 +5220,42 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
         "subsequent invocation without --allow-unsafe-wal-mount must still refuse: {j_again}"
     );
     assert_eq!(j_again["error"]["code"], "invalid_server_config");
+}
+
+#[test]
+fn web_rejects_legacy_catalog_paths_before_reading_or_creating_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let legacy = home.join(".anvil");
+    fs::create_dir_all(&legacy).unwrap();
+    let config = legacy.join("serve-catalog.json");
+    let file = config.to_str().unwrap();
+    for command in [&["list"][..], &["config", "--port", "8790"]] {
+        let mut args = vec!["--json", "web", "--config", file];
+        args.extend_from_slice(command);
+        let (ok, json, _, stderr) = run_cli(tmp.path(), &home, &[], &args);
+        assert!(!ok, "{json}");
+        assert!(json.to_string().contains("legacy"), "{json} {stderr}");
+        assert!(legacy.read_dir().unwrap().next().is_none());
+    }
+    assert!(
+        anvil_server::settings::ensure_no_symlink_target(&legacy.join("web-settings.yaml"))
+            .is_err()
+    );
+    assert!(anvil_mcp::serve_catalog::ensure_no_symlink_target(&config).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn state_access_checks_ancestors_again_after_registration() {
+    use anvil_server::settings::ensure_no_symlink_under;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("project");
+    let state = repo.join(".anvil-rs");
+    fs::create_dir_all(&state).unwrap();
+    assert!(ensure_no_symlink_under(&state, Path::new("events.jsonl")).is_ok());
+    let legacy = tmp.path().join(".anvil");
+    fs::rename(&repo, &legacy).unwrap();
+    std::os::unix::fs::symlink(&legacy, &repo).unwrap();
+    assert!(ensure_no_symlink_under(&state, Path::new("events.jsonl")).is_err());
 }

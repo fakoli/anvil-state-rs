@@ -23,7 +23,7 @@ use tower::ServiceExt;
 async fn thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo_root = tmp.path().join("perf-repo");
-    let state_dir = repo_root.join(".anvil");
+    let state_dir = repo_root.join(anvil_store::ANVIL_STATE_DIRNAME);
     std::fs::create_dir_all(&repo_root).expect("mkdir repo");
 
     let actor = ActorId::new("perf-actor").expect("actor");

@@ -1583,6 +1583,148 @@ async fn workspaces_tdd_v04_t003_browse_root_confinement_and_non_loopback_startu
     }
 }
 
+fn nested_legacy_fixture(root: &Path) -> (anvil_server::workspaces::WorkspaceRegistry, PathBuf) {
+    use anvil_server::workspaces::WorkspaceRegistry;
+
+    // Move an initialized Rust fixture so setup itself never relies on legacy access.
+    let (staging, _, _) = seed_local_repo(root, "staging", "sealed", "Sealed");
+    let nested = root.join(".anvil/nested");
+    fs::create_dir(root.join(".anvil")).unwrap();
+    fs::rename(staging, &nested).unwrap();
+    let registry = WorkspaceRegistry::new(Vec::new(), None, Some(root.join("home")))
+        .unwrap()
+        .with_rust_home(Some(root.join("rust-home")))
+        .unwrap()
+        .with_browse_root(Some(root.to_path_buf()))
+        .unwrap();
+    (registry, nested)
+}
+
+#[test]
+fn legacy_namespace_refuses_browse_inspect_and_open_before_checking_existence() {
+    let tmp = TempDir::new().unwrap();
+    let (registry, nested) = nested_legacy_fixture(tmp.path());
+    let before = snapshot_tree_hashes(tmp.path());
+    for path in [
+        nested,
+        tmp.path().join(".anvil/missing"),
+        tmp.path().join(".AnVil/missing"),
+    ] {
+        let raw = path.to_string_lossy();
+        for error in [
+            registry
+                .open_workspace(&raw, None)
+                .expect_err("open denied"),
+            registry
+                .inspect_workspace_registration(&raw, &[])
+                .expect_err("inspect denied"),
+            registry
+                .browse_filesystem(Some(&raw))
+                .expect_err("browse denied"),
+            registry
+                .open_workspace_with_options(&raw, None, &[], true, Some(&actor()))
+                .expect_err("init denied"),
+        ] {
+            assert_eq!(error.status, StatusCode::FORBIDDEN);
+            assert_eq!(error.code, "browse_root_violation");
+        }
+    }
+    assert!(registry.managed_repositories().is_empty());
+    assert_eq!(before, snapshot_tree_hashes(tmp.path()));
+}
+
+#[test]
+fn legacy_namespace_rejects_catalog_and_static_paths_including_symlink_ancestors() {
+    use anvil_server::workspaces::{WorkspaceRegistry, validate_serve_catalog};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let (_, nested) = nested_legacy_fixture(root);
+    let (safe, state, id) = seed_local_repo(root, "safe", "safe", "Safe");
+    let mut catalog = ServeCatalogFile {
+        repositories: vec![CatalogWorkspaceEntry {
+            id,
+            label: "Safe".to_owned(),
+            project_id: "safe".to_owned(),
+            repo_root: safe.clone(),
+            state_dir: state.clone(),
+            native_writer: true,
+            source: RepositorySourceV2::WebUi,
+            opened_at: None,
+        }],
+        ..ServeCatalogFile::default()
+    };
+    validate_serve_catalog(&catalog).expect("safe catalog");
+    let mut paths = vec![nested, root.join(".ANVIL/missing")];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join(".anvil"), root.join("alias")).unwrap();
+        paths.push(root.join("alias/nested"));
+    }
+    for path in paths {
+        for (repo_root, state_dir) in [
+            (path.clone(), state.clone()),
+            (safe.clone(), path.join(ANVIL_STATE_DIRNAME)),
+        ] {
+            catalog.repositories[0].repo_root = repo_root;
+            catalog.repositories[0].state_dir = state_dir;
+            assert!(validate_serve_catalog(&catalog).is_err());
+            let enrolled = catalog.repositories[0].to_enrolled();
+            assert!(WorkspaceRegistry::new(vec![enrolled], None, None).is_err());
+        }
+    }
+}
+
+#[test]
+fn legacy_namespace_excludes_linked_primary_and_mapped_host_candidates() {
+    use anvil_server::workspaces::HostContainerPathMapping;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (registry, nested) = nested_legacy_fixture(&root);
+    let linked = root.join("linked");
+    fs::create_dir(&linked).unwrap();
+    let gitdir = nested.join(".git/worktrees/linked");
+    fs::create_dir_all(&gitdir).unwrap();
+    fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        linked.join(".git"),
+        format!("gitdir: {}\n", gitdir.display()),
+    )
+    .unwrap();
+    let mapping = HostContainerPathMapping {
+        host_prefix: root.to_string_lossy().into_owned(),
+        container_prefix: root.to_string_lossy().into_owned(),
+    };
+    for mappings in [&[][..], &[mapping][..]] {
+        if !mappings.is_empty() {
+            // A mapping must not recover the blocked primary through its hashed Rust home.
+            seed_local_repo(
+                &root.join("rust-home/workspaces"),
+                &anvil_store::workspace_key_for_root(&nested),
+                "mapped",
+                "Mapped",
+            );
+        }
+        let raw = linked.to_string_lossy();
+        let inspection = registry
+            .inspect_workspace_registration(&raw, mappings)
+            .unwrap();
+        assert_eq!(inspection.state_dir, None);
+        assert_eq!(inspection.project_id, None);
+        assert!(
+            registry
+                .open_workspace_with_options(&raw, None, mappings, false, None)
+                .is_err()
+        );
+        let browse = registry
+            .browse_filesystem_with_mappings(Some(&raw), mappings)
+            .unwrap();
+        assert!(!browse.current_has_anvil_state);
+        assert_eq!(browse.current_project_id, None);
+    }
+}
+
 #[test]
 fn registration_ignores_python_home_when_rust_home_is_missing() {
     use anvil_server::workspaces::{WorkspaceRegistry, WorkspaceStateStatus};

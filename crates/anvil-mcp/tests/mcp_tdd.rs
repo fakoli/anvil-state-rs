@@ -3294,6 +3294,72 @@ async fn rust_namespace_isolation_ignores_legacy_env_and_preserves_legacy_hashes
 }
 
 #[tokio::test]
+async fn mcp_legacy_root_rejects_local_init_at_or_below_dot_anvil() {
+    let (_tmp, home, repo, mut env) = make_repo_and_home();
+    env.insert("ANVIL_STATE_LAYOUT".into(), "local".into());
+    let mut client = LiveMcpClient::spawn(McpServerConfig::default(), env).await;
+    for relative in [".anvil", ".anvil/repo"] {
+        let cwd = repo.join(relative);
+        fs::create_dir_all(cwd.join(".git")).unwrap();
+        let before = collect_tree_hashes(&repo);
+        for (tool, args) in [
+            (
+                "init_project",
+                json!({"cwd": cwd, "layout": "local", "name": "Isolation"}),
+            ),
+            ("get_project_status", json!({"cwd": cwd})),
+        ] {
+            let error = client.call_tool_err(tool, args).await;
+            assert_eq!(
+                error["code"], "invalid_state_root",
+                "{tool} {relative}: {error}"
+            );
+        }
+        assert!(!cwd.join(".anvil-rs").exists());
+        assert_eq!(collect_tree_hashes(&repo), before);
+        assert!(home.read_dir().unwrap().next().is_none());
+    }
+    client.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_legacy_root_rejects_symlink_before_reading_project_config() {
+    let (tmp, home, repo, env) = make_repo_and_home();
+    let direct = tmp.path().join("direct");
+    let legacy = repo.join(".anvil");
+    fs::create_dir(&legacy).unwrap();
+    // No state markers. Config lookup alone must not cross the directory symlink.
+    fs::write(legacy.join("config.yaml"), "state_layout: SymlinkGuard\n").unwrap();
+    std::os::unix::fs::symlink(&legacy, repo.join(".anvil-rs")).unwrap();
+    let before = collect_tree_hashes(tmp.path());
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo),
+            ..McpServerConfig::default()
+        },
+        env,
+    )
+    .await;
+    for (tool, args) in [
+        ("init_project", json!({"layout": "local"})),
+        ("init_project", json!({"layout": "home"})),
+        ("get_project_status", json!({})),
+        ("init_project", json!({"state_dir": direct})),
+        ("get_project_status", json!({"state_dir": direct})),
+    ] {
+        let error = client.call_tool_err(tool, args).await;
+        assert_eq!(error["code"], "invalid_state_root", "{tool}: {error}");
+        assert!(!error.to_string().contains("SymlinkGuard"));
+    }
+    client.shutdown().await;
+    assert_eq!(collect_tree_hashes(tmp.path()), before);
+    assert_eq!(legacy.read_dir().unwrap().count(), 1);
+    assert!(!direct.exists());
+    assert!(home.read_dir().unwrap().next().is_none());
+}
+
+#[tokio::test]
 async fn rust_namespace_overrides_fail_closed_without_mutating_legacy_state_hashes() {
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");

@@ -165,7 +165,7 @@ pub struct EnrolledRepository {
     pub project_id: String,
     /// Canonical repository root directory.
     pub repo_root: PathBuf,
-    /// Resolved `.anvil` state directory containing `state.db`, `events.jsonl`, and `state.lock`.
+    /// Resolved `.anvil-rs` state directory containing `state.db`, `events.jsonl`, and `state.lock`.
     pub state_dir: PathBuf,
     /// Expected SQLite schema version (`2`).
     pub expected_schema_version: u64,
@@ -242,9 +242,9 @@ pub struct ServerConfig {
     pub allowed_https_origins: Vec<String>,
     /// Global settings YAML file path read/written by `/api/v2/settings*`.
     pub settings_path: PathBuf,
-    /// Optional persistent clean-slate `~/.anvil/serve-catalog.json` v2 workspace catalog path.
+    /// Optional persistent clean-slate `~/.anvil-rs/serve-catalog.json` v2 workspace catalog path.
     pub catalog_path: Option<PathBuf>,
-    /// Optional explicit home directory override for deterministic `~` and `~/.anvil/workspaces` resolution.
+    /// Optional explicit home directory override for deterministic `~` and `~/.anvil-rs/workspaces` resolution.
     pub home_dir: Option<PathBuf>,
     /// Maximum allowed HTTP request body size in bytes (`413` when exceeded).
     pub max_body_bytes: usize,

@@ -107,7 +107,9 @@ pub fn canonicalize_repo_root(repo_path: impl AsRef<Path>) -> Result<PathBuf, St
             "repository path cannot be empty",
         )));
     }
+    reject_legacy_root(raw)?;
     let canonical = fs::canonicalize(raw)?;
+    reject_legacy_root(&canonical)?;
     if !canonical.is_dir() {
         return Err(StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -116,6 +118,7 @@ pub fn canonicalize_repo_root(repo_path: impl AsRef<Path>) -> Result<PathBuf, St
     }
 
     if let Some(main_root) = resolve_linked_worktree_main_root(&canonical) {
+        reject_legacy_root(&main_root)?;
         return Ok(main_root);
     }
     Ok(canonical)
@@ -141,8 +144,11 @@ fn resolve_linked_worktree_main_root(canonical_checkout: &Path) -> Option<PathBu
     } else {
         canonical_checkout.join(target_path)
     };
+    if path_has_legacy_dot_anvil_component(&gitdir_abs) {
+        return None;
+    }
     let canonical_gitdir = fs::canonicalize(&gitdir_abs).ok()?;
-    if !canonical_gitdir.is_dir() {
+    if path_has_legacy_dot_anvil_component(&canonical_gitdir) || !canonical_gitdir.is_dir() {
         return None;
     }
 
@@ -159,6 +165,9 @@ fn resolve_linked_worktree_main_root(canonical_checkout: &Path) -> Option<PathBu
         } else {
             canonical_gitdir.join(p)
         };
+        if path_has_legacy_dot_anvil_component(&joined) {
+            return None;
+        }
         fs::canonicalize(joined).ok()?
     } else {
         // Fallback: `<common_git_dir>/worktrees/<name>` -> grandparent.
@@ -243,11 +252,54 @@ fn invalid_path_input(msg: impl Into<String>) -> StoreError {
     ))
 }
 
-fn path_has_legacy_dot_anvil_component(path: &Path) -> bool {
+/// The Python state namespace is reserved even on case-insensitive filesystems.
+#[must_use]
+pub fn path_has_legacy_dot_anvil_component(path: &Path) -> bool {
     path.components().any(|c| match c {
-        Component::Normal(seg) => seg == LEGACY_ANVIL_STATE_DIRNAME,
+        Component::Normal(seg) => {
+            seg.eq_ignore_ascii_case(std::ffi::OsStr::new(LEGACY_ANVIL_STATE_DIRNAME))
+        }
         _ => false,
     })
+}
+
+/// macOS aliases these system directories to their counterparts under /private.
+/// Other top-level symlinks have no special status when validating state paths.
+#[must_use]
+pub fn is_system_directory_alias(path: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+        && fs::canonicalize(path).is_ok_and(|target| {
+            path.file_name()
+                .is_some_and(|name| target == Path::new("/private").join(name))
+        })
+}
+
+fn reject_legacy_root(path: &Path) -> Result<(), StoreError> {
+    if path_has_legacy_dot_anvil_component(path) {
+        return Err(invalid_path_input(format!(
+            "refusing legacy `.anvil` path. {FRESH_STATE_HINT}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate the local configuration directory before discovery, even for home or direct layouts.
+pub fn local_rust_state_dir(canonical_root: &Path) -> Result<PathBuf, StoreError> {
+    reject_legacy_root(canonical_root)?;
+    let state_dir = canonical_root.join(ANVIL_STATE_DIRNAME);
+    validate_directory_target_no_symlinks(&state_dir, "local state directory")?;
+    Ok(state_dir)
+}
+
+/// Detect native state markers without following a symlink to another state directory.
+#[must_use]
+pub fn is_initialized_state_dir(dir: &Path) -> bool {
+    !path_has_legacy_dot_anvil_component(dir)
+        && fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+        && [EVENTS_LOG_FILENAME, STATE_DB_FILENAME]
+            .iter()
+            .any(|name| fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file()))
 }
 
 fn path_has_dot_git_component(path: &Path) -> bool {
@@ -276,11 +328,7 @@ fn validate_path_syntax(path: &Path, label: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn validate_directory_target_no_symlinks(
-    path: &Path,
-    label: &str,
-    reject_canonical_legacy: bool,
-) -> Result<(), StoreError> {
+fn validate_directory_target_no_symlinks(path: &Path, label: &str) -> Result<(), StoreError> {
     let (path_existed, nearest_existing) = match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -322,8 +370,7 @@ fn validate_directory_target_no_symlinks(
         // (skipping direct children of `/` such as macOS `/tmp` -> `/private/tmp` and `/var`).
         let mut parent_cursor = existing.parent();
         while let Some(ancestor) = parent_cursor {
-            let is_top_level_os_dir = ancestor.parent().is_some_and(is_filesystem_root);
-            if !is_filesystem_root(ancestor) && !is_top_level_os_dir {
+            if !is_filesystem_root(ancestor) && !is_system_directory_alias(ancestor) {
                 let meta = fs::symlink_metadata(ancestor)?;
                 if meta.file_type().is_symlink() || !meta.is_dir() {
                     return Err(invalid_path_input(format!(
@@ -336,7 +383,7 @@ fn validate_directory_target_no_symlinks(
         }
 
         let canonical = fs::canonicalize(&existing)?;
-        if reject_canonical_legacy && path_has_legacy_dot_anvil_component(&canonical) {
+        if path_has_legacy_dot_anvil_component(&canonical) {
             return Err(invalid_path_input(format!(
                 "refusing canonical legacy `.anvil` destination as {label}: {}. {FRESH_STATE_HINT}",
                 path.display()
@@ -564,7 +611,7 @@ pub fn resolve_rust_home_dir(
                 explicit.display()
             )));
         }
-        validate_directory_target_no_symlinks(explicit, ANVIL_RS_HOME_ENV, true)?;
+        validate_directory_target_no_symlinks(explicit, ANVIL_RS_HOME_ENV)?;
         validate_existing_state_entries_not_legacy(explicit)?;
         return Ok(explicit.to_path_buf());
     }
@@ -591,7 +638,7 @@ pub fn resolve_rust_home_dir(
         )));
     }
     let rust_home = home.join(ANVIL_STATE_DIRNAME);
-    validate_directory_target_no_symlinks(&rust_home, "Rust home directory", true)?;
+    validate_directory_target_no_symlinks(&rust_home, "Rust home directory")?;
     Ok(rust_home)
 }
 
@@ -638,7 +685,7 @@ pub fn validate_direct_rust_state_dir(state_dir: impl AsRef<Path>) -> Result<Pat
             path.display()
         )));
     }
-    validate_directory_target_no_symlinks(path, "state_dir", true)?;
+    validate_directory_target_no_symlinks(path, "state_dir")?;
     validate_existing_state_entries_not_legacy(path)?;
     Ok(path.to_path_buf())
 }
@@ -666,15 +713,14 @@ pub fn resolve_workspace_paths_in_rust_home(
                     rh.display()
                 )));
             }
-            validate_directory_target_no_symlinks(rh, "rust_home", true)?;
+            validate_directory_target_no_symlinks(rh, "rust_home")?;
             let ws_dir = rh.join("workspaces").join(&workspace_key);
             let st_dir = ws_dir.join(ANVIL_STATE_DIRNAME);
-            validate_directory_target_no_symlinks(&st_dir, "home state directory", true)?;
+            validate_directory_target_no_symlinks(&st_dir, "home state directory")?;
             (ws_dir, st_dir)
         }
         StateLayout::Local => {
-            let st_dir = canonical_repo_root.join(ANVIL_STATE_DIRNAME);
-            validate_directory_target_no_symlinks(&st_dir, "local state directory", false)?;
+            let st_dir = local_rust_state_dir(&canonical_repo_root)?;
             (canonical_repo_root.clone(), st_dir)
         }
     };

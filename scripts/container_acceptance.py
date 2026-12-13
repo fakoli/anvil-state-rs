@@ -21,7 +21,6 @@ Zero-dependency Python stdlib CLI used locally and in CI (`v0.4-containerized-an
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
 import gzip
 import hashlib
 import http.client
@@ -255,13 +254,13 @@ class DockerClient:
         return [line.strip() for line in proc.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
 
     def force_remove_container(self, cid: str) -> None:
-        self.run(["rm", "-f", cid], timeout=30.0)
+        self.run(["rm", "-f", cid], timeout=30.0, check=True)
 
     def create_volume(self, name: str) -> None:
         self.run(["volume", "create", name], timeout=15.0, check=True)
 
     def remove_volume(self, name: str) -> None:
-        self.run(["volume", "rm", "-f", name], timeout=30.0)
+        self.run(["volume", "rm", "-f", name], timeout=30.0, check=True)
 
 
 def http_get_raw(
@@ -399,6 +398,27 @@ def collect_runner_specs(docker: DockerClient) -> dict[str, Any]:
     }
 
 
+def cleanup_containers(
+    docker: DockerClient, label_filter: str, known_container: str | None, errors: list[str]
+) -> int | None:
+    """Remove this run's containers and report an unknown count if verification fails."""
+    try:
+        leftovers = docker.list_containers_by_label(label_filter)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        errors.append(f"container lookup failed: {exc}")
+        leftovers = [known_container] if known_container else []
+    for container in leftovers:
+        try:
+            docker.force_remove_container(container)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            errors.append(f"cannot remove container {container}: {exc}")
+    try:
+        return len(docker.list_containers_by_label(label_filter))
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        errors.append(f"container cleanup could not be verified: {exc}")
+        return None
+
+
 def run_smoke_suite(
     docker: DockerClient,
     *,
@@ -411,7 +431,7 @@ def run_smoke_suite(
     client: subprocess.Popen[bytes] | None = None
     port = pick_ephemeral_loopback_port()
     label_filter = f"anvil.acceptance.run={run_id}"
-    error_message: str | None = None
+    errors: list[str] = []
 
     try:
         client = docker.start_attached(
@@ -485,20 +505,21 @@ def run_smoke_suite(
         checks["sigterm_duration_secs"] = round(stop_secs, 3)
         checks["sigterm_within_3s"] = stop_secs <= MAX_SIGTERM_SECS
     except Exception as exc:  # noqa: BLE001
-        error_message = str(exc)
+        errors.append(str(exc))
     finally:
-        if client is not None and client.poll() is None:
-            client.terminate()
-            try:
-                client.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                client.kill()
-                client.wait()
-        for leftover in docker.list_containers_by_label(label_filter):
-            docker.force_remove_container(leftover)
+        try:
+            if client is not None and client.poll() is None:
+                client.terminate()
+                try:
+                    client.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    client.kill()
+                    client.wait()
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"cannot stop attached client: {exc}")
+        lingering = cleanup_containers(docker, label_filter, cid if client is not None else None, errors)
 
-    lingering = docker.list_containers_by_label(label_filter)
-    checks["lingering_containers"] = len(lingering)
+    checks["lingering_containers"] = lingering
 
     required_bool_keys = (
         "healthz_200",
@@ -516,17 +537,17 @@ def run_smoke_suite(
         "sigterm_within_3s",
     )
     passed = (
-        error_message is None
-        and len(lingering) == 0
+        not errors
+        and lingering == 0
         and all(checks.get(k) is True for k in required_bool_keys)
     )
     result: dict[str, Any] = {
         "passed": passed,
-        "lingering_containers": len(lingering),
+        "lingering_containers": lingering,
         "checks": checks,
     }
-    if error_message is not None:
-        result["error"] = error_message
+    if errors:
+        result["error"] = "\n".join(errors)
     return result
 
 
@@ -554,7 +575,7 @@ def run_measure_suite(
     startup_samples_ms: list[float] = []
     rss_samples_mib: list[float] = []
     completed_snapshot_reads = 0
-    measure_error: str | None = None
+    errors: list[str] = []
     active_cid: str | None = None
 
     try:
@@ -615,17 +636,17 @@ def run_measure_suite(
             docker.force_remove_container(active_cid)
             active_cid = None
     except Exception as exc:  # noqa: BLE001
-        measure_error = str(exc)
+        errors.append(str(exc))
     finally:
-        with ExitStack() as cleanup:
-            cleanup.callback(docker.remove_volume, ws_vol)
-            cleanup.callback(docker.remove_volume, state_vol)
-            if active_cid:
-                docker.force_remove_container(active_cid)
-            for leftover in docker.list_containers_by_label(label_filter):
-                docker.force_remove_container(leftover)
+        lingering = cleanup_containers(docker, label_filter, active_cid, errors)
+        for volume in (state_vol, ws_vol):
+            try:
+                docker.remove_volume(volume)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                errors.append(f"cannot remove volume {volume}: {exc}")
 
-    lingering = docker.list_containers_by_label(label_filter)
+    smoke_count = smoke.get("lingering_containers")
+    total_lingering = None if lingering is None or smoke_count is None else lingering + smoke_count
     startup_p95_ms = (
         round(percentile_nearest_rank(startup_samples_ms, 95.0), 2)
         if startup_samples_ms
@@ -645,7 +666,7 @@ def run_measure_suite(
         "fixture_digest": CANONICAL_FIXTURE_DIGEST,
         "runner": collect_runner_specs(docker),
         "smoke": smoke,
-        "lingering_containers": len(lingering) + int(smoke.get("lingering_containers", 0)),
+        "lingering_containers": total_lingering,
         "measurements": {
             "compressed_size_bytes": compressed_bytes,
             "compressed_size_mib": compressed_mib,
@@ -657,8 +678,8 @@ def run_measure_suite(
             "warm_rss_max_mib": warm_rss_max_mib,
         },
     }
-    if measure_error is not None:
-        report["error"] = measure_error
+    if errors:
+        report["error"] = "\n".join(errors)
 
     # Evaluate single-arch thresholds locally for clear immediate reporting.
     single_eval = evaluate_arch_report(
@@ -668,7 +689,7 @@ def run_measure_suite(
         expected_image_digest=None,
     )
     report["evaluation"] = single_eval
-    report["passed"] = bool(single_eval["passed"]) and measure_error is None
+    report["passed"] = bool(single_eval["passed"]) and not errors
     return report
 
 

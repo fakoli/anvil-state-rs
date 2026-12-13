@@ -16,10 +16,11 @@ use anvil_core::{
 };
 use anvil_git::GitError;
 use anvil_server::ServerError;
+pub(crate) use anvil_store::is_initialized_state_dir;
 use anvil_store::{
     ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, ClaimIdentity, ConflictHolderDiagnostics,
-    EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME, Store, StoreError, TaskView,
-    canonicalize_repo_root, resolve_rust_home_dir_from_env, resolve_workspace_paths_in_rust_home,
+    MANAGED_PRDS_DIRNAME, Store, StoreError, TaskView, canonicalize_repo_root,
+    resolve_rust_home_dir_from_env, resolve_workspace_paths_in_rust_home,
     validate_direct_rust_state_dir, workspace_key_for_root,
 };
 use clap::Args;
@@ -369,10 +370,6 @@ impl ResolvedWorkspace {
     }
 }
 
-pub(crate) fn is_initialized_state_dir(dir: &Path) -> bool {
-    dir.join(EVENTS_LOG_FILENAME).is_file() || dir.join(STATE_DB_FILENAME).is_file()
-}
-
 pub(crate) fn env_home_dir() -> Result<PathBuf, CliError> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -468,6 +465,13 @@ fn env_layout_override() -> Option<StateLayout> {
 /// Legacy `.anvil/` directories are intentionally ignored during discovery.
 pub(crate) fn discover_project_anchor(start: &Path) -> PathBuf {
     let rust_home = resolve_rust_home_dir_from_env().ok();
+    // Never walk up through the Python home or use its files as project markers.
+    if anvil_store::path_has_legacy_dot_anvil_component(start)
+        || fs::canonicalize(start)
+            .is_ok_and(|path| anvil_store::path_has_legacy_dot_anvil_component(&path))
+    {
+        return start.to_path_buf();
+    }
     let mut cur = Some(start);
     while let Some(dir) = cur {
         if dir.join(".git").exists() || is_initialized_state_dir(&dir.join(ANVIL_STATE_DIRNAME)) {
@@ -659,8 +663,10 @@ fn resolve_workspace_with_default_config(opts: &GlobalOpts) -> Result<ResolvedWo
     };
 
     let checkout_root = fs::canonicalize(&anchor)?;
-    let canonical_repo_root = canonicalize_repo_root(&anchor)?;
-    let local_state_dir = canonical_repo_root.join(ANVIL_STATE_DIRNAME);
+    let canonical_repo_root = canonicalize_repo_root(&anchor)
+        .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
+    let local_state_dir = anvil_store::local_rust_state_dir(&canonical_repo_root)
+        .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
     let effective_layout = if let Some(env_layout) = env_layout_override() {
         env_layout
     } else if is_initialized_state_dir(&local_state_dir) {
@@ -704,8 +710,10 @@ fn resolve_from_repo_path(
     layout_override: Option<StateLayout>,
 ) -> Result<ResolvedWorkspace, CliError> {
     let checkout_root = fs::canonicalize(repo_candidate)?;
-    let canonical_repo_root = canonicalize_repo_root(repo_candidate)?;
-    let local_state_dir = canonical_repo_root.join(ANVIL_STATE_DIRNAME);
+    let canonical_repo_root = canonicalize_repo_root(repo_candidate)
+        .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
+    let local_state_dir = anvil_store::local_rust_state_dir(&canonical_repo_root)
+        .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
     let preliminary_config = load_config_best_effort(&canonical_repo_root, &local_state_dir)?;
 
     let effective_layout = if let Some(explicit) = layout_override {
@@ -752,7 +760,9 @@ fn resolve_from_repo_path(
 
 fn load_config_best_effort(repo_root: &Path, state_dir: &Path) -> Result<AnvilConfig, CliError> {
     let state_cfg = state_dir.join("config.yaml");
-    let repo_cfg = repo_root.join(ANVIL_STATE_DIRNAME).join("config.yaml");
+    let repo_cfg = anvil_store::local_rust_state_dir(repo_root)
+        .map_err(|err| CliError::InvalidStateRoot(bound_error_message(&err.to_string())))?
+        .join("config.yaml");
     // Use `symlink_metadata` (not `.is_file()`) so symlinks, FIFOs, and non-regular files
     // at `config.yaml` are handed to `load_config` and rejected fail-closed.
     let project_path = if fs::symlink_metadata(&state_cfg).is_ok() {

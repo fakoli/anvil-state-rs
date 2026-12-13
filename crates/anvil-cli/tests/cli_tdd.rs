@@ -7270,6 +7270,68 @@ Extend shared module alongside default PRD.
 }
 
 #[test]
+fn cli_legacy_root_rejects_local_init_at_or_below_dot_anvil() {
+    for relative in [".anvil", ".anvil/repo"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let repo = temp.path().join(relative);
+        fs::create_dir(&home).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let (ok, result, _, _) = run_cli_with_env(
+            Some(&repo),
+            &[("HOME", home.to_str().unwrap())],
+            &["--json", "init", "--layout", "local", "--name", "Isolation"],
+        );
+        assert!(!ok, "{relative}: {result}");
+        assert_eq!(result["error"]["code"], "invalid_state_root", "{result}");
+        assert!(!repo.join(".anvil-rs").exists());
+        assert!(home.read_dir().unwrap().next().is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_legacy_root_rejects_symlink_before_reading_project_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    let direct = temp.path().join("direct");
+    let legacy = repo.join(".anvil");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir(&legacy).unwrap();
+    // A config-only target exercises fallback lookup even with separate, safe state.
+    let sentinel = "state_layout: SymlinkGuard\n";
+    fs::write(legacy.join("config.yaml"), sentinel).unwrap();
+    std::os::unix::fs::symlink(&legacy, repo.join(".anvil-rs")).unwrap();
+    for args in [
+        &["--json", "init", "--layout", "local"][..],
+        &["--json", "init", "--layout", "home"],
+        &["--json", "status"],
+        &["--json", "--state-dir", direct.to_str().unwrap(), "init"],
+        &["--json", "--state-dir", direct.to_str().unwrap(), "status"],
+    ] {
+        let (ok, result, _, stderr) =
+            run_cli_with_env(Some(&repo), &[("HOME", home.to_str().unwrap())], args);
+        assert!(!ok, "{args:?}: {result}");
+        assert_eq!(
+            result["error"]["code"], "invalid_state_root",
+            "{args:?}: {result}"
+        );
+        assert!(!result.to_string().contains("SymlinkGuard"));
+        assert!(!stderr.contains("SymlinkGuard"));
+    }
+    assert_eq!(fs::read_link(repo.join(".anvil-rs")).unwrap(), legacy);
+    assert_eq!(legacy.read_dir().unwrap().count(), 1);
+    assert_eq!(
+        fs::read_to_string(legacy.join("config.yaml")).unwrap(),
+        sentinel
+    );
+    assert!(!direct.exists());
+    assert!(home.read_dir().unwrap().next().is_none());
+}
+
+#[test]
 fn cli_tdd_v04_t001_isolated_rust_home_local_and_direct_state_guards_preserve_legacy_hashes() {
     let temp = tempfile::tempdir().unwrap();
     let home_dir = temp.path().join("home");

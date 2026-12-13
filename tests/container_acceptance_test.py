@@ -247,22 +247,84 @@ class ContainerAcceptanceTests(unittest.TestCase):
         self.assertIn("--rm", args)
         self.assertIn("-d", args)
 
-    def test_measurement_releases_volumes_even_if_cleanup_cannot_be_verified(self) -> None:
-        fake = FakeDockerClient()
+    def test_smoke_reports_inspection_failures_and_attempts_named_cleanup(self) -> None:
+        for first_scan in (RuntimeError("ps failed"), ["anvil-smoke-failed"]):
+            fake = FakeDockerClient()
+            with (
+                self.subTest(first_scan=first_scan),
+                mock.patch.object(ca, "wait_for_healthz", side_effect=RuntimeError("unhealthy")),
+                mock.patch.object(fake, "list_containers_by_label", side_effect=[first_scan, RuntimeError("ps failed")]),
+            ):
+                result = ca.run_smoke_suite(fake, image_ref="anvil-rs:test", run_id="failed")
+                self.assertFalse(result["passed"])
+                self.assertIsNone(result["lingering_containers"])
+                self.assertIn("unhealthy", result["error"])
+                self.assertIn("ps failed", result["error"])
+                self.assertFalse(fake.active_containers)
+
+    def run_failed_measurement(self, fake: FakeDockerClient, smoke_count: int | None = 0) -> dict[str, Any]:
+        smoke = {"passed": smoke_count == 0, "lingering_containers": smoke_count}
         with (
-            mock.patch.object(ca, "run_smoke_suite", return_value={"passed": True}),
+            mock.patch.object(ca, "run_smoke_suite", return_value=smoke),
             mock.patch.object(fake, "inspect_image_id", return_value="test"),
             mock.patch.object(fake, "measure_compressed_layers_bytes", return_value=1),
+            mock.patch.object(ca, "detect_git_sha", return_value="1" * 40),
             mock.patch.object(ca, "wait_for_healthz", side_effect=RuntimeError("unhealthy")),
-            mock.patch.object(fake, "list_containers_by_label", side_effect=RuntimeError("ps failed")),
-            self.assertRaisesRegex(RuntimeError, "ps failed"),
         ):
-            ca.run_measure_suite(
+            return ca.run_measure_suite(
                 fake, image_ref="anvil-rs:test", run_id="failed", architecture="linux/amd64",
                 native=True, starts=1, snapshot_reads=1, rss_duration_secs=1, repo_root=REPO_ROOT,
             )
+
+    def test_measurement_releases_volumes_even_if_cleanup_cannot_be_verified(self) -> None:
+        fake = FakeDockerClient()
+        with mock.patch.object(fake, "list_containers_by_label", side_effect=RuntimeError("ps failed")):
+            report = self.run_failed_measurement(fake)
+        self.assertFalse(report["passed"])
+        self.assertIsNone(report["lingering_containers"])
+        self.assertIn("unhealthy", report["error"])
+        self.assertIn("ps failed", report["error"])
+        self.assertFalse(fake.active_containers)
         for name in ("anvil-acc-state-failed", "anvil-acc-ws-failed"):
             self.assertIn(["volume", "rm", "-f", name], fake.calls)
+
+    def test_measurement_reports_both_volume_errors_without_masking_health_failure(self) -> None:
+        fake = FakeDockerClient(fail_on_cmd_substring="volume rm")
+        report = self.run_failed_measurement(fake)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["lingering_containers"], 0)
+        self.assertIn("unhealthy", report["error"])
+        for name in ("anvil-acc-state-failed", "anvil-acc-ws-failed"):
+            self.assertIn(["volume", "rm", "-f", name], fake.calls)
+            self.assertIn(name, report["error"])
+
+    def test_failed_volume_cleanup_alone_fails_qualification(self) -> None:
+        fake = FakeDockerClient(fail_on_cmd_substring="volume rm -f anvil-acc-state")
+        with (
+            mock.patch.object(ca, "run_smoke_suite", return_value={"passed": True, "lingering_containers": 0}),
+            mock.patch.object(fake, "inspect_image_id", return_value="sha256:" + "a" * 64),
+            mock.patch.object(fake, "measure_compressed_layers_bytes", return_value=1),
+            mock.patch.object(ca, "detect_git_sha", return_value="1" * 40),
+            mock.patch.object(ca, "seed_synthetic_fixture_in_container", return_value="repo"),
+            mock.patch.object(ca, "wait_for_healthz", return_value=(1.0, {})),
+            mock.patch.object(ca, "http_get_raw", return_value=(200, {}, b"{}")),
+            mock.patch.object(ca, "read_pid1_rss_mib", return_value=1),
+            mock.patch.object(ca.time, "monotonic", return_value=1.0),
+            mock.patch.object(ca.time, "sleep"),
+        ):
+            report = ca.run_measure_suite(
+                fake, image_ref="anvil-rs:test", run_id="volume", architecture="linux/amd64",
+                native=True, starts=20, snapshot_reads=100, rss_duration_secs=30, repo_root=REPO_ROOT,
+            )
+        self.assertFalse(report["passed"])
+        self.assertEqual(len(report["evaluation"]["failures"]), 1)
+        self.assertIn("anvil-acc-state-volume", report["evaluation"]["failures"][0])
+        self.assertIn(["volume", "rm", "-f", "anvil-acc-ws-volume"], fake.calls)
+
+    def test_measurement_preserves_unknown_smoke_count(self) -> None:
+        report = self.run_failed_measurement(FakeDockerClient(), smoke_count=None)
+        self.assertFalse(report["passed"])
+        self.assertIsNone(report["lingering_containers"])
 
     def test_smoke_checks_process_exit_after_automatic_removal(self) -> None:
         for exit_code in (0, 42):

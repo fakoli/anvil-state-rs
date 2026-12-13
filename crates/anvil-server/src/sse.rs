@@ -65,7 +65,7 @@ struct WatchedDirEntry {
 /// Background parent-directory `notify 9.0` watcher with hot workspace watch reload
 /// and periodic rescan fallback.
 ///
-/// Watches each enrolled repository's `.anvil/` parent directory (plus the optional
+/// Watches each enrolled repository's `.anvil-rs/` parent directory (plus the optional
 /// `serve-catalog.json` parent directory) non-recursively so atomic `events.jsonl`
 /// renames, non-zero WAL writes, and dynamic workspace open/close mutations are detected
 /// immediately without losing watch descriptors. Shuts down deterministically on [`Drop`].
@@ -141,7 +141,7 @@ impl FrontierWatcher {
         })
     }
 
-    /// Hot-reload watched `.anvil/` directories immediately after a workspace open or close.
+    /// Hot-reload watched `.anvil-rs/` directories immediately after a workspace open or close.
     pub fn reload_workspaces(&self) {
         // Set durable flag first so channel saturation never drops a watch reload.
         self.reload_pending.store(true, Ordering::Release);

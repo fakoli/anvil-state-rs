@@ -289,7 +289,17 @@ pub fn validate_workspace_label(raw: &str) -> Result<String, ServeCatalogError> 
     Ok(trimmed.to_owned())
 }
 
+fn reject_legacy_path(path: &Path) -> Result<(), ServeCatalogError> {
+    if anvil_store::path_has_legacy_dot_anvil_component(path) {
+        return Err(ServeCatalogError::InvalidInput(
+            "refusing legacy `.anvil` path in serve catalog".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_catalog_path_chars(path: &Path, field: &str) -> Result<(), ServeCatalogError> {
+    reject_legacy_path(path)?;
     let text = path.to_string_lossy();
     if text.trim().is_empty() {
         return Err(ServeCatalogError::InvalidInput(format!(
@@ -598,6 +608,7 @@ pub fn validate_serve_catalog(catalog: &ServeCatalogFile) -> Result<(), ServeCat
 /// (allowing only standard depth-1 Unix OS root symlinks such as `/var -> /private/var`,
 /// `/tmp -> /private/tmp`, and `/etc -> /private/etc`).
 pub fn ensure_no_symlink_target(target: &Path) -> Result<(), ServeCatalogError> {
+    reject_legacy_path(target)?;
     if target
         .components()
         .any(|c| matches!(c, Component::ParentDir))
@@ -610,7 +621,6 @@ pub fn ensure_no_symlink_target(target: &Path) -> Result<(), ServeCatalogError> 
 
     let mut prefix = PathBuf::new();
     let mut normal_depth: usize = 0;
-    let is_abs = target.is_absolute();
     let total_normals = target
         .components()
         .filter(|c| matches!(c, Component::Normal(_)))
@@ -623,7 +633,7 @@ pub fn ensure_no_symlink_target(target: &Path) -> Result<(), ServeCatalogError> 
         }
         normal_depth += 1;
         let is_final = normal_depth == total_normals;
-        if is_abs && !is_final && normal_depth == 1 {
+        if !is_final && normal_depth == 1 && anvil_store::is_system_directory_alias(&prefix) {
             continue;
         }
         match fs::symlink_metadata(&prefix) {
@@ -1229,9 +1239,9 @@ mod tests {
         let scratch = non_temp_scratch_dir();
         let home = scratch.path().join("home");
         let repo_a = scratch.path().join("repo-a");
-        let state_a = repo_a.join(".anvil");
+        let state_a = repo_a.join(".anvil-rs");
         let repo_b = scratch.path().join("repo-b");
-        let state_b = repo_b.join(".anvil");
+        let state_b = repo_b.join(".anvil-rs");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&state_a).unwrap();
         fs::create_dir_all(&state_b).unwrap();
@@ -1391,7 +1401,7 @@ mod tests {
         let mut capped = ServeCatalogFile::default_v2();
         for idx in 0..MAX_MERGED_WORKSPACES {
             let fake_root = scratch.path().join(format!("capped-repo-{idx:02}"));
-            let fake_state = fake_root.join(".anvil");
+            let fake_state = fake_root.join(".anvil-rs");
             capped.repositories.push(CatalogWorkspaceEntry {
                 id: format!("{idx:024x}"),
                 label: format!("Repo {idx}"),
@@ -1405,7 +1415,7 @@ mod tests {
         }
         save_serve_catalog(&catalog_path, &capped).unwrap();
         let repo_65 = scratch.path().join("repo-65");
-        let state_65 = repo_65.join(".anvil");
+        let state_65 = repo_65.join(".anvil-rs");
         fs::create_dir_all(&state_65).unwrap();
         let cap_res = auto_enroll_prd_workspace(
             &repo_65,
@@ -1432,7 +1442,7 @@ mod tests {
         let scratch = non_temp_scratch_dir();
         let home_opt_out = scratch.path().join("home-opt-out");
         let non_temp_repo = scratch.path().join("real-repo");
-        let non_temp_state = non_temp_repo.join(".anvil");
+        let non_temp_state = non_temp_repo.join(".anvil-rs");
         fs::create_dir_all(&home_opt_out).unwrap();
         fs::create_dir_all(&non_temp_state).unwrap();
 
@@ -1460,7 +1470,7 @@ mod tests {
         // System tempdir repo must be skipped cleanly.
         let sys_tmp = tempfile::tempdir().unwrap();
         let tmp_repo = sys_tmp.path().join("ephemeral-repo");
-        let tmp_state = tmp_repo.join(".anvil");
+        let tmp_state = tmp_repo.join(".anvil-rs");
         let home_tmp_test = scratch.path().join("home-tmp-test");
         fs::create_dir_all(&tmp_state).unwrap();
         fs::create_dir_all(&home_tmp_test).unwrap();

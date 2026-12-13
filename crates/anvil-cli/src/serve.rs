@@ -389,6 +389,11 @@ fn validate_target_and_nearest_ancestor(
     path: &Path,
     label: &str,
 ) -> Result<(PathBuf, Vec<String>, String), CliError> {
+    if anvil_store::path_has_legacy_dot_anvil_component(path) {
+        return Err(CliError::InvalidInput(format!(
+            "refusing legacy `.anvil` path for {label}"
+        )));
+    }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(CliError::InvalidInput(bound_error_message(&format!(
             "rejected parent_traversal in {label}: cannot contain '..' segments ({})",
@@ -487,8 +492,7 @@ fn validate_target_and_nearest_ancestor(
     let mut ancestor_cursor = nearest_existing.parent();
     while let Some(ancestor) = ancestor_cursor {
         let is_root = ancestor.parent().is_none();
-        let is_top_level_os_dir = ancestor.parent().is_some_and(|p| p.parent().is_none());
-        if !is_root && !is_top_level_os_dir {
+        if !is_root && !anvil_store::is_system_directory_alias(ancestor) {
             let meta = fs::symlink_metadata(ancestor)?;
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 let target_class = if meta.file_type().is_symlink() {

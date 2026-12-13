@@ -133,7 +133,7 @@ impl TestHarness {
     fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo_root = tmp.path().join("repo");
-        let state_dir = repo_root.join(".anvil");
+        let state_dir = repo_root.join(anvil_store::ANVIL_STATE_DIRNAME);
         let settings_path = tmp.path().join("config.yaml");
         std::fs::create_dir_all(&repo_root).expect("mkdir repo");
 

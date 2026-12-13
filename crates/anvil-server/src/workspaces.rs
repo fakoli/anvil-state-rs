@@ -29,9 +29,9 @@ use anvil_protocol::v2::{
     RepositoryOpenActionV2, RepositorySourceV2, RepositorySummaryV2,
 };
 use anvil_store::{
-    ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, EVENTS_LOG_FILENAME, LEGACY_ANVIL_STATE_DIRNAME,
-    MANAGED_PRDS_DIRNAME, SCHEMA_VERSION, STATE_DB_FILENAME, Store, StoreError,
-    canonicalize_repo_root, open_readonly_connection, resolve_rust_home_dir,
+    ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME,
+    SCHEMA_VERSION, STATE_DB_FILENAME, Store, StoreError, canonicalize_repo_root,
+    open_readonly_connection, path_has_legacy_dot_anvil_component, resolve_rust_home_dir,
     resolve_rust_home_dir_from_env, resolve_workspace_paths_in_rust_home, workspace_key_for_root,
 };
 use rusqlite::Connection;
@@ -312,6 +312,7 @@ struct FileStatSig {
 }
 
 fn current_catalog_stat_sig(path: &Path) -> Option<FileStatSig> {
+    ensure_no_symlink_target(path).ok()?;
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
@@ -332,33 +333,14 @@ fn current_catalog_stat_sig(path: &Path) -> Option<FileStatSig> {
     })
 }
 
-fn validate_catalog_path_chars(path: &Path, field: &str) -> Result<(), ApiError> {
-    let text = path.to_string_lossy();
-    if text.trim().is_empty() {
-        return Err(ApiError::bad_request(
-            "invalid_path",
-            format!("{field} cannot be empty."),
-        ));
-    }
-    if text.chars().any(|c| c.is_control()) {
-        return Err(ApiError::bad_request(
-            "invalid_path",
-            format!("{field} cannot contain control characters."),
-        ));
-    }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(ApiError::bad_request(
-            "invalid_path",
-            format!("{field} cannot contain '..' traversal segments."),
-        ));
-    }
+fn validate_workspace_path(path: &Path, field: &str) -> Result<(), ApiError> {
     if !path.is_absolute() {
         return Err(ApiError::bad_request(
             "invalid_path",
             format!("{field} must be an absolute path."),
         ));
     }
-    Ok(())
+    ensure_no_symlink_target(path)
 }
 
 fn is_bidi_control(c: char) -> bool {
@@ -430,8 +412,8 @@ pub fn validate_serve_catalog(catalog: &ServeCatalogFile) -> Result<(), ApiError
                 format!("Invalid project_id in catalog: {e}"),
             )
         })?;
-        validate_catalog_path_chars(&entry.repo_root, "catalog repo_root")?;
-        validate_catalog_path_chars(&entry.state_dir, "catalog state_dir")?;
+        validate_workspace_path(&entry.repo_root, "catalog repo_root")?;
+        validate_workspace_path(&entry.state_dir, "catalog state_dir")?;
         if let Some(ref ts) = entry.opened_at {
             reject_secret_or_control(ts, "opened_at")?;
         }
@@ -829,6 +811,18 @@ impl WorkspaceRegistry {
         catalog_path: Option<PathBuf>,
         home_dir: Option<PathBuf>,
     ) -> Result<Self, ServerError> {
+        for repo in &static_repos {
+            validate_workspace_path(&repo.repo_root, "config repo_root")
+                .and_then(|()| reject_legacy_workspace_path(&repo.state_dir))
+                .map_err(|e| ServerError::InvalidConfig(e.message))?;
+            // Static state leaf symlinks are refused by the watcher and read pool,
+            // which reports HTTP 400 symlink_refused on access. Check ancestors here.
+            let parent = repo.state_dir.parent().ok_or_else(|| {
+                ServerError::InvalidConfig("config state_dir must have a parent".to_owned())
+            })?;
+            validate_workspace_path(parent, "config state_dir parent")
+                .map_err(|e| ServerError::InvalidConfig(e.message))?;
+        }
         let (catalog_entries, last_sig) = if let Some(ref path) = catalog_path {
             let loaded =
                 load_serve_catalog(path).map_err(|e| ServerError::InvalidConfig(e.message))?;
@@ -897,6 +891,11 @@ impl WorkspaceRegistry {
                         "browse_root directory could not be canonicalized".to_owned(),
                     )
                 })?;
+                if path_has_legacy_dot_anvil_component(&canonical) {
+                    return Err(ServerError::InvalidConfig(
+                        "browse_root cannot target the legacy `.anvil` directory".to_owned(),
+                    ));
+                }
                 self.browse_root_raw = Some(raw);
                 self.browse_root = Some(canonical);
             }
@@ -1095,6 +1094,7 @@ impl WorkspaceRegistry {
             }
         };
 
+        reject_legacy_workspace_path(&canonical_target)?;
         let current_probe = probe_workspace_state(
             &canonical_target,
             rust_home.as_deref(),
@@ -1158,8 +1158,11 @@ impl WorkspaceRegistry {
                 Ok(c) => c,
                 Err(_) => continue,
             };
-            if let Some(ref confined_root) = self.browse_root
-                && !canonical_entry.starts_with(confined_root)
+            if path_has_legacy_dot_anvil_component(&canonical_entry)
+                || self
+                    .browse_root
+                    .as_ref()
+                    .is_some_and(|root| !canonical_entry.starts_with(root))
             {
                 continue;
             }
@@ -1523,7 +1526,7 @@ impl WorkspaceRegistry {
             if confined.is_some() {
                 return Err(ApiError::forbidden(
                     "browse_root_violation",
-                    "Refusing symlinked path under configured browse root.",
+                    "Refusing unsafe path under configured browse root.",
                 ));
             }
             return Err(err);
@@ -1563,6 +1566,7 @@ impl WorkspaceRegistry {
                 ApiError::bad_gateway(io_err_code, err.to_string(), &[&expanded])
             }
         })?;
+        reject_legacy_workspace_path(&canonical)?;
         if let Some(canon_root) = confined
             && !canonical.starts_with(canon_root)
         {
@@ -1761,15 +1765,27 @@ fn expand_and_validate_user_path(
     Ok(expanded)
 }
 
+fn reject_legacy_workspace_path(path: &Path) -> Result<(), ApiError> {
+    if path_has_legacy_dot_anvil_component(path) {
+        return Err(ApiError::forbidden(
+            "browse_root_violation",
+            "Refusing workspace access inside a legacy `.anvil` directory.",
+        ));
+    }
+    Ok(())
+}
+
 fn default_browse_path(managed: &[ManagedRepository], home_dir: Option<&Path>) -> PathBuf {
     for item in managed {
         if let Some(parent) = item.repo.repo_root.parent()
+            && ensure_no_symlink_target(parent).is_ok()
             && fs::symlink_metadata(parent).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
         {
             return parent.to_path_buf();
         }
     }
     if let Some(home) = home_dir
+        && ensure_no_symlink_target(home).is_ok()
         && home.is_dir()
     {
         return home.to_path_buf();
@@ -1792,7 +1808,9 @@ fn collect_browse_roots(
     let mut seen = HashSet::new();
 
     let mut push_root = |label: String, path: &Path| {
-        if let Ok(canon) = fs::canonicalize(path)
+        if ensure_no_symlink_target(path).is_ok()
+            && let Ok(canon) = fs::canonicalize(path)
+            && !path_has_legacy_dot_anvil_component(&canon)
             && canon.is_dir()
         {
             let key = canon.to_string_lossy().into_owned();
@@ -1882,10 +1900,7 @@ fn validate_mapping_prefix(raw: &str, field: &str) -> Result<PathBuf, ApiError> 
             format!("{field} cannot be the filesystem root."),
         ));
     }
-    if path
-        .components()
-        .any(|c| matches!(c, Component::Normal(seg) if seg == LEGACY_ANVIL_STATE_DIRNAME))
-    {
+    if path_has_legacy_dot_anvil_component(&path) {
         return Err(ApiError::bad_request(
             "invalid_path_mapping",
             format!("{field} cannot target a legacy `.anvil` directory."),
@@ -1924,8 +1939,11 @@ fn validate_path_mappings(
                     "Path mapping container_prefix cannot traverse a symlink under browse root.",
                 )
             })?;
+        } else {
+            ensure_no_symlink_target(&container_raw)?;
         }
         let container_prefix = fs::canonicalize(&container_raw).unwrap_or(container_raw);
+        reject_legacy_workspace_path(&container_prefix)?;
         if let Some(canon_root) = browse_root_canon
             && !container_prefix.starts_with(canon_root)
         {
@@ -2014,6 +2032,7 @@ fn extract_mapped_host_worktree_primary_root(
     }
     let gitdir_path = PathBuf::from(raw_target);
     if !gitdir_path.is_absolute()
+        || path_has_legacy_dot_anvil_component(&gitdir_path)
         || gitdir_path
             .components()
             .any(|c| matches!(c, Component::ParentDir))

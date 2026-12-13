@@ -32,13 +32,14 @@ use anvil_core::{
     render_attempt_view, render_work_packet, score_task, sha256_hex, sign_acceptance_proof,
     within_risk_ceiling,
 };
+use anvil_store::is_initialized_state_dir;
 use anvil_store::{
     ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, AttestProgressInput, ClaimIdentity, ClaimTaskInput,
-    ConflictHolderDiagnostics, CreateTaskInput, EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME,
-    ParsedPrdSyncMetadata, PrdSyncOutcome, ReadOnlyStore, RecordEvidenceAttemptInput,
-    RecordProgressInput, RenewClaimInput, RenewalOutcome, STATE_DB_FILENAME, Store, StoreError,
-    TaskView, canonicalize_repo_root, resolve_rust_home_dir, resolve_workspace_paths_in_rust_home,
-    validate_direct_rust_state_dir, workspace_key_for_root,
+    ConflictHolderDiagnostics, CreateTaskInput, MANAGED_PRDS_DIRNAME, ParsedPrdSyncMetadata,
+    PrdSyncOutcome, ReadOnlyStore, RecordEvidenceAttemptInput, RecordProgressInput,
+    RenewClaimInput, RenewalOutcome, Store, StoreError, TaskView, canonicalize_repo_root,
+    resolve_rust_home_dir, resolve_workspace_paths_in_rust_home, validate_direct_rust_state_dir,
+    workspace_key_for_root,
 };
 use rmcp::model::{CallToolResult, JsonRpcResponse, JsonRpcVersion2_0, RequestId};
 use rmcp::schemars::JsonSchema;
@@ -1250,10 +1251,6 @@ impl ResolvedWorkspace {
     }
 }
 
-fn is_initialized_state_dir(dir: &Path) -> bool {
-    dir.join(EVENTS_LOG_FILENAME).is_file() || dir.join(STATE_DB_FILENAME).is_file()
-}
-
 fn bound_error_message(raw: &str) -> String {
     const MAX_LEN: usize = 512;
     let redacted = redact_text(raw);
@@ -1320,6 +1317,13 @@ fn resolve_optional_mcp_rust_home_for_config(
 /// Legacy `.anvil/` directories are intentionally ignored during discovery.
 fn discover_project_anchor(start: &Path, env: &EnvLookup) -> PathBuf {
     let rust_home = resolve_mcp_rust_home_dir(env).ok();
+    // Never walk up through the Python home or use its files as project markers.
+    if anvil_store::path_has_legacy_dot_anvil_component(start)
+        || fs::canonicalize(start)
+            .is_ok_and(|path| anvil_store::path_has_legacy_dot_anvil_component(&path))
+    {
+        return start.to_path_buf();
+    }
     let mut cur = Some(start);
     while let Some(dir) = cur {
         if dir.join(".git").exists() || is_initialized_state_dir(&dir.join(ANVIL_STATE_DIRNAME)) {
@@ -1368,7 +1372,9 @@ fn load_config_best_effort(
     env: &EnvLookup,
 ) -> Result<AnvilConfig, ToolError> {
     let state_cfg = state_dir.join("config.yaml");
-    let repo_cfg = repo_root.join(ANVIL_STATE_DIRNAME).join("config.yaml");
+    let repo_cfg = anvil_store::local_rust_state_dir(repo_root)
+        .map_err(|err| ToolError::InvalidStateRoot(bound_error_message(&err.to_string())))?
+        .join("config.yaml");
     // Fail closed if any candidate `config.yaml` is a symlink, FIFO, or non-regular file.
     let project_path = match regular_config_if_present(&state_cfg)? {
         Some(p) => Some(p),
@@ -1397,8 +1403,10 @@ fn resolve_from_repo_path(
     env: &EnvLookup,
 ) -> Result<ResolvedWorkspace, ToolError> {
     let checkout_root = fs::canonicalize(repo_candidate)?;
-    let canonical_repo_root = canonicalize_repo_root(repo_candidate)?;
-    let local_state_dir = canonical_repo_root.join(ANVIL_STATE_DIRNAME);
+    let canonical_repo_root = canonicalize_repo_root(repo_candidate)
+        .map_err(|err| ToolError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
+    let local_state_dir = anvil_store::local_rust_state_dir(&canonical_repo_root)
+        .map_err(|err| ToolError::InvalidStateRoot(bound_error_message(&err.to_string())))?;
     let mut cached_local_config: Option<AnvilConfig> = None;
 
     let effective_layout = if let Some(explicit) = layout_override {
