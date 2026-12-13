@@ -2227,3 +2227,40 @@ fn repeated_write_requires_the_original_backup() {
     );
     assert_eq!(fs::read_to_string(config).unwrap(), "{}");
 }
+
+#[cfg(unix)]
+#[test]
+fn unconfirmed_publication_cannot_remove_another_homes_identical_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let winner = tmp.path().join("other");
+    let project = tmp.path().join("project");
+    for dir in [&home, &winner, &project] {
+        fs::create_dir(dir).unwrap();
+    }
+    let install = ["install", "claude-code", "--write"];
+    let rollback = ["install", "claude-code", "--rollback"];
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o555)).unwrap();
+    let attempt = run_cli(&home, &project, &install, &[]);
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+    if attempt.status.success() {
+        // Privileged users can still create files in read-only directories.
+        return;
+    }
+    assert!(home.join(".anvil-rs/install-log.json").is_file());
+    run_json_ok(&winner, &project, &install, &[]);
+    let read = || {
+        [
+            fs::read(project.join(".mcp.json")).unwrap(),
+            fs::read(project.join("CLAUDE.md")).unwrap(),
+        ]
+    };
+    let original = read();
+    run_json_err(&home, &project, &install, &[]);
+    run_json_ok(&home, &project, &rollback, &[]);
+    assert_eq!(read(), original);
+    run_json_ok(&winner, &project, &rollback, &[]);
+    assert!(!project.join(".mcp.json").exists());
+    assert!(!project.join("CLAUDE.md").exists());
+}

@@ -275,6 +275,9 @@ struct InstallRecord {
 #[serde(deny_unknown_fields)]
 struct PathRecord {
     created: bool,
+    /// A failed exclusive write confers no rights over a concurrent creator.
+    #[serde(default)]
+    creation_pending: bool,
     backup: Option<String>,
     kind: String,
     scope: String,
@@ -848,15 +851,15 @@ fn apply_install_writes_locked(
         manifest
             .paths
             .get(write.full_path.to_string_lossy().as_ref())
-            .is_some_and(|path| path.cleanup_pending)
+            .is_some_and(|path| path.cleanup_pending || path.creation_pending)
     }) || merged_path_keys.iter().any(|path| {
         manifest
             .paths
             .get(path)
-            .is_some_and(|record| record.cleanup_pending)
+            .is_some_and(|record| record.cleanup_pending || record.creation_pending)
     }) {
         return Err(CliError::InvalidInput(
-            "pending backup cleanup. Retry the original rollback before installing".to_owned(),
+            "unfinished file operation. Run the original rollback before installing".to_owned(),
         ));
     }
     // A repeat with --no-instructions still needs its original instructions
@@ -880,7 +883,7 @@ fn apply_install_writes_locked(
                 Path::new(backup),
                 TargetScope::Project,
             )?;
-            verify_recorded_backup(record, Path::new(backup))?;
+            read_verified_backup(record, Path::new(backup))?;
         }
     }
     let previously_owned = existing.is_some_and(|record| record.native_owned);
@@ -913,7 +916,7 @@ fn apply_install_writes_locked(
                 Path::new(backup),
                 write.scope,
             )?;
-            verify_recorded_backup(record, Path::new(backup))?;
+            read_verified_backup(record, Path::new(backup))?;
         }
     }
     let files_unchanged = planned_writes.iter().all(|write| {
@@ -965,6 +968,11 @@ fn apply_install_writes_locked(
         )?;
         let path_str = write.full_path.display().to_string();
         let existed = write.original.is_some();
+        if !existed && manifest.paths.contains_key(&path_str) {
+            return Err(CliError::InvalidInput(format!(
+                "managed file is missing at {path_str}. Roll back the previous installation before recreating it"
+            )));
+        }
         if write.kind == "instruction"
             && !manifest.paths.contains_key(&path_str)
             && let Some(text) = write.original.as_deref()
@@ -979,7 +987,8 @@ fn apply_install_writes_locked(
             .paths
             .entry(path_str.clone())
             .or_insert_with(|| PathRecord {
-                created: !existed,
+                created: false,
+                creation_pending: !existed,
                 backup: None,
                 kind: write.kind.to_owned(),
                 scope: write.scope.as_str().to_owned(),
@@ -1032,7 +1041,7 @@ fn apply_install_writes_locked(
             .ok_or_else(|| CliError::InvalidInput("missing first-touch path record".to_owned()))?;
         record.backup_digest = Some(digest);
     }
-    // Persist install record BEFORE writing live files or spawning native CLIs (crash-safe).
+    // Persist the recovery plan before writes. Confirm new files one at a time.
     if !merged_path_keys.is_empty() || native_command.is_some() {
         manifest.installs.insert(
             key.clone(),
@@ -1077,6 +1086,15 @@ fn apply_install_writes_locked(
             write.private_mode,
             FilePrecondition::AgentFile(write.original.as_deref()),
         )?;
+        if write.original.is_none() {
+            let record = manifest
+                .paths
+                .get_mut(write.full_path.to_string_lossy().as_ref())
+                .ok_or_else(|| CliError::InvalidInput("missing new file record".to_owned()))?;
+            record.creation_pending = false;
+            record.created = true;
+            save_install_manifest(rust_home, &manifest)?;
+        }
     }
 
     // There is at most one direct MCP file per target.
@@ -1191,6 +1209,7 @@ fn handle_install_rollback(
         }
     }
 
+    let mut verified_backups = BTreeMap::new();
     for path_str in &entry.paths {
         let Some(rec) = manifest.paths.get(path_str) else {
             continue;
@@ -1220,10 +1239,12 @@ fn handle_install_rollback(
         }
         if let Some(ref bp) = rec.backup {
             validate_backup_path_for_target(scope_root, &target_path, Path::new(bp), scope)?;
-            verify_recorded_backup(rec, Path::new(bp))?;
-            if rec.cleanup_pending {
-                continue;
+            if let Some(contents) = read_verified_backup(rec, Path::new(bp))? {
+                verified_backups.insert(path_str, contents);
             }
+        }
+        if rec.cleanup_pending || rec.creation_pending {
+            continue;
         }
         let has_other_refs = rec.refs.iter().any(|r| r.as_str() != key.as_str());
         if !has_other_refs
@@ -1278,14 +1299,23 @@ fn handle_install_rollback(
             backups_to_remove.push((path_str.clone(), backup.clone()));
             continue;
         }
+        if rec.creation_pending {
+            // A concurrent creator may have won the exclusive publication race.
+            // Leave its file alone, including a byte-identical registration.
+            restored_items.push(json!({"path": path_str, "action": "skipped",
+                "note":"File creation was never confirmed. Inspect any live file and backup before reinstalling"}));
+            paths_to_drop.push(path_str.clone());
+            continue;
+        }
+        // Only use the exact contents verified during preflight.
+        let original = verified_backups.remove(path_str);
+        if bak_path.is_some() && original.is_none() {
+            return Err(CliError::InvalidInput(
+                "missing verified rollback contents".to_owned(),
+            ));
+        }
         let outcome = if rec.kind == "instruction" {
-            rollback_instruction_file(
-                scope_root,
-                &rel_subdirs,
-                &filename,
-                &target_path,
-                bak_path.as_deref(),
-            )?
+            rollback_instruction_file(scope_root, &rel_subdirs, &filename, &target_path, original)?
         } else {
             let client = rec
                 .target_client
@@ -1298,11 +1328,9 @@ fn handle_install_rollback(
                 &rel_subdirs,
                 &filename,
                 &target_path,
-                bak_path.as_deref(),
-                rec.created,
+                original.as_deref(),
+                rec,
                 client,
-                rec.entry.as_ref(),
-                rec.previous_entry.as_ref(),
                 scope == TargetScope::Home,
             )?
         };
@@ -1492,18 +1520,10 @@ fn handle_install_rollback(
         manifest.installs.insert(key.clone(), cleanup);
         save_install_manifest(rust_home, &manifest)?;
         for (path, backup) in backups_to_remove {
-            if let Some(bytes) = read_optional_regular_bytes(&backup)? {
-                if manifest
-                    .paths
-                    .get(&path)
-                    .and_then(|record| record.backup_digest.as_deref())
-                    != Some(anvil_core::sha256_hex(&bytes).as_str())
-                {
-                    return Err(CliError::InvalidInput(format!(
-                        "backup changed during cleanup. Inspect {} before retrying rollback",
-                        backup.display()
-                    )));
-                }
+            let record = manifest.paths.get(&path).ok_or_else(|| {
+                CliError::InvalidInput("missing backup cleanup record".to_owned())
+            })?;
+            if read_verified_backup(record, &backup)?.is_some() {
                 remove_regular_file_if_present(&backup)?;
             }
             manifest.paths.remove(&path);
@@ -1847,7 +1867,7 @@ fn rollback_instruction_file(
     rel_subdirs: &[String],
     filename: &str,
     path: &Path,
-    bak_path: Option<&Path>,
+    original: Option<String>,
 ) -> Result<Value, CliError> {
     let Some(existing) = read_optional_regular_utf8(path)? else {
         return Ok(json!({"path": path.display().to_string(), "action": "absent"}));
@@ -1856,8 +1876,7 @@ fn rollback_instruction_file(
     // Preserve empty files, missing final newlines and extra spacing byte for byte.
     // Only restore the original when no edits outside our block would be lost.
     let mut outcome = strip_instruction_block(&existing)?;
-    if let Some(backup) = bak_path
-        && let Some(original) = read_optional_regular_utf8(backup)?
+    if let Some(original) = original
         && scan_instruction_markers(&original)?.is_none()
         && splice_instruction_block(Some(&original), ANVIL_INSTRUCTION_BODY)? == existing
     {
@@ -2077,11 +2096,9 @@ fn rollback_json_config_file(
     rel_subdirs: &[String],
     filename: &str,
     path: &Path,
-    bak_path: Option<&Path>,
-    created_by_anvil: bool,
+    original: Option<&str>,
+    record: &PathRecord,
     client: InstallTarget,
-    installed_entry: Option<&Value>,
-    previous_entry: Option<&Value>,
     private_mode: bool,
 ) -> Result<Value, CliError> {
     let top_key = client.mcp_top_key();
@@ -2089,20 +2106,20 @@ fn rollback_json_config_file(
         return Ok(json!({"path": path.display().to_string(), "action": "absent"}));
     };
 
-    let bak_bytes = match bak_path {
-        Some(bp) => read_optional_regular_bytes(bp)?,
-        None => None,
-    };
+    let bak_path = record.backup.as_deref().map(Path::new);
+    let created_by_anvil = record.created;
+    let installed_entry = record.entry.as_ref();
+    let previous_entry = record.previous_entry.as_ref();
 
     // If the live file is empty/blank and we have a backup, restore the backup byte-for-byte.
     if live_text.trim().is_empty()
-        && let Some(ref raw_bak) = bak_bytes
+        && let Some(raw_bak) = original
     {
         write_atomic_file_under(
             scope_root,
             rel_subdirs,
             filename,
-            raw_bak,
+            raw_bak.as_bytes(),
             private_mode,
             FilePrecondition::AgentFile(Some(&live_text)),
         )?;
@@ -2141,7 +2158,7 @@ fn rollback_json_config_file(
         }));
     }
 
-    if created_by_anvil && bak_bytes.is_none() && live_entry.is_none() {
+    if created_by_anvil && original.is_none() && live_entry.is_none() {
         // The first attempt may already have removed our entry while retaining siblings.
         return Ok(json!({"path": path.display().to_string(), "action":"absent"}));
     }
@@ -2150,9 +2167,7 @@ fn rollback_json_config_file(
     {
         // A previous rollback may have restored the entry and preserved sibling edits
         // before a later file operation failed.
-        if bak_bytes
-            .as_deref()
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        if original
             .and_then(|text| split_anvil_from_json_doc(text, top_key))
             .is_some_and(|(_, original, mergeable)| mergeable && original == live_entry)
         {
@@ -2165,7 +2180,7 @@ fn rollback_json_config_file(
     }
 
     // Case 1: Anvil created this file and nothing else remains -> delete cleanly.
-    if created_by_anvil && bak_bytes.is_none() && doc_without_anvil.is_empty() {
+    if created_by_anvil && original.is_none() && doc_without_anvil.is_empty() {
         verify_live_file(path, Some(&live_text))?;
         remove_regular_file_if_present(path)?;
         return Ok(json!({"path": path.display().to_string(), "action": "deleted"}));
@@ -2173,10 +2188,8 @@ fn rollback_json_config_file(
 
     // Case 2: Pre-existing backup exists; check whether user made post-install edits.
     let mut note: Option<String> = None;
-    if let Some(ref raw_bak) = bak_bytes {
-        let bak_split = std::str::from_utf8(raw_bak)
-            .ok()
-            .and_then(|s| split_anvil_from_json_doc(s, top_key));
+    if let Some(raw_bak) = original {
+        let bak_split = split_anvil_from_json_doc(raw_bak, top_key);
         if let Some((bak_doc, bak_entry, bak_mergeable)) = bak_split {
             let unchanged = bak_mergeable && doc_without_anvil == bak_doc;
             if unchanged {
@@ -2184,7 +2197,7 @@ fn rollback_json_config_file(
                     scope_root,
                     rel_subdirs,
                     filename,
-                    raw_bak,
+                    raw_bak.as_bytes(),
                     private_mode,
                     FilePrecondition::AgentFile(Some(&live_text)),
                 )?;
@@ -2870,23 +2883,24 @@ fn remove_regular_file_if_present(path: &Path) -> Result<(), CliError> {
     }
 }
 
-fn verify_recorded_backup(record: &PathRecord, backup: &Path) -> Result<(), CliError> {
-    let Some(bytes) = read_optional_regular_bytes(backup)? else {
+fn read_verified_backup(record: &PathRecord, backup: &Path) -> Result<Option<String>, CliError> {
+    let Some(contents) = read_optional_regular_utf8(backup)? else {
         if record.cleanup_pending {
-            return Ok(());
+            return Ok(None);
         }
         return Err(CliError::InvalidInput(format!(
             "missing recorded backup {}. Restore it before retrying",
             backup.display()
         )));
     };
-    if record.backup_digest.as_deref() != Some(anvil_core::sha256_hex(&bytes).as_str()) {
+    if record.backup_digest.as_deref() != Some(anvil_core::sha256_hex(contents.as_bytes()).as_str())
+    {
         return Err(CliError::InvalidInput(format!(
             "recorded backup changed at {}. Restore the original backup or move aside a replacement pending cleanup",
             backup.display()
         )));
     }
-    Ok(())
+    Ok(Some(contents))
 }
 
 fn first_touch_backup_path(write: &PlannedFileWrite) -> Result<PathBuf, CliError> {
