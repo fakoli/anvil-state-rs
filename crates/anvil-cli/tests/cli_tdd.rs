@@ -12,7 +12,14 @@ fn anvil_bin() -> Command {
 }
 
 fn run_json(state_dir: &Path, args: &[&str]) -> (bool, Value) {
+    // Keep state-only lifecycle tests outside the source checkout. A Git
+    // claim would otherwise create a real branch and linked worktree.
+    let root = state_dir.parent().unwrap();
     let output = anvil_bin()
+        .current_dir(root)
+        .env("HOME", root)
+        .env("ANVIL_RS_HOME", root.join("home"))
+        .env_remove("ANVIL_RS_STATE_DIR")
         .arg("--state-dir")
         .arg(state_dir)
         .arg("--json")
@@ -43,7 +50,7 @@ fn cli_version_and_hook_smoke_work() {
     );
 
     let dir = tempfile::tempdir().unwrap();
-    let (ok, payload) = run_json(dir.path(), &["hook", "smoke"]);
+    let (ok, payload) = run_json(&dir.path().join("state"), &["hook", "smoke"]);
     assert!(ok, "hook smoke failed: {payload}");
     assert_eq!(payload["ok"], true);
     assert_eq!(payload["command"], "hook");
@@ -157,7 +164,7 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     );
 
     // 5. Claim -> Progress-gated Renew -> Submit
-    let (ok, _) = run_json(
+    let (ok, claim) = run_json(
         &state_dir,
         &[
             "claim",
@@ -168,7 +175,8 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
             "agent:worker",
         ],
     );
-    assert!(ok);
+    assert!(ok, "{claim}");
+    assert_eq!(claim["data"]["isolation_action"], "non_git");
 
     // Renew without observed file progress MUST no-op without extending lease
     let (ok_renew_early, renew_early_json) = run_json(
@@ -4872,7 +4880,6 @@ fn cli_tdd_proof_auto_export_0600_batch_apply_and_deterministic_export_regenerat
                 "agent:worker",
                 "claim",
                 tid,
-                "--shared-tree",
             ],
         );
         assert!(ok, "claim {tid} failed: {j} / {e}");
@@ -5311,7 +5318,6 @@ fn cli_tdd_proof_export_and_auto_export_refuse_symlinks_and_invalid_inputs_fail_
             "agent:worker",
             "claim",
             "T001",
-            "--shared-tree",
         ],
         vec![
             "--cwd",
@@ -5968,16 +5974,7 @@ fn cli_tdd_graph_json_mermaid_text_cross_prd_done_resolution_and_readonly_lock_f
         None,
         &[("HOME", home)],
         &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "default",
-            "--json",
-            "--actor",
-            "worker",
-            "claim",
-            "T001",
-            "--shared-tree",
+            "--cwd", repo_s, "--prd", "default", "--json", "--actor", "worker", "claim", "T001",
         ],
     );
     assert!(ok, "claim T001 failed: {j}");
@@ -6121,6 +6118,16 @@ fn cli_tdd_graph_json_mermaid_text_cross_prd_done_resolution_and_readonly_lock_f
 
 #[test]
 fn cli_tdd_conflicts_active_locks_planned_cross_prd_overlaps_and_readonly_lock_free() {
+    assert_lock_free_conflicts("src/shared.py");
+    assert_lock_free_conflicts("src/shared");
+}
+
+fn assert_lock_free_conflicts(reserved: &str) {
+    let requested = if reserved == "src/shared" {
+        "src/shared/module.py"
+    } else {
+        reserved
+    };
     let temp = tempfile::tempdir().unwrap();
     let home_dir = temp.path().join("home");
     let repo_dir = temp.path().join("conflicts-repo");
@@ -6217,7 +6224,7 @@ fn cli_tdd_conflicts_active_locks_planned_cross_prd_overlaps_and_readonly_lock_f
             "--verify-cmd",
             "echo ok",
             "--conflict-file",
-            "src/shared.py",
+            reserved,
             "--conflict-file",
             "src/default_only.py",
             "--conflict-group",
@@ -6242,7 +6249,7 @@ fn cli_tdd_conflicts_active_locks_planned_cross_prd_overlaps_and_readonly_lock_f
             "--verify-cmd",
             "echo ok",
             "--conflict-file",
-            "src/shared.py",
+            requested,
             "--conflict-group",
             "cg-auth",
         ],
@@ -6307,7 +6314,7 @@ fn cli_tdd_conflicts_active_locks_planned_cross_prd_overlaps_and_readonly_lock_f
     assert_eq!(pre_json["data"]["planned_file_overlap_count"], 1);
     assert_eq!(pre_json["data"]["planned_group_overlap_count"], 1);
     let file_overlap = &pre_json["data"]["planned_file_overlaps"][0];
-    assert_eq!(file_overlap["file_path"], "src/shared.py");
+    assert_eq!(file_overlap["file_path"], requested);
     assert_eq!(file_overlap["cross_prd"], true);
     assert_eq!(file_overlap["task_count"], 2);
     let group_overlap = &pre_json["data"]["planned_group_overlaps"][0];
@@ -6333,14 +6340,14 @@ fn cli_tdd_conflicts_active_locks_planned_cross_prd_overlaps_and_readonly_lock_f
     assert_eq!(v2_pre_json["data"]["planned_file_overlap_count"], 1);
     assert_eq!(
         v2_pre_json["data"]["planned_file_overlaps"][0]["file_path"],
-        "src/shared.py"
+        requested
     );
 
     // Human-readable text format mentions the planned overlap.
     let (ok_txt, _, txt_out, err_txt) =
         run_cli_with_env(None, &[("HOME", home)], &["--cwd", repo_s, "conflicts"]);
     assert!(ok_txt, "conflicts text failed: {err_txt}");
-    assert!(txt_out.contains("src/shared.py") && txt_out.contains("cg-auth"));
+    assert!(txt_out.contains(requested) && txt_out.contains("cg-auth"));
 
     // 3. Phase B (active claim on `T001`): BOTH active lock collisions AND planned overlaps reported!
     let (ok_clm, clm_json, _, err_clm) = run_cli_with_env(
@@ -6358,7 +6365,6 @@ fn cli_tdd_conflicts_active_locks_planned_cross_prd_overlaps_and_readonly_lock_f
             "wave3",
             "claim",
             "T001",
-            "--shared-tree",
             "--harness",
             "codex",
             "--session-id",
@@ -6392,10 +6398,11 @@ fn cli_tdd_conflicts_active_locks_planned_cross_prd_overlaps_and_readonly_lock_f
     let collisions = act_json["data"]["active_collisions"].as_array().unwrap();
     assert!(collisions.iter().any(|c| {
         c["kind"] == "file_overlap"
-            && c["resource"] == "src/shared.py"
+            && c["resource"] == requested
             && c["blocked_task_id"] == "v2:T001"
             && c["cross_prd"] == true
             && c["holder"]["claim_id"] == claim_id
+            && c["holder"]["blocking_path"].as_str() == (reserved != requested).then_some(reserved)
             && c["holder"]["actor"] == "worker-a"
             && c["holder"]["harness_name"] == "codex"
             && c["holder"]["session_id"] == "sess-alpha"
@@ -6462,6 +6469,22 @@ fn cli_tdd_conflicts_active_locks_planned_cross_prd_overlaps_and_readonly_lock_f
             .iter()
             .any(|c| c["conflict_kind"] == "same_task")
     );
+
+    if reserved != requested {
+        let (ok, _, text, _) =
+            run_cli_with_env(None, &[("HOME", home)], &["--cwd", repo_s, "conflicts"]);
+        assert!(
+            ok && text.contains(requested) && text.contains("(reserved src/shared)"),
+            "{text}"
+        );
+        assert!(
+            tc["conflicts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["resource"] == requested && h["blocking_path"] == reserved)
+        );
+    }
 
     // 4. Phase C: Process-level read-only proof — hold exclusive `state.lock` while invoking `conflicts`.
     let events_before = fs::read(state_dir.join("events.jsonl")).unwrap();

@@ -295,6 +295,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 session_tag: Some("prd-core".to_owned()),
                 worktree_kind: Some(WorktreeKind::AnvilManaged),
                 branch: Some("feat/t001-2".to_owned()),
+                git_context: None,
                 lease_expires_at: t1,
                 max_expires_at: t2,
                 conflict_files: vec!["crates/anvil-core/src/models.rs".to_owned()],

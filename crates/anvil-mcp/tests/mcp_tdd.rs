@@ -1260,6 +1260,7 @@ async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfa
             }),
         )
         .await;
+    assert!(claim_auto["overlap_warning"].is_null());
     let claim_obj = &claim_auto["claim"];
     assert_eq!(claim_obj["harness_name"], "claude-code");
     assert_eq!(claim_obj["session_id"], "claude-sess-42");
@@ -1369,6 +1370,101 @@ async fn claim_metadata_captures_harness_session_tag_and_worktree_kind_and_surfa
     assert_eq!(persisted.session_id.as_deref(), Some("agy-sess-99"));
     assert_eq!(persisted.session_tag.as_deref(), Some("loop-secondary"));
     assert_eq!(persisted.worktree_kind, Some(WorktreeKind::AnvilManaged));
+
+    // A CLI-prepared lease has private local coordinates that must stay out of MCP.
+    let task = TaskId::new("T003").unwrap();
+    let now = Timestamp::now();
+    let actor = ActorId::new("agent-claude").unwrap();
+    store
+        .create_task(
+            anvil_store::CreateTaskInput {
+                task_id: task.clone(),
+                prd_id: anvil_core::PrdId::new("PRD-default").unwrap(),
+                title: "Unscoped review".to_owned(),
+                acceptance_criteria: vec!["Review complete".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: anvil_core::VerificationContract {
+                    required_commands: vec!["cargo test -p anvil-mcp".to_owned()],
+                    ..Default::default()
+                },
+            },
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+    for status in [
+        anvil_core::TaskStatus::Reviewed,
+        anvil_core::TaskStatus::Ready,
+    ] {
+        store
+            .transition_task(&task, status, None, actor.clone(), now)
+            .unwrap();
+    }
+    let coordinates = anvil_core::ClaimGitContext {
+        repository_id: "c".repeat(64),
+        worktree_root: tmp
+            .path()
+            .join("local-checkout-marker")
+            .display()
+            .to_string(),
+        start_sha: "a".repeat(40),
+        base_sha: "b".repeat(40),
+    };
+    let claim_id = ClaimId::new("CLM-LOCAL").unwrap();
+    let preparation = store.lock_claim_preparation(&task).unwrap();
+    store
+        .claim_prepared_task(
+            anvil_store::ClaimTaskInput {
+                task_id: task,
+                claim_id: claim_id.clone(),
+                holder: actor,
+                identity: anvil_store::ClaimIdentity {
+                    worktree_kind: Some(WorktreeKind::AnvilManaged),
+                    session_id: Some("claude-sess-42".to_owned()),
+                    ..Default::default()
+                },
+                lease_ttl_secs: 1800,
+                max_claim_age_secs: 7200,
+                now,
+            },
+            Some("agent/local".to_owned()),
+            Some(coordinates.clone()),
+            1,
+            &preparation,
+        )
+        .unwrap();
+    drop(preparation);
+    for (tool, args) in [
+        ("get_task", json!({"task_id":"T003"})),
+        ("get_project_status", json!({"full":true})),
+        ("check_conflicts", json!({"task_id":"T003"})),
+        ("renew_claim", json!({"claim_id":claim_id})),
+        ("release_task", json!({"claim_id":claim_id})),
+    ] {
+        let response = client.call_ok(tool, args).await.to_string();
+        assert!(response.contains("CLM-LOCAL"), "{tool} omitted claim");
+        assert!(
+            !response.contains("local-checkout-marker"),
+            "{tool} leaked worktree root"
+        );
+        assert!(
+            !response.contains("git_context"),
+            "{tool} leaked git context"
+        );
+    }
+    assert_eq!(
+        store.get_claim(&claim_id).unwrap().git_context,
+        Some(coordinates)
+    );
+    let unscoped = client
+        .call_ok("claim_task", json!({"task_id":"T003"}))
+        .await;
+    assert_eq!(
+        unscoped["overlap_warning"],
+        anvil_store::UNCHECKED_OVERLAP_WARNING
+    );
 
     client.shutdown().await;
 }

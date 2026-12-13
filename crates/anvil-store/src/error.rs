@@ -120,7 +120,8 @@ pub enum StoreError {
 
     /// Cross-PRD file conflict-group guard blocked claiming a task.
     #[error(
-        "file conflict on {file_path:?}: locked by active claim {blocking_claim_id} (task {blocking_task_id}, PRD {blocking_prd_id}, actor {}, session={:?}, stale_reapable={})",
+        "file conflict on {file_path:?}{}: locked by active claim {blocking_claim_id} (task {blocking_task_id}, PRD {blocking_prd_id}, actor {}, session={:?}, stale_reapable={})",
+        holder.blocking_path.as_deref().map(|path| format!(" overlaps {path:?}")).unwrap_or_default(),
         holder.actor,
         holder.session_id,
         holder.stale_reapable
@@ -190,6 +191,10 @@ pub enum StoreError {
     /// Invalid progress attestation payload.
     #[error("invalid progress attestation: {0}")]
     InvalidAttestation(String),
+
+    /// Coordination state cleared between Git preflight and the final check.
+    #[error("claim conditions changed before Git isolation. Retry the claim.")]
+    ClaimPreparationChanged,
 
     /// Invalid lease parameters (for example, non-positive TTL or max_age > 4x ttl).
     #[error("invalid lease configuration: {0}")]

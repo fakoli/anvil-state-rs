@@ -1065,6 +1065,12 @@ async fn enforces_single_use_preview_confirm_and_cas_digests_on_task_actions() {
             .expect("claim prev"),
     )
     .await;
+    assert!(
+        !claim_prev
+            .details
+            .iter()
+            .any(|line| line == anvil_store::UNCHECKED_OVERLAP_WARNING)
+    );
     let (st, lock_out): (_, ConfirmTaskActionOutcomeV2) = read_json(
         router
             .clone()
@@ -2010,6 +2016,77 @@ async fn prd_plan_review_score_and_execution_flows_preserve_store_parity() {
     let store = Store::open(&h.state_dir).expect("reopen store");
     let (seq, _) = store.verify_head_parity().expect("head parity intact");
     assert!(seq > 5);
+}
+
+#[tokio::test]
+async fn folder_conflicts_report_each_child_without_linking_siblings() {
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    let folder = TaskId::new("T003").unwrap();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: folder.clone(),
+                prd_id: PrdId::new("PRD-default").unwrap(),
+                title: "Change server source".to_owned(),
+                acceptance_criteria: vec!["Server checks pass".to_owned()],
+                conflict_files: vec!["crates/anvil-server/src".to_owned()],
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec!["cargo test -p anvil-server".to_owned()],
+                    ..Default::default()
+                },
+            },
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(&folder, status, None, h.actor.clone(), now)
+            .unwrap();
+    }
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: folder,
+            holder: h.actor.clone(),
+            claim_id: anvil_core::ClaimId::new("CLM-FOLDER").unwrap(),
+            identity: ClaimIdentity::default(),
+            lease_ttl_secs: 300,
+            max_claim_age_secs: 1200,
+            now,
+        })
+        .unwrap();
+
+    let server = h.build_server(true);
+    let (status, conflicts): (_, ConflictsResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{}/conflicts",
+                h.repo_id
+            )))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let files: Vec<_> = conflicts
+        .conflict_groups
+        .iter()
+        .filter(|group| group.id.starts_with("file:"))
+        .collect();
+    assert_eq!(files.len(), 2);
+    for (group, task, path) in [
+        (files[0], "T001", "lib.rs"),
+        (files[1], "T002", "security.rs"),
+    ] {
+        assert_eq!(group.name, format!("crates/anvil-server/src/{path}"));
+        assert_eq!(group.task_ids, [task, "T003"]);
+        assert_eq!(group.active_task_ids, ["T003"]);
+    }
 }
 
 #[tokio::test]
@@ -4956,6 +5033,13 @@ async fn kanban_six_column_moves_preview_and_confirm_cleanly_without_column_mism
             st_p,
             StatusCode::OK,
             "preview failed for {key} -> {target_col}"
+        );
+
+        assert_eq!(
+            prev.details
+                .iter()
+                .any(|line| line == anvil_store::UNCHECKED_OVERLAP_WARNING),
+            action == TaskActionKind::Claim,
         );
 
         let (st_c, _): (_, ConfirmTaskActionOutcomeV2) = read_json(

@@ -108,7 +108,7 @@ pub enum CliError {
     #[error(transparent)]
     Server(#[from] ServerError),
 
-    #[error("{message} (worktree rollback also failed: {rollback_error})")]
+    #[error("{message} (worktree cleanup incomplete: {rollback_error})")]
     ClaimRollbackFailed {
         primary_code: &'static str,
         message: String,
@@ -175,6 +175,7 @@ impl CliError {
             Self::GateRejected { .. } => "evidence_gate_failed",
             Self::BatchPartialFailure { .. } => "batch_partial_failure",
             Self::Store(StoreError::FileConflict { .. }) => "file_conflict",
+            Self::Store(StoreError::ClaimPreparationChanged) => "claim_preparation_changed",
             Self::Store(StoreError::ClaimConflict { .. }) => "claim_conflict",
             Self::Store(StoreError::NotFound { .. }) => "not_found",
             Self::Store(StoreError::NotInitialized(_)) => "not_initialized",

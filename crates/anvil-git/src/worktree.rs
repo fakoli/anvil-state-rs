@@ -30,8 +30,8 @@ use gix::remote::Direction;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ANVIL_MANAGED_WORKTREE_MARKER, ANVIL_WORKTREES_DIRNAME, GitError, GitRepo, StatusOptions,
-    WorkingTreeStatus,
+    ANVIL_MANAGED_WORKTREE_MARKER, GitError, GitRepo, StatusOptions, WorkingTreeStatus,
+    reject_state_components,
 };
 
 /// Canonical branch prefix for Anvil-managed task worktrees (`agent/<task>-<slug>`).
@@ -132,7 +132,17 @@ pub enum ClaimBaseFallback {
     FetchFailed,
 }
 
-/// The exact commit to pass as [`ClaimWorktreeRequest::base_ref`] for a new worktree.
+impl std::fmt::Display for ClaimBaseFallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoRemote => "no unambiguous remote",
+            Self::FetchTimedOut => "fetch timed out",
+            Self::FetchFailed => "fetch failed",
+        })
+    }
+}
+
+/// The default branch and exact commit resolved for a new or resumed claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimBase {
@@ -145,15 +155,13 @@ pub struct ClaimBase {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimIsolationMode {
-    /// Auto-enable `--worktree` when another active claim already exists in the repository;
-    /// reuse an existing `linked_harness` worktree cleanly without nesting; allow shared-tree
-    /// mode when no other active claim exists.
+    /// Isolate every claim, including the first. Keep a clean enclosing tool worktree.
     #[default]
     Auto,
     /// Explicitly request worktree isolation (still reuses an existing `linked_harness`
     /// worktree cleanly without creating redundant nested worktrees).
     Worktree,
-    /// Explicitly opt into shared-tree mode (ignoring `.worktrees/` in dirty checks).
+    /// Require reuse of a clean, already isolated tool worktree.
     SharedTree,
 }
 
@@ -161,14 +169,12 @@ pub enum ClaimIsolationMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IsolationAction {
-    /// Create a fresh Anvil-managed worktree under `<canonical_repo_root>/.worktrees/`.
+    /// Create a fresh Anvil-managed worktree beside the primary checkout.
     CreateAnvilWorktree,
     /// Reuse the enclosing harness-created linked worktree without nesting.
     ReuseLinkedHarness,
-    /// Reuse the enclosing Anvil-managed worktree (when no competing active claim exists).
+    /// Resume a verified Anvil-managed checkout for this same task.
     ReuseAnvilWorktree,
-    /// Work directly in the primary shared checkout (enforcing `.worktrees/`-aware dirty check).
-    UseSharedTree,
 }
 
 /// Inputs to the pure read-only [`plan_claim_isolation`] decision function.
@@ -180,8 +186,6 @@ pub struct ClaimIsolationInput {
     pub task_title: String,
     /// Requested isolation mode (`Auto`, `Worktree`, or `SharedTree`).
     pub mode: ClaimIsolationMode,
-    /// Number of OTHER active claims currently live in this repository.
-    pub active_claims_in_repo: usize,
     /// Optional explicit destination directory when creating an Anvil worktree.
     pub custom_worktree_path: Option<PathBuf>,
 }
@@ -192,8 +196,7 @@ pub struct ClaimIsolationInput {
 pub struct ClaimIsolationPlan {
     /// Action to execute.
     pub action: IsolationAction,
-    /// `true` iff `ClaimIsolationMode::Auto` automatically promoted the claim to a worktree
-    /// because another active claim already exists in the repository.
+    /// Whether automatic isolation selected a new worktree.
     pub auto_enabled_worktree: bool,
     /// Detected `WorktreeKind` of the caller's current checkout.
     pub detected_worktree_kind: WorktreeKind,
@@ -208,27 +211,35 @@ pub struct ClaimIsolationPlan {
     pub reason: String,
 }
 
+/// Checkout identity recorded by a previous Git claim for this task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorClaimWorktree {
+    pub branch: String,
+    pub worktree_root: PathBuf,
+    pub repository_id: String,
+}
+
 /// Request to prepare (or validate/reuse) a working tree for a task claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimWorktreeRequest {
     /// Isolation planning inputs.
     pub isolation: ClaimIsolationInput,
-    /// Base revision to branch from when creating a new Anvil worktree (defaults to `"HEAD"`).
-    pub base_ref: String,
-    /// Enforce clean shared tree (ignoring `.worktrees/`) when `UseSharedTree` is selected.
-    pub require_clean_shared_tree: bool,
+    /// Optional assertion that a caller-selected revision matches the resolved default.
+    pub base_ref: Option<String>,
+    /// Set only for a previous managed claim of this task.
+    pub previous: Option<PriorClaimWorktree>,
     /// Timeout and binary settings for mutating `git` subprocess calls.
     pub git_config: GitCommandConfig,
 }
 
 impl ClaimWorktreeRequest {
-    /// Construct a default request rooted at `HEAD` with clean shared-tree enforcement enabled.
+    /// Construct a fresh claim request rooted at the project default.
     #[must_use]
     pub fn new(isolation: ClaimIsolationInput) -> Self {
         Self {
             isolation,
-            base_ref: "HEAD".to_owned(),
-            require_clean_shared_tree: true,
+            base_ref: None,
+            previous: None,
             git_config: GitCommandConfig::default(),
         }
     }
@@ -242,7 +253,7 @@ pub struct PreparedClaimWorktree {
     pub action: IsolationAction,
     /// `true` if a new Anvil-managed worktree was created on disk.
     pub created: bool,
-    /// `true` if auto-`--worktree` triggered due to an existing active claim in the repo.
+    /// Whether automatic isolation selected a new worktree.
     pub auto_enabled_worktree: bool,
     /// Resulting checkout's classified [`WorktreeKind`].
     pub worktree_kind: WorktreeKind,
@@ -255,8 +266,18 @@ pub struct PreparedClaimWorktree {
     /// Branch checked out in the prepared working tree (`None` if detached).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// Commit SHA at claim start / branch creation.
+    /// Task whose marker was verified or created.
+    pub task_id: TaskId,
+    /// Actual checkout commit at claim start.
+    pub start_sha: String,
+    /// Resolved default tip at claim time.
     pub base_sha: String,
+    /// Why the local default was used instead of the remote tip.
+    pub fallback_reason: Option<ClaimBaseFallback>,
+    /// Commits reachable from the task branch but not the resolved default.
+    pub commits_ahead: usize,
+    /// Unique uncommitted paths preserved during a resume.
+    pub dirty_paths: Vec<String>,
     /// Human-readable decision explanation.
     pub reason: String,
 }
@@ -829,9 +850,9 @@ pub struct MergeCheckReport {
     pub base_is_ancestor_of_head: bool,
     /// `true` iff `head_sha` is an ancestor of (or equal to) `base_sha`.
     pub head_is_ancestor_of_base: bool,
-    /// `true` iff the working tree has uncommitted changes outside `.worktrees/`.
+    /// Whether the checkout has uncommitted changes. Only the primary checkout ignores `.worktrees/`.
     pub worktree_is_dirty: bool,
-    /// Sorted uncommitted paths outside `.worktrees/`.
+    /// Sorted paths with uncommitted changes.
     #[serde(default)]
     pub dirty_paths: Vec<String>,
     /// High-level freshness classification.
@@ -869,45 +890,53 @@ pub fn slugify_title(title: &str) -> String {
 /// Format the canonical `agent/<task>-<slug>` branch name for a task worktree (`R019`).
 #[must_use]
 pub fn format_agent_branch_name(task_id: &TaskId, title: &str) -> String {
-    let task_part = sanitize_task_segment(task_id);
-    let slug = slugify_title(title);
-    let candidate = format!("{WORKTREE_BRANCH_PREFIX}{task_part}-{slug}");
-    if candidate.ends_with(".lock") {
-        format!("{candidate}-wt")
+    // Claim metadata permits at most 128 bytes. Keep the complete task
+    // identifier (at most 113 ASCII bytes) and shorten only its title.
+    let mut branch = format!("{}{}", task_branch_prefix(task_id), slugify_title(title));
+    branch.truncate(128);
+    branch.trim_end_matches('-').to_owned()
+}
+
+fn task_branch_prefix(task: &TaskId) -> String {
+    // A slug never contains "--". Without this boundary, billing:T001
+    // titled "T002 fix" would collide with billing-t001:T002 titled "fix".
+    let separator = if task.prd_prefix().is_some() {
+        "--"
     } else {
-        candidate
-    }
+        "-"
+    };
+    format!("{WORKTREE_BRANCH_PREFIX}{}{separator}", task_segment(task))
+}
+
+/// Match the complete task portion, even when a PRD name looks like a task.
+#[must_use]
+pub fn matches_task_branch(task: &TaskId, branch: &str) -> bool {
+    branch
+        .strip_prefix(&task_branch_prefix(task))
+        .is_some_and(|slug| !slug.is_empty() && slugify_title(slug) == slug)
 }
 
 /// Format the canonical administrative worktree directory name (`wt-<task>`).
 #[must_use]
 pub fn format_worktree_dir_name(task_id: &TaskId) -> String {
-    format!("wt-{}", sanitize_task_segment(task_id))
+    format!("wt-{}", task_segment(task_id))
 }
 
-fn sanitize_task_segment(task_id: &TaskId) -> String {
-    let mut out = String::new();
-    let mut prev_dot = false;
-    for ch in task_id.as_str().chars() {
-        let mapped = match ch {
-            ':' => '-',
-            c if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') => {
-                c.to_ascii_lowercase()
-            }
-            _ => '-',
-        };
-        if mapped == '.' && prev_dot {
-            continue;
-        }
-        prev_dot = mapped == '.';
-        out.push(mapped);
+fn task_segment(task_id: &TaskId) -> String {
+    let Some((prefix, bare)) = task_id.as_str().split_once(':') else {
+        return task_id.as_str().to_ascii_lowercase();
+    };
+    // A validated PRD prefix has up to 64 ASCII letters, digits, '-' or '_'.
+    // Preserve the original capitalization even on case-insensitive filesystems
+    // without changing existing lowercase names. '.' cannot occur in a prefix.
+    let uppercase = prefix.bytes().fold(0u64, |bits, byte| {
+        (bits << 1) | u64::from(byte.is_ascii_uppercase())
+    });
+    let mut segment = prefix.to_ascii_lowercase();
+    if uppercase != 0 {
+        segment.push_str(&format!(".u{uppercase:x}"));
     }
-    let trimmed = out.trim_matches(|c| matches!(c, '.' | '-'));
-    if trimmed.is_empty() {
-        "task".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    format!("{segment}-{}", bare.to_ascii_lowercase())
 }
 
 /// Check that the shared working tree is clean while ignoring `.worktrees/` (`OQ001`, `R019`).
@@ -915,7 +944,14 @@ fn sanitize_task_segment(task_id: &TaskId) -> String {
 /// Untracked files and nested linked worktrees under `.worktrees/` never trigger
 /// [`GitError::DirtySharedTree`].
 pub fn check_shared_tree_clean(repo: &GitRepo) -> Result<WorkingTreeStatus, GitError> {
-    let status = repo.status(&StatusOptions::shared_tree_default())?;
+    require_clean_checkout(repo, StatusOptions::shared_tree_default())
+}
+
+fn require_clean_checkout(
+    repo: &GitRepo,
+    options: StatusOptions,
+) -> Result<WorkingTreeStatus, GitError> {
+    let status = repo.status(&options)?;
     if status.is_dirty {
         return Err(GitError::DirtySharedTree {
             repo_root: repo.worktree_root().to_path_buf(),
@@ -926,121 +962,64 @@ pub fn check_shared_tree_clean(repo: &GitRepo) -> Result<WorkingTreeStatus, GitE
     Ok(status)
 }
 
-/// Pure read-only policy planner determining whether a task claim should auto-enable a
-/// worktree, reuse an enclosing `linked_harness` worktree, or use shared-tree mode (`OQ001`).
+/// Plan a fresh claim. A previous managed checkout requires recorded custody
+/// and is handled separately in [`prepare_claim_worktree`].
 pub fn plan_claim_isolation(
     repo: &GitRepo,
     input: &ClaimIsolationInput,
 ) -> Result<ClaimIsolationPlan, GitError> {
     let detected = repo.worktree_kind();
     let head = repo.head_info()?;
-    let default_target = repo
-        .canonical_repo_root()
-        .join(ANVIL_WORKTREES_DIRNAME)
-        .join(format_worktree_dir_name(&input.task_id));
-    let worktree_target = anchor_worktree_target_path(
-        input.custom_worktree_path.as_deref(),
-        repo.canonical_repo_root(),
-        default_target,
-    )?;
-    let agent_branch = format_agent_branch_name(&input.task_id, &input.task_title);
-
-    match input.mode {
-        ClaimIsolationMode::SharedTree => Ok(ClaimIsolationPlan {
-            action: IsolationAction::UseSharedTree,
+    if head.is_unborn {
+        return Err(GitError::UnbornHead {
+            repo_root: repo.worktree_root().to_owned(),
+        });
+    }
+    if detected == WorktreeKind::LinkedHarness {
+        if input.custom_worktree_path.is_some() {
+            return Err(GitError::InvalidInput(
+                "already in a tool worktree. Retry without --worktree-path".to_owned(),
+            ));
+        }
+        return Ok(ClaimIsolationPlan {
+            action: IsolationAction::ReuseLinkedHarness,
             auto_enabled_worktree: false,
             detected_worktree_kind: detected,
             target_worktree_kind: detected,
-            target_path: repo.worktree_root().to_path_buf(),
+            target_path: repo.worktree_root().to_owned(),
             branch: head.branch,
-            reason: "explicit shared-tree mode requested".to_owned(),
-        }),
-        ClaimIsolationMode::Worktree => {
-            if detected == WorktreeKind::LinkedHarness {
-                return Ok(ClaimIsolationPlan {
-                    action: IsolationAction::ReuseLinkedHarness,
-                    auto_enabled_worktree: false,
-                    detected_worktree_kind: detected,
-                    target_worktree_kind: WorktreeKind::LinkedHarness,
-                    target_path: repo.worktree_root().to_path_buf(),
-                    branch: head.branch,
-                    reason: "running inside harness-created linked worktree; reusing without nested worktree creation".to_owned(),
-                });
-            }
-            Ok(ClaimIsolationPlan {
-                action: IsolationAction::CreateAnvilWorktree,
-                auto_enabled_worktree: false,
-                detected_worktree_kind: detected,
-                target_worktree_kind: WorktreeKind::AnvilManaged,
-                target_path: worktree_target,
-                branch: Some(agent_branch),
-                reason: "explicit --worktree isolation requested".to_owned(),
-            })
-        }
-        ClaimIsolationMode::Auto => match detected {
-            WorktreeKind::LinkedHarness => Ok(ClaimIsolationPlan {
-                action: IsolationAction::ReuseLinkedHarness,
-                auto_enabled_worktree: false,
-                detected_worktree_kind: detected,
-                target_worktree_kind: WorktreeKind::LinkedHarness,
-                target_path: repo.worktree_root().to_path_buf(),
-                branch: head.branch,
-                reason: "already isolated in harness-created linked worktree; reusing cleanly without nesting".to_owned(),
-            }),
-            WorktreeKind::AnvilManaged => {
-                if input.active_claims_in_repo > 0 {
-                    Ok(ClaimIsolationPlan {
-                        action: IsolationAction::CreateAnvilWorktree,
-                        auto_enabled_worktree: true,
-                        detected_worktree_kind: detected,
-                        target_worktree_kind: WorktreeKind::AnvilManaged,
-                        target_path: worktree_target,
-                        branch: Some(agent_branch),
-                        reason: format!(
-                            "auto-enabled sibling --worktree under {} because {} other active claim(s) exist in repository",
-                            ANVIL_WORKTREES_DIRNAME, input.active_claims_in_repo
-                        ),
-                    })
-                } else {
-                    Ok(ClaimIsolationPlan {
-                        action: IsolationAction::ReuseAnvilWorktree,
-                        auto_enabled_worktree: false,
-                        detected_worktree_kind: detected,
-                        target_worktree_kind: WorktreeKind::AnvilManaged,
-                        target_path: repo.worktree_root().to_path_buf(),
-                        branch: head.branch,
-                        reason: "reusing current Anvil-managed worktree with no competing active claims".to_owned(),
-                    })
-                }
-            }
-            WorktreeKind::Primary => {
-                if input.active_claims_in_repo > 0 {
-                    Ok(ClaimIsolationPlan {
-                        action: IsolationAction::CreateAnvilWorktree,
-                        auto_enabled_worktree: true,
-                        detected_worktree_kind: detected,
-                        target_worktree_kind: WorktreeKind::AnvilManaged,
-                        target_path: worktree_target,
-                        branch: Some(agent_branch),
-                        reason: format!(
-                            "auto-enabled --worktree because {} active claim(s) already exist in repository",
-                            input.active_claims_in_repo
-                        ),
-                    })
-                } else {
-                    Ok(ClaimIsolationPlan {
-                        action: IsolationAction::UseSharedTree,
-                        auto_enabled_worktree: false,
-                        detected_worktree_kind: detected,
-                        target_worktree_kind: WorktreeKind::Primary,
-                        target_path: repo.worktree_root().to_path_buf(),
-                        branch: head.branch,
-                        reason: "no other active claims in repository; using primary shared checkout".to_owned(),
-                    })
-                }
-            }
-        },
+            reason: "keeping the tool worktree and its branch".to_owned(),
+        });
     }
+    if input.mode == ClaimIsolationMode::SharedTree {
+        return Err(GitError::InvalidInput(
+            "a claim requires its own worktree. Retry without --shared-tree".to_owned(),
+        ));
+    }
+    let root = repo.canonical_repo_root();
+    let mut parent = root
+        .file_name()
+        .ok_or_else(|| {
+            GitError::InvalidInput(
+                "cannot create a sibling worktree at the filesystem root".to_owned(),
+            )
+        })?
+        .to_owned();
+    parent.push(".anvil-rs-worktrees");
+    let siblings = root.with_file_name(parent);
+    let target_path = match input.custom_worktree_path.as_deref() {
+        Some(custom) => anchor_worktree_target_path(custom, &siblings)?,
+        None => siblings.join(format_worktree_dir_name(&input.task_id)),
+    };
+    Ok(ClaimIsolationPlan {
+        action: IsolationAction::CreateAnvilWorktree,
+        auto_enabled_worktree: input.mode == ClaimIsolationMode::Auto,
+        detected_worktree_kind: detected,
+        target_worktree_kind: WorktreeKind::AnvilManaged,
+        target_path,
+        branch: Some(format_agent_branch_name(&input.task_id, &input.task_title)),
+        reason: "isolating the task in a new worktree from the default branch".to_owned(),
+    })
 }
 
 /// Resolve the project's default branch independently of the caller's checkout.
@@ -1207,17 +1186,103 @@ fn local_default_branch(
     // A local-only repository may have been initialized with any branch name.
     // In a clone, a lone local branch can instead be a feature tracking a fork.
     if remotes.is_empty() {
+        let managed = registered_task_branches(repo)?;
         let references = repo.repo.references().map_err(git_error)?;
-        let mut branches = references.local_branches().map_err(git_error)?;
-        if let Some(branch) = branches.next().transpose().map_err(git_error)?
-            && branches.next().transpose().map_err(git_error)?.is_none()
-        {
+        let mut candidate = None;
+        for branch in references.local_branches().map_err(git_error)? {
+            let branch = branch.map_err(git_error)?;
             let name = std::str::from_utf8(branch.name().shorten())
                 .map_err(|_| GitError::InvalidInput("non-UTF-8 local branch name".to_owned()))?;
-            return Ok(Some(name.to_owned()));
+            if !managed.contains(name) && candidate.replace(name.to_owned()).is_some() {
+                return Ok(None);
+            }
         }
+        return Ok(candidate);
     }
     Ok(None)
+}
+
+// A local-only repository with one default branch must still have one
+// identifiable default after the first claim. A prefix alone is not proof.
+fn registered_task_branches(repo: &GitRepo) -> Result<BTreeSet<String>, GitError> {
+    let mut branches = BTreeSet::new();
+    for entry in repo.list_linked_worktrees()? {
+        if !entry.exists_on_disk || entry.worktree_kind != WorktreeKind::AnvilManaged {
+            continue;
+        }
+        let marker_path = entry.git_dir.join(ANVIL_MANAGED_WORKTREE_MARKER);
+        let Ok(marker) = read_small_regular_file_nofollow(&marker_path, 512) else {
+            continue;
+        };
+        let mut lines = marker.lines();
+        let (Some("anvil-managed-worktree:v2"), Some(task), Some(branch)) =
+            (lines.next(), lines.next(), lines.next())
+        else {
+            continue;
+        };
+        let Ok(task) = TaskId::new(task) else {
+            continue;
+        };
+        if marker != managed_marker(&task, branch) || !matches_marked_task_branch(&task, branch) {
+            continue;
+        }
+        // Only verified checkouts can be excluded from default resolution.
+        // A broken checkout leaves any surviving branch in the candidate set.
+        if let Ok(checkout) = GitRepo::discover(&entry.worktree_root)
+            && checkout.worktree_root() == entry.worktree_root
+            && checkout.git_dir() == entry.git_dir
+            && checkout.git_common_dir() == repo.git_common_dir()
+            && verified_branch_tip(&checkout, branch).is_ok()
+        {
+            branches.insert(branch.to_owned());
+        }
+    }
+    Ok(branches)
+}
+
+fn legacy_branch_prefix(task: &TaskId) -> String {
+    let segment = task.as_str().to_ascii_lowercase().replace(':', "-");
+    format!("{WORKTREE_BRANCH_PREFIX}{segment}-")
+}
+
+fn matches_marked_task_branch(task: &TaskId, branch: &str) -> bool {
+    // Only an exact task marker can disambiguate a legacy alias.
+    matches_task_branch(task, branch)
+        || (task.prd_prefix().is_some()
+            && branch
+                .strip_prefix(&legacy_branch_prefix(task))
+                .is_some_and(|slug| !slug.is_empty() && slugify_title(slug) == slug))
+}
+
+/// Earlier qualified branch names can also describe a different task.
+/// Require explicit selection instead of silently inspecting an unrelated HEAD.
+pub fn has_legacy_task_branch(repo: &GitRepo, task: &TaskId) -> Result<bool, GitError> {
+    if task.prd_prefix().is_none() {
+        return Ok(false);
+    }
+    let prefix = legacy_branch_prefix(task);
+    let git_error = |error: gix::Error| GitError::Gix(redact_text(&error.to_string()));
+    let references = repo.repo.references().map_err(git_error)?;
+    for branch in references.local_branches().map_err(git_error)? {
+        let branch = branch.map_err(git_error)?;
+        if let Ok(name) = std::str::from_utf8(branch.name().shorten())
+            && let Some(slug) = name.strip_prefix(&prefix)
+            && slugify_title(slug) == slug
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn local_branch_commit(repo: &GitRepo, branch: &str) -> Result<Option<String>, GitError> {
+    let Some(mut reference) = find_local_claim_branch(repo, branch)? else {
+        return Ok(None);
+    };
+    let commit = reference
+        .peel_to_commit()
+        .map_err(|error| GitError::Gix(redact_text(&error.to_string())))?;
+    Ok(Some(commit.id.to_string()))
 }
 
 fn local_claim_base(
@@ -1228,15 +1293,12 @@ fn local_claim_base(
 ) -> Result<ClaimBase, GitError> {
     // A renamed remote default may not exist locally yet.
     for branch in advertised_branch.into_iter().chain(local_branch) {
-        let Some(mut reference) = find_local_claim_branch(repo, branch)? else {
+        let Some(base_sha) = local_branch_commit(repo, branch)? else {
             continue;
         };
-        let commit = reference
-            .peel_to_commit()
-            .map_err(|error| GitError::Gix(redact_text(&error.to_string())))?;
         return Ok(ClaimBase {
             branch: branch.to_owned(),
-            base_sha: commit.id.to_string(),
+            base_sha,
             fallback_reason: Some(reason),
         });
     }
@@ -1245,146 +1307,319 @@ fn local_claim_base(
     ))
 }
 
-/// Execute the planned claim isolation strategy, creating a timeout-wrapped Anvil-managed
-/// worktree on `agent/<task>-<slug>` when required, reusing `linked_harness` without nesting,
-/// or enforcing `.worktrees/`-aware cleanliness in shared-tree mode (`R019`, `OQ001`).
+/// Prepare an isolated checkout for a new claim, or resume the same task's
+/// registered worktree. Never infer custody from a matching path or branch.
 pub fn prepare_claim_worktree(
     repo: &GitRepo,
     request: &ClaimWorktreeRequest,
 ) -> Result<PreparedClaimWorktree, GitError> {
+    request.git_config.validate()?;
+    claim_path(repo.canonical_repo_root())?;
+    if let Some(target) = &request.isolation.custom_worktree_path {
+        claim_path(target)?;
+    }
+    if let Some(diagnostic) = inspect_git_mount_health(repo.worktree_root()) {
+        return Err(GitError::MountDiagnostic(Box::new(diagnostic)));
+    }
     let plan = plan_claim_isolation(repo, &request.isolation)?;
-    let base_sha = repo.rev_parse_commit(&request.base_ref)?;
-
-    match plan.action {
-        IsolationAction::UseSharedTree => {
-            if request.require_clean_shared_tree {
-                let _ = check_shared_tree_clean(repo)?;
-            }
-            Ok(PreparedClaimWorktree {
-                action: plan.action,
-                created: false,
-                auto_enabled_worktree: false,
-                worktree_kind: plan.target_worktree_kind,
-                worktree_root: repo.worktree_root().to_path_buf(),
-                canonical_repo_root: repo.canonical_repo_root().to_path_buf(),
-                repository_id: repo.repository_id().to_owned(),
-                branch: plan.branch,
-                base_sha,
-                reason: plan.reason,
-            })
+    if let Some(previous) = &request.previous {
+        if request.isolation.mode == ClaimIsolationMode::SharedTree
+            || (request.isolation.custom_worktree_path.is_some()
+                && plan.target_path != previous.worktree_root)
+        {
+            return Err(GitError::InvalidInput(
+                "this task already has a worktree. Retry without a worktree override".to_owned(),
+            ));
         }
-        IsolationAction::ReuseLinkedHarness | IsolationAction::ReuseAnvilWorktree => {
-            Ok(PreparedClaimWorktree {
-                action: plan.action,
-                created: false,
-                auto_enabled_worktree: false,
-                worktree_kind: plan.target_worktree_kind,
-                worktree_root: repo.worktree_root().to_path_buf(),
-                canonical_repo_root: repo.canonical_repo_root().to_path_buf(),
-                repository_id: repo.repository_id().to_owned(),
-                branch: plan.branch,
-                base_sha,
-                reason: plan.reason,
-            })
-        }
-        IsolationAction::CreateAnvilWorktree => {
-            request.git_config.validate()?;
-            let branch = plan.branch.ok_or_else(|| {
-                GitError::InvalidInput("missing branch name for worktree creation".to_owned())
-            })?;
-            validate_branch_for_creation(repo, &branch)?;
-            let resolved_target = validate_target_path_for_creation(
-                &plan.target_path,
-                repo.canonical_repo_root(),
-                repo.git_dir(),
-                repo.git_common_dir(),
-            )?;
-            ensure_worktree_parent_dir(
-                &resolved_target,
-                repo.canonical_repo_root(),
-                repo.git_dir(),
-                repo.git_common_dir(),
-            )?;
+        let existing = verified_managed_checkout(repo, previous, &request.isolation.task_id)?;
+        return prepare_existing_checkout(&existing, request, IsolationAction::ReuseAnvilWorktree);
+    }
+    if plan.action == IsolationAction::ReuseLinkedHarness {
+        verify_linked_checkout(repo, repo, &plan.target_path)?;
+        return prepare_existing_checkout(repo, request, plan.action);
+    }
 
-            let target_str = resolved_target
-                .to_str()
-                .ok_or_else(|| {
-                    GitError::InvalidInput(format!(
-                        "worktree path is not valid UTF-8: {}",
-                        resolved_target.display()
-                    ))
-                })?
-                .to_owned();
+    let branch = plan.branch.ok_or_else(|| {
+        GitError::InvalidInput("missing branch name for worktree creation".to_owned())
+    })?;
+    validate_branch_for_creation(repo, &branch)?;
+    let base = requested_claim_base(repo, request)?;
+    let target = validate_target_path_for_creation(
+        &plan.target_path,
+        repo.canonical_repo_root(),
+        repo.git_dir(),
+        repo.git_common_dir(),
+    )?;
+    let path = claim_path(&target)?;
+    if repo
+        .list_linked_worktrees()?
+        .iter()
+        .any(|entry| target.starts_with(&entry.worktree_root))
+    {
+        return Err(GitError::InvalidInput(
+            "choose a destination outside existing worktrees".to_owned(),
+        ));
+    }
+    ensure_worktree_parent_dir(&target)?;
 
-            let args = vec![
-                "worktree".to_owned(),
-                "add".to_owned(),
-                "-b".to_owned(),
-                branch.clone(),
-                "--".to_owned(),
-                target_str.clone(),
-                base_sha.clone(),
-            ];
-            run_git_with_timeout(repo.canonical_repo_root(), &args, &request.git_config)?;
+    let args = [
+        "worktree".to_owned(),
+        "add".to_owned(),
+        "-b".to_owned(),
+        branch.clone(),
+        "--".to_owned(),
+        path.to_owned(),
+        base.base_sha.clone(),
+    ];
+    run_git_with_timeout(repo.canonical_repo_root(), &args, &request.git_config)?;
 
-            let verified_repo = match (|| -> Result<GitRepo, GitError> {
-                let created_repo = GitRepo::discover(&resolved_target)?;
-                write_anvil_managed_marker(created_repo.git_dir())?;
-                // Re-open to verify marker classification and shared canonical repository identity.
-                let verified = GitRepo::discover(&resolved_target)?;
-                if verified.worktree_kind() != WorktreeKind::AnvilManaged {
-                    return Err(GitError::InvalidInput(format!(
-                        "newly created worktree {} did not classify as anvil_managed",
-                        verified.worktree_root().display()
-                    )));
-                }
-                Ok(verified)
-            })() {
-                Ok(verified) => verified,
-                Err(err) => {
-                    // Best-effort non-force cleanup if post-add marker/verification failed so
-                    // half-created worktrees and branches are never leaked.
-                    let remove_args = vec![
-                        "worktree".to_owned(),
-                        "remove".to_owned(),
-                        "--".to_owned(),
-                        target_str,
-                    ];
-                    let _ = run_git_with_timeout(
-                        repo.canonical_repo_root(),
-                        &remove_args,
-                        &request.git_config,
-                    );
-                    let full_ref = format!("refs/heads/{branch}");
-                    let del_ref_args = vec![
-                        "update-ref".to_owned(),
-                        "-d".to_owned(),
-                        full_ref,
-                        base_sha.clone(),
-                    ];
-                    let _ = run_git_with_timeout(
-                        repo.canonical_repo_root(),
-                        &del_ref_args,
-                        &request.git_config,
-                    );
-                    return Err(err);
-                }
-            };
+    // Do not remove an unverified checkout or branch. A hook or concurrent
+    // Git process could already have written there or changed its identity.
+    let created = GitRepo::discover(&target)?;
+    verify_linked_checkout(repo, &created, &target)?;
+    let start_sha = verified_branch_tip(&created, &branch)?;
+    if start_sha != base.base_sha {
+        return Err(GitError::InvalidInput(
+            "the new branch moved during setup. Inspect the checkout before retrying".to_owned(),
+        ));
+    }
+    verify_pristine_checkout(&created, &request.git_config)?;
+    write_anvil_managed_marker(created.git_dir(), &request.isolation.task_id, &branch)?;
+    Ok(PreparedClaimWorktree {
+        task_id: request.isolation.task_id.clone(),
+        action: plan.action,
+        created: true,
+        auto_enabled_worktree: plan.auto_enabled_worktree,
+        worktree_kind: WorktreeKind::AnvilManaged,
+        worktree_root: target,
+        canonical_repo_root: repo.canonical_repo_root().to_owned(),
+        repository_id: repo.repository_id().to_owned(),
+        branch: Some(branch),
+        start_sha,
+        base_sha: base.base_sha,
+        fallback_reason: base.fallback_reason,
+        commits_ahead: 0,
+        dirty_paths: Vec::new(),
+        reason: plan.reason,
+    })
+}
 
-            Ok(PreparedClaimWorktree {
-                action: plan.action,
-                created: true,
-                auto_enabled_worktree: plan.auto_enabled_worktree,
-                worktree_kind: verified_repo.worktree_kind(),
-                worktree_root: verified_repo.worktree_root().to_path_buf(),
-                canonical_repo_root: verified_repo.canonical_repo_root().to_path_buf(),
-                repository_id: verified_repo.repository_id().to_owned(),
-                branch: Some(branch),
-                base_sha,
-                reason: plan.reason,
-            })
+/// Git can discard ignored files even on a non-force removal. List all
+/// untracked paths without exclusions, in addition to tracked changes.
+fn verify_pristine_checkout(repo: &GitRepo, config: &GitCommandConfig) -> Result<(), GitError> {
+    let args = [
+        "ls-files".to_owned(),
+        "--others".to_owned(),
+        "-z".to_owned(),
+    ];
+    if repo.status(&StatusOptions::default())?.is_dirty
+        || !run_git_with_timeout(repo.worktree_root(), &args, config)?
+            .0
+            .is_empty()
+    {
+        return Err(GitError::InvalidInput(
+            "the new worktree contains local changes. Inspect it before retrying".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn requested_claim_base(
+    repo: &GitRepo,
+    request: &ClaimWorktreeRequest,
+) -> Result<ClaimBase, GitError> {
+    let base = resolve_claim_base(repo, &request.git_config)?;
+    if let Some(spec) = &request.base_ref
+        && repo.rev_parse_commit(spec)? != base.base_sha
+    {
+        return Err(GitError::InvalidInput(
+            "the requested base differs from the project default. Retry without --base-ref"
+                .to_owned(),
+        ));
+    }
+    Ok(base)
+}
+
+fn claim_path(path: &Path) -> Result<&str, GitError> {
+    reject_state_components(path)?;
+    path.to_str()
+        .filter(|text| text.trim() == *text && !text.chars().any(char::is_control))
+        .ok_or_else(|| {
+            GitError::InvalidInput(
+                "worktree path must be UTF-8 without control characters".to_owned(),
+            )
+        })
+}
+
+fn custody_error() -> GitError {
+    GitError::InvalidInput(
+        "unsafe worktree reuse. Check git worktree list and restore the original checkout and branch before retrying".to_owned(),
+    )
+}
+
+fn verify_linked_checkout(repo: &GitRepo, linked: &GitRepo, path: &Path) -> Result<(), GitError> {
+    claim_path(path)?;
+    if let Some(diagnostic) = inspect_git_mount_health(path) {
+        return Err(GitError::MountDiagnostic(Box::new(diagnostic)));
+    }
+    if linked.worktree_root() != path
+        || linked.git_common_dir() != repo.git_common_dir()
+        || !linked.identity().is_linked_worktree
+        || !repo.list_linked_worktrees()?.iter().any(|item| {
+            item.worktree_root == path
+                && item.git_dir == linked.git_dir()
+                && item.exists_on_disk
+                && !item.is_locked
+                && !item.is_prunable
+        })
+    {
+        return Err(custody_error());
+    }
+    Ok(())
+}
+
+fn verified_branch_tip(repo: &GitRepo, branch: &str) -> Result<String, GitError> {
+    let head = repo.head_info()?;
+    let reference = find_local_claim_branch(repo, branch)?.ok_or_else(custody_error)?;
+    let tip = reference.try_id().ok_or_else(custody_error)?.to_string();
+    if head.branch.as_deref() != Some(branch) || head.commit_sha.as_ref() != Some(&tip) {
+        return Err(custody_error());
+    }
+    Ok(tip)
+}
+
+fn managed_marker(task: &TaskId, branch: &str) -> String {
+    format!("anvil-managed-worktree:v2\n{task}\n{branch}\n")
+}
+
+fn verified_managed_checkout(
+    repo: &GitRepo,
+    previous: &PriorClaimWorktree,
+    task: &TaskId,
+) -> Result<GitRepo, GitError> {
+    verified_claim_checkout(repo, previous, task, WorktreeKind::AnvilManaged)
+}
+
+/// Verify a recorded checkout for inspection. A tool checkout never
+/// establishes Anvil ownership or authorizes a managed resume.
+pub fn verified_claim_checkout(
+    repo: &GitRepo,
+    previous: &PriorClaimWorktree,
+    task: &TaskId,
+    kind: WorktreeKind,
+) -> Result<GitRepo, GitError> {
+    let path = &previous.worktree_root;
+    claim_path(path)?;
+    if previous.repository_id != repo.repository_id()
+        || !path.is_absolute()
+        || fs::canonicalize(path).as_ref().ok() != Some(path)
+    {
+        return Err(custody_error());
+    }
+    let linked = GitRepo::discover(path)?;
+    verify_linked_checkout(repo, &linked, path)?;
+    if linked.worktree_kind() != kind {
+        return Err(custody_error());
+    }
+    if kind == WorktreeKind::AnvilManaged {
+        let marker = linked.git_dir().join(ANVIL_MANAGED_WORKTREE_MARKER);
+        if !matches_marked_task_branch(task, &previous.branch)
+            || read_small_regular_file_nofollow(&marker, 512).map_err(|_| custody_error())?
+                != managed_marker(task, &previous.branch)
+        {
+            return Err(custody_error());
         }
     }
+    verified_branch_tip(&linked, &previous.branch)?;
+    Ok(linked)
+}
+
+fn prepare_existing_checkout(
+    repo: &GitRepo,
+    request: &ClaimWorktreeRequest,
+    action: IsolationAction,
+) -> Result<PreparedClaimWorktree, GitError> {
+    let managed = action == IsolationAction::ReuseAnvilWorktree;
+    if !managed {
+        require_clean_checkout(repo, StatusOptions::default())?;
+    }
+    let branch = repo.head_info()?.branch.ok_or_else(|| {
+        GitError::InvalidInput(
+            "the worktree has no branch. Switch to its branch and retry the claim".to_owned(),
+        )
+    })?;
+    let mut start_sha = verified_branch_tip(repo, &branch)?;
+    let base = requested_claim_base(repo, request)?;
+    let (commits_ahead, _) = repo.ahead_behind_counts(&start_sha, &base.base_sha)?;
+    // Discovery and fetch can take ten seconds. Reopen and validate the
+    // checkout, branch and status after that window, before any fast-forward.
+    let current = if let Some(previous) = &request.previous {
+        verified_managed_checkout(repo, previous, &request.isolation.task_id)?
+    } else {
+        let linked = GitRepo::discover(repo.worktree_root())?;
+        verify_linked_checkout(repo, &linked, repo.worktree_root())?;
+        linked
+    };
+    if current.git_dir() != repo.git_dir() || verified_branch_tip(&current, &branch)? != start_sha {
+        return Err(custody_error());
+    }
+    let status = if managed {
+        current.status(&StatusOptions::default())?
+    } else {
+        require_clean_checkout(&current, StatusOptions::default())?
+    };
+    let dirty_paths = status.all_paths();
+    if status.truncated {
+        return Err(GitError::StatusFailed {
+            reason: "too many uncommitted paths. Inspect git status before retrying".to_owned(),
+        });
+    }
+    if managed && !status.is_dirty && commits_ahead == 0 && start_sha != base.base_sha {
+        // Only a true fast-forward is allowed. Git must also refuse to
+        // overwrite ignored local files even if they were absent from status.
+        let args = [
+            "merge".to_owned(),
+            "--ff-only".to_owned(),
+            "--no-autostash".to_owned(),
+            "--no-overwrite-ignore".to_owned(),
+            "--".to_owned(),
+            base.base_sha.clone(),
+        ];
+        if verified_branch_tip(&current, &branch)? != start_sha {
+            return Err(custody_error());
+        }
+        run_git_with_timeout(repo.worktree_root(), &args, &request.git_config)?;
+        start_sha = verified_branch_tip(&current, &branch)?;
+        if start_sha != base.base_sha {
+            return Err(custody_error());
+        }
+        require_clean_checkout(
+            &GitRepo::discover(repo.worktree_root())?,
+            StatusOptions::default(),
+        )?;
+    }
+    Ok(PreparedClaimWorktree {
+        task_id: request.isolation.task_id.clone(),
+        action,
+        created: false,
+        auto_enabled_worktree: false,
+        worktree_kind: repo.worktree_kind(),
+        worktree_root: repo.worktree_root().to_owned(),
+        canonical_repo_root: repo.canonical_repo_root().to_owned(),
+        repository_id: repo.repository_id().to_owned(),
+        branch: Some(branch),
+        start_sha,
+        base_sha: base.base_sha,
+        fallback_reason: base.fallback_reason,
+        commits_ahead,
+        dirty_paths,
+        reason: if managed {
+            "resuming this task's existing worktree"
+        } else {
+            "keeping the tool worktree and its branch"
+        }
+        .to_owned(),
+    })
 }
 
 /// Safely roll back an Anvil-managed worktree and branch that were freshly created by
@@ -1414,43 +1649,38 @@ pub fn rollback_created_claim_worktree(
     git_config.validate()?;
     validate_commit_sha_hex(&prepared.base_sha)?;
 
-    let wt_str = prepared
-        .worktree_root
-        .to_str()
-        .ok_or_else(|| {
-            GitError::InvalidInput(format!(
-                "worktree path is not valid UTF-8: {}",
-                prepared.worktree_root.display()
-            ))
-        })?
-        .to_owned();
-
-    // Step 1: Non-force removal of the freshly created Anvil-managed worktree.
-    let _ = remove_orphan_worktree(repo, &wt_str, &[], &prepared.base_sha, None, git_config)?;
-
-    // Step 2: Atomic compare-and-delete of the freshly created `agent/<task>-<slug>` branch
-    // ONLY while it still points to `prepared.base_sha` (zero force-delete risk).
-    if let Some(ref branch) = prepared.branch {
-        validate_branch_name_syntax(branch)?;
-        let fresh_repo = GitRepo::discover(repo.worktree_root())?;
-        let full_ref = format!("refs/heads/{branch}");
-        if let Ok(current_sha) = fresh_repo.rev_parse_commit(&full_ref) {
-            if current_sha != prepared.base_sha {
-                return Err(GitError::InvalidInput(format!(
-                    "refusing to delete branch {branch:?} during rollback because its tip ({current_sha}) moved past base_sha ({})",
-                    prepared.base_sha
-                )));
-            }
-            let args = vec![
-                "update-ref".to_owned(),
-                "-d".to_owned(),
-                full_ref,
-                prepared.base_sha.clone(),
-            ];
-            run_git_with_timeout(repo.canonical_repo_root(), &args, git_config)?;
-        }
+    let previous = PriorClaimWorktree {
+        branch: prepared.branch.clone().ok_or_else(custody_error)?,
+        worktree_root: prepared.worktree_root.clone(),
+        repository_id: prepared.repository_id.clone(),
+    };
+    let linked = verified_managed_checkout(repo, &previous, &prepared.task_id)?;
+    if prepared.start_sha != prepared.base_sha
+        || verified_branch_tip(&linked, &previous.branch)? != prepared.base_sha
+    {
+        return Err(GitError::DestructiveRemovalRefused {
+            name: previous.branch,
+            worktree_root: previous.worktree_root,
+            reasons: vec![RemovalBlockReason::UnmergedCommits],
+        });
     }
-
+    verify_pristine_checkout(&linked, git_config)?;
+    remove_orphan_worktree(
+        repo,
+        claim_path(&prepared.worktree_root)?,
+        &[],
+        &prepared.base_sha,
+        None,
+        git_config,
+    )?;
+    let args = [
+        "update-ref".to_owned(),
+        "--no-deref".to_owned(),
+        "-d".to_owned(),
+        format!("refs/heads/{}", previous.branch),
+        prepared.base_sha.clone(),
+    ];
+    run_git_with_timeout(repo.canonical_repo_root(), &args, git_config)?;
     Ok(())
 }
 
@@ -1714,11 +1944,41 @@ pub fn reconcile_orphan_worktrees(
     })
 }
 
+/// Return the full ref of the default used when claiming offline. Never fetch
+/// during a merge check or silently compare a task checkout with itself.
+pub fn merge_check_base(repo: &GitRepo) -> Result<String, GitError> {
+    if let Some(branch) = local_default_branch(repo, &repo.repo.remote_names())? {
+        return Ok(format!("refs/heads/{branch}"));
+    }
+    for candidate in ["refs/remotes/origin/main", "refs/remotes/origin/master"] {
+        if repo.rev_parse_commit(candidate).is_ok() {
+            return Ok(candidate.to_owned());
+        }
+    }
+    Err(GitError::InvalidInput(
+        "cannot identify the integration branch. Specify the revision with --base".to_owned(),
+    ))
+}
+
+// A short task branch can share a name with a tag. For both ends of the
+// comparison prefer the branch, preserving explicit refs and revision syntax.
+fn merge_revision(repo: &GitRepo, spec: &str) -> Result<String, GitError> {
+    let spec = crate::validate_revision_spec(spec)?;
+    if spec != "HEAD"
+        && !spec.starts_with("refs/")
+        && let Some(commit) = local_branch_commit(repo, spec)?
+    {
+        return Ok(commit);
+    }
+    repo.rev_parse_commit(spec)
+}
+
 /// Non-mutating base-freshness probe (`merge-check`, `R019`).
 ///
 /// Executes 100% natively via read-only `gix` plumbing without touching `.git/index`,
 /// refs, or the working tree, reporting exact `ahead_of_base` / `behind_base` counts,
-/// `merge_base_sha`, ancestry booleans, and `.worktrees/`-aware working-tree cleanliness.
+/// `merge_base_sha`, ancestry booleans and working-tree cleanliness. Only the
+/// primary checkout ignores the shared `.worktrees/` directory.
 pub fn merge_check(
     repo: &GitRepo,
     base_ref: &str,
@@ -1727,8 +1987,8 @@ pub fn merge_check(
     let head_spec = head_ref.unwrap_or("HEAD").trim().to_owned();
     let base_spec = base_ref.trim().to_owned();
 
-    let head_sha = repo.rev_parse_commit(&head_spec)?;
-    let base_sha = repo.rev_parse_commit(&base_spec)?;
+    let head_sha = merge_revision(repo, &head_spec)?;
+    let base_sha = merge_revision(repo, &base_spec)?;
 
     let merge_base_sha = match repo.merge_base(&head_sha, &base_sha) {
         Ok(sha) => Some(sha),
@@ -1753,7 +2013,12 @@ pub fn merge_check(
             (0, 0, false, false, MergeCheckStatus::NoCommonHistory)
         };
 
-    let wt_status = repo.status(&StatusOptions::shared_tree_default())?;
+    let options = if repo.worktree_kind() == WorktreeKind::Primary {
+        StatusOptions::shared_tree_default()
+    } else {
+        StatusOptions::default()
+    };
+    let wt_status = repo.status(&options)?;
     let worktree_is_dirty = wt_status.is_dirty;
     let dirty_paths = wt_status.all_paths();
     let fresh = base_is_ancestor_of_head && !worktree_is_dirty;
@@ -1800,8 +2065,7 @@ fn validate_commit_sha_hex(sha: &str) -> Result<(), GitError> {
 
 fn validate_branch_for_creation(repo: &GitRepo, branch: &str) -> Result<(), GitError> {
     validate_branch_name_syntax(branch)?;
-    let full_ref = format!("refs/heads/{branch}");
-    if repo.rev_parse(&full_ref).is_ok() {
+    if find_local_claim_branch(repo, branch)?.is_some() {
         return Err(GitError::BranchAlreadyExists {
             branch: branch.to_owned(),
         });
@@ -1809,61 +2073,34 @@ fn validate_branch_for_creation(repo: &GitRepo, branch: &str) -> Result<(), GitE
     Ok(())
 }
 
-fn anchor_worktree_target_path(
-    custom_worktree_path: Option<&Path>,
-    canonical_repo_root: &Path,
-    default_target: PathBuf,
-) -> Result<PathBuf, GitError> {
-    let Some(custom) = custom_worktree_path else {
-        return Ok(default_target);
-    };
-    if custom.as_os_str().is_empty() {
-        return Err(GitError::InvalidInput(
-            "worktree target path cannot be empty".to_owned(),
-        ));
-    }
-    if custom.to_string_lossy().chars().any(|c| c.is_control()) {
-        return Err(GitError::InvalidInput(
-            "worktree target path cannot contain control characters".to_owned(),
-        ));
-    }
-    if custom
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
+fn anchor_worktree_target_path(custom: &Path, siblings: &Path) -> Result<PathBuf, GitError> {
+    if custom.file_name().is_none()
+        || custom
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+        || (!custom.is_absolute()
+            && (custom.has_root()
+                || matches!(custom.components().next(), Some(Component::Prefix(_)))))
     {
         return Err(GitError::InvalidInput(
-            "worktree target path cannot contain '..' traversal segments".to_owned(),
+            "choose a worktree directory without parent traversal".to_owned(),
         ));
     }
-
-    let anchored = if custom.is_absolute() {
-        normalize_cur_dir_components(custom)
-    } else if custom.has_root() {
-        return Err(GitError::InvalidInput(format!(
-            "worktree target path must be relative to repository root or fully absolute: {}",
-            custom.display()
-        )));
-    } else {
-        let mut base = canonical_repo_root.to_path_buf();
-        for comp in custom.components() {
-            if !matches!(comp, Component::CurDir) {
-                base.push(comp.as_os_str());
+    let target: PathBuf = custom
+        .components()
+        .filter(|part| !matches!(part, Component::CurDir))
+        .collect();
+    // macOS aliases these exact roots. Only map a verified system alias.
+    #[cfg(target_os = "macos")]
+    for alias in ["/tmp", "/var", "/etc"] {
+        if let Ok(relative) = target.strip_prefix(alias) {
+            let physical = Path::new("/private").join(alias.trim_start_matches('/'));
+            if fs::canonicalize(alias)? == physical {
+                return Ok(physical.join(relative));
             }
         }
-        base
-    };
-
-    Ok(anchored)
-}
-
-fn normalize_cur_dir_components(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        if !matches!(comp, Component::CurDir) {
-            out.push(comp.as_os_str());
-        }
     }
-    out
+    Ok(siblings.join(target))
 }
 
 fn validate_target_path_for_creation(
@@ -1872,220 +2109,95 @@ fn validate_target_path_for_creation(
     git_dir: &Path,
     git_common_dir: &Path,
 ) -> Result<PathBuf, GitError> {
-    if target_path.as_os_str().is_empty() {
-        return Err(GitError::InvalidInput(
-            "worktree target path cannot be empty".to_owned(),
-        ));
-    }
-    if target_path
-        .to_string_lossy()
-        .chars()
-        .any(|c| c.is_control())
-    {
-        return Err(GitError::InvalidInput(
-            "worktree target path cannot contain control characters".to_owned(),
-        ));
-    }
-    if !target_path.is_absolute() {
-        return Err(GitError::InvalidInput(format!(
-            "worktree target path must be absolute: {}",
-            target_path.display()
-        )));
-    }
-    if target_path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(GitError::InvalidInput(
-            "worktree target path cannot contain '..' traversal segments".to_owned(),
-        ));
-    }
-
-    let normalized = normalize_cur_dir_components(target_path);
-    if normalized == canonical_repo_root {
-        return Err(GitError::WorktreeAlreadyExists { path: normalized });
-    }
-    if normalized.starts_with(git_dir) || normalized.starts_with(git_common_dir) {
-        return Err(GitError::InvalidInput(format!(
-            "refusing worktree target inside git metadata directory: {}",
-            normalized.display()
-        )));
-    }
-    if fs::symlink_metadata(&normalized).is_ok() {
-        return Err(GitError::WorktreeAlreadyExists { path: normalized });
-    }
-    if normalized.parent().is_none() {
-        return Err(GitError::InvalidInput(format!(
-            "worktree target has no parent directory: {}",
-            normalized.display()
-        )));
-    }
-
-    // Walk up to the nearest existing ancestor while collecting missing tail segments.
-    // Using `symlink_metadata` catches dangling symlinks and non-directory files before
-    // any parent directories are created.
-    let mut cursor = normalized.as_path();
-    let mut missing_tail: Vec<OsString> = Vec::new();
-    let (nearest_existing, nearest_meta) = loop {
-        match fs::symlink_metadata(cursor) {
-            Ok(meta) => break (cursor.to_path_buf(), meta),
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                let Some(name) = cursor.file_name() else {
-                    return Err(GitError::InvalidInput(format!(
-                        "worktree target has no existing ancestor directory: {}",
-                        normalized.display()
-                    )));
-                };
-                missing_tail.push(name.to_os_string());
-                let Some(parent) = cursor.parent() else {
-                    return Err(GitError::InvalidInput(format!(
-                        "worktree target has no existing ancestor directory: {}",
-                        normalized.display()
-                    )));
-                };
-                cursor = parent;
-            }
-            Err(err) => {
-                return Err(GitError::InvalidInput(format!(
-                    "cannot inspect worktree ancestor {}: {err}",
-                    cursor.display()
-                )));
-            }
-        }
+    claim_path(target_path)?;
+    let protected = |target: &Path| {
+        target.starts_with(canonical_repo_root)
+            || target.starts_with(git_dir)
+            || target.starts_with(git_common_dir)
     };
-
-    if nearest_meta.file_type().is_symlink() || !nearest_meta.is_dir() {
-        return Err(GitError::InvalidInput(format!(
-            "refusing symlink or non-directory worktree ancestor: {}",
-            nearest_existing.display()
-        )));
+    if !target_path.is_absolute()
+        || protected(target_path)
+        || target_path.components().any(|part| {
+            matches!(part, Component::ParentDir) || part.as_os_str().eq_ignore_ascii_case(".git")
+        })
+    {
+        return Err(GitError::InvalidInput(
+            "choose a worktree path outside the project and Git metadata".to_owned(),
+        ));
     }
-
-    // Reject any symlinked or non-directory component inside `canonical_repo_root`
-    // (including when reached via an external symlink to the repository root).
-    let mut prefix = PathBuf::new();
-    for comp in nearest_existing.components() {
-        let prev = prefix.clone();
-        prefix.push(comp.as_os_str());
-        if prev.as_os_str().is_empty() {
+    // Walk every existing component. Checking only the nearest parent would
+    // accept an alias such as sibling/link/existing-dir/new-worktree.
+    let mut cursor = PathBuf::new();
+    for component in target_path.components() {
+        cursor.push(component);
+        if !matches!(component, Component::Normal(_)) {
             continue;
         }
-        let parent_inside_repo = fs::canonicalize(&prev)
-            .is_ok_and(|canon_parent| canon_parent.starts_with(canonical_repo_root));
-        if parent_inside_repo {
-            match fs::symlink_metadata(&prefix) {
-                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                    return Err(GitError::InvalidInput(format!(
-                        "refusing symlink or non-directory worktree ancestor inside repository: {}",
-                        prefix.display()
-                    )));
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    return Err(GitError::InvalidInput(format!(
-                        "cannot inspect repository worktree ancestor {}: {err}",
-                        prefix.display()
-                    )));
-                }
+        match fs::symlink_metadata(&cursor) {
+            Ok(_) if cursor == target_path => break,
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(GitError::InvalidInput(
+                    "worktree parents must be directories without symlinks".to_owned(),
+                ));
             }
+            Ok(_) => match fs::symlink_metadata(cursor.join(".git")) {
+                Ok(_) => {
+                    return Err(GitError::InvalidInput(
+                        "choose a destination outside existing checkouts".to_owned(),
+                    ));
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                // Resolve the existing parent before creating anything. Windows
+                // canonical paths carry a verbatim prefix, and case can differ.
+                let ancestor = cursor.parent().ok_or_else(|| {
+                    GitError::InvalidInput(
+                        "worktree target must have an existing ancestor".to_owned(),
+                    )
+                })?;
+                let tail = target_path
+                    .strip_prefix(ancestor)
+                    .map_err(|_| custody_error())?;
+                let resolved = fs::canonicalize(ancestor)?.join(tail);
+                claim_path(&resolved)?;
+                if protected(&resolved) {
+                    return Err(GitError::InvalidInput(
+                        "choose a worktree path outside the project and Git metadata".to_owned(),
+                    ));
+                }
+                return Ok(resolved);
+            }
+            Err(error) => return Err(error.into()),
         }
     }
-
-    // Canonicalize the nearest existing ancestor and re-attach missing tail segments
-    // so external symlink prefixes pointing into the repo or `.git` cannot bypass guards.
-    let mut resolved_target = fs::canonicalize(&nearest_existing).map_err(|err| {
-        GitError::InvalidInput(format!(
-            "cannot canonicalize worktree ancestor {}: {err}",
-            nearest_existing.display()
-        ))
-    })?;
-    for segment in missing_tail.iter().rev() {
-        resolved_target.push(segment);
-    }
-
-    if resolved_target == canonical_repo_root {
-        return Err(GitError::WorktreeAlreadyExists {
-            path: resolved_target,
-        });
-    }
-    if resolved_target.starts_with(git_dir) || resolved_target.starts_with(git_common_dir) {
-        return Err(GitError::InvalidInput(format!(
-            "refusing worktree target resolving inside git metadata directory: {}",
-            resolved_target.display()
-        )));
-    }
-    if fs::symlink_metadata(&resolved_target).is_ok() {
-        return Err(GitError::WorktreeAlreadyExists {
-            path: resolved_target,
-        });
-    }
-
-    Ok(resolved_target)
+    Err(GitError::WorktreeAlreadyExists {
+        path: target_path.to_owned(),
+    })
 }
 
-fn ensure_worktree_parent_dir(
-    target_path: &Path,
-    canonical_repo_root: &Path,
-    git_dir: &Path,
-    git_common_dir: &Path,
-) -> Result<(), GitError> {
-    let Some(parent) = target_path.parent() else {
-        return Err(GitError::InvalidInput(format!(
-            "worktree target has no parent directory: {}",
-            target_path.display()
-        )));
-    };
-    // Verify no intermediate directory inside `canonical_repo_root` (such as `.worktrees`)
-    // is a symlink or non-directory before creating missing subdirectories.
-    if let Ok(rel) = parent.strip_prefix(canonical_repo_root) {
-        let mut cursor = canonical_repo_root.to_path_buf();
-        for comp in rel.components() {
-            cursor.push(comp);
-            if let Ok(meta) = fs::symlink_metadata(&cursor)
-                && (meta.file_type().is_symlink() || !meta.is_dir())
-            {
-                return Err(GitError::InvalidInput(format!(
-                    "refusing symlink or non-directory worktree ancestor: {}",
-                    cursor.display()
-                )));
-            }
-        }
-    }
-    if let Ok(meta) = fs::symlink_metadata(parent) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(GitError::InvalidInput(format!(
-                "refusing symlink or non-directory worktree parent: {}",
-                parent.display()
-            )));
-        }
-    } else {
-        fs::create_dir_all(parent)?;
-        let meta = fs::symlink_metadata(parent)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(GitError::InvalidInput(format!(
-                "refusing symlink or non-directory worktree parent: {}",
-                parent.display()
-            )));
-        }
-    }
-    let canonical_parent = fs::canonicalize(parent)?;
-    if canonical_parent.starts_with(git_dir) || canonical_parent.starts_with(git_common_dir) {
-        return Err(GitError::InvalidInput(format!(
-            "refusing worktree parent resolving inside git metadata directory: {}",
-            canonical_parent.display()
-        )));
+fn ensure_worktree_parent_dir(target: &Path) -> Result<(), GitError> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| GitError::InvalidInput("worktree target must have a parent".to_owned()))?;
+    fs::create_dir_all(parent)?;
+    if fs::canonicalize(parent)? != parent {
+        return Err(GitError::InvalidInput(
+            "worktree parent changed during preparation".to_owned(),
+        ));
     }
     Ok(())
 }
 
-fn write_anvil_managed_marker(git_dir: &Path) -> Result<(), GitError> {
+fn write_anvil_managed_marker(git_dir: &Path, task: &TaskId, branch: &str) -> Result<(), GitError> {
     let marker_path = git_dir.join(ANVIL_MANAGED_WORKTREE_MARKER);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     opts.mode(0o600);
     let mut file = opts.open(&marker_path)?;
-    file.write_all(b"anvil-managed-worktree:v1\n")?;
+    file.write_all(managed_marker(task, branch).as_bytes())?;
     file.sync_all()?;
     Ok(())
 }

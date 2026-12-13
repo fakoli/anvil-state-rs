@@ -39,13 +39,14 @@ pub use worktree::{
     ClaimWorktreeRequest, DEFAULT_GIT_TIMEOUT_SECS, GitCommandConfig, GitMountDiagnostic,
     GitMountDiagnosticKind, IsolationAction, MAX_GIT_OUTPUT_BYTES, MAX_GIT_TIMEOUT_SECS,
     MAX_SLUG_BYTES, MergeCheckReport, MergeCheckStatus, OperatorForceConfirmation,
-    OrphanReconciliationReport, OrphanWorktreeStatus, PreparedClaimWorktree, RemovalBlockReason,
-    RemovedWorktree, WORKTREE_BRANCH_PREFIX, check_shared_tree_clean,
+    OrphanReconciliationReport, OrphanWorktreeStatus, PreparedClaimWorktree, PriorClaimWorktree,
+    RemovalBlockReason, RemovedWorktree, WORKTREE_BRANCH_PREFIX, check_shared_tree_clean,
     classify_git_stderr_diagnostic, diagnose_git_mount, format_agent_branch_name,
-    format_worktree_dir_name, inspect_git_mount_health, inspect_orphan_worktrees, merge_check,
+    format_worktree_dir_name, has_legacy_task_branch, inspect_git_mount_health,
+    inspect_orphan_worktrees, matches_task_branch, merge_check, merge_check_base,
     plan_claim_isolation, prepare_claim_worktree, reconcile_orphan_worktrees,
     redact_git_diagnostic_text, remove_orphan_worktree, resolve_claim_base,
-    rollback_created_claim_worktree, slugify_title,
+    rollback_created_claim_worktree, slugify_title, verified_claim_checkout,
 };
 
 /// Domain prefix for deterministic canonical Git repository identifiers.
@@ -123,12 +124,14 @@ pub enum GitError {
         reason: String,
     },
 
-    /// Shared working tree has uncommitted changes outside `.worktrees/`.
-    #[error("dirty_shared_tree at {repo_root}: {} dirty path(s)", dirty_paths.len())]
+    /// The tool worktree chosen for a claim is dirty.
+    #[error(
+        "dirty_shared_tree at {repo_root}: {dirty_paths:?}. Commit or stash your changes and retry the claim."
+    )]
     DirtySharedTree {
         /// Canonical working-tree root path.
         repo_root: PathBuf,
-        /// Sorted repo-relative dirty paths (excluding `.worktrees/`).
+        /// Sorted repo-relative dirty paths.
         dirty_paths: Vec<String>,
         /// True when status output hit the entry cap.
         truncated: bool,
@@ -142,7 +145,9 @@ pub enum GitError {
     },
 
     /// Target `agent/<task>-<slug>` branch already exists.
-    #[error("branch already exists: {branch}")]
+    #[error(
+        "branch already exists: {branch}. Check git worktree list and verify the earlier claim before retrying."
+    )]
     BranchAlreadyExists {
         /// Existing local branch name.
         branch: String,
@@ -419,6 +424,7 @@ impl GitRepo {
             path: raw.to_path_buf(),
             reason: redact_text(&err.to_string()),
         })?;
+        reject_state_components(&canonical_input)?;
         let search_start = if canonical_input.is_file() {
             canonical_input
                 .parent()
@@ -450,9 +456,15 @@ impl GitRepo {
                 if let Some(diag) = inspect_git_mount_health(&search_start) {
                     return Err(GitError::MountDiagnostic(Box::new(diag)));
                 }
+                let reason = redact_git_diagnostic_text(&err.to_string(), &[raw, &search_start]);
+                // A state-only claim is valid outside Git. Corrupt or unreadable checkout
+                // metadata must not turn a failed worktree check into a state-only claim.
+                if has_checkout_metadata(search_start.ancestors())? {
+                    return Err(GitError::Gix(reason));
+                }
                 return Err(GitError::NotARepository {
                     path: raw.to_path_buf(),
-                    reason: redact_git_diagnostic_text(&err.to_string(), &[raw, &search_start]),
+                    reason,
                 });
             }
         };
@@ -465,6 +477,15 @@ impl GitRepo {
             })?;
 
         let worktree_root = fs::canonicalize(raw_workdir)?;
+        // Discovery may skip a corrupt inner checkout and select its parent.
+        // Never create a claim in that unrelated parent repository.
+        if has_checkout_metadata(
+            search_start
+                .ancestors()
+                .take_while(|path| *path != worktree_root),
+        )? {
+            return Err(GitError::Gix("unreadable nested Git checkout".to_owned()));
+        }
         let git_dir = fs::canonicalize(repo.git_dir())?;
         let git_common_dir = fs::canonicalize(repo.common_dir())?;
 
@@ -558,7 +579,12 @@ impl GitRepo {
         let is_unborn = head.is_unborn();
         let full_ref = head
             .referent_name()
-            .map(|name| String::from_utf8_lossy(name.as_bstr().as_bytes()).into_owned());
+            .map(|name| {
+                std::str::from_utf8(name.as_bstr().as_bytes())
+                    .map(str::to_owned)
+                    .map_err(|_| GitError::InvalidInput("non-UTF-8 Git branch name".to_owned()))
+            })
+            .transpose()?;
         let branch = full_ref
             .as_deref()
             .and_then(|r| r.strip_prefix("refs/heads/"))
@@ -720,7 +746,7 @@ impl GitRepo {
         })
     }
 
-    /// Enumerate all registered linked worktrees under `<git_common_dir>/worktrees/` strictly
+    /// Enumerate non-state linked worktrees under `<git_common_dir>/worktrees/` strictly
     /// read-only via `gix`, sorted deterministically by worktree name.
     pub fn list_linked_worktrees(&self) -> Result<Vec<LinkedWorktreeInfo>, GitError> {
         let proxies = self
@@ -737,12 +763,20 @@ impl GitRepo {
             let raw_base = proxy
                 .base()
                 .map_err(|err| GitError::Gix(redact_text(&err.to_string())))?;
+            // A stale registration may point into a reserved namespace.
+            // Never probe it or select it as a candidate for orphan cleanup.
+            if reject_state_components(&raw_base).is_err() {
+                continue;
+            }
             let exists_on_disk = raw_base.is_dir();
             let worktree_root = if exists_on_disk {
                 fs::canonicalize(&raw_base).unwrap_or(raw_base)
             } else {
                 raw_base
             };
+            if reject_state_components(&worktree_root).is_err() {
+                continue;
+            }
             let raw_git_dir = proxy.git_dir().to_path_buf();
             let git_dir = fs::canonicalize(&raw_git_dir).unwrap_or(raw_git_dir);
             let is_locked = proxy.is_locked();
@@ -813,7 +847,31 @@ pub fn detect_worktree_kind(path: impl AsRef<Path>) -> Result<WorktreeKind, GitE
     Ok(GitRepo::discover(path)?.worktree_kind())
 }
 
+fn has_checkout_metadata<'a>(parents: impl Iterator<Item = &'a Path>) -> Result<bool, GitError> {
+    for parent in parents {
+        match fs::symlink_metadata(parent.join(".git")) {
+            Ok(_) => return Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(false)
+}
+
+fn reject_state_components(path: &Path) -> Result<(), GitError> {
+    if path.components().any(|part| {
+        let name = part.as_os_str();
+        name.eq_ignore_ascii_case(".anvil") || name.eq_ignore_ascii_case(".anvil-rs")
+    }) {
+        return Err(GitError::InvalidInput(
+            "choose a checkout outside Anvil state directories".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_path_input(path: &Path) -> Result<(), GitError> {
+    reject_state_components(path)?;
     if path.as_os_str().is_empty() {
         return Err(GitError::InvalidInput("path cannot be empty".to_owned()));
     }

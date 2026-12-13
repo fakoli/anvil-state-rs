@@ -980,10 +980,15 @@ pub fn diagnose_next_offer(
         .map(|t| &t.id)
         .collect();
     let mut active_conflict_groups: BTreeSet<&str> = BTreeSet::new();
+    let mut reserved_paths = BTreeSet::new();
     for task in all_tasks {
         if claimed_task_ids.contains(&task.id) {
             for group in &task.conflict_groups {
-                active_conflict_groups.insert(group.as_str());
+                if let Some(path) = group.strip_prefix("file:") {
+                    reserved_paths.insert(path);
+                } else {
+                    active_conflict_groups.insert(group.as_str());
+                }
             }
         }
     }
@@ -999,7 +1004,12 @@ pub fn diagnose_next_offer(
                 && !task
                     .conflict_groups
                     .iter()
-                    .any(|g| active_conflict_groups.contains(g.as_str()))
+                    .any(|group| match group.strip_prefix("file:") {
+                        Some(path) => reserved_paths
+                            .iter()
+                            .any(|held| crate::claim_paths_overlap(path, held)),
+                        None => active_conflict_groups.contains(group.as_str()),
+                    })
         })
         .collect();
 

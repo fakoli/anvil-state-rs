@@ -1041,6 +1041,20 @@ const fn default_claim_generation() -> u64 {
     1
 }
 
+/// Immutable Git coordinates for a claim. Revalidate live Git ownership before reuse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimGitContext {
+    /// Digest of the repository's canonical common Git directory.
+    pub repository_id: String,
+    /// Canonical checkout location at claim time.
+    pub worktree_root: String,
+    /// HEAD of the actual checkout, including any resumed work.
+    pub start_sha: String,
+    /// Resolved default tip used as the comparison base.
+    pub base_sha: String,
+}
+
 /// Payload for `task_claimed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1071,6 +1085,9 @@ pub struct TaskClaimedData {
     /// Optional Git branch name captured at claim time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Repository and commit identities captured before the lease was granted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_context: Option<ClaimGitContext>,
     /// Initial lease expiration timestamp.
     pub lease_expires_at: Timestamp,
     /// Hard upper cutoff timestamp beyond which renewal is forbidden.

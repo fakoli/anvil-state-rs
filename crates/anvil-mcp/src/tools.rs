@@ -34,11 +34,11 @@ use anvil_core::{
 use anvil_store::is_initialized_state_dir;
 use anvil_store::{
     ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, AttestProgressInput, ClaimIdentity, ClaimTaskInput,
-    ConflictHolderDiagnostics, CreateTaskInput, MANAGED_PRDS_DIRNAME, ParsedPrdSyncMetadata,
-    PrdSyncOutcome, ReadOnlyStore, RecordEvidenceAttemptInput, RecordProgressInput,
-    RenewClaimInput, RenewalOutcome, Store, StoreError, TaskView, canonicalize_repo_root,
-    resolve_rust_home_dir, resolve_workspace_paths_in_rust_home, validate_direct_rust_state_dir,
-    workspace_key_for_root,
+    ClaimView, ConflictHolderDiagnostics, CreateTaskInput, MANAGED_PRDS_DIRNAME,
+    ParsedPrdSyncMetadata, PrdSyncOutcome, ReadOnlyStore, RecordEvidenceAttemptInput,
+    RecordProgressInput, RenewClaimInput, RenewalOutcome, Store, StoreError, TaskView,
+    canonicalize_repo_root, resolve_rust_home_dir, resolve_workspace_paths_in_rust_home,
+    validate_direct_rust_state_dir, workspace_key_for_root,
 };
 use rmcp::model::{CallToolResult, JsonRpcResponse, JsonRpcVersion2_0, RequestId};
 use rmcp::schemars::JsonSchema;
@@ -230,6 +230,12 @@ impl ToolError {
         }
         redact_json_value(&Value::Object(obj))
     }
+}
+
+// Absolute checkout paths are local custody data, not part of the MCP claim view.
+fn mcp_claim(mut claim: ClaimView) -> ClaimView {
+    claim.git_context = None;
+    claim
 }
 
 fn conflicts_to_json(conflicts: &[ConflictHolderDiagnostics]) -> Value {
@@ -2250,6 +2256,7 @@ pub(crate) fn handle_get_project_status(
         .list_active_claims()?
         .into_iter()
         .filter(|c| prd_filter.is_none() || scoped_task_ids.contains(&c.task_id))
+        .map(mcp_claim)
         .collect();
     let default_prd_id = PrdId::new("PRD-default")?;
     let active_prd_id = prd_filter.as_ref().unwrap_or(&default_prd_id);
@@ -2471,7 +2478,7 @@ pub(crate) fn handle_get_task(
 
     Ok(json!({
         "task": task,
-        "active_claim": active_claim,
+        "active_claim": active_claim.map(mcp_claim),
         "scores": scores,
         "review_tier": review_tier,
         "evidence_attempt_count": attempts.len(),
@@ -2641,7 +2648,8 @@ pub(crate) fn handle_claim_task(
     let claim = store.get_claim(&claim_id)?;
     Ok(json!({
         "event_id": ev.id,
-        "claim": claim,
+        "overlap_warning": claim.overlap_warning(),
+        "claim": mcp_claim(claim),
     }))
 }
 
@@ -2669,7 +2677,7 @@ pub(crate) fn handle_release_task(
     let claim = store.get_claim(&claim_id)?;
     Ok(json!({
         "event_id": ev.id,
-        "claim": claim,
+        "claim": mcp_claim(claim),
     }))
 }
 
@@ -2710,7 +2718,7 @@ pub(crate) fn handle_renew_claim(
             "renewed": true,
             "noop": false,
             "event_id": event.id,
-            "claim": claim,
+            "claim": mcp_claim(claim),
         })),
         RenewalOutcome::NoOp {
             last_renewed_progress_seq,
@@ -2721,7 +2729,7 @@ pub(crate) fn handle_renew_claim(
             "noop": true,
             "reason": reason,
             "last_renewed_progress_seq": last_renewed_progress_seq,
-            "claim": claim,
+            "claim": mcp_claim(claim),
         })),
     }
 }
@@ -3669,6 +3677,7 @@ pub(crate) fn handle_check_conflicts(
         .claims
         .into_iter()
         .filter(|c| c.status == ClaimStatus::Active)
+        .map(mcp_claim)
         .collect();
 
     Ok(json!({
