@@ -1424,6 +1424,103 @@ evidence_gate:
         }
     }
 
+    #[test]
+    fn t101_contains_secret_literal_distinguishes_literal_secrets_from_prose_and_preserves_broad_redaction()
+     {
+        let disallowed = [
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----\ntruncatedBodyHere",
+            "ghp_0123456789abcdef0123456789abcdef0123",
+            "sk-ant-api03-syntheticvalue1234567890",
+            "sk-0123456789abcdefghij0123456789",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ASIAIOSFODNN7EXAMPLE",
+            "AROAIOSFODNN7EXAMPLE",
+            "AIDAIOSFODNN7EXAMPLE",
+            "AIzaSySyntheticKeyValue0123456789abcdef",
+            "xoxb-1234567890-synthetic-token",
+            "xoxp-1234567890-synthetic-token",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig12345678",
+            "https://alice:hunter2@example.test/repo.git",
+            "postgres://dbuser:s3cr3tPass@db.example.test:5432/app",
+            "Authorization: Bearer synthetic_bearer_tok_123",
+            "Authorization: Basic dXNlcjpwYXNz",
+            "Bearer synthetic_bearer_tok_123",
+            "Basic dXNlcjpwYXNz",
+            "API_KEY=real_secret_value_123",
+            "password=\"hunter2\"",
+            "client_secret=abc123456",
+            "--token=real_secret_value",
+            "--api-key real_secret_value",
+            "--token-env ghp_0123456789abcdef0123456789abcdef0123",
+            "token=12345678",
+            "--token=12345678",
+            "--token 12345678",
+            "access_token=12345678",
+            "auth_token=12345678",
+            "session_token=12345678",
+            "api_token=12345678",
+            "refresh_token=12345678",
+            "otp_token=482910",
+            r#"{"access_token": "12345678"}"#,
+            "[REDACTED]ghp_0123456789abcdef0123456789abcdef0123",
+            "[REDACTED] sk-ant-api03-syntheticvalue1234567890",
+            "password=[REDACTED]hunter2",
+            "Bearer [REDACTED]leaked",
+        ];
+        for raw in disallowed {
+            assert!(
+                contains_secret_literal(raw),
+                "D001 input validator must reject literal secret `{raw}`"
+            );
+        }
+
+        let allowed = [
+            "Auth policy: reject unauthenticated requests",
+            "Token limit: 4096",
+            "password: hashed before storage with argon2id",
+            "Secret handling: never log raw credentials",
+            "--token-env ANTHROPIC_API_KEY",
+            "--api-key-env=ANVIL_SERVER_TOKEN",
+            "api_key_env=ANVIL_WEB_API_KEY",
+            "max_tokens: 4096",
+            "max_tokens=4096",
+            "token_limit=8192",
+            "prompt_tokens=1024",
+            "ssh://git@example.test/org/repo.git",
+            "https://git@example.test/org/repo.git",
+            "Basic authentication is disabled by default",
+            "Basic AuthScheme",
+            "Basic UserProfile",
+            "Bearer token rotation runs daily",
+            "Authorization: Bearer [REDACTED]",
+            "Authorization: Bearer $API_TOKEN",
+            "password=[REDACTED]",
+            "API_KEY=${ANTHROPIC_API_KEY}",
+        ];
+        for raw in allowed {
+            assert!(
+                !contains_secret_literal(raw),
+                "D001 input validator must allow benign prose/reference `{raw}`"
+            );
+        }
+
+        // Broad output scrubbing in `redact_text` remains independent, scrubs bare Basic
+        // credentials idempotently, and still scrubs command-output assignments/flags/colons.
+        assert_eq!(redact_text("Basic dXNlcjpwYXNz"), "Basic [REDACTED]");
+        assert_eq!(redact_text("Basic [REDACTED]"), "Basic [REDACTED]");
+        assert_eq!(redact_text("Basic AuthScheme"), "Basic AuthScheme");
+        assert_eq!(redact_text("password: hashed"), "password: [REDACTED]");
+        assert_eq!(
+            redact_text("cli --token-env ANTHROPIC_API_KEY"),
+            "cli --token-env [REDACTED]"
+        );
+        assert_eq!(
+            redact_text("ssh://git@example.test/org/repo.git"),
+            "ssh://[REDACTED]@example.test/org/repo.git"
+        );
+    }
+
     proptest! {
         #[test]
         fn redact_text_is_panic_free_and_idempotent_on_arbitrary_utf8(s in "\\PC{0,512}") {

@@ -657,7 +657,11 @@ pub fn render_work_packet_with_prd(
                 continue;
             }
             let optional = OptionalBlock {
-                text: redact_text(&fragment),
+                text: if contains_secret_literal(&fragment) {
+                    redact_text(&fragment)
+                } else {
+                    fragment
+                },
                 has_external_reference,
             };
             if block.requirement_ids.is_empty() {
