@@ -343,6 +343,7 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
                 tasks: [
                   {
                     ref: { prd_id: "default", task_id: "T099" },
+                    unplanned: false,
                     local_id: "T099",
                     prd_ref: { prd_id: "default" },
                     title: "Companion Host Task",
@@ -496,6 +497,7 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
                   local_id: "T001",
                   prd_ref: { prd_id: "default" },
                   title: "Local Host Task",
@@ -523,6 +525,7 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
           editable: true,
           editability_reason: null,
           task: {
+            unplanned: false,
             id: "T001",
             title: "Local Host Task",
             status: "ready",
@@ -934,6 +937,7 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
                   local_id: "T001",
                   prd_ref: { prd_id: "default" },
                   title: "Proxied Companion Task",
@@ -990,6 +994,7 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
                   local_id: "T001",
                   prd_ref: { prd_id: "default" },
                   title: "Primary Local Task",
@@ -1164,6 +1169,7 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
               tasks: [
                 {
                   id: "T001",
+                  unplanned: false,
                   prd_id: "default",
                   title: "Authenticated SSE Task",
                   status: "ready",
@@ -1173,6 +1179,8 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
               ],
             },
           },
+          task_revisions: { "default:T001": 1 },
+          task_editability: {},
           workflow: { enabled: true, actor: "operator", reason: null },
         });
       }

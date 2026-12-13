@@ -827,6 +827,7 @@ fn planning_compact_work_packet_preserves_verification_proofs_and_scoped_assumpt
     assert_eq!(scoped_ids, vec!["A001", "A002"]);
 
     let input = WorkPacketInput {
+        unplanned: false,
         task_id: tid("T010"),
         prd_id: pid("default"),
         title: "Render compact work packets".to_owned(),

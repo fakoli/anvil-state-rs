@@ -68,6 +68,7 @@ export function LeftPane({
   const prds = parsedSnapshot?.prds ?? [];
   const activePrd = prds.find((item) => item.prd_id === selectedPrdId) ?? prds[0] ?? null;
 
+  const canScore = parsedSnapshot?.workflowEnabled && !activePrd?.unplanned && onOpenScoreModal;
   const visibleTasks = useMemo(() => {
     const allTasks = parsedSnapshot?.tasks ?? [];
     const prdFiltered = activePrd
@@ -79,7 +80,7 @@ export function LeftPane({
     }
     return prdFiltered.filter(
       (task) =>
-        task.task_id.toLowerCase().includes(trimmed) ||
+        task.id.toLowerCase().includes(trimmed) ||
         task.title.toLowerCase().includes(trimmed) ||
         (task.feature_id?.toLowerCase().includes(trimmed) ?? false),
     );
@@ -105,7 +106,7 @@ export function LeftPane({
               ) : (
                 prds.map((prd) => (
                   <option key={prd.prd_id} value={prd.prd_id}>
-                    {prd.title} ({prd.prd_id})
+                    {prd.unplanned ? prd.title : `${prd.title} (${prd.prd_id})`}
                   </option>
                 ))
               )}
@@ -124,7 +125,7 @@ export function LeftPane({
                 + New PRD
               </button>
             )}
-            {activePrd && (
+            {activePrd && !activePrd.unplanned && (
               <button
                 type="button"
                 className="btn-secondary"
@@ -133,7 +134,7 @@ export function LeftPane({
                 Edit PRD
               </button>
             )}
-            {parsedSnapshot?.workflowEnabled && activePrd && onRequestPlan && (
+            {parsedSnapshot?.workflowEnabled && activePrd?.status === "approved" && onRequestPlan && (
               <button
                 type="button"
                 className="btn-secondary"
@@ -142,12 +143,12 @@ export function LeftPane({
                 Plan
               </button>
             )}
-            {parsedSnapshot?.workflowEnabled && onOpenScoreModal && (
+            {canScore && (
               <button type="button" className="btn-secondary" onClick={onOpenScoreModal}>
                 Score
               </button>
             )}
-            {parsedSnapshot?.workflowEnabled && activePrd && onRequestPromoteReady && (
+            {parsedSnapshot?.workflowEnabled && activePrd?.status === "approved" && onRequestPromoteReady && (
               <button
                 type="button"
                 className="btn-secondary"
@@ -232,7 +233,7 @@ export function LeftPane({
                   </span>
                 )}
             </div>
-            {onOpenScoreModal && (
+            {canScore && (
               <button type="button" className="btn-ghost" onClick={onOpenScoreModal}>
                 Score Details
               </button>

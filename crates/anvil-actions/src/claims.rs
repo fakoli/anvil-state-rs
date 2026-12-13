@@ -38,6 +38,7 @@ pub struct ClaimRequest<'a> {
 
 #[derive(Debug)]
 pub struct ClaimResult {
+    pub unplanned: bool,
     pub event: Event,
     pub claim: ClaimView,
     pub worktree: Option<PreparedClaimWorktree>,
@@ -63,7 +64,7 @@ fn should_skip_git_for_known_store_rejection(
     ) {
         return Ok(true);
     }
-    if store.get_prd(&task.prd_id)?.status != PrdStatus::Approved {
+    if !task.unplanned && store.get_prd(&task.prd_id)?.status != PrdStatus::Approved {
         return Ok(true);
     }
     for dep_id in &task.depends_on {
@@ -171,12 +172,27 @@ fn claim_git_context(prepared: &PreparedClaimWorktree) -> Result<ClaimGitContext
 }
 
 pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refusal> {
+    claim_with_precondition(store, args, None)
+}
+
+/// A caller confirming a preview must pass the same task used to verify it.
+pub fn claim_with_precondition(
+    store: &Store,
+    args: ClaimRequest<'_>,
+    precondition: Option<anvil_store::store::ClaimPrecondition>,
+) -> Result<ClaimResult, Refusal> {
     let task_id = args.task_id.clone();
     let holder = args.holder.clone();
     let mode = args.mode;
     let mut preparation = store.prepare_live_claim(&task_id)?;
     let now = args.now.max(Timestamp::now());
     let task = store.get_task(&task_id)?;
+    if let Some(expected) = precondition {
+        if expected.task != task {
+            return Err(StoreError::ClaimPreparationChanged.into());
+        }
+        preparation.require_unchanged(expected);
+    }
     let claim_id = match &args.claim_id {
         Some(id) => id.clone(),
         None => {
@@ -325,6 +341,7 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
 
     let claim = store.get_claim(&claim_id)?;
     Ok(ClaimResult {
+        unplanned: task.unplanned,
         event: ev,
         claim,
         worktree: git.map(|(_, prepared)| prepared),

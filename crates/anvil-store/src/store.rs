@@ -56,6 +56,8 @@ pub const STATE_DB_FILENAME: &str = "state.db";
 /// Dedicated sidecar file locked with `std::fs::File::lock()` (never `events.jsonl`).
 pub const STATE_LOCK_FILENAME: &str = "state.lock";
 
+const SMALL_CHECK_HINT: &str = "Use a supported direct check such as cargo test or a project script such as ./scripts/check that exits nonzero on failure.";
+
 /// Bounded chunk size when scanning the tail of `events.jsonl` in O(1).
 const TAIL_SCAN_CHUNK_BYTES: usize = 8 * 1024;
 /// Maximum allowed byte length for a single event line in `events.jsonl`.
@@ -256,6 +258,14 @@ pub struct RenewClaimInput {
     pub now: Timestamp,
 }
 
+/// State matched by a caller's preview. A task-only preview tolerates
+/// unrelated writes. A board preview also binds the log sequence and ID.
+#[derive(Debug)]
+pub struct ClaimPrecondition {
+    pub task: TaskView,
+    pub board_head: Option<(u64, Option<EventId>)>,
+}
+
 /// Exclusive per-task custody from Git inspection through lease creation or rollback.
 /// This guard never holds the state writer lock during a network fetch.
 #[derive(Debug)]
@@ -264,10 +274,16 @@ pub struct ClaimPreparation {
     state_dir: PathBuf,
     task_id: TaskId,
     acknowledged_release: Option<ClaimId>,
+    precondition: Option<ClaimPrecondition>,
     live: bool,
 }
 
 impl ClaimPreparation {
+    /// Recheck preview state after Git preparation, under the writer lock.
+    pub fn require_unchanged(&mut self, expected: ClaimPrecondition) {
+        self.precondition = Some(expected);
+    }
+
     /// A returning holder must explicitly acknowledge a forced handoff.
     /// The writer will verify this against the latest generation.
     pub fn acknowledge_release(&mut self, claim_id: ClaimId) {
@@ -598,7 +614,7 @@ impl Store {
         parsed: Option<&anvil_core::ParsedPrd>,
     ) -> Result<PrdView, StoreError> {
         let conn = open_store_db(&self.db_path(), false)?;
-        let prd = projection::load_prd(&conn, &task.prd_id)?;
+        let prd = projection::load_task_owner(&conn, &task.prd_id)?;
         let stale = |reason: &str| TransitionError::OwningPrdLineageMismatch {
             prd_id: task.prd_id.to_string(),
             reason: reason.to_owned(),
@@ -658,7 +674,7 @@ impl Store {
         prd_id: &PrdId,
         inspected: &PrdView,
     ) -> Result<(), StoreError> {
-        let current = projection::load_prd(conn, prd_id)?;
+        let current = projection::load_task_owner(conn, prd_id)?;
         self.check_inspected_prd(lock, inspected, &current)?;
         if current.material_sha256.is_some() {
             current.validate_approval()?;
@@ -687,6 +703,82 @@ impl Store {
             reason: "PRD state or source changed since inspection".to_owned(),
         }
         .into())
+    }
+
+    /// Atomically allocate and publish a ready task. Its origin is part of the
+    /// single durable event so replay never needs to infer approval or readiness.
+    pub fn add_small_task(
+        &self,
+        title: &str,
+        check: &str,
+        files: &[String],
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<TaskId, StoreError> {
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(
+            &actor_ref,
+            "task_created",
+            TaskId::SMALL_LIST,
+            now,
+            |lock, conn| {
+                let prd_id = small_task_owner(conn)?;
+                // Tasks are never deleted. Older user PRDs can already own IDs
+                // under the small: prefix; skip such rows without changing them.
+                let mut ordinal: i64 = conn.query_row(
+                    "SELECT COUNT(*) + 1 FROM tasks WHERE prd_id = ?1",
+                    params![prd_id.as_str()],
+                    |row| row.get(0),
+                )?;
+                let task_id = loop {
+                    let candidate = TaskId::qualify(TaskId::SMALL_LIST, &format!("T{ordinal:03}"))?;
+                    if !task_exists_in_db(conn, &candidate)? {
+                        break candidate;
+                    }
+                    ordinal += 1;
+                };
+                let title =
+                    validate_single_line_task_text(&task_id, "title", title, MAX_TITLE_BYTES)?;
+                let check =
+                    validate_single_line_task_text(&task_id, "check", check, MAX_COMMAND_BYTES)?;
+                if !anvil_core::gates::is_effective_small_check(&check) {
+                    return Err(StoreError::InvalidTaskRevision {
+                        task_id: task_id.to_string(),
+                        reason: SMALL_CHECK_HINT.into(),
+                    });
+                }
+                if files.len() > MAX_TASK_CONFLICT_FILES
+                    || files.iter().any(|file| contains_secret_literal(file))
+                {
+                    return Err(StoreError::InvalidTaskRevision {
+                        task_id: task_id.to_string(),
+                        reason: "Too many file paths or a path contains a secret literal.".into(),
+                    });
+                }
+                let files = files
+                    .iter()
+                    .map(|path| path.trim_end_matches('/').to_owned())
+                    .collect::<Vec<_>>();
+                let payload = EventPayload::TaskCreated(TaskCreatedData {
+                    origin: Some(anvil_core::TaskOrigin::Unplanned),
+                    task_id: task_id.clone(),
+                    prd_id,
+                    acceptance_criteria: vec![title.clone()],
+                    title,
+                    description: String::new(),
+                    priority: None,
+                    conflict_files: projection::normalize_unique_paths(&files)?,
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract {
+                        required_commands: vec![check],
+                        ..VerificationContract::default()
+                    },
+                });
+                self.append_and_project_locked(lock, conn, actor, now, payload)?;
+                Ok(task_id)
+            },
+        )
     }
 
     /// Create a new task in `drafted` state under an owning PRD.
@@ -723,7 +815,7 @@ impl Store {
         let actor_ref = actor.clone();
         self.run_locked_mutation(&actor_ref, "task_created", &target_id, now, |lock, conn| {
             let _ = projection::load_prd(conn, &input.prd_id)?;
-            if task_exists_in_db(conn, &input.task_id)? {
+            if task_creation_conflicts(conn, &input)? {
                 return Err(StoreError::AlreadyExists {
                     kind: "Task",
                     id: input.task_id.to_string(),
@@ -915,6 +1007,15 @@ impl Store {
                             &cmd,
                             MAX_COMMAND_BYTES,
                         )?);
+                    }
+                    if task.unplanned
+                        && (clean.is_empty()
+                            || clean.iter().any(|cmd| !anvil_core::gates::is_effective_small_check(cmd)))
+                    {
+                        return Err(StoreError::InvalidTaskRevision {
+                            task_id: task.task_id.to_string(),
+                            reason: SMALL_CHECK_HINT.into(),
+                        });
                     }
                     Some(clean)
                 }
@@ -1150,16 +1251,22 @@ impl Store {
             let mut project_id: Option<ProjectId> = None;
             let mut payloads = Vec::with_capacity(mutations.len());
 
+            let small_owner = projection::small_list_owner(conn)?;
+            let mut small_local_ids = std::collections::HashSet::new();
             for (index, mutation) in mutations.into_iter().enumerate() {
                 match mutation {
                     BatchMutation::CreateTask(input) => {
-                        if !prd_cache.contains_key(&input.prd_id) {
+                        if small_owner.as_ref() == Some(&input.prd_id)
+                            || !prd_cache.contains_key(&input.prd_id)
+                        {
                             let prd = projection::load_prd(conn, &input.prd_id)?;
                             let lineage = prd_approval_lineage_from_view(&prd);
                             prd_cache.insert(input.prd_id.clone(), (prd, lineage));
                         }
                         if task_cache.contains_key(&input.task_id)
-                            || task_exists_in_db(conn, &input.task_id)?
+                            || (input.prd_id.as_str() == "PRD-small"
+                                && !small_local_ids.insert(input.task_id.bare_part().to_owned()))
+                            || task_creation_conflicts(conn, &input)?
                         {
                             return Err(StoreError::AlreadyExists {
                                 kind: "Task",
@@ -1175,6 +1282,7 @@ impl Store {
                         task_cache.insert(
                             input.task_id.clone(),
                             SimulatedBatchTask {
+                                unplanned: false,
                                 prd_id: input.prd_id.clone(),
                                 title: input.title.clone(),
                                 status: TaskStatus::Drafted,
@@ -1234,6 +1342,7 @@ impl Store {
                             task_cache.insert(
                                 input.task_id.clone(),
                                 SimulatedBatchTask {
+                                    unplanned: task.unplanned,
                                     prd_id: task.prd_id,
                                     title: task.title,
                                     status: task.status,
@@ -1254,7 +1363,7 @@ impl Store {
                                 })?;
 
                         if !prd_cache.contains_key(&sim.prd_id) {
-                            let prd = projection::load_prd(conn, &sim.prd_id)?;
+                            let prd = projection::load_task_owner(conn, &sim.prd_id)?;
                             let lineage = prd_approval_lineage_from_view(&prd);
                             prd_cache.insert(sim.prd_id.clone(), (prd, lineage));
                         }
@@ -1267,6 +1376,7 @@ impl Store {
                             })?;
 
                         let ctx = TaskTransitionContext {
+                            unplanned: sim.unplanned,
                             project_id: active_project_id,
                             task_id: input.task_id.clone(),
                             prd_id: sim.prd_id.clone(),
@@ -1320,6 +1430,56 @@ impl Store {
         now: Timestamp,
     ) -> Result<Event, StoreError> {
         self.transition_task_inner(task_id, to, reason, None, actor, now)
+    }
+
+    /// Resume the inspected blocked task under its current lease. The browser
+    /// cannot supply another client's session, even if the actors match.
+    pub fn resume_claimed_task(
+        &self,
+        task_id: &TaskId,
+        claim_id: &ClaimId,
+        actor: ActorId,
+        session_id: Option<&str>,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.run_locked_mutation(
+            &actor.clone(),
+            "task_status_changed",
+            task_id.as_str(),
+            now,
+            |lock, conn| {
+                let ctx = projection::load_task_transition_context(conn, task_id)?;
+                if ctx.active_claim_id.as_ref() != Some(claim_id)
+                    || ctx.active_claim_holder.as_ref() != Some(&actor)
+                {
+                    return Err(StoreError::ClaimPreparationChanged);
+                }
+                let claim = projection::load_claim(conn, claim_id)?;
+                claims::verify_claim_discriminator(&claim, None, session_id)?;
+                let now = now.max(Timestamp::now());
+                if now >= claim.lease_expires_at || now >= claim.max_expires_at {
+                    return Err(StoreError::ClaimExpired {
+                        claim_id: claim_id.to_string(),
+                        expired_at: claim.lease_expires_at.to_rfc3339_z(),
+                    });
+                }
+                let to = TaskStatus::InProgress;
+                validate_task_status_transition(&ctx, to, None, projection::load_policy(conn)?)?;
+                self.append_and_project_locked(
+                    lock,
+                    conn,
+                    actor,
+                    now,
+                    EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                        task_id: task_id.clone(),
+                        from: ctx.status,
+                        to,
+                        reason: None,
+                        closure_resolution: None,
+                    }),
+                )
+            },
+        )
     }
 
     /// Close a task into terminal `closed` status with an audited [`ClosureResolution`]
@@ -1431,6 +1591,7 @@ impl Store {
             state_dir: self.state_dir.clone(),
             task_id: task_id.clone(),
             acknowledged_release: None,
+            precondition: None,
             live: false,
         })
     }
@@ -1513,6 +1674,18 @@ impl Store {
             }
 
             let initial_task = projection::load_task(conn, &input.task_id)?;
+            // Reject stale preparations under the writer lock, before appending
+            // even a stale-lease reap event.
+            if let Some(expected) = &preparation.precondition {
+                if expected.task != initial_task {
+                    return Err(StoreError::ClaimPreparationChanged);
+                }
+                if let Some(head) = &expected.board_head
+                    && *head != projection::load_events_index_head(conn)?
+                {
+                    return Err(StoreError::ClaimPreparationChanged);
+                }
+            }
             if matches!(
                 initial_task.status,
                 TaskStatus::Ready
@@ -4042,6 +4215,7 @@ pub(crate) fn remove_wal_sidecars(db_path: &Path) -> Result<(), StoreError> {
 }
 
 struct SimulatedBatchTask {
+    unplanned: bool,
     prd_id: PrdId,
     title: String,
     status: TaskStatus,
@@ -4049,6 +4223,43 @@ struct SimulatedBatchTask {
     verification_contract: VerificationContract,
     active_claim_id: Option<ClaimId>,
     active_claim_holder: Option<ActorId>,
+}
+
+// Only the first unplanned event establishes the owner. Never adopt a PRD
+// that a user happened to give the same name, even on an older workspace.
+fn small_task_owner(conn: &Connection) -> Result<PrdId, StoreError> {
+    if let Some(owner) = projection::small_list_owner(conn)? {
+        return Ok(owner);
+    }
+    let mut suffix = 1_u64;
+    loop {
+        let candidate = PrdId::new(format!("PRD-anvil-small-list-{suffix}"))?;
+        if !conn
+            .prepare_cached("SELECT 1 FROM prds WHERE prd_id = ?1")?
+            .exists([candidate.as_str()])?
+        {
+            return Ok(candidate);
+        }
+        suffix += 1;
+    }
+}
+
+/// A user PRD named small can contain legacy slug IDs, bare IDs or new
+/// fully qualified IDs. Its board has one row per local ID. Check under
+/// the same writer lock as insertion and never include the built-in list.
+fn task_creation_conflicts(conn: &Connection, input: &CreateTaskInput) -> Result<bool, StoreError> {
+    if task_exists_in_db(conn, &input.task_id)? {
+        return Ok(true);
+    }
+    if input.prd_id.as_str() != "PRD-small" {
+        return Ok(false);
+    }
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM tasks WHERE prd_id = ?1
+         AND substr(task_id, instr(task_id, ':') + 1) = ?2",
+        )?
+        .exists(params![input.prd_id.as_str(), input.task_id.bare_part()])?)
 }
 
 fn task_exists_in_db(conn: &Connection, task_id: &TaskId) -> Result<bool, StoreError> {

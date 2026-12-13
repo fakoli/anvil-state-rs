@@ -26,7 +26,11 @@ function passiveSource(): FrontierEventSourceLike {
 }
 
 describe("ReviewInbox cross-repo navigation", () => {
-  it("lists pending tasks, decisions, and repo errors, and jumps directly to repo+PRD+task", async () => {
+  it.each([false, true])("opens the correct pending task from the inbox (unplanned=%s)", async (unplanned) => {
+    const owner = unplanned ? "anvil-small-list-1" : "mobile";
+    const storedId = unplanned ? "small:T010" : "mobile:T010";
+    const key = `${owner}:T010`;
+    const approve = { id: "approve", label: "Approve task", column: "closed", requires_reason: false };
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/api/v2/catalog")) {
@@ -71,13 +75,14 @@ describe("ReviewInbox cross-repo navigation", () => {
               repository_id: REPO_B,
               repository_label: "repo-b",
               project_id: "proj-b",
-              prd_id: "mobile",
+              prd_id: `PRD-${owner}`,
               task_id: "T010",
-              stored_task_id: "mobile:T010",
+              stored_task_id: storedId,
               title: "Verify menu bar notification",
               priority: "high",
               revision: 3,
               updated_at: "2026-12-07T15:00:00Z",
+              unplanned,
               has_evidence: true,
               actions: [],
             },
@@ -87,7 +92,7 @@ describe("ReviewInbox cross-repo navigation", () => {
               repository_id: REPO_B,
               repository_label: "repo-b",
               project_id: "proj-b",
-              prd_id: "mobile",
+              prd_id: "PRD-mobile",
               decision_id: "D1",
               kind: "needs_decision",
               location: "Summary",
@@ -152,9 +157,10 @@ describe("ReviewInbox cross-repo navigation", () => {
               features: [],
               tasks: [
                 {
-                  ref: { prd_id: "mobile", task_id: "T010" },
+                  id: storedId, ref: { prd_id: owner, task_id: "T010" },
+                  unplanned,
                   local_id: "T010",
-                  prd_ref: { prd_id: "mobile" },
+                  prd_ref: { prd_id: owner },
                   title: "Verify menu bar notification",
                   status: "needs_review",
                   priority: "high",
@@ -164,28 +170,36 @@ describe("ReviewInbox cross-repo navigation", () => {
               ],
             },
           },
-          task_revisions: { "mobile:T010": 3 },
+          task_revisions: { [key]: 3 },
           task_editability: {},
-          workflow: { enabled: true, versions: {}, actions: {} },
+          workflow: {
+            enabled: true,
+            versions: { [key]: "a".repeat(64) },
+            actions: { [key]: [approve] },
+          },
         });
       }
-      if (url.includes(`/repositories/${REPO_B}/tasks/mobile/T010/inspection`)) {
+      if (url.endsWith(`/repositories/${REPO_B}/tasks/${owner}/T010/preview`)) {
+        return jsonResponse({ preview_id: "p".repeat(43), title: `Approve ${storedId}`, details: [] });
+      }
+      if (url.includes(`/repositories/${REPO_B}/tasks/${owner}/T010/inspection`)) {
         return jsonResponse({
           api_version: "2.0",
           repository_id: REPO_B,
-          prd_id: "mobile",
+          prd_id: owner,
           task_id: "T010",
-          stored_task_id: "mobile:T010",
+          stored_task_id: storedId,
           revision: 3,
           editable: false,
           editability_reason: "Pending human review",
           task: {
-            id: "mobile:T010",
+            unplanned,
+            id: storedId,
             title: "Verify menu bar notification",
             status: "needs_review",
             description: "Delivered menu bar hook.",
           },
-          actions: [],
+          actions: [approve],
           execution: {},
           evidence: null,
           attempt_view: {},
@@ -222,12 +236,17 @@ describe("ReviewInbox cross-repo navigation", () => {
       expect(screen.getByText("Pick packaging signed team")).toBeTruthy();
     });
 
-    // Click pending task in repo-b -> switches repo, selects PRD 'mobile', loads inspection
+    // Click pending task in repo-b -> switches repo, selects the matching board list, loads inspection
     fireEvent.click(screen.getByRole("button", { name: /Verify menu bar notification/ }));
     await waitFor(() => {
       expect(screen.getByText("Delivered menu bar hook.")).toBeTruthy();
-      expect((screen.getByLabelText("Active PRD") as HTMLSelectElement).value).toBe("mobile");
+      expect((screen.getByLabelText("Active PRD") as HTMLSelectElement).value).toBe(owner);
     });
+
+    fireEvent.click(screen.getByRole("tab", { name: "Review & Evidence" }));
+    fireEvent.click(screen.getByRole("button", { name: "Approve task" }));
+    expect(await screen.findByText(`Approve ${storedId}`)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
     // Jump via decision item -> opens PRD editor view directly
     fireEvent.click(screen.getByRole("button", { name: /Review Inbox/i }));

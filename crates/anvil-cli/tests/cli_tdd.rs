@@ -9552,3 +9552,198 @@ fn submit_stops_between_commands_when_the_claimed_branch_changes() {
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].command, "git switch -c alternate");
 }
+
+#[test]
+fn unplanned_gate_ignores_unrelated_markdown_with_the_same_local_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let call = |args: &[&str]| lease_command(repo, "worker", args, true)["data"].clone();
+    let state = call(&["init"]);
+    let added = call(&["add", "Standalone", "--check", "cargo test", "--claim"]);
+    let id = added["task_id"].as_str().unwrap();
+    let task = call(&["show", id]);
+    let gate = || {
+        let (ok, output, _, err) = run_cli_with_env(
+            Some(repo),
+            &[("HOME", repo.to_str().unwrap())],
+            &["--actor", "worker", "--json", "gate-check"],
+        );
+        assert!(!ok && output["data"]["block"] == true, "{output} {err}");
+        assert_eq!(output["data"]["task"], id);
+        output["data"]["evidence_gate"].clone()
+    };
+    let before = gate();
+    let path = Path::new(state["state_dir"].as_str().unwrap()).join("prds");
+    fs::create_dir_all(&path).unwrap();
+    let source = sample_prd_markdown("Unrelated").replace(
+        "### T002",
+        r#"**Claims:** unrelated
+
+**Artifact assertions:**
+
+```yaml
+- artifact: missing.json
+  claim: unrelated
+  assertions:
+    - path: status
+      op: equals
+      value: ok
+```
+
+### T002"#,
+    );
+    let parsed = anvil_core::parse_prd(&source).unwrap();
+    assert_eq!(parsed.tasks[0].artifact_assertions.len(), 1);
+    fs::write(
+        path.join(format!("{}.md", task["prd_id"].as_str().unwrap())),
+        source,
+    )
+    .unwrap();
+    assert_eq!(gate(), before);
+}
+
+#[test]
+fn small_tasks_are_claimable_and_distinct_from_prd_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let call = |args: &[&str]| lease_command(repo, "worker", args, true)["data"].clone();
+    call(&["init"]);
+    for check in ["true", "echo done"] {
+        let refusal = lease_command(
+            repo,
+            "worker",
+            &["add", "Bad check", "--check", check],
+            false,
+        );
+        assert_eq!(refusal["error"]["code"], "invalid_input");
+    }
+    let check = "cargo test";
+    let added = call(&["add", "Fix typo", "--check", check, "--file", "src"]);
+    let id = added["task_id"].as_str().unwrap();
+    assert_eq!(added["unplanned"], true);
+    assert_eq!(call(&["status"])["prd_count"], 0);
+    assert_eq!(call(&["status"])["unplanned_count"], 1);
+    assert_eq!(call(&["list"])["tasks"][0]["unplanned"], true);
+    assert_eq!(call(&["show", id])["unplanned"], true);
+    let packet = call(&["packet", id]);
+    assert_eq!(packet["packet"]["unplanned"], true);
+    assert!(packet["markdown"].as_str().unwrap().contains("[unplanned]"));
+    for args in [
+        &["graph"][..],
+        &["graph", "--format", "mermaid"],
+        &["packet", id, "--attempt"],
+    ] {
+        let (ok, _, output, error) =
+            run_cli_with_env(Some(repo), &[("HOME", repo.to_str().unwrap())], args);
+        assert!(
+            ok && output.contains("[unplanned]"),
+            "{args:?} {output} {error}"
+        );
+    }
+    let claim = call(&["claim", id]);
+    assert_eq!(claim["claim"]["task_id"], id);
+    assert_eq!(claim["unplanned"], true);
+    assert_eq!(call(&["packet", id, "--attempt"])["unplanned"], true);
+    let refusal = lease_command(
+        repo,
+        "other",
+        &[
+            "add",
+            "Related work",
+            "--file",
+            "src/a.rs",
+            "--check",
+            check,
+            "--claim",
+        ],
+        false,
+    );
+    assert_eq!(refusal["error"]["code"], "file_conflict");
+    assert_eq!(refusal["error"]["holder"], "worker");
+    let retained = refusal["error"]["created_task_id"].as_str().unwrap();
+    assert_ne!(id, retained);
+    assert_eq!(call(&["show", retained])["status"], "ready");
+}
+
+#[test]
+fn unplanned_work_and_a_prd_named_small_keep_their_own_approval_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let run = |args: &[&str]| lease_command(repo, "lead", args, true)["data"].clone();
+    run(&["init"]);
+    run(&["add", "Quick fix", "--check", "cargo test"]);
+    assert_eq!(run(&["next"])["task"]["unplanned"], true);
+    fs::write(repo.join("prd.md"), sample_prd_markdown("Planned work")).unwrap();
+    let parse = ["prd", "parse", "--id", "PRD-small", "--file", "prd.md"];
+    run(&parse);
+    run(&["prd", "review", "--id", "PRD-small"]);
+    run(&["prd", "review", "--id", "PRD-small", "--approve"]);
+    run(&["plan", "--prd", "small"]);
+    run(&["review", "tasks", "--ready", "--prd", "small"]);
+    // Before the second unplanned task exists, never retarget its public ID.
+    assert_eq!(
+        lease_command(repo, "lead", &["show", "small:T002"], false)["error"]["code"],
+        "not_found"
+    );
+    assert_eq!(run(&["show", "PRD-small:T002"])["unplanned"], false);
+    for (supplied, flags) in [
+        ("small:T002", vec!["--qualify"]),
+        ("small:T002", vec![]),
+        ("T002", vec![]),
+    ] {
+        let mut args = vec![
+            "task",
+            "create",
+            "--prd",
+            "small",
+            "--id",
+            supplied,
+            "--title",
+            "Duplicate",
+        ];
+        args.extend(flags);
+        let denied = lease_command(repo, "lead", &args, false);
+        assert_eq!(denied["error"]["code"], "already_exists", "{denied}");
+    }
+    assert_eq!(
+        run(&["plan", "--prd", "small"])["created_tasks"],
+        serde_json::json!([])
+    );
+    let second = run(&["add", "Another fix", "--check", "cargo test"]);
+    assert_eq!(second["task_id"], "small:T002");
+    assert_eq!(run(&["show", "small:T002"])["unplanned"], true);
+    assert_eq!(run(&["show", "T002", "--prd", "small"])["unplanned"], false);
+    assert_eq!(
+        run(&["show", "T001", "--prd", "small"])["task_id"],
+        "PRD-small:T001"
+    );
+    let followup = run(&[
+        "task",
+        "create",
+        "--prd",
+        "small",
+        "--qualify",
+        "--id",
+        "T099",
+        "--title",
+        "Related work",
+        "--depends-on",
+        "T001",
+        "--depends-on",
+        "small:T001",
+    ]);
+    assert_eq!(followup["task_id"], "PRD-small:T099");
+    assert_eq!(
+        run(&["show", "T099", "--prd", "small"])["depends_on"],
+        serde_json::json!(["PRD-small:T001", "small:T001"])
+    );
+    fs::write(
+        repo.join("prd.md"),
+        sample_prd_markdown("Revised work").replace("Build core module", "Revise core module"),
+    )
+    .unwrap();
+    run(&parse);
+    let denied = lease_command(repo, "lead", &["claim", "T001", "--prd", "small"], false);
+    assert_eq!(denied["error"]["code"], "prd_not_approved", "{denied}");
+    assert_eq!(run(&["claim", "small:T001"])["unplanned"], true);
+}

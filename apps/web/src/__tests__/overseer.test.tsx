@@ -49,7 +49,19 @@ describe("Overseer controls: Score, Plan, Promote Ready, and Create PRD", () => 
     let prds = [{ ref: { prd_id: "default" }, title: "Main PRD", status: "approved" }];
     let tasks = [
       {
+        ref: { prd_id: "anvil-small-list-1", task_id: "T001" },
+        unplanned: true,
+        local_id: "T001",
+        prd_ref: { prd_id: "anvil-small-list-1" },
+        title: "One-off change",
+        status: "ready",
+        priority: "medium",
+        dependency_refs: [],
+        acceptance_criteria: [],
+      },
+      {
         ref: { prd_id: "default", task_id: "T001" },
+        unplanned: false,
         local_id: "T001",
         prd_ref: { prd_id: "default" },
         title: "Drafted task",
@@ -60,6 +72,7 @@ describe("Overseer controls: Score, Plan, Promote Ready, and Create PRD", () => 
       },
       {
         ref: { prd_id: "default", task_id: "T002" },
+        unplanned: false,
         local_id: "T002",
         prd_ref: { prd_id: "default" },
         title: "Ready task",
@@ -390,6 +403,10 @@ describe("Overseer controls: Score, Plan, Promote Ready, and Create PRD", () => 
     expect(within(scoreDetailsDialog).getByText(/Expansion Queue \(1\)/i)).toBeTruthy();
     expect(within(scoreDetailsDialog).getByText(/cx:5, depth:0, ~3 subtasks/i)).toBeTruthy();
     fireEvent.click(within(scoreDetailsDialog).getByRole("button", { name: "Close score dialog" }));
+
+    fireEvent.change(screen.getByLabelText("Active PRD"), { target: { value: "anvil-small-list-1" } });
+    expect(screen.queryByRole("button", { name: /^Score( Details)?$/ })).toBeNull();
+    fireEvent.change(screen.getByLabelText("Active PRD"), { target: { value: "default" } });
 
     // 2. Plan & Promote Ready
     fireEvent.click(screen.getByRole("button", { name: "Plan" }));

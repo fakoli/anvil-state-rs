@@ -84,11 +84,30 @@ describe("LeftPane, PRD selector, and StagesView", () => {
               prds: [
                 { ref: { prd_id: "default" }, title: "Main Spec", status: "approved" },
                 { ref: { prd_id: "ui" }, title: "UI Spec", status: "reviewed" },
+                { ref: { prd_id: "small" }, title: "Small project", status: "approved" },
               ],
               features: [],
               tasks: [
                 {
+                  id: "PRD-small:T001",
+                  ref: { prd_id: "small", task_id: "T001" },
+                  unplanned: false,
+                  local_id: "T001",
+                  title: "Planned change",
+                  status: "ready",
+                },
+                {
+                  id: "small:T001",
+                  ref: { prd_id: "anvil-small-list-1", task_id: "T001" },
+                  unplanned: true,
+                  local_id: "T001",
+                  prd_ref: { prd_id: "anvil-small-list-1" },
+                  title: "One-off change",
+                  status: "ready",
+                },
+                {
                   ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
                   local_id: "T001",
                   prd_ref: { prd_id: "default" },
                   title: "API v2 read projections",
@@ -99,6 +118,7 @@ describe("LeftPane, PRD selector, and StagesView", () => {
                 },
                 {
                   ref: { prd_id: "default", task_id: "T002" },
+                  unplanned: false,
                   local_id: "T002",
                   prd_ref: { prd_id: "default" },
                   title: "Archive cleanup",
@@ -109,6 +129,7 @@ describe("LeftPane, PRD selector, and StagesView", () => {
                 },
                 {
                   ref: { prd_id: "ui", task_id: "U001" },
+                  unplanned: false,
                   local_id: "U001",
                   prd_ref: { prd_id: "ui" },
                   title: "UI left rail",
@@ -125,6 +146,15 @@ describe("LeftPane, PRD selector, and StagesView", () => {
           workflow: { enabled: true, versions: {}, actions: {} },
         });
       }
+      if (url.endsWith("/tasks/anvil-small-list-1/T001/inspection")) {
+        return jsonResponse({
+          repository_id: REPO_ID, prd_id: "anvil-small-list-1", task_id: "T001",
+          stored_task_id: "small:T001", revision: 1, editable: true,
+          task: { unplanned: true, id: "small:T001", title: "One-off change", status: "ready" },
+          actions: [], execution: {}, evidence: null, attempt_view: {}, evidence_preflight: {},
+          reviews: [], git_diff: { available: false, files_changed_count: 0 },
+        });
+      }
       if (url.includes(`/tasks/default/T001/inspection`)) {
         return jsonResponse({
           api_version: "2.0",
@@ -134,7 +164,7 @@ describe("LeftPane, PRD selector, and StagesView", () => {
           stored_task_id: "T001",
           revision: 2,
           editable: true,
-          task: { id: "T001", title: "API v2 read projections", status: "needs_review", description: "Backend read endpoints" },
+          task: { unplanned: false, id: "T001", title: "API v2 read projections", status: "needs_review", description: "Backend read endpoints" },
           actions: [],
           execution: {},
           evidence: null,
@@ -169,6 +199,7 @@ describe("LeftPane, PRD selector, and StagesView", () => {
       expect(screen.getByText("API v2 read projections")).toBeTruthy();
     });
 
+    expect(screen.getByRole("button", { name: "Plan" })).toBeTruthy();
     // Done band is collapsed by default; expand it cleanly
     expect(screen.queryByText("Archive cleanup")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /Done & Closed/i }));
@@ -193,6 +224,7 @@ describe("LeftPane, PRD selector, and StagesView", () => {
     expect(filter.value).toBe("");
     expect(screen.queryByText("Backend read endpoints")).toBeNull();
     expect(screen.getByText("UI left rail")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Plan" })).toBeNull();
 
     // Open PRD editor preview
     fireEvent.click(screen.getByRole("button", { name: "Edit PRD" }));
@@ -200,7 +232,28 @@ describe("LeftPane, PRD selector, and StagesView", () => {
       expect(screen.getByText(/# UI Spec/)).toBeTruthy();
     });
 
+    // A user PRD named small remains editable even when the built-in list has tasks.
+    const selector = screen.getByLabelText("Active PRD");
+    fireEvent.change(selector, { target: { value: "small" } });
+    expect(screen.getByRole("button", { name: "Plan" })).toBeTruthy();
+    expect(screen.queryByText("One-off change")).toBeNull();
+    expect(screen.getByText("PRD-small:T001")).toBeTruthy();
+    fireEvent.change(selector, { target: { value: "anvil-small-list-1" } });
+    expect(screen.getByText("One-off change")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Edit PRD" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Plan" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Promote Ready" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Bundles" })).toBeNull();
+    expect(screen.getByText("small:T001")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const search = await screen.findByLabelText("Search commands, PRDs, and tasks");
+    fireEvent.change(search, { target: { value: "small:T001" } });
+    expect(screen.getByText("PRD-small:T001 — Planned change")).toBeTruthy();
+    expect(screen.getByText("small:T001 — One-off change")).toBeTruthy();
+    expect(screen.queryByText(/anvil-small-list-1/)).toBeNull();
+    fireEvent.click(screen.getByText("small:T001 — One-off change"));
+    expect(await screen.findByText("Unplanned")).toBeTruthy();
+    expect(screen.getAllByText("small:T001")).toHaveLength(2);
     const requests = fetchMock.mock.calls.map(([input]) => new URL(String(input), window.location.href));
     expect(requests.some(({ pathname }) => pathname.split("/").includes("bundles"))).toBe(false);
   });

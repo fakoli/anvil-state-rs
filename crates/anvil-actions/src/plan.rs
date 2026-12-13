@@ -3,10 +3,10 @@
 use std::collections::BTreeSet;
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, DependencyEdit, DependencyGraph, Event, PrdStatus, TaskId,
+    ActorId, ApprovalAuthority, DependencyEdit, DependencyGraph, Event, ParsedPrd, PrdId, TaskId,
     Timestamp, VerificationContract, apply_dependency_edits, parse_prd,
 };
-use anvil_store::{CreateTaskInput, PrdView, Store};
+use anvil_store::{CreateTaskInput, PrdView, Store, StoreError};
 
 use crate::{Refusal, RefusalKind};
 
@@ -32,10 +32,18 @@ pub struct PlanOutcome {
 /// Callers may use the same refusal before resolving or reading a source file.
 /// The write still rechecks the complete approval lineage under the store lock.
 pub fn require_approved(inspected: &PrdView) -> Result<(), Refusal> {
-    if inspected.status != PrdStatus::Approved {
-        return Err(Refusal::new(RefusalKind::PrdNotApproved));
-    }
+    inspected.validate_approval().map_err(StoreError::from)?;
     Ok(())
+}
+
+/// Bind source bytes to an inspected revision. Approval is a separate
+/// precondition, checked before reading the source and again when writing.
+pub fn parse_inspected_source(inspected: &PrdView, markdown: &str) -> Result<ParsedPrd, Refusal> {
+    if anvil_core::sha256_hex(markdown.as_bytes()) != inspected.content_sha256 {
+        return Err(Refusal::new(RefusalKind::StaleRevision));
+    }
+    parse_prd(markdown)
+        .map_err(|error| Refusal::new(RefusalKind::InvalidInput).with_detail(error.summary()))
 }
 
 /// Plan only the bytes of the approved revision. Keep parsing and graph validation
@@ -48,30 +56,148 @@ pub fn plan(
     actor: ActorId,
     now: Timestamp,
 ) -> Result<PlanOutcome, Refusal> {
-    require_approved(inspected)?;
-    if anvil_core::sha256_hex(markdown.as_bytes()) != inspected.content_sha256 {
-        return Err(Refusal::new(RefusalKind::StaleRevision));
-    }
-    let parsed = parse_prd(markdown)
-        .map_err(|error| Refusal::new(RefusalKind::InvalidInput).with_detail(error.summary()))?;
-    let prd_id = &inspected.prd_id;
-    let slug = crate::workspace::prd_slug(prd_id);
-    let map_id = |task: &TaskId| -> Result<TaskId, Refusal> {
-        if (qualify || !crate::workspace::is_default_prd(prd_id)) && task.prd_prefix().is_none() {
-            Ok(TaskId::qualify(slug, task.as_str())?)
-        } else {
-            Ok(task.clone())
-        }
-    };
+    Ok(plan_with_extras(store, inspected, markdown, qualify, Vec::new(), actor, now)?.outcome)
+}
 
-    let existing_ids: BTreeSet<TaskId> = store
+/// Advisory additions never supply proof commands or override a Markdown task.
+#[derive(Debug, Clone)]
+pub struct ExtraTask {
+    pub task_id: TaskId,
+    pub title: String,
+    pub acceptance_criteria: Vec<String>,
+    pub conflict_files: Vec<String>,
+    pub depends_on: Vec<TaskId>,
+}
+
+#[derive(Debug)]
+pub struct ExtendedPlanOutcome {
+    pub outcome: PlanOutcome,
+    pub feature_count: usize,
+    pub added_extras: usize,
+}
+
+pub fn plan_with_extras(
+    store: &Store,
+    inspected: &PrdView,
+    markdown: &str,
+    qualify: bool,
+    extra_tasks: Vec<ExtraTask>,
+    actor: ActorId,
+    now: Timestamp,
+) -> Result<ExtendedPlanOutcome, Refusal> {
+    require_approved(inspected)?;
+    let parsed = parse_inspected_source(inspected, markdown)?;
+    let feature_count = parsed.features.len();
+    let prd_id = &inspected.prd_id;
+    let mut known: BTreeSet<TaskId> = store
         .list_tasks_for_prd(prd_id)?
         .into_iter()
         .map(|task| task.task_id)
         .collect();
-    let mut inputs = Vec::new();
+    let mut planned = Vec::new();
     let mut created_tasks = Vec::new();
     let mut existing_tasks = Vec::new();
+    for input in prepare_tasks(prd_id, parsed, qualify, &known)? {
+        if known.contains(&input.task_id) {
+            existing_tasks.push(input.task_id);
+        } else {
+            created_tasks.push(input.task_id.clone());
+            planned.push(input);
+        }
+    }
+    known.extend(created_tasks.iter().cloned());
+    let mut extras = Vec::new();
+    for extra in extra_tasks {
+        let task_id = planned_id(prd_id, &extra.task_id, qualify, &known)?;
+        if known.contains(&task_id) {
+            continue;
+        }
+        // An advisory ID can also belong to another PRD. Skip it without
+        // admitting it into this plan's aliases or dependencies.
+        match store.get_task(&task_id) {
+            Ok(_) => continue,
+            Err(StoreError::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut seen = BTreeSet::new();
+        let mut depends_on = Vec::new();
+        for dependency in extra.depends_on {
+            let dependency = planned_id(prd_id, &dependency, qualify, &known)?;
+            if known.contains(&dependency) && seen.insert(dependency.clone()) {
+                depends_on.push(dependency);
+            }
+        }
+        known.insert(task_id.clone());
+        created_tasks.push(task_id.clone());
+        extras.push(CreateTaskInput {
+            task_id,
+            prd_id: prd_id.clone(),
+            title: extra.title,
+            acceptance_criteria: extra.acceptance_criteria,
+            conflict_files: extra.conflict_files,
+            conflict_groups: Vec::new(),
+            depends_on,
+            verification_contract: VerificationContract::default(),
+        });
+    }
+    let added_extras = extras.len();
+    store.create_plan_with_extras(inspected, planned, extras, actor, now)?;
+    Ok(ExtendedPlanOutcome {
+        outcome: PlanOutcome {
+            created_tasks,
+            existing_tasks,
+        },
+        feature_count,
+        added_extras,
+    })
+}
+
+/// Qualify an ID in a plan, preserving prior IDs owned by that PRD.
+/// The caller must supply only existing tasks of the requested PRD.
+pub fn planned_id(
+    prd_id: &PrdId,
+    task: &TaskId,
+    qualify: bool,
+    existing: &BTreeSet<TaskId>,
+) -> Result<TaskId, Refusal> {
+    let slug = crate::workspace::prd_slug(prd_id);
+    if slug == TaskId::SMALL_LIST
+        && task
+            .prd_prefix()
+            .is_none_or(|prefix| prefix == slug || prefix == prd_id.as_str())
+    {
+        // Older projects may have planned a user PRD called "small" before
+        // this namespace was reserved. Keep its IDs and dependencies stable.
+        let original = TaskId::qualify(slug, task.bare_part())?;
+        let canonical = TaskId::qualify(prd_id.as_str(), task.bare_part())?;
+        let bare = TaskId::new(task.bare_part())?;
+        return Ok(if existing.contains(&canonical) {
+            canonical
+        } else if existing.contains(&original) {
+            original
+        } else if existing.contains(&bare) {
+            bare
+        } else {
+            canonical
+        });
+    }
+    if (qualify || !crate::workspace::is_default_prd(prd_id)) && task.prd_prefix().is_none() {
+        Ok(TaskId::qualify(slug, task.as_str())?)
+    } else {
+        Ok(task.clone())
+    }
+}
+
+/// Build the same qualified task graph for a read-only preview and a write.
+/// Only the write entry point accepts a store and it reparses the checked source.
+pub fn prepare_tasks(
+    prd_id: &PrdId,
+    parsed: ParsedPrd,
+    qualify: bool,
+    existing: &BTreeSet<TaskId>,
+) -> Result<Vec<CreateTaskInput>, Refusal> {
+    let map_id = |task: &TaskId| planned_id(prd_id, task, qualify, existing);
+    let mut inputs = Vec::with_capacity(parsed.tasks.len());
     let mut graph = DependencyGraph::default();
     let mut edits = Vec::new();
     for task in parsed.tasks {
@@ -86,10 +212,6 @@ pub fn plan(
             task_id: task_id.clone(),
             depends_on: dependency.clone(),
         }));
-        if existing_ids.contains(&task_id) {
-            existing_tasks.push(task_id);
-            continue;
-        }
         let conflict_files = task
             .likely_files
             .iter()
@@ -97,7 +219,6 @@ pub fn plan(
             .filter(|path| !path.is_empty())
             .map(str::to_owned)
             .collect();
-        created_tasks.push(task_id.clone());
         inputs.push(CreateTaskInput {
             task_id,
             prd_id: prd_id.clone(),
@@ -116,9 +237,5 @@ pub fn plan(
     }
     apply_dependency_edits(&graph, &edits)
         .map_err(|error| Refusal::new(RefusalKind::InvalidInput).with_detail(error.to_string()))?;
-    store.create_planned_tasks(inspected, inputs, actor, now)?;
-    Ok(PlanOutcome {
-        created_tasks,
-        existing_tasks,
-    })
+    Ok(inputs)
 }

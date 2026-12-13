@@ -252,9 +252,12 @@ pub struct NextArgs {
     pub enable_governor: bool,
 }
 
-/// Best-effort loader for a PRD's managed Markdown file (used by `score`, `packet`, `evidence-preflight`).
-pub fn try_load_parsed_prd(ws: &ResolvedWorkspace, prd_id: &PrdId) -> Option<ParsedPrd> {
-    let path = ws.managed_prd_path(prd_id);
+/// Unplanned tasks have no source, even if an unrelated file matches their storage ID.
+pub fn try_load_task_prd(ws: &ResolvedWorkspace, task: &TaskView) -> Option<ParsedPrd> {
+    if task.unplanned {
+        return None;
+    }
+    let path = ws.managed_prd_path(&task.prd_id);
     let raw = read_bounded_utf8_with_limit(&path, MAX_PRD_BYTES).ok()?;
     parse_prd(&raw).ok()
 }
@@ -1201,9 +1204,7 @@ pub fn handle_score(
     for task in &tasks {
         let indexed = prd_cache
             .entry(task.prd_id.clone())
-            .or_insert_with(|| {
-                try_load_parsed_prd(ws, &task.prd_id).map(IndexedParsedPrd::from_parsed)
-            })
+            .or_insert_with(|| try_load_task_prd(ws, task).map(IndexedParsedPrd::from_parsed))
             .as_ref();
         let description = indexed
             .and_then(|idx| idx.get_task(task.task_id.bare_part()))
@@ -1215,6 +1216,7 @@ pub fn handle_score(
             "task_id": task.task_id,
             "prd_id": task.prd_id,
             "status": task.status,
+            "unplanned": task.unplanned,
             "review_tier": tier,
             "within_risk_ceiling": within_ceiling,
             "scores": score,
@@ -1341,9 +1343,7 @@ pub fn handle_next(
     for task in &snap.document.tasks {
         let indexed = prd_cache
             .entry(task.prd_id.clone())
-            .or_insert_with(|| {
-                try_load_parsed_prd(ws, &task.prd_id).map(IndexedParsedPrd::from_parsed)
-            })
+            .or_insert_with(|| try_load_task_prd(ws, task).map(IndexedParsedPrd::from_parsed))
             .as_ref();
         let parsed_task = indexed.and_then(|idx| idx.get_task(task.task_id.bare_part()));
         let priority = parsed_task.map_or(TaskPriority::Medium, |t| t.priority);
@@ -1402,6 +1402,9 @@ pub fn handle_next(
         .and_then(|tid| snap.document.tasks.iter().find(|t| &t.task_id == tid));
 
     let text = match offered_task {
+        Some(t) if t.unplanned => {
+            format!("Next ready task: {} [unplanned] — {}", t.task_id, t.title)
+        }
         Some(t) => format!(
             "Next ready task: {} ({}) — {}",
             t.task_id, t.prd_id, t.title
@@ -1417,6 +1420,7 @@ pub fn handle_next(
             "offered_task_id": diagnosis.task_id,
             "task": offered_task.map(|t| json!({
                 "task_id": t.task_id,
+                "unplanned": t.unplanned,
                 "prd_id": t.prd_id,
                 "title": t.title,
                 "status": t.status,

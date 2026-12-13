@@ -76,11 +76,35 @@ export function schemaToTs(schema, indent = "  ") {
           const opt = requiredSet.has(propName) ? "" : "?";
           return `${innerIndent}${formatPropKey(propName)}${opt}: ${schemaToTs(propSchema, innerIndent)};`;
         });
+      if (schema.additionalProperties === true) {
+        fields.push(`${innerIndent}[key: string]: unknown;`);
+      }
       return `{\n${fields.join("\n")}\n${indent}}`;
     }
     default:
       return "unknown";
   }
+}
+
+// Missing optional fields are valid. When present, their nested records must
+// still satisfy the same response contract as required fields.
+function requiredShape(schema, schemas) {
+  if (schema.$ref) return requiredShape(schemas[schemaToTs(schema)], schemas);
+  if (schema.anyOf?.length === 2 && schema.anyOf[1].type === "null") {
+    return { $nullable: requiredShape(schema.anyOf[0], schemas) };
+  }
+  if (schema.type === "array") return [requiredShape(schema.items, schemas)];
+  if (schema.type === "object") {
+    if (typeof schema.additionalProperties === "object") {
+      return { $values: requiredShape(schema.additionalProperties, schemas) };
+    }
+    const required = new Set(schema.required);
+    return Object.fromEntries(Object.entries(schema.properties ?? {}).map(([key, field]) => [
+      required.has(key) ? key : key + "?", requiredShape(field, schemas),
+    ]));
+  }
+  if (["string", "number", "integer", "boolean"].includes(schema.type)) return schema.type;
+  throw new Error(`Unsupported mandatory response field: ${JSON.stringify(schema)}`);
 }
 
 export function renderTypesTs(spec) {
@@ -128,6 +152,28 @@ export function renderTypesTs(spec) {
     lines.push(`export type ConfirmTaskActionOutcomeV2 = ${schemaToTs(confirmTaskSchema, "")};`);
     lines.push("");
   }
+
+  const responses = new Set();
+  for (const path of Object.values(spec.paths)) {
+    for (const operation of Object.values(path)) {
+      for (const [status, response] of Object.entries(operation.responses ?? {})) {
+        const result = response.content?.["application/json"]?.schema;
+        if (!status.startsWith("2") || !result) continue;
+        for (const variant of result.oneOf ?? [result]) responses.add(schemaToTs(variant));
+      }
+    }
+  }
+  const responseNames = [...responses].sort();
+  lines.push("export interface JsonResponses {", "  ConfirmTaskActionOutcomeV2: ConfirmTaskActionOutcomeV2;");
+  for (const name of responseNames) lines.push(`  ${name}: ${name};`);
+  lines.push("}", "", "export const REQUIRED_RESPONSE_FIELDS = {");
+  for (const name of responseNames) {
+    const fields = requiredShape(schemas[name], schemas);
+    lines.push(`  ${name}: ${JSON.stringify(fields)},`);
+  }
+  lines.push("} as const;", "");
+  const actions = schemas.TaskActionPreviewRequestV2.properties.action.enum;
+  lines.push(`export const TASK_ACTIONS = ${JSON.stringify(actions)} as const;`, "");
 
   return lines.join("\n");
 }

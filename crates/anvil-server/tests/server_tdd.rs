@@ -5385,7 +5385,346 @@ async fn plan_refuses_managed_source_drift_at_preview_and_confirmation() {
         let response = router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let (_, error): (_, ApiV2ErrorEnvelope) = read_json(response).await;
-        assert_eq!(error.error.code, "stale_state");
+        assert_eq!(error.error.code, "stale_revision");
     }
     assert_eq!(store.canonical_snapshot().unwrap(), before);
+}
+
+#[path = "../../anvil-actions/tests/support/project.rs"]
+mod project;
+#[path = "../../anvil-actions/tests/support/situations.rs"]
+mod situations;
+
+struct LifecycleClient {
+    router: axum::Router,
+    csrf: String,
+    base: String,
+}
+
+impl LifecycleClient {
+    fn new(repo: &EnrolledRepository, actor: &str, settings: &Path) -> Self {
+        let mut cfg = ServerConfig::loopback(settings.join(format!("{actor}.yaml")));
+        cfg.allow_writes = true;
+        cfg.enable_fs_watcher = false;
+        cfg.repositories = vec![repo.clone()];
+        cfg.actor = Some(ActorId::new(actor).unwrap());
+        let server = AnvilServer::new(cfg).unwrap();
+        Self {
+            router: server.router(),
+            csrf: server.csrf_token().unwrap().to_owned(),
+            base: format!("/api/v2/repositories/{}", repo.id),
+        }
+    }
+
+    async fn post(&self, path: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let request = post_json_req_port(&format!("{}/{path}", self.base), 8780, &self.csrf, &body);
+        read_json(self.router.clone().oneshot(request).await.unwrap()).await
+    }
+
+    async fn action(&self, path: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let (status, preview) = self.post(&format!("{path}/preview"), body).await;
+        if status != StatusCode::OK {
+            return (status, preview);
+        }
+        self.post(
+            &format!("{path}/confirm"),
+            serde_json::json!({
+                "preview_id": preview["preview_id"], "confirmed": true
+            }),
+        )
+        .await
+    }
+
+    async fn task(&self, id: &str, action: &str) -> (StatusCode, serde_json::Value) {
+        let request = get_req(&format!("{}/snapshot", self.base));
+        let (status, snapshot): (_, RepositorySnapshotResponseV2) =
+            read_json(self.router.clone().oneshot(request).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        let version = &snapshot.workflow["versions"][format!("default:{id}")];
+        self.action(
+            &format!("tasks/default/{id}"),
+            serde_json::json!({"action": action, "task_version": version}),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn gap_surface_4_shared_lifecycle_through_http_matches_cli_codes() {
+    use serde_json::json;
+    use situations::Situation::*;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("repo");
+    let checkout = tmp.path().join("checkout");
+    std::fs::create_dir(&root).unwrap();
+    run_git_test(&root, &["init", "-b", "main"]);
+    run_git_test(&root, &["commit", "--allow-empty", "-m", "base"]);
+    run_git_test(
+        &root,
+        &["worktree", "add", "-b", "tool", checkout.to_str().unwrap()],
+    );
+
+    let (state, store) = project::fixture();
+    let repo = EnrolledRepository::new(
+        "Parity",
+        checkout.clone(),
+        state.path().to_owned(),
+        "plan-test",
+    );
+    let (_, first) = project::SOURCE.split_once("## Tasks").unwrap();
+    let source = format!("{}{}", project::SOURCE, first.replace("T001", "T002"));
+    let prd = PrdId::new("PRD-default").unwrap();
+    store
+        .sync_prd_bytes(
+            prd,
+            source.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&source).unwrap()),
+            project::actor(),
+            Timestamp::now(),
+        )
+        .unwrap();
+
+    let author = LifecycleClient::new(&repo, "author", tmp.path());
+    let other = LifecycleClient::new(&repo, "other", tmp.path());
+    let task = TaskId::new("T001").unwrap();
+    let active_claim = || store.get_task(&task).unwrap().active_claim_id.unwrap();
+    let renew = "tasks/default/T001/claim/renew";
+    let prd_actions = "prds/default/actions";
+    let mut checked = 0;
+    for (situation, expected) in situations::lifecycle() {
+        let mut before = store.canonical_snapshot().unwrap();
+        let (status, response) = match situation {
+            PlanDraft | Plan | PlanAgain => author.action("plan", json!({})).await,
+            ApproveWithoutConfirmation => {
+                let (status, reviewed) = author
+                    .action(
+                        prd_actions,
+                        json!({"action":"review", "expected_revision":1}),
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{reviewed}");
+                let (status, preview) = author
+                    .post(
+                        &format!("{prd_actions}/preview"),
+                        json!({"action":"approve", "expected_revision":1}),
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{preview}");
+                // The HTTP schema requires literal true before a decision reaches the writer.
+                let reviewed = store.canonical_snapshot().unwrap();
+                for body in [
+                    json!({"preview_id":preview["preview_id"]}),
+                    json!({"preview_id":preview["preview_id"], "confirmed":false}),
+                ] {
+                    let (status, error) =
+                        author.post(&format!("{prd_actions}/confirm"), body).await;
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+                    assert_eq!(error["error"]["code"], "invalid_request");
+                    assert_eq!(store.canonical_snapshot().unwrap(), reviewed);
+                }
+                continue;
+            }
+            Approve => {
+                author
+                    .action(
+                        prd_actions,
+                        json!({"action":"approve","expected_revision":1}),
+                    )
+                    .await
+            }
+            PlanOtherRevision => {
+                author
+                    .action(
+                        "plan",
+                        json!({"expected_source_digest":sha256_hex(b"other")}),
+                    )
+                    .await
+            }
+            ClaimDirtyCheckout => {
+                for id in ["T001", "T002"] {
+                    let (status, ready) = author.task(id, "ready").await;
+                    assert_eq!(status, StatusCode::OK, "{ready}");
+                }
+                std::fs::write(checkout.join("other.md"), "draft").unwrap();
+                before = store.canonical_snapshot().unwrap();
+                author.task("T001", "claim").await
+            }
+            Claim => {
+                std::fs::remove_file(checkout.join("other.md")).unwrap();
+                author.task("T001", "claim").await
+            }
+            // HTTP has no release acknowledgement. Only a non-displaced actor can reclaim.
+            CompetingClaim | ReplacementClaim | FreshClaim => other.task("T001", "claim").await,
+            OverlappingClaim => other.task("T002", "claim").await,
+            Renew => {
+                author
+                    .action(
+                        renew,
+                        json!({"claim_id":active_claim(), "lease_minutes":90}),
+                    )
+                    .await
+            }
+            RenewByOther => {
+                other
+                    .action(renew, json!({"claim_id":active_claim()}))
+                    .await
+            }
+            ReleaseByOther | Release => other.task("T001", "release").await,
+            StaleRenew => {
+                let claim = active_claim();
+                let (status, preview) = author
+                    .post(&format!("{renew}/preview"), json!({"claim_id":claim}))
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{preview}");
+                // An external handoff invalidates a preview already issued to the holder.
+                store
+                    .force_release_claim(
+                        &claim,
+                        "handoff",
+                        ActorId::new("other").unwrap(),
+                        Timestamp::now(),
+                    )
+                    .unwrap();
+                before = store.canonical_snapshot().unwrap();
+                author
+                    .post(
+                        &format!("{renew}/confirm"),
+                        json!({"preview_id":preview["preview_id"], "confirmed":true}),
+                    )
+                    .await
+            }
+            // Force and submission are not web operations.
+            ForceWithoutReason | ForceRelease | SubmitWithoutChecks | Submit => continue,
+        };
+        checked += 1;
+        if let Some(kind) = expected {
+            assert_eq!(status, StatusCode::CONFLICT, "{situation:?} {response}");
+            let error = &response["error"];
+            assert_eq!(error["code"], kind.code(), "{situation:?} {response}");
+            let message = error["message"].as_str().unwrap();
+            assert!(
+                message.starts_with(kind.message()),
+                "{situation:?} {response}"
+            );
+            if let Some(command) = kind.next_command() {
+                assert!(message.contains(command), "{situation:?} {message}");
+            }
+            assert_eq!(store.canonical_snapshot().unwrap(), before, "{situation:?}");
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{situation:?} {response}");
+        match situation {
+            Approve => assert_eq!(response["status"], "approved"),
+            Plan => assert_eq!(response["promoted_to_drafted"].as_array().unwrap().len(), 2),
+            PlanAgain => assert_eq!(store.canonical_snapshot().unwrap(), before),
+            Claim | ReplacementClaim | FreshClaim => {
+                let claim = store.get_claim(&active_claim()).unwrap();
+                assert_eq!(response["claim_id"], claim.claim_id.as_str());
+                let holder = if situation == Claim {
+                    "author"
+                } else {
+                    "other"
+                };
+                assert_eq!(claim.holder.as_str(), holder);
+                assert!(claim.git_context.is_some());
+            }
+            Renew => {
+                assert_eq!(response["claim_id"], active_claim().as_str());
+                assert_eq!(response["renewed"], false);
+                assert_eq!(
+                    response["renewal_count"],
+                    store.get_claim(&active_claim()).unwrap().renewed_count
+                );
+            }
+            Release => assert!(store.get_task(&task).unwrap().active_claim_id.is_none()),
+            _ => panic!("unexpected successful row: {situation:?}"),
+        }
+    }
+    assert_eq!(checked, 16);
+
+    let before = store.canonical_snapshot().unwrap();
+    let (status, error) = other.task("T001", "submit").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+}
+
+#[tokio::test]
+async fn unauthorized_approval_preserves_the_preview_and_event_log() {
+    use anvil_server::{ApiKeySecret, WebAuthMode};
+    use serde_json::json;
+
+    let (state, store) = project::fixture();
+    let prd = project::reviewed(&store, project::SOURCE);
+    let root = TempDir::new().unwrap();
+    let repo = EnrolledRepository::new(
+        "Approval",
+        root.path().to_owned(),
+        state.path().to_owned(),
+        "plan-test",
+    );
+    let url = format!("/api/v2/repositories/{}/prds/demo/actions", repo.id);
+    let mut cfg = ServerConfig::loopback(root.path().join("settings.yaml"));
+    cfg.allow_writes = true;
+    cfg.actor = Some(project::actor());
+    cfg.repositories = vec![repo];
+    cfg.enable_fs_watcher = false;
+    let key = sha256_hex(b"approval fixture");
+    cfg.auth_mode = WebAuthMode::ApiKey;
+    cfg.api_key = Some(ApiKeySecret::new(&key).unwrap());
+    let server = AnvilServer::new(cfg).unwrap();
+    let router = server.router();
+    let post = |path: &str, body| {
+        let mut request = post_json_req_port(
+            &format!("{url}/{path}"),
+            8780,
+            server.csrf_token().unwrap(),
+            &body,
+        );
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {key}").parse().unwrap(),
+        );
+        request
+    };
+    let preview = post(
+        "preview",
+        json!({"action":"approve", "expected_revision":prd.revision}),
+    );
+    let (status, preview): (_, PreviewResponseV2) =
+        read_json(router.clone().oneshot(preview).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let confirm = || {
+        post(
+            "confirm",
+            json!({"preview_id":preview.preview_id, "confirmed":true}),
+        )
+    };
+    let log = store.events_log_path();
+    let before = std::fs::read(&log).unwrap();
+    for (missing, expected) in [
+        (header::AUTHORIZATION, StatusCode::UNAUTHORIZED),
+        (header::ORIGIN, StatusCode::FORBIDDEN),
+        (
+            header::HeaderName::from_static("x-anvil-csrf"),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let mut request = confirm();
+        request.headers_mut().remove(missing);
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected);
+        assert_eq!(std::fs::read(&log).unwrap(), before);
+        assert_eq!(
+            store.get_prd(&prd.prd_id).unwrap().status,
+            PrdStatus::Reviewed
+        );
+    }
+    let response = router.oneshot(confirm()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        store.get_prd(&prd.prd_id).unwrap().status,
+        PrdStatus::Approved
+    );
 }

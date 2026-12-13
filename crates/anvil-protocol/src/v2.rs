@@ -486,6 +486,7 @@ pub struct InboxTaskItemV2 {
     pub updated_at: String,
     pub revision: u64,
     pub has_evidence: bool,
+    pub unplanned: bool,
     pub actions: Vec<Map<String, Value>>,
 }
 
@@ -787,7 +788,7 @@ pub struct PreviewResponseV2 {
     pub requires_confirmation: bool,
     #[serde(default)]
     pub requires_reason: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolutions: Option<Vec<PreviewResolutionV2>>,
 }
 
@@ -938,7 +939,7 @@ pub struct ExecutionPreviewResponseV2 {
     pub operation: ExecutionOperation,
     pub title: String,
     pub details: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<ExecutionOptions>,
     #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
     pub requires_confirmation: bool,

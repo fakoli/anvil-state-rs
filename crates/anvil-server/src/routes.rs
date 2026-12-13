@@ -1,11 +1,12 @@
 //! Complete Axum 0.8 router implementing all API v2 HTTP/SSE endpoints (`R022`, `T004.1`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anvil_core::{ActorId, MAX_PRD_BYTES, TaskStatus, Timestamp, parse_prd, sha256_hex};
+use anvil_actions::{Refusal, RefusalKind, plan};
+use anvil_core::{ActorId, MAX_PRD_BYTES, TaskId, TaskStatus, Timestamp, parse_prd, sha256_hex};
 use anvil_protocol::v2::{
     API_V2_ACCEPTANCE_NOT_GRANTED, API_V2_HOSTS_SCHEMA_ID, API_V2_VERSION, ActionConfirmation,
     CatalogResponseV2, CatalogWorkflowV2, ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2,
@@ -58,18 +59,19 @@ use crate::settings::{
 use crate::snapshot::{
     build_conflicts, build_host_diagnostics, build_inbox, build_merge_check, build_prd_document,
     build_repository_snapshot_json_bytes_with_source, build_task_inspection,
-    compute_selection_digest, compute_snapshot_digest_in_conn, compute_task_version,
-    extract_prd_decisions, normalize_prd_id, read_managed_prd_markdown,
-    resolve_stored_task_id_in_conn, starter_prd_markdown, task_id_matches, validate_entity_id,
-    validate_job_id, validate_repo_id, validate_sha256_hex, validate_task_id_param,
+    compute_selection_digest, compute_task_version, extract_prd_decisions, normalize_prd_id,
+    read_managed_prd_markdown, read_task_revision, resolve_stored_task_id_in_conn,
+    resolve_stored_task_id_with_owner, snapshot_stamp, starter_prd_markdown, task_id_matches,
+    task_revision_sql, unplanned_owner, validate_entity_id, validate_job_id, validate_repo_id,
+    validate_sha256_hex, validate_task_id_param,
 };
 use crate::sse::{FrontierWatcher, build_sse_response};
 use crate::workspaces::{
     CatalogRemoteHostEntry, HostContainerPathMapping, ManagedRepository, WorkspaceRegistry,
 };
 use crate::writer::{
-    WriteActorHandle, WriteCommand, build_execution_task_prompt, build_plan_llm_prompt,
-    map_reasoning_effort_to_thinking, parse_llm_proposed_plan_tasks, prepare_validated_plan_tasks,
+    WriteActorHandle, WriteCommand, action_error, build_execution_task_prompt,
+    build_plan_llm_prompt, map_reasoning_effort_to_thinking, parse_llm_proposed_plan_tasks,
     resolve_execution_provider_to_cli, resolve_llm_provider_to_cli, run_background_score_job,
 };
 use crate::{EnrolledRepository, FrontierNotification};
@@ -915,8 +917,9 @@ async fn preview_task_action(
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
             let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
+            let revision_sql = task_revision_sql(conn);
             if let Some(ref expected_sd) = req_sd {
-                let live_sd = compute_snapshot_digest_in_conn(conn, &forbidden)?;
+                let live_sd = snapshot_stamp(conn, &forbidden, revision_sql)?.digest;
                 if &live_sd != expected_sd {
                     return Err(ApiError::conflict(
                         "stale_state",
@@ -924,24 +927,26 @@ async fn preview_task_action(
                     ));
                 }
             }
-            let Some(stored) = resolve_stored_task_id_in_conn(conn, &prd_c, &task_c)? else {
+            let small_owner = unplanned_owner(conn)?;
+            let Some(stored) = resolve_stored_task_id_with_owner(conn, &prd_c, &task_c, small_owner.as_deref())? else {
                 return Err(ApiError::not_found(
                     "task_not_found",
                     "Task does not exist in this campaign.",
                 ));
             };
-            let (stored_prd, title, status, updated_at, active_claim, no_files): (
+            let (stored_prd, title, status, updated_at, active_claim, revision, no_files): (
                 String,
                 String,
                 String,
                 String,
                 Option<String>,
+                u64,
                 bool,
             ) = conn
                 .query_row(
-                    "SELECT prd_id, title, status, updated_at, active_claim_id, json_array_length(conflict_files_json) = 0 FROM tasks WHERE task_id = ?1",
+                    &format!("SELECT prd_id, title, status, updated_at, active_claim_id, {revision_sql}, json_array_length(conflict_files_json) = 0 FROM tasks WHERE task_id = ?1"),
                     params![stored],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, read_task_revision(r, 5)?, r.get(6)?)),
                 )
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             if req_action == TaskActionKind::Ready {
@@ -967,7 +972,9 @@ async fn preview_task_action(
                     .map_err(|e| {
                         ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
                     })?;
-                if prd_status.as_deref() != Some("approved") {
+                if prd_status.as_deref() != Some("approved")
+                    && small_owner.as_ref() != Some(&stored_prd)
+                {
                     return Err(ApiError::conflict(
                         "state_conflict",
                         "Owning PRD must be approved before promoting tasks to ready.",
@@ -990,6 +997,7 @@ async fn preview_task_action(
                 &status,
                 &updated_at,
                 active_claim.as_deref(),
+                revision,
                 ev_seq,
             );
             Ok((stored, ver, title, no_files))
@@ -1554,6 +1562,9 @@ async fn preview_prd_action(
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
             let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
+            if unplanned_owner(conn)?.as_ref() == Some(&pid_c) {
+                return Err(ApiError::not_found("prd_not_found", "PRD does not exist."));
+            }
             let row: Option<(i64, String, String)> = conn
                 .query_row(
                     "SELECT revision, status, content_sha256 FROM prds WHERE prd_id = ?1 OR prd_id = ?2 LIMIT 1",
@@ -1698,8 +1709,8 @@ struct PlanSource {
     revision: u64,
     digest: String,
     markdown: String,
-    parsed: anvil_core::ParsedPrd,
-    prepared: Vec<crate::writer::PreparedPlanTask>,
+    prepared: Vec<anvil_store::CreateTaskInput>,
+    existing: BTreeSet<TaskId>,
 }
 
 fn read_plan_source(
@@ -1714,32 +1725,41 @@ fn read_plan_source(
     if expected
         .is_some_and(|(revision, digest)| revision != prd.revision || digest != prd.content_sha256)
     {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "PRD changed since plan preview. Preview again.",
-        ));
+        return Err(action_error(Refusal::new(RefusalKind::StaleRevision)));
     }
+    plan::require_approved(&prd).map_err(action_error)?;
     let markdown = read_managed_prd_markdown(&repo.state_dir, id.as_str())?.ok_or_else(|| {
         ApiError::conflict(
             "content_unavailable",
             "Managed PRD markdown is unavailable for planning.",
         )
     })?;
-    let parsed =
-        parse_prd(&markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-    let prepared = prepare_validated_plan_tasks(id, &parsed, &prd.content_sha256)?;
-    prd.validate_approval().map_err(|_| {
-        ApiError::conflict(
-            "prd_not_approved",
-            "Approve the current PRD revision before planning.",
-        )
-    })?;
+    let parsed = plan::parse_inspected_source(&prd, &markdown).map_err(action_error)?;
+    let mut existing = BTreeSet::new();
+    // Assisted confirmation also deduplicates proposals against this campaign.
+    if expected.is_some() || anvil_actions::workspace::prd_slug(id) == TaskId::SMALL_LIST {
+        let db_error = |error: rusqlite::Error| {
+            ApiError::bad_gateway("db_query_failed", error.to_string(), &forbidden)
+        };
+        let mut statement = conn
+            .prepare_cached("SELECT task_id FROM tasks WHERE prd_id = ?1")
+            .map_err(db_error)?;
+        for row in statement
+            .query_map([id.as_str()], |row| row.get::<_, String>(0))
+            .map_err(db_error)?
+        {
+            existing.insert(TaskId::new(row.map_err(db_error)?).map_err(|_| {
+                ApiError::bad_request("invalid_identifier", "Invalid stored task ID.")
+            })?);
+        }
+    }
+    let prepared = plan::prepare_tasks(id, parsed, false, &existing).map_err(action_error)?;
     Ok(PlanSource {
         revision: prd.revision,
         digest: prd.content_sha256,
         markdown,
-        parsed,
         prepared,
+        existing,
     })
 }
 
@@ -1801,21 +1821,14 @@ async fn preview_plan_prd(
         })
         .await?;
 
-    if let Some(exp_rev) = req.expected_prd_revision
-        && exp_rev != rev
+    if req
+        .expected_prd_revision
+        .is_some_and(|revision| revision != rev)
+        || req
+            .expected_source_digest
+            .is_some_and(|digest| digest != sha)
     {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "PRD revision changed since read.",
-        ));
-    }
-    if let Some(ref exp_sha) = req.expected_source_digest
-        && exp_sha != &sha
-    {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "PRD content digest changed since read.",
-        ));
+        return Err(action_error(Refusal::new(RefusalKind::StaleRevision)));
     }
 
     let (preview_id, _) = state.previews.insert(
@@ -1937,14 +1950,10 @@ async fn confirm_plan_prd(
         let (markdown, existing_ids, parsed_summary) = state
             .read_pool
             .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-                let f = [
-                    confirmation_repo.repo_root.as_path(),
-                    confirmation_repo.state_dir.as_path(),
-                ];
                 let PlanSource {
                     markdown: md,
-                    parsed,
                     prepared,
+                    mut existing,
                     ..
                 } = read_plan_source(
                     conn,
@@ -1952,22 +1961,10 @@ async fn confirm_plan_prd(
                     &canon_prd_c,
                     Some((expected_revision, &expected_sha_c)),
                 )?;
-                let mut existing: HashSet<String> = HashSet::new();
-                let mut stmt = conn
-                    .prepare_cached("SELECT task_id FROM tasks")
-                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &f))?;
-                let rows = stmt
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &f))?;
-                for r in rows {
-                    existing.insert(r.map_err(|e| {
-                        ApiError::bad_gateway("db_query_failed", e.to_string(), &f)
-                    })?);
-                }
-                let mut summary = Vec::with_capacity(parsed.tasks.len());
-                for (pt, prep) in parsed.tasks.iter().zip(prepared) {
-                    existing.insert(prep.task_id.to_string());
-                    summary.push((prep.task_id.to_string(), pt.title.clone()));
+                let mut summary = Vec::with_capacity(prepared.len());
+                for task in prepared {
+                    summary.push((task.task_id.to_string(), task.title));
+                    existing.insert(task.task_id);
                 }
                 Ok((md, existing, summary))
             })
@@ -2508,17 +2505,19 @@ async fn preview_execution(
             let Some(stored) = resolve_stored_task_id_in_conn(conn, &prd_c, &task_c)? else {
                 return Err(ApiError::not_found("task_not_found", "Task does not exist."));
             };
-            let (stored_prd, title, status, updated_at, active_claim): (
+            let revision_sql = task_revision_sql(conn);
+            let (stored_prd, title, status, updated_at, active_claim, revision): (
                 String,
                 String,
                 String,
                 String,
                 Option<String>,
+                u64,
             ) = conn
                 .query_row(
-                    "SELECT prd_id, title, status, updated_at, active_claim_id FROM tasks WHERE task_id = ?1",
+                    &format!("SELECT prd_id, title, status, updated_at, active_claim_id, {revision_sql} FROM tasks WHERE task_id = ?1"),
                     params![stored],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, read_task_revision(r, 5)?)),
                 )
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let ev_seq: Option<u64> = conn
@@ -2537,6 +2536,7 @@ async fn preview_execution(
                 &status,
                 &updated_at,
                 active_claim.as_deref(),
+                revision,
                 ev_seq,
             );
             Ok((stored, ver))

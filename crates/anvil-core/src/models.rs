@@ -961,6 +961,8 @@ pub struct PrdStatusChangedData {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskOrigin {
+    /// Added directly to the built-in list with an effective check.
+    Unplanned,
     /// Independently created with a stored verification contract.
     Manual,
     /// Created from the approved Markdown.

@@ -7,6 +7,7 @@ license.workspace = true
 description = "Loopback Axum API v2 HTTP/SSE server, single-writer actor, and bulk SQL snapshot reader for Anvil State-RS"
 
 [dependencies]
+anvil-actions.workspace = true
 anvil-core.workspace = true
 anvil-git.workspace = true
 anvil-protocol.workspace = true

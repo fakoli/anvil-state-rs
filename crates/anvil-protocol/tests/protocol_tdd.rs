@@ -537,6 +537,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "updated_at": "2026-12-07T15:00:00Z",
         "revision": 3,
         "has_evidence": true,
+        "unplanned": false,
         "actions": [{ "kind": "approve" }]
     });
     let inbox_decision = json!({
@@ -1148,7 +1149,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "observed_at": "2026-12-07T15:00:00Z",
             "machine": machine,
             "repository": repo_summary.clone(),
-            "snapshot": { "tasks": [] },
+            "snapshot": { "payload": { "tasks": [{ "unplanned": true }] } },
             "task_revisions": { "T017.1": 3 },
             "task_editability": { "T017.1": task_editability },
             "claim_telemetry": { "T017.1": claim_telemetry },
@@ -1326,7 +1327,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "revision": 3,
             "editable": true,
             "editability_reason": null,
-            "task": { "id": "T017.1", "status": "in_progress" },
+            "task": { "id": "T017.1", "status": "in_progress", "unplanned": false },
             "actions": [{ "kind": "approve" }],
             "execution": { "supported": true },
             "evidence": { "commands_run": ["cargo test -p anvil-protocol"] },
@@ -2156,4 +2157,22 @@ fn prd_document_accepts_legacy_responses_and_roundtrips_rich_sections_and_readin
     }
     document["rich_context"]["sections"][0]["kind"] = json!("invalid");
     assert!(serde_json::from_value::<PrdDocumentResponseV2>(document).is_err());
+}
+
+#[test]
+fn preview_without_resolutions_omits_the_optional_array() {
+    let preview = PreviewResponseV2 {
+        preview_id: PREVIEW_ID.to_string(),
+        title: "Move task".into(),
+        details: Vec::new(),
+        requires_confirmation: true,
+        requires_reason: false,
+        resolutions: None,
+    };
+    let wire = serde_json::to_value(&preview).unwrap();
+    assert!(wire.get("resolutions").is_none());
+    assert_eq!(
+        serde_json::from_value::<PreviewResponseV2>(wire).unwrap(),
+        preview
+    );
 }

@@ -5,6 +5,8 @@ import { DependencyGraph } from "../components/DependencyGraph";
 
 function makeTask(id: string, deps: string[], status = "ready"): TaskEntry {
   return {
+    id,
+    unplanned: false,
     key: `default:${id}`,
     prd_id: "default",
     task_id: id,

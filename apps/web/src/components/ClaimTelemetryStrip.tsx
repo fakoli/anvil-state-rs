@@ -78,7 +78,7 @@ export function ClaimTelemetryStrip({
           )}
         </div>
 
-        {workflowEnabled && (onRenew || onRelease) && (
+        {workflowEnabled && telemetry.session_id == null && (onRenew || onRelease) && (
           <div className="cockpit-action-row">
             {onRenew && (
               <button

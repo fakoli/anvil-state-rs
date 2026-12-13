@@ -1,5 +1,7 @@
 import { validateBearerToken, validateHostUrl } from "../state/hosts";
+import { REQUIRED_RESPONSE_FIELDS } from "./schema.generated";
 import type {
+  JsonResponses,
   ActionConfirmation,
   ApiV2ErrorEnvelope,
   CatalogResponseV2,
@@ -135,6 +137,42 @@ function isAsciiToken(value: unknown): value is string {
     }
   }
   return true;
+}
+
+function matchesRequiredFields(value: unknown, shape: unknown): boolean {
+  if (Array.isArray(shape)) {
+    return Array.isArray(value) && value.every((item) => matchesRequiredFields(item, shape[0]));
+  }
+  if (shape === "integer") return Number.isInteger(value);
+  if (typeof shape === "string") return typeof value === shape;
+  if (!shape || typeof shape !== "object") return false;
+  if ("$nullable" in shape) return value === null || matchesRequiredFields(value, shape.$nullable);
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  if ("$values" in shape) {
+    return Object.values(value).every((item) => matchesRequiredFields(item, shape.$values));
+  }
+  return Object.entries(shape).every(([name, field]) => {
+    const optional = name.endsWith("?");
+    const key = optional ? name.slice(0, -1) : name;
+    if (!Object.hasOwn(value, key)) return optional;
+    return matchesRequiredFields((value as Record<string, unknown>)[key], field);
+  });
+}
+
+function validateResponse(schema: keyof JsonResponses, value: unknown, isConfirmation: boolean): void {
+  // A partial claim or release cannot fall through to the plain action outcome.
+  const record = value && typeof value === "object" ? value : null;
+  const lock = record && ("action" in record || "claim_id" in record);
+  const name = schema === "ConfirmTaskActionOutcomeV2"
+    ? (lock ? "TaskLockOutcomeV2" : "ActionOutcomeV2")
+    : schema;
+  const invalidAction = name === "TaskLockOutcomeV2" && record && "action" in record &&
+    record.action !== "claim" && record.action !== "release";
+  // Confirmation outcomes default to true when omitted. Merge checks can legitimately report false.
+  const invalidOk = isConfirmation && record && "ok" in record && record.ok !== true;
+  if (invalidOk || invalidAction || !matchesRequiredFields(value, REQUIRED_RESPONSE_FIELDS[name])) {
+    throw new ApiV2ClientError(502, "invalid_response", `Invalid or missing fields in ${name}.`);
+  }
 }
 
 export interface AnvilApiClientOptions {
@@ -323,17 +361,17 @@ export class AnvilApiClient {
   }
 
   async getHosts(options?: RequestOptions): Promise<HostDirectoryResponseV2> {
-    return this.requestJson<HostDirectoryResponseV2>("GET", "/api/v2/hosts", undefined, options);
+    return this.requestJson("HostDirectoryResponseV2", "GET", "/api/v2/hosts", undefined, options);
   }
 
   async getCatalog(options?: RequestOptions): Promise<CatalogResponseV2> {
-    const catalog = await this.requestJson<CatalogResponseV2>("GET", "/api/v2/catalog", undefined, options);
+    const catalog = await this.requestJson("CatalogResponseV2", "GET", "/api/v2/catalog", undefined, options);
     this.csrfToken = catalog.csrf_token ?? null;
     return catalog;
   }
 
   async getInbox(options?: RequestOptions): Promise<InboxResponseV2> {
-    return this.requestJson<InboxResponseV2>("GET", "/api/v2/inbox", undefined, options);
+    return this.requestJson("InboxResponseV2", "GET", "/api/v2/inbox", undefined, options);
   }
 
   async getRepositorySnapshot(
@@ -341,7 +379,8 @@ export class AnvilApiClient {
     options?: RequestOptions,
   ): Promise<RepositorySnapshotResponseV2> {
     const repo = assertValidRepoId(repositoryId);
-    return this.requestJson<RepositorySnapshotResponseV2>(
+    return this.requestJson(
+      "RepositorySnapshotResponseV2",
       "GET",
       `/api/v2/repositories/${repo}/snapshot`,
       undefined,
@@ -358,7 +397,8 @@ export class AnvilApiClient {
     const repo = assertValidRepoId(repositoryId);
     const prd = encodeURIComponent(assertValidPrdOrTaskId(prdId, "prd_id"));
     const task = encodeURIComponent(assertValidPrdOrTaskId(taskId, "task_id"));
-    return this.requestJson<TaskInspectionResponseV2>(
+    return this.requestJson(
+      "TaskInspectionResponseV2",
       "GET",
       `/api/v2/repositories/${repo}/tasks/${prd}/${task}/inspection`,
       undefined,
@@ -373,7 +413,8 @@ export class AnvilApiClient {
   ): Promise<PrdDocumentResponseV2> {
     const repo = assertValidRepoId(repositoryId);
     const prd = encodeURIComponent(assertValidPrdOrTaskId(prdId, "prd_id"));
-    return this.requestJson<PrdDocumentResponseV2>(
+    return this.requestJson(
+      "PrdDocumentResponseV2",
       "GET",
       `/api/v2/repositories/${repo}/prds/${prd}`,
       undefined,
@@ -395,7 +436,7 @@ export class AnvilApiClient {
     const path = qs
       ? `/api/v2/repositories/${repo}/conflicts?${qs}`
       : `/api/v2/repositories/${repo}/conflicts`;
-    return this.requestJson<ConflictsResponseV2>("GET", path, undefined, options);
+    return this.requestJson("ConflictsResponseV2", "GET", path, undefined, options);
   }
 
   async getMergeCheck(
@@ -407,7 +448,8 @@ export class AnvilApiClient {
     const repo = assertValidRepoId(repositoryId);
     const prd = encodeURIComponent(assertValidPrdOrTaskId(prdId, "prd_id"));
     const task = encodeURIComponent(assertValidPrdOrTaskId(taskId, "task_id"));
-    return this.requestJson<MergeCheckResponseV2>(
+    return this.requestJson(
+      "MergeCheckResponseV2",
       "GET",
       `/api/v2/repositories/${repo}/tasks/${prd}/${task}/merge-check`,
       undefined,
@@ -425,7 +467,8 @@ export class AnvilApiClient {
     const repo = assertValidRepoId(repositoryId);
     const prd = encodeURIComponent(assertValidPrdOrTaskId(prdId, "prd_id"));
     const task = encodeURIComponent(assertValidPrdOrTaskId(taskId, "task_id"));
-    return this.requestJson<PreviewResponseV2>(
+    return this.requestJson(
+      "PreviewResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/tasks/${prd}/${task}/claim/renew/preview`,
       body,
@@ -443,7 +486,8 @@ export class AnvilApiClient {
     const repo = assertValidRepoId(repositoryId);
     const prd = encodeURIComponent(assertValidPrdOrTaskId(prdId, "prd_id"));
     const task = encodeURIComponent(assertValidPrdOrTaskId(taskId, "task_id"));
-    return this.requestJson<ClaimRenewOutcomeV2>(
+    return this.requestJson(
+      "ClaimRenewOutcomeV2",
       "POST",
       `/api/v2/repositories/${repo}/tasks/${prd}/${task}/claim/renew/confirm`,
       body,
@@ -461,7 +505,8 @@ export class AnvilApiClient {
     const repo = assertValidRepoId(repositoryId);
     const prd = encodeURIComponent(assertValidPrdOrTaskId(prdId, "prd_id"));
     const task = encodeURIComponent(assertValidPrdOrTaskId(taskId, "task_id"));
-    return this.requestJson<TaskInspectionResponseV2>(
+    return this.requestJson(
+      "TaskInspectionResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/tasks/${prd}/${task}/revise`,
       body,
@@ -477,7 +522,8 @@ export class AnvilApiClient {
   ): Promise<PrdDocumentResponseV2> {
     const repo = assertValidRepoId(repositoryId);
     const prd = encodeURIComponent(assertValidPrdOrTaskId(prdId, "prd_id"));
-    return this.requestJson<PrdDocumentResponseV2>(
+    return this.requestJson(
+      "PrdDocumentResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/prds/${prd}/revise`,
       body,
@@ -495,7 +541,8 @@ export class AnvilApiClient {
     const repo = assertValidRepoId(repositoryId);
     const prd = encodeURIComponent(assertValidPrdOrTaskId(prdId, "prd_id"));
     const task = encodeURIComponent(assertValidPrdOrTaskId(taskId, "task_id"));
-    return this.requestJson<PreviewResponseV2>(
+    return this.requestJson(
+      "PreviewResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/tasks/${prd}/${task}/preview`,
       body,
@@ -508,17 +555,26 @@ export class AnvilApiClient {
     prdId: string,
     taskId: string,
     body: ActionConfirmation,
-    options?: RequestOptions,
+    options?: RequestOptions & { expectedAction?: TaskActionPreviewRequestV2["action"] },
   ): Promise<ConfirmTaskActionOutcomeV2> {
     const repo = assertValidRepoId(repositoryId);
     const prd = encodeURIComponent(assertValidPrdOrTaskId(prdId, "prd_id"));
     const task = encodeURIComponent(assertValidPrdOrTaskId(taskId, "task_id"));
-    return this.requestJson<ConfirmTaskActionOutcomeV2>(
+    const outcome = await this.requestJson(
+      "ConfirmTaskActionOutcomeV2",
       "POST",
       `/api/v2/repositories/${repo}/tasks/${prd}/${task}/confirm`,
       body,
       options,
     );
+    const expected = options?.expectedAction;
+    if (expected) {
+      const expectedLock = expected === "claim" || expected === "release" ? expected : undefined;
+      if (("action" in outcome ? outcome.action : undefined) !== expectedLock) {
+        throw new ApiV2ClientError(502, "invalid_response", "Unexpected task confirmation outcome.");
+      }
+    }
+    return outcome;
   }
 
   async previewPrdAction(
@@ -529,7 +585,8 @@ export class AnvilApiClient {
   ): Promise<PreviewResponseV2> {
     const repo = assertValidRepoId(repositoryId);
     const prd = encodeURIComponent(assertValidPrdOrTaskId(prdId, "prd_id"));
-    return this.requestJson<PreviewResponseV2>(
+    return this.requestJson(
+      "PreviewResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/prds/${prd}/actions/preview`,
       body,
@@ -545,7 +602,8 @@ export class AnvilApiClient {
   ): Promise<PrdDocumentResponseV2> {
     const repo = assertValidRepoId(repositoryId);
     const prd = encodeURIComponent(assertValidPrdOrTaskId(prdId, "prd_id"));
-    return this.requestJson<PrdDocumentResponseV2>(
+    return this.requestJson(
+      "PrdDocumentResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/prds/${prd}/actions/confirm`,
       body,
@@ -567,7 +625,8 @@ export class AnvilApiClient {
         "Reserved prd_id identifier; use a campaign slug.",
       );
     }
-    return this.requestJson<PreviewResponseV2>(
+    return this.requestJson(
+      "PreviewResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/prds/create/preview`,
       { ...body, prd_id: prdId },
@@ -581,7 +640,8 @@ export class AnvilApiClient {
     options?: RequestOptions,
   ): Promise<PrdDocumentResponseV2> {
     const repo = assertValidRepoId(repositoryId);
-    return this.requestJson<PrdDocumentResponseV2>(
+    return this.requestJson(
+      "PrdDocumentResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/prds/create/confirm`,
       body,
@@ -601,7 +661,8 @@ export class AnvilApiClient {
     if (body.task_id !== undefined && body.task_id !== null) {
       assertValidPrdOrTaskId(body.task_id, "task_id");
     }
-    return this.requestJson<PreviewResponseV2>(
+    return this.requestJson(
+      "PreviewResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/score/preview`,
       body,
@@ -615,7 +676,8 @@ export class AnvilApiClient {
     options?: RequestOptions,
   ): Promise<ScoreJobStatusV2> {
     const repo = assertValidRepoId(repositoryId);
-    return this.requestJson<ScoreJobStatusV2>(
+    return this.requestJson(
+      "ScoreJobStatusV2",
       "POST",
       `/api/v2/repositories/${repo}/score/confirm`,
       body,
@@ -628,7 +690,8 @@ export class AnvilApiClient {
     options?: RequestOptions,
   ): Promise<ScoreJobListResponseV2> {
     const repo = assertValidRepoId(repositoryId);
-    return this.requestJson<ScoreJobListResponseV2>(
+    return this.requestJson(
+      "ScoreJobListResponseV2",
       "GET",
       `/api/v2/repositories/${repo}/score/jobs`,
       undefined,
@@ -643,7 +706,8 @@ export class AnvilApiClient {
   ): Promise<ScoreJobStatusV2> {
     const repo = assertValidRepoId(repositoryId);
     const job = assertValidJobId(jobId);
-    return this.requestJson<ScoreJobStatusV2>(
+    return this.requestJson(
+      "ScoreJobStatusV2",
       "GET",
       `/api/v2/repositories/${repo}/score/jobs/${job}`,
       undefined,
@@ -660,7 +724,8 @@ export class AnvilApiClient {
     if (body.prd_id !== undefined && body.prd_id !== null) {
       assertValidPrdOrTaskId(body.prd_id, "prd_id");
     }
-    return this.requestJson<PreviewResponseV2>(
+    return this.requestJson(
+      "PreviewResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/plan/preview`,
       body,
@@ -674,7 +739,8 @@ export class AnvilApiClient {
     options?: RequestOptions,
   ): Promise<PlanOutcomeV2> {
     const repo = assertValidRepoId(repositoryId);
-    return this.requestJson<PlanOutcomeV2>(
+    return this.requestJson(
+      "PlanOutcomeV2",
       "POST",
       `/api/v2/repositories/${repo}/plan/confirm`,
       body,
@@ -696,7 +762,8 @@ export class AnvilApiClient {
         assertValidPrdOrTaskId(tid, "task_id");
       }
     }
-    return this.requestJson<PreviewResponseV2>(
+    return this.requestJson(
+      "PreviewResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/review-tasks/preview`,
       body,
@@ -710,7 +777,8 @@ export class AnvilApiClient {
     options?: RequestOptions,
   ): Promise<ReviewTasksOutcomeV2> {
     const repo = assertValidRepoId(repositoryId);
-    return this.requestJson<ReviewTasksOutcomeV2>(
+    return this.requestJson(
+      "ReviewTasksOutcomeV2",
       "POST",
       `/api/v2/repositories/${repo}/review-tasks/confirm`,
       body,
@@ -724,7 +792,8 @@ export class AnvilApiClient {
     options?: RequestOptions,
   ): Promise<ExecutionPreviewResponseV2> {
     const repo = assertValidRepoId(repositoryId);
-    return this.requestJson<ExecutionPreviewResponseV2>(
+    return this.requestJson(
+      "ExecutionPreviewResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/execution/preview`,
       body,
@@ -738,7 +807,8 @@ export class AnvilApiClient {
     options?: RequestOptions,
   ): Promise<ExecutionStatusResponseV2> {
     const repo = assertValidRepoId(repositoryId);
-    return this.requestJson<ExecutionStatusResponseV2>(
+    return this.requestJson(
+      "ExecutionStatusResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/execution/confirm`,
       body,
@@ -752,7 +822,8 @@ export class AnvilApiClient {
     options?: RequestOptions,
   ): Promise<ExecutionPreviewResponseV2> {
     const repo = assertValidRepoId(repositoryId);
-    return this.requestJson<ExecutionPreviewResponseV2>(
+    return this.requestJson(
+      "ExecutionPreviewResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/execution/metadata/preview`,
       body,
@@ -766,7 +837,8 @@ export class AnvilApiClient {
     options?: RequestOptions,
   ): Promise<ExecutionStatusResponseV2> {
     const repo = assertValidRepoId(repositoryId);
-    return this.requestJson<ExecutionStatusResponseV2>(
+    return this.requestJson(
+      "ExecutionStatusResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/execution/metadata/confirm`,
       body,
@@ -775,7 +847,7 @@ export class AnvilApiClient {
   }
 
   async getHostDiagnostics(options?: RequestOptions): Promise<HostDiagnosticsResponseV2> {
-    return this.requestJson<HostDiagnosticsResponseV2>("GET", "/api/v2/host", undefined, options);
+    return this.requestJson("HostDiagnosticsResponseV2", "GET", "/api/v2/host", undefined, options);
   }
 
   async browseFilesystem(
@@ -787,14 +859,15 @@ export class AnvilApiClient {
       trimmed && trimmed.length > 0
         ? `/api/v2/filesystem/browse?path=${encodeURIComponent(trimmed)}`
         : "/api/v2/filesystem/browse";
-    return this.requestJson<FilesystemBrowseResponseV2>("GET", endpoint, undefined, options);
+    return this.requestJson("FilesystemBrowseResponseV2", "GET", endpoint, undefined, options);
   }
 
   async openRepository(
     body: RepositoryOpenRequestV2,
     options?: RequestOptions,
   ): Promise<RepositoryOpenResponseV2> {
-    return this.requestJson<RepositoryOpenResponseV2>(
+    return this.requestJson(
+      "RepositoryOpenResponseV2",
       "POST",
       "/api/v2/repositories/open",
       body,
@@ -807,7 +880,8 @@ export class AnvilApiClient {
     options?: RequestOptions,
   ): Promise<RepositoryCloseResponseV2> {
     const repo = assertValidRepoId(repositoryId);
-    return this.requestJson<RepositoryCloseResponseV2>(
+    return this.requestJson(
+      "RepositoryCloseResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/close`,
       {},
@@ -816,18 +890,19 @@ export class AnvilApiClient {
   }
 
   async getSettings(options?: RequestOptions): Promise<GlobalSettingsResponseV2> {
-    return this.requestJson<GlobalSettingsResponseV2>("GET", "/api/v2/settings", undefined, options);
+    return this.requestJson("GlobalSettingsResponseV2", "GET", "/api/v2/settings", undefined, options);
   }
 
   async getHarnesses(options?: RequestOptions): Promise<HarnessesResponseV2> {
-    return this.requestJson<HarnessesResponseV2>("GET", "/api/v2/harnesses", undefined, options);
+    return this.requestJson("HarnessesResponseV2", "GET", "/api/v2/harnesses", undefined, options);
   }
 
   async previewSettingsUpdate(
     body: SettingsUpdatePreviewRequestV2,
     options?: RequestOptions,
   ): Promise<SettingsPreviewResponseV2> {
-    return this.requestJson<SettingsPreviewResponseV2>(
+    return this.requestJson(
+      "SettingsPreviewResponseV2",
       "POST",
       "/api/v2/settings/preview",
       body,
@@ -839,7 +914,8 @@ export class AnvilApiClient {
     body: SettingsConfirmRequestV2,
     options?: RequestOptions,
   ): Promise<SettingsUpdateOutcomeV2> {
-    return this.requestJson<SettingsUpdateOutcomeV2>(
+    return this.requestJson(
+      "SettingsUpdateOutcomeV2",
       "POST",
       "/api/v2/settings/confirm",
       body,
@@ -847,12 +923,13 @@ export class AnvilApiClient {
     );
   }
 
-  private async requestJson<TResponse>(
+  private async requestJson<K extends keyof JsonResponses>(
+    schema: K,
     method: "GET" | "POST",
     path: string,
     body?: unknown,
     options?: RequestOptions,
-  ): Promise<TResponse> {
+  ): Promise<JsonResponses[K]> {
     const headers: Record<string, string> = {
       Accept: "application/json",
     };
@@ -952,12 +1029,15 @@ export class AnvilApiClient {
     if (!rawText) {
       throw new ApiV2ClientError(502, "invalid_response", "Empty JSON response from workbench server.");
     }
+    let parsed: unknown;
     try {
-      return JSON.parse(rawText) as TResponse;
+      parsed = JSON.parse(rawText);
     } catch {
       throw new ApiV2ClientError(502, "invalid_response", "Malformed JSON returned by workbench server.", {
         rawBody: rawText,
       });
     }
+    validateResponse(schema, parsed, method === "POST" && path.endsWith("/confirm"));
+    return parsed as JsonResponses[K];
   }
 }

@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anvil_core::{
-    ClosureResolution, MAX_PRD_BYTES, ParsedPrd, PrdDecisionError, PrdId, ReadinessProfile,
+    ClosureResolution, MAX_PRD_BYTES, ParsedPrd, PrdDecisionError, PrdId, ReadinessProfile, TaskId,
     TaskPriority, TaskStatus, Timestamp, VerificationContract,
     assess_behavioral_readiness_with_profile, extract_prd_decisions_from_parsed, parse_prd,
     redact_text, sha256_hex,
@@ -152,7 +152,12 @@ pub fn task_id_matches(stored_task_id: &str, stored_prd_id: &str, requested_task
     if stored_task_id == requested_task_id {
         return true;
     }
-    if requested_task_id.contains(':') {
+    if let Some((prefix, _)) = requested_task_id.split_once(':') {
+        // A small:Tnnn reference identifies an exact stored ID. An ordinary
+        // PRD-small:Tnnn must never match it via a shortened alias.
+        if prefix == TaskId::SMALL_LIST {
+            return false;
+        }
         let slug = stored_prd_id.strip_prefix("PRD-").unwrap_or(stored_prd_id);
         let bare = local_task_id(stored_task_id, stored_prd_id);
         return requested_task_id == format!("{slug}:{bare}")
@@ -167,6 +172,19 @@ pub fn compute_snapshot_digest_in_conn(
     conn: &Connection,
     forbidden: &[&Path],
 ) -> Result<String, ApiError> {
+    Ok(snapshot_stamp(conn, forbidden, task_revision_sql(conn))?.digest)
+}
+
+pub(crate) struct SnapshotStamp {
+    pub digest: String,
+    pub head: (u64, Option<anvil_core::EventId>),
+}
+
+pub(crate) fn snapshot_stamp(
+    conn: &Connection,
+    forbidden: &[&Path],
+    revision: &'static str,
+) -> Result<SnapshotStamp, ApiError> {
     let frontier: Option<(i64, String)> = conn
         .query_row(
             "SELECT seq, event_id FROM events_index ORDER BY seq DESC LIMIT 1",
@@ -206,10 +224,10 @@ pub fn compute_snapshot_digest_in_conn(
     }
 
     let mut stmt = conn
-        .prepare_cached(
-            "SELECT task_id, prd_id, title, status, updated_at, active_claim_id
-             FROM tasks ORDER BY prd_id, task_id",
-        )
+        .prepare_cached(&format!(
+            "SELECT task_id, prd_id, title, status, updated_at, active_claim_id, {revision}
+             FROM tasks ORDER BY prd_id, task_id"
+        ))
         .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
     let rows = stmt
         .query_map([], |row| {
@@ -220,11 +238,12 @@ pub fn compute_snapshot_digest_in_conn(
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                read_task_revision(row, 6)?,
             ))
         })
         .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
     for r in rows {
-        let (tid, pid, title, status, updated_at, active_claim) =
+        let (tid, pid, title, status, updated_at, active_claim, revision) =
             r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
         let ev_seq = latest_evidence_seq.get(&tid).copied();
         let ver = compute_task_version(
@@ -234,11 +253,19 @@ pub fn compute_snapshot_digest_in_conn(
             &status,
             &updated_at,
             active_claim.as_deref(),
+            revision,
             ev_seq,
         );
         snap_hasher.update(ver.as_bytes());
     }
-    Ok(hex::encode(snap_hasher.finalize()))
+    let event_id = last_event_id
+        .map(anvil_core::EventId::new)
+        .transpose()
+        .map_err(|error| ApiError::bad_gateway("db_query_failed", error.to_string(), forbidden))?;
+    Ok(SnapshotStamp {
+        digest: hex::encode(snap_hasher.finalize()),
+        head: (last_event_seq, event_id),
+    })
 }
 
 /// Normalize an API v2 `prd_id` slug (`"default"`, `"auth-v2"`, or `"PRD-auth-v2"`) into
@@ -289,9 +316,27 @@ fn resolve_dep_ref<'a>(
         return (s, l);
     }
     if let Some((raw_prd, raw_local)) = dep.split_once(':') {
+        // Missing small:T001 and PRD-small:T001 can each have an unrelated
+        // namesake. Only an exact stored ID may resolve to either task.
+        if prd_slug(raw_prd) == TaskId::SMALL_LIST {
+            return (owner_slug, dep);
+        }
         return (prd_slug(raw_prd), raw_local);
     }
     (owner_slug, dep)
+}
+
+#[test]
+fn missing_qualified_small_dependency_does_not_alias_a_legacy_slug() {
+    let legacy = HashMap::from([("small:T001", ("small", "T001"))]);
+    assert_eq!(
+        resolve_dep_ref("PRD-small:T001", "other", &legacy),
+        ("other", "PRD-small:T001")
+    );
+    assert_eq!(
+        resolve_dep_ref("small:T001", "other", &legacy),
+        ("small", "T001")
+    );
 }
 
 fn normalize_closure_resolution(raw: &str) -> Option<&'static str> {
@@ -1180,18 +1225,34 @@ fn build_bounded_git_diff_internal(
     }
 }
 
-/// Resolve the stored `tasks.task_id` for `(prd_id, task_id)` by checking both bare and
-/// PRD-qualified representations against SQLite.
+/// Only the store-owned metadata distinguishes the small list from a user PRD.
+pub(crate) fn unplanned_owner(conn: &Connection) -> Result<Option<String>, ApiError> {
+    anvil_store::small_list_owner(conn)
+        .map(|owner| owner.map(|id| id.to_string()))
+        .map_err(|error| crate::error::map_store_error(&error, &[]))
+}
+
+/// Resolve a bare or qualified identifier within the requested campaign.
 pub fn resolve_stored_task_id_in_conn(
     conn: &Connection,
     prd_id: &str,
     task_id: &str,
 ) -> Result<Option<String>, ApiError> {
+    resolve_stored_task_id_with_owner(conn, prd_id, task_id, unplanned_owner(conn)?.as_deref())
+}
+
+pub(crate) fn resolve_stored_task_id_with_owner(
+    conn: &Connection,
+    prd_id: &str,
+    task_id: &str,
+    small_owner: Option<&str>,
+) -> Result<Option<String>, ApiError> {
     let canonical_prd = normalize_prd_id(prd_id)?;
-    let slug = canonical_prd
-        .as_str()
-        .strip_prefix("PRD-")
-        .unwrap_or(canonical_prd.as_str());
+    let slug = if small_owner == Some(canonical_prd.as_str()) {
+        TaskId::SMALL_LIST
+    } else {
+        prd_slug(canonical_prd.as_str())
+    };
     let qualified_canonical = format!("{}:{task_id}", canonical_prd.as_str());
     let qualified_slug = format!("{slug}:{task_id}");
     let found: Option<String> = conn
@@ -1239,8 +1300,24 @@ pub fn repository_summary(repo: &EnrolledRepository, allow_writes: bool) -> Repo
     repository_summary_with_source(repo, allow_writes, RepositorySourceV2::Config)
 }
 
+/// Pre-v0.3 Rust v2 projections use revision 1 until the first writer upgrades them.
+/// Resolve this inside each read transaction so a pooled connection sees the upgrade.
+pub(crate) fn task_revision_sql(conn: &Connection) -> &'static str {
+    if table_has_column(conn, "tasks", "revision") {
+        "revision"
+    } else {
+        "1"
+    }
+}
+
+pub(crate) fn read_task_revision(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let revision: i64 = row.get(index)?;
+    u64::try_from(revision).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, revision))
+}
+
 /// Compute a deterministic 64-hex SHA-256 CAS version digest for a task row.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn compute_task_version(
     task_id: &str,
     prd_id: &str,
@@ -1248,6 +1325,7 @@ pub fn compute_task_version(
     status: &str,
     updated_at: &str,
     active_claim_id: Option<&str>,
+    revision: u64,
     latest_evidence_seq: Option<u64>,
 ) -> String {
     let mut hasher = Sha256::new();
@@ -1263,6 +1341,8 @@ pub fn compute_task_version(
         hasher.update((field.len() as u64).to_be_bytes());
         hasher.update(field.as_bytes());
     }
+    // File and contract edits can share the preceding timestamp.
+    hasher.update(revision.to_be_bytes());
     hasher.update(latest_evidence_seq.unwrap_or(0).to_be_bytes());
     hex::encode(hasher.finalize())
 }
@@ -1335,6 +1415,17 @@ pub fn evaluate_task_editability(
     }
 }
 
+// The browser has no client session authority, even for the same actor.
+fn web_claim_holder(claim: Option<&ActiveClaimBulkRow>) -> Option<&str> {
+    claim
+        .filter(|row| row.session_id.is_none())
+        .map(|row| row.holder.as_str())
+}
+
+fn can_manage_claim(holder: Option<&str>, actor: Option<&str>) -> bool {
+    holder.is_some_and(|holder| actor.is_none_or(|actor| actor == holder))
+}
+
 /// Compute allowed workflow action descriptors purely in-memory from task + PRD + claim state.
 #[must_use]
 pub fn compute_task_actions(
@@ -1374,7 +1465,7 @@ pub fn compute_task_actions(
             ids.push("close");
         }
         "claimed" => {
-            if has_active_claim && (actor.is_none() || claim_holder == actor) {
+            if has_active_claim && can_manage_claim(claim_holder, actor) {
                 ids.push("start");
                 ids.push("release");
             }
@@ -1382,7 +1473,7 @@ pub fn compute_task_actions(
             ids.push("close");
         }
         "in_progress" => {
-            if has_active_claim && (actor.is_none() || claim_holder == actor) {
+            if has_active_claim && can_manage_claim(claim_holder, actor) {
                 ids.push("release");
             }
             ids.push("block");
@@ -1390,7 +1481,7 @@ pub fn compute_task_actions(
         }
         "blocked" => {
             if has_active_claim {
-                if actor.is_none() || claim_holder == actor {
+                if can_manage_claim(claim_holder, actor) {
                     ids.push("resume");
                 }
             } else {
@@ -1425,7 +1516,7 @@ pub fn compute_task_actions(
                 "block" => ("Mark blocked", "blocked"),
                 "resume" if has_active_claim => ("Resume work", "active"),
                 "resume" => ("Resume to ready", "ready"),
-                "approve" => ("Approve and close", "closed"),
+                "approve" => ("Approve task", "closed"),
                 "reject" => ("Request changes", "backlog"),
                 "close" => ("Close without completion", "closed"),
                 _ => ("Action", "backlog"),
@@ -1593,7 +1684,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
     const ACT_RESUME_READY: &[u8] =
         br#"{"id":"resume","label":"Resume to ready","column":"ready","requires_reason":false}"#;
     const ACT_APPROVE: &[u8] =
-        br#"{"id":"approve","label":"Approve and close","column":"closed","requires_reason":false}"#;
+        br#"{"id":"approve","label":"Approve task","column":"closed","requires_reason":false}"#;
     const ACT_REJECT: &[u8] =
         br#"{"id":"reject","label":"Request changes","column":"backlog","requires_reason":true}"#;
     const ACT_CLOSE: &[u8] =
@@ -1723,6 +1814,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
             }
         }
 
+        let small_owner = unplanned_owner(conn)?;
         let mut prds = Vec::new();
         let mut prd_approved_map: HashMap<String, bool> = HashMap::new();
         {
@@ -1753,6 +1845,9 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                 let prd = r.map_err(|e| {
                     ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
                 })?;
+                if small_owner.as_ref() == Some(&prd.prd_id) {
+                    continue;
+                }
                 prd_approved_map.insert(prd.prd_id.clone(), prd.status == "approved");
                 prds.push(prd);
             }
@@ -1995,7 +2090,8 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
             key_buf.push(':');
             key_buf.push_str(local_id);
 
-            let prd_approved = prd_approved_map.get(&t.prd_id).copied().unwrap_or(false);
+            let unplanned = small_owner.as_ref() == Some(&t.prd_id);
+            let ready_allowed = unplanned || prd_approved_map.get(&t.prd_id).copied().unwrap_or(false);
             let active_claim = if has_active_claims {
                 active_claims_by_task.get(&t.task_id)
             } else {
@@ -2032,6 +2128,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                 &t.status,
                 &t.updated_at,
                 t.active_claim_id.as_deref(),
+                t.revision,
                 ev_seq,
             );
             snap_hasher.update(version.as_bytes());
@@ -2102,6 +2199,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
             push_json_str(&mut act_buf, &key_buf);
             act_buf.extend_from_slice(b":[");
             if writable {
+                let can_manage = can_manage_claim(web_claim_holder(active_claim), actor.as_deref());
                 let mut first_act = true;
                 let mut push_act = |slice: &'static [u8]| {
                     if !first_act {
@@ -2116,7 +2214,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                         push_act(ACT_CLOSE);
                     }
                     "drafted" | "reviewed" => {
-                        if prd_approved && !has_active_claim {
+                        if ready_allowed && !has_active_claim {
                             push_act(ACT_READY);
                         }
                         push_act(ACT_CLOSE);
@@ -2129,10 +2227,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                         push_act(ACT_CLOSE);
                     }
                     "claimed" => {
-                        if has_active_claim
-                            && (actor.is_none()
-                                || active_claim.map(|c| c.holder.as_str()) == actor.as_deref())
-                        {
+                        if can_manage {
                             push_act(ACT_START);
                             push_act(ACT_RELEASE);
                         }
@@ -2140,10 +2235,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                         push_act(ACT_CLOSE);
                     }
                     "in_progress" => {
-                        if has_active_claim
-                            && (actor.is_none()
-                                || active_claim.map(|c| c.holder.as_str()) == actor.as_deref())
-                        {
+                        if can_manage {
                             push_act(ACT_RELEASE);
                         }
                         push_act(ACT_BLOCK);
@@ -2151,13 +2243,11 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                     }
                     "blocked" => {
                         if has_active_claim {
-                            if actor.is_none()
-                                || active_claim.map(|c| c.holder.as_str()) == actor.as_deref()
-                            {
+                            if can_manage {
                                 push_act(ACT_RESUME_ACTIVE);
                             }
                         } else {
-                            if prd_approved {
+                            if ready_allowed {
                                 push_act(ACT_RESUME_READY);
                             }
                             push_act(ACT_BACKLOG);
@@ -2214,6 +2304,11 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
             // snapshot.payload.tasks entry
             tasks_buf.extend_from_slice(br#"{"id":"#);
             push_json_str(&mut tasks_buf, &t.task_id);
+            tasks_buf.extend_from_slice(if unplanned {
+                br#","unplanned":true"#
+            } else {
+                br#","unplanned":false"#
+            });
             tasks_buf.extend_from_slice(br#","local_id":"#);
             push_json_str(&mut tasks_buf, local_id);
             tasks_buf.extend_from_slice(br#","prd_id":"#);
@@ -2738,6 +2833,12 @@ pub async fn build_prd_document(
             repo_clone.repo_root.as_path(),
             repo_clone.state_dir.as_path(),
         ];
+        if unplanned_owner(conn)?.as_ref() == Some(&prd_owned) {
+            return Err(ApiError::not_found(
+                "prd_not_found",
+                "PRD does not exist in this repository.",
+            ));
+        }
         let row: Option<(String, String, String, String, i64)> = conn
             .query_row(
                 "SELECT prd_id, title, status, content_sha256, revision
@@ -2895,6 +2996,7 @@ pub async fn build_inbox(
                     repo_clone.repo_root.as_path(),
                     repo_clone.state_dir.as_path(),
                 ];
+                let small_owner = unplanned_owner(conn)?;
                 let mut prd_approved: HashMap<String, bool> = HashMap::new();
                 let mut prd_sources: Vec<(String, String)> = Vec::new();
                 {
@@ -2920,6 +3022,9 @@ pub async fn build_inbox(
                         let (pid, status, content_digest) = r.map_err(|e| {
                             ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
                         })?;
+                        if small_owner.as_ref() == Some(&pid) {
+                            continue;
+                        }
                         prd_approved.insert(pid.clone(), status == "approved");
                         prd_sources.push((pid, content_digest));
                     }
@@ -2988,6 +3093,7 @@ pub async fn build_inbox(
                             updated_at,
                             revision,
                             has_evidence: has_ev,
+                            unplanned: small_owner.as_ref() == Some(&prd_id),
                             actions,
                         });
                     }
@@ -3090,8 +3196,9 @@ pub async fn build_task_inspection(
     let (mut response, diff_hint) = pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
             let forbidden = [repo_clone.repo_root.as_path(), repo_clone.state_dir.as_path()];
+            let small_owner = unplanned_owner(conn)?;
             let Some(stored_task_id) =
-                resolve_stored_task_id_in_conn(conn, &prd_owned, &task_owned)?
+                resolve_stored_task_id_with_owner(conn, &prd_owned, &task_owned, small_owner.as_deref())?
             else {
                 return Err(ApiError::not_found(
                     "task_not_found",
@@ -3163,7 +3270,8 @@ pub async fn build_task_inspection(
             }
             .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
 
-            let prd_approved: bool = conn
+            let unplanned = small_owner.as_ref() == Some(&task_row.prd_id);
+            let ready_allowed = unplanned || conn
                 .query_row(
                     "SELECT status = 'approved' FROM prds WHERE prd_id = ?1",
                     params![task_row.prd_id],
@@ -3582,9 +3690,9 @@ pub async fn build_task_inspection(
             );
             let actions = compute_task_actions(
                 &task_row.status,
-                prd_approved,
+                ready_allowed,
                 has_active_claim,
-                active_claim.as_ref().map(|c| c.holder.as_str()),
+                web_claim_holder(active_claim.as_ref()),
                 actor.as_deref(),
                 writable,
             );
@@ -3659,8 +3767,13 @@ pub async fn build_task_inspection(
                 Value::Null
             };
 
+            let source = if unplanned {
+                Ok(None)
+            } else {
+                read_managed_prd_markdown(&repo_clone.state_dir, &task_row.prd_id)
+            };
             let (insp_feature_id, parsed_priority, parsed_description) =
-                match read_managed_prd_markdown(&repo_clone.state_dir, &task_row.prd_id) {
+                match source {
                     Ok(Some(md)) => {
                         parse_prd(&md)
                             .ok()
@@ -3707,6 +3820,7 @@ pub async fn build_task_inspection(
 
             let mut task_map = Map::new();
             task_map.insert("id".to_owned(), Value::String(task_row.task_id.clone()));
+            task_map.insert("unplanned".to_owned(), Value::Bool(unplanned));
             task_map.insert(
                 "local_id".to_owned(),
                 Value::String(task_local_id.to_owned()),

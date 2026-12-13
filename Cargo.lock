@@ -124,6 +124,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2",
+ "shlex",
  "tempfile",
  "thiserror",
  "zeroize",
@@ -171,6 +172,7 @@ dependencies = [
 name = "anvil-server"
 version = "0.1.0"
 dependencies = [
+ "anvil-actions",
  "anvil-core",
  "anvil-git",
  "anvil-protocol",

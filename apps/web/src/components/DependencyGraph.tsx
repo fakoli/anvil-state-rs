@@ -243,7 +243,7 @@ export function DependencyGraph({
               onClick={() => onSelectTask(node.task)}
             >
               <span className="dag-node-top">
-                <span className="task-id-pill">{node.task.task_id}</span>
+                <span className="task-id-pill">{node.task.id}</span>
                 <span className="dag-node-status">{node.task.status}</span>
               </span>
               <span className="dag-node-title">{node.task.title}</span>

@@ -285,6 +285,7 @@ fn mcp_stdio_launches_without_python_and_exposes_one_tool_set() {
         assert_eq!(
             names,
             [
+                "add_task",
                 "apply",
                 "claim",
                 "get_packet",
@@ -588,6 +589,10 @@ fn mcp_stdio_rejects_unknown_fields_before_mutating_state_or_running_commands() 
         ("list_tasks", json!({})),
         ("get_task", json!({"task_id":"T001"})),
         ("claim", json!({"task_id":"T002"})),
+        (
+            "add_task",
+            json!({"title":"Unexpected", "check":"cargo test", "claim":true}),
+        ),
         (
             "get_packet",
             json!({"task_id":"T001", "write_to_packets_dir":true}),
@@ -1189,4 +1194,281 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
     assert_eq!(hash_tree(&legacy_repo_home_dir), legacy_repo_home_before);
     assert_eq!(hash_tree(&legacy_repo_local_dir), legacy_repo_local_before);
     assert_eq!(hash_tree(&legacy_sqlite_dir), legacy_sqlite_before);
+}
+
+#[test]
+fn gap_history_7_all_clients_resolve_one_state_folder_from_a_nested_directory() {
+    let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, home, repo) = make_temp_workspace();
+    let init = run_cli_ok(&["--cwd", repo.to_str().unwrap(), "--json", "init"], &home);
+    let nested = repo.join("src").join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let cwd = nested.to_str().unwrap();
+    let run = |args: &[&str]| run_cli_ok(&[&["--cwd", cwd, "--json"][..], args].concat(), &home);
+    let cli = run(&["status"]);
+    let hook = run(&["hook", "smoke"]);
+    let web = run(&["web", "enroll", "--read-only"]);
+    let mut server = StdioMcpProcess::spawn(
+        &["--cwd", cwd, "mcp"],
+        &[("HOME", home.to_str().unwrap())],
+        false,
+    );
+    let (mcp, _) = server.call_ok_timed("status", json!({}));
+    assert_eq!(server.shutdown_cleanly(), (String::new(), String::new()));
+    let expected = &init["data"]["state_dir"];
+    assert!(expected.is_string());
+    assert_eq!(cli["data"]["state_dir"], *expected);
+    assert_eq!(mcp["state_dir"], *expected);
+    assert_eq!(web["data"]["repository"]["state_dir"], *expected);
+    assert_eq!(hook["data"]["state_initialized"], true);
+    assert_eq!(hook["data"]["state_dir"], *expected);
+}
+
+#[test]
+fn concurrent_cli_and_mcp_claim_grant_one_lease_and_report_one_conflict() {
+    let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, home, repo) = make_temp_workspace();
+    fs::write(repo.join("prd.md"), build_batch_prd(1)).unwrap();
+    let cwd = repo.to_str().unwrap();
+    let init = run_cli_ok(&["--cwd", cwd, "--json", "init"], &home);
+    run_cli_ok(&["--cwd", cwd, "--json", "prd", "parse"], &home);
+    approve_and_plan(&["--cwd", cwd], &home);
+    let left = tmp.path().join("left");
+    let right = tmp.path().join("right");
+    add_linked_checkout(&repo, &home, &left);
+    add_linked_checkout(&repo, &home, &right);
+    let mut mcp = StdioMcpProcess::spawn(
+        &["--cwd", right.to_str().unwrap(), "--actor", "right", "mcp"],
+        &[("HOME", home.to_str().unwrap())],
+        false,
+    );
+    let barrier = std::sync::Barrier::new(2);
+    let (cli, reply) = std::thread::scope(|scope| {
+        let cli = scope.spawn(|| {
+            barrier.wait();
+            run_cli(
+                &[
+                    "--cwd",
+                    left.to_str().unwrap(),
+                    "--actor",
+                    "left",
+                    "--json",
+                    "claim",
+                    "T001",
+                ],
+                &home,
+            )
+        });
+        barrier.wait();
+        let (reply, _) = mcp.call_raw_timed("claim", json!({"task_id":"T001"}));
+        (cli.join().unwrap(), reply)
+    });
+    assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
+    let body: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    let mcp = &reply["result"]["structuredContent"];
+    assert_eq!(body["ok"], cli.status.success());
+    let (winner, loser) = if cli.status.success() {
+        (&body, mcp)
+    } else {
+        (mcp, &body)
+    };
+    assert_eq!(winner["ok"], true, "{body} / {reply}");
+    assert_eq!(loser["error"]["code"], "claim_conflict", "{loser}");
+    let state =
+        anvil_store::ReadOnlyStore::open(init["data"]["state_dir"].as_str().unwrap()).unwrap();
+    let active = state.list_active_claims().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(state.list_claims().unwrap(), active);
+    assert_eq!(active[0].task_id.as_str(), "T001");
+    assert_eq!(
+        active[0].holder.as_str(),
+        if cli.status.success() {
+            "left"
+        } else {
+            "right"
+        }
+    );
+}
+
+#[test]
+fn cli_and_mcp_refuse_the_same_unverified_submission_without_mutating_it() {
+    let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, home, repo) = make_temp_workspace();
+    fs::write(repo.join("prd.md"), build_batch_prd(1)).unwrap();
+    let cwd = repo.to_str().unwrap();
+    let init = run_cli_ok(&["--cwd", cwd, "--json", "init"], &home);
+    run_cli_ok(&["--cwd", cwd, "--json", "prd", "parse"], &home);
+    approve_and_plan(&["--cwd", cwd], &home);
+    let checkout = tmp.path().join("review");
+    add_linked_checkout(&repo, &home, &checkout);
+    let mut mcp = StdioMcpProcess::spawn(
+        &[
+            "--cwd",
+            checkout.to_str().unwrap(),
+            "--actor",
+            "builder",
+            "mcp",
+        ],
+        &[("HOME", home.to_str().unwrap())],
+        false,
+    );
+    mcp.call_ok_timed("claim", json!({"task_id":"T001"}));
+    let (submission, _) = mcp.call_ok_timed(
+        "submit",
+        json!({"task_id":"T001","commands":[":"],"files_changed":["src/bench_001.rs"]}),
+    );
+    assert_eq!(submission["status"], "needs_review");
+    let keys = tmp.path().join("keys");
+    let trust = tmp.path().join("reviewers.txt");
+    let reviewer = anvil_core::load_or_create_signer(&keys).unwrap();
+    fs::write(&trust, format!("{}\n", reviewer.public_key_hex())).unwrap();
+    let state = anvil_store::Store::open(init["data"]["state_dir"].as_str().unwrap()).unwrap();
+    let before = state.canonical_snapshot().unwrap();
+    let out = run_cli(
+        &[
+            "--cwd",
+            cwd,
+            "--json",
+            "apply",
+            "T001",
+            "--reviewer",
+            "human:reviewer",
+            "--decision",
+            "approved",
+            "--keys-dir",
+            keys.to_str().unwrap(),
+            "--trust-list",
+            trust.to_str().unwrap(),
+        ],
+        &home,
+    );
+    assert!(!out.status.success());
+    let cli: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let (response, _) = mcp.call_raw_timed("apply",json!({"task_id":"T001","reviewer":"human:reviewer","decision":"approved","keys_dir":keys,"trust_list":trust}));
+    assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
+    assert_eq!(cli["error"]["code"], "evidence_gate_failed", "{cli}");
+    assert_eq!(
+        response["result"]["structuredContent"]["error"]["code"], cli["error"]["code"],
+        "{response}"
+    );
+    assert_eq!(state.canonical_snapshot().unwrap(), before);
+}
+
+#[test]
+fn gap_mkt_b_7_cli_and_mcp_add_agree_on_checks_claims_and_conflicting_files() {
+    let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_cli_tmp, cli_home, cli_repo) = make_temp_workspace();
+    let (_mcp_tmp, mcp_home, mcp_repo) = make_temp_workspace();
+    let cwd = cli_repo.to_str().unwrap();
+    let cli = |actor: &str, args: &[&str], success: bool| {
+        let output = run_cli(
+            &[&["--cwd", cwd, "--actor", actor, "--json"][..], args].concat(),
+            &cli_home,
+        );
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.success(), success, "{envelope}");
+        envelope[if success { "data" } else { "error" }].clone()
+    };
+    cli("owner", &["init"], true);
+    let root = mcp_repo.to_str().unwrap();
+    run_cli_ok(&["--cwd", root, "--json", "init"], &mcp_home);
+    let mut mcp = StdioMcpProcess::spawn(
+        &["--cwd", root, "mcp"],
+        &[("HOME", mcp_home.to_str().unwrap())],
+        false,
+    );
+    // Exercise both transports. The full command matrix lives in add_tdd.
+    for check in [
+        "true",
+        "echo cargo test",
+        "pytest --collect-only",
+        "cargo test || true",
+        "false | cat",
+        r#"MODE="unit suite" true"#,
+        "test -f missing -o 1",
+        "exec test -f Cargo.toml && test -f missing",
+        "python3 --version",
+        "python3 -cpass",
+        "cat",
+        "npm test -v",
+        "node",
+    ] {
+        let (reply, _) = mcp.call_raw_timed("add_task", json!({"title":"Bad check","check":check}));
+        let error = &reply["result"]["structuredContent"]["error"];
+        assert_eq!(error["code"], "invalid_input", "{reply}");
+        let refused = cli("owner", &["add", "Bad check", "--check", check], false);
+        assert_eq!(refused["code"], error["code"]);
+    }
+    let check = "test -f README.md";
+    let added = cli(
+        "owner",
+        &["add", "Repair", "--check", check, "--file", "src"],
+        true,
+    );
+    let (other, _) = mcp.call_ok_timed(
+        "add_task",
+        json!({"title":"Repair","check":check,"files":["src"],"actor":"owner"}),
+    );
+    assert_eq!(added, other);
+    assert_eq!(added["task_id"], "small:T001");
+    let id = added["task_id"].as_str().unwrap();
+    let first = cli("owner", &["claim", id], true);
+    let (second, _) = mcp.call_ok_timed("claim", json!({"task_id":id,"actor":"owner"}));
+    assert_eq!(first["claim"]["task_id"], second["claim"]["task_id"]);
+    assert_eq!(first["claim"]["holder"], second["claim"]["holder"]);
+    let denied = cli(
+        "peer",
+        &[
+            "add", "Overlap", "--file", "src/file", "--check", check, "--claim",
+        ],
+        false,
+    );
+    let (reply, _) = mcp.call_raw_timed(
+        "add_task",
+        json!({"title":"Overlap","files":["src/file"],"check":check,"claim":true,"actor":"peer"}),
+    );
+    let error = &reply["result"]["structuredContent"]["error"];
+    for field in ["code", "holder", "created_task_id"] {
+        assert_eq!(denied[field], error[field], "{field}: {reply}");
+    }
+    assert_eq!(error["code"], "file_conflict");
+    assert_eq!(error["holder"], "owner");
+    let retained = error["created_task_id"].as_str().unwrap();
+    assert_ne!(retained, id);
+    let (shown, _) = mcp.call_ok_timed("get_task", json!({"task_id":retained}));
+    assert_eq!(shown["task"]["status"], "ready");
+    assert_eq!(cli("peer", &["show", retained], true)["status"], "ready");
+    assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
+}
+
+#[test]
+fn mcp_resumes_unplanned_work_and_lists_dirty_paths_preserved_since_release() {
+    let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, home, repo) = make_temp_workspace();
+    let cwd = repo.to_str().unwrap();
+    run_cli_ok(&["--cwd", cwd, "--json", "init"], &home);
+    let mut mcp = StdioMcpProcess::spawn(
+        &["--cwd", cwd, "--actor", "worker", "mcp"],
+        &[("HOME", home.to_str().unwrap())],
+        false,
+    );
+    let (added, _) = mcp.call_ok_timed(
+        "add_task",
+        json!({
+            "title":"Check readme", "check":"test -f README.md", "claim":true
+        }),
+    );
+    let worktree = Path::new(added["worktree_path"].as_str().unwrap());
+    assert_ne!(worktree, repo);
+    assert_eq!(added["dirty_paths"], json!([]));
+    let draft = worktree.join("draft.txt");
+    fs::write(&draft, "unfinished").unwrap();
+    mcp.call_ok_timed("release", json!({"claim_id":added["claim"]["claim_id"]}));
+    let (resumed, _) = mcp.call_ok_timed("claim", json!({"task_id":added["task_id"]}));
+    assert_eq!(resumed["worktree_path"], added["worktree_path"]);
+    assert_eq!(resumed["unplanned"], true);
+    assert_eq!(resumed["dirty_file_count"], 1);
+    assert_eq!(resumed["dirty_paths"], json!(["draft.txt"]));
+    assert_eq!(fs::read_to_string(draft).unwrap(), "unfinished");
+    assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
 }

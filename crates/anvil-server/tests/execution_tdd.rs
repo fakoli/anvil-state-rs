@@ -1595,6 +1595,31 @@ fi
     // Confirm T003 stripped unsafe `../escape` & `/etc/passwd`, filtered bidi/control criteria,
     // and persisted ZERO LLM-proposed shell `verification_commands` (`rm -rf /` never stored!).
     let store = Store::open(&h.state_dir).expect("open store");
+    let markdown_task = store.get_task(&TaskId::new("T001").unwrap()).unwrap();
+    assert_eq!(
+        markdown_task.verification_contract.required_commands,
+        ["cargo test --locked -p anvil-server --test execution_tdd"]
+    );
+    let events = std::fs::read_to_string(store.events_log_path()).unwrap();
+    let origins: Vec<_> = events
+        .lines()
+        .filter_map(|line| {
+            let event: anvil_core::Event = serde_json::from_str(line).unwrap();
+            if let anvil_core::EventPayload::TaskCreated(task) = event.payload
+                && task.prd_id.as_str() == "PRD-default"
+            {
+                return Some((task.task_id.to_string(), task.origin));
+            }
+            None
+        })
+        .collect();
+    assert_eq!(
+        origins,
+        [
+            ("T001".into(), Some(anvil_core::TaskOrigin::Planned)),
+            ("T003".into(), Some(anvil_core::TaskOrigin::Manual)),
+        ]
+    );
     let t3 = store
         .get_task(&TaskId::new("T003").expect("T003"))
         .expect("get T003");
@@ -2447,4 +2472,95 @@ printf '{"tasks":[]}'"#,
         assert_eq!(error.error.code, "prd_not_approved");
     }
     assert_eq!(store.canonical_snapshot().unwrap(), before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn assisted_plan_keeps_user_small_proposals_separate_from_unplanned_tasks() {
+    let h = ExecHttpHarness::new(false);
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    for title in ["Standalone one", "Standalone two"] {
+        store
+            .add_small_task(title, "cargo test", &[], h.actor.clone(), now)
+            .unwrap();
+    }
+    let standalone_id = TaskId::new("small:T002").unwrap();
+    let standalone = store.get_task(&standalone_id).unwrap();
+    assert!(standalone.unplanned);
+    let user = PrdId::new("PRD-small").unwrap();
+    let parsed = parse_prd(EXEC_PRD_MD).unwrap();
+    store
+        .sync_prd_bytes(
+            user.clone(),
+            EXEC_PRD_MD.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+    std::fs::write(store.managed_prd_path(&user), EXEC_PRD_MD).unwrap();
+    store
+        .transition_prd(&user, PrdStatus::Reviewed, None, None, h.actor.clone(), now)
+        .unwrap();
+    let authority = ApprovalAuthority::human_confirmed(h.actor.clone());
+    store
+        .transition_prd(
+            &user,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+
+    let bin = h._tmp.path().join("mock-bin");
+    std::fs::create_dir(&bin).unwrap();
+    write_mock_script(
+        &bin,
+        "claude",
+        r#"printf '{"tasks":[
+        {"id":"T002","title":"Proposed","depends_on":["PRD-small:T001"]},
+        {"id":"small:T002","title":"Duplicate"},
+        {"id":"PRD-small:T003","title":"Qualified","depends_on":["T002","small:T002","other:T001"]}
+    ]}'"#,
+    );
+    let server = h.build_server(true, Some(bin.into_os_string()));
+    let csrf = server.csrf_token().unwrap();
+    let url = format!("/api/v2/repositories/{}/plan", h.repo_id);
+    let preview = http_post_json(
+        &format!("{url}/preview"),
+        Some(csrf),
+        &PlanPreviewRequestV2 {
+            prd_id: Some("small".into()),
+            use_llm: true,
+            no_llm: false,
+            provider: Some(LlmProviderNameV2::AgentSdk),
+            ..Default::default()
+        },
+    );
+    let (status, token): (_, PreviewResponseV2) =
+        decode_resp(server.router().oneshot(preview).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let confirm = http_post_json(
+        &format!("{url}/confirm"),
+        Some(csrf),
+        &PlanConfirmRequestV2 {
+            preview_id: token.preview_id,
+            confirmed: true,
+        },
+    );
+    let response = server.router().oneshot(confirm).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(store.get_task(&standalone_id).unwrap(), standalone);
+    for (name, title, dependency) in [
+        ("PRD-small:T002", "Proposed", "PRD-small:T001"),
+        ("PRD-small:T003", "Qualified", "PRD-small:T002"),
+    ] {
+        let task = store.get_task(&TaskId::new(name).unwrap()).unwrap();
+        assert_eq!(task.prd_id, user);
+        assert_eq!(task.title, title);
+        assert_eq!(task.depends_on, [TaskId::new(dependency).unwrap()]);
+    }
 }

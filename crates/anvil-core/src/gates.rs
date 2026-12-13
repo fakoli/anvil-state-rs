@@ -483,6 +483,489 @@ fn contains_runner_phrase(lower_cmd: &str, phrase: &str) -> bool {
     false
 }
 
+/// Only forward options with known check semantics. In particular Cargo
+/// accepts global options after the operation, even without a manifest.
+fn cargo_check<'a>(operation: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
+    match operation {
+        "fmt" => {
+            let mut check = false;
+            for arg in args {
+                match arg {
+                    "--all" | "--" => {}
+                    "--check" => check = true,
+                    _ => return false,
+                }
+            }
+            return check;
+        }
+        "nextest" if args.next() == Some("run") => {}
+        "audit" => return args.next().is_none(),
+        "deny" => return args.next() == Some("check") && args.next().is_none(),
+        "test" | "check" | "build" | "clippy" | "bench" | "run" | "doc" => {}
+        _ => return false,
+    }
+    while let Some(arg) = args.next() {
+        match arg {
+            "--workspace"
+            | "--all"
+            | "--all-targets"
+            | "--all-features"
+            | "--release"
+            | "--no-default-features"
+            | "--no-fail-fast"
+            | "--lib"
+            | "--bins"
+            | "--tests"
+            | "--locked"
+            | "--frozen"
+            | "--offline"
+            | "--doc"
+            | "--verbose"
+            | "-v"
+            | "-vv"
+            | "-q"
+            | "--quiet" => {}
+            "-p" | "--package" | "--test" | "--bin" | "--features" | "--manifest-path"
+            | "--target" | "--example" | "--profile" | "--exclude" | "-j" | "--jobs" => {
+                if !args.next().is_some_and(check_input) {
+                    return false;
+                }
+            }
+            "--" if operation == "clippy" => return args.eq(["-D", "warnings"]),
+            "--" if operation == "test" => {
+                return args.all(|flag| {
+                    matches!(
+                        flag,
+                        "--nocapture"
+                            | "--no-capture"
+                            | "--exact"
+                            | "--ignored"
+                            | "--include-ignored"
+                            | "--test-threads=1"
+                    ) || check_input(flag)
+                });
+            }
+            name if operation == "test" && check_input(name) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Identify the operation after global options. Option values (e.g. the path
+/// following `-C`) are never operations themselves.
+fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
+    while let Some(arg) = args.next() {
+        match (program, arg) {
+            ("git", "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace")
+            | ("cargo", "--color")
+            | (
+                "npm" | "pnpm" | "yarn",
+                "--prefix" | "--dir" | "--cwd" | "-C" | "--workspace" | "-w" | "--filter",
+            ) => {
+                args.next();
+            }
+            ("cargo", toolchain) if toolchain.starts_with('+') => {}
+            ("git", "--no-pager" | "-P" | "--no-optional-locks" | "--no-replace-objects") => {}
+            ("git", flag) if flag.starts_with("--git-dir=") || flag.starts_with("--work-tree=") => {
+            }
+            (
+                "cargo",
+                "--locked" | "--offline" | "--frozen" | "--verbose" | "-v" | "-vv" | "--quiet"
+                | "-q",
+            ) => {}
+            ("npm" | "pnpm" | "yarn", "--silent" | "-s" | "--workspaces" | "--offline") => {}
+            ("npm" | "pnpm" | "yarn", flag)
+                if flag.starts_with("--prefix=")
+                    || flag.starts_with("--workspace=")
+                    || flag.starts_with("--dir=") => {}
+            ("npm" | "pnpm" | "yarn", op) => {
+                if matches!(op, "run" | "run-script") {
+                    if !args.next().is_some_and(check_input) {
+                        return false;
+                    }
+                } else if !matches!(
+                    op,
+                    "test" | "t" | "tst" | "lint" | "build" | "check" | "typecheck"
+                ) {
+                    return false;
+                }
+                // Arguments after the separator reach the check itself.
+                // For example, `npm test -- list` can turn Vitest into a listing.
+                for arg in args.by_ref() {
+                    if arg == "--" {
+                        return args.all(|flag| matches!(flag, "--run" | "--runInBand"));
+                    }
+                    if !matches!(arg, "-s" | "--silent" | "--workspaces" | "--offline")
+                        && !arg.starts_with("--workspace=")
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            ("go", "test" | "vet" | "build") => {
+                return args.all(|arg| {
+                    !arg.starts_with('-')
+                        || matches!(arg, "-v" | "-race" | "-cover" | "-short" | "-count=1")
+                });
+            }
+            // Git normally reports differences and missing paths with a zero
+            // exit code. Flags after the path separator are file names.
+            ("git", "diff" | "diff-index" | "diff-files" | "diff-tree") => {
+                let mut checks = false;
+                // Accept the working tree, one named revision, or the last
+                // N commits. Arbitrary ranges, aliases and no-index paths
+                // can silently compare an input to itself.
+                let mut revisions = Vec::new();
+                for flag in args.take_while(|arg| *arg != "--") {
+                    match flag {
+                        "--check" | "--exit-code" | "--quiet" => checks = true,
+                        "--staged" | "--cached" | "--no-ext-diff" | "--no-color"
+                        | "--name-only" | "--stat" => {}
+                        operand if !operand.starts_with('-') && !operand.contains("..") => {
+                            revisions.push(operand);
+                        }
+                        _ => return false,
+                    }
+                }
+                let supported = match revisions.as_slice() {
+                    [] | [_] => true,
+                    [ancestor, "HEAD"] => ancestor
+                        .strip_prefix("HEAD~")
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .is_some_and(|n| n > 0),
+                    _ => false,
+                };
+                return checks && supported;
+            }
+            ("git", "ls-files") => {
+                let mut require_match = false;
+                let mut has_path = false;
+                while let Some(arg) = args.next() {
+                    match arg {
+                        "--" => return require_match && (has_path || args.any(check_input)),
+                        "--error-unmatch" => require_match = true,
+                        "--cached" | "--full-name" | "-z" => {}
+                        option if option.starts_with('-') => return false,
+                        _ => has_path |= check_input(arg),
+                    }
+                }
+                return require_match && has_path;
+            }
+            ("git", op) => {
+                return matches!(op, "fsck" | "check-ignore" | "verify-commit" | "verify-tag");
+            }
+            ("cargo", op) => return cargo_check(op, args),
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn check_input(name: &str) -> bool {
+    // The runner already requires an existing working directory. Normalize
+    // repeated separators and dot components without touching the filesystem.
+    let path = Path::new(name);
+    !name.starts_with('-')
+        && path
+            .components()
+            .any(|c| matches!(c, std::path::Component::Normal(_)))
+        && !matches!(name.to_ascii_lowercase().as_str(), "nul" | "nul:")
+        && !["/dev/null", "/dev/stdin", "/dev/fd/0"]
+            .iter()
+            .any(|special| path == Path::new(special))
+}
+
+/// The runner closes stdin. A filter needs a file operand, not just
+/// options or the value of an option like `head -n 5`.
+fn has_filter_input<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
+    // Some tools accept abbreviated information flags even after a path.
+    let mut has_file = false;
+    while let Some(arg) = args.next() {
+        match (program, arg) {
+            ("head" | "tail", "-n" | "--lines" | "-c" | "--bytes") => {
+                if !args.next().is_some_and(|n| n.parse::<usize>().is_ok()) {
+                    return false;
+                }
+            }
+            ("wc", "-l" | "-w" | "-c" | "-m") => {}
+            ("sha256sum" | "sha1sum" | "md5sum", "-c" | "--check") => {}
+            (_, file) if check_input(file) => has_file = true,
+            _ => return false,
+        }
+    }
+    has_file
+}
+
+// Make accepts options and variable assignments even after a target.
+// Keep direct invocations to targets, build location, concurrency and output
+// controls. Other flags may skip recipes or mask their failure.
+fn direct_make_check<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    while let Some(arg) = args.next() {
+        match arg {
+            "-C" | "--directory" => {
+                if !args
+                    .next()
+                    .is_some_and(|dir| !dir.is_empty() && !dir.starts_with('-'))
+                {
+                    return false;
+                }
+            }
+            "-f" | "--file" | "--makefile" => {
+                if !args.next().is_some_and(check_input) {
+                    return false;
+                }
+            }
+            "-j"
+            | "--jobs"
+            | "-s"
+            | "--silent"
+            | "--no-print-directory"
+            | "-k"
+            | "--keep-going" => {}
+            jobs if jobs
+                .strip_prefix("-j")
+                .or_else(|| jobs.strip_prefix("--jobs="))
+                .is_some_and(|count| count.parse::<u32>().is_ok()) => {}
+            "test" | "tests" | "check" | "lint" | "verify" | "build" | "all" | "ci" => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Common standalone runners support different ways to report success
+/// without executing a check. Accept only direct test forms here. Other
+/// tools and options can be wrapped in a reviewed project script.
+/// Only unknown programs may use the project script fallback. A path
+/// prefix on a known runner must not override a refusal.
+fn runner_check<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> Option<bool> {
+    Some(match program {
+        "pytest" | "py.test" => args.all(|arg| {
+            !arg.starts_with('-')
+                || matches!(
+                    arg,
+                    "-q" | "-qq"
+                        | "-v"
+                        | "-vv"
+                        | "-x"
+                        | "-s"
+                        | "-p"
+                        | "-k"
+                        | "-m"
+                        | "--quiet"
+                        | "--verbose"
+                        | "--disable-warnings"
+                        | "--no-cov"
+                )
+        }),
+        "unittest" => {
+            args.all(|arg| !arg.starts_with('-') || matches!(arg, "-v" | "-q" | "-f" | "-s" | "-p"))
+        }
+        "ninja" => args.all(|arg| matches!(arg, "-v" | "test" | "check" | "all" | "build")),
+        "ctest" => args.all(|arg| {
+            !arg.starts_with('-')
+                || matches!(
+                    arg,
+                    "--output-on-failure"
+                        | "--test-dir"
+                        | "--no-tests=error"
+                        | "-V"
+                        | "-R"
+                        | "-C"
+                        | "-j"
+                )
+        }),
+        "mvn" | "mvnw" | "gradle" | "gradlew" => {
+            matches!(args.next(), Some("test" | "check" | "verify" | "build"))
+                && args.next().is_none()
+        }
+        "ruff" => {
+            args.next() == Some("check")
+                && args.all(|arg| !arg.starts_with('-') || arg == "--no-cache")
+        }
+        "vitest" => {
+            matches!(args.next(), Some("run" | "--run")) && args.all(|arg| !arg.starts_with('-'))
+        }
+        "mypy" | "eslint" | "jest" | "tox" | "nox" => args.all(|arg| !arg.starts_with('-')),
+        "tsc" => args.next() == Some("--noEmit") && args.next().is_none(),
+        "playwright" => args.next() == Some("test") && args.next().is_none(),
+        _ => return None,
+    })
+}
+
+// Classify the underlying program even when a platform shim or interpreter
+// launches it. Leave the original command untouched for evidence matching.
+fn check_program(path: &str) -> &str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = match name.rsplit_once('.') {
+        Some((stem, "exe" | "bat" | "cmd" | "ps1" | "sh" | "py" | "mjs" | "cjs" | "js")) => stem,
+        _ => name,
+    };
+    stem.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+}
+
+/// Accept direct checks and success chains. The runner sees only the shell's
+/// final exit code, so pipelines, fallbacks and detached jobs cannot attest
+/// the selected command. Arbitrary scripts still need independent review.
+#[must_use]
+pub fn is_effective_small_check(check: &str) -> bool {
+    if is_collect_only_test_command(check) {
+        return false;
+    }
+    check.split("&&").enumerate().all(|(index, command)| {
+        if command.contains(['$', '%', '^', ';', '|', '&', '\n', '\r', '`', '#', '<', '>']) {
+            return false;
+        }
+        let Some(words) = shlex::split(command) else {
+            return false;
+        };
+        if words.iter().any(|arg| {
+            is_collect_only_test_command(arg)
+                || arg.starts_with('~')
+                || arg.contains(['*', '?'])
+                || (arg.contains('[') && arg != "[")
+        }) {
+            return false;
+        }
+        let mut tokens = words.iter().map(String::as_str);
+        let Some(word) = tokens.next() else {
+            return false;
+        };
+        if word.contains('=') || word.starts_with(['!', '(', '{', '-']) {
+            return false;
+        }
+        let word = word.to_ascii_lowercase();
+        let program = check_program(&word);
+        if tokens.clone().any(|arg| {
+            matches!(
+                arg,
+                "--help" | "--version" | "--versions" | "--list" | "--dry-run"
+            ) || (arg == "-h" && !matches!(program, "test" | "["))
+                || (arg == "-V" && program != "ctest")
+        }) {
+            return false;
+        }
+        match program {
+            "cargo" | "git" | "npm" | "yarn" | "pnpm" | "go" => {
+                has_check_subcommand(program, tokens)
+            }
+            "rustc" => {
+                // Information requests such as -Whelp succeed even when a
+                // source path is supplied and the file does not exist.
+                let mut source = false;
+                for arg in tokens {
+                    match arg {
+                        "--edition=2015" | "--edition=2018" | "--edition=2021"
+                        | "--edition=2024" | "--emit=metadata" | "--test" | "--crate-type=lib"
+                        | "-O" => {}
+                        file if !source
+                            && !file.starts_with('@')
+                            && check_input(file)
+                            && file.ends_with(".rs") =>
+                        {
+                            source = true
+                        }
+                        _ => return false,
+                    }
+                }
+                source
+            }
+            "cat" | "wc" | "head" | "tail" | "sha256sum" | "sha1sum" | "md5sum" => {
+                has_filter_input(program, tokens)
+            }
+            // Printing after a successful check preserves its failure status.
+            "echo" | "printf" => index > 0,
+            "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "cmd" | "powershell" | "pwsh"
+            | "python" | "pypy" | "node" | "nodejs" | "ruby" | "perl" | "php" | "deno" | "bun"
+            | "lua" | "rscript" => {
+                let target = match tokens.next() {
+                    Some("-m") if matches!(program, "python" | "pypy") => {
+                        return tokens.next().is_some_and(|module| {
+                            matches!(module, "pytest" | "unittest")
+                                && runner_check(module, tokens) == Some(true)
+                        });
+                    }
+                    first => first,
+                };
+                target.is_some_and(|name| {
+                    let script = name.to_ascii_lowercase();
+                    let target = check_program(&script);
+                    check_input(name)
+                        && !matches!(target, "true" | "echo" | "printf")
+                        && runner_check(target, tokens.clone())
+                            .unwrap_or_else(|| tokens.next().is_none())
+                        && match program {
+                            "cmd" => name.ends_with(".cmd") || name.ends_with(".bat"),
+                            "powershell" | "pwsh" => name.ends_with(".ps1"),
+                            _ => true,
+                        }
+                })
+            }
+            // A project executable named test (including test.sh and
+            // test.py) is not the shell's test predicate.
+            predicate @ ("test" | "[")
+                if matches!(word.as_str(), "test" | "[" | "/bin/test" | "/usr/bin/test") =>
+            {
+                let end = (predicate == "[").then_some("]");
+                let (Some(flag), Some(path)) = (tokens.next(), tokens.next()) else {
+                    return false;
+                };
+                flag.strip_prefix('-')
+                    .is_some_and(|f| f.len() == 1 && "bcdefghkLprsuwx".contains(f))
+                    && check_input(path)
+                    && tokens.next() == end
+                    && tokens.next().is_none()
+            }
+            "make" | "gmake" => direct_make_check(tokens),
+            "true" => false,
+            "false" => true,
+            "npx" => tokens
+                .next()
+                .is_some_and(|runner| runner_check(runner, tokens) == Some(true)),
+            "uv" => {
+                tokens.next() == Some("run")
+                    && tokens
+                        .next()
+                        .is_some_and(|runner| runner_check(runner, tokens) == Some(true))
+            }
+            "dotnet" | "zig" | "swift" => {
+                matches!(tokens.next(), Some("test" | "build" | "check")) && tokens.next().is_none()
+            }
+            "diff" | "cmp" | "grep" | "egrep" | "fgrep" | "rg" => {
+                let mut first = None;
+                let mut operands = 0;
+                for arg in tokens {
+                    if matches!(arg, "-q" | "-i" | "-F" | "-E" | "-r" | "-u" | "-s" | "--") {
+                        continue;
+                    }
+                    if !check_input(arg) {
+                        return false;
+                    }
+                    if matches!(program, "diff" | "cmp") && first == Some(Path::new(arg)) {
+                        return false;
+                    }
+                    first.get_or_insert(Path::new(arg));
+                    operands += 1;
+                }
+                operands >= 2
+            }
+            // A project may also supply a custom executable or script.
+            _ => runner_check(program, tokens.clone()).unwrap_or_else(|| {
+                tokens.next().is_none()
+                    && check_input(&word)
+                    && (word.starts_with("./")
+                        || word.starts_with("scripts/")
+                        || word.ends_with(".sh")
+                        || word.ends_with(".py")
+                        || word.ends_with(".bat")
+                        || word.ends_with(".cmd"))
+            }),
+        }
+    })
+}
+
 /// True iff `cmd` invokes a recognized test runner AND is NOT a collect-only invocation.
 #[must_use]
 pub fn is_valid_test_command(cmd: &str) -> bool {

@@ -1498,40 +1498,18 @@ async fn read_prd_inbox(server: &AnvilServer) -> InboxResponseV2 {
 // The writer opens state.lock read-write after checking the source, just before
 // the status transition. Our lock and the frontier scanner open it read-only.
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn rich_prd_document_review_rechecks_source_after_status_transition() {
-    let h = TestHarness::new();
-    let server = h.build_server(true);
-    let source = format!("{SAMPLE_PRD_MD}\n## Problem Statement\n\nOriginal context.\n");
-    let created = create_prd_document(&server, &h.repo_id, "pending", &source).await;
-    let uri = format!("/api/v2/repositories/{}/prds/pending", h.repo_id);
-    let csrf = server.csrf_token().expect("csrf");
-    let (_, preview): (_, PreviewResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(post_json_req(
-                &format!("{uri}/actions/preview"),
-                csrf,
-                &serde_json::json!({
-                    "action": "review",
-                    "expected_revision": created.revision,
-                }),
-            ))
-            .await
-            .expect("review preview"),
-    )
-    .await;
-    let managed = h.state_dir.join("prds/PRD-pending.md");
+async fn confirm_while_source_changes(
+    h: &TestHarness,
+    server: &AnvilServer,
+    confirm: Request<Body>,
+    managed: &Path,
+    changed: String,
+) -> axum::response::Response {
     let lock_path = h.state_dir.join("state.lock");
     let lock = std::fs::File::open(&lock_path).expect("state.lock");
     lock.lock().expect("hold writer");
     // A frontier scan can also hold an open, read-only descriptor during confirmation.
     let _frontier_reader = std::fs::File::open(&lock_path).expect("concurrent reader");
-    let confirm = post_json_req(
-        &format!("{uri}/actions/confirm"),
-        csrf,
-        &serde_json::json!({"preview_id": preview.preview_id, "confirmed": true}),
-    );
     let pending = tokio::spawn(server.router().oneshot(confirm));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1559,13 +1537,50 @@ async fn rich_prd_document_review_rechecks_source_after_status_transition() {
         }
     })
     .await
-    .expect("status transition did not reach state.lock");
-    std::fs::write(managed, source.replace("Original", "Changed")).expect("external edit");
+    .expect("confirmation did not reach state.lock");
+    std::fs::write(managed, changed).expect("external edit");
     drop(lock);
-    let response = pending
-        .await
-        .expect("confirm task")
-        .expect("review confirmation");
+    pending.await.expect("confirm task").expect("confirmation")
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn rich_prd_document_review_rechecks_source_after_status_transition() {
+    let h = TestHarness::new();
+    let server = h.build_server(true);
+    let source = format!("{SAMPLE_PRD_MD}\n## Problem Statement\n\nOriginal context.\n");
+    let created = create_prd_document(&server, &h.repo_id, "pending", &source).await;
+    let uri = format!("/api/v2/repositories/{}/prds/pending", h.repo_id);
+    let csrf = server.csrf_token().expect("csrf");
+    let (_, preview): (_, PreviewResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{uri}/actions/preview"),
+                csrf,
+                &serde_json::json!({
+                    "action": "review",
+                    "expected_revision": created.revision,
+                }),
+            ))
+            .await
+            .expect("review preview"),
+    )
+    .await;
+    let managed = h.state_dir.join("prds/PRD-pending.md");
+    let confirm = post_json_req(
+        &format!("{uri}/actions/confirm"),
+        csrf,
+        &serde_json::json!({"preview_id": preview.preview_id, "confirmed": true}),
+    );
+    let response = confirm_while_source_changes(
+        &h,
+        &server,
+        confirm,
+        &managed,
+        source.replace("Original", "Changed"),
+    )
+    .await;
     let (status, document): (_, PrdDocumentResponseV2) = read_json(response).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(document.status, "reviewed");
@@ -1573,6 +1588,66 @@ async fn rich_prd_document_review_rechecks_source_after_status_transition() {
     assert!(document.rich_context.is_none() && document.readiness.is_none());
     assert_ne!(document.source_digest, document.content_digest);
     assert_eq!(document, request_prd_document(&server, get_req(&uri)).await);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn approval_and_plan_refuse_source_changes_under_the_writer_lock() {
+    use serde_json::json;
+
+    let h = TestHarness::new();
+    let server = h.build_server(true);
+    let store = Store::open(&h.state_dir).unwrap();
+    let prd = PrdId::new("PRD-pending").unwrap();
+    let created = create_prd_document(&server, &h.repo_id, "pending", SAMPLE_PRD_MD).await;
+    let managed = store.managed_prd_path(&prd);
+    let csrf = server.csrf_token().unwrap();
+    let base = format!("/api/v2/repositories/{}", h.repo_id);
+    let authority = anvil_core::ApprovalAuthority::human_confirmed(h.actor.clone());
+
+    for (status, path, input) in [
+        (
+            PrdStatus::Reviewed,
+            "prds/pending/actions",
+            json!({"action": "approve", "expected_revision": created.revision}),
+        ),
+        (PrdStatus::Approved, "plan", json!({"prd_id": "pending"})),
+    ] {
+        store
+            .transition_prd(
+                &prd,
+                status,
+                None,
+                (status == PrdStatus::Approved).then_some(&authority),
+                h.actor.clone(),
+                Timestamp::now(),
+            )
+            .unwrap();
+        let before = std::fs::read(store.events_log_path()).unwrap();
+        let preview = post_json_req(&format!("{base}/{path}/preview"), csrf, &input);
+        let (status, preview): (_, PreviewResponseV2) =
+            read_json(server.router().oneshot(preview).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        let confirm = post_json_req(
+            &format!("{base}/{path}/confirm"),
+            csrf,
+            &json!({"preview_id": preview.preview_id, "confirmed": true}),
+        );
+        let response = confirm_while_source_changes(
+            &h,
+            &server,
+            confirm,
+            &managed,
+            SAMPLE_PRD_MD.replace("cargo test", "cargo check"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{path}");
+        let (_, error): (_, ApiV2ErrorEnvelope) = read_json(response).await;
+        assert_eq!(error.error.code, "stale_revision", "{path}");
+        assert_eq!(std::fs::read(store.events_log_path()).unwrap(), before);
+        assert!(store.list_tasks_for_prd(&prd).unwrap().is_empty());
+        std::fs::write(&managed, SAMPLE_PRD_MD).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1973,7 +2048,7 @@ async fn prd_plan_review_score_and_execution_flows_preserve_store_parity() {
         .as_str()
         .expect("t1 ver")
         .to_owned();
-    let (_, exec_prev): (_, ExecutionPreviewResponseV2) = read_json(
+    let (status, wire): (_, Value) = read_json(
         router
             .clone()
             .oneshot(post_json_req(
@@ -1993,6 +2068,9 @@ async fn prd_plan_review_score_and_execution_flows_preserve_store_parity() {
             .expect("exec prev"),
     )
     .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(wire.get("options").is_none(), "{wire}");
+    let exec_prev: ExecutionPreviewResponseV2 = serde_json::from_value(wire).unwrap();
     let (st, exec_out): (_, ExecutionStatusResponseV2) = read_json(
         router
             .clone()
@@ -2145,6 +2223,275 @@ fn forced_handoff_remedy_survives_workbench_message_limit() {
     assert!(response.message.contains("human-reviewer"));
     assert!(response.message.contains(&now.to_string()));
     assert!(response.message.ends_with("..."));
+}
+
+async fn preview_claim(
+    h: &TestHarness,
+    server: &AnvilServer,
+    store: &Store,
+    bind_snapshot: bool,
+) -> Request<Body> {
+    use serde_json::json;
+    let task_id = TaskId::new("T001").unwrap();
+    let now = Timestamp::now();
+    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(&task_id, status, None, h.actor.clone(), now)
+            .unwrap();
+    }
+
+    let csrf = server.csrf_token().unwrap();
+    let repo_url = format!("/api/v2/repositories/{}", h.repo_id);
+    let task_url = format!("{repo_url}/tasks/default/T001");
+    let (_, snapshot): (_, RepositorySnapshotResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req(&format!("{repo_url}/snapshot")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let mut request =
+        json!({"action":"claim","task_version":snapshot.workflow["versions"]["default:T001"]});
+    if bind_snapshot {
+        request["snapshot_digest"] = snapshot.snapshot["digest"].clone();
+        assert!(request["snapshot_digest"].is_string());
+    }
+    let preview = post_json_req(&format!("{task_url}/preview"), csrf, &request);
+    let (_, preview): (_, PreviewResponseV2) =
+        read_json(server.router().oneshot(preview).await.unwrap()).await;
+    post_json_req(
+        &format!("{task_url}/confirm"),
+        csrf,
+        &json!({"preview_id":preview.preview_id,"confirmed":true}),
+    )
+}
+
+fn revise_previewed_files(h: &TestHarness, store: &Store) -> Vec<u8> {
+    let task_id = TaskId::new("T001").unwrap();
+    // Reuse the timestamp to ensure revision alone invalidates the preview.
+    let now = store.get_task(&task_id).unwrap().updated_at;
+    store
+        .revise_task(
+            anvil_store::ReviseTaskInput {
+                task_id: task_id.clone(),
+                expected_revision: 1,
+                expected_status: Some(TaskStatus::Ready),
+                expected_updated_at: None,
+                title: None,
+                description: None,
+                priority: None,
+                acceptance_criteria: None,
+                verification_commands: None,
+                likely_files: Some(vec!["src/revised.rs".to_owned()]),
+                note: None,
+            },
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        store.get_task(&task_id).unwrap().conflict_files,
+        ["src/revised.rs"]
+    );
+    std::fs::read(store.events_log_path()).unwrap()
+}
+
+async fn assert_stale_claim(
+    response: axum::response::Response,
+    store: &Store,
+    revised_log: Vec<u8>,
+) {
+    let task_id = TaskId::new("T001").unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let (_, error): (_, ApiV2ErrorEnvelope) = read_json(response).await;
+    assert_eq!(error.error.code, "stale_state");
+    assert_eq!(std::fs::read(store.events_log_path()).unwrap(), revised_log);
+    assert!(store.latest_claim_for_task(&task_id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn pre_v03_task_previews_use_revision_one_until_writer_upgrade() {
+    use serde_json::json;
+
+    let h = TestHarness::new();
+    let task_id = TaskId::new("T001").unwrap();
+    {
+        let store = Store::open(&h.state_dir).unwrap();
+        for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+            store
+                .transition_task(&task_id, status, None, h.actor.clone(), Timestamp::now())
+                .unwrap();
+        }
+    }
+    // Recreate the pre-v0.3 Rust v2 task projection in the disposable repository.
+    let db = rusqlite::Connection::open(h.state_dir.join("state.db")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE tasks DROP COLUMN revision;
+         ALTER TABLE tasks DROP COLUMN priority;
+         ALTER TABLE tasks DROP COLUMN description;
+         ALTER TABLE tasks DROP COLUMN closure_resolution;",
+    )
+    .unwrap();
+
+    let server = h.build_server(true);
+    let csrf = server.csrf_token().unwrap();
+    let repo_url = format!("/api/v2/repositories/{}", h.repo_id);
+    let task_url = format!("{repo_url}/tasks/default/T001");
+    let (_, snapshot): (_, RepositorySnapshotResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req(&format!("{repo_url}/snapshot")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    // The public digest helper must agree with the API on legacy projections.
+    assert_eq!(
+        anvil_server::snapshot::compute_snapshot_digest_in_conn(&db, &[]).unwrap(),
+        snapshot.snapshot["digest"]
+    );
+    let version = &snapshot.workflow["versions"]["default:T001"];
+    let claim = post_json_req(
+        &format!("{task_url}/preview"),
+        csrf,
+        &json!({"action":"claim","task_version":version,"snapshot_digest":snapshot.snapshot["digest"]}),
+    );
+    let (status, preview): (_, PreviewResponseV2) =
+        read_json(server.router().oneshot(claim).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let execution = || {
+        post_json_req(
+            &format!("{repo_url}/execution/preview"),
+            csrf,
+            &json!({"operation":"run","prd_id":"default","task_id":"T001","task_version":version}),
+        )
+    };
+    let (status, _): (_, ExecutionPreviewResponseV2) =
+        read_json(server.router().oneshot(execution()).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM pragma_table_info('tasks') WHERE name='revision'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    drop(db);
+
+    // The very same server must see real revisions once a writer upgrades the schema.
+    let store = Store::open(&h.state_dir).unwrap();
+    let revised_log = revise_previewed_files(&h, &store);
+    let (status, error): (_, ApiV2ErrorEnvelope) =
+        read_json(server.router().oneshot(execution()).await.unwrap()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error.error.code, "stale_state");
+    let confirm = post_json_req(
+        &format!("{task_url}/confirm"),
+        csrf,
+        &json!({"preview_id":preview.preview_id,"confirmed":true}),
+    );
+    assert_stale_claim(
+        server.router().oneshot(confirm).await.unwrap(),
+        &store,
+        revised_log,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn web_claim_rejects_same_timestamp_revision_before_confirmation() {
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let server = h.build_server(true);
+    let confirm = preview_claim(&h, &server, &store, false).await;
+    let revised_log = revise_previewed_files(&h, &store);
+    let response = server.router().oneshot(confirm).await.unwrap();
+    assert_stale_claim(response, &store, revised_log).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn web_claim_rejects_task_revised_during_checkout_and_rolls_back_git() {
+    claim_during_checkout(false, true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn web_claim_honors_optional_board_precondition_through_checkout() {
+    claim_during_checkout(true, false).await;
+    claim_during_checkout(false, false).await;
+}
+
+#[cfg(unix)]
+async fn claim_during_checkout(bind_snapshot: bool, revise_task: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = TestHarness::new();
+    let git = |args: &[&str]| run_git_cmd(&h.repo_root, args);
+    git(&["init", "-b", "main"]);
+    git(&["commit", "--allow-empty", "-m", "base"]);
+    let worktrees = git(&["worktree", "list", "--porcelain"]);
+    let branches = git(&["branch", "--list"]);
+
+    // Pause the real checkout after preflight, before the lease can be written.
+    let hook = h.repo_root.join(".git/hooks/post-checkout");
+    std::fs::write(
+        &hook,
+        r#"#!/bin/sh
+touch "$0.started"
+attempt=0
+until test -f "$0.resume"; do
+    attempt=$((attempt + 1))
+    test "$attempt" -le 1000 || exit 1
+    sleep 0.01
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(&h.state_dir).unwrap();
+    let server = h.build_server(true);
+    let confirm = preview_claim(&h, &server, &store, bind_snapshot).await;
+    let pending = tokio::spawn(server.router().oneshot(confirm));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !hook.with_extension("started").exists() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("confirmation did not reach checkout");
+    let revised_log = if revise_task {
+        revise_previewed_files(&h, &store)
+    } else {
+        store
+            .add_small_task(
+                "Unrelated",
+                "cargo test",
+                &[],
+                h.actor.clone(),
+                Timestamp::now(),
+            )
+            .unwrap();
+        std::fs::read(store.events_log_path()).unwrap()
+    };
+    std::fs::write(hook.with_extension("resume"), "").unwrap();
+    let response = pending.await.unwrap().unwrap();
+    if !bind_snapshot && !revise_task {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            store
+                .latest_claim_for_task(&TaskId::new("T001").unwrap())
+                .unwrap()
+                .is_some()
+        );
+        return;
+    }
+    assert_stale_claim(response, &store, revised_log).await;
+    assert_eq!(git(&["worktree", "list", "--porcelain"]), worktrees);
+    assert_eq!(git(&["branch", "--list"]), branches);
 }
 
 #[tokio::test]
@@ -2496,7 +2843,7 @@ async fn refuses_symlinked_settings_file_cross_origin_get_and_sse_saturation() {
 }
 
 #[tokio::test]
-async fn task_approve_and_reject_enforce_fail_closed_trust_list_and_keys_dir() {
+async fn gap_surface_1_web_approval_requires_trust_independent_proof_and_current_source() {
     let h = TestHarness::new();
     let store = Store::open(&h.state_dir).expect("open store");
     let now = Timestamp::now();
@@ -2684,7 +3031,50 @@ async fn task_approve_and_reject_enforce_fail_closed_trust_list_and_keys_dir() {
     )
     .expect("write trust list");
 
-    // Approve T001 -> succeeds (200 OK) and transitions `needs_review -> accepted/done`!
+    // Even a trusted reviewer must approve the inspected evidence contract.
+    let source = store.managed_prd_path(&PrdId::new("PRD-default").unwrap());
+    let before = std::fs::read(store.events_log_path()).unwrap();
+    for (id, refusal) in [("T002", "evidence_gate_failed"), ("T001", "stale_revision")] {
+        let task_url = format!("/api/v2/repositories/{}/tasks/default/{id}", h.repo_id);
+        let (_, preview): (_, PreviewResponseV2) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req(
+                    &format!("{task_url}/preview"),
+                    &csrf,
+                    &TaskActionPreviewRequestV2 {
+                        action: TaskActionKind::Approve,
+                        task_version: snap.workflow["versions"][format!("default:{id}")]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                        snapshot_digest: None,
+                    },
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        if id == "T001" {
+            std::fs::write(&source, SAMPLE_PRD_MD.replace("cargo test", "cargo check")).unwrap();
+        }
+        let response = router
+            .clone()
+            .oneshot(post_json_req(
+                &format!("{task_url}/confirm"),
+                &csrf,
+                &serde_json::json!({"preview_id": preview.preview_id, "confirmed": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let (_, error): (_, ApiV2ErrorEnvelope) = read_json(response).await;
+        assert_eq!(error.error.code, refusal);
+        assert_eq!(std::fs::read(store.events_log_path()).unwrap(), before);
+    }
+    std::fs::write(&source, SAMPLE_PRD_MD).unwrap();
+
+    // Approve T001 without completing it.
     let (st, prev_ok): (_, PreviewResponseV2) = read_json(
         router
             .clone()
@@ -2728,11 +3118,7 @@ async fn task_approve_and_reject_enforce_fail_closed_trust_list_and_keys_dir() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let t1_after = store.get_task(&t1).expect("t1 after");
-    assert!(
-        matches!(t1_after.status, TaskStatus::Accepted | TaskStatus::Done),
-        "expected accepted/done, got {:?}",
-        t1_after.status
-    );
+    assert_eq!(t1_after.status, TaskStatus::Accepted);
 
     // 3. Reject T002: empty reason -> 400; valid reason -> 200 and `needs_review -> rejected`.
     let t2_ver = snap.workflow["versions"]["default:T002"]
@@ -3733,23 +4119,40 @@ Second task.
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let (st_cyc_plan, cyc_err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/plan/preview", h.repo_id),
-                &csrf,
-                &PlanPreviewRequestV2 {
-                    prd_id: Some("cyc".to_owned()),
-                    ..Default::default()
-                },
-            ))
-            .await
-            .expect("cyc plan prev"),
-    )
-    .await;
-    assert_eq!(st_cyc_plan, StatusCode::BAD_REQUEST);
-    assert_eq!(cyc_err.error.code, "dependency_cycle");
+    let store = Store::open(&h.state_dir).unwrap();
+    let prd_id = PrdId::new("PRD-cyc").unwrap();
+    let authority = anvil_core::ApprovalAuthority::human_confirmed(h.actor.clone());
+    let request = || {
+        post_json_req(
+            &format!("/api/v2/repositories/{}/plan/preview", h.repo_id),
+            &csrf,
+            &PlanPreviewRequestV2 {
+                prd_id: Some("cyc".to_owned()),
+                ..Default::default()
+            },
+        )
+    };
+    let (status, draft_error): (_, ApiV2ErrorEnvelope) =
+        read_json(router.clone().oneshot(request()).await.unwrap()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(draft_error.error.code, "prd_not_approved");
+    for state in [PrdStatus::Reviewed, PrdStatus::Approved] {
+        store
+            .transition_prd(
+                &prd_id,
+                state,
+                None,
+                (state == PrdStatus::Approved).then_some(&authority),
+                h.actor.clone(),
+                Timestamp::now(),
+            )
+            .unwrap();
+    }
+    let (status, approved_error): (_, ApiV2ErrorEnvelope) =
+        read_json(router.clone().oneshot(request()).await.unwrap()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(approved_error.error.code, "invalid_input");
+    assert!(store.list_tasks_for_prd(&prd_id).unwrap().is_empty());
 
     // 2. Non-default PRD `auth-v2` with already-prefixed `auth-v2:T010` + bare `T011` and trailing `/`.
     let auth_md = r#"# Project: Auth V2
@@ -6234,5 +6637,374 @@ async fn host_diagnostics_merges_redacted_events_jsonl_tails_score_jobs_and_cont
     assert!(
         !diag_json.contains("Users\\\\op\\\\secret.pem") && !diag_json.contains("secret.pem"),
         "Windows absolute filesystem path leaked into /api/v2/host"
+    );
+}
+
+#[tokio::test]
+async fn web_cannot_borrow_a_stored_session_to_start_renew_or_release_a_lease() {
+    use serde_json::json;
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let server = h.build_server(true);
+    let task_id = TaskId::new("T001").unwrap();
+    let now = Timestamp::now();
+    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(&task_id, status, None, h.actor.clone(), now)
+            .unwrap();
+    }
+    let session = "session-of-original-client";
+    store
+        .claim_task(ClaimTaskInput {
+            task_id,
+            holder: h.actor.clone(),
+            claim_id: anvil_core::ClaimId::new("CLM-BOUND").unwrap(),
+            identity: ClaimIdentity {
+                session_id: Some(session.into()),
+                ..Default::default()
+            },
+            lease_ttl_secs: 60,
+            max_claim_age_secs: 240,
+            now,
+        })
+        .unwrap();
+    let before = std::fs::read(store.events_log_path()).unwrap();
+    let csrf = server.csrf_token().unwrap();
+    let repo_url = format!("/api/v2/repositories/{}", h.repo_id);
+    let (_, snapshot): (_, RepositorySnapshotResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req(&format!("{repo_url}/snapshot")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let task_url = format!("{repo_url}/tasks/default/T001");
+    let (_, inspection): (_, TaskInspectionResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req(&format!("{task_url}/inspection")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(inspection.claim_telemetry.unwrap().session_id.is_some());
+    let board_actions = snapshot.workflow["actions"]["default:T001"]
+        .as_array()
+        .unwrap();
+    for action in ["start", "release", "renew"] {
+        assert!(
+            !board_actions.iter().any(|entry| entry["id"] == action),
+            "{action}"
+        );
+        assert!(
+            !inspection.actions.iter().any(|entry| entry["id"] == action),
+            "{action}"
+        );
+    }
+    for (url, input) in [
+        (
+            task_url.clone(),
+            json!({"action":"start","task_version":snapshot.workflow["versions"]["default:T001"]}),
+        ),
+        (
+            format!("{task_url}/claim/renew"),
+            json!({"claim_id":"CLM-BOUND"}),
+        ),
+        (
+            task_url,
+            json!({"action":"release","task_version":snapshot.workflow["versions"]["default:T001"]}),
+        ),
+    ] {
+        let preview = post_json_req(&format!("{url}/preview"), csrf, &input);
+        let (status, preview): (_, PreviewResponseV2) =
+            read_json(server.router().oneshot(preview).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        let confirm = post_json_req(
+            &format!("{url}/confirm"),
+            csrf,
+            &json!({"preview_id":preview.preview_id,"confirmed":true}),
+        );
+        let response = server.router().oneshot(confirm).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let (_, error): (_, ApiV2ErrorEnvelope) = read_json(response).await;
+        assert_eq!(error.error.code, "stale_claim");
+        assert!(!error.error.message.contains(session));
+        assert_eq!(std::fs::read(store.events_log_path()).unwrap(), before);
+    }
+    // A blocked task retains the original session-bound claim.
+    store
+        .transition_task(
+            &TaskId::new("T001").unwrap(),
+            TaskStatus::Blocked,
+            Some("Waiting".into()),
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let before = std::fs::read(store.events_log_path()).unwrap();
+    let (_, snapshot): (_, RepositorySnapshotResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req(&format!("{repo_url}/snapshot")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let url = format!("{repo_url}/tasks/default/T001");
+    let preview = post_json_req(
+        &format!("{url}/preview"),
+        csrf,
+        &json!({"action":"resume","task_version":snapshot.workflow["versions"]["default:T001"]}),
+    );
+    let (_, preview): (_, PreviewResponseV2) =
+        read_json(server.router().oneshot(preview).await.unwrap()).await;
+    let confirm = post_json_req(
+        &format!("{url}/confirm"),
+        csrf,
+        &json!({"preview_id":preview.preview_id,"confirmed":true}),
+    );
+    let response = server.router().oneshot(confirm).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(store.events_log_path()).unwrap(), before);
+}
+
+#[tokio::test]
+async fn unplanned_tasks_and_a_user_prd_named_small_have_distinct_web_identities() {
+    use serde_json::json;
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let server = h.build_server(true);
+    let now = Timestamp::now();
+    let id = store
+        .add_small_task("Standalone", "cargo test", &[], h.actor.clone(), now)
+        .unwrap();
+    let owner = store.get_task(&id).unwrap().prd_id;
+    let slug = anvil_actions::workspace::prd_slug(&owner);
+    let user_id = PrdId::new("PRD-small").unwrap();
+    create_prd_document(&server, &h.repo_id, "small", SAMPLE_PRD_MD).await;
+    store
+        .transition_prd(
+            &user_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+    let authority = anvil_core::ApprovalAuthority::human_confirmed(h.actor.clone());
+    store
+        .transition_prd(
+            &user_id,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+    let planned = anvil_actions::plan::plan(
+        &store,
+        &store.get_prd(&user_id).unwrap(),
+        SAMPLE_PRD_MD,
+        false,
+        h.actor.clone(),
+        now,
+    )
+    .unwrap()
+    .created_tasks;
+    assert_eq!(id.as_str(), "small:T001");
+    assert_eq!(planned[0].as_str(), "PRD-small:T001");
+
+    // Only the planned PRD-small:T002 exists. An unresolved public reference to
+    // small:T002 must not draw a dependency edge to that separate task.
+    assert_eq!(planned[1].as_str(), "PRD-small:T002");
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: TaskId::new("PRD-small:T099").unwrap(),
+                prd_id: user_id.clone(),
+                title: "Follow up".into(),
+                acceptance_criteria: vec!["Verified".into()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: vec![
+                    id.clone(),
+                    TaskId::new("small:T002").unwrap(),
+                    planned[1].clone(),
+                ],
+                verification_contract: VerificationContract::default(),
+            },
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+
+    // A file named after the internal owner is never an authoritative source.
+    std::fs::write(store.managed_prd_path(&owner), SAMPLE_PRD_MD).unwrap();
+    let csrf = server.csrf_token().unwrap();
+    let base = format!("/api/v2/repositories/{}", h.repo_id);
+    let get = |path: &str| server.router().oneshot(get_req(&format!("{base}/{path}")));
+    let post = |path: &str, body: Value| {
+        server
+            .router()
+            .oneshot(post_json_req(&format!("{base}/{path}"), csrf, &body))
+    };
+    let (_, board): (_, RepositorySnapshotResponseV2) =
+        read_json(get("snapshot").await.unwrap()).await;
+    let payload = &board.snapshot["payload"];
+    assert!(
+        !payload["prds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == owner.as_str())
+    );
+    let followup = payload["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == "PRD-small:T099")
+        .unwrap();
+    let (_, inspection): (_, TaskInspectionResponseV2) =
+        read_json(get("tasks/small/T099/inspection").await.unwrap()).await;
+    let expected = json!([
+        {"prd_id":slug,"task_id":"T001"},
+        {"prd_id":"small","task_id":"small:T002"},
+        {"prd_id":"small","task_id":"T002"}
+    ]);
+    assert_eq!(followup["dependency_refs"], expected);
+    assert_eq!(inspection.task["dependency_refs"], expected);
+    for (campaign, expected, unplanned) in [(slug, &id, true), ("small", &planned[0], false)] {
+        let row = payload["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["prd_id"] == campaign && row["local_id"] == "T001")
+            .unwrap();
+        assert_eq!(row["id"], expected.as_str());
+        assert_eq!(row["unplanned"], unplanned);
+        let (status, inspection): (_, TaskInspectionResponseV2) = read_json(
+            get(&format!("tasks/{campaign}/T001/inspection"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(inspection.stored_task_id, expected.as_str());
+        assert_eq!(inspection.task["unplanned"], unplanned);
+        assert_eq!(inspection.task["feature_ref"].is_null(), unplanned);
+    }
+    for path in [
+        format!("prds/{slug}"),
+        "tasks/small/small:T001/inspection".to_owned(),
+        format!("tasks/{slug}/PRD-small:T001/inspection"),
+    ] {
+        assert_eq!(
+            get(&path).await.unwrap().status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    let before = store.canonical_snapshot().unwrap();
+    let rejected = post(
+        &format!("prds/{slug}/actions/preview"),
+        json!({
+            "action": "approve", "expected_revision": 1,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+
+    let path = format!("tasks/{slug}/T001");
+    let (status, preview): (_, PreviewResponseV2) = read_json(
+        post(
+            &format!("{path}/preview"),
+            json!({
+                "action":"claim", "task_version":board.workflow["versions"][format!("{slug}:T001")]
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let confirm = post(
+        &format!("{path}/confirm"),
+        json!({
+            "preview_id":preview.preview_id, "confirmed":true
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(confirm.status(), StatusCode::OK);
+    let (_, claimed_board): (_, RepositorySnapshotResponseV2) =
+        read_json(get("snapshot").await.unwrap()).await;
+    let (_, claimed): (_, TaskInspectionResponseV2) =
+        read_json(get(&format!("{path}/inspection")).await.unwrap()).await;
+    assert!(claimed.claim_telemetry.unwrap().session_id.is_none());
+    let board_actions = claimed_board.workflow["actions"][format!("{slug}:T001")]
+        .as_array()
+        .unwrap();
+    for action in ["start", "release"] {
+        assert!(
+            board_actions.iter().any(|entry| entry["id"] == action),
+            "{action}"
+        );
+        assert!(
+            claimed.actions.iter().any(|entry| entry["id"] == action),
+            "{action}"
+        );
+    }
+    let claim_id = store.get_task(&id).unwrap().active_claim_id.unwrap();
+    assert_eq!(
+        store.get_task(&planned[0]).unwrap().status,
+        TaskStatus::Drafted
+    );
+    store
+        .submit_evidence(
+            &id,
+            &claim_id,
+            EvidenceBundle {
+                command_proofs: vec![CommandProof {
+                    id: ProofId::new("PRF-standalone").unwrap(),
+                    command: "cargo test".into(),
+                    exit_code: 0,
+                    stdout_sha256: sha256_hex(b"ok"),
+                    stderr_sha256: sha256_hex(b""),
+                    duration_ms: 1,
+                    recorded_at: Timestamp::now(),
+                    working_dir_rel: None,
+                }],
+                diff_proofs: vec![],
+                assertion_proofs: vec![],
+            },
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let inbox = read_prd_inbox(&server).await;
+    assert_eq!(inbox.tasks.len(), 1);
+    assert_eq!(inbox.tasks[0].stored_task_id, id.as_str());
+    assert!(inbox.tasks[0].unplanned);
+
+    let allocated = store
+        .add_small_task(
+            "Previously missing",
+            "cargo test",
+            &[],
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    assert_eq!(allocated.as_str(), "small:T002");
+    let (_, inspection): (_, TaskInspectionResponseV2) =
+        read_json(get("tasks/small/T099/inspection").await.unwrap()).await;
+    assert_eq!(
+        inspection.task["dependency_refs"][1],
+        json!({"prd_id":slug,"task_id":"T002"})
     );
 }

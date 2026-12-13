@@ -23,7 +23,8 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-const EXPECTED_TOOLS: [&str; 10] = [
+const EXPECTED_TOOLS: [&str; 11] = [
+    "add_task",
     "apply",
     "claim",
     "get_packet",
@@ -320,7 +321,7 @@ async fn query_tools(client: &str) -> Value {
         let name = &tool["name"];
         assert_eq!(
             tool["annotations"]["openWorldHint"],
-            name == "claim" || name == "submit"
+            name == "add_task" || name == "claim" || name == "submit"
         );
         if name == "submit" || name == "apply" || name == "parse_prd" {
             assert_eq!(tool["annotations"]["destructiveHint"], true);

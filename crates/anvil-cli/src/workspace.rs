@@ -232,6 +232,9 @@ impl CliError {
                 if let Some(detail) = refusal.detail() {
                     error["detail"] = json!(detail);
                 }
+                if let Some(id) = refusal.created_task_id() {
+                    error["created_task_id"] = json!(id);
+                }
                 if let Some(holder) = refusal.holder() {
                     error["holder"] = json!(holder);
                 }

@@ -257,7 +257,7 @@ export function PrdEditor({
         </div>
 
         <div className="cockpit-action-row">
-          {workflowEnabled && prd.status === "draft" && (
+          {canEdit && !dirty && !saving && prd.status === "draft" && (
             <button
               type="button"
               className="btn-secondary"
@@ -272,7 +272,7 @@ export function PrdEditor({
               Mark Reviewed
             </button>
           )}
-          {workflowEnabled && prd.status === "reviewed" && (
+          {canEdit && !dirty && !saving && prd.status === "reviewed" && (
             <button
               type="button"
               className="btn-primary"

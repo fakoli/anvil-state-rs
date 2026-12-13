@@ -83,13 +83,13 @@ export function ColumnsView({
     const matching = pickActionForColumn(actions, targetColumn);
     if (!matching) {
       onRefuseTransition(
-        `Task ${task.task_id} (${task.status}) cannot move directly to ${targetColumn}.`,
+        `Task ${task.id} (${task.status}) cannot move directly to ${targetColumn}.`,
       );
       return;
     }
     const taskVersion = versions[task.key];
     if (!taskVersion) {
-      onRefuseTransition(`Task ${task.task_id} is missing a current workflow version token.`);
+      onRefuseTransition(`Task ${task.id} is missing a current workflow version token.`);
       return;
     }
     onRequestTransition(task, matching, taskVersion);
@@ -173,7 +173,7 @@ export function ColumnsView({
                       onClick={() => onSelectTask(task)}
                     >
                       <span className="kanban-card-top">
-                        <span className="task-id-pill">{task.task_id}</span>
+                        <span className="task-id-pill">{task.id}</span>
                         <span className={`priority-pill is-${task.priority}`}>{task.priority}</span>
                       </span>
                       <span className="kanban-card-title">{task.title}</span>
@@ -187,7 +187,7 @@ export function ColumnsView({
                     {workflowEnabled && actions.length > 0 && taskVersion && (
                       <div className="kanban-card-actions">
                         <select
-                          aria-label={`Move ${task.task_id}`}
+                          aria-label={`Move ${task.id}`}
                           className="move-select"
                           value=""
                           onChange={(e) => {

@@ -1,6 +1,15 @@
-import type { TaskActionPreviewRequestV2 } from "./schema.generated";
+import { TASK_ACTIONS, type ClaimTelemetryV2, type TaskActionPreviewRequestV2 } from "./schema.generated";
 
 export type TaskActionId = TaskActionPreviewRequestV2["action"];
+
+export function normalizePrdTargetKey(prdId: string): string {
+  return prdId.replace(/^PRD-/, "");
+}
+
+export function isWebTaskAction(value: unknown, sessionId?: string | null): value is TaskActionId {
+  if (sessionId != null && (value === "start" || value === "release")) return false;
+  return TASK_ACTIONS.some((id) => id === value);
+}
 
 export type KanbanColumnId =
   | "backlog"
@@ -11,6 +20,7 @@ export type KanbanColumnId =
   | "closed";
 
 export interface PrdEntry {
+  unplanned?: boolean;
   prd_id: string;
   title: string;
   status: string;
@@ -30,6 +40,9 @@ export interface TaskDepRef {
 }
 
 export interface TaskEntry {
+  // The stored public ID can differ from the slug/local key used by workflow and routes.
+  id: string;
+  unplanned: boolean;
   key: string;
   prd_id: string;
   task_id: string;
@@ -116,6 +129,7 @@ function asString(val: unknown, fallback = ""): string {
 export function parseSnapshotData(
   snapshotObj: Record<string, unknown>,
   workflowObj: Record<string, unknown>,
+  claimTelemetry: Record<string, ClaimTelemetryV2> = {},
 ): ParsedSnapshot {
   const payloadObj = asRecord(snapshotObj.payload) ?? snapshotObj;
   const rawPrds = Array.isArray(payloadObj.prds) ? payloadObj.prds : [];
@@ -159,6 +173,7 @@ export function parseSnapshotData(
     });
   }
 
+  const unplannedLists = new Set<string>();
   const rawTasks = Array.isArray(payloadObj.tasks) ? payloadObj.tasks : [];
   const tasks: TaskEntry[] = [];
   for (const item of rawTasks) {
@@ -169,11 +184,12 @@ export function parseSnapshotData(
     const ref = asRecord(rec.ref);
     const prdRef = asRecord(rec.prd_ref);
     const featureRef = asRecord(rec.feature_ref);
-    const prdId = asString(prdRef?.prd_id, asString(ref?.prd_id, "default"));
+    const prdId = asString(prdRef?.prd_id, asString(ref?.prd_id, asString(rec.prd_id, "default")));
     const taskId = asString(rec.local_id, asString(ref?.task_id, asString(rec.id)));
     if (!taskId) {
       continue;
     }
+    if (rec.unplanned === true) unplannedLists.add(prdId);
     const deps: TaskDepRef[] = [];
     if (Array.isArray(rec.dependency_refs)) {
       for (const depRaw of rec.dependency_refs) {
@@ -194,6 +210,8 @@ export function parseSnapshotData(
       : [];
 
     tasks.push({
+      id: asString(rec.id) || taskId,
+      unplanned: rec.unplanned === true,
       key: `${prdId}:${taskId}`,
       prd_id: prdId,
       task_id: taskId,
@@ -205,6 +223,11 @@ export function parseSnapshotData(
       acceptance_criteria: criteria,
       closure_resolution: asString(closureRec?.resolution) || null,
     });
+  }
+
+  // The small list owns tasks but has no editable PRD document.
+  for (const prdId of unplannedLists) {
+    prds.push({ prd_id: prdId, title: "Small tasks", status: "unplanned", unplanned: true });
   }
 
   const workflowEnabled = workflowObj.enabled === true;
@@ -228,9 +251,9 @@ export function parseSnapshotData(
       if (!a) {
         continue;
       }
-      const id = asString(a.id) as TaskActionId;
+      const id = a.id;
       const column = asString(a.column) as KanbanColumnId;
-      if (id && column) {
+      if (isWebTaskAction(id, claimTelemetry[k]?.session_id) && column) {
         parsedActions.push({
           id,
           label: asString(a.label, id),

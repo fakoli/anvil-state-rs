@@ -83,6 +83,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
                   local_id: "T001",
                   prd_ref: { prd_id: "default" },
                   title: "Verify review cockpit",
@@ -118,6 +119,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
           editable: false,
           editability_reason: "Pending review",
           task: {
+            unplanned: false,
             id: "T001",
             title: "Verify review cockpit",
             status: "needs_review",
@@ -314,6 +316,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T002" },
+                  unplanned: false,
                   local_id: "T002",
                   prd_ref: { prd_id: "default" },
                   title: "Invalidated task",
@@ -340,6 +343,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
           revision: 1,
           editable: false,
           task: {
+            unplanned: false,
             id: "T002",
             title: "Invalidated task",
             status: "needs_review",
@@ -388,12 +392,12 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
     expect(screen.queryByText("reopener")).toBeNull();
   });
 
-  it("renders claim harness badges, expiring TTL warning, Preview -> Confirm Renew/Release, and Claims & Conflicts / Merge-Check inspector", async () => {
+  it.each([true, false])("allows web lease actions only for unbound claims (session-bound=%s)", async (bound) => {
     const now = Date.now();
     let currentTelemetry = {
       claim_id: "C9001",
-      claimed_by: "t005-dev",
-      session_id: "codex:sess-42",
+      claimed_by: "codex-dev",
+      session_id: bound ? "codex:sess-42" : null,
       created_at: new Date(now - 30 * 60_000).toISOString(),
       lease_expires_at: new Date(now + 10 * 60_000).toISOString(),
       last_heartbeat_at: new Date(now - 5 * 60_000).toISOString(),
@@ -458,6 +462,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T010" },
+                  unplanned: false,
                   local_id: "T010",
                   prd_ref: { prd_id: "default" },
                   title: "Claimed UI Task",
@@ -479,6 +484,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
             versions: { "default:T010": "v".repeat(64) },
             actions: {
               "default:T010": [
+                { id: "start", label: "Start", column: "active", requires_reason: false },
                 { id: "release", label: "Release", column: "ready", requires_reason: false },
               ],
             },
@@ -495,6 +501,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
           revision: 1,
           editable: true,
           task: {
+            unplanned: false,
             id: "T010",
             title: "Claimed UI Task",
             status: "claimed",
@@ -502,11 +509,14 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
             description: "Inspect claim telemetry",
             updated_at: new Date(now).toISOString(),
           },
-          actions: [{ id: "release", label: "Release", column: "ready", requires_reason: false }],
+          actions: [
+            { id: "start", label: "Start", column: "active", requires_reason: false },
+            { id: "release", label: "Release", column: "ready", requires_reason: false },
+          ],
           execution: {},
           evidence: null,
           claim_telemetry: currentTelemetry,
-          attempt_view: { current: { claim: { id: "C9001", claimed_by: "t005-dev" } } },
+          attempt_view: { current: { claim: { id: "C9001", claimed_by: "codex-dev" } } },
           evidence_preflight: {},
           reviews: [],
           git_diff: { available: false, files_changed_count: 0 },
@@ -575,8 +585,8 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
           active_claims: [
             {
               ...currentTelemetry,
-              prd_id: "default",
-              task_id: "default:T010",
+              prd_id: "PRD-default",
+              task_id: "T010",
               local_task_id: "T010",
               branch: "agent/t010-ui",
             },
@@ -625,7 +635,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
       return jsonResponse({});
     });
 
-    expect(inferHarnessLabel("t005-dev", "codex:sess-42")).toBe("codex");
+    expect(inferHarnessLabel("codex-dev", "codex:sess-42")).toBe("codex");
     expect(formatRemainingLease(new Date(now + 10 * 60_000).toISOString(), now).isExpiring).toBe(
       true,
     );
@@ -635,7 +645,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
 
     // List row shows harness/actor badge, expiring TTL warning, 2x renewed, and progress phase
     const listTelemetry = await screen.findByTestId("claim-telemetry-list");
-    expect(within(listTelemetry).getByText("t005-dev")).toBeTruthy();
+    expect(within(listTelemetry).getByText("codex-dev")).toBeTruthy();
     expect(within(listTelemetry).getByText("codex")).toBeTruthy();
     expect(within(listTelemetry).getByText("2x renewed")).toBeTruthy();
     expect(within(listTelemetry).getByText("implementing_ui")).toBeTruthy();
@@ -646,7 +656,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Board" }));
     const boardCard = screen.getByTestId("kanban-card-T010");
     const boardTelemetry = within(boardCard).getByTestId("claim-telemetry-board");
-    expect(within(boardTelemetry).getByText("t005-dev")).toBeTruthy();
+    expect(within(boardTelemetry).getByText("codex-dev")).toBeTruthy();
     expect(within(boardTelemetry).getByText("2x renewed")).toBeTruthy();
     expect(within(boardTelemetry).getByText("implementing_ui")).toBeTruthy();
 
@@ -655,6 +665,16 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
     const detailTelemetry = await screen.findByTestId("claim-telemetry-detail");
     expect(within(detailTelemetry).getByText("C9001")).toBeTruthy();
     expect(within(detailTelemetry).getByText("2x renewed")).toBeTruthy();
+
+    if (bound) {
+      expect(within(boardCard).queryByRole("combobox")).toBeNull();
+      fireEvent.click(screen.getByRole("tab", { name: "Versions & Activity" }));
+      expect(screen.queryByRole("button", { name: /^(Start|Release|Renew claim lease|Release claim)$/ })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Claims & Conflicts" }));
+      await screen.findByText("Web Shared UI");
+      expect(screen.queryAllByRole("button", { name: /^(Renew claim lease|Release claim)$/ })).toHaveLength(0);
+      return;
+    }
 
     // Click Renew -> Preview -> Confirm -> immediate TTL + renewal_count update
     fireEvent.click(within(detailTelemetry).getByRole("button", { name: "Renew claim lease" }));
@@ -685,6 +705,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
       name: "Active Claims and Conflicts",
     });
     expect(within(claimsRegion).getByText("Web Shared UI")).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "Active claims" })).getByText("T010")).toBeTruthy();
     expect(within(claimsRegion).getByText("1 active")).toBeTruthy();
     expect(within(claimsRegion).getAllByText("agent/t010-ui").length).toBeGreaterThanOrEqual(1);
 
