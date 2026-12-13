@@ -7,12 +7,13 @@ use std::path::{Path, PathBuf};
 
 use anvil_core::{
     ActiveClaimRef, ApprovalAuthority, ClaimStatus, GovernorConfig, MAX_PRD_BYTES, MAX_TITLE_BYTES,
-    OfferCandidate, OfferRequest, ParsedPrd, PrdDecisionError, PrdId, PrdParseError, PrdStatus,
-    ReadinessProfile, ReadinessProfileError, ReviewTierThresholds, RiskCeiling, ScoringInput,
-    TaskPriority, TaskStatus, TaskType, Timestamp, TransitionError, apply_prd_decision_resolution,
-    assess_behavioral_readiness_with_profile, contains_secret_literal, derive_review_tier,
-    diagnose_next_offer, extract_prd_decisions_from_parsed, parse_prd, redact_text, score_task,
-    sha256_hex, within_risk_ceiling,
+    OfferCandidate, OfferRequest, ParsedPrd, PrdDecisionError, PrdDecisionsReport, PrdId,
+    PrdParseError, PrdStatus, ReadinessProfile, ReadinessProfileError, ReadinessReport,
+    ReviewTierThresholds, RiskCeiling, ScoringInput, TaskPriority, TaskStatus, TaskType, Timestamp,
+    TransitionError, apply_prd_decision_resolution, assess_behavioral_readiness_with_profile,
+    contains_secret_literal, derive_review_tier, diagnose_next_offer,
+    extract_prd_decisions_from_parsed, parse_prd, redact_text, score_task, sha256_hex,
+    within_risk_ceiling,
 };
 use anvil_store::{
     ParsedPrdSyncMetadata, PrdSyncOutcome, Store, StoreError, TaskView, TransitionTaskInput,
@@ -23,8 +24,8 @@ use serde_json::{Value, json};
 
 use crate::workspace::{
     CliError, GlobalOpts, ResolvedWorkspace, normalize_prd_input, read_bounded_utf8_with_limit,
-    resolve_actor, resolve_target_prd, resolve_task_id, validate_symlink_safe_out_dir,
-    write_symlink_safe_file,
+    resolve_actor, resolve_target_prd, resolve_target_prd_from_views, resolve_task_id,
+    validate_symlink_safe_out_dir, write_symlink_safe_file,
 };
 
 /// Keep invalid profiles in the CLI's typed error envelope, including under --json.
@@ -140,13 +141,16 @@ pub enum PrdCommand {
         #[arg(long)]
         file: Option<PathBuf>,
     },
-    /// Show detailed 4-tuple revision lineage and managed source path for a PRD.
+    /// Show the managed source path, revision lineage, advisory readiness and open decisions.
     Show {
         /// PRD ID (defaults to `--prd`, single PRD, or `PRD-default`).
         #[arg(long)]
         id: Option<String>,
+        /// Advisory checks to run against the current managed revision.
+        #[arg(long, default_value = "standard", value_parser = ProfileParser)]
+        profile: Result<ReadinessProfile, ReadinessProfileError>,
     },
-    /// List all PRDs with their status, revision, and canonical managed file paths.
+    /// List each PRD's ID, state, active task holders and title.
     List,
     /// Transition a PRD (`draft -> reviewed`, or `reviewed -> approved` with `--approve`).
     Review {
@@ -520,18 +524,8 @@ pub(super) fn handle_assess(
     let source_path = resolve_scoped_prd_source_file(ws, &prd_id, file.as_deref())?;
     let (_, parsed) = read_and_parse_prd_file(&source_path)?;
     let report = assess_behavioral_readiness_with_profile(&parsed, profile);
-    let mut lines = vec![format!(
-        "PRD readiness assessment for {prd_id}: {} finding(s) (advisory, {profile})",
-        report.findings.len()
-    )];
-    for finding in &report.findings {
-        lines.push(format!(
-            "  [{}] {}: {} {}",
-            finding.id, finding.location, finding.message, finding.challenge_question
-        ));
-    }
     Ok((
-        lines.join("\n"),
+        render_readiness(&prd_id, &report),
         json!({
             "prd_id": prd_id,
             "source_sha256": parsed.source_sha256,
@@ -542,19 +536,61 @@ pub(super) fn handle_assess(
     ))
 }
 
+fn render_readiness(prd_id: &PrdId, report: &ReadinessReport) -> String {
+    let mut lines = vec![format!(
+        "PRD readiness assessment for {prd_id}: {} finding(s) (advisory, {})",
+        report.findings.len(),
+        report.profile
+    )];
+    for finding in &report.findings {
+        lines.push(format!(
+            "  [{}] {}: {} {}",
+            finding.id, finding.location, finding.message, finding.challenge_question
+        ));
+    }
+    lines.join("\n")
+}
+
+fn render_open_decisions(prd_id: &PrdId, report: &PrdDecisionsReport) -> String {
+    let count = report.decisions.len();
+    if count == 0 {
+        return format!("PRD {prd_id}: 0 open decision(s)");
+    }
+    let needs_decision = report
+        .counts_by_kind
+        .get("needs_decision")
+        .copied()
+        .unwrap_or(0);
+    let open_question = report
+        .counts_by_kind
+        .get("open_question")
+        .copied()
+        .unwrap_or(0);
+    let mut lines = vec![format!(
+        "PRD {prd_id}: {count} open decision(s) ({needs_decision} needs_decision, {open_question} open_question)"
+    )];
+    for item in &report.decisions {
+        lines.push(format!(
+            "  [{}] ({}) {}: {}",
+            item.id, item.kind, item.location, item.text
+        ));
+    }
+    lines.join("\n")
+}
+
 pub fn handle_prd(
     action: PrdCommand,
     global: &GlobalOpts,
     ws: &ResolvedWorkspace,
     now: Timestamp,
 ) -> Result<(String, Value), CliError> {
-    let store = Store::open(&ws.state_dir)?;
     match action {
         PrdCommand::Create {
             id,
             title,
             content_sha256,
         } => {
+            let store = Store::open(&ws.state_dir)?;
             let prd_id = match id.as_deref().or(global.prd.as_deref()) {
                 Some(raw) => normalize_prd_input(raw)?,
                 None => PrdId::new("PRD-default")?,
@@ -575,6 +611,7 @@ pub fn handle_prd(
             ))
         }
         PrdCommand::Parse { id, file } => {
+            let store = Store::open(&ws.state_dir)?;
             let prd_id = match id.as_deref().or(global.prd.as_deref()) {
                 Some(raw) => normalize_prd_input(raw)?,
                 None => PrdId::new("PRD-default")?,
@@ -643,6 +680,7 @@ pub fn handle_prd(
             ))
         }
         PrdCommand::FindDecisions { id, file } => {
+            let store = Store::open(&ws.state_dir)?;
             let prd_id = match id.as_deref().or(global.prd.as_deref()) {
                 Some(raw) => normalize_prd_input(raw)?,
                 None => match resolve_target_prd(&store, None) {
@@ -655,31 +693,7 @@ pub fn handle_prd(
             let (raw_text, parsed) = read_and_parse_prd_file(&source_path)?;
             let report = extract_prd_decisions_from_parsed(prd_id.as_str(), &raw_text, &parsed);
             let count = report.decisions.len();
-            let text = if count == 0 {
-                format!("PRD {prd_id}: 0 open decision(s)")
-            } else {
-                let mut lines = Vec::with_capacity(count + 1);
-                let nd_count = report
-                    .counts_by_kind
-                    .get("needs_decision")
-                    .copied()
-                    .unwrap_or(0);
-                let oq_count = report
-                    .counts_by_kind
-                    .get("open_question")
-                    .copied()
-                    .unwrap_or(0);
-                lines.push(format!(
-                    "PRD {prd_id}: {count} open decision(s) ({nd_count} needs_decision, {oq_count} open_question)"
-                ));
-                for item in &report.decisions {
-                    lines.push(format!(
-                        "  [{}] ({}) {}: {}",
-                        item.id, item.kind, item.location, item.text
-                    ));
-                }
-                lines.join("\n")
-            };
+            let text = render_open_decisions(&prd_id, &report);
             Ok((
                 text,
                 json!({
@@ -698,6 +712,7 @@ pub fn handle_prd(
             id,
             file,
         } => {
+            let store = Store::open(&ws.state_dir)?;
             let prd_id = match id.as_deref().or(global.prd.as_deref()) {
                 Some(raw) => normalize_prd_input(raw)?,
                 None => match resolve_target_prd(&store, None) {
@@ -802,20 +817,32 @@ pub fn handle_prd(
                 }),
             ))
         }
-        PrdCommand::Show { id } => {
-            let prd_id = resolve_target_prd(&store, id.as_deref().or(global.prd.as_deref()))?;
+        PrdCommand::Show { id, profile } => {
+            let profile = profile.map_err(|err| CliError::InvalidInput(err.to_string()))?;
+            let store = super::open_lookup(ws)?;
+            let prd_id = match id
+                .as_deref()
+                .or(global.prd.as_deref())
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+            {
+                Some(raw) => normalize_prd_input(raw)?,
+                None => resolve_target_prd_from_views(store.list_prds()?)?,
+            };
             let mut lineage = store.get_prd_lineage(&prd_id)?;
             let managed_path = ws.managed_prd_path(&prd_id);
             let approval_current = lineage.is_approval_current();
-            let context = if fs::symlink_metadata(&ws.managed_prds_dir)
+            // All three views use one verified read. Never substitute a checkout draft.
+            let source = if fs::symlink_metadata(&ws.managed_prds_dir)
                 .is_ok_and(|meta| meta.is_dir())
                 && fs::symlink_metadata(&managed_path).is_ok_and(|meta| meta.is_file())
             {
-                read_bounded_utf8_with_limit(&managed_path, MAX_PRD_BYTES)
+                read_and_parse_prd_file(&managed_path)
                     .ok()
-                    .and_then(|source| lineage.current_rich_context(&sha256_hex(source.as_bytes())))
-                    .and_then(anvil_core::PrdRichContext::for_display)
-                    .cloned()
+                    .filter(|(_, parsed)| {
+                        lineage.matches_managed_source(Some(parsed))
+                            && parsed.rich_context.for_display().is_some()
+                    })
             } else {
                 None
             };
@@ -832,59 +859,87 @@ pub fn handle_prd(
                 lineage.title,
                 managed_path.display()
             );
-            if let Some(context) = &context {
-                for section in &context.sections {
+            let (readiness, open_decisions, context) = if let Some((markdown, parsed)) = source {
+                let readiness = assess_behavioral_readiness_with_profile(&parsed, profile);
+                let decisions =
+                    extract_prd_decisions_from_parsed(prd_id.as_str(), &markdown, &parsed);
+                text.push('\n');
+                text.push_str(&render_readiness(&prd_id, &readiness));
+                text.push('\n');
+                text.push_str(&render_open_decisions(&prd_id, &decisions));
+                for section in &parsed.rich_context.sections {
                     text.push_str(&format!("\n\n## {}\n", section.heading));
                     for block in &section.blocks {
                         text.push_str(&block.markdown);
                     }
                 }
-            } else if !lineage.revisions.is_empty() {
-                text.push_str("\nRich context unavailable: managed source is missing, unreadable, out of date or requires redaction.");
-            }
+                (
+                    Some(readiness),
+                    Some(decisions.decisions),
+                    Some(parsed.rich_context),
+                )
+            } else {
+                text.push_str("\nReadiness and open decisions unavailable. Rich context unavailable because the managed source is missing, unreadable, out of date or requires redaction.");
+                (None, None, None)
+            };
             Ok((
-                text,
-                json!({
+                redact_text(&text),
+                anvil_core::redact_json_value(&json!({
                     "prd_id": lineage.prd_id,
                     "revision": lineage.current.revision,
                     "source_sha256": lineage.current.source_sha256,
                     "rich_context": context,
+                    "readiness": readiness,
+                    "open_decisions": open_decisions,
                     "managed_prd_path": managed_path.display().to_string(),
                     "is_approval_current": approval_current,
                     "lineage": lineage,
-                }),
+                })),
             ))
         }
         PrdCommand::List => {
+            let store = super::open_lookup(ws)?;
             let prds = store.list_prds()?;
-            let items: Vec<Value> = prds
-                .iter()
-                .map(|p| {
-                    let managed = ws.managed_prd_path(&p.prd_id);
-                    if global.full {
-                        let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
-                        if let Some(obj) = v.as_object_mut() {
-                            obj.insert(
-                                "managed_prd_path".to_owned(),
-                                Value::String(managed.display().to_string()),
-                            );
-                        }
-                        v
-                    } else {
-                        json!({
-                            "prd_id": p.prd_id,
-                            "title": p.title,
-                            "status": p.status,
-                            "revision": p.revision,
-                            "approved_revision": p.approved_revision,
-                            "managed_prd_path": managed.display().to_string(),
-                        })
-                    }
-                })
-                .collect();
-            let text = format!("{} PRD(s)", prds.len());
+            let mut holders_by_prd = BTreeMap::<PrdId, BTreeSet<String>>::new();
+            for claim in super::live_claims(&store)? {
+                holders_by_prd
+                    .entry(claim.prd_id)
+                    .or_default()
+                    .insert(claim.holder.to_string());
+            }
+            let mut rows = Vec::with_capacity(prds.len());
+            let mut items = Vec::with_capacity(prds.len());
+            for prd in prds {
+                let holders: Vec<_> = holders_by_prd
+                    .remove(&prd.prd_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                rows.push(super::lookup_row(
+                    prd.prd_id.as_str(),
+                    &prd.status.to_string(),
+                    &holders,
+                    &prd.title,
+                    false,
+                ));
+                let mut item = if global.full {
+                    serde_json::to_value(&prd)?
+                } else {
+                    json!({
+                        "prd_id": prd.prd_id,
+                        "title": prd.title,
+                        "status": prd.status,
+                        "revision": prd.revision,
+                        "approved_revision": prd.approved_revision,
+                    })
+                };
+                item["managed_prd_path"] =
+                    json!(ws.managed_prd_path(&prd.prd_id).display().to_string());
+                item["holders"] = json!(holders);
+                items.push(item);
+            }
             Ok((
-                text,
+                rows.join("\n"),
                 json!({
                     "compact": !global.full,
                     "managed_prds_dir": ws.managed_prds_dir.display().to_string(),
@@ -893,6 +948,7 @@ pub fn handle_prd(
             ))
         }
         PrdCommand::Review { id, approve, note } => {
+            let store = Store::open(&ws.state_dir)?;
             let prd_id = resolve_target_prd(&store, id.as_deref().or(global.prd.as_deref()))?;
             let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
             let (target, ev) = if approve {
@@ -929,6 +985,7 @@ pub fn handle_prd(
             confirm,
             note,
         } => {
+            let store = Store::open(&ws.state_dir)?;
             let actor = resolve_actor(global.actor.as_deref(), "human:approver")?;
             // Pin each selected revision before the first write, including --all-reviewed.
             // Keep missing explicit targets as per-PRD failures in a confirmed batch.
@@ -1038,6 +1095,7 @@ pub fn handle_prd(
             ))
         }
         PrdCommand::Supersede { ids, note } => {
+            let store = Store::open(&ws.state_dir)?;
             let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
             let targets: Vec<PrdId> = if !ids.is_empty() {
                 ids.iter()

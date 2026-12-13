@@ -711,59 +711,142 @@ fn unplanned_marker(unplanned: bool) -> &'static str {
     if unplanned { " [unplanned]" } else { "" }
 }
 
+fn task_lookup_row(task: &TaskView, holder: Option<&String>) -> String {
+    super::lookup_row(
+        task.task_id.as_str(),
+        &task.status.to_string(),
+        holder.map_or(&[], std::slice::from_ref),
+        &task.title,
+        task.unplanned,
+    )
+}
+
+// A claim reserves the task's normalized files and groups. They cannot be
+// edited while claimed, so the holder distinguishes live from planned overlaps.
+fn task_overlaps(
+    target: &TaskView,
+    tasks: &[TaskView],
+    holders: &BTreeMap<TaskId, String>,
+    text: &mut String,
+) -> Vec<Value> {
+    let target_files = normalize_task_conflict_files(&target.conflict_files);
+    let target_groups = normalize_task_conflict_groups(&target.conflict_groups);
+    let mut overlaps = Vec::new();
+    text.push_str("\nOverlaps:");
+    for other in tasks {
+        if other.task_id == target.task_id
+            || matches!(other.status, TaskStatus::Done | TaskStatus::Closed)
+        {
+            continue;
+        }
+        let mut file_paths = Vec::new();
+        let mut reasons = Vec::new();
+        let other_files = normalize_task_conflict_files(&other.conflict_files);
+        for path in &target_files {
+            for other_path in &other_files {
+                if anvil_store::claim_paths_overlap(path, other_path) {
+                    file_paths.push(json!({"path": path, "other_path": other_path}));
+                    reasons.push(if path == other_path {
+                        path.clone()
+                    } else {
+                        format!("{path} and {other_path}")
+                    });
+                }
+            }
+        }
+        let other_groups = normalize_task_conflict_groups(&other.conflict_groups);
+        let conflict_groups: Vec<_> = target_groups.intersection(&other_groups).collect();
+        reasons.extend(conflict_groups.iter().map(|group| format!("group {group}")));
+        if reasons.is_empty() {
+            continue;
+        }
+        let holder = holders.get(&other.task_id);
+        let _ = write!(
+            text,
+            "\n  {}{} ({}): {}",
+            other.task_id,
+            unplanned_marker(other.unplanned),
+            holder.map_or_else(|| "planned".to_owned(), |actor| format!("held by {actor}")),
+            reasons.join(", ")
+        );
+        overlaps.push(json!({
+            "task_id": other.task_id,
+            "prd_id": other.prd_id,
+            "unplanned": other.unplanned,
+            "holder": holder,
+            "file_paths": file_paths,
+            "conflict_groups": conflict_groups,
+        }));
+    }
+    if overlaps.is_empty() {
+        text.push_str(" none");
+    }
+    overlaps
+}
+
 pub fn handle_show(
     args: ShowArgs,
     global: &GlobalOpts,
     ws: &ResolvedWorkspace,
 ) -> Result<(String, Value), CliError> {
-    let store = Store::open(&ws.state_dir)?;
-    let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
-    let task = store.get_task(&task_id)?;
-    let managed_prd_path =
-        (!task.unplanned).then(|| ws.managed_prd_path(&task.prd_id).display().to_string());
-    let marker = unplanned_marker(task.unplanned);
-    let text = format!("{} [{}]{marker} {}", task.task_id, task.status, task.title);
-
-    if global.full {
-        let active_claim = match task.active_claim_id {
-            Some(ref cid) => store.get_claim(cid).ok(),
-            None => None,
-        };
-        let attempts = store
-            .list_evidence_attempts(&task_id, None)
-            .unwrap_or_default();
-        let mut payload = serde_json::to_value(&task)?;
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("managed_prd_path".to_owned(), json!(managed_prd_path));
-            obj.insert(
-                "active_claim".to_owned(),
-                serde_json::to_value(active_claim)?,
-            );
-            obj.insert(
-                "evidence_attempts".to_owned(),
-                serde_json::to_value(attempts)?,
-            );
+    let store = super::open_lookup(ws)?;
+    let tasks = store.list_tasks()?;
+    let task_id = resolve_task_id_from_views(&tasks, &args.task_id, global.prd.as_deref())?;
+    let task = tasks
+        .iter()
+        .find(|task| task.task_id == task_id)
+        .ok_or_else(|| CliError::NotFound(format!("task '{task_id}' not found")))?;
+    let holders = super::lookup_holders(&store)?;
+    let holder = holders.get(&task_id);
+    let mut text = task_lookup_row(task, holder);
+    let dependencies = task
+        .depends_on
+        .iter()
+        .map(TaskId::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = write!(
+        text,
+        "\nDependencies: {}",
+        if dependencies.is_empty() {
+            "none"
+        } else {
+            &dependencies
         }
-        Ok((text, payload))
+    );
+    let overlaps = task_overlaps(task, &tasks, &holders, &mut text);
+
+    let mut payload = if global.full {
+        let mut payload = serde_json::to_value(task)?;
+        let active_claim = task
+            .active_claim_id
+            .as_ref()
+            .map(|id| store.get_claim(id))
+            .transpose()?;
+        payload["active_claim"] = serde_json::to_value(active_claim)?;
+        payload["evidence_attempts"] =
+            serde_json::to_value(store.list_evidence_attempts(&task_id, None)?)?;
+        payload
     } else {
-        Ok((
-            text,
-            json!({
-                "task_id": task.task_id,
-                "prd_id": task.prd_id,
-                "title": task.title,
-                "status": task.status,
-                "active_claim_id": task.active_claim_id,
-                "depends_on": task.depends_on,
-                "conflict_files": task.conflict_files,
-                "conflict_groups": task.conflict_groups,
-                "acceptance_criteria": task.acceptance_criteria,
-                "verification_commands": task.verification_contract.required_commands,
-                "managed_prd_path": managed_prd_path,
-                "unplanned": task.unplanned,
-            }),
-        ))
-    }
+        json!({
+            "task_id": task.task_id,
+            "prd_id": task.prd_id,
+            "title": task.title,
+            "status": task.status,
+            "active_claim_id": task.active_claim_id,
+            "depends_on": task.depends_on,
+            "conflict_files": task.conflict_files,
+            "conflict_groups": task.conflict_groups,
+            "acceptance_criteria": task.acceptance_criteria,
+            "verification_commands": task.verification_contract.required_commands,
+            "unplanned": task.unplanned,
+        })
+    };
+    payload["managed_prd_path"] =
+        json!((!task.unplanned).then(|| ws.managed_prd_path(&task.prd_id).display().to_string()));
+    payload["holder"] = json!(holder);
+    payload["overlaps"] = Value::Array(overlaps);
+    Ok((text, payload))
 }
 
 pub fn handle_list(
@@ -771,7 +854,7 @@ pub fn handle_list(
     global: &GlobalOpts,
     ws: &ResolvedWorkspace,
 ) -> Result<(String, Value), CliError> {
-    let store = Store::open(&ws.state_dir)?;
+    let store = super::open_lookup(ws)?;
     let mut tasks = if let Some(ref raw_prd) = global.prd {
         let prd_id = normalize_prd_input(raw_prd)?;
         store.list_tasks_for_prd(&prd_id)?
@@ -796,37 +879,29 @@ pub fn handle_list(
     let truncated = total_count > effective_limit;
     let slice = &tasks[..total_count.min(effective_limit)];
 
-    let items: Vec<Value> = if global.full {
-        slice
-            .iter()
-            .map(serde_json::to_value)
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        slice
-            .iter()
-            .map(|t| {
-                json!({
-                    "task_id": t.task_id,
-                    "unplanned": t.unplanned,
-                    "prd_id": t.prd_id,
-                    "status": t.status,
-                    "title": t.title,
-                    "active_claim_id": t.active_claim_id,
-                    "depends_on_count": t.depends_on.len(),
-                })
-            })
-            .collect()
-    };
-
-    let mut text = format!("{total_count} task(s)");
+    let holders = super::lookup_holders(&store)?;
+    let mut rows = Vec::with_capacity(slice.len());
+    let mut items = Vec::with_capacity(slice.len());
     for task in slice {
-        let marker = unplanned_marker(task.unplanned);
-        let _ = write!(
-            text,
-            "\n{} [{}]{marker} {}",
-            task.task_id, task.status, task.title
-        );
+        let holder = holders.get(&task.task_id);
+        rows.push(task_lookup_row(task, holder));
+        let mut item = if global.full {
+            serde_json::to_value(task)?
+        } else {
+            json!({
+                "task_id": task.task_id,
+                "unplanned": task.unplanned,
+                "prd_id": task.prd_id,
+                "status": task.status,
+                "title": task.title,
+                "active_claim_id": task.active_claim_id,
+                "depends_on_count": task.depends_on.len(),
+            })
+        };
+        item["holder"] = json!(holder);
+        items.push(item);
     }
+    let text = rows.join("\n");
     Ok((
         text,
         json!({

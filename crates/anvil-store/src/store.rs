@@ -4070,6 +4070,14 @@ impl ReadOnlyStore {
         })
     }
 
+    /// Keep a single read view from the first query until this handle is
+    /// dropped. Use for short multi-query lookups, not long-lived readers.
+    pub fn open_consistent_read(state_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let reader = Self::open(state_dir)?;
+        reader.conn.execute_batch("BEGIN DEFERRED")?;
+        Ok(reader)
+    }
+
     /// Return the root state directory path.
     #[must_use]
     pub fn state_dir(&self) -> &Path {
@@ -4114,12 +4122,7 @@ impl ReadOnlyStore {
 
     /// List only currently active claims ordered by `task_id`, then `claim_id`.
     pub fn list_active_claims(&self) -> Result<Vec<ClaimView>, StoreError> {
-        let mut active: Vec<ClaimView> = projection::list_claims(&self.conn)?
-            .into_iter()
-            .filter(|c| c.status == ClaimStatus::Active)
-            .collect();
-        active.sort_by(|a, b| a.task_id.cmp(&b.task_id).then(a.claim_id.cmp(&b.claim_id)));
-        Ok(active)
+        projection::list_active_claims(&self.conn)
     }
 
     /// List all active cross-PRD file conflict locks ordered by `file_path`.

@@ -12,7 +12,7 @@ use anvil_core::{
     VerificationContract, VerifiedProof, WorktreeKind, canonical_json_bytes,
     domain_separated_sha256,
 };
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::claims;
 use crate::error::{EventLogCorruptionKind, StoreError};
@@ -2185,7 +2185,19 @@ pub(crate) fn check_checkout_available(
 pub(crate) fn list_claims(conn: &Connection) -> Result<Vec<ClaimView>, StoreError> {
     let cols = claim_select_columns(conn)?;
     let sql = format!("SELECT {cols} FROM claims c ORDER BY claim_id ASC");
-    let mut stmt = conn.prepare(&sql)?;
+    query_claims(conn, &sql)
+}
+
+pub(crate) fn list_active_claims(conn: &Connection) -> Result<Vec<ClaimView>, StoreError> {
+    let cols = claim_select_columns(conn)?;
+    let sql = format!(
+        "SELECT {cols} FROM claims c WHERE c.status = 'active' ORDER BY c.task_id, c.claim_id"
+    );
+    query_claims(conn, &sql)
+}
+
+fn query_claims(conn: &Connection, sql: &str) -> Result<Vec<ClaimView>, StoreError> {
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], read_raw_claim_row)?;
     let mut out = Vec::new();
     for row in rows {
@@ -2649,11 +2661,11 @@ pub(crate) fn normalize_unique_paths(raw_paths: &[String]) -> Result<Vec<String>
 }
 
 /// Build an atomic MVCC point-in-time canonical snapshot covering every projected v2 table
-/// (zero skip-lists) inside a single read-only `BEGIN DEFERRED` WAL transaction.
+/// in one read view. A savepoint also works inside a caller's pinned read transaction.
 pub(crate) fn build_canonical_snapshot(
     conn: &mut Connection,
 ) -> Result<CanonicalStateSnapshot, StoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let tx = conn.savepoint()?;
     let document = CanonicalStateDocument {
         status: load_status(&tx)?,
         meta: load_meta_map(&tx)?,

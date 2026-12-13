@@ -5,7 +5,7 @@ pub mod git;
 pub mod prd;
 pub mod tasks;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -345,6 +345,48 @@ fn resolve_offline_path(global: &GlobalOpts, path: &Path) -> PathBuf {
     }
 }
 
+fn open_lookup(ws: &ResolvedWorkspace) -> Result<ReadOnlyStore, CliError> {
+    Ok(ReadOnlyStore::open_consistent_read(&ws.state_dir)?)
+}
+
+fn live_claims(
+    store: &ReadOnlyStore,
+) -> Result<impl Iterator<Item = anvil_store::ClaimView>, CliError> {
+    let now = Timestamp::now();
+    Ok(store
+        .list_active_claims()?
+        .into_iter()
+        .filter(move |claim| now < claim.lease_expires_at && now < claim.max_expires_at))
+}
+
+fn lookup_holders(store: &ReadOnlyStore) -> Result<BTreeMap<TaskId, String>, CliError> {
+    Ok(live_claims(store)?
+        .map(|claim| (claim.task_id, claim.holder.to_string()))
+        .collect())
+}
+
+fn lookup_row(id: &str, status: &str, holders: &[String], title: &str, unplanned: bool) -> String {
+    let holder = if holders.is_empty() {
+        "-".to_owned()
+    } else {
+        holders.join(",")
+    };
+    let marker = if unplanned { " [unplanned]" } else { "" };
+    let title = title.replace(
+        |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+        " ",
+    );
+    format!("{id} [{status}] holder={holder}{marker} {title}")
+}
+
+fn list_output(text: String, data: Value, global: &GlobalOpts) -> CommandOutput {
+    if text.is_empty() && !global.json {
+        CommandOutput::silent(0)
+    } else {
+        CommandOutput::ok(text, data)
+    }
+}
+
 pub fn dispatch(
     command: Commands,
     global: &GlobalOpts,
@@ -381,7 +423,12 @@ pub fn dispatch(
                 }
                 PrdAction::Managed(action) => {
                     let ws = resolve_workspace(global, None)?;
-                    handle_prd(action, global, &ws, now)?
+                    let list = matches!(action, prd::PrdCommand::List);
+                    let (text, data) = handle_prd(action, global, &ws, now)?;
+                    if list {
+                        return Ok(list_output(text, data, global));
+                    }
+                    (text, data)
                 }
             };
             Ok(CommandOutput::ok(text, data))
@@ -456,7 +503,10 @@ pub fn dispatch(
                 Commands::Review(args) => handle_review(args, global, &ws, now)?,
                 Commands::Next(args) => handle_next(args, global, &ws, now)?,
                 Commands::Show(args) => handle_show(args, global, &ws)?,
-                Commands::List(args) => handle_list(args, global, &ws)?,
+                Commands::List(args) => {
+                    let (text, data) = handle_list(args, global, &ws)?;
+                    return Ok(list_output(text, data, global));
+                }
                 Commands::Task(args) => handle_task(args, global, &ws, now)?,
                 Commands::Add(args) => handle_add(args, global, &ws, now)?,
                 Commands::Claim(args) => handle_claim(args, global, &ws, now)?,
