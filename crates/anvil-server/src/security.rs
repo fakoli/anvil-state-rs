@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use anvil_core::{Timestamp, sha256_hex};
 use anvil_protocol::v2::{
-    API_V2_VERSION, BundleCreatePreviewRequestV2, ExecutionOperation, ExecutionOptions,
-    HarnessBillingModeV2, HarnessCapabilityV2, HarnessIdV2, HarnessesResponseV2, HostLogEntryV2,
-    HostLogLevelV2, HostLogSourceV2, LlmProviderNameV2, LlmReasoningEffortV2, PrdActionKind,
-    ScoreJobStateV2, ScoreJobStatusV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
+    API_V2_VERSION, ExecutionOperation, ExecutionOptions, HarnessBillingModeV2,
+    HarnessCapabilityV2, HarnessIdV2, HarnessesResponseV2, HostLogEntryV2, HostLogLevelV2,
+    HostLogSourceV2, LlmProviderNameV2, LlmReasoningEffortV2, PrdActionKind, ScoreJobStateV2,
+    ScoreJobStatusV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
 };
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
@@ -1169,9 +1169,6 @@ pub enum PreviewKind {
     PlanPrd,
     ReviewTasks,
     ScoreTasks,
-    BundleCreate,
-    BundleClaim,
-    BundleCheckpoint,
     ExecutionRun,
     ExecutionMetadata,
     SettingsUpdate,
@@ -1237,22 +1234,6 @@ pub enum PreviewBinding {
         reasoning_effort: Option<LlmReasoningEffortV2>,
         resolved_harness: Option<LocalHarnessCli>,
         scope_digest: String,
-    },
-    BundleCreate {
-        request: BundleCreatePreviewRequestV2,
-        scope_digest: String,
-    },
-    BundleClaim {
-        bundle_id: String,
-        expected_status: String,
-        expected_updated_at: String,
-    },
-    BundleCheckpoint {
-        bundle_id: String,
-        expected_status: String,
-        expected_updated_at: String,
-        commit_sha: Option<String>,
-        pr_url: Option<String>,
     },
     ExecutionRun {
         inspection_id: String,

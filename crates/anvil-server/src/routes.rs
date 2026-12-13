@@ -1,38 +1,31 @@
-//! Complete Axum 0.8 router implementing all 46 frozen API v2 HTTP/SSE endpoints (`R022`, `T004.1`).
+//! Complete Axum 0.8 router implementing all API v2 HTTP/SSE endpoints (`R022`, `T004.1`).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anvil_core::{
-    ActorId, ClaimId, MAX_PRD_BYTES, PrdId, TaskId, TaskPriority, TaskStatus, Timestamp,
-    VerificationContract, parse_prd, sha256_hex,
-};
+use anvil_core::{ActorId, MAX_PRD_BYTES, TaskStatus, Timestamp, parse_prd, sha256_hex};
 use anvil_protocol::v2::{
     API_V2_ACCEPTANCE_NOT_GRANTED, API_V2_HOSTS_SCHEMA_ID, API_V2_VERSION, ActionConfirmation,
-    BundleCheckpointConfirmRequestV2, BundleCheckpointOutcomeV2, BundleCheckpointPreviewRequestV2,
-    BundleClaimConfirmRequestV2, BundleClaimOutcomeV2, BundleClaimPreviewRequestV2,
-    BundleCreateConfirmRequestV2, BundleCreateOutcomeV2, BundleCreatePreviewRequestV2,
-    BundlesResponseV2, CatalogResponseV2, CatalogWorkflowV2, ClaimRenewConfirmRequestV2,
-    ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2, ConfirmTaskActionOutcomeV2,
-    ConflictsResponseV2, ContinuationState, DispatchState, ExecutionConfirmation,
-    ExecutionContinuation, ExecutionOperation, ExecutionPreviewOperation, ExecutionPreviewRequest,
-    ExecutionPreviewResponseV2, ExecutionRunState, ExecutionStatusResponseV2,
-    FilesystemBrowseResponseV2, GlobalSettingsResponseV2, HarnessesResponseV2,
-    HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogLevelV2, HostLogSourceV2,
-    InboxResponseV2, LlmProviderNameV2, MachineIdentityV2, MergeCheckResponseV2,
-    MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
-    PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2,
-    PrdCreatePreviewRequestV2, PrdDocumentResponseV2, PrdReviseRequestV2, PreviewResolutionV2,
-    PreviewResponseV2, RemoteHostSummaryV2, RepositoryCloseResponseV2, RepositoryOpenActionV2,
+    CatalogResponseV2, CatalogWorkflowV2, ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2,
+    ClaimRenewPreviewRequestV2, ConfirmTaskActionOutcomeV2, ConflictsResponseV2, ContinuationState,
+    DispatchState, ExecutionConfirmation, ExecutionContinuation, ExecutionOperation,
+    ExecutionPreviewOperation, ExecutionPreviewRequest, ExecutionPreviewResponseV2,
+    ExecutionRunState, ExecutionStatusResponseV2, FilesystemBrowseResponseV2,
+    GlobalSettingsResponseV2, HarnessesResponseV2, HostDiagnosticsResponseV2,
+    HostDirectoryResponseV2, HostLogLevelV2, HostLogSourceV2, InboxResponseV2, LlmProviderNameV2,
+    MachineIdentityV2, MergeCheckResponseV2, MetadataPreviewRequest, PlanConfirmRequestV2,
+    PlanOutcomeV2, PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind,
+    PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2,
+    PrdDocumentResponseV2, PrdReviseRequestV2, PreviewResolutionV2, PreviewResponseV2,
+    RemoteHostSummaryV2, RepositoryCloseResponseV2, RepositoryOpenActionV2,
     RepositoryOpenResponseV2, ReviewTasksConfirmRequestV2, ReviewTasksOutcomeV2,
     ReviewTasksPreviewRequestV2, ScoreConfirmRequestV2, ScoreJobListResponseV2, ScoreJobStatusV2,
     ScorePreviewRequestV2, SettingsConfirmRequestV2, SettingsPreviewResponseV2,
     SettingsUpdateOutcomeV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
     TaskActionPreviewRequestV2, TaskInspectionResponseV2, TaskReviseRequestV2,
 };
-use anvil_store::{TaskView, analyze_bundle_graph};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path as AxumPath, Request, State};
 use axum::http::{StatusCode, Uri};
@@ -44,7 +37,7 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
 use crate::assets::serve_embedded_web;
-use crate::error::{ApiError, map_store_error, sanitize_message};
+use crate::error::{ApiError, sanitize_message};
 use crate::execution::{
     DEFAULT_EXECUTION_TIMEOUT_SECS, ExecutionRequest, LocalExecutionRunner, LocalHarnessCli,
     MAX_EXECUTION_TIMEOUT_SECS, probe_harness_capabilities,
@@ -63,13 +56,12 @@ use crate::settings::{
     validate_and_apply_settings_patch,
 };
 use crate::snapshot::{
-    build_bundles, build_conflicts, build_host_diagnostics, build_inbox, build_merge_check,
-    build_prd_document, build_repository_snapshot_json_bytes_with_source, build_task_inspection,
+    build_conflicts, build_host_diagnostics, build_inbox, build_merge_check, build_prd_document,
+    build_repository_snapshot_json_bytes_with_source, build_task_inspection,
     compute_selection_digest, compute_snapshot_digest_in_conn, compute_task_version,
     extract_prd_decisions, normalize_prd_id, read_managed_prd_markdown,
-    resolve_stored_task_id_in_conn, starter_prd_markdown, task_id_matches, validate_bundle_id,
-    validate_entity_id, validate_job_id, validate_repo_id, validate_sha256_hex,
-    validate_task_id_param,
+    resolve_stored_task_id_in_conn, starter_prd_markdown, task_id_matches, validate_entity_id,
+    validate_job_id, validate_repo_id, validate_sha256_hex, validate_task_id_param,
 };
 use crate::sse::{FrontierWatcher, build_sse_response};
 use crate::workspaces::{
@@ -79,11 +71,10 @@ use crate::writer::{
     WriteActorHandle, WriteCommand, build_execution_task_prompt, build_plan_llm_prompt,
     map_reasoning_effort_to_thinking, parse_llm_proposed_plan_tasks, prepare_validated_plan_tasks,
     resolve_execution_provider_to_cli, resolve_llm_provider_to_cli, run_background_score_job,
-    validate_bundle_create_policy,
 };
 use crate::{EnrolledRepository, FrontierNotification};
 
-/// Shared application state held inside `Arc<AppState>` across all 46 Axum handlers.
+/// Shared application state held inside `Arc<AppState>` across all Axum handlers.
 #[derive(Debug)]
 pub struct AppState {
     pub machine: MachineIdentityV2,
@@ -304,13 +295,13 @@ fn parse_allowed_query(uri: &Uri, allowed: &[&str]) -> Result<HashMap<String, St
     parse_allowed_query_with_limit(uri, allowed, 1024)
 }
 
-/// Build the complete Axum router mounting all **46** frozen API v2 routes.
+/// Build the complete Axum router mounting all API v2 routes.
 pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
     let security = Arc::clone(&state.security);
     let max_body = state.max_body_bytes;
 
     Router::new()
-        // 1-10: Global, health, SSE, and dynamic workspace lifecycle endpoints
+        // Global, health, SSE, and dynamic workspace lifecycle endpoints
         .route("/api/v2/catalog", get(get_catalog))
         .route("/api/v2/events", get(stream_events))
         .route("/api/v2/filesystem/browse", get(browse_filesystem))
@@ -324,41 +315,12 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
             "/api/v2/repositories/{repository_id}/close",
             post(close_repository),
         )
-        // 7-13: Repository bundles
-        .route(
-            "/api/v2/repositories/{repository_id}/bundles",
-            get(list_bundles),
-        )
-        .route(
-            "/api/v2/repositories/{repository_id}/bundles/create/preview",
-            post(preview_bundle_create),
-        )
-        .route(
-            "/api/v2/repositories/{repository_id}/bundles/create/confirm",
-            post(confirm_bundle_create),
-        )
-        .route(
-            "/api/v2/repositories/{repository_id}/bundles/{bundle_id}/checkpoint/preview",
-            post(preview_bundle_checkpoint),
-        )
-        .route(
-            "/api/v2/repositories/{repository_id}/bundles/{bundle_id}/checkpoint/confirm",
-            post(confirm_bundle_checkpoint),
-        )
-        .route(
-            "/api/v2/repositories/{repository_id}/bundles/{bundle_id}/claim/preview",
-            post(preview_bundle_claim),
-        )
-        .route(
-            "/api/v2/repositories/{repository_id}/bundles/{bundle_id}/claim/confirm",
-            post(confirm_bundle_claim),
-        )
-        // 14: Conflicts
+        // Conflicts
         .route(
             "/api/v2/repositories/{repository_id}/conflicts",
             get(list_conflicts),
         )
-        // 15-18: Execution & metadata
+        // Execution & metadata
         .route(
             "/api/v2/repositories/{repository_id}/execution/preview",
             post(preview_execution),
@@ -375,7 +337,7 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
             "/api/v2/repositories/{repository_id}/execution/metadata/confirm",
             post(confirm_execution_metadata),
         )
-        // 19-20: Plan
+        // Plan
         .route(
             "/api/v2/repositories/{repository_id}/plan/preview",
             post(preview_plan_prd),
@@ -384,7 +346,7 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
             "/api/v2/repositories/{repository_id}/plan/confirm",
             post(confirm_plan_prd),
         )
-        // 21-26: PRDs
+        // PRDs
         .route(
             "/api/v2/repositories/{repository_id}/prds/create/preview",
             post(preview_prd_create),
@@ -409,7 +371,7 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
             "/api/v2/repositories/{repository_id}/prds/{prd_id}/revise",
             post(revise_prd),
         )
-        // 27-28: Review tasks
+        // Review tasks
         .route(
             "/api/v2/repositories/{repository_id}/review-tasks/preview",
             post(preview_review_tasks),
@@ -418,7 +380,7 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
             "/api/v2/repositories/{repository_id}/review-tasks/confirm",
             post(confirm_review_tasks),
         )
-        // 29-32: Score & jobs
+        // Score & jobs
         .route(
             "/api/v2/repositories/{repository_id}/score/preview",
             post(preview_score_tasks),
@@ -435,12 +397,12 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
             "/api/v2/repositories/{repository_id}/score/jobs/{job_id}",
             get(get_score_job_status),
         )
-        // 33: Snapshot
+        // Snapshot
         .route(
             "/api/v2/repositories/{repository_id}/snapshot",
             get(get_repository_snapshot),
         )
-        // 34-40: Tasks
+        // Tasks
         .route(
             "/api/v2/repositories/{repository_id}/tasks/{prd_id}/{task_id}/claim/renew/preview",
             post(preview_claim_renew),
@@ -469,7 +431,7 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
             "/api/v2/repositories/{repository_id}/tasks/{prd_id}/{task_id}/revise",
             post(revise_task),
         )
-        // 41-43: Global settings
+        // Global settings
         .route("/api/v2/settings", get(get_settings))
         .route("/api/v2/settings/preview", post(preview_settings_update))
         .route("/api/v2/settings/confirm", post(confirm_settings_update))
@@ -490,7 +452,7 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
 }
 
 // ---------------------------------------------------------------------------
-// 1..6 Global Read & SSE Handlers
+// Global Read & SSE Handlers
 // ---------------------------------------------------------------------------
 
 async fn get_catalog(
@@ -808,7 +770,7 @@ async fn stream_events(State(state): State<Arc<AppState>>, uri: Uri) -> Result<R
 }
 
 // ---------------------------------------------------------------------------
-// 7..14 Repository Read Endpoints (Bundles, Conflicts, Snapshot, PRD, Task, Score Jobs)
+// Repository Read Endpoints (Conflicts, Snapshot, PRD, Task, Score Jobs)
 // ---------------------------------------------------------------------------
 
 async fn get_repository_snapshot(
@@ -892,23 +854,6 @@ async fn get_prd_document(
     reject_any_query(&uri)?;
     let repo = state.lookup_repo(&repository_id)?;
     let resp = build_prd_document(&state.read_pool, &repo, &prd_id).await?;
-    Ok(Json(resp))
-}
-
-async fn list_bundles(
-    State(state): State<Arc<AppState>>,
-    AxumPath(repository_id): AxumPath<String>,
-    uri: Uri,
-) -> Result<Json<BundlesResponseV2>, ApiError> {
-    let params = parse_allowed_query(&uri, &["prd_id", "after_bundle_id"])?;
-    let repo = state.lookup_repo(&repository_id)?;
-    let resp = build_bundles(
-        &state.read_pool,
-        &repo,
-        params.get("prd_id").map(String::as_str),
-        params.get("after_bundle_id").map(String::as_str),
-    )
-    .await?;
     Ok(Json(resp))
 }
 
@@ -2483,514 +2428,8 @@ async fn confirm_score_tasks(
 }
 
 // ---------------------------------------------------------------------------
-// Bundles & Execution Preview/Confirm
+// Execution Preview/Confirm
 // ---------------------------------------------------------------------------
-
-async fn preview_bundle_create(
-    State(state): State<Arc<AppState>>,
-    AxumPath(repository_id): AxumPath<String>,
-    uri: Uri,
-    StrictJson(req): StrictJson<BundleCreatePreviewRequestV2>,
-) -> Result<Json<PreviewResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, _) = state.lookup_writable_repo(&repository_id)?;
-    validate_bundle_id(&req.bundle_id)?;
-    let canon_prd = normalize_prd_id(&req.prd_id)?;
-    let (_, _, max_stages) = validate_bundle_create_policy(&req)?;
-
-    let repo_root_c = repo.repo_root.clone();
-    let state_dir_c = repo.state_dir.clone();
-    let req_c = req.clone();
-    let canon_prd_str = canon_prd.to_string();
-    let scope_digest = state
-        .read_pool
-        .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
-            let prd_status: Option<String> = conn
-                .query_row(
-                    "SELECT status FROM prds WHERE prd_id = ?1 OR prd_id = ?2 LIMIT 1",
-                    params![canon_prd_str, req_c.prd_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let Some(prd_st) = prd_status else {
-                return Err(ApiError::not_found("prd_not_found", "PRD does not exist."));
-            };
-            if prd_st != "approved" {
-                return Err(ApiError::conflict(
-                    "state_conflict",
-                    "Owning PRD must be approved before creating an execution bundle.",
-                ));
-            }
-
-            let bundle_exists: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM bundles WHERE bundle_id = ?1)",
-                    params![req_c.bundle_id],
-                    |r| r.get(0),
-                )
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            if bundle_exists {
-                return Err(ApiError::conflict(
-                    "bundle_already_exists",
-                    format!("Bundle {} already exists.", req_c.bundle_id),
-                ));
-            }
-
-            let mut member_views = Vec::with_capacity(req_c.task_ids.len());
-            let mut items = Vec::with_capacity(req_c.task_ids.len());
-            let mut seen_ids = HashSet::with_capacity(req_c.task_ids.len());
-
-            for raw_tid in &req_c.task_ids {
-                let Some(stored_tid) =
-                    resolve_stored_task_id_in_conn(conn, &req_c.prd_id, raw_tid)?
-                else {
-                    return Err(ApiError::not_found(
-                        "task_not_found",
-                        format!("Task {raw_tid} was not found in campaign {}.", req_c.prd_id),
-                    ));
-                };
-                if !seen_ids.insert(stored_tid.clone()) {
-                    return Err(ApiError::bad_request(
-                        "duplicate_task_id",
-                        format!("Duplicate bundle member task {stored_tid}."),
-                    ));
-                }
-                struct BundleMemberSqlRow {
-                    tid_s: String,
-                    pid_s: String,
-                    title: String,
-                    status_s: String,
-                    ac_json: String,
-                    vc_json: String,
-                    deps_json: String,
-                    cf_json: String,
-                    cg_json: String,
-                    active_cid_s: Option<String>,
-                    block_reason: Option<String>,
-                    created_s: String,
-                    updated_s: String,
-                }
-                let row = conn
-                    .query_row(
-                        "SELECT task_id, prd_id, title, status, acceptance_criteria_json,
-                                verification_contract_json, depends_on_json, conflict_files_json,
-                                conflict_groups_json, active_claim_id, block_reason, created_at,
-                                updated_at
-                         FROM tasks WHERE task_id = ?1",
-                        params![stored_tid],
-                        |r| {
-                            Ok(BundleMemberSqlRow {
-                                tid_s: r.get(0)?,
-                                pid_s: r.get(1)?,
-                                title: r.get(2)?,
-                                status_s: r.get(3)?,
-                                ac_json: r.get(4)?,
-                                vc_json: r.get(5)?,
-                                deps_json: r.get(6)?,
-                                cf_json: r.get(7)?,
-                                cg_json: r.get(8)?,
-                                active_cid_s: r.get(9)?,
-                                block_reason: r.get(10)?,
-                                created_s: r.get(11)?,
-                                updated_s: r.get(12)?,
-                            })
-                        },
-                    )
-                    .map_err(|e| {
-                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                    })?;
-
-                let BundleMemberSqlRow {
-                    tid_s,
-                    pid_s,
-                    title,
-                    status_s,
-                    ac_json,
-                    vc_json,
-                    deps_json,
-                    cf_json,
-                    cg_json,
-                    active_cid_s,
-                    block_reason,
-                    created_s,
-                    updated_s,
-                } = row;
-
-                if pid_s != canon_prd_str {
-                    return Err(ApiError::conflict(
-                        "task_prd_mismatch",
-                        format!("Task {tid_s} belongs to {pid_s} rather than {canon_prd_str}."),
-                    ));
-                }
-                if status_s != "ready" {
-                    return Err(ApiError::conflict(
-                        "state_conflict",
-                        format!("Bundle member task {tid_s} must be in 'ready' status (found '{status_s}')."),
-                    ));
-                }
-                if active_cid_s.is_some() {
-                    return Err(ApiError::conflict(
-                        "state_conflict",
-                        format!("Bundle member task {tid_s} already has an active claim."),
-                    ));
-                }
-                let in_active_bundle: bool = conn
-                    .query_row(
-                        "SELECT EXISTS(
-                             SELECT 1 FROM bundle_members bm
-                             INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
-                             WHERE bm.task_id = ?1
-                               AND b.status NOT IN ('completed', 'superseded', 'withdrawn')
-                         )",
-                        params![tid_s],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| {
-                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                    })?;
-                if in_active_bundle {
-                    return Err(ApiError::conflict(
-                        "state_conflict",
-                        format!("Task {tid_s} already belongs to a non-terminal execution bundle."),
-                    ));
-                }
-
-                let task_id = TaskId::new(tid_s.clone()).map_err(|e| {
-                    ApiError::bad_gateway("invalid_stored_task_id", e.to_string(), &forbidden)
-                })?;
-                let prd_id_v = PrdId::new(pid_s).map_err(|e| {
-                    ApiError::bad_gateway("invalid_stored_prd_id", e.to_string(), &forbidden)
-                })?;
-                let status: TaskStatus = serde_json::from_str(&format!("\"{status_s}\""))
-                    .map_err(|e| ApiError::bad_gateway("invalid_stored_status", e.to_string(), &forbidden))?;
-                let acceptance_criteria: Vec<String> =
-                    serde_json::from_str(&ac_json).unwrap_or_default();
-                let verification_contract: VerificationContract =
-                    serde_json::from_str(&vc_json).unwrap_or_default();
-                let depends_on: Vec<TaskId> =
-                    serde_json::from_str(&deps_json).unwrap_or_default();
-                let conflict_files: Vec<String> =
-                    serde_json::from_str(&cf_json).unwrap_or_default();
-                let conflict_groups: Vec<String> =
-                    serde_json::from_str(&cg_json).unwrap_or_default();
-                let active_claim_id = active_cid_s
-                    .map(ClaimId::new)
-                    .transpose()
-                    .map_err(|e| ApiError::bad_gateway("invalid_claim_id", e.to_string(), &forbidden))?;
-                let created_at = Timestamp::parse_rfc3339_z(&created_s)
-                    .map_err(|e| ApiError::bad_gateway("invalid_timestamp", e.to_string(), &forbidden))?;
-                let updated_at = Timestamp::parse_rfc3339_z(&updated_s)
-                    .map_err(|e| ApiError::bad_gateway("invalid_timestamp", e.to_string(), &forbidden))?;
-
-                items.push((tid_s, status_s, updated_s));
-                member_views.push(TaskView {
-                    task_id,
-                    prd_id: prd_id_v,
-                    title,
-                    description: String::new(),
-                    priority: TaskPriority::Medium,
-                    revision: 1,
-                    status,
-                    acceptance_criteria,
-                    verification_contract,
-                    depends_on,
-                    conflict_files,
-                    conflict_groups,
-                    active_claim_id,
-                    block_reason,
-                    closure_resolution: None,
-                    created_at,
-                    updated_at,
-                });
-            }
-
-            let _ = analyze_bundle_graph(&member_views, max_stages)
-                .map_err(|e| map_store_error(&e, &forbidden))?;
-            items.sort();
-            Ok(compute_selection_digest(
-                b"anvil.v2.bundle_create\0",
-                &items,
-            ))
-        })
-        .await?;
-
-    let bundle_id = req.bundle_id.clone();
-    let member_count = req.task_ids.len();
-    let (preview_id, _) = state.previews.insert(
-        PreviewKind::BundleCreate,
-        Some(repo.id.clone()),
-        PreviewBinding::BundleCreate {
-            request: req,
-            scope_digest,
-        },
-    )?;
-
-    Ok(Json(PreviewResponseV2 {
-        preview_id,
-        title: format!("Create bundle {bundle_id}"),
-        details: vec![format!("Members: {member_count} task(s)")],
-        requires_confirmation: true,
-        requires_reason: false,
-        resolutions: None,
-    }))
-}
-
-async fn confirm_bundle_create(
-    State(state): State<Arc<AppState>>,
-    AxumPath(repository_id): AxumPath<String>,
-    uri: Uri,
-    StrictJson(req): StrictJson<BundleCreateConfirmRequestV2>,
-) -> Result<Json<BundleCreateOutcomeV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
-    let binding = state.previews.take_single_use(
-        &req.preview_id,
-        PreviewKind::BundleCreate,
-        Some(&repo.id),
-    )?;
-    let PreviewBinding::BundleCreate {
-        request,
-        scope_digest,
-    } = binding
-    else {
-        return Err(ApiError::conflict(
-            "preview_kind_mismatch",
-            "Preview does not match bundle create confirmation.",
-        ));
-    };
-    let repo_owned = repo.clone();
-    let outcome = state
-        .writer
-        .execute(|reply| WriteCommand::ConfirmBundleCreate {
-            repo: repo_owned,
-            actor,
-            request,
-            expected_scope_digest: scope_digest,
-            reply,
-        })
-        .await?;
-    Ok(Json(outcome))
-}
-
-async fn preview_bundle_claim(
-    State(state): State<Arc<AppState>>,
-    AxumPath((repository_id, bundle_id)): AxumPath<(String, String)>,
-    uri: Uri,
-    StrictJson(req): StrictJson<BundleClaimPreviewRequestV2>,
-) -> Result<Json<PreviewResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, _) = state.lookup_writable_repo(&repository_id)?;
-    validate_bundle_id(&bundle_id)?;
-    if let Some(ref body_bid) = req.bundle_id
-        && body_bid != &bundle_id
-    {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "Body bundle_id must match path bundle_id.",
-        ));
-    }
-
-    let bid_c = bundle_id.clone();
-    let repo_root_c = repo.repo_root.clone();
-    let state_dir_c = repo.state_dir.clone();
-    let (status, updated_at) = state
-        .read_pool
-        .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
-            let row: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT status, updated_at FROM bundles WHERE bundle_id = ?1",
-                    params![bid_c],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            row.ok_or_else(|| ApiError::not_found("bundle_not_found", "Bundle does not exist."))
-        })
-        .await?;
-
-    let (preview_id, _) = state.previews.insert(
-        PreviewKind::BundleClaim,
-        Some(repo.id.clone()),
-        PreviewBinding::BundleClaim {
-            bundle_id: bundle_id.clone(),
-            expected_status: status.clone(),
-            expected_updated_at: updated_at,
-        },
-    )?;
-
-    Ok(Json(PreviewResponseV2 {
-        preview_id,
-        title: format!("Claim bundle {bundle_id}"),
-        details: vec![format!("Current bundle status: {status}")],
-        requires_confirmation: true,
-        requires_reason: false,
-        resolutions: None,
-    }))
-}
-
-async fn confirm_bundle_claim(
-    State(state): State<Arc<AppState>>,
-    AxumPath((repository_id, bundle_id)): AxumPath<(String, String)>,
-    uri: Uri,
-    StrictJson(req): StrictJson<BundleClaimConfirmRequestV2>,
-) -> Result<Json<BundleClaimOutcomeV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
-    validate_bundle_id(&bundle_id)?;
-    let binding = state.previews.take_single_use(
-        &req.preview_id,
-        PreviewKind::BundleClaim,
-        Some(&repo.id),
-    )?;
-    let PreviewBinding::BundleClaim {
-        bundle_id: bound_bid,
-        expected_status,
-        expected_updated_at,
-    } = binding
-    else {
-        return Err(ApiError::conflict(
-            "preview_kind_mismatch",
-            "Preview does not match bundle claim confirmation.",
-        ));
-    };
-    if bound_bid != bundle_id {
-        return Err(ApiError::conflict(
-            "preview_target_mismatch",
-            "Preview belongs to a different bundle.",
-        ));
-    }
-    let repo_owned = repo.clone();
-    let outcome = state
-        .writer
-        .execute(|reply| WriteCommand::ConfirmBundleClaim {
-            repo: repo_owned,
-            actor,
-            bundle_id: bound_bid,
-            expected_status,
-            expected_updated_at,
-            reply,
-        })
-        .await?;
-    Ok(Json(outcome))
-}
-
-async fn preview_bundle_checkpoint(
-    State(state): State<Arc<AppState>>,
-    AxumPath((repository_id, bundle_id)): AxumPath<(String, String)>,
-    uri: Uri,
-    StrictJson(req): StrictJson<BundleCheckpointPreviewRequestV2>,
-) -> Result<Json<PreviewResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, _) = state.lookup_writable_repo(&repository_id)?;
-    validate_bundle_id(&bundle_id)?;
-    if let Some(ref body_bid) = req.bundle_id
-        && body_bid != &bundle_id
-    {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "Body bundle_id must match path bundle_id.",
-        ));
-    }
-    if let Some(ref sha) = req.commit_sha {
-        reject_secret_or_control(sha, "commit_sha")?;
-    }
-    if let Some(ref url) = req.pr_url {
-        reject_secret_or_control(url, "pr_url")?;
-    }
-
-    let bid_c = bundle_id.clone();
-    let repo_root_c = repo.repo_root.clone();
-    let state_dir_c = repo.state_dir.clone();
-    let (status, updated_at) = state
-        .read_pool
-        .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
-            let row: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT status, updated_at FROM bundles WHERE bundle_id = ?1",
-                    params![bid_c],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            row.ok_or_else(|| ApiError::not_found("bundle_not_found", "Bundle does not exist."))
-        })
-        .await?;
-
-    let (preview_id, _) = state.previews.insert(
-        PreviewKind::BundleCheckpoint,
-        Some(repo.id.clone()),
-        PreviewBinding::BundleCheckpoint {
-            bundle_id: bundle_id.clone(),
-            expected_status: status.clone(),
-            expected_updated_at: updated_at,
-            commit_sha: req.commit_sha,
-            pr_url: req.pr_url,
-        },
-    )?;
-
-    Ok(Json(PreviewResponseV2 {
-        preview_id,
-        title: format!("Record checkpoint for bundle {bundle_id}"),
-        details: vec![format!("Current bundle status: {status}")],
-        requires_confirmation: true,
-        requires_reason: false,
-        resolutions: None,
-    }))
-}
-
-async fn confirm_bundle_checkpoint(
-    State(state): State<Arc<AppState>>,
-    AxumPath((repository_id, bundle_id)): AxumPath<(String, String)>,
-    uri: Uri,
-    StrictJson(req): StrictJson<BundleCheckpointConfirmRequestV2>,
-) -> Result<Json<BundleCheckpointOutcomeV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
-    validate_bundle_id(&bundle_id)?;
-    let binding = state.previews.take_single_use(
-        &req.preview_id,
-        PreviewKind::BundleCheckpoint,
-        Some(&repo.id),
-    )?;
-    let PreviewBinding::BundleCheckpoint {
-        bundle_id: bound_bid,
-        expected_status,
-        expected_updated_at,
-        commit_sha,
-        pr_url,
-    } = binding
-    else {
-        return Err(ApiError::conflict(
-            "preview_kind_mismatch",
-            "Preview does not match bundle checkpoint confirmation.",
-        ));
-    };
-    if bound_bid != bundle_id {
-        return Err(ApiError::conflict(
-            "preview_target_mismatch",
-            "Preview belongs to a different bundle.",
-        ));
-    }
-    let repo_owned = repo.clone();
-    let outcome = state
-        .writer
-        .execute(|reply| WriteCommand::ConfirmBundleCheckpoint {
-            repo: repo_owned,
-            actor,
-            bundle_id: bound_bid,
-            expected_status,
-            expected_updated_at,
-            commit_sha,
-            pr_url,
-            reply,
-        })
-        .await?;
-    Ok(Json(outcome))
-}
 
 async fn preview_execution(
     State(state): State<Arc<AppState>>,
@@ -3445,7 +2884,7 @@ async fn confirm_execution_metadata(
 }
 
 // ---------------------------------------------------------------------------
-// 41..43 Global Settings (GET, Preview, Confirm)
+// Global Settings (GET, Preview, Confirm)
 // ---------------------------------------------------------------------------
 
 async fn get_settings(
