@@ -866,20 +866,7 @@ pub fn handle_claim(
     now: Timestamp,
 ) -> Result<(String, Value), CliError> {
     let store = Store::open(&ws.state_dir)?;
-    let acknowledge_release = args.acknowledge_release.map(ClaimId::new).transpose()?;
-    // A printed recovery command uses the stored ID and PRD verbatim. Resolve
-    // that pair before aliases can redirect it to a different task. The action
-    // still verifies the holder, session and latest forced release.
-    let task_id = if let Some(release_id) = &acknowledge_release
-        && let Some(prd) = global.prd.as_deref()
-        && let released = store.get_claim(release_id)?
-        && released.task_id.as_str() == args.task_id.trim()
-        && released.prd_id.as_str() == prd.trim()
-    {
-        released.task_id
-    } else {
-        resolve_task_id(&store, &args.task_id, global.prd.as_deref())?
-    };
+    let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
     let holder = resolve_actor(global.actor.as_deref(), "agent")?;
     let worktree_kind = args.worktree_kind.map(WorktreeKind::from);
     let identity = build_claim_identity(
@@ -906,7 +893,7 @@ pub fn handle_claim(
             task_id,
             holder,
             claim_id: args.claim_id.map(ClaimId::new).transpose()?,
-            acknowledge_release,
+            acknowledge_release: args.acknowledge_release.map(ClaimId::new).transpose()?,
             identity,
             ttl_secs: args.ttl_secs,
             max_age_secs: args.max_age_secs,

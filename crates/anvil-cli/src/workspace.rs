@@ -654,111 +654,81 @@ pub fn resolve_target_prd(store: &Store, explicit_prd: Option<&str>) -> Result<P
     })
 }
 
-/// Resolve a user-supplied task ID (bare `T001` or qualified `feature-x:T001`) with strict
-/// `--prd` qualification and ambiguous bare-ID disambiguation (`R015`, AC #3).
-///
-/// Rules:
-/// - When `--prd <p>` is provided and `raw_task_id` is bare (`T001`), resolves strictly within
-///   `<p>` (`<slug>:T001`, `PRD-<slug>:T001`, or bare `T001` ONLY if owned by `<p>`). NEVER
-///   silently falls back to `default:T001` or another PRD!
-/// - When `--prd` is NOT provided and `raw_task_id` is bare (`T001`), resolves uniquely if
-///   exactly one task matches across PRDs, or fails with [`CliError::AmbiguousTaskId`] listing
-///   all matching qualified candidates.
+/// Use the same lookup order for live commands and read-only views. An exact
+/// stored ID and owning PRD take priority over aliases for the whole lifecycle.
+/// Return None only for an unscoped bare ID, which needs an ambiguity scan.
+fn resolve_scoped_task(
+    parsed: &TaskId,
+    explicit_prd: Option<&str>,
+    owner: impl Fn(&TaskId) -> Result<Option<PrdId>, CliError>,
+) -> Result<Option<TaskId>, CliError> {
+    let scope = explicit_prd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_prd_input)
+        .transpose()?;
+    let prefix = parsed.prd_prefix();
+    if scope.is_none() && prefix.is_none() {
+        return Ok(None);
+    }
+    let exact = owner(parsed)?;
+    if let Some(prd) = &exact
+        && scope.as_ref().is_none_or(|requested| requested == prd)
+    {
+        return Ok(Some(parsed.clone()));
+    }
+    let target = match prefix {
+        Some(raw) => {
+            let prd = normalize_prd_input(raw)?;
+            if let Some(requested) = scope
+                && requested != prd
+            {
+                return Err(CliError::InvalidInput(format!(
+                    "task ID '{parsed}' targets PRD '{prd}', conflicting with --prd '{requested}'"
+                )));
+            }
+            if let Some(actual) = exact {
+                return Err(CliError::NotFound(format!(
+                    "task '{parsed}' belongs to PRD '{actual}', not '{prd}'"
+                )));
+            }
+            prd
+        }
+        None => match scope {
+            Some(requested) => requested,
+            None => return Ok(None),
+        },
+    };
+    let bare = parsed.bare_part();
+    for candidate in [
+        TaskId::qualify(prd_slug(&target), bare)?,
+        TaskId::qualify(target.as_str(), bare)?,
+        TaskId::new(bare)?,
+    ] {
+        if candidate != *parsed && owner(&candidate)?.as_ref() == Some(&target) {
+            return Ok(Some(candidate));
+        }
+    }
+    Err(CliError::NotFound(format!(
+        "task '{parsed}' not found in PRD '{target}'"
+    )))
+}
+
+/// Resolve a task within its requested PRD, or require a unique bare match.
 pub fn resolve_task_id(
     store: &Store,
     raw_task_id: &str,
     explicit_prd: Option<&str>,
 ) -> Result<TaskId, CliError> {
-    let trimmed = raw_task_id.trim();
-    let parsed = TaskId::new(trimmed)?;
-    let prd_filter = match explicit_prd.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw_prd) => Some(normalize_prd_input(raw_prd)?),
-        None => None,
-    };
-
-    // Case 1: Caller supplied an explicit PRD-qualified task ID (`feature-x:T001` / `PRD-feature-x:T001`).
-    if let Some(prefix) = parsed.prd_prefix() {
-        let bare = parsed.bare_part();
-        let target_prd_from_prefix = normalize_prd_input(prefix)?;
-        if let Some(ref explicit) = prd_filter
-            && *explicit != target_prd_from_prefix
-        {
-            return Err(CliError::InvalidInput(format!(
-                "task ID '{parsed}' targets PRD '{target_prd_from_prefix}', conflicting with --prd '{explicit}'"
-            )));
-        }
-
-        if let Ok(task) = store.get_task(&parsed) {
-            if let Some(ref explicit) = prd_filter
-                && task.prd_id != *explicit
-            {
-                return Err(CliError::NotFound(format!(
-                    "task '{parsed}' belongs to PRD '{}', not '{explicit}'",
-                    task.prd_id
-                )));
-            }
-            return Ok(task.task_id);
-        }
-
-        // Also check alternate canonical qualification spelling within the exact same PRD.
-        let slug = prd_slug(&target_prd_from_prefix);
-        let alt_slug = TaskId::qualify(slug, bare)?;
-        if alt_slug != parsed
-            && let Ok(task) = store.get_task(&alt_slug)
-            && task.prd_id == target_prd_from_prefix
-        {
-            return Ok(task.task_id);
-        }
-        let alt_full = TaskId::qualify(target_prd_from_prefix.as_str(), bare)?;
-        if alt_full != parsed
-            && let Ok(task) = store.get_task(&alt_full)
-            && task.prd_id == target_prd_from_prefix
-        {
-            return Ok(task.task_id);
-        }
-        // Check bare `T###` ONLY when owned by `target_prd_from_prefix` (for example,
-        // `default:T001` or `PRD-default:T001` addressing a task planned bare under `PRD-default`).
-        let bare_tid = TaskId::new(bare)?;
-        if let Ok(task) = store.get_task(&bare_tid)
-            && task.prd_id == target_prd_from_prefix
-        {
-            return Ok(task.task_id);
-        }
-
-        return Err(CliError::NotFound(format!(
-            "task '{parsed}' not found in PRD '{target_prd_from_prefix}'"
-        )));
+    let parsed = TaskId::new(raw_task_id.trim())?;
+    if let Some(id) = resolve_scoped_task(&parsed, explicit_prd, |id| match store.get_task(id) {
+        Ok(task) => Ok(Some(task.prd_id)),
+        Err(StoreError::NotFound { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    })? {
+        return Ok(id);
     }
 
-    // Case 2: Bare task ID (`T001`) WITH explicit `--prd` / `$ANVIL_PRD`.
-    // NEVER silently fall back to `default:T001` or any other PRD!
-    if let Some(target_prd) = prd_filter {
-        let slug = prd_slug(&target_prd);
-        let slug_qualified = TaskId::qualify(slug, parsed.as_str())?;
-        if let Ok(task) = store.get_task(&slug_qualified)
-            && task.prd_id == target_prd
-        {
-            return Ok(task.task_id);
-        }
-        let full_qualified = TaskId::qualify(target_prd.as_str(), parsed.as_str())?;
-        if let Ok(task) = store.get_task(&full_qualified)
-            && task.prd_id == target_prd
-        {
-            return Ok(task.task_id);
-        }
-        if let Ok(task) = store.get_task(&parsed)
-            && task.prd_id == target_prd
-        {
-            return Ok(task.task_id);
-        }
-
-        return Err(CliError::NotFound(format!(
-            "task '{}' (qualified '{slug_qualified}') not found in PRD '{target_prd}'",
-            parsed
-        )));
-    }
-
-    // Case 3: Bare task ID (`T001`) WITHOUT `--prd`.
     // Scan all tasks to support unique bare resolution and helpful multi-PRD disambiguation.
     let all_tasks = store.list_tasks()?;
     let matches: Vec<_> = all_tasks
@@ -789,86 +759,14 @@ pub fn resolve_task_id_from_views(
     raw_task_id: &str,
     explicit_prd: Option<&str>,
 ) -> Result<TaskId, CliError> {
-    let trimmed = raw_task_id.trim();
-    let parsed = TaskId::new(trimmed)?;
-    let prd_filter = match explicit_prd.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw_prd) => Some(normalize_prd_input(raw_prd)?),
-        None => None,
-    };
-    let find_exact = |tid: &TaskId| tasks.iter().find(|t| t.task_id == *tid);
-
-    if let Some(prefix) = parsed.prd_prefix() {
-        let bare = parsed.bare_part();
-        let target_prd_from_prefix = normalize_prd_input(prefix)?;
-        if let Some(ref explicit) = prd_filter
-            && *explicit != target_prd_from_prefix
-        {
-            return Err(CliError::InvalidInput(format!(
-                "task ID '{parsed}' targets PRD '{target_prd_from_prefix}', conflicting with --prd '{explicit}'"
-            )));
-        }
-
-        if let Some(task) = find_exact(&parsed) {
-            if let Some(ref explicit) = prd_filter
-                && task.prd_id != *explicit
-            {
-                return Err(CliError::NotFound(format!(
-                    "task '{parsed}' belongs to PRD '{}', not '{explicit}'",
-                    task.prd_id
-                )));
-            }
-            return Ok(task.task_id.clone());
-        }
-
-        let slug = prd_slug(&target_prd_from_prefix);
-        let alt_slug = TaskId::qualify(slug, bare)?;
-        if alt_slug != parsed
-            && let Some(task) = find_exact(&alt_slug)
-            && task.prd_id == target_prd_from_prefix
-        {
-            return Ok(task.task_id.clone());
-        }
-        let alt_full = TaskId::qualify(target_prd_from_prefix.as_str(), bare)?;
-        if alt_full != parsed
-            && let Some(task) = find_exact(&alt_full)
-            && task.prd_id == target_prd_from_prefix
-        {
-            return Ok(task.task_id.clone());
-        }
-        let bare_tid = TaskId::new(bare)?;
-        if let Some(task) = find_exact(&bare_tid)
-            && task.prd_id == target_prd_from_prefix
-        {
-            return Ok(task.task_id.clone());
-        }
-
-        return Err(CliError::NotFound(format!(
-            "task '{parsed}' not found in PRD '{target_prd_from_prefix}'"
-        )));
-    }
-
-    if let Some(target_prd) = prd_filter {
-        let slug = prd_slug(&target_prd);
-        let slug_qualified = TaskId::qualify(slug, parsed.as_str())?;
-        if let Some(task) = find_exact(&slug_qualified)
-            && task.prd_id == target_prd
-        {
-            return Ok(task.task_id.clone());
-        }
-        let full_qualified = TaskId::qualify(target_prd.as_str(), parsed.as_str())?;
-        if let Some(task) = find_exact(&full_qualified)
-            && task.prd_id == target_prd
-        {
-            return Ok(task.task_id.clone());
-        }
-        if let Some(task) = find_exact(&parsed)
-            && task.prd_id == target_prd
-        {
-            return Ok(task.task_id.clone());
-        }
-        return Err(CliError::NotFound(format!(
-            "task '{parsed}' not found in PRD '{target_prd}'"
-        )));
+    let parsed = TaskId::new(raw_task_id.trim())?;
+    if let Some(id) = resolve_scoped_task(&parsed, explicit_prd, |id| {
+        Ok(tasks
+            .iter()
+            .find(|t| t.task_id == *id)
+            .map(|task| task.prd_id.clone()))
+    })? {
+        return Ok(id);
     }
 
     let matches: Vec<&TaskView> = tasks

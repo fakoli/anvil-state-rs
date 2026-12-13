@@ -1490,7 +1490,56 @@ fn reclaim_using_store_remedy(repo: &Path, id: &str, prd: &str) -> anvil_store::
         &args,
     );
     assert!(ok, "{remedy}: {stderr}");
-    assert!(store.get_task(&task).unwrap().active_claim_id.is_some());
+    let active = store.get_task(&task).unwrap().active_claim_id.unwrap();
+    let shown = lease_command(repo, "worker-a", &["show", id, "--prd", prd], true);
+    assert_eq!(shown["data"]["task_id"], id);
+    if task.prd_prefix().is_none() {
+        let unscoped = lease_command(repo, "worker-a", &["show", id], false);
+        assert_eq!(unscoped["error"]["code"], "ambiguous_task_id");
+        lease_command(
+            repo,
+            "worker-a",
+            &[
+                "progress",
+                id,
+                "--prd",
+                prd,
+                "--claim",
+                active.as_str(),
+                "--phase",
+                "build",
+                "--summary",
+                "resumed work",
+                "--file",
+                "src/core.rs",
+            ],
+            true,
+        );
+        assert_eq!(
+            store.get_task(&task).unwrap().status,
+            anvil_core::TaskStatus::InProgress
+        );
+    }
+    let submit = lease_command(
+        repo,
+        "worker-a",
+        &[
+            "submit",
+            id,
+            "--prd",
+            prd,
+            "--claim",
+            active.as_str(),
+            "--cmd",
+            "printf 'core-ok'",
+        ],
+        true,
+    );
+    assert_eq!(submit["data"]["claim_id"], active.as_str());
+    assert_eq!(
+        store.get_task(&task).unwrap().status,
+        anvil_core::TaskStatus::NeedsReview
+    );
     store
 }
 
