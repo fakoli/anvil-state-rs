@@ -2190,3 +2190,40 @@ fn failed_backup_removal_is_retried_without_replacing_live_files() {
     assert!(!backup.exists());
     run_json_ok(&home, &project, &install, &[]);
 }
+
+#[test]
+fn repeated_write_requires_the_original_backup() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("project");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&project).unwrap();
+    let config = project.join(".mcp.json");
+    let backup = project.join(".mcp.json.anvil-rs-bak");
+    let manifest = home.join(".anvil-rs/install-log.json");
+    fs::write(&config, "{}").unwrap();
+    run_json_ok(&home, &project, &["install", "claude-code", "--write"], &[]);
+    let before = || [fs::read(&config).unwrap(), fs::read(&manifest).unwrap()];
+    let original = before();
+    fs::remove_file(&backup).unwrap();
+    for changed in [false, true] {
+        if changed {
+            fs::write(&backup, "replacement").unwrap();
+        }
+        run_json_err(
+            &home,
+            &project,
+            &["install", "claude-code", "--write", "--pin-root"],
+            &[],
+        );
+        assert_eq!(before(), original);
+    }
+    fs::write(&backup, "{}").unwrap();
+    run_json_ok(
+        &home,
+        &project,
+        &["install", "claude-code", "--rollback"],
+        &[],
+    );
+    assert_eq!(fs::read_to_string(config).unwrap(), "{}");
+}

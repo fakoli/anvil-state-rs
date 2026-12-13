@@ -311,6 +311,7 @@ struct PlannedFileWrite {
     full_path: PathBuf,
     kind: &'static str,
     action: &'static str,
+    original: Option<String>,
     content: String,
     target_client: Option<String>,
     entry: Option<Value>,
@@ -414,10 +415,10 @@ pub fn handle_install(
         let instr_write = plan_instruction_write(target, &args, &project_root)?;
         let mut planned_writes = Vec::new();
         if let Some(ref w) = mcp_write {
-            planned_writes.push(w.clone());
+            planned_writes.push(w);
         }
         if let Some(ref w) = instr_write {
-            planned_writes.push(w.clone());
+            planned_writes.push(w);
         }
         let native_results = apply_install_writes_locked(
             &lock,
@@ -753,6 +754,7 @@ fn plan_mcp_write(
         full_path,
         kind: "config",
         action: planned_action(existing.as_deref(), &merged),
+        original: existing,
         content: merged,
         target_client: Some(target.as_str().to_owned()),
         entry: Some(spec.to_json_entry()),
@@ -791,6 +793,7 @@ fn plan_instruction_write(
         full_path,
         kind: "instruction",
         action: planned_action(existing.as_deref(), &spliced),
+        original: existing,
         content: spliced,
         target_client: None,
         entry: None,
@@ -803,7 +806,7 @@ fn apply_install_writes_locked(
     target: InstallTarget,
     project_root: &Path,
     rust_home: &Path,
-    planned_writes: &[PlannedFileWrite],
+    planned_writes: &[&PlannedFileWrite],
     native_plan: &NativePlan,
     now: Timestamp,
 ) -> Result<Vec<NativeCommandOutcome>, CliError> {
@@ -856,6 +859,30 @@ fn apply_install_writes_locked(
             "pending backup cleanup. Retry the original rollback before installing".to_owned(),
         ));
     }
+    // A repeat with --no-instructions still needs its original instructions
+    // for rollback. They are the only previously managed file omitted by a plan.
+    for path in &merged_path_keys {
+        if !planned_writes
+            .iter()
+            .any(|write| write.full_path == Path::new(path))
+            && let Some(record) = manifest.paths.get(path)
+            && let Some(backup) = record.backup.as_deref()
+        {
+            let instruction = project_root.join(target.instruction_filename());
+            if Path::new(path) != instruction || record.kind != "instruction" {
+                return Err(CliError::InvalidInput(
+                    "unexpected omitted install path".to_owned(),
+                ));
+            }
+            validate_backup_path_for_target(
+                project_root,
+                &instruction,
+                Path::new(backup),
+                TargetScope::Project,
+            )?;
+            verify_recorded_backup(record, Path::new(backup))?;
+        }
+    }
     let previously_owned = existing.is_some_and(|record| record.native_owned);
     if let Some(spec) = &new_native_pkg
         && !previously_owned
@@ -872,6 +899,23 @@ fn apply_install_writes_locked(
         .transpose()?;
     let registered = existing.and_then(|record| record.registered_command_digest.clone());
     let already_registered = requested_digest.is_some() && registered == requested_digest;
+    // A Python client or editor does not share the Rust home lock.
+    for write in planned_writes {
+        verify_live_file(&write.full_path, write.original.as_deref())?;
+        if let Some(record) = manifest
+            .paths
+            .get(write.full_path.to_string_lossy().as_ref())
+            && let Some(backup) = record.backup.as_deref()
+        {
+            validate_backup_path_for_target(
+                &write.scope_root,
+                &write.full_path,
+                Path::new(backup),
+                write.scope,
+            )?;
+            verify_recorded_backup(record, Path::new(backup))?;
+        }
+    }
     let files_unchanged = planned_writes.iter().all(|write| {
         let path = write.full_path.to_string_lossy();
         write.action == "unchanged"
@@ -920,11 +964,11 @@ fn apply_install_writes_locked(
             write.scope,
         )?;
         let path_str = write.full_path.display().to_string();
-        let existed = write.action != "wrote";
+        let existed = write.original.is_some();
         if write.kind == "instruction"
             && !manifest.paths.contains_key(&path_str)
-            && let Some(text) = read_optional_regular_utf8(&write.full_path)?
-            && scan_instruction_markers(&text)?.is_some()
+            && let Some(text) = write.original.as_deref()
+            && scan_instruction_markers(text)?.is_some()
         {
             return Err(CliError::InvalidInput(
                 "untracked Anvil RS instruction block. Use the original Rust home to roll back first".to_owned(),
@@ -958,8 +1002,10 @@ fn apply_install_writes_locked(
         }
         if let Some(ref entry) = write.entry {
             if rec.entry.as_ref() != Some(entry) && write.action == "merged" {
-                let live_entry = read_optional_regular_utf8(&write.full_path)?
-                    .and_then(|text| split_anvil_from_json_doc(&text, target.mcp_top_key()))
+                let live_entry = write
+                    .original
+                    .as_deref()
+                    .and_then(|text| split_anvil_from_json_doc(text, target.mcp_top_key()))
                     .and_then(|(_, value, _)| value);
                 rec.previous_entry = live_entry.filter(|live| {
                     Some(live) == rec.entry.as_ref() || Some(live) == rec.previous_entry.as_ref()
@@ -1029,6 +1075,7 @@ fn apply_install_writes_locked(
             &write.filename,
             write.content.as_bytes(),
             write.private_mode,
+            FilePrecondition::AgentFile(write.original.as_deref()),
         )?;
     }
 
@@ -1173,28 +1220,9 @@ fn handle_install_rollback(
         }
         if let Some(ref bp) = rec.backup {
             validate_backup_path_for_target(scope_root, &target_path, Path::new(bp), scope)?;
-            let Some(backup) = read_optional_regular_utf8(Path::new(bp))? else {
-                if rec.cleanup_pending {
-                    continue;
-                }
-                return Err(CliError::InvalidInput(format!(
-                    "missing recorded backup {bp}. Restore it before retrying rollback"
-                )));
-            };
-            if rec.backup_digest.as_deref()
-                != Some(anvil_core::sha256_hex(backup.as_bytes()).as_str())
-            {
-                return Err(CliError::InvalidInput(format!(
-                    "recorded backup changed at {bp}. Restore the original backup or move aside a replacement pending cleanup"
-                )));
-            }
+            verify_recorded_backup(rec, Path::new(bp))?;
             if rec.cleanup_pending {
                 continue;
-            }
-            if rec.kind == "instruction" {
-                scan_instruction_markers(&backup)?;
-            } else if !backup.trim().is_empty() {
-                serde_json::from_str::<StrictUniqueJson>(&backup)?;
             }
         }
         let has_other_refs = rec.refs.iter().any(|r| r.as_str() != key.as_str());
@@ -1837,6 +1865,7 @@ fn rollback_instruction_file(
     }
     let (action, note) = match outcome {
         InstructionStripOutcome::DeleteFile => {
+            verify_live_file(path, Some(&existing))?;
             remove_regular_file_if_present(path)?;
             ("deleted", None)
         }
@@ -1847,6 +1876,7 @@ fn rollback_instruction_file(
                 filename,
                 remaining.as_bytes(),
                 false,
+                FilePrecondition::AgentFile(Some(&existing)),
             )?;
             ("stripped", None)
         }
@@ -2068,7 +2098,14 @@ fn rollback_json_config_file(
     if live_text.trim().is_empty()
         && let Some(ref raw_bak) = bak_bytes
     {
-        write_atomic_file_under(scope_root, rel_subdirs, filename, raw_bak, private_mode)?;
+        write_atomic_file_under(
+            scope_root,
+            rel_subdirs,
+            filename,
+            raw_bak,
+            private_mode,
+            FilePrecondition::AgentFile(Some(&live_text)),
+        )?;
         return Ok(json!({"path": path.display().to_string(), "action": "restored"}));
     }
 
@@ -2129,6 +2166,7 @@ fn rollback_json_config_file(
 
     // Case 1: Anvil created this file and nothing else remains -> delete cleanly.
     if created_by_anvil && bak_bytes.is_none() && doc_without_anvil.is_empty() {
+        verify_live_file(path, Some(&live_text))?;
         remove_regular_file_if_present(path)?;
         return Ok(json!({"path": path.display().to_string(), "action": "deleted"}));
     }
@@ -2142,7 +2180,14 @@ fn rollback_json_config_file(
         if let Some((bak_doc, bak_entry, bak_mergeable)) = bak_split {
             let unchanged = bak_mergeable && doc_without_anvil == bak_doc;
             if unchanged {
-                write_atomic_file_under(scope_root, rel_subdirs, filename, raw_bak, private_mode)?;
+                write_atomic_file_under(
+                    scope_root,
+                    rel_subdirs,
+                    filename,
+                    raw_bak,
+                    private_mode,
+                    FilePrecondition::AgentFile(Some(&live_text)),
+                )?;
                 return Ok(json!({"path": path.display().to_string(), "action": "restored"}));
             }
             if !bak_mergeable {
@@ -2176,6 +2221,7 @@ fn rollback_json_config_file(
         filename,
         rewritten.as_bytes(),
         private_mode,
+        FilePrecondition::AgentFile(Some(&live_text)),
     )?;
 
     let mut out = Map::new();
@@ -2663,15 +2709,33 @@ impl Drop for AtomicTempGuard {
     }
 }
 
+enum FilePrecondition<'a> {
+    LockedManifest,
+    AgentFile(Option<&'a str>),
+}
+
+fn verify_live_file(path: &Path, expected: Option<&str>) -> Result<(), CliError> {
+    if read_optional_regular_utf8(path)?.as_deref() != expected {
+        return Err(CliError::InvalidInput(format!(
+            "{} changed during installation or rollback. Inspect the file and retry",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Create missing intermediate subdirectories step-by-step under `scope_root` (rejecting any
 /// symlink or non-directory ancestor), then write `bytes` atomically via `create_new` +
-/// `O_NOFOLLOW` + `sync_all` + `rename` + parent dir `sync_all`.
+/// `O_NOFOLLOW` + `sync_all`, publishing via a new link or replacement rename.
+/// The last content check detects stale plans. External writers cannot participate
+/// in the Rust home lock, so a check and rename cannot be one atomic operation.
 fn write_atomic_file_under(
     scope_root: &Path,
     rel_subdirs: &[String],
     filename: &str,
     bytes: &[u8],
     private_mode: bool,
+    precondition: FilePrecondition<'_>,
 ) -> Result<PathBuf, CliError> {
     check_install_size(&scope_root.join(filename), bytes.len())?;
     let root_meta = fs::symlink_metadata(scope_root)?;
@@ -2765,8 +2829,21 @@ fn write_atomic_file_under(
     tmp.sync_all()?;
     drop(tmp);
 
-    fs::rename(&tmp_path, &target_path)?;
-    guard.disarm();
+    match precondition {
+        FilePrecondition::AgentFile(None) => {
+            // Publish a complete file without replacing a concurrent creator.
+            fs::hard_link(&tmp_path, &target_path)?;
+        }
+        FilePrecondition::AgentFile(Some(original)) => {
+            verify_live_file(&target_path, Some(original))?;
+            fs::rename(&tmp_path, &target_path)?;
+            guard.disarm();
+        }
+        FilePrecondition::LockedManifest => {
+            fs::rename(&tmp_path, &target_path)?;
+            guard.disarm();
+        }
+    }
 
     #[cfg(unix)]
     if let Ok(dir) = File::open(&parent) {
@@ -2793,6 +2870,25 @@ fn remove_regular_file_if_present(path: &Path) -> Result<(), CliError> {
     }
 }
 
+fn verify_recorded_backup(record: &PathRecord, backup: &Path) -> Result<(), CliError> {
+    let Some(bytes) = read_optional_regular_bytes(backup)? else {
+        if record.cleanup_pending {
+            return Ok(());
+        }
+        return Err(CliError::InvalidInput(format!(
+            "missing recorded backup {}. Restore it before retrying",
+            backup.display()
+        )));
+    };
+    if record.backup_digest.as_deref() != Some(anvil_core::sha256_hex(&bytes).as_str()) {
+        return Err(CliError::InvalidInput(format!(
+            "recorded backup changed at {}. Restore the original backup or move aside a replacement pending cleanup",
+            backup.display()
+        )));
+    }
+    Ok(())
+}
+
 fn first_touch_backup_path(write: &PlannedFileWrite) -> Result<PathBuf, CliError> {
     let bak_filename = format!("{}{BACKUP_SUFFIX}", write.filename);
     let bak_path = validate_scoped_target_path(
@@ -2814,7 +2910,7 @@ fn create_first_touch_backup(
     write: &PlannedFileWrite,
     backup: PathBuf,
 ) -> Result<(AtomicTempGuard, String), CliError> {
-    let Some(orig_bytes) = read_optional_regular_bytes(&write.full_path)? else {
+    let Some(orig_bytes) = write.original.as_deref().map(str::as_bytes) else {
         return Err(CliError::InvalidInput(format!(
             "cannot back up missing source file {}",
             write.full_path.display()
@@ -2828,9 +2924,9 @@ fn create_first_touch_backup(
     options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     let mut file = options.open(&backup)?;
     let guard = AtomicTempGuard::new(backup);
-    file.write_all(&orig_bytes)?;
+    file.write_all(orig_bytes)?;
     file.sync_all()?;
-    Ok((guard, anvil_core::sha256_hex(&orig_bytes)))
+    Ok((guard, anvil_core::sha256_hex(orig_bytes)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2905,7 +3001,14 @@ fn load_install_manifest(rust_home: &Path) -> Result<InstallManifest, CliError> 
 fn save_install_manifest(rust_home: &Path, manifest: &InstallManifest) -> Result<(), CliError> {
     let mut text = serde_json::to_string_pretty(manifest)?;
     text.push('\n');
-    let _ = write_atomic_file_under(rust_home, &[], INSTALL_LOG_FILENAME, text.as_bytes(), true)?;
+    let _ = write_atomic_file_under(
+        rust_home,
+        &[],
+        INSTALL_LOG_FILENAME,
+        text.as_bytes(),
+        true,
+        FilePrecondition::LockedManifest,
+    )?;
     Ok(())
 }
 
@@ -3323,6 +3426,66 @@ mod tests {
             format!("    {INSTRUCTION_BLOCK_BEGIN}\n    body\n    {INSTRUCTION_BLOCK_END}\n");
         assert!(splice_instruction_block(Some(&indented), "x").is_err());
         assert!(strip_instruction_block(&indented).is_err());
+    }
+
+    #[test]
+    fn publication_preserves_files_that_appear_or_change_after_preflight() -> Result<(), CliError> {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join(".mcp.json");
+        let python = r#"{"mcpServers":{"anvil":{"command":"anvil"}}}"#;
+        fs::write(&config, python)?;
+        for expected in [None, Some("{}")] {
+            assert!(
+                write_atomic_file_under(
+                    dir.path(),
+                    &[],
+                    ".mcp.json",
+                    b"{}",
+                    false,
+                    FilePrecondition::AgentFile(expected)
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read_to_string(&config)?, python);
+            assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuse_a_stale_install_plan_if_python_wrote_the_config() -> Result<(), CliError> {
+        for existed in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let project = fs::canonicalize(dir.path())?;
+            let home = project.join("rust");
+            let lock = acquire_install_lock(&home)?;
+            let config = project.join(".mcp.json");
+            if existed {
+                fs::write(&config, "{}")?;
+            }
+            let target = InstallTarget::ClaudeCode;
+            let spec = build_mcp_server_spec(target, project.join("anvil-rs"), None)?;
+            let plan = plan_mcp_write(target, &spec, &NativePlan::None, &project, &project)?
+                .ok_or_else(|| CliError::InvalidInput("expected a direct plan".to_owned()))?;
+            let python = r#"{"mcpServers":{"anvil":{"command":"anvil"}}}"#;
+            fs::write(&config, python)?;
+            assert!(
+                apply_install_writes_locked(
+                    &lock,
+                    target,
+                    &project,
+                    &home,
+                    &[&plan],
+                    &NativePlan::None,
+                    Timestamp::now()
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read_to_string(&config)?, python);
+            assert!(!home.join(INSTALL_LOG_FILENAME).exists());
+            assert!(!project.join(".mcp.json.anvil-rs-bak").exists());
+        }
+        Ok(())
     }
 
     #[test]
