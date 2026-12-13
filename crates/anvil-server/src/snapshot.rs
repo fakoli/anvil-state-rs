@@ -5505,9 +5505,14 @@ impl FrontierRevision {
             && self.events == last.revision.events
         {
             let old = last.revision;
-            let same_commit = commit
-                .zip(last.wal_commit.as_ref())
-                .map(|(current, prior)| current.same_commit(prior));
+            // A fresh reader has no commit witness. A later valid one is
+            // new evidence even when a complete write and TRUNCATE fit in
+            // one timestamp tick. Losing an empty index alone is silent.
+            let same_commit = commit.map(|current| {
+                last.wal_commit
+                    .as_ref()
+                    .is_some_and(|prior| current.same_commit(prior))
+            });
             let checkpoint = old.wal.is_some()
                 && (self.wal == old.wal || self.wal.is_none())
                 && self
@@ -5516,7 +5521,7 @@ impl FrontierRevision {
                     .is_some_and(|(db, prior)| db.0 == prior.0)
                 && same_commit == Some(true);
             // RESTART can overwrite the same WAL frames within one
-            // filesystem timestamp tick. Prefer the validated commit count.
+            // filesystem timestamp tick. Prefer the validated frame identity.
             if (self == old && same_commit != Some(false)) || checkpoint {
                 return last.state.state_revision_tag.clone();
             }
@@ -5541,22 +5546,20 @@ impl FrontierRevision {
             }
         }
         if let Some(commit) = commit {
-            commit.hash_identity(&mut hasher);
+            commit.header.hash_identity(&mut hasher);
         }
         let hex_digest = hex::encode(hasher.finalize());
         Some(hex_digest.chars().take(16).collect())
     }
 }
 
-// SQLite's WAL-index format (wal.c, WalIndexHdr). Unlike WAL length, mtime
-// and SQLite data_version, iChange advances on commit but not on checkpoint.
-// These native-endian headers are only a deduplication witness. An unknown
-// format, a torn update or a replaced file must never hide a real change.
+// Keep the live Unix descriptor for a final sample if SQLite unlinks its
+// index. Persist only the validated commit identity across index recovery.
 #[cfg(unix)]
 #[derive(Debug, Clone)]
 struct WalCommit {
     index: Arc<std::fs::File>,
-    change: u32,
+    header: WalIndexHeader,
 }
 
 #[cfg(unix)]
@@ -5571,15 +5574,14 @@ impl WalCommit {
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() => {
                 let index = wal_index_file(&path, &meta, previous)?;
-                let WalIndexHeader { change, frames, .. } = read_wal_index(&index)?;
-                // A Workbench read can recreate an empty index between
-                // last-writer close and this poll. It has no commits of its
-                // own, so validate the previous generation below.
-                if revision.wal.is_some()
-                    || (change, frames) != (0, 0)
-                    || previous.is_none_or(|old| Arc::ptr_eq(&index, &old.index))
-                {
-                    return Some(Self { index, change });
+                let header = read_wal_index(&index)?;
+                if !header.empty() {
+                    return Some(Self { index, header });
+                }
+                // A Workbench read can recreate an empty index after
+                // last close. Validate the previous generation below.
+                if revision.wal.is_some() {
+                    return None;
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound && revision.wal.is_none() => {}
@@ -5587,7 +5589,7 @@ impl WalCommit {
         }
 
         // SQLite unlinks the index after the last checkpoint. Its open
-        // descriptor retains the final counter, including commits between
+        // descriptor retains the final header, including commits between
         // polls. A later database write invalidates that witness.
         let old = &previous?.index;
         let meta = old.metadata().ok()?;
@@ -5597,19 +5599,19 @@ impl WalCommit {
         {
             return None;
         }
-        let change = read_wal_index(old)?.change;
-        Some(Self {
+        let header = read_wal_index(old)?;
+        (!header.empty()).then(|| Self {
             index: Arc::clone(old),
-            change,
+            header,
         })
     }
 
     fn same_commit(&self, old: &Self) -> bool {
-        Arc::ptr_eq(&self.index, &old.index) && self.change == old.change
+        self.header.same_commit(&old.header)
     }
 
-    fn hash_identity(&self, hasher: &mut Sha256) {
-        hasher.update(self.change.to_be_bytes());
+    fn retain_after_checkpoint(&self) -> bool {
+        self.header.frames == 0 && self.index.metadata().is_ok_and(|m| m.nlink() != 0)
     }
 }
 
@@ -5624,8 +5626,7 @@ type WalCommit = PortableWalCommit;
 struct PortableWalCommit {
     index_created: std::time::SystemTime,
     database_created: std::time::SystemTime,
-    header: [u8; 48],
-    change: u32,
+    header: WalIndexHeader,
     image: Option<[u8; 32]>,
 }
 
@@ -5659,9 +5660,7 @@ impl PortableWalCommit {
         revision: FrontierRevision,
         previous: Option<&Self>,
     ) -> Option<Self> {
-        let database = Self::open(state_dir, STATE_DB_FILENAME)?;
-        let meta = database.metadata().ok()?;
-        let database_created = meta.created().ok()?;
+        ensure_no_symlink_under(state_dir, Path::new("state.db-shm")).ok()?;
         let index_path = state_dir.join("state.db-shm");
         let live = match std::fs::symlink_metadata(index_path) {
             Ok(_) => {
@@ -5675,11 +5674,14 @@ impl PortableWalCommit {
         // Last close removes the index. A subsequent read can create a
         // fresh empty one. Neither can identify the old generation. Only a
         // byte-for-byte checkpoint of the same database proves no change.
-        if revision.wal.is_none()
-            && live
-                .as_ref()
-                .is_none_or(|(_, h)| (h.change, h.frames) == (0, 0))
-        {
+        let empty = live.as_ref().is_none_or(|(_, h)| h.empty());
+        if empty && (revision.wal.is_some() || previous.is_none_or(|old| old.image.is_none())) {
+            return None;
+        }
+        let database = Self::open(state_dir, STATE_DB_FILENAME)?;
+        let meta = database.metadata().ok()?;
+        let database_created = meta.created().ok()?;
+        if empty {
             let old = previous?;
             let expected = old.image?;
             if database_created != old.database_created || meta.len() > Self::MAX_BYTES {
@@ -5702,7 +5704,7 @@ impl PortableWalCommit {
         if let Some(old) = previous
             && old.index_created == index_created
             && old.database_created == database_created
-            && old.header == header.raw
+            && old.header.raw == header.raw
         {
             return Some(old.clone());
         }
@@ -5713,37 +5715,17 @@ impl PortableWalCommit {
         Some(Self {
             index_created,
             database_created,
-            header: header.raw,
-            change: header.change,
+            header,
             image,
         })
     }
 
-    fn hash_identity(&self, hasher: &mut Sha256) {
-        // Distinct WAL generations can have identical iChange and file stamps.
-        hasher.update(self.header);
+    fn same_commit(&self, old: &Self) -> bool {
+        self.database_created == old.database_created && self.header.same_commit(&old.header)
     }
 
-    fn same_commit(&self, old: &Self) -> bool {
-        if self.index_created != old.index_created
-            || self.database_created != old.database_created
-            || self.change != old.change
-        {
-            return false;
-        }
-        // NTFS can reuse creation times. Require the same validated header
-        // or the exact transition made by SQLite's walRestartHdr: mxFrame
-        // clears, salt-1 increments (big endian), salt-2 is randomized, and
-        // page count, page size and the last committed checksum are preserved.
-        let first_salt = |h: &[u8; 48]| u32::from_be_bytes([h[32], h[33], h[34], h[35]]);
-        let prior = &old.header;
-        let current = &self.header;
-        current == prior
-            || (prior[16..20] != [0; 4]
-                && current[16..20] == [0; 4]
-                && current[..16] == prior[..16]
-                && current[20..32] == prior[20..32]
-                && first_salt(current) == first_salt(prior).wrapping_add(1))
+    fn retain_after_checkpoint(&self) -> bool {
+        self.header.frames == 0
     }
 
     fn projected_image(
@@ -5832,11 +5814,46 @@ impl PortableWalCommit {
     }
 }
 
+#[derive(Debug, Clone)]
 struct WalIndexHeader {
     change: u32,
     frames: u32,
-    #[cfg(any(not(unix), test))]
     raw: [u8; 48],
+}
+
+impl WalIndexHeader {
+    fn empty(&self) -> bool {
+        // Even after recovery clears iChange, a genuine TRUNCATE preserves
+        // the committed database page count. A fresh reader has no pages.
+        self.frames == 0 && self.change == 0 && self.raw[20..24] == [0; 4]
+    }
+
+    fn hash_identity(&self, hasher: &mut Sha256) {
+        // SQLite walIndexRecover resets iChange and the header checksum
+        // without changing the committed frames. Hash only the stable fields.
+        hasher.update(&self.raw[12..40]);
+    }
+
+    fn same_commit(&self, old: &Self) -> bool {
+        let prior = &old.raw;
+        let current = &self.raw;
+        // Never trust the change count alone: it can restart at zero and
+        // then reach the old value again. Compare page size, page count
+        // and the checksum of the last committed frame in both cases.
+        if (self.change != 0 && self.change != old.change)
+            || current[12..16] != prior[12..16]
+            || current[20..32] != prior[20..32]
+        {
+            return false;
+        }
+        if self.frames == old.frames && current[32..40] == prior[32..40] {
+            return true;
+        }
+        // walRestartHdr clears mxFrame and increments the first salt on
+        // each TRUNCATE, including repeated empty checkpoints. Several may
+        // occur between polls. The second salt is random, so do not compare it.
+        self.frames == 0 && current[32..36] != prior[32..36]
+    }
 }
 
 // SQLite walChecksumBytes. WAL checksums use the order in the file's
@@ -5887,7 +5904,6 @@ fn read_wal_index(index: &std::fs::File) -> Option<WalIndexHeader> {
     Some(WalIndexHeader {
         change: word(8),
         frames: word(16),
-        #[cfg(any(not(unix), test))]
         raw: header.try_into().ok()?,
     })
 }
@@ -6011,16 +6027,15 @@ fn scan_with_probe(
     let mut state = read_frontier_log(repo_id, state_dir);
     #[cfg(test)]
     probe(ScanBoundary::AfterCount);
-    let wal_commit =
-        if before.wal.is_some() || previous.is_some_and(|last| last.revision.wal.is_some()) {
-            WalCommit::observe(
-                state_dir,
-                before,
-                previous.and_then(|last| last.wal_commit.as_ref()),
-            )
-        } else {
-            None
-        };
+    // TRUNCATE leaves a zero-byte WAL with a meaningful index. Compare
+    // even then, while ignoring a fresh reader's empty index or its removal.
+    let wal_commit = before.db.and_then(|_| {
+        WalCommit::observe(
+            state_dir,
+            before,
+            previous.and_then(|last| last.wal_commit.as_ref()),
+        )
+    });
     let after = match committed_revision(state_dir) {
         Ok(revision) => revision,
         Err(err) if err.kind() == ErrorKind::WouldBlock => return None,
@@ -6038,7 +6053,7 @@ fn scan_with_probe(
     Some(FrontierSample {
         state,
         revision: after,
-        wal_commit: wal_commit.filter(|_| after.wal.is_some()),
+        wal_commit: wal_commit.filter(|c| after.wal.is_some() || c.retain_after_checkpoint()),
     })
 }
 
@@ -7018,14 +7033,14 @@ mod frontier_tests {
         let changed = snapshot()?;
         second.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
         let truncated = snapshot()?;
-        assert_eq!(observed.change, changed.change);
-        assert_eq!(observed.change, truncated.change);
+        assert_eq!(observed.header.change, changed.header.change);
+        assert_eq!(observed.header.change, truncated.header.change);
         assert!(truncated.same_commit(&changed));
         assert!(!truncated.same_commit(&observed));
         assert!(!changed.same_commit(&observed));
         let identity = |sample: &PortableWalCommit| {
             let mut hasher = Sha256::new();
-            sample.hash_identity(&mut hasher);
+            sample.header.hash_identity(&mut hasher);
             hasher.finalize()
         };
         assert_ne!(identity(&changed), identity(&observed));
@@ -7076,7 +7091,7 @@ mod frontier_tests {
                     )
                     .is_none()
                 );
-                index.raw = original.header;
+                index.raw = original.header.raw;
             }
             index.frames = u32::MAX;
             assert!(
@@ -7090,6 +7105,150 @@ mod frontier_tests {
             fs::write(dir.join("state.db-shm"), [0; 96])?;
             assert!(observe().is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_a_read_only_wal_does_not_repeat_a_commit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for action in ["close", "truncate", "update"] {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path();
+            File::create(dir.join(STATE_LOCK_FILENAME))?;
+            fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+            let path = dir.join(STATE_DB_FILENAME);
+            let setup = anvil_store::open_connection(&path, true)?;
+            setup
+                .execute_batch("CREATE TABLE demo(value TEXT); INSERT INTO demo VALUES('alpha')")?;
+            drop(setup);
+            let read = || -> rusqlite::Result<Connection> {
+                let reader =
+                    Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let _: i64 = reader.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+                Ok(reader)
+            };
+            let reader = read()?;
+            let baseline = scan_single_repo_frontier("db", dir, None).ok_or("initial")?;
+            let writer = anvil_store::open_connection(&path, false)?;
+            writer.execute_batch("UPDATE demo SET value='bravo'")?;
+            drop(writer);
+            let first = scan_single_repo_frontier("db", dir, Some(&baseline)).ok_or("first")?;
+            assert_ne!(first.state, baseline.state);
+            drop(reader);
+            // The read-only connection outlives the writer. SQLite leaves the
+            // committed WAL in place, but the next read rebuilds its index.
+            let copy = tempfile::tempdir()?;
+            let portable = || -> Result<PortableWalCommit, Box<dyn std::error::Error>> {
+                copy_portable_fixture(dir, copy.path())?;
+                PortableWalCommit::observe(copy.path(), FrontierRevision::read(copy.path()), None)
+                    .ok_or_else(|| "missing portable header".into())
+            };
+            let prior = portable()?;
+            assert_eq!(prior.header.change, 1);
+            let recovered = read()?;
+            let value: String =
+                recovered.query_row("SELECT value FROM demo", [], |row| row.get(0))?;
+            assert_eq!(value, "bravo");
+            drop(recovered);
+            let rebuilt = portable()?;
+            assert_eq!(rebuilt.header.change, 0);
+            let after = scan_single_repo_frontier("db", dir, Some(&first)).ok_or("recovery")?;
+            assert_eq!(first.revision, after.revision);
+            assert_eq!(after.state, first.state);
+            assert!(rebuilt.same_commit(&prior));
+            let status = anvil_store::open_connection(&path, false)?;
+            let _: i64 = status.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            assert!(!rebuilt.retain_after_checkpoint());
+            if action == "update" {
+                status.execute_batch("UPDATE demo SET value='gamma'")?;
+                let next = scan_single_repo_frontier("db", dir, Some(&first)).ok_or("next")?;
+                // Recovery reset iChange, so a real commit returns to the
+                // first value. Its frame checksum must distinguish it.
+                assert_eq!(
+                    next.wal_commit.as_ref().ok_or("new index")?.header.change,
+                    1
+                );
+                assert_ne!(next.state, first.state);
+                continue;
+            }
+            if action == "truncate" {
+                status.execute_batch(
+                    "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_checkpoint(TRUNCATE)",
+                )?;
+                let linked =
+                    scan_single_repo_frontier("db", dir, Some(&first)).ok_or("truncate")?;
+                assert_eq!(linked.state, first.state);
+                assert!(linked.wal_commit.is_some());
+            }
+            // Also cover the case where the first poll follows both index
+            // recovery and the checkpoint, including a last-close unlink.
+            drop(status);
+            assert!(!dir.join("state.db-shm").exists());
+            for previous in [&first, &after] {
+                let closed = scan_single_repo_frontier("db", dir, Some(previous)).ok_or("close")?;
+                assert_eq!(closed.state, first.state);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_truncates_report_same_size_writes_even_with_identical_stamps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        File::create(dir.join(STATE_LOCK_FILENAME))?;
+        fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+        let path = dir.join(STATE_DB_FILENAME);
+        let writer = anvil_store::open_connection(&path, true)?;
+        writer.execute_batch(
+            "CREATE TABLE demo(value TEXT); INSERT INTO demo VALUES('alpha');
+             PRAGMA wal_checkpoint(TRUNCATE)",
+        )?;
+        let modified = path.metadata()?.modified()?;
+        // On POSIX keep the descriptor until after SQLite closes, or we
+        // would release the process's locks. On Windows open only to stamp.
+        #[cfg(unix)]
+        let database = OpenOptions::new().write(true).open(&path)?;
+        let restore_stamp = || -> std::io::Result<()> {
+            #[cfg(unix)]
+            database.set_modified(modified)?;
+            #[cfg(not(unix))]
+            OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_modified(modified)?;
+            Ok(())
+        };
+        let mut previous = scan_single_repo_frontier("db", dir, None).ok_or("initial")?;
+        for value in ["bravo", "gamma"] {
+            writer.execute("UPDATE demo SET value=?1", [value])?;
+            writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+            restore_stamp()?;
+            let next = scan_single_repo_frontier("db", dir, Some(&previous)).ok_or("next")?;
+            assert_eq!(next.revision, previous.revision);
+            assert_ne!(next.state, previous.state);
+            writer.execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_checkpoint(TRUNCATE)",
+            )?;
+            let stable = scan_single_repo_frontier("db", dir, Some(&next)).ok_or("stable")?;
+            assert_eq!(stable.state, next.state);
+            previous = stable;
+        }
+        drop(writer);
+        let closed = scan_single_repo_frontier("db", dir, Some(&previous)).ok_or("close")?;
+        assert_eq!(closed.state, previous.state);
+        let reader = anvil_store::open_readonly_connection(&path)?;
+        let value: String = reader.query_row("SELECT value FROM demo", [], |row| row.get(0))?;
+        assert_eq!(value, "gamma");
+        let empty = scan_single_repo_frontier("db", dir, Some(&previous)).ok_or("empty")?;
+        assert_eq!(empty.state, previous.state);
+        let writer = anvil_store::open_connection(&path, false)?;
+        writer.execute_batch("UPDATE demo SET value='delta'; PRAGMA wal_checkpoint(TRUNCATE)")?;
+        restore_stamp()?;
+        let fresh = scan_single_repo_frontier("db", dir, Some(&empty)).ok_or("new generation")?;
+        assert_eq!(fresh.revision, empty.revision);
+        assert_ne!(fresh.state, empty.state);
         Ok(())
     }
 
