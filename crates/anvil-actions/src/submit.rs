@@ -16,7 +16,7 @@ use anvil_core::{
     normalize_conflict_path, preview_evidence_gate, sha256_hex,
 };
 use anvil_git::{GitError, GitRepo};
-use anvil_store::{ClaimView, RecordEvidenceAttemptInput, Store, StoreError, TaskView};
+use anvil_store::{ClaimView, RecordEvidenceAttemptInput, Store, TaskView};
 use std::{path::Path, time::Duration};
 
 impl Refusal {
@@ -162,7 +162,10 @@ pub fn submit(
     // arbitrary verification commands, even on a duplicate submission.
     let task = store.get_task(task_id)?;
     if task.active_claim_id.as_ref() != Some(&claim_id) {
-        return Err(Refusal::new(RefusalKind::StaleClaim));
+        return Err(
+            crate::claims::handoff_refusal(store, task_id, &actor, Some(&claim_id))?
+                .unwrap_or_else(|| Refusal::new(RefusalKind::StaleClaim)),
+        );
     }
     if !matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress) {
         return Err(Refusal::new(RefusalKind::InvalidInput)
@@ -188,14 +191,7 @@ pub fn submit(
     let runner = LocalCommandRunner;
     let mut attempt_inputs = Vec::with_capacity(commands.len());
     let mut command_proofs = Vec::with_capacity(commands.len());
-    let write_error = |error: StoreError| {
-        // A forced release can win the writer lock after the command starts.
-        match crate::claims::handoff_refusal(store, task_id, &actor, Some(&claim_id)) {
-            Ok(Some(handoff)) => handoff,
-            Ok(None) => Refusal::from(error),
-            Err(lookup) => lookup,
-        }
-    };
+    let write_error = |error| crate::claims::claim_write_error(store, &claim, error);
     for (idx, cmd) in commands.iter().enumerate() {
         // Never start another command under a released or expired lease.
         // A running command may outlive its authorization. Do not auto-resume

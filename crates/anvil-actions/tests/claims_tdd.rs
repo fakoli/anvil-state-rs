@@ -12,7 +12,7 @@ use anvil_core::{
     ActorId, AnvilConfig, ApprovalAuthority, ClaimId, ClaimStatus, TaskId, TaskStatus, Timestamp,
 };
 use anvil_git::ClaimIsolationMode;
-use anvil_store::{ClaimIdentity, RenewClaimInput, Store};
+use anvil_store::{ClaimIdentity, ClaimTaskInput, RenewClaimInput, Store};
 use project::{SOURCE, actor, fixture, reviewed};
 
 fn prepare_overlapping_tasks(store: &Store) -> Vec<TaskId> {
@@ -173,4 +173,60 @@ fn recovery_respects_file_locks_session_generation_and_last_lease_duration() {
         store.get_task(&first.task_id).unwrap().active_claim_id,
         Some(replacement.claim_id)
     );
+}
+
+#[test]
+fn resuming_reaped_claim_reaps_only_expired_blockers_and_replays() {
+    let (dir, store) = fixture();
+    let tasks = prepare_overlapping_tasks(&store);
+    let start = Timestamp::parse_rfc3339_z("2099-01-01T00:00:00Z").unwrap();
+    let acquire = |index: usize, holder: &str, elapsed| {
+        let claim_id = ClaimId::new(format!("CLM-{holder}")).unwrap();
+        store
+            .claim_task(ClaimTaskInput {
+                task_id: tasks[index].clone(),
+                claim_id: claim_id.clone(),
+                holder: ActorId::new(holder).unwrap(),
+                lease_ttl_secs: 60,
+                max_claim_age_secs: 240,
+                identity: ClaimIdentity::default(),
+                now: start.checked_add_secs(elapsed).unwrap(),
+            })
+            .unwrap();
+        store.get_claim(&claim_id).unwrap()
+    };
+    let first = acquire(0, "first", 0);
+    let blocker = acquire(1, "blocker", 61);
+    assert_eq!(
+        store.get_claim(&first.claim_id).unwrap().status,
+        ClaimStatus::Expired
+    );
+    let resume = |elapsed| {
+        renew(
+            &store,
+            RenewClaimInput {
+                claim_id: first.claim_id.clone(),
+                actor: first.holder.clone(),
+                expected_generation: Some(first.generation),
+                session_id: None,
+                lease_ttl_secs: 60,
+                now: start.checked_add_secs(elapsed).unwrap(),
+            },
+        )
+    };
+    let before = store.canonical_snapshot().unwrap();
+    assert_eq!(resume(120).unwrap_err().kind, RefusalKind::FileConflict);
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+    assert!(resume(122).unwrap().is_renewed());
+    assert_eq!(
+        store.get_claim(&blocker.claim_id).unwrap().status,
+        ClaimStatus::Expired
+    );
+    assert_eq!(
+        store.get_task(&first.task_id).unwrap().active_claim_id,
+        Some(first.claim_id)
+    );
+    let after = store.canonical_snapshot().unwrap();
+    let (replayed, _) = Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(replayed.canonical_snapshot().unwrap(), after);
 }

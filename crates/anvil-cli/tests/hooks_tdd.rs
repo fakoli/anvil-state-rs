@@ -5,6 +5,8 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use anvil_core::{ActorId, ClaimId, TaskId, Timestamp};
+use anvil_store::{ClaimIdentity, ClaimTaskInput, ClaimView, RecordProgressInput, Store};
 use serde_json::{Value, json};
 
 fn anvil_bin() -> Command {
@@ -1183,6 +1185,152 @@ fn hooks_doctor_runs_readonly_probes_detects_stale_claims_replay_tamper_and_pref
             .any(|f| f["check"] == "replay" && f["severity"] == "error"),
         "tampered events.jsonl must trigger replay ERROR finding: {tamper_doc}"
     );
+}
+
+fn expired_hook_lease(
+    age_secs: i64,
+    observed_progress: bool,
+) -> (tempfile::TempDir, Store, ClaimView) {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/core.rs"), "pub fn edited() {}").unwrap();
+    let state_dir =
+        init_project_with_ready_task(temp.path().to_str().unwrap(), &repo, "Hook leases");
+    let store = Store::open(state_dir).unwrap();
+    let claimed_at = Timestamp::now().checked_add_secs(-age_secs).unwrap();
+    let input = ClaimTaskInput {
+        task_id: TaskId::new("T001").unwrap(),
+        claim_id: ClaimId::new("CLM-HOOK").unwrap(),
+        holder: ActorId::new("worker").unwrap(),
+        lease_ttl_secs: 600,
+        max_claim_age_secs: 2400,
+        identity: ClaimIdentity {
+            session_id: Some("worker-session".to_owned()),
+            ..Default::default()
+        },
+        now: claimed_at,
+    };
+    store.claim_task(input.clone()).unwrap();
+    if observed_progress {
+        store
+            .record_progress(RecordProgressInput {
+                task_id: input.task_id,
+                claim_id: input.claim_id.clone(),
+                actor: input.holder,
+                phase: "edit".to_owned(),
+                summary: "edited core".to_owned(),
+                files_touched: vec!["src/core.rs".to_owned()],
+                expected_generation: Some(1),
+                session_id: input.identity.session_id,
+                now: claimed_at.checked_add_secs(10).unwrap(),
+            })
+            .unwrap();
+    }
+    let claim = store.get_claim(&input.claim_id).unwrap();
+    assert!(claim.lease_expires_at < Timestamp::now());
+    (temp, store, claim)
+}
+
+fn invoke_lease_hook(
+    temp: &tempfile::TempDir,
+    hook: &str,
+    actor: &str,
+    session: &str,
+    claim_id: &str,
+) {
+    let repo = temp.path().join("repo");
+    let payload = json!({
+        "cwd": repo,
+        "session_id": session,
+        "tool_input": { "file_path": repo.join("src/core.rs"), "command": "cargo test" },
+        "tool_response": { "exit_code": 0 }
+    });
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[
+            ("HOME", temp.path().to_str().unwrap()),
+            ("ANVIL_ACTOR", actor),
+            ("ANVIL_CLAIM_ID", claim_id),
+        ],
+        &["hook", hook],
+        Some(&payload.to_string()),
+    );
+    assert_eq!(code, Some(0), "{hook}: {stdout} / {stderr}");
+    assert!(
+        stdout.is_empty() && stderr.is_empty(),
+        "{hook}: {stdout} / {stderr}"
+    );
+}
+
+#[test]
+fn hooks_heartbeat_and_post_bash_resume_only_with_pending_progress() {
+    for hook in ["heartbeat", "post-bash"] {
+        let (temp, store, claim) = expired_hook_lease(900, true);
+        invoke_lease_hook(&temp, hook, "worker", "worker-session", "CLM-HOOK");
+        let resumed = store.get_claim(&claim.claim_id).unwrap();
+        assert!(resumed.lease_expires_at > Timestamp::now(), "{hook}");
+        assert_eq!(resumed.generation, claim.generation);
+        assert_eq!(resumed.renewed_count, 1);
+        assert_eq!(resumed.last_renewed_progress_seq, claim.last_progress_seq);
+        assert_eq!(
+            store.list_all_evidence_attempts().unwrap().len(),
+            usize::from(hook == "post-bash")
+        );
+        invoke_lease_hook(&temp, "heartbeat", "worker", "worker-session", "CLM-HOOK");
+        assert_eq!(store.get_claim(&claim.claim_id).unwrap(), resumed);
+    }
+}
+
+#[test]
+fn hooks_post_edit_resumes_before_recording_live_file_progress() {
+    let (temp, store, claim) = expired_hook_lease(900, false);
+    for hook in ["heartbeat", "post-bash"] {
+        invoke_lease_hook(&temp, hook, "worker", "worker-session", "CLM-HOOK");
+        assert_eq!(store.get_claim(&claim.claim_id).unwrap(), claim);
+        assert!(store.list_all_evidence_attempts().unwrap().is_empty());
+    }
+    invoke_lease_hook(&temp, "post-edit", "worker", "worker-session", "CLM-HOOK");
+    let resumed = store.get_claim(&claim.claim_id).unwrap();
+    assert!(resumed.lease_expires_at > Timestamp::now());
+    assert_eq!(resumed.renewed_count, 1);
+    assert_eq!(resumed.generation, claim.generation);
+    assert!(resumed.last_progress_seq > claim.last_progress_seq);
+}
+
+#[test]
+fn hooks_refuse_stale_identity_and_hard_expiry_silently() {
+    for age_secs in [900, 2500] {
+        let (temp, store, claim) = expired_hook_lease(age_secs, true);
+        for hook in ["heartbeat", "post-edit", "post-bash"] {
+            if age_secs == 900 {
+                invoke_lease_hook(&temp, hook, "other", "worker-session", "CLM-HOOK");
+                invoke_lease_hook(&temp, hook, "worker", "other-session", "CLM-HOOK");
+                invoke_lease_hook(&temp, hook, "worker", "worker-session", "CLM-STALE");
+            } else {
+                invoke_lease_hook(&temp, hook, "worker", "worker-session", "CLM-HOOK");
+            }
+            assert_eq!(store.get_claim(&claim.claim_id).unwrap(), claim, "{hook}");
+            assert!(store.list_all_evidence_attempts().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn hooks_skip_renewal_when_checkout_preparation_is_busy() {
+    let (temp, store, claim) = expired_hook_lease(900, true);
+    let guard = store.lock_claim_preparation(&claim.task_id).unwrap();
+    // Release even on a regression so a blocking lock cannot hang the test.
+    std::thread::scope(|scope| {
+        let (finished, notified) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = notified.recv_timeout(std::time::Duration::from_secs(5));
+            drop(guard);
+        });
+        invoke_lease_hook(&temp, "heartbeat", "worker", "worker-session", "CLM-HOOK");
+        finished.send(()).unwrap();
+    });
+    assert_eq!(store.get_claim(&claim.claim_id).unwrap(), claim);
 }
 
 #[test]

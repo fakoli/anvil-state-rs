@@ -235,3 +235,107 @@ fn live_claim_starts_the_lease_after_checkout_preparation() {
         claim.claimed_at.checked_add_secs(240).unwrap()
     );
 }
+
+#[test]
+fn forced_release_while_waiting_for_checkout_reports_the_handoff() {
+    use anvil_actions::claims::{check_holder_with_identity, renew};
+    use anvil_core::ActorId;
+    use anvil_store::RenewClaimInput;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    for explicit in [false, true] {
+        let now = Timestamp::now();
+        let (_dir, store, task_id, claim_id) = claimed_task(now);
+        let task = store.get_task(&task_id).unwrap();
+        let preparation = store.lock_claim_preparation(&task_id).unwrap();
+        let (send, recv) = mpsc::channel();
+        let lead = ActorId::new("operator-lead").unwrap();
+        let released_at = now.checked_add_secs(10).unwrap();
+        let refusal = std::thread::scope(|scope| {
+            let store = &store;
+            let id = claim_id.clone();
+            let worker = scope.spawn(move || {
+                send.send(()).unwrap();
+                let result = if explicit {
+                    renew(
+                        store,
+                        RenewClaimInput {
+                            claim_id: id,
+                            actor: actor(),
+                            expected_generation: None,
+                            lease_ttl_secs: 60,
+                            session_id: None,
+                            now,
+                        },
+                    )
+                    .map(|_| ())
+                } else {
+                    let after_expiry = now.checked_add_secs(610).unwrap();
+                    check_holder_with_identity(
+                        store,
+                        &task,
+                        &actor(),
+                        None,
+                        after_expiry,
+                        None,
+                        None,
+                    )
+                    .map(|_| ())
+                };
+                send.send(()).unwrap();
+                result
+            });
+            recv.recv().unwrap();
+            assert_eq!(
+                recv.recv_timeout(Duration::from_millis(200)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            store
+                .force_release_claim(&claim_id, "cover shift", lead.clone(), released_at)
+                .unwrap();
+            drop(preparation);
+            worker.join().unwrap().unwrap_err()
+        });
+        assert_eq!(refusal.kind, RefusalKind::StaleClaim, "{refusal}");
+        assert_eq!(refusal.holder(), Some(&lead));
+        let detail = refusal.detail().unwrap();
+        assert!(detail.contains("cover shift") && detail.contains("operator-lead"));
+        assert!(detail.contains(&released_at.to_string()));
+        assert_eq!(store.get_task(&task_id).unwrap().active_claim_id, None);
+    }
+}
+
+#[test]
+fn hook_renewal_does_not_wait_for_its_parent_checkout() {
+    use anvil_actions::claims::try_renew_from_hook;
+    use anvil_store::RenewClaimInput;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let now = Timestamp::now();
+    let (_dir, store, task_id, claim_id) = claimed_task(now);
+    let lease = store.get_claim(&claim_id).unwrap();
+    let preparation = store.lock_claim_preparation(&task_id).unwrap();
+    let request = RenewClaimInput {
+        claim_id,
+        actor: actor(),
+        expected_generation: Some(lease.generation),
+        lease_ttl_secs: 60,
+        session_id: None,
+        now: lease.lease_expires_at,
+    };
+    let (send, recv) = mpsc::channel();
+    let error = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let result = try_renew_from_hook(&store, request.clone());
+            send.send(result).unwrap();
+        });
+        let response = recv.recv_timeout(Duration::from_secs(5));
+        drop(preparation);
+        response.unwrap().unwrap_err()
+    });
+    assert_eq!(error.kind, RefusalKind::ClaimPreparationChanged);
+    assert_eq!(store.get_claim(&request.claim_id).unwrap().renewed_count, 0);
+    assert!(try_renew_from_hook(&store, request).unwrap().is_renewed());
+}

@@ -354,6 +354,16 @@ pub(crate) fn handoff_refusal(
     ))
 }
 
+/// A forced release can win the writer lock after a successful preflight.
+/// Consult the exact observed lease so an older handoff never masks an error.
+pub fn claim_write_error(store: &Store, claim: &ClaimView, error: StoreError) -> Refusal {
+    match handoff_refusal(store, &claim.task_id, &claim.holder, Some(&claim.claim_id)) {
+        Ok(Some(handoff)) => handoff,
+        Ok(None) => Refusal::from(error),
+        Err(lookup) => lookup,
+    }
+}
+
 fn verify_holder(
     store: &Store,
     claim: &ClaimView,
@@ -419,23 +429,41 @@ pub fn check_holder_with_identity(
     verify_claim_discriminator(&claim, expected_generation, session_id)?;
     if claim.status == ClaimStatus::Expired || now >= claim.lease_expires_at {
         let ttl = store.previous_lease_seconds(&claim)?;
-        store.renew_or_resume_live_claim(RenewClaimInput {
-            claim_id: claim.claim_id.clone(),
-            actor: actor.clone(),
-            expected_generation,
-            session_id: session_id.map(str::to_owned),
-            lease_ttl_secs: ttl,
-            now,
-        })?;
+        store
+            .renew_or_resume_live_claim(RenewClaimInput {
+                claim_id: claim.claim_id.clone(),
+                actor: actor.clone(),
+                expected_generation,
+                session_id: session_id.map(str::to_owned),
+                lease_ttl_secs: ttl,
+                now,
+            })
+            .map_err(|error| claim_write_error(store, &claim, error))?;
     }
     Ok(claim.claim_id)
 }
 
-pub fn renew(store: &Store, mut input: RenewClaimInput) -> Result<RenewalOutcome, Refusal> {
+pub fn renew(store: &Store, input: RenewClaimInput) -> Result<RenewalOutcome, Refusal> {
+    renew_with(store, input, Store::renew_or_resume_live_claim)
+}
+
+/// A hook may run inside checkout preparation. Never wait on its own caller.
+pub fn try_renew_from_hook(
+    store: &Store,
+    input: RenewClaimInput,
+) -> Result<RenewalOutcome, Refusal> {
+    renew_with(store, input, Store::try_renew_from_hook)
+}
+
+fn renew_with(
+    store: &Store,
+    mut input: RenewClaimInput,
+    write: fn(&Store, RenewClaimInput) -> Result<RenewalOutcome, StoreError>,
+) -> Result<RenewalOutcome, Refusal> {
     let claim = store.get_claim(&input.claim_id)?;
     verify_holder(store, &claim, &input.actor, true)?;
     input.session_id = effective_session(&claim, input.session_id);
-    Ok(store.renew_or_resume_live_claim(input)?)
+    write(store, input).map_err(|error| claim_write_error(store, &claim, error))
 }
 
 pub fn release(
@@ -462,11 +490,13 @@ pub fn release(
         if claim.session_id.is_some() {
             verify_claim_discriminator(&claim, None, session_id)?;
         }
-        Ok(store.release_claim(
-            claim_id,
-            reason.unwrap_or_else(|| "released by holder".into()),
-            actor,
-            now,
-        )?)
+        store
+            .release_claim(
+                claim_id,
+                reason.unwrap_or_else(|| "released by holder".into()),
+                actor,
+                now,
+            )
+            .map_err(|error| claim_write_error(store, &claim, error))
     }
 }

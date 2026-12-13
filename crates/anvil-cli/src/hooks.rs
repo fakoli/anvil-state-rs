@@ -17,6 +17,7 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use anvil_actions::claims;
 use anvil_core::{
     ActorId, ClaimId, EvidenceCategory, EvidenceGateSubmission, PrdId, ProofId, Timestamp,
     WorktreeKind, is_verification_command, normalize_conflict_path, preview_evidence_gate,
@@ -350,10 +351,16 @@ fn run_coalesced_post_edit(
     let raw_summary = format!("hook:post-edit {tool} ({lang}, {harness}, {wt_kind})");
     let summary = truncate_summary(&redact_text(&raw_summary));
 
-    let claim_session_id = claim.session_id.as_ref().and(session_id);
     let store = Store::open(&ws.state_dir).map_err(|_| ())?;
-    let _progress_ev = store
-        .record_progress(RecordProgressInput {
+    let renew = || renew_hook_claim(&store, ws, &claim, &actor, session_id.as_deref(), now);
+    // A validated edit is fresh file progress. Restore an elapsed lease before
+    // recording it, and never issue two renewals for the same edit.
+    let resuming = now.max(Timestamp::now()) >= claim.lease_expires_at;
+    if resuming {
+        renew()?;
+    }
+    store
+        .record_live_progress(RecordProgressInput {
             claim_id: claim.claim_id.clone(),
             task_id: claim.task_id.clone(),
             actor: actor.clone(),
@@ -361,23 +368,36 @@ fn run_coalesced_post_edit(
             summary,
             files_touched: vec![rel_path],
             expected_generation: Some(claim.generation),
-            session_id: claim_session_id.clone(),
+            session_id: claims::effective_session(&claim, session_id.clone()),
             now,
         })
         .map_err(|_| ())?;
+    if !resuming {
+        renew()?;
+    }
+    Ok(())
+}
 
-    // Coalesced heartbeat/renewal in the exact same invocation (eliminates duplicate PostToolUse spawn).
-    let lease_ttl_secs = i64::try_from(ws.config.default_lease_secs)
-        .unwrap_or(14_400)
-        .max(1);
-    let _ = store.renew_claim(RenewClaimInput {
-        claim_id: claim.claim_id,
-        actor,
-        lease_ttl_secs,
-        expected_generation: Some(claim.generation),
-        session_id: claim_session_id,
-        now,
-    });
+fn renew_hook_claim(
+    store: &Store,
+    ws: &ResolvedWorkspace,
+    claim: &ClaimView,
+    actor: &ActorId,
+    session_id: Option<&str>,
+    now: Timestamp,
+) -> Result<(), ()> {
+    claims::try_renew_from_hook(
+        store,
+        RenewClaimInput {
+            claim_id: claim.claim_id.clone(),
+            actor: actor.clone(),
+            lease_ttl_secs: i64::try_from(ws.config.default_lease_secs).map_err(|_| ())?,
+            expected_generation: Some(claim.generation),
+            session_id: session_id.map(str::to_owned),
+            now,
+        },
+    )
+    .map_err(|_| ())?;
     Ok(())
 }
 
@@ -439,6 +459,10 @@ fn run_coalesced_post_bash(
     // Open read-write store lazily only when capture or progress-gated renewal is actually needed.
     let store = Store::open(&ws.state_dir).map_err(|_| ())?;
 
+    // Only pre-existing progress qualifies. Capture attempts require a live lease.
+    if should_renew {
+        let _ = renew_hook_claim(&store, ws, &claim, &actor, session_id.as_deref(), now);
+    }
     if let Some((raw_cmd, exit_code)) = capture_cmd {
         let redacted_cmd = redact_text(&raw_cmd);
         let (stdout, stderr, duration_ms) = extract_bash_io(payload, antigravity);
@@ -458,7 +482,7 @@ fn run_coalesced_post_bash(
         if let Ok(attempt_id) = ProofId::new(format!("PRF-att-{suffix}")) {
             let working_dir_rel = extract_tool_or_payload_cwd(global, payload)
                 .and_then(|d| relative_subdir_within_checkout(&d, &ws.checkout_root));
-            let _ = store.record_evidence_attempt(RecordEvidenceAttemptInput {
+            let _ = store.record_live_evidence_attempts(vec![RecordEvidenceAttemptInput {
                 attempt_id,
                 task_id: claim.task_id.clone(),
                 claim_id: claim.claim_id.clone(),
@@ -471,26 +495,9 @@ fn run_coalesced_post_bash(
                 stderr_sha256,
                 working_dir_rel,
                 now,
-            });
+            }]);
         }
     }
-
-    // Coalesced heartbeat: renew only when unconsumed observed progress already exists.
-    if should_renew {
-        let claim_session_id = claim.session_id.as_ref().and(session_id);
-        let lease_ttl_secs = i64::try_from(ws.config.default_lease_secs)
-            .unwrap_or(14_400)
-            .max(1);
-        let _ = store.renew_claim(RenewClaimInput {
-            claim_id: claim.claim_id,
-            actor,
-            lease_ttl_secs,
-            expected_generation: Some(claim.generation),
-            session_id: claim_session_id,
-            now,
-        });
-    }
-
     Ok(())
 }
 
@@ -504,34 +511,16 @@ fn handle_heartbeat(global: &GlobalOpts, now: Timestamp) -> CommandOutput {
         return CommandOutput::silent(0);
     }
 
+    let session_id = extract_effective_session_id(&payload);
     if let Some(actor) = resolve_hook_actor(global, &payload)
         && let Ok(ro) = ReadOnlyStore::open(&ws.state_dir)
-        && let Ok(claims) = ro.list_active_claims()
+        && let Ok(claims) =
+            matching_hook_claims(&ro, &actor, global.prd.as_deref(), session_id.as_deref())
+        && let Ok(store) = Store::open(&ws.state_dir)
     {
-        let session_id = extract_effective_session_id(&payload);
-        let lease_ttl_secs = i64::try_from(ws.config.default_lease_secs)
-            .unwrap_or(14_400)
-            .max(1);
-        if let Ok(store) = Store::open(&ws.state_dir) {
-            for claim in claims {
-                if claim.holder != actor {
-                    continue;
-                }
-                let claim_session_id = match (claim.session_id.as_deref(), session_id.as_deref()) {
-                    (Some(c_sess), Some(p_sess)) if c_sess == p_sess => Some(p_sess.to_owned()),
-                    (Some(_), _) => continue,
-                    (None, _) => None,
-                };
-                if claim.last_progress_seq > claim.last_renewed_progress_seq {
-                    let _ = store.renew_claim(RenewClaimInput {
-                        claim_id: claim.claim_id,
-                        actor: actor.clone(),
-                        lease_ttl_secs,
-                        expected_generation: Some(claim.generation),
-                        session_id: claim_session_id,
-                        now,
-                    });
-                }
+        for claim in claims {
+            if claim.last_progress_seq > claim.last_renewed_progress_seq {
+                let _ = renew_hook_claim(&store, &ws, &claim, &actor, session_id.as_deref(), now);
             }
         }
     }
@@ -750,14 +739,12 @@ fn evaluate_actor_gate_readonly(
     })
 }
 
-fn select_target_claim(
+fn matching_hook_claims(
     ro: &ReadOnlyStore,
     actor: &ActorId,
     explicit_prd: Option<&str>,
     session_id: Option<&str>,
-    rel_file: Option<&str>,
-    bash_cmd: Option<&str>,
-) -> Result<ClaimView, ()> {
+) -> Result<Vec<ClaimView>, ()> {
     let active = ro.list_active_claims().map_err(|_| ())?;
     let mut candidates: Vec<ClaimView> = active
         .into_iter()
@@ -769,9 +756,8 @@ fn select_target_claim(
         })
         .collect();
 
-    if let Some(raw_prd) = explicit_prd.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(target_prd) = normalize_prd_input(raw_prd)
-    {
+    if let Some(raw_prd) = explicit_prd.map(str::trim).filter(|s| !s.is_empty()) {
+        let target_prd = normalize_prd_input(raw_prd).map_err(|_| ())?;
         candidates.retain(|c| c.prd_id == target_prd);
     }
 
@@ -779,10 +765,22 @@ fn select_target_claim(
         let trimmed = raw_cid.trim();
         if !trimmed.is_empty() {
             let cid = ClaimId::new(trimmed).map_err(|_| ())?;
-            return candidates.into_iter().find(|c| c.claim_id == cid).ok_or(());
+            candidates.retain(|claim| claim.claim_id == cid);
         }
     }
 
+    Ok(candidates)
+}
+
+fn select_target_claim(
+    ro: &ReadOnlyStore,
+    actor: &ActorId,
+    explicit_prd: Option<&str>,
+    session_id: Option<&str>,
+    rel_file: Option<&str>,
+    bash_cmd: Option<&str>,
+) -> Result<ClaimView, ()> {
+    let candidates = matching_hook_claims(ro, actor, explicit_prd, session_id)?;
     if candidates.len() == 1 {
         return candidates.into_iter().next().ok_or(());
     }

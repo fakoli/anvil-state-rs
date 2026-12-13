@@ -999,16 +999,18 @@ pub fn handle_progress(
         let context_sha256 = args.context_sha256.ok_or_else(|| {
             CliError::InvalidInput("--attest requires --context-sha256 <64-hex>".to_owned())
         })?;
-        let ev = store.attest_live_progress(AttestProgressInput {
-            claim_id: claim_id.clone(),
-            task_id: task_id.clone(),
-            actor,
-            generation,
-            session_id,
-            context_sha256,
-            summary: args.summary,
-            now,
-        })?;
+        let ev = store
+            .attest_live_progress(AttestProgressInput {
+                claim_id: claim_id.clone(),
+                task_id: task_id.clone(),
+                actor,
+                generation,
+                session_id,
+                context_sha256,
+                summary: args.summary,
+                now,
+            })
+            .map_err(|error| claims::claim_write_error(&store, &claim, error))?;
         let text = format!(
             "Attested progress on {task_id}/{claim_id} (gen={generation}, seq={})",
             ev.seq
@@ -1026,17 +1028,19 @@ pub fn handle_progress(
         ));
     }
 
-    let ev = store.record_live_progress(RecordProgressInput {
-        claim_id: claim_id.clone(),
-        task_id: task_id.clone(),
-        actor,
-        expected_generation: args.expected_generation,
-        session_id,
-        phase: args.phase,
-        summary: args.summary,
-        files_touched: args.files,
-        now,
-    })?;
+    let ev = store
+        .record_live_progress(RecordProgressInput {
+            claim_id: claim_id.clone(),
+            task_id: task_id.clone(),
+            actor,
+            expected_generation: args.expected_generation,
+            session_id,
+            phase: args.phase,
+            summary: args.summary,
+            files_touched: args.files,
+            now,
+        })
+        .map_err(|error| claims::claim_write_error(&store, &claim, error))?;
     let text = format!("Recorded progress on {task_id}/{claim_id} (seq={})", ev.seq);
     Ok((
         text,

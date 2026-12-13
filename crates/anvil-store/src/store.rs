@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -263,6 +263,11 @@ impl ClaimPreparation {
     pub fn acknowledge_release(&mut self, claim_id: ClaimId) {
         self.acknowledged_release = Some(claim_id);
     }
+}
+
+enum PreparationLock {
+    Wait,
+    Try,
 }
 
 enum ClaimPlan {
@@ -1262,13 +1267,27 @@ impl Store {
 
     /// Serialize Git work for one task, including rollback, outside the state lock.
     pub fn lock_claim_preparation(&self, task_id: &TaskId) -> Result<ClaimPreparation, StoreError> {
+        self.acquire_claim_preparation(task_id, PreparationLock::Wait)
+    }
+
+    fn acquire_claim_preparation(
+        &self,
+        task_id: &TaskId,
+        mode: PreparationLock,
+    ) -> Result<ClaimPreparation, StoreError> {
         crate::prd_store::validate_native_state_path(&self.state_dir)?;
         let key = anvil_core::sha256_hex(task_id.as_str().as_bytes());
         // Never unlink a live lock file. A waiter might still hold the old inode.
         // At most 4096 stripes. Collisions only serialize the affected preparations.
         let path = self.state_dir.join(format!("claim-{key:.3}.lock"));
         let (file, _) = open_regular_file(&path, RegularOpenMode::ReadWriteOrCreate)?;
-        file.lock()?;
+        match mode {
+            PreparationLock::Wait => file.lock()?,
+            PreparationLock::Try => file.try_lock().map_err(|error| match error {
+                TryLockError::WouldBlock => StoreError::ClaimPreparationChanged,
+                TryLockError::Error(error) => StoreError::from(error),
+            })?,
+        }
         Ok(ClaimPreparation {
             _file: file,
             state_dir: self.state_dir.clone(),
@@ -1666,10 +1685,27 @@ impl Store {
         &self,
         input: RenewClaimInput,
     ) -> Result<RenewalOutcome, StoreError> {
+        self.renew_live_claim(input, PreparationLock::Wait)
+    }
+
+    /// A Git hook may run inside checkout preparation. Waiting on that lock
+    /// would deadlock the parent Git command.
+    pub fn try_renew_from_hook(
+        &self,
+        input: RenewClaimInput,
+    ) -> Result<RenewalOutcome, StoreError> {
+        self.renew_live_claim(input, PreparationLock::Try)
+    }
+
+    fn renew_live_claim(
+        &self,
+        input: RenewClaimInput,
+        mode: PreparationLock,
+    ) -> Result<RenewalOutcome, StoreError> {
         // A competing claim must not refresh this checkout while we revive
         // its prior lease. Take the same lock order as claim preparation.
         let observed = self.get_claim(&input.claim_id)?;
-        let _preparation = self.lock_claim_preparation(&observed.task_id)?;
+        let _preparation = self.acquire_claim_preparation(&observed.task_id, mode)?;
         self.renew_with_policy(input, true)
     }
 
@@ -1768,7 +1804,18 @@ impl Store {
             });
         }
         if claim.status == ClaimStatus::Expired {
-            claims::check_resume_available(conn, &claim, &task, input.now)?;
+            // Check generation and contract before disturbing other leases.
+            // A stale reservation can be cleared under this same writer lock.
+            if let Err(error) = claims::check_resume_available(conn, &claim, &task, input.now) {
+                if !error
+                    .conflict_holder()
+                    .is_some_and(|holder| holder.stale_reapable)
+                {
+                    return Err(error);
+                }
+                self.reap_stale_claims_locked(lock, conn, &input.actor, input.now, false)?;
+                claims::check_resume_available(conn, &claim, &task, input.now)?;
+            }
         }
         if !resuming && claim.last_progress_seq <= claim.last_renewed_progress_seq {
             let reason = format!(
