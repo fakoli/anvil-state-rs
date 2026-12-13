@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnvilApiClient, ApiV2ClientError } from "./api/client";
 import type {
   ActionConfirmation,
@@ -2344,19 +2344,21 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     return all.filter((task) => task.prd_id === selectedPrdId);
   }, [parsedSnapshot, selectedPrdId]);
 
-  useEffect(() => {
+  const globalShortcutsDisabled =
+    pendingModal !== null ||
+    casConflict !== null ||
+    settingsOpen ||
+    hostManagerOpen ||
+    hostDiagnosticsOpen ||
+    scoreModalOpen ||
+    createPrdModalOpen ||
+    openRepoModalOpen;
+
+  useLayoutEffect(() => {
+    if (globalShortcutsDisabled) {
+      return;
+    }
     const handleGlobalShortcuts = (event: KeyboardEvent) => {
-      if (
-        pendingModal ||
-        casConflict ||
-        settingsOpen ||
-        hostManagerOpen ||
-        hostDiagnosticsOpen ||
-        scoreModalOpen ||
-        createPrdModalOpen
-      ) {
-        return;
-      }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setPaletteOpen((prev) => !prev);
@@ -2412,14 +2414,8 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     window.addEventListener("keydown", handleGlobalShortcuts);
     return () => window.removeEventListener("keydown", handleGlobalShortcuts);
   }, [
-    pendingModal,
-    casConflict,
+    globalShortcutsDisabled,
     paletteOpen,
-    settingsOpen,
-    hostManagerOpen,
-    hostDiagnosticsOpen,
-    scoreModalOpen,
-    createPrdModalOpen,
     activeLens,
     boardExpanded,
     visiblePrdTasks,
@@ -2707,15 +2703,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     [],
   );
 
-  const anyModalOpen =
-    pendingModal !== null ||
-    casConflict !== null ||
-    paletteOpen ||
-    settingsOpen ||
-    hostManagerOpen ||
-    hostDiagnosticsOpen ||
-    scoreModalOpen ||
-    createPrdModalOpen;
+  const anyModalOpen = globalShortcutsDisabled || paletteOpen;
 
   const currentExecutionKey =
     selectedRepoId && taskInspection

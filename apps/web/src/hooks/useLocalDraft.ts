@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 interface StoredDraftEnvelope<T> {
   baseRevision: number;
@@ -111,7 +111,8 @@ export function useLocalDraft<T>({
   const baseRevisionRef = useRef<number>(draftBaseRevision);
   baseRevisionRef.current = draftBaseRevision;
 
-  useEffect(() => {
+  // Synchronize clean fields before the new server revision becomes interactive.
+  useLayoutEffect(() => {
     const stored = readStoredDraft<T>(storageKey);
     if (prevKeyRef.current !== storageKey) {
       prevKeyRef.current = storageKey;
@@ -193,13 +194,14 @@ export function useLocalDraft<T>({
     [storageKey],
   );
 
-  const dirty = hasSavedDraft || !isEqual(value, serverValue);
   const staleAgainstRevision =
     hasSavedDraft && draftBaseRevision !== serverRevision ? draftBaseRevision : null;
 
   return {
     value,
-    dirty,
+    // A server refresh can change serverValue before value catches up.
+    // Only an actual local edit or restored draft can enable saving.
+    dirty: hasSavedDraft,
     hasSavedDraft,
     draftBaseRevision,
     staleAgainstRevision,

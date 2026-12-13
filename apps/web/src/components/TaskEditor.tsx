@@ -122,6 +122,7 @@ export function formatTaskCasSummary(draft: TaskDraftFields): string {
 export function buildTaskRevisionPayload(
   inspection: TaskInspectionResponseV2,
   draft: TaskDraftFields,
+  expectedRevision = inspection.revision,
 ): TaskReviseRequestV2 {
   const task = inspection.task;
   const baseline = extractTaskDraft(task);
@@ -156,7 +157,7 @@ export function buildTaskRevisionPayload(
   }
 
   return {
-    expected_revision: inspection.revision,
+    expected_revision: expectedRevision,
     expected_status: asString(task.status, "drafted"),
     expected_updated_at: asString(task.updated_at, "1970-01-01T00:00:00Z"),
     ...updates,
@@ -195,6 +196,7 @@ export function TaskEditor({
   const {
     value: draft,
     dirty,
+    draftBaseRevision,
     staleAgainstRevision,
     setValue: setDraft,
     discardDraft,
@@ -212,7 +214,8 @@ export function TaskEditor({
     if (!canEdit || !dirty || saving) {
       return;
     }
-    const payload = buildTaskRevisionPayload(inspection, draft);
+    // Only the explicit conflict retry may adopt a newer server revision.
+    const payload = buildTaskRevisionPayload(inspection, draft, draftBaseRevision);
     onSaveRevision(
       payload,
       (updated) => {
@@ -220,7 +223,7 @@ export function TaskEditor({
       },
       formatTaskCasSummary(draft),
     );
-  }, [canEdit, dirty, saving, inspection, draft, onSaveRevision, markSavedRevision]);
+  }, [canEdit, dirty, saving, inspection, draft, draftBaseRevision, onSaveRevision, markSavedRevision]);
 
   useEffect(() => {
     onRegisterCasHandlers({

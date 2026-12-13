@@ -26,13 +26,13 @@ function passiveSource(): FrontierEventSourceLike {
   };
 }
 
-async function saveOnFirstDraftRender(openEditor: HTMLElement, fieldLabel: string, expectedValue: string) {
+async function pressSaveOnFirstRender(trigger: HTMLElement, fieldLabel: string, revision: string) {
   // A normal findBy* can yield until after passive effects install the shortcut.
-  // Dispatch once, as soon as the editor appears, and capture the draft before saving.
+  // The task list can display the new revision before the editor receives it.
   let firstRender: { value: string; dirty: boolean; shortcutPrevented: boolean } | undefined;
   const observer = new MutationObserver(() => {
     const field = screen.queryByLabelText<HTMLInputElement | HTMLTextAreaElement>(fieldLabel);
-    if (!field) return;
+    if (!field || !screen.queryByText(revision, { selector: ".right-editor-header .rev-pill" })) return;
     observer.disconnect();
     firstRender = {
       value: field.value,
@@ -40,11 +40,11 @@ async function saveOnFirstDraftRender(openEditor: HTMLElement, fieldLabel: strin
       shortcutPrevented: !fireEvent.keyDown(window, { key: "s", metaKey: true }),
     };
   });
-  observer.observe(document.body, { childList: true, subtree: true });
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
   try {
-    fireEvent.click(openEditor);
+    fireEvent.click(trigger);
     await waitFor(() => expect(firstRender).toBeDefined());
-    expect(firstRender).toEqual({ value: expectedValue, dirty: true, shortcutPrevented: true });
+    return firstRender;
   } finally {
     observer.disconnect();
   }
@@ -170,12 +170,11 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     expect(screen.queryByLabelText("Readiness profile")).toBeNull();
   });
 
-  it("persists dirty task draft across reload, commits Cmd+S CAS v1->v2, and recovers from 409 conflict", async () => {
+  async function openTaskEditor() {
     let taskRevision = 1;
     let taskTitle = "Initial task title";
     let taskDesc = "Initial description";
     let updatedAt = "2026-12-07T15:00:00Z";
-    let conflictServerState: { revision: number; title: string; desc: string } | null = null;
     const savedBodies: Array<Record<string, unknown>> = [];
 
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
@@ -197,6 +196,9 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
           workflow: { enabled: true, actor: "operator", reason: null },
           csrf_token: "csrf-editor",
         });
+      }
+      if (url.endsWith("/api/v2/filesystem/browse")) {
+        return jsonResponse({ current_path: "/workspaces", entries: [], roots: [] });
       }
       if (url.endsWith("/api/v2/inbox")) {
         return jsonResponse({
@@ -282,12 +284,7 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       if (url.endsWith(`/tasks/default/T001/revise`)) {
         const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         savedBodies.push(body);
-        if (conflictServerState) {
-          taskRevision = conflictServerState.revision;
-          taskTitle = conflictServerState.title;
-          taskDesc = conflictServerState.desc;
-          conflictServerState = null;
-          updatedAt = "2026-12-07T15:02:00Z";
+        if (body.expected_revision !== taskRevision || body.expected_updated_at !== updatedAt) {
           return jsonResponse(
             {
               ok: false,
@@ -340,6 +337,58 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     fireEvent.click(await screen.findByRole("button", { name: /T001/ }));
     const titleInput = (await screen.findByLabelText("Title")) as HTMLInputElement;
     expect(titleInput.value).toBe("Initial task title");
+    return {
+      client, firstRender, savedBodies, titleInput,
+      updateServer(state: { revision: number; title: string; desc?: string }) {
+        taskRevision = state.revision;
+        taskTitle = state.title;
+        taskDesc = state.desc ?? taskDesc;
+        updatedAt = "2026-12-07T15:02:00Z";
+      },
+    };
+  }
+
+  it("does not submit old task content when a clean editor refreshes", async () => {
+    const { updateServer, savedBodies } = await openTaskEditor();
+    updateServer({ revision: 2, title: "External title" });
+    const firstRender = await pressSaveOnFirstRender(
+      screen.getByRole("button", { name: "Refresh workbench" }), "Title", "v2",
+    );
+    expect(savedBodies).toHaveLength(0);
+    expect(firstRender).toEqual({ value: "External title", dirty: false, shortcutPrevented: true });
+  });
+
+  it("keeps a task draft pinned to its original revision when the server refreshes", async () => {
+    const { titleInput, updateServer, savedBodies } = await openTaskEditor();
+    fireEvent.change(titleInput, { target: { value: "Local title" } });
+    updateServer({ revision: 2, title: "External title" });
+    const firstRender = await pressSaveOnFirstRender(
+      screen.getByRole("button", { name: "Refresh workbench" }), "Title", "v2",
+    );
+    expect(firstRender).toEqual({ value: "Local title", dirty: true, shortcutPrevented: true });
+    expect(savedBodies).toHaveLength(1);
+    expect(savedBodies[0]).toMatchObject({ title: "Local title", expected_revision: 1 });
+    expect(await screen.findByRole("dialog", { name: /Version Conflict/i })).toBeTruthy();
+    expect(titleInput.value).toBe("Local title");
+  });
+
+  it("ignores editor and palette shortcuts behind the workspace browser", async () => {
+    const { titleInput, savedBodies } = await openTaskEditor();
+    fireEvent.change(titleInput, { target: { value: "Local title" } });
+    fireEvent.click(screen.getByRole("button", { name: "Open repository directory" }));
+    expect(screen.getByRole("dialog", { name: "Open Workspace Directory" })).toBeTruthy();
+    expect(fireEvent.keyDown(window, { key: "s", ctrlKey: true })).toBe(true);
+    expect(fireEvent.keyDown(window, { key: "k", metaKey: true })).toBe(true);
+    expect(savedBodies).toHaveLength(0);
+    expect(screen.getByText("Unsaved draft")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Close workspace browser" }));
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(await screen.findByText("v2", { selector: ".right-editor-header .rev-pill" })).toBeTruthy();
+    expect(savedBodies).toHaveLength(1);
+  });
+
+  it("persists dirty task draft across reload, commits Cmd+S CAS v1->v2, and recovers from 409 conflict", async () => {
+    const { client, firstRender, savedBodies, titleInput, updateServer } = await openTaskEditor();
 
     // Edit title -> stored in localStorage automatically
     fireEvent.change(titleInput, { target: { value: "Edited local title" } });
@@ -350,11 +399,10 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     // Unmount and remount ("reload") -> local draft is restored cleanly
     firstRender.unmount();
     render(<App client={client} createEventSource={passiveSource} />);
-    await saveOnFirstDraftRender(
-      await screen.findByRole("button", { name: /T001/ }),
-      "Title",
-      "Edited local title",
+    const restored = await pressSaveOnFirstRender(
+      await screen.findByRole("button", { name: /T001/ }), "Title", "v1",
     );
+    expect(restored).toEqual({ value: "Edited local title", dirty: true, shortcutPrevented: true });
 
     // Cmd+S saves v1 -> v2 and clears the draft
     await waitFor(() => {
@@ -369,11 +417,11 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     fireEvent.change(screen.getByLabelText("Title"), {
       target: { value: "Winning local title" },
     });
-    conflictServerState = {
+    updateServer({
       revision: 3,
       title: "Concurrent server title",
       desc: "Concurrent server desc",
-    };
+    });
     fireEvent.keyDown(window, { key: "s", ctrlKey: true });
 
     await waitFor(() => {
@@ -401,11 +449,11 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     fireEvent.change(screen.getByLabelText("Title"), {
       target: { value: "Draft against stale status" },
     });
-    conflictServerState = {
+    updateServer({
       revision: 4,
       title: "Server v4 title",
       desc: "Server v4 updated desc",
-    };
+    });
     fireEvent.keyDown(window, { key: "s", metaKey: true });
 
     await waitFor(() => {
@@ -577,7 +625,7 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     });
   });
 
-  it("saves PRD revisions by button and Cmd+S on reload with canonical PRD-default id for slug default", async () => {
+  async function openPrdEditor() {
     let prdRevision = 1;
     let prdMarkdown = "# Spec\nInitial body.\n";
     const reviseBodies: Array<Record<string, unknown>> = [];
@@ -665,6 +713,12 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       ) {
         const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         reviseBodies.push(body);
+        if (body.expected_revision !== prdRevision) {
+          return jsonResponse(
+            { ok: false, error: { code: "revision_conflict", message: "PRD has changed." } },
+            409,
+          );
+        }
         prdRevision += 1;
         prdMarkdown = String(body.markdown ?? prdMarkdown);
         return jsonResponse({
@@ -687,7 +741,43 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     const firstRender = render(<App client={client} createEventSource={passiveSource} />);
 
     fireEvent.click(await screen.findByRole("button", { name: "Edit PRD" }));
-    const textarea = await screen.findByLabelText("PRD markdown document");
+    const textarea = await screen.findByLabelText<HTMLTextAreaElement>("PRD markdown document");
+    return {
+      client, firstRender, reviseBodies, textarea,
+      updateServer(markdown: string) {
+        prdRevision += 1;
+        prdMarkdown = markdown;
+      },
+    };
+  }
+
+  it("does not submit old PRD content when a clean editor refreshes", async () => {
+    const { updateServer, reviseBodies } = await openPrdEditor();
+    const markdown = "# Spec\nExternal edit.\n";
+    updateServer(markdown);
+    const firstRender = await pressSaveOnFirstRender(
+      screen.getByRole("button", { name: "Refresh workbench" }), "PRD markdown document", "v2",
+    );
+    expect(reviseBodies).toHaveLength(0);
+    expect(firstRender).toEqual({ value: markdown, dirty: false, shortcutPrevented: true });
+  });
+
+  it("keeps a PRD draft pinned to its original revision when the server refreshes", async () => {
+    const { textarea, updateServer, reviseBodies } = await openPrdEditor();
+    const markdown = "# Spec\nLocal edit.\n";
+    fireEvent.change(textarea, { target: { value: markdown } });
+    updateServer("# Spec\nExternal edit.\n");
+    const firstRender = await pressSaveOnFirstRender(
+      screen.getByRole("button", { name: "Refresh workbench" }), "PRD markdown document", "v2",
+    );
+    expect(firstRender).toEqual({ value: markdown, dirty: true, shortcutPrevented: true });
+    expect(reviseBodies).toEqual([{ markdown, expected_revision: 1 }]);
+    expect(await screen.findByRole("dialog", { name: /Version Conflict/i })).toBeTruthy();
+    expect(textarea.value).toBe(markdown);
+  });
+
+  it("saves PRD revisions by button and Cmd+S on reload with canonical PRD-default id for slug default", async () => {
+    const { client, firstRender, reviseBodies, textarea } = await openPrdEditor();
     fireEvent.change(textarea, { target: { value: "# Spec\nUpdated body.\n" } });
     fireEvent.click(screen.getByRole("button", { name: "Save New Version (v2)" }));
 
@@ -702,11 +792,10 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     fireEvent.change(screen.getByLabelText("PRD markdown document"), { target: { value: draft } });
     firstRender.unmount();
     render(<App client={client} createEventSource={passiveSource} />);
-    await saveOnFirstDraftRender(
-      await screen.findByRole("button", { name: "Edit PRD" }),
-      "PRD markdown document",
-      draft,
+    const restored = await pressSaveOnFirstRender(
+      await screen.findByRole("button", { name: "Edit PRD" }), "PRD markdown document", "v2",
     );
+    expect(restored).toEqual({ value: draft, dirty: true, shortcutPrevented: true });
     await waitFor(() => {
       expect(screen.getByText("v3")).toBeTruthy();
       expect(screen.queryByText("Unsaved draft")).toBeNull();
