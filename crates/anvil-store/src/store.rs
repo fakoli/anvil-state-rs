@@ -183,7 +183,7 @@ pub struct ReviseTaskInput {
 pub enum BatchMutation {
     /// Create a new task in `drafted` state under an owning PRD.
     CreateTask(CreateTaskInput),
-    /// Transition a task's status through the state-machine and bundle ownership guards.
+    /// Transition a task through the state machine.
     TransitionTask(TransitionTaskInput),
 }
 
@@ -566,8 +566,7 @@ impl Store {
     /// Optimistically revise editable task metadata by appending a v2 `TaskRevised` event (`R007`).
     ///
     /// Enforces:
-    /// - editable task status (`proposed`, `drafted`, `reviewed`, `ready`, `rejected`) with zero
-    ///   active claim and zero non-terminal execution bundle membership,
+    /// - editable task status (`proposed`, `drafted`, `reviewed`, `ready`, `rejected`) without an active claim,
     /// - exact optimistic CAS preconditions (`expected_revision`, optional `expected_status`, and
     ///   optional `expected_updated_at`),
     /// - non-empty field patch with bounded, control/bidi/secret-free text and canonicalized
@@ -598,19 +597,6 @@ impl Store {
                     task_id: task.task_id.to_string(),
                     status: task.status.to_string(),
                     reason: format!("release active claim {cid} before revising task specification"),
-                });
-            }
-            if let Some((bundle_id, bundle_status)) =
-                projection::list_non_terminal_bundles_for_task(conn, &input.task_id)?
-                    .into_iter()
-                    .next()
-            {
-                return Err(StoreError::TaskNotEditable {
-                    task_id: task.task_id.to_string(),
-                    status: task.status.to_string(),
-                    reason: format!(
-                        "task belongs to non-terminal execution bundle {bundle_id} (status={bundle_status})"
-                    ),
                 });
             }
 
@@ -844,7 +830,7 @@ impl Store {
     /// acquisition, a single head-parity check, one buffered `events.jsonl` write + `sync_all()`,
     /// and one SQLite `BEGIN IMMEDIATE` transaction (`R003`, `A003`).
     ///
-    /// All domain invariants, duplicate checks, bundle ownership guards, state-machine
+    /// All domain invariants, duplicate checks, state-machine
     /// transitions, and event-line limits are validated in memory before any byte is written
     /// to `events.jsonl`. If any mutation in the batch fails validation, zero bytes are
     /// appended to `events.jsonl` and zero rows are written to `state.db`.
@@ -881,7 +867,7 @@ impl Store {
     /// Tracks intra-batch status progression so multi-step transitions for the same task
     /// (for example `drafted -> reviewed` followed by `reviewed -> ready`) execute atomically.
     /// Rejects the entire batch with zero partial writes if any transition violates the state
-    /// machine, owning-PRD approval lineage, readiness contract, or bundle coordinator guard.
+    /// machine, owning-PRD approval lineage, or readiness contract.
     pub fn transition_tasks_batch(
         &self,
         transitions: Vec<TransitionTaskInput>,
@@ -911,7 +897,6 @@ impl Store {
             let mut task_cache: HashMap<TaskId, SimulatedBatchTask> = HashMap::new();
             let mut policy: Option<EvidenceGatePolicy> = None;
             let mut project_id: Option<ProjectId> = None;
-            let mut blocking_bundles_map: Option<HashMap<TaskId, Vec<(String, String)>>> = None;
             let mut payloads = Vec::with_capacity(mutations.len());
 
             for mutation in mutations {
@@ -946,7 +931,6 @@ impl Store {
                                 verification_contract: input.verification_contract.clone(),
                                 active_claim_id: None,
                                 active_claim_holder: None,
-                                created_in_batch: true,
                             },
                         );
 
@@ -997,7 +981,6 @@ impl Store {
                                     verification_contract: task.verification_contract,
                                     active_claim_id: task.active_claim_id,
                                     active_claim_holder,
-                                    created_in_batch: false,
                                 },
                             );
                         }
@@ -1009,30 +992,6 @@ impl Store {
                                     kind: "Task",
                                     id: input.task_id.to_string(),
                                 })?;
-
-                        if !sim.created_in_batch {
-                            let bundles_map = match blocking_bundles_map.as_ref() {
-                                Some(map) => map,
-                                None => {
-                                    let loaded = load_all_blocking_bundles_map(conn)?;
-                                    blocking_bundles_map.insert(loaded)
-                                }
-                            };
-                            let owning_bundles = bundles_map
-                                .get(&input.task_id)
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[]);
-                            verify_task_transition_bundle_guard(
-                                conn,
-                                &input.task_id,
-                                sim.status,
-                                sim.active_claim_id.as_ref(),
-                                input.to,
-                                &actor,
-                                now,
-                                owning_bundles,
-                            )?;
-                        }
 
                         if !prd_cache.contains_key(&sim.prd_id) {
                             let prd = projection::load_prd(conn, &sim.prd_id)?;
@@ -1139,19 +1098,6 @@ impl Store {
             task_id.as_str(),
             now,
             |lock, conn| {
-                let task = projection::load_task(conn, task_id)?;
-                let owning_bundles =
-                    projection::list_blocking_bundles_for_task(conn, task_id, false)?;
-                verify_task_transition_bundle_guard(
-                    conn,
-                    task_id,
-                    task.status,
-                    task.active_claim_id.as_ref(),
-                    to,
-                    &actor,
-                    now,
-                    &owning_bundles,
-                )?;
                 let policy = projection::load_policy(conn)?;
                 let ctx = projection::load_task_transition_context(conn, task_id)?;
                 validate_task_status_transition(&ctx, to, reason.as_deref(), policy)?;
@@ -1248,19 +1194,6 @@ impl Store {
                 }
 
                 let task = projection::load_task(&tx, &input.task_id)?;
-                if let Some((bundle_id, bundle_status)) =
-                    projection::list_blocking_bundles_for_task(&tx, &input.task_id, false)?
-                        .into_iter()
-                        .next()
-                {
-                    return Err(StoreError::BundleInvariant {
-                        code: "bundle_member_owned",
-                        reason: format!(
-                            "task {} is owned by bundle {bundle_id} (status={bundle_status}); delegates cannot independently claim bundle members",
-                            input.task_id
-                        ),
-                    });
-                }
                 if !matches!(
                     task.status,
                     TaskStatus::Ready
@@ -1360,13 +1293,6 @@ impl Store {
                     input.expected_generation,
                     input.session_id.as_deref(),
                 )?;
-                crate::bundles::verify_member_claim_coordinator_guard(
-                    conn,
-                    &claim,
-                    &input.actor,
-                    input.now,
-                    false,
-                )?;
                 if input.now >= claim.lease_expires_at || input.now >= claim.max_expires_at {
                     return Err(StoreError::ClaimExpired {
                         claim_id: claim.claim_id.to_string(),
@@ -1432,13 +1358,6 @@ impl Store {
                     &claim,
                     Some(input.generation),
                     input.session_id.as_deref(),
-                )?;
-                crate::bundles::verify_member_claim_coordinator_guard(
-                    conn,
-                    &claim,
-                    &input.actor,
-                    input.now,
-                    false,
                 )?;
                 if input.now >= claim.lease_expires_at || input.now >= claim.max_expires_at {
                     return Err(StoreError::ClaimExpired {
@@ -1535,13 +1454,6 @@ impl Store {
             input.expected_generation,
             input.session_id.as_deref(),
         )?;
-        crate::bundles::verify_member_claim_coordinator_guard(
-            conn,
-            &claim,
-            &input.actor,
-            input.now,
-            true,
-        )?;
         if input.now >= claim.lease_expires_at {
             return Err(StoreError::ClaimExpired {
                 claim_id: claim.claim_id.to_string(),
@@ -1604,7 +1516,7 @@ impl Store {
         })
     }
 
-    /// Voluntarily release an active claim and free its conflict locks.
+    /// Let the holder voluntarily release an active claim and free its conflict locks.
     pub fn release_claim(
         &self,
         claim_id: &ClaimId,
@@ -1631,15 +1543,22 @@ impl Store {
                     ));
                 }
                 let task = projection::load_task(conn, &claim.task_id)?;
-                crate::bundles::verify_member_claim_coordinator_guard(
-                    conn, &claim, &actor, now, true,
-                )?;
                 if task.status == TaskStatus::Accepted {
                     return Err(StoreError::Transition(
                         TransitionError::ClaimInvariantFailed {
                             reason: format!(
                                 "cannot release claim {} while task {} is accepted; complete the task instead",
                                 claim.claim_id, task.task_id
+                            ),
+                        },
+                    ));
+                }
+                if claim.holder != actor {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "actor {actor} cannot release claim {} held by {}",
+                                claim.claim_id, claim.holder
                             ),
                         },
                     ));
@@ -1678,10 +1597,8 @@ impl Store {
         now: Timestamp,
         log_noop: bool,
     ) -> Result<Vec<Event>, StoreError> {
-        let mut events =
-            crate::bundles::reap_stale_bundle_claims_locked(self, lock, conn, actor, now)?;
         let stale = projection::find_stale_active_claims(conn, now)?;
-        if events.is_empty() && stale.is_empty() {
+        if stale.is_empty() {
             if log_noop {
                 self.append_audit_locked(
                     lock,
@@ -1699,7 +1616,7 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        events.reserve(stale.len());
+        let mut events = Vec::with_capacity(stale.len());
         for claim in stale {
             let reason = if now >= claim.max_expires_at {
                 format!(
@@ -1802,9 +1719,6 @@ impl Store {
                         expired_at: claim.lease_expires_at.to_rfc3339_z(),
                     });
                 }
-                crate::bundles::verify_member_claim_coordinator_guard(
-                    conn, &claim, &actor, now, false,
-                )?;
                 let ctx = projection::load_task_transition_context(conn, task_id)?;
                 let mut payloads =
                     crate::prd_store::validate_and_build_attempt_payloads_locked(conn, attempts)?;
@@ -3415,7 +3329,6 @@ struct SimulatedBatchTask {
     verification_contract: VerificationContract,
     active_claim_id: Option<ClaimId>,
     active_claim_holder: Option<ActorId>,
-    created_in_batch: bool,
 }
 
 fn task_exists_in_db(conn: &Connection, task_id: &TaskId) -> Result<bool, StoreError> {
@@ -3454,98 +3367,6 @@ fn prd_approval_lineage_from_view(prd: &PrdView) -> PrdApprovalLineage {
         approved_content_sha256: prd.approved_content_sha256.clone(),
         approved_material_sha256: prd.approved_material_sha256.clone(),
     }
-}
-
-fn load_all_blocking_bundles_map(
-    conn: &Connection,
-) -> Result<HashMap<TaskId, Vec<(String, String)>>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT bm.task_id, b.bundle_id, b.status
-         FROM bundle_members bm
-         INNER JOIN bundles b ON b.bundle_id = bm.bundle_id
-         WHERE b.status IN ('planned', 'active', 'in_review')
-         ORDER BY bm.task_id ASC, b.bundle_id ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
-    let mut map: HashMap<TaskId, Vec<(String, String)>> = HashMap::new();
-    for row in rows {
-        let (tid_raw, bundle_id, status) = row?;
-        let tid = TaskId::new(tid_raw)?;
-        map.entry(tid).or_default().push((bundle_id, status));
-    }
-    Ok(map)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_task_transition_bundle_guard(
-    conn: &Connection,
-    task_id: &TaskId,
-    current_status: TaskStatus,
-    active_claim_id: Option<&ClaimId>,
-    to: TaskStatus,
-    actor: &ActorId,
-    now: Timestamp,
-    owning_bundles: &[(String, String)],
-) -> Result<(), StoreError> {
-    let mut verified_bundle_block = false;
-    if let Some(cid) = active_claim_id {
-        let claim = projection::load_claim(conn, cid)?;
-        if let Some(bc_id) = claim.bundle_claim_id.as_deref() {
-            let bc = projection::load_bundle_claim(conn, bc_id)?;
-            let bundle = projection::load_bundle(conn, &bc.bundle_id)?;
-            if *actor != bundle.coordinator {
-                return Err(StoreError::BundleInvariant {
-                    code: "bundle_coordinator_required",
-                    reason: format!(
-                        "actor {actor} cannot transition task {task_id} owned by bundle {} (status={}, coordinator={})",
-                        bundle.bundle_id, bundle.status, bundle.coordinator
-                    ),
-                });
-            }
-            if bundle.status == "active"
-                && to == TaskStatus::Blocked
-                && matches!(current_status, TaskStatus::Claimed | TaskStatus::InProgress)
-            {
-                crate::bundles::verify_member_claim_coordinator_guard(
-                    conn, &claim, actor, now, false,
-                )?;
-                verified_bundle_block = true;
-            } else {
-                return Err(StoreError::BundleInvariant {
-                    code: "bundle_use_bundle_lifecycle",
-                    reason: format!(
-                        "task {task_id} has bundle-bound claim {cid} under bundle {} (status={}); use bundle lifecycle or independent review/apply instead of direct transition_task",
-                        bundle.bundle_id, bundle.status
-                    ),
-                });
-            }
-        }
-    }
-    if !verified_bundle_block && let Some((bundle_id, bundle_status)) = owning_bundles.first() {
-        let bundle = projection::load_bundle(conn, bundle_id)?;
-        if *actor != bundle.coordinator {
-            return Err(StoreError::BundleInvariant {
-                code: "bundle_coordinator_required",
-                reason: format!(
-                    "actor {actor} cannot transition task {task_id} owned by bundle {bundle_id} (status={bundle_status}, coordinator={})",
-                    bundle.coordinator
-                ),
-            });
-        }
-        return Err(StoreError::BundleInvariant {
-            code: "bundle_use_bundle_lifecycle",
-            reason: format!(
-                "task {task_id} is owned by bundle {bundle_id} (status={bundle_status}); withdraw, release, or supersede the bundle before directly transitioning member status"
-            ),
-        });
-    }
-    Ok(())
 }
 
 fn write_batch_or_truncate_with<F>(

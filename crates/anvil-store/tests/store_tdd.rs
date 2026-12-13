@@ -6,8 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anvil_core::{
-    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, BundleReviewPolicy, ClaimId,
-    ClaimStatus, ClosureResolution, CommandProof, DiffProof, EvidenceBundle, EvidenceGatePolicy,
+    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, ClaimStatus,
+    ClosureResolution, CommandProof, DiffProof, EvidenceBundle, EvidenceGatePolicy,
     LocalCommandRunner, PrdId, PrdStatus, ProjectId, ProofId, SignerKey, TaskId, TaskPriority,
     TaskRevisedData, TaskStatus, Timestamp, TransitionError, TrustList, VerificationContract,
     VerificationRequest, canonical_json_bytes, sha256_hex, sign_acceptance_proof,
@@ -15,10 +15,10 @@ use anvil_core::{
 };
 use anvil_store::{
     AuditKind, BUSY_TIMEOUT_MS, BatchMutation, ClaimIdentity, ClaimTaskInput, ConflictKind,
-    CreateBundleInput, CreateTaskInput, EVENTS_LOG_FILENAME, EventLogCorruptionKind,
-    REQUIRED_TABLES, ReadOnlyStore, RecordProgressInput, RenewClaimInput, RenewalOutcome,
-    ReviseTaskInput, SCHEMA_VERSION, SNAPSHOT_COVERED_TABLES, STATE_DB_FILENAME,
-    STATE_LOCK_FILENAME, Store, StoreError, TransitionTaskInput, WithdrawBundleInput,
+    CreateTaskInput, EVENTS_LOG_FILENAME, EventLogCorruptionKind, REQUIRED_TABLES, ReadOnlyStore,
+    RecordProgressInput, RenewClaimInput, RenewalOutcome, ReviseTaskInput, SCHEMA_VERSION,
+    SNAPSHOT_COVERED_TABLES, STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, StoreError,
+    TransitionTaskInput,
 };
 use rusqlite::Connection;
 
@@ -302,7 +302,27 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         })
         .unwrap();
 
-    // Cross-PRD conflict-group guard MUST block claiming T002 in PRD-002!
+    let before_contention = store.canonical_snapshot().unwrap();
+    let conflict = store
+        .claim_task(ClaimTaskInput {
+            task_id: t1.clone(),
+            claim_id: ClaimId::new("CLM-CONTENDER").unwrap(),
+            holder: worker_b.clone(),
+            identity: ClaimIdentity::default(),
+            lease_ttl_secs: 300,
+            max_claim_age_secs: 900,
+            now: claim_time.checked_add_secs(4).unwrap(),
+        })
+        .unwrap_err();
+    assert!(matches!(
+        conflict,
+        StoreError::ClaimConflict { holder }
+            if holder.conflict_kind == ConflictKind::SameTask
+                && holder.actor == worker_a
+                && holder.claim_id == clm1
+    ));
+
+    // Cross-PRD file overlap also preserves the original claim and all its reservations.
     let conflict_err = store
         .claim_task(ClaimTaskInput {
             task_id: t2.clone(),
@@ -330,6 +350,8 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             && holder.generation == 1
             && !holder.stale_reapable
     ));
+
+    assert_eq!(store.canonical_snapshot().unwrap(), before_contention);
 
     // Dependency gate MUST block claiming T003 while T001 is not Done
     let dep_err = store
@@ -3090,7 +3112,7 @@ fn task_revised_optimistic_cas_persists_metadata_and_replays_identically() {
 }
 
 #[test]
-fn task_revised_rejects_stale_cas_non_editable_statuses_bundles_and_invalid_inputs() {
+fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
     let lead = actor("human:lead");
@@ -3167,7 +3189,7 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_bundles_and_invalid_inpu
     };
 
     let t_cas = make_task("T001", 4);
-    let t_bundle = make_task("T002", 5);
+    let t_released = make_task("T002", 5);
     let t_blocked = make_task("T003", 6);
     let t_closed = make_task("T004", 7);
 
@@ -3588,10 +3610,10 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_bundles_and_invalid_inpu
         .unwrap();
     assert_not_editable(&t_cas, 28);
 
-    // 4. Non-terminal bundle ownership blocks edits until withdrawn
+    // 4. An ordinary lease blocks edits until released by its holder.
     store
         .transition_task(
-            &t_bundle,
+            &t_released,
             TaskStatus::Reviewed,
             None,
             lead.clone(),
@@ -3600,43 +3622,43 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_bundles_and_invalid_inpu
         .unwrap();
     store
         .transition_task(
-            &t_bundle,
+            &t_released,
             TaskStatus::Ready,
             None,
             lead.clone(),
             t0.checked_add_secs(30).unwrap(),
         )
         .unwrap();
+    let release_id = ClaimId::new("CLM-RELEASE").unwrap();
     store
-        .create_bundle(CreateBundleInput {
-            bundle_id: "BND-REV-1".to_owned(),
-            prd_id: prd_id.clone(),
-            coordinator: lead.clone(),
-            member_task_ids: vec![t_bundle.clone()],
-            review_policy: BundleReviewPolicy::default(),
-            replaces_bundle_id: None,
-            actor: lead.clone(),
+        .claim_task(ClaimTaskInput {
+            task_id: t_released.clone(),
+            claim_id: release_id.clone(),
+            holder: worker.clone(),
+            identity: ClaimIdentity::default(),
+            lease_ttl_secs: 300,
+            max_claim_age_secs: 600,
             now: t0.checked_add_secs(31).unwrap(),
         })
         .unwrap();
-    assert_not_editable(&t_bundle, 32);
+    assert_not_editable(&t_released, 32);
 
     store
-        .withdraw_bundle(WithdrawBundleInput {
-            bundle_id: "BND-REV-1".to_owned(),
-            reason: "unbundle to edit".to_owned(),
-            actor: lead.clone(),
-            now: t0.checked_add_secs(33).unwrap(),
-        })
+        .release_claim(
+            &release_id,
+            "edit task",
+            worker,
+            t0.checked_add_secs(33).unwrap(),
+        )
         .unwrap();
     store
         .revise_task(
             ReviseTaskInput {
-                task_id: t_bundle.clone(),
+                task_id: t_released.clone(),
                 expected_revision: 1,
                 expected_status: Some(TaskStatus::Ready),
                 expected_updated_at: None,
-                title: Some("Editable after withdraw".to_owned()),
+                title: Some("Editable after release".to_owned()),
                 description: None,
                 priority: None,
                 acceptance_criteria: None,
@@ -3648,7 +3670,7 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_bundles_and_invalid_inpu
             t0.checked_add_secs(34).unwrap(),
         )
         .unwrap();
-    assert_eq!(store.get_task(&t_bundle).unwrap().revision, 2);
+    assert_eq!(store.get_task(&t_released).unwrap().revision, 2);
 
     // 5. Tampered events.jsonl with illegal TaskRevised (revision gap) fails replay closed
     let tamper_dir = tempfile::tempdir().unwrap();
