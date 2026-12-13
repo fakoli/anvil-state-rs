@@ -27,11 +27,6 @@ const PRD_SELECT_COLUMNS: &str = "prd_id, title, status, content_sha256, revisio
      approved_revision, approved_content_sha256, approved_material_sha256, \
      content_event_id, approved_content_event_id, created_at, updated_at";
 
-const CLAIM_SELECT_COLUMNS: &str = "claim_id, task_id, prd_id, holder, status, generation, \
-     harness_name, session_id, session_tag, worktree_kind, branch, \
-     claimed_at, lease_expires_at, max_expires_at, last_progress_seq, \
-     last_renewed_progress_seq, renewed_count, conflict_files_json, conflict_groups_json, updated_at";
-
 fn task_select_columns(conn: &Connection) -> Result<String, StoreError> {
     let cols = schema::table_column_names(conn, "tasks")?;
     let desc_expr = if cols.contains("description") {
@@ -62,37 +57,26 @@ fn task_select_columns(conn: &Connection) -> Result<String, StoreError> {
     ))
 }
 
-fn claim_select_columns(conn: &Connection) -> Result<&'static str, StoreError> {
+// Historical v2 projections may be read without first opening them for migration.
+fn claim_select_columns(conn: &Connection) -> Result<String, StoreError> {
     let cols = schema::table_column_names(conn, "claims")?;
-    if cols.contains("branch") {
-        Ok(CLAIM_SELECT_COLUMNS)
+    let branch = if cols.contains("branch") {
+        "c.branch"
     } else {
-        Ok("claim_id, task_id, prd_id, holder, status, generation, \
-            harness_name, session_id, session_tag, worktree_kind, NULL, \
-            claimed_at, lease_expires_at, max_expires_at, last_progress_seq, \
-            last_renewed_progress_seq, renewed_count, conflict_files_json, conflict_groups_json, updated_at")
-    }
-}
-
-fn claim_select_columns_aliased_c(conn: &Connection) -> Result<&'static str, StoreError> {
-    let cols = schema::table_column_names(conn, "claims")?;
-    if cols.contains("branch") {
-        Ok(
-            "c.claim_id, c.task_id, c.prd_id, c.holder, c.status, c.generation, \
-            c.harness_name, c.session_id, c.session_tag, c.worktree_kind, c.branch, \
-            c.claimed_at, c.lease_expires_at, c.max_expires_at, c.last_progress_seq, \
-            c.last_renewed_progress_seq, c.renewed_count, c.conflict_files_json, \
-            c.conflict_groups_json, c.updated_at",
-        )
+        "NULL"
+    };
+    let context = if cols.contains("git_context_json") {
+        "c.git_context_json"
     } else {
-        Ok(
-            "c.claim_id, c.task_id, c.prd_id, c.holder, c.status, c.generation, \
-            c.harness_name, c.session_id, c.session_tag, c.worktree_kind, NULL, \
-            c.claimed_at, c.lease_expires_at, c.max_expires_at, c.last_progress_seq, \
-            c.last_renewed_progress_seq, c.renewed_count, c.conflict_files_json, \
-            c.conflict_groups_json, c.updated_at",
-        )
-    }
+        "NULL"
+    };
+    Ok(format!(
+        "c.claim_id, c.task_id, c.prd_id, c.holder, c.status, c.generation, \
+         c.harness_name, c.session_id, c.session_tag, c.worktree_kind, {branch}, \
+         c.claimed_at, c.lease_expires_at, c.max_expires_at, c.last_progress_seq, \
+         c.last_renewed_progress_seq, c.renewed_count, c.conflict_files_json, \
+         c.conflict_groups_json, c.updated_at, {context}"
+    ))
 }
 
 /// Open and configure a v2 SQLite projection connection (WAL, `foreign_keys = ON`, `busy_timeout`).
@@ -848,8 +832,8 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     harness_name, session_id, session_tag, worktree_kind, branch,
                     claimed_at, lease_expires_at, max_expires_at,
                     last_progress_seq, last_renewed_progress_seq, renewed_count,
-                    conflict_files_json, conflict_groups_json, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, 0, 0, ?15, ?16, ?17)",
+                    conflict_files_json, conflict_groups_json, updated_at, git_context_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, 0, 0, ?15, ?16, ?17, ?18)",
                 params![
                     data.claim_id.as_str(),
                     data.task_id.as_str(),
@@ -868,6 +852,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &conflict_json,
                     &groups_json,
                     &ts_str,
+                    data.git_context.as_ref().map(canonical_json_string).transpose()?,
                 ],
             )?;
             let rows = tx.execute(
@@ -1920,6 +1905,7 @@ struct RawClaimRow {
     conflict_files_json: String,
     conflict_groups_json: String,
     updated_at: String,
+    git_context_json: Option<String>,
 }
 
 fn read_raw_claim_row(r: &Row<'_>) -> rusqlite::Result<RawClaimRow> {
@@ -1944,6 +1930,7 @@ fn read_raw_claim_row(r: &Row<'_>) -> rusqlite::Result<RawClaimRow> {
         conflict_files_json: r.get(17)?,
         conflict_groups_json: r.get(18)?,
         updated_at: r.get(19)?,
+        git_context_json: r.get(20)?,
     })
 }
 
@@ -1968,6 +1955,11 @@ fn decode_claim_row(row: RawClaimRow) -> Result<ClaimView, StoreError> {
         session_tag: row.session_tag,
         worktree_kind,
         branch: row.branch,
+        git_context: row
+            .git_context_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?,
         claimed_at: Timestamp::parse_rfc3339_z(&row.claimed_at)?,
         lease_expires_at: Timestamp::parse_rfc3339_z(&row.lease_expires_at)?,
         max_expires_at: Timestamp::parse_rfc3339_z(&row.max_expires_at)?,
@@ -1988,7 +1980,7 @@ fn decode_claim_row(row: RawClaimRow) -> Result<ClaimView, StoreError> {
 
 pub(crate) fn load_claim(conn: &Connection, claim_id: &ClaimId) -> Result<ClaimView, StoreError> {
     let cols = claim_select_columns(conn)?;
-    let sql = format!("SELECT {cols} FROM claims WHERE claim_id = ?1");
+    let sql = format!("SELECT {cols} FROM claims c WHERE claim_id = ?1");
     let row = conn
         .query_row(&sql, params![claim_id.as_str()], read_raw_claim_row)
         .optional()?
@@ -1999,9 +1991,65 @@ pub(crate) fn load_claim(conn: &Connection, claim_id: &ClaimId) -> Result<ClaimV
     decode_claim_row(row)
 }
 
+pub(crate) fn latest_claim_for_task(
+    conn: &Connection,
+    task_id: &TaskId,
+) -> Result<Option<ClaimView>, StoreError> {
+    let cols = claim_select_columns(conn)?;
+    let sql =
+        format!("SELECT {cols} FROM claims c WHERE task_id = ?1 ORDER BY generation DESC LIMIT 1");
+    conn.query_row(&sql, params![task_id.as_str()], read_raw_claim_row)
+        .optional()?
+        .map(decode_claim_row)
+        .transpose()
+}
+
+pub(crate) fn check_checkout_available(
+    conn: &Connection,
+    git: &anvil_core::ClaimGitContext,
+    branch: Option<&str>,
+) -> Result<(), StoreError> {
+    let valid_hash = |s: &str| {
+        s.bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    };
+    if git.repository_id.len() != 64
+        || !valid_hash(&git.repository_id)
+        || !matches!(git.start_sha.len(), 40 | 64)
+        || !valid_hash(&git.start_sha)
+        || git.base_sha.len() != git.start_sha.len()
+        || !valid_hash(&git.base_sha)
+        || !std::path::Path::new(&git.worktree_root).is_absolute()
+        || git.worktree_root.contains('\0')
+    {
+        return Err(StoreError::InvalidLease(
+            "invalid Git claim coordinates".to_owned(),
+        ));
+    }
+    let mut statement = conn.prepare(
+        "SELECT task_id, holder, branch, git_context_json FROM claims
+         WHERE status = 'active' AND git_context_json IS NOT NULL",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let active: anvil_core::ClaimGitContext = serde_json::from_str(&row.get::<_, String>(3)?)?;
+        if git.repository_id == active.repository_id
+            && (git.worktree_root == active.worktree_root
+                || (branch.is_some() && row.get::<_, Option<String>>(2)?.as_deref() == branch))
+        {
+            return Err(StoreError::InvalidLease(format!(
+                "Git checkout already in use by {} on {}. Use another worktree or finish that claim.",
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(0)?
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn list_claims(conn: &Connection) -> Result<Vec<ClaimView>, StoreError> {
     let cols = claim_select_columns(conn)?;
-    let sql = format!("SELECT {cols} FROM claims ORDER BY claim_id ASC");
+    let sql = format!("SELECT {cols} FROM claims c ORDER BY claim_id ASC");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], read_raw_claim_row)?;
     let mut out = Vec::new();
@@ -2434,7 +2482,7 @@ pub(crate) fn find_stale_active_claims(
     conn: &Connection,
     now: Timestamp,
 ) -> Result<Vec<ClaimView>, StoreError> {
-    let cols = claim_select_columns_aliased_c(conn)?;
+    let cols = claim_select_columns(conn)?;
     let sql = format!(
         "SELECT {cols}
          FROM claims c

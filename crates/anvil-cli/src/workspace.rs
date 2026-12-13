@@ -108,7 +108,7 @@ pub enum CliError {
     #[error(transparent)]
     Server(#[from] ServerError),
 
-    #[error("{message} (worktree rollback also failed: {rollback_error})")]
+    #[error("{message} (worktree cleanup incomplete: {rollback_error})")]
     ClaimRollbackFailed {
         primary_code: &'static str,
         message: String,

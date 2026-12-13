@@ -12,29 +12,30 @@ use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
     AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, AttemptClaimSnapshot,
     AttemptEvidenceSnapshot, AttemptViewInput, CapturedCommandProof, ClaimBoundProofRequirement,
-    ClaimId, ClaimStatus, CommandProof, CommandRunner, CommandSpec, DelegatedReviewGateInput,
-    DependencyGraph, DiffProof, EvidenceBundle, EvidenceCategory, EvidenceGateSubmission,
-    EvidencePreflightInput, LocalCommandRunner, PacketClaimRef, PacketDependencyRef, PacketError,
-    ParsedPrd, PrdId, PrdStatus, ProofId, ProofKind, RequiredProofSpec, ReviewTierThresholds,
-    ReviewerReceipt, TaskEvidenceContract, TaskId, TaskPriority, TaskStatus, TaskType, Timestamp,
-    TrustList, VerificationContract, VerificationOutcome, VerificationRequest, WorkPacketInput,
-    WorktreeKind, canonical_json_bytes, detect_cycle, enforce_evidence_gate,
-    evaluate_delegated_review_receipts, is_collect_only_test_command, load_or_create_signer,
-    normalize_conflict_path, preview_evidence_gate, project_evidence_preflight, redact_json_value,
-    redact_text, render_attempt_view, render_work_packet, sha256_hex, sign_acceptance_proof,
+    ClaimGitContext, ClaimId, ClaimStatus, CommandProof, CommandRunner, CommandSpec,
+    DelegatedReviewGateInput, DependencyGraph, DiffProof, EvidenceBundle, EvidenceCategory,
+    EvidenceGateSubmission, EvidencePreflightInput, LocalCommandRunner, PacketClaimRef,
+    PacketDependencyRef, PacketError, ParsedPrd, PrdId, PrdStatus, ProofId, ProofKind,
+    RequiredProofSpec, ReviewTierThresholds, ReviewerReceipt, TaskEvidenceContract, TaskId,
+    TaskPriority, TaskStatus, TaskType, Timestamp, TrustList, VerificationContract,
+    VerificationOutcome, VerificationRequest, WorkPacketInput, WorktreeKind, canonical_json_bytes,
+    detect_cycle, enforce_evidence_gate, evaluate_delegated_review_receipts,
+    is_collect_only_test_command, load_or_create_signer, normalize_conflict_path,
+    preview_evidence_gate, project_evidence_preflight, redact_json_value, redact_text,
+    render_attempt_view, render_work_packet, sha256_hex, sign_acceptance_proof,
     verify_task_commands_outcome,
 };
 use anvil_git::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitError,
-    GitRepo, IsolationAction, PreparedClaimWorktree, plan_claim_isolation, prepare_claim_worktree,
+    GitRepo, IsolationAction, PreparedClaimWorktree, PriorClaimWorktree, prepare_claim_worktree,
     rollback_created_claim_worktree,
 };
 use anvil_store::{
     AttestProgressInput, ClaimTaskInput, ClaimView, ConflictHolderDiagnostics, ConflictKind,
     ConflictLockView, CreateTaskInput, ReadOnlyStore, RecordEvidenceAttemptInput,
-    RecordProgressInput, RenewClaimInput, RenewalOutcome, Store, TaskView, TransitionTaskInput,
-    decode_conflict_group_lock, encode_conflict_group_lock, normalize_conflict_group_id,
-    validate_lease_window,
+    RecordProgressInput, RenewClaimInput, RenewalOutcome, Store, StoreError, TaskView,
+    TransitionTaskInput, decode_conflict_group_lock, encode_conflict_group_lock,
+    normalize_conflict_group_id, validate_lease_window,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -136,7 +137,8 @@ pub enum TaskCommand {
         #[arg(long)]
         qualify: bool,
     },
-    /// Transition task `drafted -> reviewed`.
+    /// Review a draft or return a rejected task to reviewed for rework.
+    /// Run `task ready` separately before claiming it again.
     Review {
         /// Task ID via `--id`.
         #[arg(long)]
@@ -277,7 +279,7 @@ pub struct ClaimArgs {
     #[arg(long, conflicts_with = "shared_tree")]
     pub worktree: bool,
 
-    /// Explicitly opt into shared-tree claiming (ignores `.worktrees/` in dirty checks).
+    /// Reuse a clean linked harness checkout. The primary Git checkout cannot be shared.
     #[arg(long, conflicts_with = "worktree")]
     pub shared_tree: bool,
 
@@ -285,7 +287,7 @@ pub struct ClaimArgs {
     #[arg(long, conflicts_with = "shared_tree")]
     pub worktree_path: Option<PathBuf>,
 
-    /// Base Git revision to branch from when creating a linked worktree (defaults to `HEAD`; conflicts with `--shared-tree`).
+    /// Require this revision to match the resolved default branch tip.
     #[arg(long, conflicts_with = "shared_tree")]
     pub base_ref: Option<String>,
 
@@ -297,7 +299,7 @@ pub struct ClaimArgs {
     #[arg(long)]
     pub session_id: Option<String>,
 
-    /// Explicit worktree kind override (`primary`, `linked-harness`, `anvil-managed`).
+    /// Require the selected worktree kind (`primary`, `linked-harness`, `anvil-managed`).
     #[arg(long, value_enum)]
     pub worktree_kind: Option<WorktreeKindArg>,
 }
@@ -627,10 +629,25 @@ pub fn handle_task(
             let raw = require_task_id_arg(id, task_id)?;
             let tid = resolve_task_id(&store, &raw, global.prd.as_deref())?;
             let actor = resolve_actor(global.actor.as_deref(), "cli:task")?;
-            let ev = store.transition_task(&tid, TaskStatus::Reviewed, None, actor, now)?;
+            // Rework keeps the original rejection and must pass the same
+            // reviewed and ready gates as a new draft.
+            let transition = |to| TransitionTaskInput {
+                task_id: tid.clone(),
+                to,
+                reason: None,
+            };
+            let mut transitions = Vec::new();
+            if store.get_task(&tid)?.status == TaskStatus::Rejected {
+                transitions.push(transition(TaskStatus::Drafted));
+            }
+            transitions.push(transition(TaskStatus::Reviewed));
+            let events = store.transition_tasks_batch(transitions, actor, now)?;
+            let reviewed = events.last().ok_or_else(|| {
+                CliError::InvalidInput(format!("No review event recorded for {tid}"))
+            })?;
             Ok((
                 format!("Task {tid} -> reviewed"),
-                json!({ "event_id": ev.id, "task_id": tid, "status": TaskStatus::Reviewed }),
+                json!({ "event_id": reviewed.id, "task_id": tid, "status": TaskStatus::Reviewed }),
             ))
         }
         TaskCommand::Ready { id, task_id } => {
@@ -856,20 +873,6 @@ pub fn handle_list(
     ))
 }
 
-struct ClaimGitOutcome {
-    repo: Option<GitRepo>,
-    prepared: Option<PreparedClaimWorktree>,
-    mode: ClaimIsolationMode,
-    action_label: &'static str,
-    worktree_created: bool,
-    auto_enabled_worktree: bool,
-    worktree_kind_hint: Option<WorktreeKind>,
-    worktree_path: Option<String>,
-    branch: Option<String>,
-    base_sha: Option<String>,
-    reason: String,
-}
-
 const fn isolation_mode_label(mode: ClaimIsolationMode) -> &'static str {
     match mode {
         ClaimIsolationMode::Auto => "auto",
@@ -883,7 +886,6 @@ const fn isolation_action_label(action: IsolationAction) -> &'static str {
         IsolationAction::CreateAnvilWorktree => "create_anvil_worktree",
         IsolationAction::ReuseLinkedHarness => "reuse_linked_harness",
         IsolationAction::ReuseAnvilWorktree => "reuse_anvil_worktree",
-        IsolationAction::UseSharedTree => "use_shared_tree",
     }
 }
 
@@ -893,8 +895,10 @@ fn should_skip_git_for_known_store_rejection(
     claim_id: &ClaimId,
     now: Timestamp,
 ) -> Result<bool, CliError> {
-    if store.get_claim(claim_id).is_ok() {
-        return Ok(true);
+    match store.get_claim(claim_id) {
+        Ok(_) => return Ok(true),
+        Err(StoreError::NotFound { .. }) => {}
+        Err(err) => return Err(err.into()),
     }
     if !matches!(
         task.status,
@@ -910,126 +914,100 @@ fn should_skip_git_for_known_store_rejection(
         return Ok(true);
     }
     for dep_id in &task.depends_on {
-        let dep_done = store
-            .get_task(dep_id)
-            .is_ok_and(|dep_task| dep_task.status == TaskStatus::Done);
-        if !dep_done {
+        if store.get_task(dep_id)?.status != TaskStatus::Done {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
+fn previous_worktree(
+    claim: &ClaimView,
+    now: Timestamp,
+) -> Result<Option<PriorClaimWorktree>, CliError> {
+    let resumable = match claim.status {
+        ClaimStatus::Released | ClaimStatus::Expired | ClaimStatus::Superseded => true,
+        ClaimStatus::Active => now >= claim.lease_expires_at || now >= claim.max_expires_at,
+        ClaimStatus::Completed => false,
+    };
+    if !resumable || claim.worktree_kind != Some(WorktreeKind::AnvilManaged) {
+        return Ok(None);
+    }
+    let (Some(context), Some(branch)) = (&claim.git_context, &claim.branch) else {
+        return Err(CliError::InvalidInput(format!(
+            "Cannot verify ownership of the worktree for {}. Inspect the earlier branch and worktree before continuing.",
+            claim.task_id
+        )));
+    };
+    Ok(Some(PriorClaimWorktree {
+        branch: branch.clone(),
+        worktree_root: PathBuf::from(&context.worktree_root),
+        repository_id: context.repository_id.clone(),
+    }))
+}
+
 fn prepare_claim_git_isolation(
     task: &TaskView,
     args: &ClaimArgs,
     ws: &ResolvedWorkspace,
-    now: Timestamp,
+    mode: ClaimIsolationMode,
+    previous: Option<PriorClaimWorktree>,
     git_config: &GitCommandConfig,
-) -> Result<ClaimGitOutcome, CliError> {
-    let mode = if args.shared_tree {
-        ClaimIsolationMode::SharedTree
-    } else if args.worktree || args.worktree_path.is_some() {
-        ClaimIsolationMode::Worktree
-    } else {
-        ClaimIsolationMode::Auto
-    };
-    let explicit_git_required =
-        args.worktree || args.worktree_path.is_some() || args.base_ref.is_some();
-
-    let repo = match GitRepo::discover(&ws.working_dir) {
+) -> Result<Option<(GitRepo, PreparedClaimWorktree)>, CliError> {
+    let repo = match GitRepo::discover(ws.working_dir.canonicalize()?) {
         Ok(repo) => repo,
-        Err(err @ GitError::NotARepository { .. }) => {
-            if explicit_git_required {
-                return Err(CliError::Git(err));
+        Err(GitError::NotARepository { .. })
+            if mode != ClaimIsolationMode::Worktree
+                && args.base_ref.is_none()
+                && previous.is_none() =>
+        {
+            if args
+                .worktree_kind
+                .is_some_and(|kind| WorktreeKind::from(kind) != WorktreeKind::Primary)
+            {
+                return Err(CliError::InvalidInput(
+                    "A linked worktree requires Git. Retry without --worktree-kind.".to_owned(),
+                ));
             }
-            return Ok(ClaimGitOutcome {
-                repo: None,
-                prepared: None,
-                mode,
-                action_label: "non_git",
-                worktree_created: false,
-                auto_enabled_worktree: false,
-                worktree_kind_hint: None,
-                worktree_path: None,
-                branch: None,
-                base_sha: None,
-                reason: "not inside a git repository; proceeding with state-only claim".to_owned(),
-            });
+            return Ok(None);
         }
-        Err(err) => return Err(CliError::Git(err)),
+        Err(err) => return Err(err.into()),
     };
-
-    // Count only live non-expired active claims on other tasks so stale claims due for
-    // auto-reap do not spuriously trigger auto-`--worktree`.
-    let active_claims_in_repo = ReadOnlyStore::open(&ws.state_dir)?
-        .list_active_claims()?
-        .into_iter()
-        .filter(|c| {
-            c.status == ClaimStatus::Active
-                && c.task_id != task.task_id
-                && c.lease_expires_at > now
-                && c.max_expires_at > now
-        })
-        .count();
-
-    let isolation = ClaimIsolationInput {
-        task_id: task.task_id.clone(),
-        task_title: task.title.clone(),
-        mode,
-        active_claims_in_repo,
-        custom_worktree_path: args.worktree_path.clone(),
+    let target_kind = if previous.is_none() && repo.worktree_kind() == WorktreeKind::LinkedHarness {
+        WorktreeKind::LinkedHarness
+    } else {
+        WorktreeKind::AnvilManaged
     };
-    let plan = plan_claim_isolation(&repo, &isolation)?;
-
     if let Some(explicit_kind) = args.worktree_kind.map(WorktreeKind::from)
-        && plan.action == IsolationAction::CreateAnvilWorktree
-        && explicit_kind != WorktreeKind::AnvilManaged
+        && explicit_kind != target_kind
     {
         return Err(CliError::InvalidInput(format!(
-            "cannot override --worktree-kind to '{explicit_kind}' when creating an Anvil-managed worktree"
+            "This claim requires a {target_kind} worktree. Retry without --worktree-kind."
         )));
     }
 
-    let head = repo.head_info()?;
-    if head.is_unborn
-        && !explicit_git_required
-        && plan.action != IsolationAction::CreateAnvilWorktree
-    {
-        return Ok(ClaimGitOutcome {
-            worktree_kind_hint: Some(plan.target_worktree_kind),
-            worktree_path: Some(repo.worktree_root().display().to_string()),
-            branch: head.branch,
-            base_sha: None,
-            action_label: isolation_action_label(plan.action),
-            worktree_created: false,
-            auto_enabled_worktree: false,
-            reason: format!("{} (unborn HEAD)", plan.reason),
-            repo: Some(repo),
-            prepared: None,
-            mode,
-        });
-    }
-
-    let mut request = ClaimWorktreeRequest::new(isolation);
-    if let Some(ref base_ref) = args.base_ref {
-        request.base_ref = base_ref.clone();
-    }
-    request.git_config = git_config.clone();
-
-    let prepared = prepare_claim_worktree(&repo, &request)?;
-    Ok(ClaimGitOutcome {
-        action_label: isolation_action_label(prepared.action),
-        worktree_created: prepared.created,
-        auto_enabled_worktree: prepared.auto_enabled_worktree,
-        worktree_kind_hint: Some(prepared.worktree_kind),
-        worktree_path: Some(prepared.worktree_root.display().to_string()),
-        branch: prepared.branch.clone(),
-        base_sha: Some(prepared.base_sha.clone()),
-        reason: prepared.reason.clone(),
-        repo: Some(repo),
-        prepared: Some(prepared),
+    let mut request = ClaimWorktreeRequest::new(ClaimIsolationInput {
+        task_id: task.task_id.clone(),
+        task_title: task.title.clone(),
         mode,
+        custom_worktree_path: args.worktree_path.clone(),
+    });
+    request.base_ref = args.base_ref.clone();
+    request.previous = previous;
+    request.git_config = git_config.clone();
+    let prepared = prepare_claim_worktree(&repo, &request)?;
+    Ok(Some((repo, prepared)))
+}
+
+fn claim_git_context(prepared: &PreparedClaimWorktree) -> Result<ClaimGitContext, CliError> {
+    let worktree_root = prepared.worktree_root.to_str().ok_or_else(|| {
+        CliError::InvalidInput("The worktree path must be valid UTF-8.".to_owned())
+    })?;
+    Ok(ClaimGitContext {
+        worktree_root: worktree_root.to_owned(),
+        repository_id: prepared.repository_id.clone(),
+        start_sha: prepared.start_sha.clone(),
+        base_sha: prepared.base_sha.clone(),
     })
 }
 
@@ -1041,6 +1019,8 @@ pub fn handle_claim(
 ) -> Result<(String, Value), CliError> {
     let store = Store::open(&ws.state_dir)?;
     let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
+    let preparation = store.lock_claim_preparation(&task_id)?;
+    let now = now.max(Timestamp::now());
     let task = store.get_task(&task_id)?;
     let holder = resolve_actor(global.actor.as_deref(), "agent")?;
 
@@ -1066,7 +1046,7 @@ pub fn handle_claim(
 
     // Validate & normalize harness/session/session_tag identity BEFORE creating any Git
     // worktree or branch so invalid identity inputs can never leak a newly created worktree.
-    let mut identity = build_claim_identity(
+    let identity = build_claim_identity(
         &ws.working_dir,
         args.harness.as_deref(),
         args.session_id.as_deref(),
@@ -1074,139 +1054,154 @@ pub fn handle_claim(
         args.worktree_kind.map(WorktreeKind::from),
     )?;
 
-    let git_config = GitCommandConfig::default();
-    let skip_git = should_skip_git_for_known_store_rejection(&store, &task, &claim_id, now)?;
-    let explicit_worktree_requested = args.worktree || args.worktree_path.is_some();
-    let explicit_git_required = explicit_worktree_requested || args.base_ref.is_some();
-
-    let git_outcome = if skip_git {
-        ClaimGitOutcome {
-            repo: None,
-            prepared: None,
-            mode: if args.shared_tree {
-                ClaimIsolationMode::SharedTree
-            } else if explicit_worktree_requested {
-                ClaimIsolationMode::Worktree
-            } else {
-                ClaimIsolationMode::Auto
-            },
-            action_label: "non_git",
-            worktree_created: false,
-            auto_enabled_worktree: false,
-            worktree_kind_hint: None,
-            worktree_path: None,
-            branch: None,
-            base_sha: None,
-            reason: "preflight delegated directly to store claim gate".to_owned(),
-        }
-    } else {
-        prepare_claim_git_isolation(&task, &args, ws, now, &git_config)?
-    };
-
-    if args.worktree_kind.is_none()
-        && let Some(kind) = git_outcome.worktree_kind_hint
-    {
-        identity.worktree_kind = Some(kind);
-    }
-
-    let ev = match store.claim_task(ClaimTaskInput {
+    let mut input = ClaimTaskInput {
         task_id: task_id.clone(),
         claim_id: claim_id.clone(),
-        holder: holder.clone(),
+        holder,
         lease_ttl_secs,
         max_claim_age_secs,
         identity,
         now,
-    }) {
-        Ok(ev) => {
-            // Guard against a rare TOCTOU race where a transient conflict cleared between
-            // preflight and `store.claim_task`, bypassing git isolation / dirty-tree checks.
-            if skip_git && (explicit_git_required || GitRepo::discover(&ws.working_dir).is_ok()) {
-                if let Err(rb_err) = store.release_claim(
-                    &claim_id,
-                    "rolled back claim acquired after transient conflict cleared before git isolation",
-                    holder.clone(),
-                    now,
+    };
+
+    if should_skip_git_for_known_store_rejection(&store, &task, &claim_id, now)? {
+        // The original refusal may have cleared. Never grant an unprepared lease.
+        store.reject_unprepared_claim(input, &preparation)?;
+        return Err(CliError::InvalidInput(
+            "Claim state changed during preparation. Retry the claim.".to_owned(),
+        ));
+    }
+    let latest = store.latest_claim_for_task(&task_id)?;
+    let generation = latest
+        .as_ref()
+        .map_or(0, |claim| claim.generation)
+        .checked_add(1)
+        .ok_or_else(|| CliError::InvalidInput("Claim generation overflow".to_owned()))?;
+    let previous = latest
+        .as_ref()
+        .map(|claim| previous_worktree(claim, now))
+        .transpose()?
+        .flatten();
+    let mode = if args.shared_tree {
+        ClaimIsolationMode::SharedTree
+    } else if args.worktree || args.worktree_path.is_some() {
+        ClaimIsolationMode::Worktree
+    } else {
+        ClaimIsolationMode::Auto
+    };
+    let git_config = GitCommandConfig::default();
+    let git = prepare_claim_git_isolation(&task, &args, ws, mode, previous, &git_config)?;
+    let prepared = git.as_ref().map(|(_, prepared)| prepared);
+    if let Some(worktree) = prepared {
+        input.identity.worktree_kind = Some(worktree.worktree_kind);
+        // A bounded fetch may still take longer than a short requested lease.
+        input.now = now.max(Timestamp::now());
+    }
+    let acquired = prepared
+        .map(claim_git_context)
+        .transpose()
+        .and_then(|context| {
+            let branch = prepared.and_then(|worktree| worktree.branch.clone());
+            store
+                .claim_prepared_task(input, branch, context, generation, &preparation)
+                .map_err(CliError::from)
+        });
+    let ev = match acquired {
+        Ok(ev) => ev,
+        Err(primary) => {
+            if let Some((repo, prepared)) = &git
+                && prepared.created
+            {
+                // The log is authoritative. A failed projection or interrupted
+                // append can leave a durable claim even if SQLite cannot see it.
+                let rollback_error = if matches!(
+                    primary,
+                    CliError::Store(
+                        StoreError::Io(_) | StoreError::ProjectionFailedAfterLog { .. }
+                    )
                 ) {
+                    Some(format!(
+                        "Claim persistence is uncertain. Inspect the event log and claim {claim_id} before removing {}.",
+                        prepared.worktree_root.display()
+                    ))
+                } else {
+                    rollback_created_claim_worktree(repo, prepared, &git_config)
+                        .err()
+                        .map(|err| err.to_string())
+                };
+                if let Some(rollback_error) = rollback_error {
                     return Err(CliError::ClaimRollbackFailed {
-                        primary_code: "invalid_input",
-                        message: "concurrent claim state changed before git isolation could run"
-                            .to_owned(),
-                        rollback_error: rb_err.to_string(),
+                        primary_code: primary.code(),
+                        message: primary.to_string(),
+                        rollback_error,
                     });
                 }
-                return Err(CliError::InvalidInput(
-                    "concurrent claim conflict cleared before git isolation checks ran; please retry"
-                        .to_owned(),
-                ));
             }
-            ev
-        }
-        Err(store_err) => {
-            if let (Some(repo), Some(prepared)) =
-                (git_outcome.repo.as_ref(), git_outcome.prepared.as_ref())
-                && prepared.created
-                && let Err(rb_err) = rollback_created_claim_worktree(repo, prepared, &git_config)
-            {
-                let primary = CliError::Store(store_err);
-                return Err(CliError::ClaimRollbackFailed {
-                    primary_code: primary.code(),
-                    message: primary.to_string(),
-                    rollback_error: rb_err.to_string(),
-                });
-            }
-            return Err(CliError::Store(store_err));
+            return Err(primary);
         }
     };
 
     let claim = store.get_claim(&claim_id)?;
-    let effective_worktree_kind = claim
-        .worktree_kind
-        .or(git_outcome.worktree_kind_hint)
-        .unwrap_or(WorktreeKind::Primary);
-    let text = if git_outcome.worktree_created {
-        format!(
-            "Claimed {} as {} (gen={}, expires {}, worktree={}, branch={})",
-            task_id,
-            claim.claim_id,
-            claim.generation,
-            claim.lease_expires_at,
-            git_outcome.worktree_path.as_deref().unwrap_or("-"),
-            git_outcome.branch.as_deref().unwrap_or("-"),
-        )
-    } else if matches!(
-        git_outcome.action_label,
-        "reuse_linked_harness" | "reuse_anvil_worktree"
-    ) {
-        format!(
-            "Claimed {} as {} (gen={}, expires {}, worktree={}, kind={})",
-            task_id,
-            claim.claim_id,
-            claim.generation,
-            claim.lease_expires_at,
-            git_outcome.worktree_path.as_deref().unwrap_or("-"),
-            effective_worktree_kind,
-        )
-    } else {
-        format!(
-            "Claimed {} as {} (gen={}, expires {})",
-            task_id, claim.claim_id, claim.generation, claim.lease_expires_at
-        )
-    };
+    let context = claim.git_context.as_ref();
+    let dirty_paths = prepared.map_or(&[][..], |worktree| worktree.dirty_paths.as_slice());
+    let mut text = format!(
+        "Claimed {} as {} (gen={}, expires {})",
+        task_id, claim.claim_id, claim.generation, claim.lease_expires_at
+    );
+    if let Some(worktree) = prepared {
+        let _ = write!(
+            text,
+            "\nWorktree {} on {}. Start {}.",
+            worktree.worktree_root.display(),
+            claim.branch.as_deref().unwrap_or("-"),
+            worktree.start_sha
+        );
+        if let Some(fallback) = worktree.fallback_reason {
+            let _ = write!(
+                text,
+                " Using the local default {} ({fallback}).",
+                worktree.base_sha
+            );
+        } else {
+            let _ = write!(text, " Fetched default {}.", worktree.base_sha);
+        }
+        if worktree.action == IsolationAction::ReuseAnvilWorktree {
+            let commits = worktree.commits_ahead;
+            let files = dirty_paths.len();
+            let _ = write!(
+                text,
+                "\nResumed with {commits} commit{} and {files} uncommitted file{}.",
+                if commits == 1 { "" } else { "s" },
+                if files == 1 { "" } else { "s" }
+            );
+            for path in dirty_paths {
+                let _ = write!(text, "\n  {path:?}");
+            }
+        }
+    }
+    if let Some(warning) = claim.overlap_warning() {
+        let _ = write!(text, "\n{warning}");
+    }
     Ok((
         text,
         json!({
             "event_id": ev.id,
             "claim": claim,
-            "isolation_mode": isolation_mode_label(git_outcome.mode),
-            "isolation_action": git_outcome.action_label,
-            "worktree_created": git_outcome.worktree_created,
-            "auto_enabled_worktree": git_outcome.auto_enabled_worktree,
-            "worktree_kind": effective_worktree_kind,
-            "worktree_path": git_outcome.worktree_path,
-            "branch": git_outcome.branch,
-            "base_sha": git_outcome.base_sha,
-            "isolation_reason": git_outcome.reason,
+            "isolation_mode": isolation_mode_label(mode),
+            "isolation_action": prepared.map_or("non_git", |worktree| isolation_action_label(worktree.action)),
+            "worktree_created": prepared.is_some_and(|worktree| worktree.created),
+            "auto_enabled_worktree": prepared.is_some_and(|worktree| worktree.auto_enabled_worktree),
+            "worktree_kind": claim.worktree_kind,
+            "worktree_path": context.map(|context| &context.worktree_root),
+            "branch": claim.branch,
+            "base_sha": context.map(|context| &context.base_sha),
+            "start_sha": context.map(|context| &context.start_sha),
+            "fallback_reason": prepared.and_then(|worktree| worktree.fallback_reason),
+            "commits_ahead": prepared.map(|worktree| worktree.commits_ahead),
+            "dirty_file_count": dirty_paths.len(),
+            "dirty_paths": dirty_paths,
+            "overlap_warning": claim.overlap_warning(),
+            "isolation_reason": prepared.map_or("Not inside a Git repository. Claim recorded without a worktree.", |worktree| worktree.reason.as_str()),
         }),
     ))
 }
@@ -2769,6 +2764,7 @@ fn build_readonly_holder_diagnostics(
     ConflictHolderDiagnostics {
         conflict_kind,
         resource,
+        blocking_path: None,
         claim_id: claim.claim_id.clone(),
         generation: claim.generation,
         actor: claim.holder.clone(),
@@ -2833,12 +2829,16 @@ fn render_conflicts_text(
             let kind = item["kind"].as_str().unwrap_or("conflict");
             let resource = item["resource"].as_str().unwrap_or("");
             let blocked = item["blocked_task_id"].as_str().unwrap_or("");
+            let blocking = item["holder"]["blocking_path"]
+                .as_str()
+                .map(|path| format!(" (reserved {path})"))
+                .unwrap_or_default();
             let holder_task = item["holder"]["task_id"].as_str().unwrap_or("");
             let holder_claim = item["holder"]["claim_id"].as_str().unwrap_or("");
             let holder_actor = item["holder"]["actor"].as_str().unwrap_or("");
             let _ = writeln!(
                 &mut out,
-                "  [{kind}] {resource}: {blocked} blocked by {holder_task} ({holder_claim}, actor={holder_actor})"
+                "  [{kind}] {resource}{blocking}: {blocked} blocked by {holder_task} ({holder_claim}, actor={holder_actor})"
             );
         }
     }
@@ -2936,7 +2936,7 @@ pub fn handle_conflicts(
         .collect();
     open_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
 
-    let mut files_to_tasks: BTreeMap<String, Vec<&TaskView>> = BTreeMap::new();
+    let mut files_to_tasks: BTreeMap<String, BTreeSet<&TaskId>> = BTreeMap::new();
     let mut groups_to_tasks: BTreeMap<String, Vec<&TaskView>> = BTreeMap::new();
     let mut normalized_by_task: BTreeMap<&TaskId, (BTreeSet<String>, BTreeSet<String>)> =
         BTreeMap::new();
@@ -2945,13 +2945,42 @@ pub fn handle_conflicts(
         let norm_files = normalize_task_conflict_files(&t.conflict_files);
         let norm_groups = normalize_task_conflict_groups(&t.conflict_groups);
         for f in &norm_files {
-            files_to_tasks.entry(f.clone()).or_default().push(t);
+            files_to_tasks
+                .entry(f.clone())
+                .or_default()
+                .insert(&t.task_id);
         }
         for g in &norm_groups {
             groups_to_tasks.entry(g.clone()).or_default().push(t);
         }
         normalized_by_task.insert(&t.task_id, (norm_files, norm_groups));
     }
+
+    let file_locks: Vec<_> = all_locks
+        .iter()
+        .filter(|lock| decode_conflict_group_lock(&lock.file_path).is_none())
+        .collect();
+    let file_holders = |file: &str| {
+        file_locks
+            .iter()
+            .copied()
+            .filter(|lock| anvil_store::claim_paths_overlap(file, &lock.file_path))
+            .filter_map(|lock| {
+                let claim = claims_by_id.get(&lock.claim_id)?;
+                let mut holder = build_readonly_holder_diagnostics(
+                    claim,
+                    &tasks_by_id,
+                    ConflictKind::FileOverlap,
+                    file.to_owned(),
+                    now,
+                );
+                if lock.file_path != file {
+                    holder.blocking_path = Some(lock.file_path.clone());
+                }
+                Some((lock, holder))
+            })
+            .collect::<Vec<_>>()
+    };
 
     let mut relevant_lock_keys: BTreeSet<String> = BTreeSet::new();
     let mut relevant_claim_ids: BTreeSet<ClaimId> = BTreeSet::new();
@@ -2967,17 +2996,10 @@ pub fn handle_conflicts(
             continue;
         };
         for file_path in norm_files {
-            if let Some(lock) = locks_by_key.get(file_path.as_str())
-                && lock.task_id != t.task_id
-                && let Some(holder_claim) = claims_by_id.get(&lock.claim_id)
-            {
-                let holder = build_readonly_holder_diagnostics(
-                    holder_claim,
-                    &tasks_by_id,
-                    ConflictKind::FileOverlap,
-                    file_path.clone(),
-                    now,
-                );
+            for (lock, holder) in file_holders(file_path) {
+                if lock.task_id == t.task_id {
+                    continue;
+                }
                 relevant_lock_keys.insert(lock.file_path.clone());
                 relevant_claim_ids.insert(lock.claim_id.clone());
                 active_collisions.push(json!({
@@ -3020,17 +3042,21 @@ pub fn handle_conflicts(
     }
 
     let mut planned_file_overlaps: Vec<Value> = Vec::new();
-    for (file_path, overlapping) in &files_to_tasks {
-        if overlapping.len() < 2 {
-            continue;
-        }
+    for (file_path, owners) in anvil_core::overlapping_path_owners(&files_to_tasks) {
+        let overlapping: Vec<_> = owners
+            .iter()
+            .filter_map(|id| tasks_by_id.get(id).copied())
+            .collect();
         if let Some(ref pid) = prd_filter
             && !overlapping.iter().any(|t| t.prd_id == *pid)
         {
             continue;
         }
         let prd_ids: BTreeSet<&PrdId> = overlapping.iter().map(|t| &t.prd_id).collect();
-        let lock = locks_by_key.get(file_path.as_str()).copied();
+        let lock = file_locks.iter().copied().find(|lock| {
+            lock.file_path.len() <= file_path.len()
+                && anvil_store::claim_paths_overlap(file_path, &lock.file_path)
+        });
         if let Some(l) = lock {
             relevant_lock_keys.insert(l.file_path.clone());
             relevant_claim_ids.insert(l.claim_id.clone());
@@ -3117,17 +3143,11 @@ pub fn handle_conflicts(
             }
             let target_files = normalize_task_conflict_files(&target.conflict_files);
             for file_path in &target_files {
-                if let Some(lock) = locks_by_key.get(file_path.as_str())
-                    && let Some(holder_claim) = claims_by_id.get(&lock.claim_id)
-                {
-                    holders.push(build_readonly_holder_diagnostics(
-                        holder_claim,
-                        &tasks_by_id,
-                        ConflictKind::FileOverlap,
-                        file_path.clone(),
-                        now,
-                    ));
-                }
+                holders.extend(
+                    file_holders(file_path)
+                        .into_iter()
+                        .map(|(_, holder)| holder),
+                );
             }
             let target_groups = normalize_task_conflict_groups(&target.conflict_groups);
             for group in &target_groups {
@@ -3145,29 +3165,16 @@ pub fn handle_conflicts(
                 }
             }
 
-            let mut task_file_overlaps: Vec<Value> = Vec::new();
-            for file_path in &target_files {
-                if let Some(overlapping) = files_to_tasks.get(file_path)
-                    && overlapping.len() >= 2
-                    && overlapping.iter().any(|t| t.task_id == target.task_id)
-                {
-                    let prd_ids: BTreeSet<&PrdId> = overlapping.iter().map(|t| &t.prd_id).collect();
-                    let lock = locks_by_key.get(file_path.as_str()).copied();
-                    let task_entries: Vec<Value> = overlapping
-                        .iter()
-                        .map(|t| format_planned_overlap_task(t))
-                        .collect();
-                    task_file_overlaps.push(json!({
-                        "file_path": file_path,
-                        "task_count": overlapping.len(),
-                        "prd_ids": prd_ids,
-                        "cross_prd": prd_ids.len() > 1,
-                        "locked_by_claim_id": lock.map(|l| &l.claim_id),
-                        "locked_by_task_id": lock.map(|l| &l.task_id),
-                        "tasks": task_entries,
-                    }));
-                }
-            }
+            let task_file_overlaps: Vec<_> = planned_file_overlaps
+                .iter()
+                .filter(|row| {
+                    row["tasks"].as_array().is_some_and(|tasks| {
+                        tasks
+                            .iter()
+                            .any(|task| task["task_id"] == target.task_id.as_str())
+                    })
+                })
+                .collect();
 
             let mut task_group_overlaps: Vec<Value> = Vec::new();
             for group in &target_groups {

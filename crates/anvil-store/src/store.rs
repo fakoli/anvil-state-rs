@@ -19,17 +19,17 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
-    AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, ClaimProgressRecordedData,
-    ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus, ClosureResolution,
-    CommandProof, Event, EventId, EventPayload, EvidenceBundle, EvidenceGatePolicy,
-    EvidenceSubmittedData, MAX_COMMAND_BYTES, MAX_TITLE_BYTES, MAX_VERIFICATION_COMMANDS,
-    PrdApprovalLineage, PrdCreatedData, PrdId, PrdStatus, PrdStatusChangedData,
-    ProgressAttestedData, ProjectId, ProjectInitializedData, TaskClaimedData, TaskClosure,
-    TaskCompletedData, TaskCompletionInput, TaskCreatedData, TaskId, TaskPriority, TaskReviewInput,
-    TaskReviewedData, TaskRevisedData, TaskStatus, TaskStatusChangedData, TaskTransitionContext,
-    Timestamp, TransitionError, TrustList, VerificationContract, VerificationRecordedData,
-    VerifiedProof, canonical_json_bytes, contains_secret_literal, redact_text,
-    validate_evidence_submission, validate_prd_transition, validate_task_claim,
+    AcceptanceProof, ActorId, ApprovalAuthority, ClaimGitContext, ClaimId,
+    ClaimProgressRecordedData, ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus,
+    ClosureResolution, CommandProof, Event, EventId, EventPayload, EvidenceBundle,
+    EvidenceGatePolicy, EvidenceSubmittedData, MAX_COMMAND_BYTES, MAX_TITLE_BYTES,
+    MAX_VERIFICATION_COMMANDS, PrdApprovalLineage, PrdCreatedData, PrdId, PrdStatus,
+    PrdStatusChangedData, ProgressAttestedData, ProjectId, ProjectInitializedData, TaskClaimedData,
+    TaskClosure, TaskCompletedData, TaskCompletionInput, TaskCreatedData, TaskId, TaskPriority,
+    TaskReviewInput, TaskReviewedData, TaskRevisedData, TaskStatus, TaskStatusChangedData,
+    TaskTransitionContext, Timestamp, TransitionError, TrustList, VerificationContract,
+    VerificationRecordedData, VerifiedProof, canonical_json_bytes, contains_secret_literal,
+    redact_text, validate_evidence_submission, validate_prd_transition, validate_task_claim,
     validate_task_closure, validate_task_completion, validate_task_progress, validate_task_review,
     validate_task_status_transition, verify_verified_proof,
 };
@@ -244,6 +244,24 @@ pub struct RenewClaimInput {
     pub lease_ttl_secs: i64,
     /// Renewal timestamp.
     pub now: Timestamp,
+}
+
+/// Exclusive per-task custody from Git inspection through lease creation or rollback.
+/// This guard never holds the state writer lock during a network fetch.
+#[derive(Debug)]
+pub struct ClaimPreparation {
+    _file: File,
+    state_dir: PathBuf,
+    task_id: TaskId,
+}
+
+enum ClaimPlan {
+    StateOnly,
+    Prepared {
+        expected_generation: u64,
+        context: Option<ClaimGitContext>,
+    },
+    RefuseIfCleared,
 }
 
 pub(crate) struct SidecarLockGuard {
@@ -1139,6 +1157,66 @@ impl Store {
         input: ClaimTaskInput,
         branch: Option<String>,
     ) -> Result<Event, StoreError> {
+        let preparation = self.lock_claim_preparation(&input.task_id)?;
+        self.commit_claim(input, branch, ClaimPlan::StateOnly, &preparation)
+    }
+
+    /// Serialize Git work for one task, including rollback, without blocking other tasks.
+    pub fn lock_claim_preparation(&self, task_id: &TaskId) -> Result<ClaimPreparation, StoreError> {
+        crate::prd_store::validate_native_state_path(&self.state_dir)?;
+        let key = anvil_core::sha256_hex(task_id.as_str().as_bytes());
+        let path = self.state_dir.join(format!("claim-{key}.lock"));
+        let (file, _) = open_regular_file(&path, RegularOpenMode::ReadWriteOrCreate)?;
+        file.lock()?;
+        Ok(ClaimPreparation {
+            _file: file,
+            state_dir: self.state_dir.clone(),
+            task_id: task_id.clone(),
+        })
+    }
+
+    /// Record exactly the checkout prepared from the observed prior generation.
+    pub fn claim_prepared_task(
+        &self,
+        input: ClaimTaskInput,
+        branch: Option<String>,
+        context: Option<ClaimGitContext>,
+        expected_generation: u64,
+        preparation: &ClaimPreparation,
+    ) -> Result<Event, StoreError> {
+        self.commit_claim(
+            input,
+            branch,
+            ClaimPlan::Prepared {
+                expected_generation,
+                context,
+            },
+            preparation,
+        )
+    }
+
+    /// Surface the precise store refusal after preflight skipped Git. A disappearing
+    /// conflict must never result in a lease without its required worktree.
+    pub fn reject_unprepared_claim(
+        &self,
+        input: ClaimTaskInput,
+        preparation: &ClaimPreparation,
+    ) -> Result<Event, StoreError> {
+        self.commit_claim(input, None, ClaimPlan::RefuseIfCleared, preparation)
+    }
+
+    fn commit_claim(
+        &self,
+        input: ClaimTaskInput,
+        branch: Option<String>,
+        plan: ClaimPlan,
+        preparation: &ClaimPreparation,
+    ) -> Result<Event, StoreError> {
+        if preparation.task_id != input.task_id || preparation.state_dir != self.state_dir {
+            return Err(StoreError::InvalidLease(
+                "claim preparation belongs to a different task or project".to_owned(),
+            ));
+        }
         let actor_ref = input.holder.clone();
         let target_id = input.task_id.as_str().to_owned();
         let now = input.now;
@@ -1173,7 +1251,7 @@ impl Store {
                 let _ = self.reap_stale_claims_locked(lock, conn, &actor_ref, now, false)?;
             }
 
-            let (prd_id, conflict_files, conflict_groups, generation) = {
+            let (prd_id, conflict_files, conflict_groups, generation, git_context) = {
                 // Re-check same-task, expected_files overlap, and cross-PRD conflict-group
                 // contention inside SQLite `BEGIN IMMEDIATE` before appending to `events.jsonl`
                 // (`R010`, `T007`). The subsequent projection commit also enforces SQLite
@@ -1218,8 +1296,44 @@ impl Store {
                 validate_task_claim(&ctx)?;
 
                 let generation = claims::next_task_generation(&tx, &input.task_id)?;
+                let git_context = match plan {
+                    ClaimPlan::RefuseIfCleared => {
+                        return Err(StoreError::InvalidLease(
+                            "claim conditions changed before Git isolation. Retry the claim."
+                                .to_owned(),
+                        ));
+                    }
+                    ClaimPlan::StateOnly => None,
+                    ClaimPlan::Prepared {
+                        expected_generation,
+                        context,
+                    } => {
+                        if generation != expected_generation {
+                            return Err(StoreError::ClaimGenerationMismatch {
+                                task_id: input.task_id.to_string(),
+                                claim_id: input.claim_id.to_string(),
+                                expected_generation,
+                                actual_generation: generation,
+                            });
+                        }
+                        if let Some(git) = &context {
+                            projection::check_checkout_available(
+                                &tx,
+                                git,
+                                normalized_branch.as_deref(),
+                            )?;
+                        }
+                        context
+                    }
+                };
                 tx.finish()?;
-                (task.prd_id, conflict_files, conflict_groups, generation)
+                (
+                    task.prd_id,
+                    conflict_files,
+                    conflict_groups,
+                    generation,
+                    git_context,
+                )
             };
 
             let lease_expires_at = input
@@ -1243,6 +1357,7 @@ impl Store {
                 session_tag: identity.session_tag,
                 worktree_kind: identity.worktree_kind,
                 branch: normalized_branch,
+                git_context,
                 lease_expires_at,
                 max_expires_at,
                 conflict_files,
@@ -2047,6 +2162,12 @@ impl Store {
     pub fn get_task(&self, task_id: &TaskId) -> Result<TaskView, StoreError> {
         let conn = open_store_db(&self.db_path(), false)?;
         projection::load_task(&conn, task_id)
+    }
+
+    /// Most recent lease, including inactive leases, for safe worktree resumption.
+    pub fn latest_claim_for_task(&self, task_id: &TaskId) -> Result<Option<ClaimView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::latest_claim_for_task(&conn, task_id)
     }
 
     /// Fetch a single claim by ID.

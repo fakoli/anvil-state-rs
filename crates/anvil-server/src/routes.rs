@@ -911,7 +911,7 @@ async fn preview_task_action(
     let state_dir_c = repo.state_dir.clone();
     let req_sd = req.snapshot_digest.clone();
     let req_action = req.action;
-    let (stored_task_id, live_version, title) = state
+    let (stored_task_id, live_version, title, no_files) = state
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
             let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
@@ -930,17 +930,18 @@ async fn preview_task_action(
                     "Task does not exist in this campaign.",
                 ));
             };
-            let (stored_prd, title, status, updated_at, active_claim): (
+            let (stored_prd, title, status, updated_at, active_claim, no_files): (
                 String,
                 String,
                 String,
                 String,
                 Option<String>,
+                bool,
             ) = conn
                 .query_row(
-                    "SELECT prd_id, title, status, updated_at, active_claim_id FROM tasks WHERE task_id = ?1",
+                    "SELECT prd_id, title, status, updated_at, active_claim_id, json_array_length(conflict_files_json) = 0 FROM tasks WHERE task_id = ?1",
                     params![stored],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             if req_action == TaskActionKind::Ready {
@@ -991,7 +992,7 @@ async fn preview_task_action(
                 active_claim.as_deref(),
                 ev_seq,
             );
-            Ok((stored, ver, title))
+            Ok((stored, ver, title, no_files))
         })
         .await?;
 
@@ -1046,13 +1047,17 @@ async fn preview_task_action(
         None
     };
 
+    let mut details = vec![
+        format!("Task: {stored_task_id} — {title}"),
+        format!("Campaign: {prd_id}"),
+    ];
+    if req.action == TaskActionKind::Claim && no_files {
+        details.push(anvil_store::UNCHECKED_OVERLAP_WARNING.to_owned());
+    }
     Ok(Json(PreviewResponseV2 {
         preview_id,
         title: format!("{:?} task {stored_task_id}", req.action),
-        details: vec![
-            format!("Task: {stored_task_id} — {title}"),
-            format!("Campaign: {prd_id}"),
-        ],
+        details,
         requires_confirmation: true,
         requires_reason,
         resolutions,

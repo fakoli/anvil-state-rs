@@ -1511,7 +1511,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
 
     // Assert every single column of all 11 tables is accounted for (zero skipped).
     let expected_col_counts: [(&str, usize); 11] = [
-        ("claims", 20),
+        ("claims", 21),
         ("conflict_locks", 4),
         ("events_index", 7),
         ("evidence_attempts", 12),
@@ -2022,6 +2022,155 @@ fn make_task_input(prd_id: &PrdId, num: usize) -> CreateTaskInput {
             required_commands: vec!["printf 'ok'".to_owned()],
             ..VerificationContract::default()
         },
+    }
+}
+
+#[test]
+fn gap_trust_8_folder_overlap() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = ts("2026-12-08T14:00:00Z");
+    let lead = actor("human:lead");
+    let prd = PrdId::new("PRD-001").unwrap();
+    let store = Store::init(
+        directory.path(),
+        ProjectId::new("folder-overlap").unwrap(),
+        "Folder overlap",
+        lead.clone(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    store
+        .create_prd(
+            prd.clone(),
+            "Overlap",
+            sha256_hex(b"overlap"),
+            lead.clone(),
+            now,
+        )
+        .unwrap();
+    store
+        .transition_prd(&prd, PrdStatus::Reviewed, None, None, lead.clone(), now)
+        .unwrap();
+    let authority = ApprovalAuthority::human_confirmed(lead.clone());
+    store
+        .transition_prd(
+            &prd,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            lead.clone(),
+            now,
+        )
+        .unwrap();
+    let prepare = |number: usize, paths: &[&str]| {
+        let mut input = make_task_input(&prd, number);
+        input.depends_on.clear();
+        input.conflict_files = paths.iter().map(|path| (*path).to_owned()).collect();
+        let task_id = input.task_id.clone();
+        store.create_task(input, lead.clone(), now).unwrap();
+        for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+            store
+                .transition_task(&task_id, status, None, lead.clone(), now)
+                .unwrap();
+        }
+        ClaimTaskInput {
+            task_id,
+            claim_id: ClaimId::new(format!("CLM-{number:04}")).unwrap(),
+            holder: actor(&format!("worker:{number}")),
+            identity: ClaimIdentity::default(),
+            lease_ttl_secs: 300,
+            max_claim_age_secs: 900,
+            now,
+        }
+    };
+    let mut folder = prepare(1, &["./src"]);
+    let nested = prepare(2, &["src//./mul.py"]);
+    let sibling = prepare(3, &["src2/mul.py"]);
+    let unscoped = prepare(4, &[]);
+    let check_conflict =
+        |request: &ClaimTaskInput, owner: &ClaimTaskInput, requested: &str, locked: &str| {
+            let before = store.canonical_snapshot().unwrap();
+            let refusal = store.claim_task(request.clone()).unwrap_err();
+            assert!(
+                matches!(refusal, StoreError::FileConflict { .. }),
+                "{refusal:?}"
+            );
+            let holder = refusal.conflict_holder().unwrap();
+            assert_eq!(holder.conflict_kind, ConflictKind::FileOverlap);
+            assert_eq!(holder.actor, owner.holder);
+            assert_eq!(holder.resource, requested);
+            assert_eq!(
+                serde_json::to_value(holder).unwrap()["blocking_path"],
+                locked
+            );
+            for path in [requested, locked] {
+                assert!(
+                    refusal.to_string().contains(&format!("{path:?}")),
+                    "{refusal}"
+                );
+            }
+            assert!(refusal.to_string().contains(owner.holder.as_str()));
+            assert_eq!(
+                store
+                    .inspect_claim_conflicts(&request.task_id, now)
+                    .unwrap(),
+                std::slice::from_ref(holder)
+            );
+            assert_eq!(store.canonical_snapshot().unwrap(), before);
+        };
+    store.claim_task(folder.clone()).unwrap();
+    check_conflict(&nested, &folder, "src/mul.py", "src");
+    store.claim_task(sibling).unwrap();
+    store.claim_task(unscoped.clone()).unwrap();
+    assert!(
+        store
+            .get_claim(&unscoped.claim_id)
+            .unwrap()
+            .conflict_files
+            .is_empty()
+    );
+    store
+        .release_claim(&folder.claim_id, "handoff", folder.holder.clone(), now)
+        .unwrap();
+    store.claim_task(nested.clone()).unwrap();
+    folder.claim_id = ClaimId::new("CLM-RETRY").unwrap();
+    check_conflict(&folder, &nested, "src", "src/mul.py");
+
+    // Wildcards are literal filename characters, and sibling names are unrelated.
+    let literal = prepare(6, &["pkg_%/dir"]);
+    let child = prepare(7, &["pkg_%/dir/one/two"]);
+    store.claim_task(prepare(8, &["pkg_xy/dir/one"])).unwrap();
+    store.claim_task(child.clone()).unwrap();
+    check_conflict(&literal, &child, "pkg_%/dir", "pkg_%/dir/one/two");
+
+    // Inspection must find every blocked descendant, even if a stale lock sorts first.
+    let mut deeper = prepare(5, &["src/árbol/tests"]);
+    deeper.now = now.checked_add_secs(30).unwrap();
+    store.claim_task(deeper.clone()).unwrap();
+    let overlaps = store
+        .inspect_claim_conflicts(&folder.task_id, now.checked_add_secs(300).unwrap())
+        .unwrap();
+    assert_eq!(overlaps.len(), 2);
+    assert_eq!(overlaps[0].actor, nested.holder);
+    assert!(overlaps[0].stale_reapable);
+    assert_eq!(overlaps[1].actor, deeper.holder);
+    assert!(!overlaps[1].stale_reapable);
+    assert_eq!(
+        overlaps[1].blocking_path.as_deref(),
+        Some("src/árbol/tests")
+    );
+
+    for (left, right, expected) in [
+        ("src", "src", true),
+        ("src", "src/árbol/tests", true),
+        ("src", "src2/mul.py", false),
+        ("pkg_%/dir", "pkg_xy/dir/one", false),
+        ("pkg_%/dir", "pkg_%/dir/one/two", true),
+        ("src", "Src/sub", false),
+    ] {
+        assert_eq!(anvil_store::claim_paths_overlap(left, right), expected);
+        assert_eq!(anvil_store::claim_paths_overlap(right, left), expected);
     }
 }
 

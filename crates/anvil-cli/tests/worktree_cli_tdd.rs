@@ -1,9 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! End-to-end TDD suite for `anvil-rs claim` Git worktree isolation (`--worktree`,
-//! `--shared-tree`, default `auto`), `.worktrees/` dirty-check tolerance,
-//! `linked_harness` reuse without nesting, fail-closed rollback, and persisted
-//! harness/session/worktree identity metadata (`v0.2-parity-hardening:T004`, `R005`).
+//! End-to-end Git claims, harness reuse, safe resume, rollback and persisted custody.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +16,17 @@ use serde_json::Value;
 
 const HARNESS_ENV_KEYS: &[&str] = &[
     "ANVIL_ROOT",
+    "ANVIL_RS_HOME",
+    "ANVIL_RS_MOUNTINFO_PATH",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_TEMPLATE_DIR",
     "ANVIL_RS_STATE_DIR",
     "ANVIL_STATE_LAYOUT",
     "ANVIL_PRD",
@@ -43,7 +51,11 @@ fn anvil_bin() -> &'static str {
 }
 
 fn git_cmd(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let mut command = Command::new("git");
+    for key in HARNESS_ENV_KEYS {
+        command.env_remove(key);
+    }
+    let out = command
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "Anvil Test")
         .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
@@ -131,32 +143,38 @@ fn bootstrap_ready_tasks(repo: &Path, home: &Path, tasks: &[(&str, &str, &str)])
     assert!(ok, "prd approve failed: {j} / {err}");
 
     for (tid, title, conflict_file) in tasks {
-        let (ok, j, _, err) = run_cli(
-            repo,
-            home,
-            &[],
-            &[
-                "--json",
-                "task",
-                "create",
-                "--id",
-                tid,
-                "--title",
-                title,
-                "--acceptance-criterion",
-                "Passes worktree verification",
-                "--verify-cmd",
-                "echo ok",
-                "--conflict-file",
-                conflict_file,
-            ],
-        );
+        let mut args = vec![
+            "--json",
+            "task",
+            "create",
+            "--id",
+            tid,
+            "--title",
+            title,
+            "--acceptance-criterion",
+            "Passes worktree verification",
+            "--verify-cmd",
+            "git diff --check",
+        ];
+        if !conflict_file.is_empty() {
+            args.extend(["--conflict-file", conflict_file]);
+        }
+        let (ok, j, _, err) = run_cli(repo, home, &[], &args);
         assert!(ok, "task create {tid} failed: {j} / {err}");
         let (ok, j, _, err) = run_cli(repo, home, &[], &["--json", "task", "review", "--id", tid]);
         assert!(ok, "task review {tid} failed: {j} / {err}");
         let (ok, j, _, err) = run_cli(repo, home, &[], &["--json", "task", "ready", "--id", tid]);
         assert!(ok, "task ready {tid} failed: {j} / {err}");
     }
+}
+
+fn managed_worktree(repo: &Path, name: &str) -> PathBuf {
+    let checkout = repo.canonicalize().unwrap();
+    let directory = format!(
+        "{}.anvil-rs-worktrees",
+        checkout.file_name().unwrap().to_str().unwrap()
+    );
+    checkout.with_file_name(directory).join(name)
 }
 
 #[test]
@@ -204,7 +222,7 @@ fn worktree_cli_tdd_explicit_worktree_creates_linked_worktree_branch_and_metadat
     assert_eq!(data["base_sha"], base_sha);
 
     let wt_path = PathBuf::from(data["worktree_path"].as_str().expect("worktree_path"));
-    let expected_wt = fs::canonicalize(&repo).unwrap().join(".worktrees/wt-t001");
+    let expected_wt = managed_worktree(&repo, "wt-t001");
     assert_eq!(wt_path, expected_wt);
     assert!(wt_path.is_dir(), "created worktree directory must exist");
     assert!(
@@ -266,7 +284,7 @@ fn worktree_cli_tdd_explicit_worktree_creates_linked_worktree_branch_and_metadat
 }
 
 #[test]
-fn worktree_cli_tdd_auto_mode_stays_shared_ignores_dot_worktrees_and_auto_isolates_second_claim() {
+fn worktree_cli_tdd_isolates_both_claims_and_rejects_shared_primary_checkout() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
@@ -276,13 +294,13 @@ fn worktree_cli_tdd_auto_mode_stays_shared_ignores_dot_worktrees_and_auto_isolat
         &repo,
         &home,
         &[
-            ("T001", "First Shared Task", "src/alpha.rs"),
+            ("T001", "First Isolated Task", "src/alpha.rs"),
             ("T002", "Second Concurrent Task", "src/beta.rs"),
             ("T003", "Third Explicit Shared Task", "src/gamma.rs"),
         ],
     );
 
-    // Populate untracked scratch files inside `.worktrees/` — MUST be ignored by shared-tree dirty checks!
+    // Preserve any older scratch directory inside the project.
     fs::create_dir_all(repo.join(".worktrees/wt-scratch")).unwrap();
     fs::write(
         repo.join(".worktrees/wt-scratch/notes.txt"),
@@ -290,7 +308,7 @@ fn worktree_cli_tdd_auto_mode_stays_shared_ignores_dot_worktrees_and_auto_isolat
     )
     .unwrap();
 
-    // 1. First claim in default `auto` mode stays in the primary shared tree.
+    // The first automatic claim gets a sibling worktree.
     let (ok1, c1, _, err1) = run_cli(
         &repo,
         &home,
@@ -313,18 +331,17 @@ fn worktree_cli_tdd_auto_mode_stays_shared_ignores_dot_worktrees_and_auto_isolat
         "first auto claim should ignore .worktrees/ and succeed: {c1} / {err1}"
     );
     assert_eq!(c1["data"]["isolation_mode"], "auto");
-    assert_eq!(c1["data"]["isolation_action"], "use_shared_tree");
-    assert_eq!(c1["data"]["worktree_created"], false);
-    assert_eq!(c1["data"]["auto_enabled_worktree"], false);
-    assert_eq!(c1["data"]["worktree_kind"], "primary");
-    assert_eq!(c1["data"]["claim"]["worktree_kind"], "primary");
-    assert_eq!(c1["data"]["branch"], "main");
+    assert_eq!(c1["data"]["isolation_action"], "create_anvil_worktree");
+    assert_eq!(c1["data"]["worktree_created"], true);
+    assert_eq!(c1["data"]["auto_enabled_worktree"], true);
+    assert_eq!(c1["data"]["worktree_kind"], "anvil_managed");
+    assert_eq!(c1["data"]["claim"]["worktree_kind"], "anvil_managed");
+    assert_eq!(c1["data"]["branch"], "agent/t001-first-isolated-task");
     assert_eq!(
         PathBuf::from(c1["data"]["worktree_path"].as_str().unwrap()),
-        fs::canonicalize(&repo).unwrap()
+        managed_worktree(&repo, "wt-t001")
     );
 
-    // 2. Second concurrent claim in default `auto` mode AUTO-ISOLATES into `.worktrees/wt-t002`!
     let (ok2, c2, _, err2) = run_cli(
         &repo,
         &home,
@@ -355,14 +372,10 @@ fn worktree_cli_tdd_auto_mode_stays_shared_ignores_dot_worktrees_and_auto_isolat
     assert_eq!(c2["data"]["branch"], "agent/t002-second-concurrent-task");
 
     let wt2_path = PathBuf::from(c2["data"]["worktree_path"].as_str().unwrap());
-    assert_eq!(
-        wt2_path,
-        fs::canonicalize(&repo).unwrap().join(".worktrees/wt-t002")
-    );
+    assert_eq!(wt2_path, managed_worktree(&repo, "wt-t002"));
     assert!(wt2_path.is_dir());
 
-    // 3. Explicit `--shared-tree` stays in shared tree even while other active claims exist
-    //    (still ignoring `.worktrees/` dirty files).
+    // A legacy flag must not bypass isolation.
     let (ok3, c3, _, err3) = run_cli(
         &repo,
         &home,
@@ -376,13 +389,16 @@ fn worktree_cli_tdd_auto_mode_stays_shared_ignores_dot_worktrees_and_auto_isolat
             "--shared-tree",
         ],
     );
-    assert!(ok3, "explicit --shared-tree claim failed: {c3} / {err3}");
-    assert_eq!(c3["data"]["isolation_mode"], "shared_tree");
-    assert_eq!(c3["data"]["isolation_action"], "use_shared_tree");
-    assert_eq!(c3["data"]["worktree_created"], false);
-    assert_eq!(c3["data"]["auto_enabled_worktree"], false);
-    assert_eq!(c3["data"]["worktree_kind"], "primary");
-    assert_eq!(c3["data"]["claim"]["worktree_kind"], "primary");
+    assert!(!ok3, "unexpected shared claim: {c3} / {err3}");
+    assert_eq!(c3["error"]["code"], "invalid_input");
+    assert_eq!(
+        claim_command(&repo, &home, &["show", "T003"])["status"],
+        "ready"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join(".worktrees/wt-scratch/notes.txt")).unwrap(),
+        "scratch content\n"
+    );
 }
 
 #[test]
@@ -402,7 +418,7 @@ fn worktree_cli_tdd_reuses_precreated_linked_harness_worktree_without_nesting() 
         ],
     );
 
-    // Claim T001 first so `active_claims_in_repo > 0`!
+    // Keep a simultaneous claim in a separate worktree.
     let (ok1, c1, _, err1) = run_cli(
         &repo,
         &home,
@@ -463,6 +479,33 @@ fn worktree_cli_tdd_reuses_precreated_linked_harness_worktree_without_nesting() 
         fs::canonicalize(&harness_wt).unwrap()
     );
 
+    assert_eq!(c2["data"]["claim"]["branch"], "harness/session-x");
+    let (ok, blocked, _, _) = run_cli(&harness_wt, &home, &[], &["--json", "claim", "T003"]);
+    assert!(!ok);
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("already in use by"),
+        "{blocked}"
+    );
+    let claim_id = c2["data"]["claim"]["claim_id"].as_str().unwrap();
+    let (released, result, _, _) = run_cli(
+        &harness_wt,
+        &home,
+        &[],
+        &[
+            "--json",
+            "--actor",
+            "claude-worker",
+            "release",
+            claim_id,
+            "--reason",
+            "next task",
+        ],
+    );
+    assert!(released, "{result}");
+
     // 2. Even with explicit `--worktree` inside `linked_harness`, reuses without nesting!
     let (ok3, c3, _, err3) = run_cli(
         &harness_wt,
@@ -519,17 +562,35 @@ fn worktree_cli_tdd_dirty_shared_tree_rejected_flag_conflict_and_dirty_isolated_
         "expected clap conflict message, got: {stderr_both}"
     );
 
-    // 2. Dirty file OUTSIDE `.worktrees/` causes shared-tree (`auto` first claim and `--shared-tree`)
-    //    to fail closed with `dirty_shared_tree` and leave T001 unclaimed!
-    fs::write(repo.join("src/uncommitted.rs"), "pub fn dirty() {}\n").unwrap();
+    // A dirty tool checkout refuses both implicit and explicit reuse.
+    let harness = tmp.path().join("tool");
+    git_cmd(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "tool/session",
+            harness.to_str().unwrap(),
+        ],
+    );
+    fs::write(harness.join("src/uncommitted.rs"), "pub fn dirty() {}\n").unwrap();
+    fs::write(harness.join("README.md"), "dirty edit").unwrap();
 
     for extra_args in [&[][..], &["--shared-tree"][..]] {
         let mut args = vec!["--json", "--actor", "dirty-tester", "claim", "T001"];
         args.extend_from_slice(extra_args);
-        let (ok, resp, _, _) = run_cli(&repo, &home, &[], &args);
+        let (ok, resp, _, _) = run_cli(&harness, &home, &[], &args);
         assert!(!ok, "dirty shared tree must fail closed: {resp}");
         assert_eq!(resp["ok"], false);
         assert_eq!(resp["error"]["code"], "dirty_shared_tree");
+        let message = resp["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("src/uncommitted.rs")
+                && message.contains("README.md")
+                && message.contains("stash"),
+            "{message}"
+        );
         let dirty_paths = resp["error"]["dirty_paths"]
             .as_array()
             .expect("dirty_paths array");
@@ -547,8 +608,8 @@ fn worktree_cli_tdd_dirty_shared_tree_rejected_flag_conflict_and_dirty_isolated_
     assert_eq!(show_j["data"]["status"], "ready");
     assert!(show_j["data"]["active_claim_id"].is_null());
 
-    // 3. Explicit `--worktree` on the same dirty primary checkout SUCCEEDS because
-    //    creating a linked worktree from HEAD never disturbs the dirty primary tree!
+    // The primary checkout is isolated even with local edits.
+    fs::write(repo.join("src/uncommitted.rs"), "primary edits").unwrap();
     let (ok_wt, wt_j, _, err_wt) = run_cli(
         &repo,
         &home,
@@ -640,7 +701,7 @@ fn worktree_cli_tdd_rollback_cleans_up_on_git_and_claim_failures_and_fails_close
     );
     assert!(!ok_bad_ref);
     assert_eq!(bad_ref_j["error"]["code"], "invalid_git_revision");
-    assert!(!repo.join(".worktrees/wt-t001").exists());
+    assert!(!managed_worktree(&repo, "wt-t001").exists());
 
     let (ok_trav, trav_j, _, _) = run_cli(
         &repo,
@@ -680,7 +741,7 @@ fn worktree_cli_tdd_rollback_cleans_up_on_git_and_claim_failures_and_fails_close
     );
     assert!(!ok_dup_br);
     assert_eq!(dup_br_j["error"]["code"], "branch_already_exists");
-    assert!(!repo.join(".worktrees/wt-t002").exists());
+    assert!(!managed_worktree(&repo, "wt-t002").exists());
 
     // Confirm T001 and T002 are still `ready` with zero active claims.
     for tid in ["T001", "T002"] {
@@ -699,7 +760,6 @@ fn worktree_cli_tdd_rollback_cleans_up_on_git_and_claim_failures_and_fails_close
             task_id: TaskId::new("T001").unwrap(),
             task_title: "Rollback Precheck".to_owned(),
             mode: ClaimIsolationMode::Worktree,
-            active_claims_in_repo: 0,
             custom_worktree_path: None,
         }),
     )
@@ -816,7 +876,7 @@ fn worktree_cli_tdd_store_rejection_rolls_back_worktree_and_branch() {
     assert_eq!(task["data"]["status"], "ready");
     assert!(task["data"]["active_claim_id"].is_null());
     assert!(
-        !repo.join(".worktrees/wt-t001").exists(),
+        !managed_worktree(&repo, "wt-t001").exists(),
         "rollback must remove worktree when store.claim_task fails"
     );
     let git_repo = GitRepo::discover(&repo).unwrap();
@@ -833,8 +893,7 @@ fn worktree_cli_tdd_custom_path_base_ref_sibling_from_anvil_wt_contradiction_and
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).unwrap();
 
-    // 1. Unborn HEAD repo (`git init` with zero commits): `--worktree` fails closed with
-    //    `unborn_head`, while default `auto` succeeds cleanly in shared mode!
+    // Unborn checkouts cannot supply an isolated base.
     let unborn_repo = tmp.path().join("unborn-repo");
     fs::create_dir_all(&unborn_repo).unwrap();
     git_cmd(&unborn_repo, &["init", "-b", "main"]);
@@ -866,12 +925,12 @@ fn worktree_cli_tdd_custom_path_base_ref_sibling_from_anvil_wt_contradiction_and
         &[],
         &["--json", "--actor", "ub-agent", "claim", "T001"],
     );
-    assert!(
-        ok_ub_auto,
-        "default auto claim on unborn HEAD should succeed cleanly: {ub_auto_j} / {err_ub_auto}"
+    assert!(!ok_ub_auto, "{ub_auto_j} / {err_ub_auto}");
+    assert_eq!(ub_auto_j["error"]["code"], "unborn_head");
+    assert_eq!(
+        claim_command(&unborn_repo, &home, &["show", "T001"])["status"],
+        "ready"
     );
-    assert_eq!(ub_auto_j["data"]["worktree_created"], false);
-    assert!(ub_auto_j["data"]["base_sha"].is_null());
 
     // 2. Normal Git repo with two commits (c1 -> c2): test `--base-ref`, `--worktree-path`,
     //    contradictory `--worktree-kind`, and sibling isolation from inside an Anvil worktree.
@@ -910,18 +969,16 @@ fn worktree_cli_tdd_custom_path_base_ref_sibling_from_anvil_wt_contradiction_and
     );
     assert!(!ok_contra, "contradictory --worktree-kind must fail closed");
     assert_eq!(contra_j["error"]["code"], "invalid_input");
-    assert!(!repo.join(".worktrees/wt-t001").exists());
+    assert!(!managed_worktree(&repo, "wt-t001").exists());
     assert!(git_cmd(&repo, &["branch", "--list", "agent/*"]).is_empty());
 
-    // Explicit `--worktree-path` + `--base-ref <c1>` branches from c1 (not HEAD c2)!
-    let (ok_c1, c1_j, _, err_c1) = run_cli(
+    // A stale base is rejected before creating an explicit worktree.
+    let (ok, stale, _, _) = run_cli(
         &repo,
         &home,
         &[],
         &[
             "--json",
-            "--actor",
-            "base-agent",
             "claim",
             "T001",
             "--worktree-path",
@@ -930,26 +987,34 @@ fn worktree_cli_tdd_custom_path_base_ref_sibling_from_anvil_wt_contradiction_and
             &c1,
         ],
     );
-    assert!(
-        ok_c1,
-        "claim with --worktree-path and --base-ref failed: {c1_j} / {err_c1}"
+    assert!(!ok);
+    assert_eq!(stale["error"]["code"], "invalid_input");
+    assert!(!repo.join(".worktrees/custom-t001").exists());
+    let created = claim_command(
+        &repo,
+        &home,
+        &[
+            "claim",
+            "T001",
+            "--worktree-path",
+            ".worktrees/custom-t001",
+            "--base-ref",
+            &c2,
+        ],
     );
-    let wt1 = PathBuf::from(c1_j["data"]["worktree_path"].as_str().unwrap());
+    let wt1 = PathBuf::from(created["worktree_path"].as_str().unwrap());
     assert_eq!(
         wt1,
-        fs::canonicalize(&repo)
-            .unwrap()
-            .join(".worktrees/custom-t001")
+        repo.canonicalize().unwrap().join(".worktrees/custom-t001")
     );
-    assert_eq!(c1_j["data"]["base_sha"], c1);
-    assert_eq!(c1_j["data"]["worktree_kind"], "anvil_managed");
+    assert_eq!(created["base_sha"], c2);
+    assert_eq!(created["worktree_kind"], "anvil_managed");
     assert_eq!(
         GitRepo::discover(&wt1).unwrap().rev_parse("HEAD").unwrap(),
-        c1
+        c2
     );
 
-    // Claiming T002 in `auto` mode from INSIDE `wt1` (while T001 is active) auto-creates
-    // a SIBLING worktree under `<canonical_repo_root>/.worktrees/wt-t002`, NEVER nested inside `wt1`!
+    // Calls from an Anvil checkout must create siblings for other tasks.
     let (ok_sib, sib_j, _, err_sib) = run_cli(
         &wt1,
         &home,
@@ -961,10 +1026,7 @@ fn worktree_cli_tdd_custom_path_base_ref_sibling_from_anvil_wt_contradiction_and
         "sibling auto-worktree claim from anvil worktree failed: {sib_j} / {err_sib}"
     );
     let wt2 = PathBuf::from(sib_j["data"]["worktree_path"].as_str().unwrap());
-    assert_eq!(
-        wt2,
-        fs::canonicalize(&repo).unwrap().join(".worktrees/wt-t002")
-    );
+    assert_eq!(wt2, managed_worktree(&repo, "wt-t002"));
     assert!(
         !wt2.starts_with(&wt1),
         "sibling worktree must not nest inside another linked worktree"
@@ -1049,8 +1111,8 @@ fn worktree_cli_tdd_invalid_identity_fails_before_git_mutation_without_leaking_w
         assert!(!ok, "invalid identity ({label}) must fail closed: {resp}");
         assert_eq!(resp["ok"], false, "expected ok=false for {label}: {resp}");
         assert!(
-            !repo.join(".worktrees/wt-t001").exists(),
-            "invalid identity ({label}) must NOT create or leak .worktrees/wt-t001"
+            !managed_worktree(&repo, "wt-t001").exists(),
+            "invalid identity ({label}) must not leak a worktree"
         );
         let git_repo = GitRepo::discover(&repo).unwrap();
         assert!(
@@ -1437,4 +1499,412 @@ fn worktree_cli_tdd_merge_check_fails_closed_on_unknown_task_bad_refs_non_git_an
     let (ok_ub, ub_j, _, _) = run_cli(&unborn, &home, &[], &["--json", "merge-check", "T001"]);
     assert!(!ok_ub, "unborn HEAD merge-check must fail closed: {ub_j}");
     assert_eq!(ub_j["error"]["code"], "unborn_head");
+}
+
+fn claim_fixture(root: &Path) -> (PathBuf, PathBuf) {
+    let home = root.join("home");
+    let repo = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    init_git_repo(&repo);
+    bootstrap_ready_tasks(
+        &repo,
+        &home,
+        &[
+            ("T001", "First task", "src/alpha.rs"),
+            ("T002", "Other task", "src/beta.rs"),
+        ],
+    );
+    (repo, home)
+}
+
+fn claim_command(repo: &Path, home: &Path, args: &[&str]) -> Value {
+    let mut command = vec!["--json", "--actor", "worker"];
+    command.extend_from_slice(args);
+    let (ok, response, stdout, err) = run_cli(repo, home, &[], &command);
+    assert!(ok, "{args:?} failed: {stdout} / {err}");
+    response["data"].clone()
+}
+
+fn release_task(repo: &Path, home: &Path, claim: &Value) {
+    let id = claim["claim"]["claim_id"].as_str().unwrap();
+    claim_command(repo, home, &["release", id, "--reason", "handoff"]);
+}
+
+#[test]
+fn gap_new_7_first_and_second_claim_leave_dirty_feature_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let base = git_cmd(&repo, &["rev-parse", "main"]);
+    git_cmd(&repo, &["switch", "-c", "unmerged"]);
+    git_cmd(&repo, &["commit", "--allow-empty", "-m", "private work"]);
+    let feature = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("README.md"), "unsaved work").unwrap();
+    fs::write(repo.join("untracked.txt"), "private file").unwrap();
+    let status = git_cmd(&repo, &["status", "--porcelain"]);
+    for id in ["T001", "T002"] {
+        let data = claim_command(&repo, &home, &["claim", id]);
+        assert_eq!(git_cmd(&repo, &["status", "--porcelain"]), status);
+        assert_eq!(data["worktree_created"], true);
+        assert_eq!(data["base_sha"], base);
+        assert_eq!(data["start_sha"], base);
+        assert!(data["fallback_reason"].is_string());
+        assert_eq!(data["claim"]["git_context"]["start_sha"], base);
+        assert_eq!(data["claim"]["branch"], data["branch"]);
+        let path = Path::new(data["worktree_path"].as_str().unwrap());
+        assert_eq!(git_cmd(path, &["rev-parse", "HEAD"]), base);
+        assert_eq!(git_cmd(&repo, &["branch", "--show-current"]), "unmerged");
+        assert_eq!(git_cmd(&repo, &["rev-parse", "HEAD"]), feature);
+        assert_eq!(
+            fs::read_to_string(repo.join("README.md")).unwrap(),
+            "unsaved work"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("untracked.txt")).unwrap(),
+            "private file"
+        );
+    }
+}
+
+#[test]
+fn gap_new_11_fetch_default_even_from_an_ahead_feature() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let remote = tmp.path().join("upstream");
+    git_cmd(tmp.path(), &["clone", "repo", "upstream"]);
+    git_cmd(
+        &repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git_cmd(
+        &remote,
+        &["commit", "--allow-empty", "-m", "upstream change"],
+    );
+    let tip = git_cmd(&remote, &["rev-parse", "main"]);
+    git_cmd(&repo, &["switch", "-c", "feature"]);
+    git_cmd(&repo, &["commit", "--allow-empty", "-m", "local change"]);
+    let data = claim_command(&repo, &home, &["claim", "T001"]);
+    assert_eq!(data["base_sha"], tip);
+    assert_eq!(data["claim"]["git_context"]["base_sha"], tip);
+    assert!(data["fallback_reason"].is_null());
+    let path = Path::new(data["worktree_path"].as_str().unwrap());
+    assert_eq!(git_cmd(path, &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn gap_new_1_resume_released_branch_during_another_claim() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let first = claim_command(&repo, &home, &["claim", "T001", "--worktree"]);
+    let path = Path::new(first["worktree_path"].as_str().unwrap());
+    git_cmd(path, &["commit", "--allow-empty", "-m", "first draft"]);
+    let draft = git_cmd(path, &["rev-parse", "HEAD"]);
+    fs::write(path.join("private.txt"), "in progress").unwrap();
+    release_task(&repo, &home, &first);
+    claim_command(&repo, &home, &["claim", "T002"]);
+    let resumed = claim_command(&repo, &home, &["claim", "T001"]);
+    assert_eq!(resumed["branch"], first["branch"]);
+    assert_eq!(resumed["worktree_path"], first["worktree_path"]);
+    assert_eq!(resumed["worktree_created"], false);
+    assert_eq!(resumed["commits_ahead"], 1);
+    assert_eq!(resumed["dirty_paths"], serde_json::json!(["private.txt"]));
+    assert_eq!(resumed["dirty_file_count"], 1);
+    assert_eq!(resumed["start_sha"], draft);
+    assert_eq!(git_cmd(path, &["rev-parse", "HEAD"]), draft);
+    assert_eq!(
+        fs::read_to_string(path.join("private.txt")).unwrap(),
+        "in progress"
+    );
+}
+
+#[test]
+fn claim_without_files_warns_in_json_and_human_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    init_git_repo(&repo);
+    bootstrap_ready_tasks(
+        &repo,
+        &home,
+        &[
+            ("T001", "Folder task", "src"),
+            ("T002", "Unlisted", ""),
+            ("T003", "Unlisted also", ""),
+        ],
+    );
+    let listed = claim_command(&repo, &home, &["claim", "T001"]);
+    assert!(listed["overlap_warning"].is_null());
+    let unlisted = claim_command(&repo, &home, &["claim", "T002"]);
+    let warning = unlisted["overlap_warning"].as_str().unwrap();
+    assert!(warning.contains("overlap cannot be checked"));
+    let (ok, _, text, err) = run_cli(&repo, &home, &[], &["claim", "T003"]);
+    assert!(ok && text.contains(warning), "{text} {err}");
+}
+
+#[test]
+fn resume_advances_clean_branch_and_preserves_dirty_zero_ahead_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let first = claim_command(&repo, &home, &["claim", "T001"]);
+    let path = Path::new(first["worktree_path"].as_str().unwrap());
+    release_task(&repo, &home, &first);
+    fs::write(repo.join("README.md"), "upstream change").unwrap();
+    git_cmd(&repo, &["commit", "-am", "first change"]);
+    let tip = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let refreshed = claim_command(&repo, &home, &["claim", "T001"]);
+    assert_eq!(refreshed["start_sha"], tip);
+    assert_eq!(refreshed["base_sha"], tip);
+    assert_eq!(refreshed["branch"], first["branch"]);
+    assert_eq!(refreshed["claim"]["generation"], 2);
+    assert_eq!(refreshed["commits_ahead"], 0);
+    assert_eq!(git_cmd(path, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(
+        fs::read_to_string(path.join("README.md")).unwrap(),
+        "upstream change"
+    );
+
+    release_task(&repo, &home, &refreshed);
+    fs::write(repo.join("README.md"), "second upstream change").unwrap();
+    git_cmd(&repo, &["commit", "-am", "second change"]);
+    fs::write(path.join("README.md"), "unfinished").unwrap();
+    let (ok, _, text, err) = run_cli(path, &home, &[], &["claim", "T001"]);
+    assert!(ok, "{text} {err}");
+    assert!(
+        text.contains("0 commits and 1 uncommitted file.")
+            && text.contains("README.md")
+            && text.contains(&tip)
+            && text.contains("local"),
+        "{text}"
+    );
+    assert_eq!(git_cmd(path, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(
+        fs::read_to_string(path.join("README.md")).unwrap(),
+        "unfinished"
+    );
+}
+
+#[test]
+fn resume_refuses_a_missing_checkout_and_preserves_branch_tip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let first = claim_command(&repo, &home, &["claim", "T001"]);
+    let path = Path::new(first["worktree_path"].as_str().unwrap());
+    let branch = first["branch"].as_str().unwrap();
+    git_cmd(path, &["commit", "--allow-empty", "-m", "private change"]);
+    let tip = git_cmd(path, &["rev-parse", "HEAD"]);
+    release_task(&repo, &home, &first);
+    fs::rename(path, tmp.path().join("saved")).unwrap();
+    let (ok, error, _, _) = run_cli(&repo, &home, &[], &["--json", "claim", "T001"]);
+    assert!(!ok, "{error}");
+    let diagnostic = error["error"]["message"].as_str().unwrap().to_lowercase();
+    assert!(
+        diagnostic.contains("worktree")
+            && (diagnostic.contains("missing") || diagnostic.contains("unsafe")),
+        "{error}"
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", branch]), tip);
+    assert!(!path.exists());
+    assert_eq!(
+        claim_command(&repo, &home, &["show", "T001"])["status"],
+        "ready"
+    );
+}
+
+#[test]
+fn resume_rejects_a_second_claimant_without_repairing_their_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let first = claim_command(&repo, &home, &["claim", "T001"]);
+    let path = Path::new(first["worktree_path"].as_str().unwrap());
+    release_task(&repo, &home, &first);
+    git_cmd(&repo, &["commit", "--allow-empty", "-m", "new default"]);
+    let attempts: Vec<_> = (0..4)
+        .map(|id| {
+            let repo = repo.clone();
+            let home = home.clone();
+            thread::spawn(move || {
+                run_cli(
+                    &repo,
+                    &home,
+                    &[],
+                    &[
+                        "--json",
+                        "--actor",
+                        &format!("worker-{id}"),
+                        "claim",
+                        "T001",
+                    ],
+                )
+            })
+        })
+        .collect();
+    let outcomes: Vec<_> = attempts
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    let winners: Vec<_> = outcomes.iter().filter(|outcome| outcome.0).collect();
+    assert_eq!(winners.len(), 1, "{outcomes:?}");
+    assert_eq!(winners[0].1["data"]["claim"]["generation"], 2);
+    assert_eq!(
+        git_cmd(path, &["rev-parse", "HEAD"]),
+        git_cmd(&repo, &["rev-parse", "HEAD"])
+    );
+    git_cmd(&repo, &["commit", "--allow-empty", "-m", "another commit"]);
+    let (ok, _, _, _) = run_cli(&repo, &home, &[], &["--json", "claim", "T001"]);
+    assert!(!ok);
+    assert_eq!(
+        git_cmd(path, &["rev-parse", "HEAD"]),
+        git_cmd(&repo, &["rev-parse", "HEAD~"])
+    );
+}
+
+#[test]
+fn expired_claim_resumes_its_managed_checkout_after_reaping() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let first = claim_command(&repo, &home, &["claim", "T001"]);
+    let status = claim_command(&repo, &home, &["status"]);
+    let store = anvil_store::Store::open(status["state_dir"].as_str().unwrap()).unwrap();
+    let expiry = anvil_core::Timestamp::parse_rfc3339_z(
+        first["claim"]["lease_expires_at"].as_str().unwrap(),
+    )
+    .unwrap();
+    let reaped = store
+        .reap_stale_claims(anvil_core::ActorId::new("reaper").unwrap(), expiry)
+        .unwrap();
+    assert_eq!(reaped.len(), 1);
+    let resumed = claim_command(&repo, &home, &["claim", "T001"]);
+    assert_eq!(resumed["claim"]["generation"], 2);
+    assert_eq!(resumed["worktree_path"], first["worktree_path"]);
+    assert_eq!(resumed["isolation_action"], "reuse_anvil_worktree");
+}
+
+#[test]
+fn broken_worktree_metadata_cannot_downgrade_to_a_state_only_claim() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let first = claim_command(&repo, &home, &["claim", "T001"]);
+    let path = Path::new(first["worktree_path"].as_str().unwrap());
+    release_task(&repo, &home, &first);
+    let status = claim_command(&repo, &home, &["status"]);
+    let state = status["state_dir"].as_str().unwrap();
+    fs::rename(path.join(".git"), path.join("saved-pointer")).unwrap();
+    for id in ["T001", "T002"] {
+        // T001 must never lose its recorded custody even if .git is gone.
+        // T002 has no claim history and must refuse a malformed Git pointer.
+        if id == "T002" {
+            fs::write(path.join(".git"), "gitdir: does-not-exist\n").unwrap();
+        }
+        let (ok, error, _, _) = run_cli(
+            path,
+            &home,
+            &[],
+            &["--json", "--state-dir", state, "claim", id],
+        );
+        assert!(!ok, "unexpected lease {error}");
+        if id == "T001" {
+            assert_eq!(error["error"]["code"], "not_a_git_repository", "{error}");
+        } else {
+            assert_eq!(error["error"]["code"], "git_error", "{error}");
+        }
+        assert_eq!(
+            claim_command(&repo, &home, &["show", id])["status"],
+            "ready"
+        );
+    }
+}
+
+#[test]
+fn resume_rejected_task_requires_explicit_review_and_ready() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let first = claim_command(&repo, &home, &["claim", "T001"]);
+    let path = Path::new(first["worktree_path"].as_str().unwrap());
+    fs::write(path.join("src/alpha.rs"), "// draft\n").unwrap();
+    git_cmd(path, &["commit", "-am", "draft"]);
+    let draft = git_cmd(path, &["rev-parse", "HEAD"]);
+    claim_command(
+        path,
+        &home,
+        &[
+            "progress",
+            "T001",
+            "--phase",
+            "implementation",
+            "--summary",
+            "First draft",
+            "--file",
+            "src/alpha.rs",
+        ],
+    );
+    claim_command(
+        path,
+        &home,
+        &["submit", "T001", "--cmd", "git diff --check"],
+    );
+
+    let keys = tmp.path().join("reviewer");
+    let trust = tmp.path().join("reviewers.txt");
+    let reviewer = claim_command(
+        &repo,
+        &home,
+        &["keygen", "--keys-dir", keys.to_str().unwrap()],
+    );
+    fs::write(
+        &trust,
+        format!("{}\n", reviewer["public_key"].as_str().unwrap()),
+    )
+    .unwrap();
+    let (ok, response, _, err) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &[
+            "--json",
+            "--actor",
+            "human:lead",
+            "apply",
+            "T001",
+            "--decision",
+            "rejected",
+            "--rationale",
+            "Needs another test",
+            "--keys-dir",
+            keys.to_str().unwrap(),
+            "--trust-list",
+            trust.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "{response} {err}");
+    assert_eq!(
+        claim_command(&repo, &home, &["show", "T001"])["status"],
+        "rejected"
+    );
+    assert!(!run_cli(&repo, &home, &[], &["--json", "claim", "T001"]).0);
+    assert!(!run_cli(&repo, &home, &[], &["--json", "task", "ready", "T001"]).0);
+
+    let (ok, reviewed, _, _) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &["--json", "--actor", "human:lead", "task", "review", "T001"],
+    );
+    assert!(ok, "{reviewed}");
+    assert_eq!(
+        claim_command(&repo, &home, &["show", "T001"])["status"],
+        "reviewed"
+    );
+    assert!(!run_cli(&repo, &home, &[], &["--json", "claim", "T001"]).0);
+    let (ok, ready, _, _) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &["--json", "--actor", "human:lead", "task", "ready", "T001"],
+    );
+    assert!(ok, "{ready}");
+    let resumed = claim_command(&repo, &home, &["claim", "T001"]);
+    assert_eq!(resumed["start_sha"], draft);
+    assert_eq!(resumed["branch"], first["branch"]);
+    assert_eq!(resumed["worktree_path"], first["worktree_path"]);
+    assert_eq!(resumed["commits_ahead"], 1);
 }

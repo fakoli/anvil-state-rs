@@ -39,8 +39,8 @@ pub use worktree::{
     ClaimWorktreeRequest, DEFAULT_GIT_TIMEOUT_SECS, GitCommandConfig, GitMountDiagnostic,
     GitMountDiagnosticKind, IsolationAction, MAX_GIT_OUTPUT_BYTES, MAX_GIT_TIMEOUT_SECS,
     MAX_SLUG_BYTES, MergeCheckReport, MergeCheckStatus, OperatorForceConfirmation,
-    OrphanReconciliationReport, OrphanWorktreeStatus, PreparedClaimWorktree, RemovalBlockReason,
-    RemovedWorktree, WORKTREE_BRANCH_PREFIX, check_shared_tree_clean,
+    OrphanReconciliationReport, OrphanWorktreeStatus, PreparedClaimWorktree, PriorClaimWorktree,
+    RemovalBlockReason, RemovedWorktree, WORKTREE_BRANCH_PREFIX, check_shared_tree_clean,
     classify_git_stderr_diagnostic, diagnose_git_mount, format_agent_branch_name,
     format_worktree_dir_name, inspect_git_mount_health, inspect_orphan_worktrees, merge_check,
     plan_claim_isolation, prepare_claim_worktree, reconcile_orphan_worktrees,
@@ -123,12 +123,14 @@ pub enum GitError {
         reason: String,
     },
 
-    /// Shared working tree has uncommitted changes outside `.worktrees/`.
-    #[error("dirty_shared_tree at {repo_root}: {} dirty path(s)", dirty_paths.len())]
+    /// The tool worktree chosen for a claim is dirty.
+    #[error(
+        "dirty_shared_tree at {repo_root}: {dirty_paths:?}. Commit or stash your changes and retry the claim."
+    )]
     DirtySharedTree {
         /// Canonical working-tree root path.
         repo_root: PathBuf,
-        /// Sorted repo-relative dirty paths (excluding `.worktrees/`).
+        /// Sorted repo-relative dirty paths.
         dirty_paths: Vec<String>,
         /// True when status output hit the entry cap.
         truncated: bool,
@@ -142,7 +144,9 @@ pub enum GitError {
     },
 
     /// Target `agent/<task>-<slug>` branch already exists.
-    #[error("branch already exists: {branch}")]
+    #[error(
+        "branch already exists: {branch}. Check git worktree list and verify the earlier claim before retrying."
+    )]
     BranchAlreadyExists {
         /// Existing local branch name.
         branch: String,
@@ -450,9 +454,15 @@ impl GitRepo {
                 if let Some(diag) = inspect_git_mount_health(&search_start) {
                     return Err(GitError::MountDiagnostic(Box::new(diag)));
                 }
+                let reason = redact_git_diagnostic_text(&err.to_string(), &[raw, &search_start]);
+                // A state-only claim is valid outside Git. Corrupt or unreadable checkout
+                // metadata must not turn a failed worktree check into a state-only claim.
+                if has_checkout_metadata(search_start.ancestors())? {
+                    return Err(GitError::Gix(reason));
+                }
                 return Err(GitError::NotARepository {
                     path: raw.to_path_buf(),
-                    reason: redact_git_diagnostic_text(&err.to_string(), &[raw, &search_start]),
+                    reason,
                 });
             }
         };
@@ -465,6 +475,15 @@ impl GitRepo {
             })?;
 
         let worktree_root = fs::canonicalize(raw_workdir)?;
+        // Discovery may skip a corrupt inner checkout and select its parent.
+        // Never create a claim in that unrelated parent repository.
+        if has_checkout_metadata(
+            search_start
+                .ancestors()
+                .take_while(|path| *path != worktree_root),
+        )? {
+            return Err(GitError::Gix("unreadable nested Git checkout".to_owned()));
+        }
         let git_dir = fs::canonicalize(repo.git_dir())?;
         let git_common_dir = fs::canonicalize(repo.common_dir())?;
 
@@ -558,7 +577,12 @@ impl GitRepo {
         let is_unborn = head.is_unborn();
         let full_ref = head
             .referent_name()
-            .map(|name| String::from_utf8_lossy(name.as_bstr().as_bytes()).into_owned());
+            .map(|name| {
+                std::str::from_utf8(name.as_bstr().as_bytes())
+                    .map(str::to_owned)
+                    .map_err(|_| GitError::InvalidInput("non-UTF-8 Git branch name".to_owned()))
+            })
+            .transpose()?;
         let branch = full_ref
             .as_deref()
             .and_then(|r| r.strip_prefix("refs/heads/"))
@@ -811,6 +835,17 @@ pub fn inspect_repository(path: impl AsRef<Path>) -> Result<RepositoryIdentity, 
 /// Detect [`WorktreeKind`] (`primary | linked_harness | anvil_managed`) for `path` via `gix`.
 pub fn detect_worktree_kind(path: impl AsRef<Path>) -> Result<WorktreeKind, GitError> {
     Ok(GitRepo::discover(path)?.worktree_kind())
+}
+
+fn has_checkout_metadata<'a>(parents: impl Iterator<Item = &'a Path>) -> Result<bool, GitError> {
+    for parent in parents {
+        match fs::symlink_metadata(parent.join(".git")) {
+            Ok(_) => return Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(false)
 }
 
 fn validate_path_input(path: &Path) -> Result<(), GitError> {

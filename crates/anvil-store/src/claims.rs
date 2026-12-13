@@ -2,7 +2,7 @@
 //! rich structured conflict diagnostics, generation/session fail-fast discrimination,
 //! and progress-gated lease renewal contracts (`R010`, `OQ001`, `T007`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
 
 use anvil_core::{
@@ -102,6 +102,9 @@ pub struct ConflictHolderDiagnostics {
     pub conflict_kind: ConflictKind,
     /// Conflicting resource identifier (file path, conflict-group ID, or task ID).
     pub resource: String,
+    /// Normalized path held by the blocking claim when it differs from the requested path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_path: Option<String>,
     /// Active blocking claim identifier.
     pub claim_id: ClaimId,
     /// Monotonic generation number of the blocking claim.
@@ -391,11 +394,12 @@ pub(crate) fn verify_claim_discriminator(
 }
 
 /// Construct rich structured conflict holder diagnostics from an active blocking claim.
-pub(crate) fn build_holder_diagnostics(
+fn build_holder_diagnostics(
     conn: &Connection,
     claim: &ClaimView,
     conflict_kind: ConflictKind,
     resource: String,
+    blocking_path: Option<String>,
     now: Timestamp,
 ) -> Result<ConflictHolderDiagnostics, StoreError> {
     let blocking_task = projection::load_task(conn, &claim.task_id)?;
@@ -413,6 +417,7 @@ pub(crate) fn build_holder_diagnostics(
     Ok(ConflictHolderDiagnostics {
         conflict_kind,
         resource,
+        blocking_path,
         claim_id: claim.claim_id.clone(),
         generation: claim.generation,
         actor: claim.holder.clone(),
@@ -431,8 +436,87 @@ pub(crate) fn build_holder_diagnostics(
     })
 }
 
-/// Enforce same-task, normalized file-overlap, and cross-PRD conflict-group contention,
-/// returning rich structured holder metadata on the first blocking conflict.
+/// Visit conflicts in priority order. Inspection gathers every holder, while a claim
+/// stops at the first refusal inside its write transaction.
+fn visit_claim_conflicts(
+    conn: &Connection,
+    task: &TaskView,
+    normalized_files: &[String],
+    normalized_groups: &[String],
+    now: Timestamp,
+    mut visit: impl FnMut(ConflictHolderDiagnostics) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let mut claims = BTreeMap::new();
+    let mut report = |raw_id: String, kind, resource: &str, blocking_path| {
+        let claim = match claims.entry(raw_id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let claim_id = ClaimId::new(entry.key().clone())?;
+                entry.insert(projection::load_claim(conn, &claim_id)?)
+            }
+        };
+        visit(build_holder_diagnostics(
+            conn,
+            claim,
+            kind,
+            resource.to_owned(),
+            blocking_path,
+            now,
+        )?)
+    };
+
+    if let Some(id) = conn
+        .query_row(
+            "SELECT claim_id FROM claims WHERE task_id = ?1 AND status = 'active'",
+            params![task.task_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?
+    {
+        report(id, ConflictKind::SameTask, task.task_id.as_str(), None)?;
+    }
+
+    let mut exact = conn.prepare("SELECT claim_id FROM conflict_locks WHERE file_path = ?1")?;
+    // With SQLite's binary order, '/' is immediately before '0'. This interval
+    // therefore finds only descendants using the file_path index, even for literal
+    // '%', '_' and other characters that would be wildcards in a LIKE query.
+    let mut descendants = conn.prepare(
+        "SELECT claim_id, file_path FROM conflict_locks
+         WHERE file_path >= ?1 AND file_path < ?2 ORDER BY file_path",
+    )?;
+    for requested in normalized_files {
+        let mut candidate = requested.as_str();
+        loop {
+            if let Some(id) = exact.query_row([candidate], |row| row.get(0)).optional()? {
+                let ancestor = (candidate != requested).then(|| candidate.to_owned());
+                report(id, ConflictKind::FileOverlap, requested, ancestor)?;
+            }
+            let Some((parent, _)) = candidate.rsplit_once('/') else {
+                break;
+            };
+            candidate = parent;
+        }
+        let mut rows = descendants.query([format!("{requested}/"), format!("{requested}0")])?;
+        while let Some(row) = rows.next()? {
+            report(
+                row.get(0)?,
+                ConflictKind::FileOverlap,
+                requested,
+                Some(row.get(1)?),
+            )?;
+        }
+    }
+
+    for group in normalized_groups {
+        let lock_key = encode_conflict_group_lock(group);
+        if let Some(id) = exact.query_row([lock_key], |row| row.get(0)).optional()? {
+            report(id, ConflictKind::ConflictGroup, group, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// Enforce same-task, normalized file-overlap, and cross-PRD conflict-group contention.
 pub(crate) fn check_claim_contention(
     conn: &Connection,
     task: &TaskView,
@@ -440,83 +524,30 @@ pub(crate) fn check_claim_contention(
     normalized_groups: &[String],
     now: Timestamp,
 ) -> Result<(), StoreError> {
-    // 1. Same-task active claim check (surfaces full holder metadata instead of generic status error).
-    let active_task_claim: Option<String> = conn
-        .query_row(
-            "SELECT claim_id FROM claims WHERE task_id = ?1 AND status = 'active'",
-            params![task.task_id.as_str()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(blocking_id_raw) = active_task_claim {
-        let blocking_claim_id = ClaimId::new(blocking_id_raw)?;
-        let blocking_claim = projection::load_claim(conn, &blocking_claim_id)?;
-        let holder = build_holder_diagnostics(
-            conn,
-            &blocking_claim,
-            ConflictKind::SameTask,
-            task.task_id.to_string(),
-            now,
-        )?;
-        return Err(StoreError::ClaimConflict {
-            holder: Box::new(holder),
-        });
-    }
-
-    let mut lock_stmt = conn.prepare("SELECT claim_id FROM conflict_locks WHERE file_path = ?1")?;
-
-    // 2. Normalized expected_files / conflict_files overlap check (same-PRD and cross-PRD).
-    for file_path in normalized_files {
-        let blocking_id_raw: Option<String> = lock_stmt
-            .query_row(params![file_path], |r| r.get(0))
-            .optional()?;
-        if let Some(raw_id) = blocking_id_raw {
-            let blocking_claim_id = ClaimId::new(raw_id)?;
-            let blocking_claim = projection::load_claim(conn, &blocking_claim_id)?;
-            let holder = build_holder_diagnostics(
-                conn,
-                &blocking_claim,
-                ConflictKind::FileOverlap,
-                file_path.clone(),
-                now,
-            )?;
-            return Err(StoreError::FileConflict {
-                file_path: file_path.clone(),
-                blocking_claim_id: holder.claim_id.to_string(),
-                blocking_task_id: holder.task_id.to_string(),
-                blocking_prd_id: holder.prd_id.to_string(),
+    visit_claim_conflicts(
+        conn,
+        task,
+        normalized_files,
+        normalized_groups,
+        now,
+        |holder| {
+            if holder.conflict_kind == ConflictKind::FileOverlap {
+                return Err(StoreError::FileConflict {
+                    file_path: holder.resource.clone(),
+                    blocking_claim_id: holder.claim_id.to_string(),
+                    blocking_task_id: holder.task_id.to_string(),
+                    blocking_prd_id: holder.prd_id.to_string(),
+                    holder: Box::new(holder),
+                });
+            }
+            Err(StoreError::ClaimConflict {
                 holder: Box::new(holder),
-            });
-        }
-    }
-
-    // 3. Cross-PRD conflict-group reservation overlap check.
-    for group in normalized_groups {
-        let lock_key = encode_conflict_group_lock(group);
-        let blocking_id_raw: Option<String> = lock_stmt
-            .query_row(params![&lock_key], |r| r.get(0))
-            .optional()?;
-        if let Some(raw_id) = blocking_id_raw {
-            let blocking_claim_id = ClaimId::new(raw_id)?;
-            let blocking_claim = projection::load_claim(conn, &blocking_claim_id)?;
-            let holder = build_holder_diagnostics(
-                conn,
-                &blocking_claim,
-                ConflictKind::ConflictGroup,
-                group.clone(),
-                now,
-            )?;
-            return Err(StoreError::ClaimConflict {
-                holder: Box::new(holder),
-            });
-        }
-    }
-
-    Ok(())
+            })
+        },
+    )
 }
 
-/// Read-only inspection returning all active conflicts currently blocking `task_id` at `now`,
-/// including accurate `heartbeat_age_secs` and `stale_reapable` flags.
+/// Inspect all active conflicts, including stale leases eligible for reaping.
 pub(crate) fn inspect_task_conflicts(
     conn: &Connection,
     task_id: &TaskId,
@@ -524,73 +555,17 @@ pub(crate) fn inspect_task_conflicts(
 ) -> Result<Vec<ConflictHolderDiagnostics>, StoreError> {
     let task = projection::load_task(conn, task_id)?;
     let mut conflicts = Vec::new();
-    let mut claim_cache: BTreeMap<String, ClaimView> = BTreeMap::new();
-
-    let mut load_cached = |raw_id: &str| -> Result<ClaimView, StoreError> {
-        if let Some(existing) = claim_cache.get(raw_id) {
-            return Ok(existing.clone());
-        }
-        let cid = ClaimId::new(raw_id.to_owned())?;
-        let view = projection::load_claim(conn, &cid)?;
-        claim_cache.insert(raw_id.to_owned(), view.clone());
-        Ok(view)
-    };
-
-    if let Some(raw_id) = conn
-        .query_row(
-            "SELECT claim_id FROM claims WHERE task_id = ?1 AND status = 'active'",
-            params![task.task_id.as_str()],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-    {
-        let claim = load_cached(&raw_id)?;
-        conflicts.push(build_holder_diagnostics(
-            conn,
-            &claim,
-            ConflictKind::SameTask,
-            task.task_id.to_string(),
-            now,
-        )?);
-    }
-
-    let mut lock_stmt = conn.prepare("SELECT claim_id FROM conflict_locks WHERE file_path = ?1")?;
-
-    let normalized_files = projection::normalize_unique_paths(&task.conflict_files)?;
-    for file_path in &normalized_files {
-        if let Some(raw_id) = lock_stmt
-            .query_row(params![file_path], |r| r.get::<_, String>(0))
-            .optional()?
-        {
-            let claim = load_cached(&raw_id)?;
-            conflicts.push(build_holder_diagnostics(
-                conn,
-                &claim,
-                ConflictKind::FileOverlap,
-                file_path.clone(),
-                now,
-            )?);
-        }
-    }
-
-    let normalized_groups = normalize_unique_conflict_groups(&task.conflict_groups)?;
-    for group in &normalized_groups {
-        let lock_key = encode_conflict_group_lock(group);
-        if let Some(raw_id) = lock_stmt
-            .query_row(params![&lock_key], |r| r.get::<_, String>(0))
-            .optional()?
-        {
-            let claim = load_cached(&raw_id)?;
-            conflicts.push(build_holder_diagnostics(
-                conn,
-                &claim,
-                ConflictKind::ConflictGroup,
-                group.clone(),
-                now,
-            )?);
-        }
-    }
-
+    visit_claim_conflicts(
+        conn,
+        &task,
+        &projection::normalize_unique_paths(&task.conflict_files)?,
+        &normalize_unique_conflict_groups(&task.conflict_groups)?,
+        now,
+        |holder| {
+            conflicts.push(holder);
+            Ok(())
+        },
+    )?;
     Ok(conflicts)
 }
 

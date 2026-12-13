@@ -13,6 +13,7 @@ pub mod schema;
 pub mod snapshot;
 pub mod store;
 
+pub use anvil_core::claim_paths_overlap;
 pub use backup::{
     BackupReport, RestoreReport, SNAPSHOT_DB_FILENAME, SNAPSHOT_EVENTS_FILENAME,
     SNAPSHOT_MANIFEST_FILENAME, SNAPSHOT_MANIFEST_SCHEMA_VERSION, SnapshotBackupManifest,
@@ -44,11 +45,11 @@ pub use snapshot::{
     CanonicalStateDocument, CanonicalStateSnapshot, ClaimView, ConflictLockView, EventIndexView,
     EvidenceAttemptView, EvidenceRecordView, PrdRequirementStatus, PrdRequirementView,
     PrdRevisionView, PrdView, ProgressView, ProjectStatus, ReplayReport, SNAPSHOT_COVERED_TABLES,
-    TaskView,
+    TaskView, UNCHECKED_OVERLAP_WARNING,
 };
 pub use store::{
-    AUDIT_LOG_FILENAME, AuditKind, AuditRecord, BatchMutation, ClaimTaskInput, CreateTaskInput,
-    EVENTS_LOG_FILENAME, MAX_TASK_ACCEPTANCE_CRITERIA, MAX_TASK_CONFLICT_FILES,
+    AUDIT_LOG_FILENAME, AuditKind, AuditRecord, BatchMutation, ClaimPreparation, ClaimTaskInput,
+    CreateTaskInput, EVENTS_LOG_FILENAME, MAX_TASK_ACCEPTANCE_CRITERIA, MAX_TASK_CONFLICT_FILES,
     MAX_TASK_CRITERION_BYTES, MAX_TASK_DESCRIPTION_BYTES, MAX_TASK_REVISION_NOTE_BYTES,
     ReadOnlyStore, RecordProgressInput, RenewClaimInput, ReplayEquivalenceReport, ReviseTaskInput,
     STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, TransitionTaskInput,

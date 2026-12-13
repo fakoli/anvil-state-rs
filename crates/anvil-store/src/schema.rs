@@ -41,8 +41,13 @@ const TASKS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
     ),
 ];
 
-const CLAIMS_ADDITIVE_COLUMNS: &[(&str, &str)] =
-    &[("branch", "ALTER TABLE claims ADD COLUMN branch TEXT;")];
+const CLAIMS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
+    ("branch", "ALTER TABLE claims ADD COLUMN branch TEXT;"),
+    (
+        "git_context_json",
+        "ALTER TABLE claims ADD COLUMN git_context_json TEXT;",
+    ),
+];
 
 /// Authoritative sorted list of all tables required in a valid v2 projection database.
 pub const REQUIRED_TABLES: &[&str] = &[
@@ -194,6 +199,7 @@ CREATE TABLE IF NOT EXISTS claims (
                                   'primary', 'linked_harness', 'anvil_managed'
                               )),
     branch                    TEXT,
+    git_context_json          TEXT,
     claimed_at                TEXT NOT NULL,
     lease_expires_at          TEXT NOT NULL,
     max_expires_at            TEXT NOT NULL,

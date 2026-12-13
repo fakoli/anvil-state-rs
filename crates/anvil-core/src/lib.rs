@@ -72,18 +72,19 @@ pub use governor::{
     derive_task_rejection_provenance, diagnose_local_drift, diagnose_next_offer,
 };
 pub use ids::{
-    ActorId, ClaimId, EventId, PrdId, ProjectId, ProofId, TaskId, normalize_conflict_path,
+    ActorId, ClaimId, EventId, PrdId, ProjectId, ProofId, TaskId, claim_paths_overlap,
+    normalize_conflict_path, overlapping_path_owners,
 };
 pub use models::{
-    AcceptanceDecision, AcceptanceProof, AssertionProof, ClaimProgressRecordedData,
-    ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus, CommandProof,
-    DelegatedApprovalPolicy, DiffProof, Event, EventPayload, EvidenceAttemptRecordedData,
-    EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, MIN_DELEGATED_REVIEW_RECEIPTS,
-    PrdCreatedData, PrdParsedData, PrdRequirementRecord, PrdRevisedData, PrdStatus,
-    PrdStatusChangedData, ProgressAttestedData, ProjectInitializedData, ProofKind, TaskClaimedData,
-    TaskCompletedData, TaskCreatedData, TaskReviewedData, TaskRevisedData, TaskStatus,
-    TaskStatusChangedData, VerificationContract, VerificationRecordedData, VerifiedCommandResult,
-    VerifiedProof, WorktreeKind,
+    AcceptanceDecision, AcceptanceProof, AssertionProof, ClaimGitContext,
+    ClaimProgressRecordedData, ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus,
+    CommandProof, DelegatedApprovalPolicy, DiffProof, Event, EventPayload,
+    EvidenceAttemptRecordedData, EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData,
+    MIN_DELEGATED_REVIEW_RECEIPTS, PrdCreatedData, PrdParsedData, PrdRequirementRecord,
+    PrdRevisedData, PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectInitializedData,
+    ProofKind, TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskReviewedData,
+    TaskRevisedData, TaskStatus, TaskStatusChangedData, VerificationContract,
+    VerificationRecordedData, VerifiedCommandResult, VerifiedProof, WorktreeKind,
 };
 pub use packets::{
     ATTEMPT_VIEW_SCHEMA_ID, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptView,

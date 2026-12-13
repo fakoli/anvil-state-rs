@@ -226,6 +226,9 @@ pub struct ClaimView {
     /// Optional Git branch name captured at claim time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Repository and commit identities captured before the lease was granted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_context: Option<anvil_core::ClaimGitContext>,
     /// Acquisition timestamp.
     pub claimed_at: Timestamp,
     /// Current lease expiration timestamp.
@@ -245,6 +248,19 @@ pub struct ClaimView {
     pub conflict_groups: Vec<String>,
     /// Last update timestamp.
     pub updated_at: Timestamp,
+}
+
+/// Shown to operators when a claim has no file reservations.
+pub const UNCHECKED_OVERLAP_WARNING: &str = "No files listed. File overlap cannot be checked.";
+
+impl ClaimView {
+    /// Warn when the claim cannot reserve any file paths.
+    #[must_use]
+    pub fn overlap_warning(&self) -> Option<&'static str> {
+        self.conflict_files
+            .is_empty()
+            .then_some(UNCHECKED_OVERLAP_WARNING)
+    }
 }
 
 /// Active cross-PRD conflict-group file lock entry covering every column of `conflict_locks`.

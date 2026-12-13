@@ -4783,6 +4783,7 @@ pub async fn build_conflicts(
 
         // Aggregate declared conflict groups and shared conflict files across tasks.
         let mut group_tasks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut file_tasks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         {
             let mut stmt = conn
                 .prepare_cached(
@@ -4816,18 +4817,18 @@ pub async fn build_conflicts(
                 }
                 if let Ok(files) = serde_json::from_str::<Vec<String>>(&files_json) {
                     for f in files {
-                        group_tasks
-                            .entry(format!("file:{f}"))
-                            .or_default()
-                            .insert(tid.clone());
+                        file_tasks.entry(f).or_default().insert(tid.clone());
                     }
                 }
             }
         }
 
+        for (path, owners) in anvil_core::overlapping_path_owners(&file_tasks) {
+            group_tasks.insert(format!("file:{path}"), owners);
+        }
+
         let conflict_groups: Vec<ConflictGroupItemV2> = group_tasks
             .into_iter()
-            .filter(|(name, tids)| !name.starts_with("file:") || tids.len() > 1)
             .map(|(name, tids)| {
                 let active: Vec<String> = tids
                     .iter()

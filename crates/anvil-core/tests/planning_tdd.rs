@@ -467,6 +467,28 @@ fn planning_governor_and_risk_ceiling_gate_pull_offers_with_explicit_withhold_re
     assert_eq!(diag.withheld_reason, None);
     assert!(canonical_json_bytes(&diag).is_ok());
 
+    for (reserved, candidate, expected) in [
+        ("file:src", "file:src/lib.rs", None),
+        ("file:src/lib.rs", "file:src", None),
+        ("file:src", "file:src2/lib.rs", Some(tid("T003"))),
+        ("file:src/lib.rs", "file:src/main.rs", Some(tid("T003"))),
+        ("build", "build-assets", Some(tid("T003"))),
+    ] {
+        let mut active = t_shared_active.clone();
+        active.conflict_groups = vec![reserved.to_owned()];
+        let mut ready = t_conflict_blocked.clone();
+        ready.conflict_groups = vec![candidate.to_owned()];
+        let result = diagnose_next_offer(
+            &req_ceiling,
+            &[t_done.clone(), active, ready],
+            &active_claims,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.task_id, expected, "{reserved} vs {candidate}");
+    }
+
     // 2. If only unconfirmed T004 is structurally eligible under risk ceiling -> WithholdReason::RiskCeiling
     let only_unconfirmed = vec![t_done.clone(), t_unconfirmed.clone()];
     let diag_risk = diagnose_next_offer(&req_ceiling, &only_unconfirmed, &[], &[], &[]).unwrap();

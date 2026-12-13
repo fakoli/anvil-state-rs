@@ -1986,6 +1986,7 @@ fn concurrency_replay_rejects_smuggled_conflict_group_path_and_zero_generation()
                     session_tag: None,
                     worktree_kind: None,
                     branch: None,
+                    git_context: None,
                     lease_expires_at: t0.checked_add_secs(100).unwrap(),
                     max_expires_at: t0.checked_add_secs(200).unwrap(),
                     conflict_files: Vec::new(),
@@ -2027,6 +2028,7 @@ fn concurrency_replay_rejects_smuggled_conflict_group_path_and_zero_generation()
                     session_tag: None,
                     worktree_kind: None,
                     branch: None,
+                    git_context: None,
                     lease_expires_at: t0.checked_add_secs(100).unwrap(),
                     max_expires_at: t0.checked_add_secs(200).unwrap(),
                     conflict_files: vec!["/conflict-group/CG-FORGED".to_owned()],
@@ -2067,6 +2069,7 @@ fn concurrency_replay_rejects_smuggled_conflict_group_path_and_zero_generation()
                 session_tag: None,
                 worktree_kind: None,
                 branch: None,
+                git_context: None,
                 lease_expires_at: t0.checked_add_secs(100).unwrap(),
                 max_expires_at: t0.checked_add_secs(200).unwrap(),
                 conflict_files: Vec::new(),
@@ -2102,6 +2105,7 @@ fn concurrency_replay_rejects_smuggled_conflict_group_path_and_zero_generation()
                 session_tag: None,
                 worktree_kind: None,
                 branch: None,
+                git_context: None,
                 lease_expires_at: t0.checked_add_secs(150).unwrap(),
                 max_expires_at: t0.checked_add_secs(300).unwrap(),
                 conflict_files: Vec::new(),
@@ -2120,4 +2124,123 @@ fn concurrency_replay_rejects_smuggled_conflict_group_path_and_zero_generation()
             })
         ));
     }
+}
+
+#[test]
+fn claim_preparation_preserves_custody_and_coordinates_across_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = ts("2026-12-08T10:00:00Z");
+    let store = init_store_with_approved_prds(dir.path(), "git-claims", &["PRD-1"], start);
+    let at = |seconds| start.checked_add_secs(seconds).unwrap();
+    let first = create_ready_task(&store, "T001", "PRD-1", vec![], vec![], at(4));
+    let second = create_ready_task(&store, "T002", "PRD-1", vec![], vec![], at(5));
+    let input = |task: &TaskId, id: &str, seconds| ClaimTaskInput {
+        task_id: task.clone(),
+        claim_id: ClaimId::new(id).unwrap(),
+        holder: actor("agent:worker"),
+        identity: ClaimIdentity {
+            worktree_kind: Some(WorktreeKind::AnvilManaged),
+            ..Default::default()
+        },
+        lease_ttl_secs: 300,
+        max_claim_age_secs: 1200,
+        now: at(seconds),
+    };
+    let branch = Some("agent/t001-first".to_owned());
+    let coordinates = anvil_core::ClaimGitContext {
+        repository_id: "c".repeat(64),
+        worktree_root: dir.path().join("checkout").display().to_string(),
+        start_sha: "a".repeat(40),
+        base_sha: "b".repeat(40),
+    };
+    let preparation = store.lock_claim_preparation(&first).unwrap();
+    assert!(store.latest_claim_for_task(&first).unwrap().is_none());
+    let other = store.lock_claim_preparation(&second).unwrap();
+    // A cleared contention check cannot bypass preparation or accidentally grant a lease.
+    let first_input = input(&first, "CLM-1", 7);
+    assert!(
+        store
+            .reject_unprepared_claim(first_input.clone(), &preparation)
+            .is_err()
+    );
+    assert!(
+        store
+            .claim_prepared_task(
+                first_input.clone(),
+                branch.clone(),
+                Some(coordinates.clone()),
+                1,
+                &other
+            )
+            .is_err()
+    );
+    assert!(store.latest_claim_for_task(&first).unwrap().is_none());
+    store
+        .claim_prepared_task(
+            first_input.clone(),
+            branch.clone(),
+            Some(coordinates.clone()),
+            1,
+            &preparation,
+        )
+        .unwrap();
+    drop(preparation);
+    let claim = store.latest_claim_for_task(&first).unwrap().unwrap();
+    assert_eq!(claim.git_context.as_ref(), Some(&coordinates));
+    assert!(claim.overlap_warning().is_some());
+    for (other_branch, root) in [
+        (
+            Some("agent/t002-second".to_owned()),
+            coordinates.worktree_root.clone(),
+        ),
+        (
+            branch.clone(),
+            dir.path().join("other").display().to_string(),
+        ),
+    ] {
+        let mut different = coordinates.clone();
+        different.worktree_root = root;
+        let result = store.claim_prepared_task(
+            input(&second, "CLM-2", 8),
+            other_branch,
+            Some(different),
+            1,
+            &other,
+        );
+        assert!(
+            matches!(result,Err(StoreError::InvalidLease(reason)) if reason.contains("already in use by") && reason.contains("T001"))
+        );
+    }
+    assert!(store.latest_claim_for_task(&second).unwrap().is_none());
+    store
+        .release_claim(&first_input.claim_id, "pause", first_input.holder, at(9))
+        .unwrap();
+    let prepared = store.lock_claim_preparation(&first).unwrap();
+    let latest = store.latest_claim_for_task(&first).unwrap().unwrap();
+    assert_eq!(latest.status, ClaimStatus::Released);
+    assert_eq!(latest.git_context.as_ref(), Some(&coordinates));
+    let resume = input(&first, "CLM-3", 10);
+    assert!(matches!(
+        store.claim_prepared_task(
+            resume.clone(),
+            branch.clone(),
+            Some(coordinates.clone()),
+            1,
+            &prepared
+        ),
+        Err(StoreError::ClaimGenerationMismatch { .. })
+    ));
+    store
+        .claim_prepared_task(resume, branch, Some(coordinates.clone()), 2, &prepared)
+        .unwrap();
+    drop(prepared);
+    let current = store.latest_claim_for_task(&first).unwrap().unwrap();
+    assert_eq!(current.generation, 2);
+    assert_eq!(current.git_context, Some(coordinates));
+    let (snapshot, _) =
+        Store::replay_into_fresh_db(store.events_log_path(), dir.path().join("replay.db")).unwrap();
+    assert_eq!(
+        snapshot.canonical_json,
+        store.canonical_snapshot().unwrap().canonical_json
+    );
 }

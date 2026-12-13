@@ -1,6 +1,7 @@
 //! Zero-cost validated domain identifiers and safe conflict-path normalization.
 
 use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -374,4 +375,36 @@ pub fn normalize_conflict_path(raw: &str) -> Result<String, CoreError> {
     }
 
     Ok(segments.join("/"))
+}
+
+/// Whether two normalized repository paths are identical or one contains the other.
+/// Match whole components, so `src` covers `src/lib.rs` but never `src2/lib.rs`.
+#[must_use]
+pub fn claim_paths_overlap(left: &str, right: &str) -> bool {
+    let (shorter, longer) = if left.len() <= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    longer
+        .strip_prefix(shorter)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+}
+
+/// Group direct reservations with their enclosing folders, excluding unrelated
+/// siblings. Keys are normalized repository paths, values are task identifiers.
+pub fn overlapping_path_owners<Id: Clone + Ord>(
+    reservations: &BTreeMap<String, BTreeSet<Id>>,
+) -> impl Iterator<Item = (&str, BTreeSet<Id>)> {
+    reservations.iter().filter_map(|(file, direct)| {
+        let mut owners = direct.clone();
+        let mut ancestor = file.as_str();
+        while let Some((parent, _)) = ancestor.rsplit_once('/') {
+            if let Some(tasks) = reservations.get(parent) {
+                owners.extend(tasks.iter().cloned());
+            }
+            ancestor = parent;
+        }
+        (owners.len() > 1).then_some((file.as_str(), owners))
+    })
 }
