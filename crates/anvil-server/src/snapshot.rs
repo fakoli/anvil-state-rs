@@ -5505,16 +5505,19 @@ impl FrontierRevision {
             && self.events == last.revision.events
         {
             let old = last.revision;
+            let same_commit = commit
+                .zip(last.wal_commit.as_ref())
+                .map(|(current, prior)| current.same_commit(prior));
             let checkpoint = old.wal.is_some()
                 && (self.wal == old.wal || self.wal.is_none())
                 && self
                     .db
                     .zip(old.db)
                     .is_some_and(|(db, prior)| db.0 == prior.0)
-                && commit
-                    .zip(last.wal_commit.as_ref())
-                    .is_some_and(|(current, prior)| current.same_commit(prior));
-            if self == old || checkpoint {
+                && same_commit == Some(true);
+            // RESTART can overwrite the same WAL frames within one
+            // filesystem timestamp tick. Prefer the validated commit count.
+            if (self == old && same_commit != Some(false)) || checkpoint {
                 return last.state.state_revision_tag.clone();
             }
         }
@@ -5537,6 +5540,9 @@ impl FrontierRevision {
                 }
             }
         }
+        if let Some(commit) = commit {
+            hasher.update(commit.change.to_be_bytes());
+        }
         let hex_digest = hex::encode(hasher.finalize());
         Some(hex_digest.chars().take(16).collect())
     }
@@ -5548,11 +5554,15 @@ impl FrontierRevision {
 // format, a torn update or a replaced file must never hide a real change.
 #[derive(Debug, Clone)]
 struct WalCommit {
+    #[cfg(unix)]
     index: Arc<std::fs::File>,
+    #[cfg(not(unix))]
+    created: std::time::SystemTime,
     change: u32,
 }
 
 impl WalCommit {
+    #[cfg(unix)]
     fn observe(
         state_dir: &Path,
         revision: FrontierRevision,
@@ -5560,37 +5570,72 @@ impl WalCommit {
     ) -> Option<Self> {
         ensure_no_symlink_under(state_dir, Path::new("state.db-shm")).ok()?;
         let path = state_dir.join("state.db-shm");
-        let index = match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() => wal_index_file(&path, &meta, previous)?,
-            // SQLite's last writer unlinks the index after checkpointing.
-            // Its still-open descriptor retains the final transaction count.
-            Err(e) if e.kind() == ErrorKind::NotFound && revision.wal.is_none() => {
-                let old = &previous?.index;
-                #[cfg(unix)]
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let index = wal_index_file(&path, &meta, previous)?;
+                let (change, frames) = Self::read_header(&index)?;
+                // A Workbench read can recreate an empty index between
+                // last-writer close and this poll. It has no commits of its
+                // own, so validate the previous generation below.
+                if revision.wal.is_some()
+                    || (change, frames) != (0, 0)
+                    || previous.is_none_or(|old| Arc::ptr_eq(&index, &old.index))
                 {
-                    let meta = old.metadata().ok()?;
-                    let (_, _, secs, nanos) = revision.db?;
-                    // If another database write followed the unlink, this
-                    // descriptor no longer witnesses the current generation.
-                    if meta.nlink() != 0
-                        || (meta.ctime(), meta.ctime_nsec())
-                            < (i64::try_from(secs).ok()?, i64::from(nanos))
-                    {
-                        return None;
-                    }
+                    return Some(Self { index, change });
                 }
-                Arc::clone(old)
             }
+            Err(e) if e.kind() == ErrorKind::NotFound && revision.wal.is_none() => {}
             _ => return None,
-        };
+        }
+
+        // SQLite unlinks the index after the last checkpoint. Its open
+        // descriptor retains the final counter, including commits between
+        // polls. A later database write invalidates that witness.
+        let old = &previous?.index;
+        let meta = old.metadata().ok()?;
+        let (_, _, secs, nanos) = revision.db?;
+        if meta.nlink() != 0
+            || (meta.ctime(), meta.ctime_nsec()) < (i64::try_from(secs).ok()?, i64::from(nanos))
+        {
+            return None;
+        }
+        let (change, _) = Self::read_header(old)?;
+        Some(Self {
+            index: Arc::clone(old),
+            change,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn observe(
+        state_dir: &Path,
+        _revision: FrontierRevision,
+        _previous: Option<&Self>,
+    ) -> Option<Self> {
+        // Do not hold a Windows handle across scans. A pending deletion can
+        // otherwise prevent the next writer from opening a fresh index.
+        ensure_no_symlink_under(state_dir, Path::new("state.db-shm")).ok()?;
+        let path = state_dir.join("state.db-shm");
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let index = std::fs::File::open(path).ok()?;
+        let created = index.metadata().ok()?.created().ok()?;
+        if created != meta.created().ok()? {
+            return None;
+        }
+        let (change, _) = Self::read_header(&index)?;
+        Some(Self { created, change })
+    }
+
+    fn read_header(index: &std::fs::File) -> Option<(u32, u32)> {
         let mut bytes = [0u8; 96];
         #[cfg(unix)]
-        std::os::unix::fs::FileExt::read_exact_at(&*index, &mut bytes, 0).ok()?;
+        std::os::unix::fs::FileExt::read_exact_at(index, &mut bytes, 0).ok()?;
         #[cfg(not(unix))]
         {
-            use std::io::Seek;
-            let mut reader = &*index;
-            reader.rewind().ok()?;
+            let mut reader = index;
             reader.read_exact(&mut bytes).ok()?;
         }
         let (header, duplicate) = bytes.split_at(48);
@@ -5613,14 +5658,15 @@ impl WalCommit {
         if (a, b) != (word(40), word(44)) {
             return None;
         }
-        Some(Self {
-            index,
-            change: word(8),
-        })
+        Some((word(8), word(16)))
     }
 
     fn same_commit(&self, old: &Self) -> bool {
-        Arc::ptr_eq(&self.index, &old.index) && self.change == old.change
+        #[cfg(unix)]
+        let same_index = Arc::ptr_eq(&self.index, &old.index);
+        #[cfg(not(unix))]
+        let same_index = self.created == old.created;
+        same_index && self.change == old.change
     }
 }
 
@@ -5670,20 +5716,6 @@ fn wal_index_file(
     same(&file).then_some(file)
 }
 
-#[cfg(not(unix))]
-fn wal_index_file(
-    path: &Path,
-    meta: &std::fs::Metadata,
-    previous: Option<&WalCommit>,
-) -> Option<Arc<std::fs::File>> {
-    if let Some(old) = previous
-        && old.index.metadata().ok()?.created().ok()? == meta.created().ok()?
-    {
-        return Some(Arc::clone(&old.index));
-    }
-    Some(Arc::new(std::fs::File::open(path).ok()?))
-}
-
 /// A writer syncs the log before committing SQLite. Bracket the bounded hash
 /// with two *nonblocking* sidecar probes. A writer active at either end defers
 /// this sample; one that finished in between changes the revision. Never hold
@@ -5698,7 +5730,11 @@ fn committed_revision(state_dir: &Path) -> std::io::Result<FrontierRevision> {
         return Err(std::io::Error::other("invalid sidecar"));
     }
     lock.try_lock_shared()?;
-    Ok(FrontierRevision::read(state_dir))
+    let revision = FrontierRevision::read(state_dir);
+    // A concurrent fork can keep the open file description alive until
+    // exec. Release the lock here even if the descriptor outlives this call.
+    lock.unlock()?;
+    Ok(revision)
 }
 
 pub(crate) fn scan_single_repo_frontier(
@@ -6660,6 +6696,77 @@ mod frontier_tests {
     }
 
     #[test]
+    fn read_after_last_writer_close_does_not_repeat_a_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        File::create(dir.join(STATE_LOCK_FILENAME))?;
+        fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+        let path = dir.join(STATE_DB_FILENAME);
+        let writer = anvil_store::open_connection(&path, true)?;
+        writer.execute_batch(
+            "CREATE TABLE demo(value TEXT);
+             INSERT INTO demo VALUES('alpha');
+             PRAGMA wal_checkpoint(TRUNCATE)",
+        )?;
+        let baseline = scan_single_repo_frontier("db", dir, None).ok_or("initial")?;
+        writer.execute_batch("UPDATE demo SET value='bravo'")?;
+        let first = scan_single_repo_frontier("db", dir, Some(&baseline)).ok_or("first")?;
+        assert_ne!(first.state, baseline.state);
+        drop(writer);
+        assert!(!dir.join("state.db-shm").exists());
+        let reader = anvil_store::open_readonly_connection(&path)?;
+        let value: String = reader.query_row("SELECT value FROM demo", [], |row| row.get(0))?;
+        assert_eq!(value, "bravo");
+        assert_eq!(dir.join("state.db-wal").metadata()?.len(), 0);
+        assert!(dir.join("state.db-shm").is_file());
+        let after = scan_single_repo_frontier("db", dir, Some(&first)).ok_or("checkpoint")?;
+        #[cfg(unix)]
+        assert_eq!(after.state, first.state);
+        // Without the unlinked index we cannot rule out a later writer's
+        // complete lifetime. Invalidate once, then deduplicate normally.
+        #[cfg(not(unix))]
+        assert_ne!(after.state, first.state);
+        let stable = scan_single_repo_frontier("db", dir, Some(&after)).ok_or("stable")?;
+        assert_eq!(stable.state, after.state);
+        let writer = anvil_store::open_connection(&path, false)?;
+        writer.execute_batch("UPDATE demo SET value='gamma'; PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let next = scan_single_repo_frontier("db", dir, Some(&first)).ok_or("next")?;
+        assert_ne!(next.state, first.state);
+        Ok(())
+    }
+
+    #[test]
+    fn same_size_wal_restart_with_matching_stamps_still_reports_a_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        File::create(dir.join(STATE_LOCK_FILENAME))?;
+        fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+        let writer = anvil_store::open_connection(&dir.join(STATE_DB_FILENAME), true)?;
+        writer.execute_batch(
+            "CREATE TABLE demo(value TEXT);
+             INSERT INTO demo VALUES('alpha');
+             PRAGMA wal_checkpoint(TRUNCATE);
+             UPDATE demo SET value='bravo';
+             PRAGMA wal_checkpoint(RESTART)",
+        )?;
+        let wal = OpenOptions::new()
+            .write(true)
+            .open(dir.join("state.db-wal"))?;
+        let modified = wal.metadata()?.modified()?;
+        let first = scan_single_repo_frontier("db", dir, None).ok_or("first")?;
+        writer.execute_batch("UPDATE demo SET value='gamma'")?;
+        wal.set_modified(modified)?;
+        let next = scan_single_repo_frontier("db", dir, Some(&first)).ok_or("next")?;
+        assert_eq!(first.revision, next.revision);
+        assert_ne!(first.state, next.state);
+        let stable = scan_single_repo_frontier("db", dir, Some(&next)).ok_or("stable")?;
+        assert_eq!(next.state, stable.state);
+        Ok(())
+    }
+
+    #[test]
     fn last_writer_close_does_not_recreate_sqlite_sidecars()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
@@ -6676,21 +6783,21 @@ mod frontier_tests {
             assert!(!dir.join(name).exists());
         }
         let after = scan_single_repo_frontier("db", &dir, Some(&before)).ok_or("no sample")?;
+        #[cfg(unix)]
         assert_eq!(after.state, before.state);
+        #[cfg(not(unix))]
+        assert_ne!(after.state, before.state);
         for name in ["state.db-wal", "state.db-shm"] {
             assert!(!dir.join(name).exists());
         }
-        #[cfg(unix)]
-        {
-            // Reuse the pre-close baseline. Another complete writer lifetime
-            // between polls must not be hidden by the first unlinked descriptor.
-            let another = Connection::open(dir.join(STATE_DB_FILENAME))?;
-            another.execute_batch("INSERT INTO demo VALUES(42)")?;
-            drop(another);
-            let changed =
-                scan_single_repo_frontier("db", &dir, Some(&before)).ok_or("missing new write")?;
-            assert_ne!(before.state, changed.state);
-        }
+        // Reuse the pre-close baseline. Another complete writer lifetime
+        // between polls must not be hidden by the first unlinked descriptor.
+        let another = Connection::open(dir.join(STATE_DB_FILENAME))?;
+        another.execute_batch("INSERT INTO demo VALUES(42)")?;
+        drop(another);
+        let changed =
+            scan_single_repo_frontier("db", &dir, Some(&before)).ok_or("missing new write")?;
+        assert_ne!(before.state, changed.state);
         Ok(())
     }
 
