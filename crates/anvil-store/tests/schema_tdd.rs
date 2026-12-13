@@ -897,3 +897,39 @@ fn schema_refuses_retired_execution_history_without_mutating_it() {
         assert_eq!(retained, "BCLM-001");
     }
 }
+
+#[test]
+fn schema_rejects_retired_indexed_events_even_when_the_tail_is_ordinary() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let conn = open_connection(&path, true).unwrap();
+    seed_full_graph(&conn);
+    conn.execute(
+        "UPDATE events_index SET action = 'bundle_created' WHERE seq = 2",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO events_index (seq, event_id, parent_id, timestamp, actor, action, payload_json)
+         VALUES (3, 'E-0000000000000003', 'E-0000000000000002', '2026-12-08T10:02:00Z', 'human:lead', 'prd_created', '{}')",
+        [],
+    )
+    .unwrap();
+    let tail: String = conn
+        .query_row(
+            "SELECT action FROM events_index ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!tail.starts_with("bundle_"));
+    drop(conn);
+    for result in [
+        anvil_store::open_readonly_connection(&path),
+        open_connection(&path, false),
+    ] {
+        assert!(
+            matches!(result, Err(StoreError::InvalidSchema(reason)) if reason.contains("retired execution groups"))
+        );
+    }
+}

@@ -3162,7 +3162,8 @@ fn gap_trust_9_execution_bundle_review_surface_is_retired() {
             );
             continue;
         }
-        let text = fs::read_to_string(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
         // Only the database-open guard should know the retired layout.
         if path != root.join("crates/anvil-store/src/schema.rs") {
             for marker in [

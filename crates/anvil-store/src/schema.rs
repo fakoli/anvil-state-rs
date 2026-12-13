@@ -297,6 +297,8 @@ CREATE TABLE IF NOT EXISTS events_index (
     payload_json TEXT NOT NULL,
     CHECK ((seq = 1 AND parent_id IS NULL) OR (seq > 1 AND parent_id IS NOT NULL))
 );
+
+CREATE INDEX IF NOT EXISTS idx_events_action ON events_index(action);
 "#;
 
 /// Open and validate a clean v2 SQLite WAL projection connection.
@@ -612,7 +614,7 @@ fn ensure_empty_user_schema(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn verify_required_tables(conn: &Connection) -> Result<(), StoreError> {
+pub(crate) fn verify_required_tables(conn: &Connection) -> Result<(), StoreError> {
     let mut stmt = conn.prepare(
         "SELECT name FROM sqlite_master
          WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -641,6 +643,15 @@ fn verify_required_tables(conn: &Connection) -> Result<(), StoreError> {
             "this v2 database contains retired execution groups. Preserve it and use a compatible version to access that history".to_owned(),
         )
     };
+    // The tail can be ordinary even when an earlier event is unsupported.
+    // An indexed prefix lookup avoids walking the full history on each open.
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events_index WHERE action GLOB 'bundle_*')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(retired_history());
+    }
     for table in [
         "bundles",
         "bundle_claims",

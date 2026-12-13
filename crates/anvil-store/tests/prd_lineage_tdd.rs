@@ -1846,7 +1846,33 @@ mod backup {
         .unwrap();
         assert!(verify_snapshot_backup(&tampered_manifest_dir).is_err());
 
-        // 7. Symlinked backup directory fails closed on Unix
+        // 7. Retired rows must not vanish from the verified snapshot even when
+        // the file checksum matches and the ordinary projection is unchanged.
+        let retired_dir = dir.path().join("backup-retired-lease");
+        copy_backup_dir(&backup_dir, &retired_dir);
+        let db = retired_dir.join(SNAPSHOT_DB_FILENAME);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE bundle_claims (id TEXT PRIMARY KEY);
+                 INSERT INTO bundle_claims VALUES ('BCLM-001');",
+            )
+            .unwrap();
+        let mut modified = report.manifest.clone();
+        modified.db_sha256 = sha256_hex(&fs::read(db).unwrap());
+        fs::write(
+            retired_dir.join(SNAPSHOT_MANIFEST_FILENAME),
+            serde_json::to_vec(&modified).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_snapshot_backup(&retired_dir),
+            Err(StoreError::InvalidSchema(reason)) if reason.contains("retired execution groups")
+        ));
+        assert!(restore_from_snapshot_backup(&retired_dir, &clean_target).is_err());
+        assert!(!clean_target.join("state.db").exists());
+
+        // 8. Symlinked backup directory fails closed on Unix
         #[cfg(unix)]
         {
             let sym_backup = dir.path().join("symlink-backup");

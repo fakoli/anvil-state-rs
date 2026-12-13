@@ -244,6 +244,15 @@ pub enum StoreError {
         reason: String,
     },
 
+    /// The log uses an earlier native format that this reader cannot replay.
+    #[error(
+        "unsupported legacy execution group event at line {line}. Preserve this log and use the original reader"
+    )]
+    UnsupportedExecutionHistory {
+        /// One-based line number, or zero for a tail read.
+        line: usize,
+    },
+
     /// Event log failed sequence, parent hash-chain, EventId, genesis, or projection verification.
     #[error("corrupt event log ({kind}) at line {line}: {reason}")]
     CorruptEventLog {

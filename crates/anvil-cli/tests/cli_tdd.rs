@@ -3178,9 +3178,9 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
     );
     assert_eq!(&manifest["state_sha256"], lean_digest);
 
-    // Compare like formats. Only the four empty execution tables disappeared
-    // from this checkpoint. Preserve the old digest for old-reader restore.
-    let mut expected = checkpoint_state["document"].clone();
+    // Only four empty execution tables disappeared from this checkpoint.
+    // Verify the original digest on restore, and the new one on replay.
+    let mut expected_document = checkpoint_state["document"].clone();
     if pinned_reader.is_some() {
         for table in [
             "bundles",
@@ -3189,16 +3189,22 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
             "bundle_review_verdicts",
         ] {
             assert_eq!(
-                expected.as_object_mut().unwrap().remove(table),
+                expected_document.as_object_mut().unwrap().remove(table),
                 Some(serde_json::json!([]))
             );
         }
+        let (ok, _, out, err) = invoke(current, &state, &["snapshot", "verify", backup_path]);
+        assert!(
+            !ok && format!("{out}{err}").contains("original reader"),
+            "{out} / {err}"
+        );
+        let current_state = run(&state, &["--full", "snapshot", "state"]);
+        assert_eq!(current_state["document"], expected_document);
     }
-    let current_state = run(&state, &["--full", "snapshot", "state"]);
-    assert_eq!(current_state["document"], expected);
     let current_digest =
-        anvil_core::domain_separated_sha256(anvil_core::DOMAIN_STATE_SNAPSHOT, &expected).unwrap();
-    assert_eq!(current_state["state_sha256"], current_digest);
+        anvil_core::domain_separated_sha256(anvil_core::DOMAIN_STATE_SNAPSHOT, &expected_document)
+            .unwrap();
+    assert_eq!(digest(&state), current_digest);
     assert_eq!(run(&state, &["replay"])["state_sha256"], current_digest);
     assert_eq!(events(&state), lean_events);
     let original = run(&state, &["prd", "show"]);

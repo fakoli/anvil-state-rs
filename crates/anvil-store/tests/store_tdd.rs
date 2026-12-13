@@ -1790,6 +1790,23 @@ fn replay_rejects_sequence_gaps_hash_chain_tamper_genesis_and_projection_errors(
         ));
     }
 
+    // An earlier execution event requires its original reader. Neither a
+    // normal event with an unknown field nor malformed JSON is exempted.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = serde_json::to_value(prd_ev(2, Some(init_ev.id.clone()), "PRD-2")).unwrap();
+        old["payload"] = serde_json::json!({"action":"bundle_created", "data":{}});
+        let path = dir.path().join(EVENTS_LOG_FILENAME);
+        let bytes = format!("{}\n{old}\n", serde_json::to_string(&init_ev).unwrap());
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::UnsupportedExecutionHistory { line: 2 })
+        ));
+        assert_eq!(fs::read_to_string(path).unwrap(), bytes);
+        assert!(!dir.path().join(STATE_DB_FILENAME).exists());
+    }
+
     // 8. Unterminated final line -> UnterminatedLine
     {
         let dir = tempfile::tempdir().unwrap();

@@ -2767,15 +2767,33 @@ fn verify_db_and_log_head(
     }
 }
 
+/// Decode a bounded log line strictly. Only inspect the discriminant on
+/// failure, so older histories get a recovery diagnostic without migrating
+/// or silently dropping an event.
+pub(crate) fn parse_event_line(line: &str, line_number: usize) -> Result<Event, StoreError> {
+    serde_json::from_str(line).map_err(|error| {
+        if error.is_data()
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
+            && value
+                .pointer("/payload/action")
+                .and_then(|action| action.as_str())
+                .is_some_and(|name| name.starts_with("bundle_"))
+        {
+            return StoreError::UnsupportedExecutionHistory { line: line_number };
+        }
+        StoreError::CorruptEventLog {
+            line: line_number,
+            kind: EventLogCorruptionKind::MalformedJson,
+            reason: format!("invalid event JSON: {error}"),
+        }
+    })
+}
+
 fn read_verified_log_tail(events_path: &Path) -> Result<Option<(u64, EventId)>, StoreError> {
     let Some(line) = read_last_event_line(events_path)? else {
         return Ok(None);
     };
-    let tail: Event = serde_json::from_str(&line).map_err(|e| StoreError::CorruptEventLog {
-        line: 0,
-        kind: EventLogCorruptionKind::MalformedJson,
-        reason: format!("corrupt tail event in events.jsonl: {e}"),
-    })?;
+    let tail = parse_event_line(&line, 0)?;
     if tail.seq == 0 {
         return Err(StoreError::CorruptEventLog {
             line: 0,
@@ -2989,12 +3007,7 @@ pub(crate) fn read_and_verify_event_log(
         if line.trim().is_empty() {
             continue;
         }
-        let event: Event =
-            serde_json::from_str(&line).map_err(|e| StoreError::CorruptEventLog {
-                line: line_no,
-                kind: EventLogCorruptionKind::MalformedJson,
-                reason: format!("invalid event JSON: {e}"),
-            })?;
+        let event = parse_event_line(&line, line_no)?;
 
         if event.seq != expected_seq {
             return Err(StoreError::CorruptEventLog {
