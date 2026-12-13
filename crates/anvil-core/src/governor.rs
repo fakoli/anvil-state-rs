@@ -62,7 +62,7 @@ pub enum RejectionCategory {
     Quality,
     /// Evidence gate was demonstrably incomplete with zero quality findings; excluded from accept rate.
     EvidenceResubmission,
-    /// Verified non-quality process interruption (stale/force-released claim or pending bundle review); excluded.
+    /// Verified stale or force-released claim, excluded from the accept rate.
     Process,
 }
 
@@ -80,8 +80,6 @@ pub enum RejectionReasonCode {
     ClaimStale,
     /// Reviewer asserts claim was force-released (verified against persisted claim status).
     ClaimForceReleased,
-    /// Reviewer asserts bundle member review is still pending.
-    BundleReviewRequired,
 }
 
 /// Typed quality finding dimensions for rejected attempts.
@@ -114,8 +112,6 @@ pub enum RejectionProcessPredicate {
     ClaimStatusStale,
     /// Claim status was force-released.
     ClaimStatusForceReleased,
-    /// Bundle member review remained pending.
-    BundleMemberClaim,
 }
 
 /// Immutable engine-derived provenance for one rejected task review attempt.
@@ -155,9 +151,6 @@ fn process_predicate_for_reason(code: RejectionReasonCode) -> Option<RejectionPr
         RejectionReasonCode::ClaimStale => Some(RejectionProcessPredicate::ClaimStatusStale),
         RejectionReasonCode::ClaimForceReleased => {
             Some(RejectionProcessPredicate::ClaimStatusForceReleased)
-        }
-        RejectionReasonCode::BundleReviewRequired => {
-            Some(RejectionProcessPredicate::BundleMemberClaim)
         }
         RejectionReasonCode::UnspecifiedQuality
         | RejectionReasonCode::QualityFindings
@@ -274,8 +267,6 @@ pub struct RejectionDerivationInput {
     pub claim_is_stale: bool,
     /// True iff the claim's persisted state is force-released.
     pub claim_is_force_released: bool,
-    /// True iff a bundle-level review round is still pending for this member claim.
-    pub bundle_review_pending: bool,
 }
 
 /// Configuration for the shared pull-boundary accept-rate governor (float-free).
@@ -667,7 +658,6 @@ pub fn derive_task_rejection_provenance(
                 RejectionProcessPredicate::ClaimStatusForceReleased => {
                     input.claim_is_force_released
                 }
-                RejectionProcessPredicate::BundleMemberClaim => input.bundle_review_pending,
             };
             if matched {
                 category = RejectionCategory::Process;

@@ -2592,18 +2592,6 @@ fn payload_target_id(payload: &EventPayload) -> String {
         EventPayload::VerificationRecorded(d) => d.task_id.to_string(),
         EventPayload::TaskReviewed(d) => d.task_id.to_string(),
         EventPayload::TaskCompleted(d) => d.task_id.to_string(),
-        EventPayload::BundleCreated(d) => d.bundle_id.clone(),
-        EventPayload::BundleClaimed(d) => d.bundle_id.clone(),
-        EventPayload::BundleProgressRecorded(d) => d.bundle_id.clone(),
-        EventPayload::BundleClaimRenewed(d) => d.bundle_id.clone(),
-        EventPayload::BundleClaimReleased(d) => d.bundle_id.clone(),
-        EventPayload::BundleClaimReaped(d) => d.bundle_id.clone(),
-        EventPayload::BundleCompleted(d) => d.bundle_id.clone(),
-        EventPayload::BundleReviewRecorded(d) => d.bundle_id.clone(),
-        EventPayload::BundleReviewFinalized(d) => d.bundle_id.clone(),
-        EventPayload::BundleCheckpointRecorded(d) => d.bundle_id.clone(),
-        EventPayload::BundleSuperseded(d) => d.bundle_id.clone(),
-        EventPayload::BundleWithdrawn(d) => d.bundle_id.clone(),
     }
 }
 

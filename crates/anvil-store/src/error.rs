@@ -264,15 +264,6 @@ pub enum StoreError {
         reason: String,
     },
 
-    /// Coordinator execution bundle eligibility, deadlock, ownership, review, or replanning error.
-    #[error("bundle invariant failed ({code}): {reason}")]
-    BundleInvariant {
-        /// Machine-readable error code (e.g., `"bundle_dependency_cycle"`, `"bundle_not_pristine"`).
-        code: &'static str,
-        /// Actionable diagnostic detail.
-        reason: String,
-    },
-
     /// Optimistic-concurrency precondition failed when revising a task (`R007`).
     #[error(
         "task {task_id} revision conflict (expected revision={expected_revision}, actual revision={actual_revision}): {reason}"

@@ -1394,7 +1394,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
 }
 
 #[test]
-fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
+fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
     let store = Store::init(
@@ -1490,7 +1490,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         })
         .unwrap();
 
-    // 1. Introspect sqlite_master: SNAPSHOT_COVERED_TABLES MUST match all 12 tables exactly.
+    // 1. Introspect sqlite_master: SNAPSHOT_COVERED_TABLES MUST match all 11 tables exactly.
     let conn = Connection::open(store.db_path()).unwrap();
     conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
     let mut stmt = conn
@@ -1507,15 +1507,11 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         .collect();
     assert_eq!(actual_tables, expected_tables);
     assert_eq!(SNAPSHOT_COVERED_TABLES, REQUIRED_TABLES);
-    assert_eq!(actual_tables.len(), 15);
+    assert_eq!(actual_tables.len(), 11);
 
-    // Assert every single column of all 15 tables is accounted for (zero skipped).
-    let expected_col_counts: [(&str, usize); 15] = [
-        ("bundle_claims", 8),
-        ("bundle_members", 3),
-        ("bundle_review_verdicts", 8),
-        ("bundles", 10),
-        ("claims", 21),
+    // Assert every single column of all 11 tables is accounted for (zero skipped).
+    let expected_col_counts: [(&str, usize); 11] = [
+        ("claims", 20),
         ("conflict_locks", 4),
         ("events_index", 7),
         ("evidence_attempts", 12),
@@ -1555,9 +1551,9 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         .insert("unexpected_skip_field".to_owned(), serde_json::json!(1));
     assert!(serde_json::from_value::<anvil_store::CanonicalStateDocument>(bad_doc).is_err());
 
-    // 3. Prove EVERY SINGLE ONE of the 15 tables affects `canonical_snapshot().state_sha256`
-    //    (mathematical proof of zero skip-lists across all 15 tables and new lineage/session columns).
-    let mutations: [(&str, &str); 15] = [
+    // 3. Prove EVERY SINGLE ONE of the 11 tables affects `canonical_snapshot().state_sha256`
+    //    (mathematical proof of zero skip-lists across all 11 tables and new lineage/session columns).
+    let mutations: [(&str, &str); 11] = [
         (
             "meta",
             "INSERT INTO meta (key, value) VALUES ('diag_key', 'v1');",
@@ -1601,22 +1597,6 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         (
             "events_index",
             "UPDATE events_index SET actor = 'human:other' WHERE seq = 1;",
-        ),
-        (
-            "bundles",
-            "INSERT INTO bundles (bundle_id, prd_id, coordinator, status, review_policy_json, created_at, updated_at) VALUES ('BND-001', 'PRD-001', 'agent:coord', 'planned', '{}', '2026-12-08T10:05:00Z', '2026-12-08T10:05:00Z');",
-        ),
-        (
-            "bundle_claims",
-            "INSERT INTO bundle_claims (bundle_claim_id, bundle_id, holder, status, claimed_at, lease_expires_at, max_expires_at, updated_at) VALUES ('BCLM-001', 'BND-001', 'agent:coord', 'active', '2026-12-08T10:05:00Z', '2026-12-08T11:05:00Z', '2026-12-08T14:05:00Z', '2026-12-08T10:05:00Z');",
-        ),
-        (
-            "bundle_members",
-            "INSERT INTO bundle_members (bundle_id, task_id, position) VALUES ('BND-001', 'T001', 0);",
-        ),
-        (
-            "bundle_review_verdicts",
-            "INSERT INTO bundle_review_verdicts (verdict_id, bundle_id, review_round, angle, reviewer_id, decision, notes, recorded_at) VALUES ('VRD-001', 'BND-001', 1, 'security', 'agent:rev', 'approved', 'ok', '2026-12-08T10:06:00Z');",
         ),
     ];
 
@@ -4071,7 +4051,7 @@ fn pre_v03_event_log_and_sqlite_projection_replay_and_upgrade_cleanly() {
                     conflict_groups_json, updated_at
                 )
                 SELECT claim_id, task_id, prd_id, holder, status, generation,
-                       bundle_claim_id, harness_name, session_id, session_tag, worktree_kind,
+                       NULL, harness_name, session_id, session_tag, worktree_kind,
                        claimed_at, lease_expires_at, max_expires_at, last_progress_seq,
                        last_renewed_progress_seq, renewed_count, conflict_files_json,
                        conflict_groups_json, updated_at

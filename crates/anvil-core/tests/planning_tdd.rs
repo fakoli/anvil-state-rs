@@ -258,7 +258,6 @@ fn planning_rejection_provenance_derives_quality_evidence_resubmission_and_proce
         evidence_gate_passed: false,
         claim_is_stale: false,
         claim_is_force_released: false,
-        bundle_review_pending: false,
     })
     .unwrap();
     assert_eq!(ev_resub.category, RejectionCategory::EvidenceResubmission);
@@ -276,7 +275,6 @@ fn planning_rejection_provenance_derives_quality_evidence_resubmission_and_proce
         evidence_gate_passed: false,
         claim_is_stale: true,
         claim_is_force_released: false,
-        bundle_review_pending: false,
     })
     .unwrap();
     assert_eq!(findings_win.category, RejectionCategory::Quality);
@@ -294,7 +292,6 @@ fn planning_rejection_provenance_derives_quality_evidence_resubmission_and_proce
         evidence_gate_passed: true,
         claim_is_stale: false,
         claim_is_force_released: false,
-        bundle_review_pending: false,
     })
     .unwrap();
     assert_eq!(unproven_ev.category, RejectionCategory::Quality);
@@ -310,7 +307,6 @@ fn planning_rejection_provenance_derives_quality_evidence_resubmission_and_proce
         evidence_gate_passed: true,
         claim_is_stale: true,
         claim_is_force_released: false,
-        bundle_review_pending: false,
     })
     .unwrap();
     assert_eq!(proc_stale.category, RejectionCategory::Process);
@@ -331,7 +327,6 @@ fn planning_rejection_provenance_derives_quality_evidence_resubmission_and_proce
         evidence_gate_passed: true,
         claim_is_stale: false,
         claim_is_force_released: false,
-        bundle_review_pending: false,
     })
     .unwrap();
     assert_eq!(unproven_stale.category, RejectionCategory::Quality);
@@ -356,7 +351,6 @@ fn planning_rejection_provenance_derives_quality_evidence_resubmission_and_proce
             evidence_gate_passed: true,
             claim_is_stale: false,
             claim_is_force_released: false,
-            bundle_review_pending: false,
         })
         .is_err()
     );
@@ -516,7 +510,6 @@ fn planning_governor_and_risk_ceiling_gate_pull_offers_with_explicit_withhold_re
         evidence_gate_passed: false,
         claim_is_stale: false,
         claim_is_force_released: false,
-        bundle_review_pending: false,
     })
     .unwrap();
     let proc_prov = derive_task_rejection_provenance(&RejectionDerivationInput {
@@ -528,7 +521,6 @@ fn planning_governor_and_risk_ceiling_gate_pull_offers_with_explicit_withhold_re
         evidence_gate_passed: true,
         claim_is_stale: true,
         claim_is_force_released: false,
-        bundle_review_pending: false,
     })
     .unwrap();
 
@@ -1285,7 +1277,6 @@ fn planning_edge_cases_deep_dag_window_expiry_equal_escalation_floor_and_accepte
         evidence_gate_passed: true,
         claim_is_stale: false,
         claim_is_force_released: false,
-        bundle_review_pending: false,
     })
     .unwrap();
     let bad_decision = vec![ReviewDecisionRecord {

@@ -53,59 +53,14 @@ fn seed_full_graph(conn: &Connection) {
     .unwrap();
 
     conn.execute(
-        "INSERT INTO bundles (
-            bundle_id, prd_id, coordinator, status, superseded_by, active_claim_id,
-            review_policy_json, checkpoint_json, created_at, updated_at
-         ) VALUES (
-            'BND-001', 'PRD-001', 'agent:coord', 'active', NULL, NULL,
-            '{}', NULL, '2026-12-08T10:01:00Z', '2026-12-08T10:01:00Z'
-         )",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO bundle_claims (
-            bundle_claim_id, bundle_id, holder, status,
-            claimed_at, lease_expires_at, max_expires_at, updated_at
-         ) VALUES (
-            'BCLM-001', 'BND-001', 'agent:coord', 'active',
-            '2026-12-08T10:01:00Z', '2026-12-08T10:31:00Z', '2026-12-08T12:01:00Z',
-            '2026-12-08T10:01:00Z'
-         )",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE bundles SET active_claim_id = 'BCLM-001' WHERE bundle_id = 'BND-001'",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO bundle_members (bundle_id, task_id, position)
-         VALUES ('BND-001', 'T001', 0)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO bundle_review_verdicts (
-            verdict_id, bundle_id, review_round, angle, reviewer_id, decision, notes, recorded_at
-         ) VALUES (
-            'VRD-001', 'BND-001', 1, 'security', 'agent:rev-security', 'approved',
-            'Clean', '2026-12-08T10:02:00Z'
-         )",
-        [],
-    )
-    .unwrap();
-
-    conn.execute(
         "INSERT INTO claims (
-            claim_id, task_id, prd_id, holder, status, generation, bundle_claim_id,
+            claim_id, task_id, prd_id, holder, status, generation,
             harness_name, session_id, session_tag, worktree_kind,
             claimed_at, lease_expires_at, max_expires_at,
             last_progress_seq, last_renewed_progress_seq, renewed_count,
             conflict_files_json, updated_at
          ) VALUES (
-            'CLM-0001', 'T001', 'PRD-001', 'agent:rust-builder-2', 'active', 1, 'BCLM-001',
+            'CLM-0001', 'T001', 'PRD-001', 'agent:rust-builder-2', 'active', 1,
             'agy', 'sess-1', 'wave-0', 'anvil_managed',
             '2026-12-08T10:02:00Z', '2026-12-08T10:32:00Z', '2026-12-08T12:02:00Z',
             0, 0, 0, '[\"crates/anvil-store/src/schema.rs\"]', '2026-12-08T10:02:00Z'
@@ -172,7 +127,7 @@ fn schema_fresh_init_sets_user_version_2_wal_foreign_keys_and_busy_timeout() {
     assert_eq!(pragmas.busy_timeout_ms, 5_000);
     assert_eq!(pragmas.synchronous, 1); // NORMAL
 
-    // All 12 clean v2 tables must exist
+    // All 11 clean v2 tables must exist
     let mut stmt = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
         .unwrap();
@@ -186,6 +141,15 @@ fn schema_fresh_init_sets_user_version_2_wal_foreign_keys_and_busy_timeout() {
         .map(|name| (*name).to_owned())
         .collect();
     assert_eq!(found, expected);
+    assert!(!found.iter().any(|table| table.starts_with("bundle")));
+    let columns: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('claims') WHERE name = 'bundle_claim_id'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(columns, 0);
     verify_foreign_keys(&conn).unwrap();
     drop(stmt);
     drop(conn);
@@ -309,10 +273,6 @@ fn schema_every_foreign_key_declares_on_delete_and_on_update_restrict() {
 
     let expected_fk_tables: BTreeSet<&str> = [
         "tasks",
-        "bundles",
-        "bundle_claims",
-        "bundle_members",
-        "bundle_review_verdicts",
         "claims",
         "conflict_locks",
         "progress_entries",
@@ -368,20 +328,20 @@ fn schema_every_foreign_key_declares_on_delete_and_on_update_restrict() {
 }
 
 #[test]
-fn schema_on_delete_restrict_blocks_deleting_prds_tasks_claims_evidence_bundles_and_events() {
+fn schema_on_delete_restrict_blocks_deleting_prds_tasks_claims_evidence_and_events() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("state.db");
     let conn = open_connection(&db_path, true).unwrap();
     seed_full_graph(&conn);
     verify_foreign_keys(&conn).unwrap();
 
-    // 1. Deleting PRD with tasks/claims/bundles MUST fail (ON DELETE RESTRICT)
+    // 1. Deleting PRD with tasks/claims MUST fail (ON DELETE RESTRICT)
     assert!(
         conn.execute("DELETE FROM prds WHERE prd_id = 'PRD-001'", [])
             .is_err()
     );
 
-    // 2. Deleting Task with active claim, progress, evidence, and bundle membership MUST fail
+    // 2. Deleting Task with active claim, progress and evidence MUST fail
     assert!(
         conn.execute("DELETE FROM tasks WHERE task_id = 'T001'", [])
             .is_err()
@@ -395,7 +355,7 @@ fn schema_on_delete_restrict_blocks_deleting_prds_tasks_claims_evidence_bundles_
 
     // 4. Even after completing the claim (clearing active_claim_id and conflict_locks),
     //    deleting the Claim or Task MUST STILL FAIL because audit history (task_evidence,
-    //    progress_entries, claims, bundle_members) is retained with ON DELETE RESTRICT!
+    //    progress_entries and claims) is retained with ON DELETE RESTRICT!
     conn.execute("DELETE FROM conflict_locks WHERE claim_id = 'CLM-0001'", [])
         .unwrap();
     conn.execute(
@@ -416,23 +376,10 @@ fn schema_on_delete_restrict_blocks_deleting_prds_tasks_claims_evidence_bundles_
     assert!(
         conn.execute("DELETE FROM tasks WHERE task_id = 'T001'", [])
             .is_err(),
-        "ON DELETE RESTRICT must protect completed tasks retaining claim/evidence/bundle audit history"
+        "ON DELETE RESTRICT must protect completed tasks retaining claim/evidence audit history"
     );
 
-    // 5. Deleting Bundle or BundleClaim referenced by claims/members/verdicts MUST fail
-    assert!(
-        conn.execute("DELETE FROM bundles WHERE bundle_id = 'BND-001'", [])
-            .is_err()
-    );
-    assert!(
-        conn.execute(
-            "DELETE FROM bundle_claims WHERE bundle_claim_id = 'BCLM-001'",
-            [],
-        )
-        .is_err()
-    );
-
-    // 6. Deleting an ancestor event in events_index referenced by a child parent_id MUST fail
+    // 5. Deleting an ancestor event in events_index referenced by a child parent_id MUST fail
     assert!(
         conn.execute("DELETE FROM events_index WHERE seq = 1", [])
             .is_err()
@@ -481,7 +428,7 @@ fn schema_check_and_composite_fk_constraints_reject_corrupt_status_cross_binding
         .is_err()
     );
 
-    // 2. All 12 valid task statuses (including 'proposed') are accepted by CHECK constraint
+    // 2. The CHECK constraint accepts a proposed task
     assert!(
         conn.execute(
             "INSERT INTO tasks (
@@ -514,22 +461,6 @@ fn schema_check_and_composite_fk_constraints_reject_corrupt_status_cross_binding
         )
         .is_err(),
         "second active claim on T001 must fail unique active-claim index"
-    );
-
-    // Partial unique index also prevents two simultaneous active bundle claims on the same bundle
-    assert!(
-        conn.execute(
-            "INSERT INTO bundle_claims (
-                bundle_claim_id, bundle_id, holder, status,
-                claimed_at, lease_expires_at, max_expires_at, updated_at
-             ) VALUES (
-                'BCLM-002', 'BND-001', 'agent:other-coord', 'active',
-                '2026-12-08T10:05:00Z', '2026-12-08T10:35:00Z', '2026-12-08T12:05:00Z',
-                '2026-12-08T10:05:00Z'
-             )",
-            [],
-        )
-        .is_err()
     );
 
     // 4. Composite FK rejects claiming T002 (owned by PRD-002) under PRD-001
@@ -583,7 +514,7 @@ fn schema_check_and_composite_fk_constraints_reject_corrupt_status_cross_binding
         .is_err()
     );
 
-    // 7. Invalid proof kind, self-superseding bundle, and broken events_index chain are rejected
+    // 7. Invalid proof kind and broken events_index chain are rejected
     assert!(
         conn.execute(
             "INSERT INTO task_evidence (
@@ -591,13 +522,6 @@ fn schema_check_and_composite_fk_constraints_reject_corrupt_status_cross_binding
              ) VALUES (
                 4, 'T001', 'CLM-0001', 'fabricated', 'PRF-bad', '{}', '2026-12-08T10:06:00Z'
              )",
-            [],
-        )
-        .is_err()
-    );
-    assert!(
-        conn.execute(
-            "UPDATE bundles SET superseded_by = 'BND-001' WHERE bundle_id = 'BND-001'",
             [],
         )
         .is_err()
@@ -923,4 +847,32 @@ fn schema_checks_task_priority_revision_and_upgrades_pre_v03_v2_db_additively() 
             .is_err()
     );
     verify_foreign_keys(&upgraded).unwrap();
+}
+
+#[test]
+fn schema_refuses_retired_execution_history_without_mutating_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    let conn = open_connection(&db_path, true).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE bundles (bundle_id TEXT PRIMARY KEY);
+         INSERT INTO bundles VALUES ('BND-001');",
+    )
+    .unwrap();
+    drop(conn);
+    for result in [
+        anvil_store::open_readonly_connection(&db_path),
+        open_connection(&db_path, false),
+        open_connection(&db_path, true),
+    ] {
+        assert!(matches!(
+            result,
+            Err(StoreError::InvalidSchema(reason)) if reason.contains("retired execution groups")
+        ));
+    }
+    let conn = Connection::open(&db_path).unwrap();
+    let retained: String = conn
+        .query_row("SELECT bundle_id FROM bundles", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(retained, "BND-001");
 }

@@ -84,7 +84,7 @@ pub struct SnapshotBackupManifest {
     pub events_filename: String,
     /// Lowercase hex SHA-256 of backed-up `snapshot.db`.
     pub db_sha256: String,
-    /// Domain-separated canonical state snapshot SHA-256 covering all 15 v2 tables.
+    /// Domain-separated canonical state snapshot SHA-256 covering all projected v2 tables.
     pub state_sha256: String,
 }
 
