@@ -4,7 +4,7 @@
 //!
 //! Spawns the real native `anvil-rs` single binary over stdin/stdout pipes to verify:
 //! - Zero Python dependency (works with empty/python-free `PATH`),
-//! - `OQ002` dynamic 27-vs-39 tool surface gating (`--planning`, `--no-planning`,
+//! - `OQ002` dynamic 16-vs-27 tool surface gating (`--planning`, `--no-planning`,
 //!   `ANVIL_MCP_PLANNING`, `--harness`, `--deferred-loading`, `--no-deferred-loading`),
 //! - Global CLI flag propagation (`--cwd`, `--state-dir`, `--prd`, `--actor`, `--session-tag`),
 //! - Strict stdout purity (zero non-JSON-RPC bytes on stdout, fail-closed redacted stderr),
@@ -290,7 +290,7 @@ fn run_cli_ok(args: &[&str], home: &Path) -> Value {
 }
 
 #[test]
-fn mcp_stdio_launches_without_python_and_enforces_27_vs_39_surface_gating() {
+fn mcp_stdio_launches_without_python_and_enforces_surface_gating() {
     let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_tmp, home, _repo) = make_temp_workspace();
     let home_str = home.display().to_string();
@@ -300,8 +300,8 @@ fn mcp_stdio_launches_without_python_and_enforces_27_vs_39_surface_gating() {
     let lean_tools = lean.list_tools();
     assert_eq!(
         lean_tools.len(),
-        27,
-        "default lean mode must expose 27 tools"
+        16,
+        "default lean mode must expose 16 tools"
     );
     assert!(lean_tools.iter().any(|t| t["name"] == "get_project_status"));
     assert!(!lean_tools.iter().any(|t| t["name"] == "init_project"));
@@ -322,68 +322,68 @@ fn mcp_stdio_launches_without_python_and_enforces_27_vs_39_surface_gating() {
         "unexpected stderr on clean EOF: {stderr:?}"
     );
 
-    // 2. Explicit `--planning` flag -> 39 tools.
+    // 2. Explicit `--planning` flag -> 27 tools.
     let mut full = StdioMcpProcess::spawn(&["mcp", "--planning"], &[("HOME", &home_str)], true);
-    assert_eq!(full.list_tools().len(), 39);
+    assert_eq!(full.list_tools().len(), 27);
     let (desc, _) = full.call_ok_timed("describe_surface", json!({}));
     assert_eq!(desc["mode"], "full_with_planning");
     assert_eq!(desc["reason"], "cli_planning_flag");
-    assert_eq!(desc["visible_tool_count"], 39);
+    assert_eq!(desc["visible_tool_count"], 27);
     let (trailing, stderr) = full.shutdown_cleanly();
     assert!(trailing.is_empty());
     assert!(stderr.is_empty());
 
-    // 3. `ANVIL_MCP_PLANNING=1` env var -> 39 tools.
+    // 3. `ANVIL_MCP_PLANNING=1` env var -> 27 tools.
     let mut env_full = StdioMcpProcess::spawn(
         &["mcp"],
         &[("HOME", &home_str), ("ANVIL_MCP_PLANNING", "1")],
         true,
     );
-    assert_eq!(env_full.list_tools().len(), 39);
+    assert_eq!(env_full.list_tools().len(), 27);
     let (desc, _) = env_full.call_ok_timed("describe_surface", json!({}));
     assert_eq!(desc["reason"], "planning_env_enabled");
     let _ = env_full.shutdown_cleanly();
 
-    // 4. `--harness claude-code` (deferred-loading harness) -> 39 tools automatically.
+    // 4. `--harness claude-code` (deferred-loading harness) -> 27 tools automatically.
     let mut claude = StdioMcpProcess::spawn(
         &["mcp", "--harness", "claude-code"],
         &[("HOME", &home_str)],
         true,
     );
-    assert_eq!(claude.list_tools().len(), 39);
+    assert_eq!(claude.list_tools().len(), 27);
     let (desc, _) = claude.call_ok_timed("describe_surface", json!({}));
     assert_eq!(desc["reason"], "deferred_loading_harness");
     assert_eq!(desc["detected_harness"], "claude-code");
     assert_eq!(desc["deferred_loading_supported"], true);
     let _ = claude.shutdown_cleanly();
 
-    // 5. `--harness claude-code --no-deferred-loading` -> 27 tools.
+    // 5. `--harness claude-code --no-deferred-loading` -> 16 tools.
     let mut no_defer = StdioMcpProcess::spawn(
         &["mcp", "--harness", "claude-code", "--no-deferred-loading"],
         &[("HOME", &home_str)],
         true,
     );
-    assert_eq!(no_defer.list_tools().len(), 27);
+    assert_eq!(no_defer.list_tools().len(), 16);
     let _ = no_defer.shutdown_cleanly();
 
-    // 6. `--harness codex --deferred-loading` -> 39 tools.
+    // 6. `--harness codex --deferred-loading` -> 27 tools.
     let mut force_defer = StdioMcpProcess::spawn(
         &["mcp", "--harness", "codex", "--deferred-loading"],
         &[("HOME", &home_str)],
         true,
     );
-    assert_eq!(force_defer.list_tools().len(), 39);
+    assert_eq!(force_defer.list_tools().len(), 27);
     let (desc, _) = force_defer.call_ok_timed("describe_surface", json!({}));
     assert_eq!(desc["reason"], "deferred_loading_flag");
     let _ = force_defer.shutdown_cleanly();
 
-    // 7. `--harness claude-code --no-planning` -> 27 tools (`--no-planning` overrides everything).
+    // 7. `--harness claude-code --no-planning` -> 16 tools (`--no-planning` overrides everything).
     let mut no_plan = StdioMcpProcess::spawn(
         &["mcp", "--harness", "claude-code", "--no-planning"],
         &[("HOME", &home_str), ("ANVIL_MCP_PLANNING", "1")],
         true,
     );
-    assert_eq!(no_plan.list_tools().len(), 27);
+    assert_eq!(no_plan.list_tools().len(), 16);
     let _ = no_plan.shutdown_cleanly();
 
     // 8. `anvil-rs describe` auto-publishes the `mcp` command and its `OQ002` flags.

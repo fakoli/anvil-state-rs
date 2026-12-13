@@ -42,13 +42,10 @@ class ControlledEventSource implements FrontierEventSourceLike {
   }
 }
 
-describe("Overseer controls: Score, Plan, Promote Ready, Create PRD, and Bundles", () => {
-  it("dispatches background Score job (deterministic/harness), updates via score_job SSE + Expansion Queue, runs Plan/Promote Ready, creates named PRD, and creates/checkpoints bundles", async () => {
+describe("Overseer controls: Score, Plan, Promote Ready, and Create PRD", () => {
+  it("dispatches background Score job (deterministic/harness), updates via score_job SSE + Expansion Queue, runs Plan/Promote Ready, and creates a named PRD", async () => {
     const capturedScorePreviews: Array<Record<string, unknown>> = [];
     const capturedPrdCreate: Array<Record<string, unknown>> = [];
-    const capturedBundleCreate: Array<Record<string, unknown>> = [];
-    const capturedBundleCheckpoint: Array<Record<string, unknown>> = [];
-
     let prds = [{ ref: { prd_id: "default" }, title: "Main PRD", status: "approved" }];
     let tasks = [
       {
@@ -72,7 +69,6 @@ describe("Overseer controls: Score, Plan, Promote Ready, Create PRD, and Bundles
         acceptance_criteria: ["Passes"],
       },
     ];
-    let bundles: Record<string, unknown>[] = [];
     let jobs: Array<Record<string, unknown>> = [];
 
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
@@ -291,71 +287,6 @@ describe("Overseer controls: Score, Plan, Promote Ready, Create PRD, and Bundles
           decisions: [],
         });
       }
-      if (url.endsWith(`/repositories/${REPO_ID}/bundles`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          project_id: "anvil-ui-v2",
-          plans: bundles,
-          truncated: false,
-          pagination: {},
-        });
-      }
-      if (url.endsWith(`/repositories/${REPO_ID}/bundles/create/preview`)) {
-        capturedBundleCreate.push(JSON.parse(bodyText));
-        return jsonResponse({
-          preview_id: "b".repeat(43),
-          title: "Create bundle B010",
-          details: ["Bundle: B010", "Tasks: T001, T002"],
-          requires_confirmation: true,
-          requires_reason: false,
-          resolutions: [],
-        });
-      }
-      if (url.endsWith(`/repositories/${REPO_ID}/bundles/create/confirm`)) {
-        bundles = [
-          {
-            bundle_id: "B010",
-            status: "planned",
-            counts: { total: 2, runnable: 2, pending_review: 0, completed: 0 },
-            coordinator: {},
-          },
-        ];
-        return jsonResponse({ ok: true, bundle: bundles[0], execution_plan: {} });
-      }
-      if (url.endsWith(`/repositories/${REPO_ID}/bundles/B010/checkpoint/preview`)) {
-        capturedBundleCheckpoint.push(JSON.parse(bodyText));
-        return jsonResponse({
-          preview_id: "k".repeat(43),
-          title: "Checkpoint bundle B010",
-          details: ["Bundle: B010"],
-          requires_confirmation: true,
-          requires_reason: false,
-          resolutions: [],
-        });
-      }
-      if (url.endsWith(`/repositories/${REPO_ID}/bundles/B010/checkpoint/confirm`)) {
-        bundles = [
-          {
-            ...(bundles[0] as Record<string, unknown>),
-            checkpoint: {
-              status: "checkpointed",
-              commit_sha: "abc1234",
-              pr_url: "https://example.test/pull/99",
-              recorded_at: "2026-12-07T16:05:00Z",
-            },
-          },
-        ];
-        return jsonResponse({
-          ok: true,
-          bundle_id: "B010",
-          status: "checkpointed",
-          commit_sha: "abc1234",
-          pr_url: "https://example.test/pull/99",
-          recorded_at: "2026-12-07T16:05:00Z",
-          recorded_by: "operator",
-        });
-      }
       return jsonResponse({});
     });
 
@@ -493,51 +424,6 @@ describe("Overseer controls: Score, Plan, Promote Ready, Create PRD, and Bundles
       expect(capturedPrdCreate[0]).toMatchObject({
         prd_id: "campaign-alpha",
         title: "Campaign Alpha",
-      });
-    });
-
-    // Switch back to default PRD for bundle test
-    fireEvent.change(screen.getByLabelText("Active PRD") as HTMLSelectElement, {
-      target: { value: "default" },
-    });
-
-    // 4. Bundles lens: Create Bundle & Checkpoint Bundle
-    fireEvent.click(screen.getByRole("button", { name: "Bundles" }));
-    await screen.findByRole("region", { name: "Execution Bundles" });
-
-    fireEvent.click(screen.getByRole("button", { name: "Create Bundle" }));
-    fireEvent.change(screen.getByLabelText("Bundle ID"), { target: { value: "B010" } });
-    fireEvent.change(screen.getByLabelText(/Task IDs/i), { target: { value: "T001, T002" } });
-    fireEvent.click(screen.getByRole("button", { name: "Preview Create Bundle" }));
-
-    const confirmCreateBundle = await screen.findByRole("dialog");
-    fireEvent.click(within(confirmCreateBundle).getByRole("button", { name: "Confirm" }));
-
-    await waitFor(() => {
-      expect(screen.getByText("B010")).toBeTruthy();
-      expect(capturedBundleCreate[0]).toEqual({
-        bundle_id: "B010",
-        prd_id: "default",
-        task_ids: ["T001", "T002"],
-      });
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Checkpoint B010" }));
-    fireEvent.change(screen.getByLabelText(/Commit SHA/i), { target: { value: "abc1234" } });
-    fireEvent.change(screen.getByLabelText(/PR URL/i), {
-      target: { value: "https://example.test/pull/99" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Preview Checkpoint" }));
-
-    const confirmCheckpoint = await screen.findByRole("dialog");
-    fireEvent.click(within(confirmCheckpoint).getByRole("button", { name: "Confirm" }));
-
-    await waitFor(() => {
-      expect(screen.getByText(/Checkpoint: checkpointed · abc1234/i)).toBeTruthy();
-      expect(capturedBundleCheckpoint[0]).toEqual({
-        bundle_id: "B010",
-        commit_sha: "abc1234",
-        pr_url: "https://example.test/pull/99",
       });
     });
   });

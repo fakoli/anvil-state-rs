@@ -182,6 +182,67 @@ fn assert_holder_matches_winner(
 }
 
 #[test]
+fn gap_trust_12_nonholder_cannot_release_an_active_claim_or_its_locks() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = ts("2026-12-08T10:00:00Z");
+    let store = init_store_with_approved_prds(dir.path(), "release-custody", &["PRD-1"], start);
+    let task_id = create_ready_task(
+        &store,
+        "T001",
+        "PRD-1",
+        vec!["src/shared.rs".to_owned()],
+        vec!["CG-SHARED".to_owned()],
+        start.checked_add_secs(4).unwrap(),
+    );
+    let claim_id = ClaimId::new("CLM-1").unwrap();
+    let holder = actor("agent:worker");
+    store
+        .claim_task_with_branch(
+            ClaimTaskInput {
+                task_id: task_id.clone(),
+                claim_id: claim_id.clone(),
+                holder: holder.clone(),
+                identity: ClaimIdentity::default(),
+                lease_ttl_secs: 300,
+                max_claim_age_secs: 1200,
+                now: start.checked_add_secs(7).unwrap(),
+            },
+            Some("feature/first".to_owned()),
+        )
+        .unwrap();
+
+    let before = store.canonical_snapshot().unwrap();
+    let error = store
+        .release_claim(
+            &claim_id,
+            "handoff",
+            actor("agent:other"),
+            start.checked_add_secs(8).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        StoreError::Transition(anvil_core::TransitionError::ClaimInvariantFailed { reason })
+            if reason.contains(holder.as_str())
+    ));
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+
+    store
+        .release_claim(
+            &claim_id,
+            "handoff",
+            holder,
+            start.checked_add_secs(9).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(store.get_task(&task_id).unwrap().status, TaskStatus::Ready);
+    assert!(store.list_conflict_locks().unwrap().is_empty());
+    let released = store.get_claim(&claim_id).unwrap();
+    assert_eq!(released.status, ClaimStatus::Released);
+    assert_eq!(released.branch.as_deref(), Some("feature/first"));
+}
+
+#[test]
 fn concurrency_eight_writers_240_iterations_zero_double_claim_same_task_file_and_group() {
     const WRITERS: usize = 8;
     const ITERS_PER_CATEGORY: usize = 80; // 240 total iterations (>= 200), 1,920 racing claims

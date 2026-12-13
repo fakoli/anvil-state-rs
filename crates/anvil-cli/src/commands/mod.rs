@@ -1,7 +1,6 @@
 //! Command dispatcher and root-level commands (`init`, `status`, `replay`, `snapshot`,
 //! `drift`, `keygen`, `proof`, `hook`).
 
-pub mod bundle;
 pub mod git;
 pub mod prd;
 pub mod tasks;
@@ -20,7 +19,6 @@ use anvil_store::{ReadOnlyStore, Store, restore_from_snapshot_backup, verify_sna
 use clap::{Args, Command as ClapCommand, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
-use crate::commands::bundle::{BundleArgs, handle_bundle};
 use crate::commands::git::{MergeCheckArgs, handle_merge_check};
 use crate::commands::prd::{
     NextArgs, PlanArgs, PrdAction, PrdArgs, ReviewArgs, ScoreArgs, handle_next, handle_plan,
@@ -140,8 +138,6 @@ pub enum Commands {
     Conflicts(ConflictsArgs),
     /// Task namespace (`anvil-rs task <verb>` aliases for all task lifecycle commands).
     Task(TaskArgs),
-    /// Unified coordinator execution bundles (`create`, `list`, `show`/`status`, `claim`, `renew`, `release`, `packet`, `progress`, `complete`, `review`, `finalize-review`, `checkpoint`, `reconcile`, `supersede`, `withdraw`).
-    Bundle(BundleArgs),
     /// Atomically claim a ready task lease with cross-PRD locks and harness/session identity capture.
     Claim(ClaimArgs),
     /// Record progress or generation-bound attestation on an active claim (`claimed -> in_progress`).
@@ -182,9 +178,9 @@ pub enum Commands {
     Describe(DescribeArgs),
     /// Strictly read-only one-shot health diagnosis (`state_db`, `config`, `claims`, `head_parity`, `replay`, `reconciliation`, `--preflight`).
     Doctor(DoctorArgs),
-    /// Serve the built-in MCP JSON-RPC 2.0 server over stdio (`27` execution or `39` full tools per `OQ002`).
+    /// Serve the built-in MCP JSON-RPC 2.0 server over stdio (16 tools by default, 27 with planning).
     Mcp(McpArgs),
-    /// Print paste-ready MCP config with absolute binary path and `39`-vs-`27` tool-surface settings (`pi`, `claude-code`, `codex`, `antigravity`).
+    /// Print paste-ready MCP config with absolute binary path and optional planning tools (`pi`, `claude-code`, `codex`, `antigravity`).
     McpConfig(McpConfigArgs),
     /// Crash-safe multi-harness installer & rollback (`pi`, `claude-code`, `codex`, `antigravity`; dry-run unless `--write`).
     Install(InstallArgs),
@@ -243,7 +239,7 @@ pub enum SnapshotCommand {
         #[arg(long)]
         target_state_dir: PathBuf,
     },
-    /// Emit canonical zero-skip-list state snapshot summary (`--full` includes all 15 tables).
+    /// Emit canonical zero-skip-list state snapshot summary (`--full` includes every projected table).
     State,
 }
 
@@ -309,7 +305,6 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
         Commands::Graph(_) => "graph",
         Commands::Conflicts(_) => "conflicts",
         Commands::Task(_) => "task",
-        Commands::Bundle(_) => "bundle",
         Commands::Claim(_) => "claim",
         Commands::Progress(_) => "progress",
         Commands::Renew(_) => "renew",
@@ -460,7 +455,6 @@ pub fn dispatch(
                 Commands::Show(args) => handle_show(args, global, &ws)?,
                 Commands::List(args) => handle_list(args, global, &ws)?,
                 Commands::Task(args) => handle_task(args, global, &ws, now)?,
-                Commands::Bundle(args) => handle_bundle(args, global, &ws, now)?,
                 Commands::Claim(args) => handle_claim(args, global, &ws, now)?,
                 Commands::Progress(args) => handle_progress(args, global, &ws, now)?,
                 Commands::Renew(args) => handle_renew(args, global, &ws, now)?,

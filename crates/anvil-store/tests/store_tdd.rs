@@ -6,8 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anvil_core::{
-    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, BundleReviewPolicy, ClaimId,
-    ClaimStatus, ClosureResolution, CommandProof, DiffProof, EvidenceBundle, EvidenceGatePolicy,
+    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, ClaimStatus,
+    ClosureResolution, CommandProof, DiffProof, EvidenceBundle, EvidenceGatePolicy,
     LocalCommandRunner, PrdId, PrdStatus, ProjectId, ProofId, SignerKey, TaskId, TaskPriority,
     TaskRevisedData, TaskStatus, Timestamp, TransitionError, TrustList, VerificationContract,
     VerificationRequest, canonical_json_bytes, sha256_hex, sign_acceptance_proof,
@@ -15,10 +15,10 @@ use anvil_core::{
 };
 use anvil_store::{
     AuditKind, BUSY_TIMEOUT_MS, BatchMutation, ClaimIdentity, ClaimTaskInput, ConflictKind,
-    CreateBundleInput, CreateTaskInput, EVENTS_LOG_FILENAME, EventLogCorruptionKind,
-    REQUIRED_TABLES, ReadOnlyStore, RecordProgressInput, RenewClaimInput, RenewalOutcome,
-    ReviseTaskInput, SCHEMA_VERSION, SNAPSHOT_COVERED_TABLES, STATE_DB_FILENAME,
-    STATE_LOCK_FILENAME, Store, StoreError, TransitionTaskInput, WithdrawBundleInput,
+    CreateTaskInput, EVENTS_LOG_FILENAME, EventLogCorruptionKind, REQUIRED_TABLES, ReadOnlyStore,
+    RecordProgressInput, RenewClaimInput, RenewalOutcome, ReviseTaskInput, SCHEMA_VERSION,
+    SNAPSHOT_COVERED_TABLES, STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, StoreError,
+    TransitionTaskInput,
 };
 use rusqlite::Connection;
 
@@ -302,7 +302,27 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         })
         .unwrap();
 
-    // Cross-PRD conflict-group guard MUST block claiming T002 in PRD-002!
+    let before_contention = store.canonical_snapshot().unwrap();
+    let conflict = store
+        .claim_task(ClaimTaskInput {
+            task_id: t1.clone(),
+            claim_id: ClaimId::new("CLM-CONTENDER").unwrap(),
+            holder: worker_b.clone(),
+            identity: ClaimIdentity::default(),
+            lease_ttl_secs: 300,
+            max_claim_age_secs: 900,
+            now: claim_time.checked_add_secs(4).unwrap(),
+        })
+        .unwrap_err();
+    assert!(matches!(
+        conflict,
+        StoreError::ClaimConflict { holder }
+            if holder.conflict_kind == ConflictKind::SameTask
+                && holder.actor == worker_a
+                && holder.claim_id == clm1
+    ));
+
+    // Cross-PRD file overlap also preserves the original claim and all its reservations.
     let conflict_err = store
         .claim_task(ClaimTaskInput {
             task_id: t2.clone(),
@@ -330,6 +350,8 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             && holder.generation == 1
             && !holder.stale_reapable
     ));
+
+    assert_eq!(store.canonical_snapshot().unwrap(), before_contention);
 
     // Dependency gate MUST block claiming T003 while T001 is not Done
     let dep_err = store
@@ -1372,7 +1394,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
 }
 
 #[test]
-fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
+fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
     let store = Store::init(
@@ -1468,7 +1490,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         })
         .unwrap();
 
-    // 1. Introspect sqlite_master: SNAPSHOT_COVERED_TABLES MUST match all 12 tables exactly.
+    // 1. Introspect sqlite_master: SNAPSHOT_COVERED_TABLES MUST match all 11 tables exactly.
     let conn = Connection::open(store.db_path()).unwrap();
     conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
     let mut stmt = conn
@@ -1485,15 +1507,11 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         .collect();
     assert_eq!(actual_tables, expected_tables);
     assert_eq!(SNAPSHOT_COVERED_TABLES, REQUIRED_TABLES);
-    assert_eq!(actual_tables.len(), 15);
+    assert_eq!(actual_tables.len(), 11);
 
-    // Assert every single column of all 15 tables is accounted for (zero skipped).
-    let expected_col_counts: [(&str, usize); 15] = [
-        ("bundle_claims", 8),
-        ("bundle_members", 3),
-        ("bundle_review_verdicts", 8),
-        ("bundles", 10),
-        ("claims", 21),
+    // Assert every single column of all 11 tables is accounted for (zero skipped).
+    let expected_col_counts: [(&str, usize); 11] = [
+        ("claims", 20),
         ("conflict_locks", 4),
         ("events_index", 7),
         ("evidence_attempts", 12),
@@ -1533,9 +1551,9 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         .insert("unexpected_skip_field".to_owned(), serde_json::json!(1));
     assert!(serde_json::from_value::<anvil_store::CanonicalStateDocument>(bad_doc).is_err());
 
-    // 3. Prove EVERY SINGLE ONE of the 15 tables affects `canonical_snapshot().state_sha256`
-    //    (mathematical proof of zero skip-lists across all 15 tables and new lineage/session columns).
-    let mutations: [(&str, &str); 15] = [
+    // 3. Prove EVERY SINGLE ONE of the 11 tables affects `canonical_snapshot().state_sha256`
+    //    (mathematical proof of zero skip-lists across all 11 tables and new lineage/session columns).
+    let mutations: [(&str, &str); 11] = [
         (
             "meta",
             "INSERT INTO meta (key, value) VALUES ('diag_key', 'v1');",
@@ -1579,22 +1597,6 @@ fn replay_snapshot_zero_skip_lists_covers_all_12_schema_tables_and_columns() {
         (
             "events_index",
             "UPDATE events_index SET actor = 'human:other' WHERE seq = 1;",
-        ),
-        (
-            "bundles",
-            "INSERT INTO bundles (bundle_id, prd_id, coordinator, status, review_policy_json, created_at, updated_at) VALUES ('BND-001', 'PRD-001', 'agent:coord', 'planned', '{}', '2026-12-08T10:05:00Z', '2026-12-08T10:05:00Z');",
-        ),
-        (
-            "bundle_claims",
-            "INSERT INTO bundle_claims (bundle_claim_id, bundle_id, holder, status, claimed_at, lease_expires_at, max_expires_at, updated_at) VALUES ('BCLM-001', 'BND-001', 'agent:coord', 'active', '2026-12-08T10:05:00Z', '2026-12-08T11:05:00Z', '2026-12-08T14:05:00Z', '2026-12-08T10:05:00Z');",
-        ),
-        (
-            "bundle_members",
-            "INSERT INTO bundle_members (bundle_id, task_id, position) VALUES ('BND-001', 'T001', 0);",
-        ),
-        (
-            "bundle_review_verdicts",
-            "INSERT INTO bundle_review_verdicts (verdict_id, bundle_id, review_round, angle, reviewer_id, decision, notes, recorded_at) VALUES ('VRD-001', 'BND-001', 1, 'security', 'agent:rev', 'approved', 'ok', '2026-12-08T10:06:00Z');",
         ),
     ];
 
@@ -1786,6 +1788,23 @@ fn replay_rejects_sequence_gaps_hash_chain_tamper_genesis_and_projection_errors(
                 ..
             })
         ));
+    }
+
+    // An earlier execution event requires its original reader. Neither a
+    // normal event with an unknown field nor malformed JSON is exempted.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = serde_json::to_value(prd_ev(2, Some(init_ev.id.clone()), "PRD-2")).unwrap();
+        old["payload"] = serde_json::json!({"action":"bundle_created", "data":{}});
+        let path = dir.path().join(EVENTS_LOG_FILENAME);
+        let bytes = format!("{}\n{old}\n", serde_json::to_string(&init_ev).unwrap());
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            Store::replay_from_empty(dir.path()),
+            Err(StoreError::UnsupportedExecutionHistory { line: 2 })
+        ));
+        assert_eq!(fs::read_to_string(path).unwrap(), bytes);
+        assert!(!dir.path().join(STATE_DB_FILENAME).exists());
     }
 
     // 8. Unterminated final line -> UnterminatedLine
@@ -3090,7 +3109,7 @@ fn task_revised_optimistic_cas_persists_metadata_and_replays_identically() {
 }
 
 #[test]
-fn task_revised_rejects_stale_cas_non_editable_statuses_bundles_and_invalid_inputs() {
+fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
     let lead = actor("human:lead");
@@ -3167,7 +3186,7 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_bundles_and_invalid_inpu
     };
 
     let t_cas = make_task("T001", 4);
-    let t_bundle = make_task("T002", 5);
+    let t_released = make_task("T002", 5);
     let t_blocked = make_task("T003", 6);
     let t_closed = make_task("T004", 7);
 
@@ -3588,10 +3607,10 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_bundles_and_invalid_inpu
         .unwrap();
     assert_not_editable(&t_cas, 28);
 
-    // 4. Non-terminal bundle ownership blocks edits until withdrawn
+    // 4. An ordinary lease blocks edits until released by its holder.
     store
         .transition_task(
-            &t_bundle,
+            &t_released,
             TaskStatus::Reviewed,
             None,
             lead.clone(),
@@ -3600,43 +3619,43 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_bundles_and_invalid_inpu
         .unwrap();
     store
         .transition_task(
-            &t_bundle,
+            &t_released,
             TaskStatus::Ready,
             None,
             lead.clone(),
             t0.checked_add_secs(30).unwrap(),
         )
         .unwrap();
+    let release_id = ClaimId::new("CLM-RELEASE").unwrap();
     store
-        .create_bundle(CreateBundleInput {
-            bundle_id: "BND-REV-1".to_owned(),
-            prd_id: prd_id.clone(),
-            coordinator: lead.clone(),
-            member_task_ids: vec![t_bundle.clone()],
-            review_policy: BundleReviewPolicy::default(),
-            replaces_bundle_id: None,
-            actor: lead.clone(),
+        .claim_task(ClaimTaskInput {
+            task_id: t_released.clone(),
+            claim_id: release_id.clone(),
+            holder: worker.clone(),
+            identity: ClaimIdentity::default(),
+            lease_ttl_secs: 300,
+            max_claim_age_secs: 600,
             now: t0.checked_add_secs(31).unwrap(),
         })
         .unwrap();
-    assert_not_editable(&t_bundle, 32);
+    assert_not_editable(&t_released, 32);
 
     store
-        .withdraw_bundle(WithdrawBundleInput {
-            bundle_id: "BND-REV-1".to_owned(),
-            reason: "unbundle to edit".to_owned(),
-            actor: lead.clone(),
-            now: t0.checked_add_secs(33).unwrap(),
-        })
+        .release_claim(
+            &release_id,
+            "edit task",
+            worker,
+            t0.checked_add_secs(33).unwrap(),
+        )
         .unwrap();
     store
         .revise_task(
             ReviseTaskInput {
-                task_id: t_bundle.clone(),
+                task_id: t_released.clone(),
                 expected_revision: 1,
                 expected_status: Some(TaskStatus::Ready),
                 expected_updated_at: None,
-                title: Some("Editable after withdraw".to_owned()),
+                title: Some("Editable after release".to_owned()),
                 description: None,
                 priority: None,
                 acceptance_criteria: None,
@@ -3648,7 +3667,7 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_bundles_and_invalid_inpu
             t0.checked_add_secs(34).unwrap(),
         )
         .unwrap();
-    assert_eq!(store.get_task(&t_bundle).unwrap().revision, 2);
+    assert_eq!(store.get_task(&t_released).unwrap().revision, 2);
 
     // 5. Tampered events.jsonl with illegal TaskRevised (revision gap) fails replay closed
     let tamper_dir = tempfile::tempdir().unwrap();
@@ -4049,7 +4068,7 @@ fn pre_v03_event_log_and_sqlite_projection_replay_and_upgrade_cleanly() {
                     conflict_groups_json, updated_at
                 )
                 SELECT claim_id, task_id, prd_id, holder, status, generation,
-                       bundle_claim_id, harness_name, session_id, session_tag, worktree_kind,
+                       NULL, harness_name, session_id, session_tag, worktree_kind,
                        claimed_at, lease_expires_at, max_expires_at, last_progress_seq,
                        last_renewed_progress_seq, renewed_count, conflict_files_json,
                        conflict_groups_json, updated_at

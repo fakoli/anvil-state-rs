@@ -5,7 +5,7 @@
 //! - Enforces WAL journal mode (`journal_mode = wal`), `PRAGMA foreign_keys = ON`,
 //!   `PRAGMA busy_timeout = 5000`, and `PRAGMA synchronous = NORMAL`.
 //! - Every foreign key across PRDs, tasks, claims, conflict locks, progress entries,
-//!   evidence records, execution bundles, and hash-chained events uses explicit
+//!   evidence records, and hash-chained events uses explicit
 //!   `ON DELETE RESTRICT ON UPDATE RESTRICT` to prevent destructive loss of audit history.
 
 use std::collections::BTreeSet;
@@ -46,10 +46,6 @@ const CLAIMS_ADDITIVE_COLUMNS: &[(&str, &str)] =
 
 /// Authoritative sorted list of all tables required in a valid v2 projection database.
 pub const REQUIRED_TABLES: &[&str] = &[
-    "bundle_claims",
-    "bundle_members",
-    "bundle_review_verdicts",
-    "bundles",
     "claims",
     "conflict_locks",
     "events_index",
@@ -81,7 +77,7 @@ pub struct SchemaPragmas {
 /// Full DDL for a fresh v2 Anvil State-RS projection database.
 ///
 /// Every parent-child foreign key specifies `ON DELETE RESTRICT ON UPDATE RESTRICT`
-/// so no PRD, task, claim, bundle, or chained event retaining audit history can be
+/// so no PRD, task, claim, or chained event retaining audit history can be
 /// silently deleted or rewritten.
 pub const SCHEMA_V2_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -180,78 +176,6 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 CREATE INDEX IF NOT EXISTS idx_tasks_prd_status ON tasks(prd_id, status);
 
-CREATE TABLE IF NOT EXISTS bundles (
-    bundle_id          TEXT PRIMARY KEY,
-    prd_id             TEXT NOT NULL
-                       REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
-    coordinator        TEXT NOT NULL,
-    status             TEXT NOT NULL DEFAULT 'planned'
-                       CHECK (status IN (
-                           'planned', 'active', 'in_review', 'completed',
-                           'replan_required', 'superseded', 'withdrawn'
-                       )),
-    superseded_by      TEXT
-                       REFERENCES bundles(bundle_id) ON DELETE RESTRICT ON UPDATE RESTRICT
-                       CHECK (superseded_by IS NULL OR superseded_by != bundle_id),
-    active_claim_id    TEXT
-                       REFERENCES bundle_claims(bundle_claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
-    review_policy_json TEXT NOT NULL DEFAULT '{}',
-    checkpoint_json    TEXT,
-    created_at         TEXT NOT NULL,
-    updated_at         TEXT NOT NULL,
-    FOREIGN KEY (active_claim_id, bundle_id)
-        REFERENCES bundle_claims(bundle_claim_id, bundle_id) ON DELETE RESTRICT ON UPDATE RESTRICT
-);
-
-CREATE INDEX IF NOT EXISTS idx_bundles_prd_status ON bundles(prd_id, status);
-
-CREATE TABLE IF NOT EXISTS bundle_claims (
-    bundle_claim_id  TEXT PRIMARY KEY,
-    bundle_id        TEXT NOT NULL
-                     REFERENCES bundles(bundle_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
-    holder           TEXT NOT NULL,
-    status           TEXT NOT NULL DEFAULT 'active'
-                     CHECK (status IN ('active', 'completed', 'released', 'expired', 'superseded')),
-    claimed_at       TEXT NOT NULL,
-    lease_expires_at TEXT NOT NULL,
-    max_expires_at   TEXT NOT NULL,
-    updated_at       TEXT NOT NULL,
-    UNIQUE (bundle_claim_id, bundle_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_bundle_claims_bundle_status
-    ON bundle_claims(bundle_id, status);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_bundle_claims_single_active
-    ON bundle_claims(bundle_id) WHERE status = 'active';
-
-CREATE TABLE IF NOT EXISTS bundle_members (
-    bundle_id TEXT NOT NULL
-              REFERENCES bundles(bundle_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
-    task_id   TEXT NOT NULL
-              REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
-    position  INTEGER NOT NULL CHECK (position >= 0),
-    PRIMARY KEY (bundle_id, task_id),
-    UNIQUE (bundle_id, position)
-);
-
-CREATE INDEX IF NOT EXISTS idx_bundle_members_task ON bundle_members(task_id);
-
-CREATE TABLE IF NOT EXISTS bundle_review_verdicts (
-    verdict_id   TEXT PRIMARY KEY,
-    bundle_id    TEXT NOT NULL
-                 REFERENCES bundles(bundle_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
-    review_round INTEGER NOT NULL CHECK (review_round >= 1),
-    angle        TEXT NOT NULL,
-    reviewer_id  TEXT NOT NULL,
-    decision     TEXT NOT NULL CHECK (decision IN ('approved', 'rejected')),
-    notes        TEXT,
-    recorded_at  TEXT NOT NULL,
-    UNIQUE (bundle_id, review_round, angle, reviewer_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_bundle_review_verdicts_bundle
-    ON bundle_review_verdicts(bundle_id, review_round);
-
 CREATE TABLE IF NOT EXISTS claims (
     claim_id                  TEXT PRIMARY KEY,
     task_id                   TEXT NOT NULL
@@ -262,8 +186,6 @@ CREATE TABLE IF NOT EXISTS claims (
     status                    TEXT NOT NULL
                               CHECK (status IN ('active', 'completed', 'released', 'expired', 'superseded')),
     generation                INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
-    bundle_claim_id           TEXT
-                              REFERENCES bundle_claims(bundle_claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     harness_name              TEXT,
     session_id                TEXT,
     session_tag               TEXT,
@@ -375,6 +297,8 @@ CREATE TABLE IF NOT EXISTS events_index (
     payload_json TEXT NOT NULL,
     CHECK ((seq = 1 AND parent_id IS NULL) OR (seq > 1 AND parent_id IS NOT NULL))
 );
+
+CREATE INDEX IF NOT EXISTS idx_events_action ON events_index(action);
 "#;
 
 /// Open and validate a clean v2 SQLite WAL projection connection.
@@ -690,7 +614,7 @@ fn ensure_empty_user_schema(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn verify_required_tables(conn: &Connection) -> Result<(), StoreError> {
+pub(crate) fn verify_required_tables(conn: &Connection) -> Result<(), StoreError> {
     let mut stmt = conn.prepare(
         "SELECT name FROM sqlite_master
          WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -710,6 +634,50 @@ fn verify_required_tables(conn: &Connection) -> Result<(), StoreError> {
             "v2 projection database is missing required table(s): {}",
             missing.join(", ")
         )));
+    }
+    // Older v2 projections can contain group leases whose events this version
+    // cannot replay. Check each table independently, even if foreign keys were
+    // absent or the parent table was removed. Empty tables are harmless.
+    let retired_history = || {
+        StoreError::InvalidSchema(
+            "this v2 database contains retired execution groups. Preserve it and use a compatible version to access that history".to_owned(),
+        )
+    };
+    // The tail can be ordinary even when an earlier event is unsupported.
+    // An indexed prefix lookup avoids walking the full history on each open.
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events_index WHERE action GLOB 'bundle_*')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(retired_history());
+    }
+    for table in [
+        "bundles",
+        "bundle_claims",
+        "bundle_members",
+        "bundle_review_verdicts",
+    ] {
+        if found.iter().any(|name| name.eq_ignore_ascii_case(table))
+            && conn.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(retired_history());
+        }
+    }
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('claims') WHERE name = 'bundle_claim_id' COLLATE NOCASE)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? && conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM claims WHERE bundle_claim_id IS NOT NULL)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(retired_history());
     }
     Ok(())
 }

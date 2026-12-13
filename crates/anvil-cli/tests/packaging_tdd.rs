@@ -3107,3 +3107,82 @@ fn packaging_tdd_release_container_publish_policy_and_gating_simulation() {
     );
     assert!(!manifest_bad.exists());
 }
+
+#[test]
+fn gap_trust_9_execution_bundle_review_surface_is_retired() {
+    let root = repo_root();
+    let mut paths = vec![
+        root.join("apps/web/src"),
+        root.join("contracts/api-v2.openapi.json"),
+    ];
+    for entry in fs::read_dir(root.join("crates")).unwrap() {
+        let dir = entry.unwrap().path();
+        if dir.join("Cargo.toml").is_file() {
+            paths.push(dir.join("src"));
+        }
+    }
+    // Execution groups had their own commands, MCP tools, routes, leases and
+    // events. EvidenceBundle and get_evidence_bundle are ordinary task proof.
+    let retired = [
+        "Commands::Bundle",
+        "mod bundle;",
+        "mod bundles;",
+        "BundleArgs",
+        "BundleClaim",
+        "BundleReview",
+        "BundleCreated",
+        "BundleStatus",
+        "bundle_created",
+        "bundle_review_recorded",
+        "CREATE TABLE IF NOT EXISTS bundle",
+        "CREATE TABLE bundle",
+        "execution_bundles",
+        "/bundles",
+        "create_bundle",
+        "record_bundle_review",
+        "finalize_bundle_review",
+        "claim_bundle",
+        "list_bundles",
+        "get_bundle",
+        "withdraw_bundle",
+        "checkpoint_bundle",
+        "reconcile_bundle",
+        "submit_bundle_progress",
+        "generate_bundle_packet",
+        "supersede_bundle",
+    ];
+    let mut violations = Vec::new();
+    while let Some(path) = paths.pop() {
+        assert!(!path.is_symlink(), "symlink in source tree: {path:?}");
+        if path.is_dir() {
+            paths.extend(
+                fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+            continue;
+        }
+        let bytes = fs::read(&path).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        // Only the database-open guard should know the retired layout.
+        if path != root.join("crates/anvil-store/src/schema.rs") {
+            for marker in [
+                "bundle_claim_id",
+                "bundle_members",
+                "bundle_claims",
+                "bundle_review_verdicts",
+            ] {
+                if text.contains(marker) {
+                    violations.push((path.clone(), marker));
+                }
+            }
+        }
+        if let Some(marker) = retired.into_iter().find(|marker| text.contains(marker)) {
+            violations.push((path, marker));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "retired execution surface: {violations:?}"
+    );
+}

@@ -1,4 +1,4 @@
-//! TDD integration tests for `crates/anvil-server` covering all 43 API v2 endpoints,
+//! TDD integration tests for `crates/anvil-server` covering all API v2 endpoints,
 //! single-use preview/confirm tokens, optimistic CAS digests, origin/CSRF/body-limit
 //! security guards, secret-literal refusal in settings writes, single-writer concurrency,
 //! and live loopback TCP + SSE frontier streaming (`R022`, `A003`, `T017.2`).
@@ -11,27 +11,22 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anvil_core::{
-    AcceptanceDecision, ActorId, CommandProof, EvidenceBundle, EvidenceGatePolicy, PrdId,
-    PrdStatus, ProjectId, ProofId, TaskId, TaskStatus, Timestamp, TrustList, VerificationContract,
-    VerifiedCommandResult, VerifiedProof, load_or_create_signer, parse_prd, sha256_hex,
-    sign_verified_proof,
+    ActorId, CommandProof, EvidenceBundle, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId,
+    ProofId, TaskId, TaskStatus, Timestamp, TrustList, VerificationContract, VerifiedCommandResult,
+    VerifiedProof, load_or_create_signer, parse_prd, sha256_hex, sign_verified_proof,
 };
 use anvil_protocol::v2::{
     API_V2_ACCEPTANCE_NOT_GRANTED, API_V2_ENDPOINT_COUNT, ActionConfirmation, ApiV2ErrorEnvelope,
-    BundleCheckpointConfirmRequestV2, BundleCheckpointOutcomeV2, BundleCheckpointPreviewRequestV2,
-    BundleClaimConfirmRequestV2, BundleClaimOutcomeV2, BundleClaimPreviewRequestV2,
-    BundleCreateConfirmRequestV2, BundleCreateOutcomeV2, BundleCreatePreviewRequestV2,
-    BundlesResponseV2, CatalogResponseV2, ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2,
-    ClaimRenewPreviewRequestV2, ClearableSettingFieldV2, CloseResolution,
-    ConfirmTaskActionOutcomeV2, ConflictsResponseV2, DispatchState, ExecutionConfirmation,
-    ExecutionOperation, ExecutionPreviewOperation, ExecutionPreviewRequest,
-    ExecutionPreviewResponseV2, ExecutionStatusResponseV2, FrontierEventV2,
-    GlobalSettingsResponseV2, HarnessIdV2, HarnessesResponseV2, HostDiagnosticsResponseV2,
-    HostDirectoryResponseV2, HostLogSourceV2, InboxResponseV2, LlmProviderNameV2,
-    MergeCheckResponseV2, MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2,
-    PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
-    PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDocumentResponseV2,
-    PrdReviseRequestV2, PreviewResponseV2, RepositorySnapshotResponseV2,
+    CatalogResponseV2, ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2,
+    ClearableSettingFieldV2, CloseResolution, ConfirmTaskActionOutcomeV2, ConflictsResponseV2,
+    DispatchState, ExecutionConfirmation, ExecutionOperation, ExecutionPreviewOperation,
+    ExecutionPreviewRequest, ExecutionPreviewResponseV2, ExecutionStatusResponseV2,
+    FrontierEventV2, GlobalSettingsResponseV2, HarnessIdV2, HarnessesResponseV2,
+    HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogSourceV2, InboxResponseV2,
+    LlmProviderNameV2, MergeCheckResponseV2, MetadataPreviewRequest, PlanConfirmRequestV2,
+    PlanOutcomeV2, PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind,
+    PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2,
+    PrdDocumentResponseV2, PrdReviseRequestV2, PreviewResponseV2, RepositorySnapshotResponseV2,
     ReviewTasksConfirmRequestV2, ReviewTasksOutcomeV2, ReviewTasksPreviewRequestV2,
     ScoreConfirmRequestV2, ScoreJobListResponseV2, ScoreJobStatusV2, ScorePreviewRequestV2,
     SettingsConfirmRequestV2, SettingsPreviewResponseV2, SettingsUpdateOutcomeV2,
@@ -40,8 +35,8 @@ use anvil_protocol::v2::{
 };
 use anvil_server::{AnvilServer, EnrolledRepository, ServerConfig, ServerError};
 use anvil_store::{
-    ClaimIdentity, ClaimTaskInput, CompleteBundleInput, CreateTaskInput, FinalizeBundleReviewInput,
-    ParsedPrdSyncMetadata, RecordBundleReviewInput, RecordProgressInput, Store,
+    ClaimIdentity, ClaimTaskInput, CreateTaskInput, ParsedPrdSyncMetadata, RecordProgressInput,
+    Store,
 };
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
@@ -62,7 +57,7 @@ Provide a clean local-first loopback API v2 server for Anvil State-RS.
 
 ## Goals
 
-- Serve all 43 frozen API v2 endpoints natively over Axum and SQLite.
+- Serve all API v2 endpoints natively over Axum and SQLite.
 - Enforce strict security boundaries and sub-50ms bulk SQL snapshots.
 
 ## Requirements
@@ -95,7 +90,7 @@ Build the loopback HTTP router.
 
 **Acceptance criteria:**
 
-- All 43 endpoints respond cleanly.
+- All endpoints respond cleanly.
 
 **Verification:**
 
@@ -182,7 +177,7 @@ impl TestHarness {
                     task_id: TaskId::new("T001").expect("T001"),
                     prd_id: prd_id.clone(),
                     title: "Build HTTP router".to_owned(),
-                    acceptance_criteria: vec!["All 43 endpoints respond cleanly.".to_owned()],
+                    acceptance_criteria: vec!["All endpoints respond cleanly.".to_owned()],
                     conflict_files: vec!["crates/anvil-server/src/lib.rs".to_owned()],
                     conflict_groups: vec!["server-core".to_owned()],
                     depends_on: Vec::new(),
@@ -340,7 +335,7 @@ fn rejects_non_loopback_bind_addresses() {
 }
 
 #[tokio::test]
-async fn openapi_v2_all_43_routes_mounted_and_method_enforced() {
+async fn openapi_v2_all_routes_mounted_and_method_enforced() {
     let h = TestHarness::new();
     let server = h.build_server(true);
     let router = server.router();
@@ -359,7 +354,6 @@ async fn openapi_v2_all_43_routes_mounted_and_method_enforced() {
             .replace("{repository_id}", &h.repo_id)
             .replace("{prd_id}", "default")
             .replace("{task_id}", "T001")
-            .replace("{bundle_id}", "B001")
             .replace("{job_id}", fake_job);
 
         for (method_str, _) in item.as_object().expect("path item") {
@@ -405,6 +399,29 @@ async fn openapi_v2_all_43_routes_mounted_and_method_enforced() {
     }
     assert_eq!(total_ops, API_V2_ENDPOINT_COUNT);
 
+    // All former read and mutation routes are unavailable, even with valid CSRF.
+    let retired = format!("/api/v2/repositories/{}/bundles", h.repo_id);
+    for suffix in [
+        "",
+        "/create/preview",
+        "/create/confirm",
+        "/B001/claim/preview",
+        "/B001/claim/confirm",
+        "/B001/checkpoint/preview",
+        "/B001/checkpoint/confirm",
+    ] {
+        let request = if suffix.is_empty() {
+            get_req(&retired)
+        } else {
+            post_json_req(&format!("{retired}{suffix}"), &csrf, &serde_json::json!({}))
+        };
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("retired route");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{suffix}");
+    }
     // Wrong method on GET-only route returns 405 Method Not Allowed.
     let wrong_method = Request::builder()
         .method(Method::POST)
@@ -579,19 +596,19 @@ async fn read_endpoints_match_frozen_protocol_dtos_and_security_headers() {
     assert!(prd_doc.is_default);
     assert!(prd_doc.rich_context.is_none() && prd_doc.readiness.is_none());
 
-    let (status, bundles): (_, BundlesResponseV2) = read_json(
+    let (status, missing): (_, ApiV2ErrorEnvelope) = read_json(
         router
             .clone()
             .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/bundles?prd_id=default",
+                "/api/v2/repositories/{}/tasks/default/T999/inspection",
                 h.repo_id
             )))
             .await
-            .expect("bundles"),
+            .expect("missing task"),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(bundles.plans.is_empty());
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.error.code, "task_not_found");
 
     let (status, jobs): (_, ScoreJobListResponseV2) = read_json(
         router
@@ -1662,7 +1679,7 @@ async fn rich_prd_document_withholds_sensitive_markdown_decisions_and_resolved_l
 }
 
 #[tokio::test]
-async fn prd_plan_review_score_bundle_and_execution_flows_preserve_store_parity() {
+async fn prd_plan_review_score_and_execution_flows_preserve_store_parity() {
     let h = TestHarness::new();
     let server = h.build_server(true);
     let router = server.router();
@@ -1895,88 +1912,7 @@ async fn prd_plan_review_score_bundle_and_execution_flows_preserve_store_parity(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(fetched_job.job_id, job.job_id);
 
-    // 7. Bundle create -> claim -> checkpoint preview/confirm flows.
-    let (_, b_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/bundles/create/preview", h.repo_id),
-                &csrf,
-                &BundleCreatePreviewRequestV2 {
-                    bundle_id: "B001".to_owned(),
-                    prd_id: "default".to_owned(),
-                    task_ids: vec!["T001".to_owned(), "T002".to_owned()],
-                    coordinator: None,
-                    max_tasks: 12,
-                    max_serial_stages: 6,
-                    max_reviews: 3,
-                    max_rereviews: 1,
-                    required_angles: vec![
-                        "security".to_owned(),
-                        "design".to_owned(),
-                        "verification".to_owned(),
-                    ],
-                },
-            ))
-            .await
-            .expect("bundle create prev"),
-    )
-    .await;
-    let (st, b_out): (_, BundleCreateOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/bundles/create/confirm", h.repo_id),
-                &csrf,
-                &BundleCreateConfirmRequestV2 {
-                    preview_id: b_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("bundle create confirm"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(b_out.bundle["bundle_id"].as_str(), Some("B001"));
-
-    let (_, bc_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/bundles/B001/claim/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &BundleClaimPreviewRequestV2 { bundle_id: None },
-            ))
-            .await
-            .expect("bundle claim prev"),
-    )
-    .await;
-    let (st, bc_out): (_, BundleClaimOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/bundles/B001/claim/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &BundleClaimConfirmRequestV2 {
-                    preview_id: bc_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("bundle claim confirm"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(bc_out.bundle_id, "B001");
-
-    // 8. Execution & execution metadata preview -> confirm (200 OK, real local CLI runner, acceptance = not_granted).
+    // 7. Execution & execution metadata preview -> confirm (200 OK, real local CLI runner, acceptance = not_granted).
     let (_, meta_prev): (_, ExecutionPreviewResponseV2) = read_json(
         router
             .clone()
@@ -2070,49 +2006,7 @@ async fn prd_plan_review_score_bundle_and_execution_flows_preserve_store_parity(
     assert_eq!(exec_out.acceptance, API_V2_ACCEPTANCE_NOT_GRANTED);
     assert!(exec_out.continuation.reason.contains("mock-claude-ok"));
 
-    // 9. Claim renew on bundle-owned T001 must fail closed (`409 bundle_use_bundle_lifecycle`),
-    //    proving bundle custody protection is preserved across single-task endpoints.
-    let (st, renew_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/claim/renew/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &ClaimRenewPreviewRequestV2 {
-                    claim_id: None,
-                    lease_minutes: Some(30.0),
-                },
-            ))
-            .await
-            .expect("renew prev"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, renew_err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/claim/renew/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ClaimRenewConfirmRequestV2 {
-                    preview_id: renew_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("renew confirm bundle guarded"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(renew_err.error.code, "bundle_use_bundle_lifecycle");
-
-    // 10. Event log head parity and replay equivalence remain 100% intact!
+    // 8. Event log head parity and replay equivalence remain 100% intact!
     let store = Store::open(&h.state_dir).expect("reopen store");
     let (seq, _) = store.verify_head_parity().expect("head parity intact");
     assert!(seq > 5);
@@ -3615,7 +3509,7 @@ Keep verification commands intact.
 }
 
 #[tokio::test]
-async fn non_default_prd_bare_task_ids_plan_dag_bundle_policy_and_checkpoint() {
+async fn non_default_prd_bare_task_ids_plan_dag_and_score() {
     let h = TestHarness::new();
     let server = h.build_server(true);
     let router = server.router();
@@ -3735,7 +3629,7 @@ Non-default campaign with prefixed and bare task IDs.
 
 ## Requirements
 
-- R001: Auth v2 tasks plan and bundle cleanly.
+- R001: Auth v2 tasks plan cleanly.
 
 ## Features
 
@@ -4021,325 +3915,6 @@ Wire middleware.
     )
     .await;
     assert!(sc_zero_prev.title.contains("0 task"));
-
-    // 5. Bundle create policy bounds (NO silent clamping!) and bare task IDs under non-default PRD.
-    // Out-of-bounds max_reviews=0, max_tasks=500, max_serial_stages=0, duplicate task_ids, >64 task_ids -> 400.
-    let bad_bundles = [
-        BundleCreatePreviewRequestV2 {
-            bundle_id: "B-BAD1".to_owned(),
-            prd_id: "auth-v2".to_owned(),
-            task_ids: vec!["T010".to_owned()],
-            coordinator: None,
-            required_angles: Vec::new(),
-            max_reviews: 0,
-            max_rereviews: 1,
-            max_tasks: 12,
-            max_serial_stages: 6,
-        },
-        BundleCreatePreviewRequestV2 {
-            bundle_id: "B-BAD2".to_owned(),
-            prd_id: "auth-v2".to_owned(),
-            task_ids: vec!["T010".to_owned()],
-            coordinator: None,
-            required_angles: Vec::new(),
-            max_reviews: 3,
-            max_rereviews: 1,
-            max_tasks: 500,
-            max_serial_stages: 6,
-        },
-        BundleCreatePreviewRequestV2 {
-            bundle_id: "B-BAD3".to_owned(),
-            prd_id: "auth-v2".to_owned(),
-            task_ids: vec!["T010".to_owned(), "auth-v2:T010".to_owned()],
-            coordinator: None,
-            required_angles: Vec::new(),
-            max_reviews: 3,
-            max_rereviews: 1,
-            max_tasks: 12,
-            max_serial_stages: 6,
-        },
-        BundleCreatePreviewRequestV2 {
-            bundle_id: "B-BAD4".to_owned(),
-            prd_id: "auth-v2".to_owned(),
-            task_ids: (1..=65).map(|i| format!("T{i:03}")).collect(),
-            coordinator: None,
-            required_angles: Vec::new(),
-            max_reviews: 3,
-            max_rereviews: 1,
-            max_tasks: 64,
-            max_serial_stages: 6,
-        },
-    ];
-    for bad in bad_bundles {
-        assert_eq!(
-            router
-                .clone()
-                .oneshot(post_json_req(
-                    &format!("/api/v2/repositories/{}/bundles/create/preview", h.repo_id),
-                    &csrf,
-                    &bad,
-                ))
-                .await
-                .expect("bad bundle")
-                .status(),
-            StatusCode::BAD_REQUEST
-        );
-    }
-
-    // Valid bundle create with bare task IDs ["T010", "T011"] under `prd_id: "auth-v2"`!
-    let (st, b_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/bundles/create/preview", h.repo_id),
-                &csrf,
-                &BundleCreatePreviewRequestV2 {
-                    bundle_id: "B-AUTH-1".to_owned(),
-                    prd_id: "auth-v2".to_owned(),
-                    task_ids: vec!["T010".to_owned(), "T011".to_owned()],
-                    coordinator: None,
-                    required_angles: Vec::new(),
-                    max_reviews: 3,
-                    max_rereviews: 1,
-                    max_tasks: 12,
-                    max_serial_stages: 6,
-                },
-            ))
-            .await
-            .expect("auth bundle prev"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, b_out): (_, BundleCreateOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/bundles/create/confirm", h.repo_id),
-                &csrf,
-                &BundleCreateConfirmRequestV2 {
-                    preview_id: b_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("auth bundle conf"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(b_out.bundle["bundle_id"], "B-AUTH-1");
-
-    // Duplicate bundle_id rejected at preview with 409 bundle_already_exists.
-    let (st_dup_b, dup_b_err): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/bundles/create/preview", h.repo_id),
-                &csrf,
-                &BundleCreatePreviewRequestV2 {
-                    bundle_id: "B-AUTH-1".to_owned(),
-                    prd_id: "auth-v2".to_owned(),
-                    task_ids: vec!["T010".to_owned()],
-                    coordinator: None,
-                    required_angles: Vec::new(),
-                    max_reviews: 3,
-                    max_rereviews: 1,
-                    max_tasks: 12,
-                    max_serial_stages: 6,
-                },
-            ))
-            .await
-            .expect("dup bundle"),
-    )
-    .await;
-    assert_eq!(st_dup_b, StatusCode::CONFLICT);
-    assert_eq!(dup_b_err.error.code, "bundle_already_exists");
-
-    // 6. Drive B-AUTH-1 to `completed` and exercise real `bundles/{id}/checkpoint/preview` & `confirm`!
-    let (_, bc_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/bundles/B-AUTH-1/claim/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &BundleClaimPreviewRequestV2::default(),
-            ))
-            .await
-            .expect("bc prev"),
-    )
-    .await;
-    let (st, _): (_, BundleClaimOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/bundles/B-AUTH-1/claim/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &BundleClaimConfirmRequestV2 {
-                    preview_id: bc_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("bc conf"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let now = Timestamp::now();
-    let v_keys = h._tmp.path().join("b_ver_keys");
-    let v_signer = load_or_create_signer(&v_keys).expect("v signer");
-    let v_trust = TrustList::from_entries([v_signer.public_key_hex()]);
-    let v_actor = ActorId::new("agent:bundle-verifier").expect("v actor");
-    for (tid_s, cmd_prf, ver_prf) in [
-        ("auth-v2:T010", "PRF-BC1", "PRF-BV1"),
-        ("auth-v2:T011", "PRF-BC2", "PRF-BV2"),
-    ] {
-        let tid = TaskId::new(tid_s).expect("tid");
-        let task = store.get_task(&tid).expect("task");
-        let cid = task.active_claim_id.expect("member claim");
-        store
-            .record_progress(RecordProgressInput {
-                claim_id: cid.clone(),
-                task_id: tid.clone(),
-                actor: h.actor.clone(),
-                expected_generation: None,
-                session_id: None,
-                phase: "implementation".to_owned(),
-                summary: "Completed member task".to_owned(),
-                files_touched: Vec::new(),
-                now,
-            })
-            .expect("member progress");
-        store
-            .submit_evidence(
-                &tid,
-                &cid,
-                EvidenceBundle {
-                    command_proofs: vec![CommandProof {
-                        id: ProofId::new(cmd_prf).expect("cmd prf"),
-                        command: "cargo test -p anvil-server".to_owned(),
-                        exit_code: 0,
-                        stdout_sha256: sha256_hex(b"ok"),
-                        stderr_sha256: sha256_hex(b""),
-                        duration_ms: 5,
-                        recorded_at: now,
-                        working_dir_rel: None,
-                    }],
-                    diff_proofs: Vec::new(),
-                    assertion_proofs: Vec::new(),
-                },
-                h.actor.clone(),
-                now,
-            )
-            .expect("submit member");
-        let mut vp = VerifiedProof {
-            id: ProofId::new(ver_prf).expect("vp"),
-            task_id: tid,
-            claim_id: cid,
-            verifier_id: v_actor.clone(),
-            verified_at: now,
-            results: vec![VerifiedCommandResult {
-                command: "cargo test -p anvil-server".to_owned(),
-                expected_exit_code: 0,
-                actual_exit_code: 0,
-                stdout_sha256: sha256_hex(b"ok"),
-                stderr_sha256: sha256_hex(b""),
-                output_sha256: sha256_hex(b"ok"),
-                duration_ms: 5,
-                timed_out: false,
-                truncated: false,
-                passed: true,
-            }],
-            all_passed: true,
-            algorithm: String::new(),
-            public_key: String::new(),
-            signer_id: String::new(),
-            signature: String::new(),
-        };
-        sign_verified_proof(&v_signer, &mut vp).expect("sign vp");
-        store
-            .record_verification(vp, &v_trust, v_actor.clone(), now)
-            .expect("record vp");
-    }
-    store
-        .complete_bundle(CompleteBundleInput {
-            bundle_id: "B-AUTH-1".to_owned(),
-            actor: h.actor.clone(),
-            now,
-        })
-        .expect("complete bundle");
-    for (angle, reviewer) in [
-        ("correctness", "agent:rev-1"),
-        ("security", "agent:rev-2"),
-        ("architecture", "agent:rev-3"),
-    ] {
-        store
-            .record_bundle_review(RecordBundleReviewInput {
-                bundle_id: "B-AUTH-1".to_owned(),
-                review_round: 1,
-                angle: angle.to_owned(),
-                decision: AcceptanceDecision::Approved,
-                notes: Some("PASS".to_owned()),
-                reviewer: ActorId::new(reviewer).expect("rev"),
-                now,
-            })
-            .expect("record review");
-    }
-    store
-        .finalize_bundle_review(FinalizeBundleReviewInput {
-            bundle_id: "B-AUTH-1".to_owned(),
-            actor: h.actor.clone(),
-            now,
-        })
-        .expect("finalize bundle");
-
-    let (st, ck_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/bundles/B-AUTH-1/checkpoint/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &BundleCheckpointPreviewRequestV2 {
-                    bundle_id: Some("B-AUTH-1".to_owned()),
-                    commit_sha: Some("abcdef1234567890".to_owned()),
-                    pr_url: Some("https://github.com/example/repo/pull/42".to_owned()),
-                },
-            ))
-            .await
-            .expect("ck prev"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, ck_out): (_, BundleCheckpointOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/bundles/B-AUTH-1/checkpoint/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &BundleCheckpointConfirmRequestV2 {
-                    preview_id: ck_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("ck conf"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(ck_out.ok);
-    assert_eq!(ck_out.bundle_id, "B-AUTH-1");
-    assert_eq!(ck_out.commit_sha.as_deref(), Some("abcdef1234567890"));
 }
 
 #[tokio::test]
@@ -4638,12 +4213,12 @@ Deliver multi-PRD wire parity for the workbench SPA.
 
 ## Goals
 
-- Align PRD refs, dependency refs, features, closures, review blockers, and bundle counts.
+- Align PRD refs, dependency refs, features, closures, and review blockers.
 
 ## Requirements
 
 - R001: Emit canonical SPA wire projections for non-default PRDs.
-- R002: Surface structured bundle counts and coordinator state.
+- R002: Surface the status of ordinary tasks.
 
 ## Features
 
@@ -4653,9 +4228,9 @@ Align task and PRD references across snapshots.
 
 **Requirements:** R001
 
-### F002: Bundle Telemetry
+### F002: Task Telemetry
 
-Surface structured bundle plans for BundlesLens.
+Surface task status for the workbench.
 
 **Requirements:** R002
 
@@ -4696,18 +4271,18 @@ Emit structured dependency_refs.
 
 - `cargo test -p anvil-server`
 
-### T003: Expose bundle counts
+### T003: Expose task status
 
 **Feature:** F002
 **Priority:** medium
 **Type:** feature
 **Likely files:** crates/anvil-server/src/snapshot.rs
 
-Emit bundle counts and structured coordinator objects.
+Emit task status and structured ownership.
 
 **Acceptance criteria:**
 
-- BundlesLens renders counts and Claim Bundle button accurately.
+- Workbench renders task status accurately.
 
 **Verification:**
 
@@ -4732,7 +4307,7 @@ Duplicate placeholder task closed for wire testing.
 "#;
 
 #[tokio::test]
-async fn multi_prd_snapshot_dag_features_closures_review_blockers_and_bundles_wire_parity() {
+async fn multi_prd_snapshot_dag_features_closures_review_blockers_wire_parity() {
     let h = TestHarness::new();
     let store = Store::open(&h.state_dir).expect("open store");
     let now = Timestamp::now();
@@ -4786,7 +4361,7 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_and_bundles_wi
     let specs: &[(&str, &str, Vec<&str>)] = &[
         ("auth-v2:T001", "Align task refs", vec![]),
         ("auth-v2:T002", "Emit dependency refs", vec!["auth-v2:T001"]),
-        ("auth-v2:T003", "Expose bundle counts", vec![]),
+        ("auth-v2:T003", "Expose task status", vec![]),
         (
             "auth-v2:T004",
             "Legacy duplicate cleanup",
@@ -4822,7 +4397,7 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_and_bundles_wi
             .expect("ready auth task");
     }
 
-    // Move `default:T001` to `needs_review` WITH evidence (not bundle-owned -> no review blocker).
+    // Move `default:T001` to `needs_review` WITH evidence (no review blocker).
     let t1_id = TaskId::new("T001").expect("T001");
     store
         .transition_task(&t1_id, TaskStatus::Reviewed, None, h.actor.clone(), now)
@@ -5001,93 +4576,19 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_and_bundles_wi
     .await;
     assert_eq!(st_c4, StatusCode::OK);
 
-    // Create & claim active bundle `B-WIRE-1` (members: T001, T002), advance auth-v2:T001 to needs_review.
-    for (bid, task_ids) in [
-        ("B-WIRE-1", vec!["T001".to_owned(), "T002".to_owned()]),
-        ("B-WIRE-2", vec!["T003".to_owned()]),
-    ] {
-        let (st_bp, bp): (_, PreviewResponseV2) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
-                    &format!("/api/v2/repositories/{}/bundles/create/preview", h.repo_id),
-                    &csrf,
-                    &BundleCreatePreviewRequestV2 {
-                        bundle_id: bid.to_owned(),
-                        prd_id: "auth-v2".to_owned(),
-                        task_ids,
-                        coordinator: None,
-                        required_angles: Vec::new(),
-                        max_reviews: 3,
-                        max_rereviews: 1,
-                        max_tasks: 12,
-                        max_serial_stages: 6,
-                    },
-                ))
-                .await
-                .expect("bundle create prev"),
-        )
-        .await;
-        assert_eq!(st_bp, StatusCode::OK);
-        let (st_bc, _): (_, BundleCreateOutcomeV2) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req(
-                    &format!("/api/v2/repositories/{}/bundles/create/confirm", h.repo_id),
-                    &csrf,
-                    &BundleCreateConfirmRequestV2 {
-                        preview_id: bp.preview_id,
-                        confirmed: true,
-                    },
-                ))
-                .await
-                .expect("bundle create conf"),
-        )
-        .await;
-        assert_eq!(st_bc, StatusCode::OK);
-    }
-    let (_, bclm_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/bundles/B-WIRE-1/claim/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &BundleClaimPreviewRequestV2::default(),
-            ))
-            .await
-            .expect("bundle claim prev"),
-    )
-    .await;
-    let (st_bclm, _): (_, BundleClaimOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/bundles/B-WIRE-1/claim/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &BundleClaimConfirmRequestV2 {
-                    preview_id: bclm_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("bundle claim conf"),
-    )
-    .await;
-    assert_eq!(st_bclm, StatusCode::OK);
-
-    // Move bundle member `auth-v2:T001` into `needs_review` so it triggers `workflow.review_blockers`.
     let auth_t1 = TaskId::new("auth-v2:T001").expect("auth T001");
-    let auth_t1_claim = store
-        .get_task(&auth_t1)
-        .expect("get auth T001")
-        .active_claim_id
-        .expect("bundle member claim");
+    let auth_t1_claim = anvil_core::ClaimId::new("CLM-WIRE-A1").expect("cid");
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: auth_t1.clone(),
+            claim_id: auth_t1_claim.clone(),
+            holder: h.actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 14_400,
+            identity: ClaimIdentity::default(),
+            now,
+        })
+        .expect("claim auth T001");
     store
         .record_progress(RecordProgressInput {
             claim_id: auth_t1_claim.clone(),
@@ -5263,21 +4764,14 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_and_bundles_wi
         }
     }
 
-    // 1f. workflow.review_blockers flags bundle-owned needs_review task, omits non-bundle task with evidence.
+    // 1f. Evidence-backed tasks in both PRDs remain individually reviewable.
     let blockers = snap.workflow["review_blockers"]
         .as_object()
         .expect("workflow.review_blockers");
-    let auth_t1_blocker = blockers
-        .get("auth-v2:T001")
-        .and_then(Value::as_str)
-        .expect("bundle-owned needs_review task must appear in workflow.review_blockers");
-    assert!(
-        auth_t1_blocker.contains("B-WIRE-1"),
-        "expected bundle ID in review blocker, got: {auth_t1_blocker}"
-    );
+    assert!(!blockers.contains_key("auth-v2:T001"));
     assert!(
         !blockers.contains_key("default:T001"),
-        "non-bundle needs_review task with evidence must not be review-blocked"
+        "needs_review task with evidence must not be review-blocked"
     );
 
     // 1g. workflow.closures and task.closure populated with canonical resolution and duplicate_of refs.
@@ -5310,54 +4804,6 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_and_bundles_wi
     assert_eq!(
         find_task("auth-v2", "T004")["closure"]["resolution"].as_str(),
         Some("duplicate")
-    );
-
-    // 2. Assert GET /bundles returns structured `counts` and structured `coordinator` objects.
-    let (b_status, bundles): (_, BundlesResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/bundles?prd_id=auth-v2",
-                h.repo_id
-            )))
-            .await
-            .expect("list bundles"),
-    )
-    .await;
-    assert_eq!(b_status, StatusCode::OK);
-    let b1 = bundles
-        .plans
-        .iter()
-        .find(|p| p.get("bundle_id").and_then(Value::as_str) == Some("B-WIRE-1"))
-        .expect("B-WIRE-1 plan");
-    assert_eq!(b1["counts"]["total"].as_u64(), Some(2));
-    assert_eq!(b1["counts"]["runnable"].as_u64(), Some(0));
-    assert_eq!(b1["counts"]["pending_review"].as_u64(), Some(1));
-    assert_eq!(b1["counts"]["completed"].as_u64(), Some(0));
-    let b1_coord = b1["coordinator"]
-        .as_object()
-        .expect("B-WIRE-1 coordinator must be structured object");
-    assert_eq!(b1_coord["actor"].as_str(), Some(h.actor.as_str()));
-    assert_eq!(b1_coord["claim_status"].as_str(), Some("active"));
-    assert!(b1_coord["claim_id"].as_str().is_some());
-    assert!(b1_coord["lease_expires_at"].as_str().is_some());
-
-    let b2 = bundles
-        .plans
-        .iter()
-        .find(|p| p.get("bundle_id").and_then(Value::as_str) == Some("B-WIRE-2"))
-        .expect("B-WIRE-2 plan");
-    assert_eq!(b2["counts"]["total"].as_u64(), Some(1));
-    assert_eq!(b2["counts"]["runnable"].as_u64(), Some(1));
-    assert_eq!(b2["counts"]["pending_review"].as_u64(), Some(0));
-    assert_eq!(b2["counts"]["completed"].as_u64(), Some(0));
-    let b2_coord = b2["coordinator"]
-        .as_object()
-        .expect("B-WIRE-2 coordinator must be structured object");
-    assert_eq!(b2_coord["actor"].as_str(), Some(h.actor.as_str()));
-    assert!(
-        b2_coord["claim_status"].is_null(),
-        "planned bundle coordinator.claim_status must be null so BundlesLens enables Claim Bundle"
     );
 }
 

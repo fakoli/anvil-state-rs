@@ -625,7 +625,7 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     expect(linkedRequests).toEqual([]);
     await page.getByRole("tab", { name: "Write" }).click();
 
-    // Re-approve default PRD after material edit (draft -> reviewed -> approved) so downstream Bundle/Plan workflows succeed.
+    // Re-approve default PRD after material edit (draft -> reviewed -> approved) so downstream Plan workflows succeed.
     const markReviewedBtn = page.getByRole("button", { name: "Mark Reviewed" });
     if (await markReviewedBtn.isVisible()) {
       await markReviewedBtn.click();
@@ -744,7 +744,7 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     await expect(claimsRegion).toBeVisible();
 
     const activeClaims = claimsRegion.getByLabel("Active claims");
-    const t2Card = activeClaims.locator(".bundle-card", { hasText: "T002" });
+    const t2Card = activeClaims.locator(".lens-card", { hasText: "T002" });
     await expect(t2Card).toBeVisible();
 
     // Renew T002's active claim lease via Preview -> Confirm.
@@ -775,47 +775,32 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     guards.assertClean();
   });
 
-  test("J08: Execution Bundles (Create Bundle -> Claim Bundle -> Checkpoint Bundle confirm)", async ({
+  test("J08: A retired bundle link opens the workspace without bundle actions or requests", async ({
     page,
   }) => {
     const guards = attachStrictGuards(page);
-    await waitForConnectedWorkbench(page);
-    await selectRepository(page, "Alpha App");
-
-    await page.getByRole("button", { name: "Bundles" }).click();
-    const bundlesRegion = page.getByRole("region", { name: "Execution Bundles" });
-    await expect(bundlesRegion).toBeVisible();
-
-    // Create Bundle B001 containing ready task T004.
-    await bundlesRegion.getByRole("button", { name: "Create Bundle" }).click();
-    const createForm = bundlesRegion.locator('form[aria-label="Create execution bundle form"]');
-    await expect(createForm).toBeVisible();
-    await createForm.locator("#bundle-create-id-input").fill("B001");
-    await createForm.getByRole("button", { name: /T004/ }).click();
-    await createForm.getByRole("button", { name: "Preview Create Bundle" }).click();
-    await confirmActionModal(page);
-
-    await expect(bundlesRegion.getByText("B001").first()).toBeVisible({ timeout: 15_000 });
-
-    // Claim Bundle B001.
-    await bundlesRegion.getByRole("button", { name: /Claim Bundle/i }).first().click();
-    await confirmActionModal(page);
-    await expect(bundlesRegion.getByText(/active|claimed/i).first()).toBeVisible({
-      timeout: 15_000,
+    const retiredRequests: string[] = [];
+    page.on("request", (request) => {
+      const { pathname } = new URL(request.url());
+      if (pathname.includes("/api/v2/") && pathname.split("/").includes("bundles")) {
+        retiredRequests.push(pathname);
+      }
     });
 
-    // Checkpoint completed Bundle B000 with synthetic PR URL.
-    await expect(bundlesRegion.getByText("B000").first()).toBeVisible();
-    await bundlesRegion.getByRole("button", { name: "Checkpoint B000" }).click();
-    const prInput = bundlesRegion
-      .locator('input[type="url"], input[placeholder*="https://"]')
-      .first();
-    await expect(prInput).toBeVisible();
-    await prInput.fill("https://example.test/org/alpha-app/pull/42");
-    await bundlesRegion.getByRole("button", { name: "Preview Checkpoint" }).click();
-    await confirmActionModal(page);
-    await expect(page.getByText(/Checkpointed bundle B000/i)).toBeVisible({ timeout: 15_000 });
+    await waitForConnectedWorkbench(page, "/bundles/B001?lens=bundles");
+    await selectRepository(page, "Alpha App");
+    await expect(page.getByRole("button", { name: "Bundles" })).toHaveCount(0);
+    await page.keyboard.press("Control+k");
+    const palette = page.getByRole("dialog", { name: "Command palette" });
+    await expect(palette).toBeVisible();
+    await expect(palette.getByText(/Execution Bundles/i)).toHaveCount(0);
+    await page.keyboard.press("Escape");
 
+    await page.getByText("Build request middleware").first().click();
+    await expect(page.getByRole("tab", { name: /Review & Evidence/i })).toBeVisible();
+    await page.getByRole("button", { name: /Review Inbox/i }).click();
+    await expect(page.getByRole("region", { name: "Cross-repository Review Inbox" })).toBeVisible();
+    expect(retiredRequests).toEqual([]);
     guards.assertClean();
   });
 

@@ -315,7 +315,7 @@ mod rich_revisions {
     }
 
     #[test]
-    fn lean_events_and_snapshot_keep_their_pre_rich_digests() {
+    fn lean_events_and_surviving_snapshot_fields_keep_their_pre_rich_digests() {
         let (dir, store, id, at) = fixture();
         for title in ["First", "Revised"] {
             sync(
@@ -328,14 +328,28 @@ mod rich_revisions {
         let events = fs::read_to_string(store.events_log_path()).unwrap();
         assert!(!events.contains("rich_context"));
         assert!(!events.contains("rich_reference_bindings"));
-        let before = store.canonical_snapshot().unwrap().state_sha256;
-        // Exact event and projection digests from the pre-rich event format.
+        let snapshot = store.canonical_snapshot().unwrap();
+        let before = snapshot.state_sha256;
         assert_eq!(
-            (sha256_hex(events.as_bytes()), before.clone()),
-            (
-                "76eb7ce2b5192aeb11fcf54b93529b581cef89f18f375a8aab35e22990276b63".to_owned(),
-                "05bdcbebf6367479e04699d61143d695880cc57e7b6b1283f640c81eb29c9b41".to_owned()
-            )
+            sha256_hex(events.as_bytes()),
+            "76eb7ce2b5192aeb11fcf54b93529b581cef89f18f375a8aab35e22990276b63"
+        );
+        // Reconstruct the pre-rich fixture by adding back only the four retired
+        // empty tables. This pins every surviving field to the original digest.
+        let mut historical = serde_json::to_value(snapshot.document).unwrap();
+        for table in [
+            "bundles",
+            "bundle_claims",
+            "bundle_members",
+            "bundle_review_verdicts",
+        ] {
+            assert!(historical.get(table).is_none());
+            historical[table] = serde_json::json!([]);
+        }
+        assert_eq!(
+            anvil_core::domain_separated_sha256(anvil_core::DOMAIN_STATE_SNAPSHOT, &historical)
+                .unwrap(),
+            "05bdcbebf6367479e04699d61143d695880cc57e7b6b1283f640c81eb29c9b41"
         );
         let (_, report) = Store::replay_from_empty(dir.path()).unwrap();
         assert_eq!(report.state_sha256, before);
@@ -1580,7 +1594,7 @@ mod backup {
             .insert("unknown_field".to_owned(), serde_json::json!(true));
         assert!(serde_json::from_value::<SnapshotBackupManifest>(bad_manifest).is_err());
 
-        // Replay restore recovers an identical canonical database state across all 15 tables!
+        // Replay restore recovers an identical canonical database state across all projected tables.
         let (restored_store, restore_report) =
             restore_from_snapshot_backup(&backup_dir, &restored_dir).unwrap();
         assert!(restore_report.matched_backup_db_snapshot);
@@ -1832,7 +1846,33 @@ mod backup {
         .unwrap();
         assert!(verify_snapshot_backup(&tampered_manifest_dir).is_err());
 
-        // 7. Symlinked backup directory fails closed on Unix
+        // 7. Retired rows must not vanish from the verified snapshot even when
+        // the file checksum matches and the ordinary projection is unchanged.
+        let retired_dir = dir.path().join("backup-retired-lease");
+        copy_backup_dir(&backup_dir, &retired_dir);
+        let db = retired_dir.join(SNAPSHOT_DB_FILENAME);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE bundle_claims (id TEXT PRIMARY KEY);
+                 INSERT INTO bundle_claims VALUES ('BCLM-001');",
+            )
+            .unwrap();
+        let mut modified = report.manifest.clone();
+        modified.db_sha256 = sha256_hex(&fs::read(db).unwrap());
+        fs::write(
+            retired_dir.join(SNAPSHOT_MANIFEST_FILENAME),
+            serde_json::to_vec(&modified).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_snapshot_backup(&retired_dir),
+            Err(StoreError::InvalidSchema(reason)) if reason.contains("retired execution groups")
+        ));
+        assert!(restore_from_snapshot_backup(&retired_dir, &clean_target).is_err());
+        assert!(!clean_target.join("state.db").exists());
+
+        // 8. Symlinked backup directory fails closed on Unix
         #[cfg(unix)]
         {
             let sym_backup = dir.path().join("symlink-backup");

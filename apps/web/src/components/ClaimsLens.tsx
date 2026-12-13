@@ -83,8 +83,8 @@ export function ClaimsLens({
                   const canRelease = workflowEnabled && releasableTaskKeys.has(taskKey);
 
                   return (
-                    <div key={claim.claim_id} className="bundle-card">
-                      <div className="bundle-card-top">
+                    <div key={claim.claim_id} className="lens-card">
+                      <div className="lens-card-top">
                         <div className="claim-detail-badges">
                           <span className="task-id-pill">{taskKey}</span>
                           {claim.branch && (
@@ -140,8 +140,8 @@ export function ClaimsLens({
                 {conflictGroups.map((group) => {
                   const activeTasks = group.active_task_ids ?? [];
                   return (
-                    <div key={group.id} className="bundle-card">
-                      <div className="bundle-card-top">
+                    <div key={group.id} className="lens-card">
+                      <div className="lens-card-top">
                         <strong>{group.name}</strong>
                         <span className={`rev-pill ${activeTasks.length > 0 ? "is-alert" : ""}`}>
                           {activeTasks.length > 0

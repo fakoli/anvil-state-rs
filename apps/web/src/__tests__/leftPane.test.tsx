@@ -24,8 +24,12 @@ function passiveSource(): FrontierEventSourceLike {
   };
 }
 
-describe("LeftPane, PRD selector, StagesView, and BundlesLens", () => {
-  it("switches PRDs, collapses StagesView bands, filters tasks, clears stale selection, and claims bundles", async () => {
+describe("LeftPane, PRD selector, and StagesView", () => {
+  it("opens the workspace from a retired link, switches PRDs, filters tasks, and clears stale selection", async ({ onTestFinished }) => {
+    const originalUrl = window.location.href;
+    window.history.replaceState(null, "", "?lens=bundles#B001");
+    onTestFinished(() => window.history.replaceState(null, "", originalUrl));
+
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/api/v2/catalog")) {
@@ -155,36 +159,6 @@ describe("LeftPane, PRD selector, StagesView, and BundlesLens", () => {
           markdown: "# UI Spec\nDetails here.",
         });
       }
-      if (url.includes(`/bundles`) && !url.includes("/claim/")) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          project_id: "anvil-ui-v2",
-          plans: [
-            {
-              bundle_id: "B001",
-              status: "planned",
-              counts: { total: 2, runnable: 1, pending_review: 0, completed: 0 },
-              coordinator: {},
-            },
-          ],
-          truncated: false,
-          pagination: {},
-        });
-      }
-      if (url.endsWith(`/bundles/B001/claim/preview`)) {
-        return jsonResponse({
-          preview_id: "p".repeat(43),
-          title: "Claim bundle B001",
-          details: ["Acquire coordinator lease on B001"],
-          requires_confirmation: true,
-          requires_reason: false,
-          resolutions: [],
-        });
-      }
-      if (url.endsWith(`/bundles/B001/claim/confirm`)) {
-        return jsonResponse({ ok: true, bundle_id: "B001" });
-      }
       return jsonResponse({});
     });
 
@@ -226,18 +200,8 @@ describe("LeftPane, PRD selector, StagesView, and BundlesLens", () => {
       expect(screen.getByText(/# UI Spec/)).toBeTruthy();
     });
 
-    // Open Bundles lens and trigger Preview -> Confirm claim
-    fireEvent.click(screen.getByRole("button", { name: "Bundles" }));
-    await waitFor(() => {
-      expect(screen.getByText("B001")).toBeTruthy();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Claim Bundle" }));
-    await waitFor(() => {
-      expect(screen.getByRole("dialog")).toBeTruthy();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).toBeNull();
-    });
+    expect(screen.queryByRole("button", { name: "Bundles" })).toBeNull();
+    const requests = fetchMock.mock.calls.map(([input]) => new URL(String(input), window.location.href));
+    expect(requests.some(({ pathname }) => pathname.split("/").includes("bundles"))).toBe(false);
   });
 });

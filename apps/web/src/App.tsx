@@ -2,10 +2,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { AnvilApiClient, ApiV2ClientError } from "./api/client";
 import type {
   ActionConfirmation,
-  BundleCheckpointOutcomeV2,
-  BundleCheckpointPreviewRequestV2,
-  BundleCreatePreviewRequestV2,
-  BundlesResponseV2,
   CatalogResponseV2,
   ConflictsResponseV2,
   ExecutionOptions,
@@ -33,7 +29,6 @@ import { useFrontierEvents } from "./api/useFrontierEvents";
 import type { UseFrontierEventsOptions } from "./api/useFrontierEvents";
 import { ActionConfirmModal } from "./components/ActionConfirmModal";
 import type { ConfirmModalPreview } from "./components/ActionConfirmModal";
-import { BundlesLens } from "./components/BundlesLens";
 import { CasConfirmModal } from "./components/CasConfirmModal";
 import type { CasConflictState } from "./components/CasConfirmModal";
 import { ClaimsLens } from "./components/ClaimsLens";
@@ -86,9 +81,6 @@ type PendingModal =
       action: PrdActionPreviewRequestV2;
       preview: ConfirmModalPreview;
     }
-  | { kind: "bundle"; repoId: string; bundleId: string; preview: ConfirmModalPreview }
-  | { kind: "bundle_create"; repoId: string; bundleId: string; preview: ConfirmModalPreview }
-  | { kind: "bundle_checkpoint"; repoId: string; bundleId: string; preview: ConfirmModalPreview }
   | { kind: "prd_create"; repoId: string; prdId: string; preview: ConfirmModalPreview }
   | { kind: "score"; repoId: string; preview: ConfirmModalPreview }
   | { kind: "plan"; repoId: string; prdId: string; preview: ConfirmModalPreview }
@@ -186,13 +178,11 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   const [snapshot, setSnapshot] = useState<RepositorySnapshotResponseV2 | null>(null);
   const [taskInspection, setTaskInspection] = useState<TaskInspectionResponseV2 | null>(null);
   const [prdDocument, setPrdDocument] = useState<PrdDocumentResponseV2 | null>(null);
-  const [bundles, setBundles] = useState<BundlesResponseV2 | null>(null);
   const [conflicts, setConflicts] = useState<ConflictsResponseV2 | null>(null);
   const [frontierLog, setFrontierLog] = useState<FrontierEventV2[]>([]);
 
   const [loading, setLoading] = useState<boolean>(true);
   const [snapshotLoading, setSnapshotLoading] = useState<boolean>(false);
-  const [bundlesLoading, setBundlesLoading] = useState<boolean>(false);
   const [conflictsLoading, setConflictsLoading] = useState<boolean>(false);
   const [rightLoading, setRightLoading] = useState<boolean>(false);
   const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
@@ -212,9 +202,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   const [scoreJobsByRepoId, setScoreJobsByRepoId] = useState<Record<string, ScoreJobStatusV2[]>>(
     {},
   );
-  const [bundleCheckpointsByRepoId, setBundleCheckpointsByRepoId] = useState<
-    Record<string, Record<string, BundleCheckpointOutcomeV2>>
-  >({});
   const [executionByTaskKey, setExecutionByTaskKey] = useState<
     Record<string, ExecutionStatusResponseV2>
   >({});
@@ -236,19 +223,16 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     inbox?: string;
     snapshot?: string;
     right?: string;
-    bundles?: string;
     conflicts?: string;
   }>({});
   const [catalogAuthError, setCatalogAuthError] = useState<boolean>(false);
   const [refreshTick, setRefreshTick] = useState(0);
-  const [bundlesAfterCursor, setBundlesAfterCursor] = useState<string | undefined>(undefined);
 
   const bootstrapSeqRef = useRef(0);
   const selectionSeqRef = useRef(0);
   const inboxSeqRef = useRef(0);
   const settingsSeqRef = useRef(0);
   const rightSeqRef = useRef(0);
-  const bundlesSeqRef = useRef(0);
   const conflictsSeqRef = useRef(0);
   const mergeCheckSeqRef = useRef(0);
   const scoreJobsSeqRef = useRef(0);
@@ -296,7 +280,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   } | null>(null);
 
   const errorMessage =
-    errors.catalog ?? errors.snapshot ?? errors.right ?? errors.bundles ?? errors.inbox ?? null;
+    errors.catalog ?? errors.snapshot ?? errors.right ?? errors.inbox ?? null;
 
   const refreshInbox = useCallback(
     async (signal?: AbortSignal) => {
@@ -590,38 +574,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
 
     return () => controller.abort();
   }, [client, selectedRepoId, rightMode, refreshTick]);
-
-  // Bundles lens fetch
-  useEffect(() => {
-    if (activeLens !== "bundles" || !selectedRepoId) {
-      return;
-    }
-    const seq = ++bundlesSeqRef.current;
-    const controller = new AbortController();
-    setBundlesLoading(true);
-    void client
-      .listBundles(
-        selectedRepoId,
-        bundlesAfterCursor ? { after_bundle_id: bundlesAfterCursor } : undefined,
-        { signal: controller.signal },
-      )
-      .then((nextBundles) => {
-        if (controller.signal.aborted || seq !== bundlesSeqRef.current) {
-          return;
-        }
-        setBundles(nextBundles);
-        setBundlesLoading(false);
-        setErrors((prev) => (prev.bundles === undefined ? prev : { ...prev, bundles: undefined }));
-      })
-      .catch((err) => {
-        if (controller.signal.aborted || seq !== bundlesSeqRef.current) {
-          return;
-        }
-        setBundlesLoading(false);
-        setErrors((prev) => ({ ...prev, bundles: formatError(err, "Failed to load bundles.") }));
-      });
-    return () => controller.abort();
-  }, [client, activeLens, selectedRepoId, bundlesAfterCursor, refreshTick]);
 
   // Claims & Conflicts lens fetch
   useEffect(() => {
@@ -966,7 +918,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     inboxSeqRef.current += 1;
     settingsSeqRef.current += 1;
     rightSeqRef.current += 1;
-    bundlesSeqRef.current += 1;
     conflictsSeqRef.current += 1;
     mergeCheckSeqRef.current += 1;
     scoreJobsSeqRef.current += 1;
@@ -993,14 +944,11 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     setSnapshot(null);
     setTaskInspection(null);
     setPrdDocument(null);
-    setBundles(null);
     setConflicts(null);
-    setBundlesAfterCursor(undefined);
     setFrontierLog([]);
     setExecutionByTaskKey({});
     setExecutionMetadataByRepoId({});
     setScoreJobsByRepoId({});
-    setBundleCheckpointsByRepoId({});
     setMergeCheckByTaskKey({});
     setMergeCheckLoadingByTaskKey({});
     setMergeCheckErrorByTaskKey({});
@@ -1022,7 +970,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     setOpenRepoModalOpen(false);
     setLoading(true);
     setSnapshotLoading(false);
-    setBundlesLoading(false);
     setConflictsLoading(false);
     setRightLoading(false);
     setRefreshTick(0);
@@ -1114,7 +1061,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     (nextRepoId: string | null, jump: PendingJump | null) => {
       pendingJumpRef.current = jump;
       rightSeqRef.current += 1;
-      bundlesSeqRef.current += 1;
       conflictsSeqRef.current += 1;
       mergeCheckSeqRef.current += 1;
       scoreJobsSeqRef.current += 1;
@@ -1133,14 +1079,11 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       setTaskInspection(null);
       setPrdDocument(null);
       setRightLoading(false);
-      setBundles(null);
-      setBundlesLoading(false);
       setConflicts(null);
       setConflictsLoading(false);
       setMergeCheckByTaskKey({});
       setMergeCheckLoadingByTaskKey({});
       setMergeCheckErrorByTaskKey({});
-      setBundlesAfterCursor(undefined);
       setPendingModal(null);
       setModalBusy(false);
       setModalRetryBlocked(false);
@@ -1157,7 +1100,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         ...prev,
         snapshot: undefined,
         right: undefined,
-        bundles: undefined,
         conflicts: undefined,
       }));
       const unchanged = selectedRepoIdRef.current === nextRepoId;
@@ -1412,39 +1354,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     [client, selectedRepoId],
   );
 
-  const handleRequestBundleClaim = useCallback(
-    async (bundleId: string) => {
-      const repoId = selectedRepoId;
-      if (!repoId || modalBusyRef.current) {
-        return;
-      }
-      const previewSeq = ++previewSeqRef.current;
-      setNoticeBanner(null);
-      setModalError(null);
-      setModalRetryBlocked(false);
-      try {
-        const preview = await client.previewBundleClaim(repoId, bundleId, {
-          bundle_id: bundleId,
-        });
-        if (previewSeq !== previewSeqRef.current || modalBusyRef.current) {
-          return;
-        }
-        setPendingModal({
-          kind: "bundle",
-          repoId,
-          bundleId,
-          preview,
-        });
-      } catch (err) {
-        if (previewSeq !== previewSeqRef.current) {
-          return;
-        }
-        setNoticeBanner(formatError(err, "Could not preview bundle claim."));
-      }
-    },
-    [client, selectedRepoId],
-  );
-
   const handleRequestClaimRenew = useCallback(
     async (prdId: string, taskId: string, claimId?: string) => {
       const repoId = selectedRepoId;
@@ -1605,68 +1514,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     [client, selectedRepoId],
   );
 
-  const handleRequestBundleCreate = useCallback(
-    async (request: BundleCreatePreviewRequestV2) => {
-      const repoId = selectedRepoId;
-      if (!repoId || modalBusyRef.current) {
-        return;
-      }
-      const previewSeq = ++previewSeqRef.current;
-      setNoticeBanner(null);
-      setModalError(null);
-      setModalRetryBlocked(false);
-      try {
-        const preview = await client.previewBundleCreate(repoId, request);
-        if (previewSeq !== previewSeqRef.current || modalBusyRef.current) {
-          return;
-        }
-        setPendingModal({
-          kind: "bundle_create",
-          repoId,
-          bundleId: request.bundle_id,
-          preview,
-        });
-      } catch (err) {
-        if (previewSeq !== previewSeqRef.current) {
-          return;
-        }
-        setNoticeBanner(formatError(err, "Could not preview bundle creation."));
-      }
-    },
-    [client, selectedRepoId],
-  );
-
-  const handleRequestBundleCheckpoint = useCallback(
-    async (bundleId: string, request: BundleCheckpointPreviewRequestV2) => {
-      const repoId = selectedRepoId;
-      if (!repoId || modalBusyRef.current) {
-        return;
-      }
-      const previewSeq = ++previewSeqRef.current;
-      setNoticeBanner(null);
-      setModalError(null);
-      setModalRetryBlocked(false);
-      try {
-        const preview = await client.previewBundleCheckpoint(repoId, bundleId, request);
-        if (previewSeq !== previewSeqRef.current || modalBusyRef.current) {
-          return;
-        }
-        setPendingModal({
-          kind: "bundle_checkpoint",
-          repoId,
-          bundleId,
-          preview,
-        });
-      } catch (err) {
-        if (previewSeq !== previewSeqRef.current) {
-          return;
-        }
-        setNoticeBanner(formatError(err, "Could not preview bundle checkpoint."));
-      }
-    },
-    [client, selectedRepoId],
-  );
-
   const handleRunMergeCheck = useCallback(
     async (prdId: string, taskId: string) => {
       const repoId = selectedRepoId;
@@ -1748,40 +1595,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           );
           if (confirmEpoch === modalEpochRef.current) {
             setPrdDocument(updatedPrd);
-          }
-        } else if (pendingModal.kind === "bundle") {
-          await client.confirmBundleClaim(pendingModal.repoId, pendingModal.bundleId, {
-            preview_id: payload.preview_id,
-            confirmed: true,
-          });
-        } else if (pendingModal.kind === "bundle_create") {
-          await client.confirmBundleCreate(pendingModal.repoId, {
-            preview_id: payload.preview_id,
-            confirmed: true,
-          });
-          if (confirmEpoch === modalEpochRef.current) {
-            setNoticeBanner(`Created bundle ${pendingModal.bundleId}.`);
-          }
-        } else if (pendingModal.kind === "bundle_checkpoint") {
-          const cpOutcome = await client.confirmBundleCheckpoint(
-            pendingModal.repoId,
-            pendingModal.bundleId,
-            {
-              preview_id: payload.preview_id,
-              confirmed: true,
-            },
-          );
-          if (confirmEpoch === modalEpochRef.current) {
-            setBundleCheckpointsByRepoId((prev) => ({
-              ...prev,
-              [pendingModal.repoId]: {
-                ...(prev[pendingModal.repoId] ?? {}),
-                [cpOutcome.bundle_id]: cpOutcome,
-              },
-            }));
-            setNoticeBanner(
-              `Checkpointed bundle ${cpOutcome.bundle_id} (${cpOutcome.status}).`,
-            );
           }
         } else if (pendingModal.kind === "prd_create") {
           const createdPrd = await client.confirmPrdCreate(pendingModal.repoId, {
@@ -2444,12 +2257,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         onSelect: () => setActiveLens("claims"),
       },
       {
-        id: "lens-bundles",
-        label: "Open Execution Bundles",
-        category: "Lens",
-        onSelect: () => setActiveLens("bundles"),
-      },
-      {
         id: "lens-events",
         label: "Open Event Frontier",
         category: "Lens",
@@ -2606,31 +2413,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         }}
         onCheckMerge={(prdId, taskId) => {
           void handleRunMergeCheck(prdId, taskId);
-        }}
-      />
-    ) : activeLens === "bundles" ? (
-      <BundlesLens
-        bundles={bundles}
-        loading={bundlesLoading}
-        workflowEnabled={parsedSnapshot?.workflowEnabled ?? false}
-        activePrdId={selectedPrdId}
-        tasks={parsedSnapshot?.tasks ?? []}
-        checkpointsByBundleId={
-          selectedRepoId ? bundleCheckpointsByRepoId[selectedRepoId] : undefined
-        }
-        onRefresh={() => {
-          setBundlesAfterCursor(undefined);
-          setRefreshTick((t) => t + 1);
-        }}
-        onLoadNextPage={(cursor) => setBundlesAfterCursor(cursor)}
-        onClaimBundle={(bundleId) => {
-          void handleRequestBundleClaim(bundleId);
-        }}
-        onPreviewCreateBundle={(req) => {
-          void handleRequestBundleCreate(req);
-        }}
-        onPreviewCheckpointBundle={(bundleId, req) => {
-          void handleRequestBundleCheckpoint(bundleId, req);
         }}
       />
     ) : activeLens === "events" ? (

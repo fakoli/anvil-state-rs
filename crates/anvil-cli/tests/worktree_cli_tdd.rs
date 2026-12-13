@@ -778,47 +778,43 @@ fn worktree_cli_tdd_rollback_cleans_up_on_git_and_claim_failures_and_fails_close
 }
 
 #[test]
-fn worktree_cli_tdd_bundle_claim_failure_after_worktree_creation_rolls_back_worktree_and_branch() {
+fn worktree_cli_tdd_store_rejection_rolls_back_worktree_and_branch() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&home).unwrap();
-    let _base = init_git_repo(&repo);
-    bootstrap_ready_tasks(
-        &repo,
-        &home,
-        &[("T001", "Bundle Owned Task", "src/alpha.rs")],
-    );
+    init_git_repo(&repo);
+    bootstrap_ready_tasks(&repo, &home, &[("T001", "Rollback Task", "src/alpha.rs")]);
 
-    // Place T001 into an active execution bundle so `store.claim_task` rejects standalone claims
-    // with `bundle_member_owned`.
-    let (ok_b, b_j, _, err_b) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json", "--actor", "lead", "bundle", "create", "B1", "T001",
-        ],
-    );
-    assert!(ok_b, "bundle create failed: {b_j} / {err_b}");
-
-    // Attempt standalone `claim T001 --worktree` -> MUST fail with `bundle_member_owned`
-    // AND leave ZERO worktree and ZERO `agent/*` branch behind!
-    let (ok_cl, cl_j, _, _) = run_cli(
+    // A valid TTL/max-age ratio passes preflight, but the expiration timestamp
+    // overflows when the store applies the claim after Git preparation.
+    let (ok, result, _, stderr) = run_cli(
         &repo,
         &home,
         &[],
         &[
             "--json",
             "--actor",
-            "delegate",
+            "worker",
             "claim",
             "T001",
             "--worktree",
+            "--ttl-secs",
+            "1000000000000000",
         ],
     );
-    assert!(!ok_cl, "standalone claim on bundle member must fail");
-    assert_eq!(cl_j["error"]["code"], "bundle_member_owned");
+    assert!(!ok, "claim with unrepresentable expiry must fail");
+    assert_eq!(result["error"]["code"], "store_error", "{result} {stderr}");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("lease_expires_at overflow")
+    );
+    let (ok, task, _, _) = run_cli(&repo, &home, &[], &["--json", "show", "T001"]);
+    assert!(ok);
+    assert_eq!(task["data"]["status"], "ready");
+    assert!(task["data"]["active_claim_id"].is_null());
     assert!(
         !repo.join(".worktrees/wt-t001").exists(),
         "rollback must remove worktree when store.claim_task fails"

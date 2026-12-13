@@ -1,24 +1,23 @@
-//! Built-in `rmcp 3.12` stdio MCP server, dynamic `39`-vs-`27` [`ToolRouter`]
+//! Built-in `rmcp 3.12` stdio MCP server, dynamic `27`-vs-`16` [`ToolRouter`]
 //! surface gating (`R018`, `OQ002`), and 1:1 CLI-parity handlers (`T014.2`).
 //!
 //! # Tool Surface Gating (`OQ002`)
 //!
-//! - **Execution surface (`27` tools):** always registered (steady-state
-//!   claim/packet/progress/submit/status/conflicts/deps + coordinator-bundle
-//!   operations).
-//! - **Planning surface (`12` tools):** dynamically merged into the server's
-//!   [`ToolRouter`] (yielding all `39` tools) when any of the following apply
+//! - **Execution surface (`16` tools):** always registered (steady-state
+//!   claim/packet/progress/submit/status/conflicts/deps).
+//! - **Planning surface (`11` tools):** dynamically merged into the server's
+//!   [`ToolRouter`] (yielding all `27` tools) when any of the following apply
 //!   in strict precedence order:
 //!   1. Explicit CLI flag `--planning` (`planning_override = Some(true)`) enables
-//!      all `39` tools; explicit `--no-planning` (`planning_override = Some(false)`)
-//!      forces the lean `27`-tool execution surface.
+//!      all `27` tools; explicit `--no-planning` (`planning_override = Some(false)`)
+//!      forces the lean `16`-tool execution surface.
 //!   2. Environment variable `ANVIL_MCP_PLANNING`: truthy (`1`/`true`/`yes`/`on`)
-//!      enables all `39` tools; falsy (`0`/`false`/`no`/`off`) or unrecognized
-//!      non-empty values fail closed to `27` tools.
-//!   3. Explicit `deferred_loading_override` (`Some(true)` -> `39`, `Some(false)` -> `27`).
+//!      enables all `27` tools; falsy (`0`/`false`/`no`/`off`) or unrecognized
+//!      non-empty values fail closed to `16` tools.
+//!   3. Explicit `deferred_loading_override` (`Some(true)` -> `27`, `Some(false)` -> `16`).
 //!   4. Detected harness supports native deferred tool loading (`claude-code`,
-//!      `antigravity`) -> `39` tools; non-deferred or unknown harnesses (`codex`,
-//!      `pi`, unset) default to the lean `27`-tool execution surface.
+//!      `antigravity`) -> `27` tools; non-deferred or unknown harnesses (`codex`,
+//!      `pi`, unset) default to the lean `16`-tool execution surface.
 
 pub mod serve_catalog;
 pub mod tools;
@@ -43,28 +42,25 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::tools::{
-    ApplyReviewDecisionParams, AssessPrdParams, BundleIdParams, BundleReasonParams,
-    CheckConflictsParams, CheckpointBundleParams, ClaimBundleParams, ClaimTaskParams,
-    CreateBundleParams, DescribeSurfaceParams, EditDependenciesParams, FinalizeBundleReviewParams,
-    GenerateWorkPacketParams, GetNextTaskParams, GetTaskParams, InitProjectParams, ListTasksParams,
-    PlanTasksParams, PrdFileParams, ProjectScopeParams, RecordBundleReviewParams,
-    ReleaseTaskParams, RenewClaimParams, ReviewPrdParams, ReviewTasksParams, ScoreTasksParams,
-    SubmitBundleProgressParams, SubmitCompletionEvidenceParams, SubmitProgressParams,
-    SupersedeBundleParams, TaskReadParams, ToolError, UpdateTaskStatusParams, err_result,
-    finish_result,
+    ApplyReviewDecisionParams, AssessPrdParams, CheckConflictsParams, ClaimTaskParams,
+    DescribeSurfaceParams, EditDependenciesParams, GenerateWorkPacketParams, GetNextTaskParams,
+    GetTaskParams, InitProjectParams, ListTasksParams, PlanTasksParams, PrdFileParams,
+    ProjectScopeParams, ReleaseTaskParams, RenewClaimParams, ReviewPrdParams, ReviewTasksParams,
+    ScoreTasksParams, SubmitCompletionEvidenceParams, SubmitProgressParams, TaskReadParams,
+    ToolError, UpdateTaskStatusParams, err_result, finish_result,
 };
 
 /// Number of always-on execution MCP tools.
-pub const EXECUTION_TOOL_COUNT: usize = 27;
+pub const EXECUTION_TOOL_COUNT: usize = 16;
 
 /// Number of planning MCP tools gated behind deferred-loading or `--planning`.
-pub const PLANNING_TOOL_COUNT: usize = 12;
+pub const PLANNING_TOOL_COUNT: usize = 11;
 
-/// Total number of MCP tools across execution and planning surfaces (`27 + 12 = 39`).
+/// Total number of MCP tools across execution and planning surfaces (`16 + 11 = 27`).
 pub const TOTAL_TOOL_COUNT: usize = EXECUTION_TOOL_COUNT + PLANNING_TOOL_COUNT;
 
 /// Environment variable that explicitly enables (`1`/`true`/`yes`/`on`) or disables
-/// (`0`/`false`/`no`/`off`) the `12`-tool planning surface.
+/// (`0`/`false`/`no`/`off`) the `11`-tool planning surface.
 pub const PLANNING_ENV_VAR: &str = "ANVIL_MCP_PLANNING";
 
 /// Environment variable that explicitly names the active agent harness (`OQ001`).
@@ -105,42 +101,30 @@ const SNAPSHOT_ENV_KEYS: &[&str] = &[
     "TMP",
 ];
 
-/// Sorted manifest of the `27` steady-state execution MCP tools.
+/// Sorted manifest of the `16` steady-state execution MCP tools.
 pub const EXECUTION_TOOL_NAMES: [&str; EXECUTION_TOOL_COUNT] = [
     "check_conflicts",
-    "checkpoint_bundle",
-    "claim_bundle",
     "claim_task",
-    "finalize_bundle_review",
-    "generate_bundle_packet",
     "generate_work_packet",
     "get_attempt_view",
-    "get_bundle",
     "get_dependency_graph",
     "get_next_task",
     "get_project_status",
     "get_project_summary",
     "get_task",
-    "list_bundles",
     "list_tasks",
     "read_evidence_preflight",
-    "reconcile_bundle",
-    "record_bundle_review",
     "release_task",
     "renew_claim",
-    "submit_bundle_progress",
     "submit_completion_evidence",
     "submit_progress",
-    "supersede_bundle",
     "update_task_status",
-    "withdraw_bundle",
 ];
 
-/// Sorted manifest of the `12` one-shot planning MCP tools.
+/// Sorted manifest of the `11` one-shot planning MCP tools.
 pub const PLANNING_TOOL_NAMES: [&str; PLANNING_TOOL_COUNT] = [
     "apply_review_decision",
     "assess_prd",
-    "create_bundle",
     "describe_surface",
     "edit_dependencies",
     "find_decisions",
@@ -168,9 +152,9 @@ pub enum McpServerError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolSurface {
-    /// Always-on execution loop tool (`27` tools).
+    /// Always-on execution loop tool (`16` tools).
     Execution,
-    /// Planning/bootstrap tool (`12` tools).
+    /// Planning/bootstrap tool (`11` tools).
     Planning,
 }
 
@@ -178,20 +162,20 @@ pub enum ToolSurface {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolSurfaceMode {
-    /// Lean `27`-tool execution surface only.
+    /// Lean `16`-tool execution surface only.
     ExecutionOnly,
-    /// Full `39`-tool surface (execution + planning).
+    /// Full `27`-tool surface (execution + planning).
     FullWithPlanning,
 }
 
 impl ToolSurfaceMode {
-    /// Returns `true` when the `12` planning tools are exposed.
+    /// Returns `true` when the `11` planning tools are exposed.
     #[must_use]
     pub const fn planning_enabled(self) -> bool {
         matches!(self, Self::FullWithPlanning)
     }
 
-    /// Expected count of visible tools for this mode (`27` or `39`).
+    /// Expected count of visible tools for this mode (`16` or `27`).
     #[must_use]
     pub const fn expected_tool_count(self) -> usize {
         match self {
@@ -209,9 +193,9 @@ pub enum HarnessKind {
     ClaudeCode,
     /// Google Antigravity / `agy` (supports native deferred tool loading).
     Antigravity,
-    /// OpenAI Codex CLI (non-deferred; defaults to lean `27`-tool surface).
+    /// OpenAI Codex CLI (non-deferred; defaults to lean `16`-tool surface).
     Codex,
-    /// Pi coding agent (non-deferred; defaults to lean `27`-tool surface).
+    /// Pi coding agent (non-deferred; defaults to lean `16`-tool surface).
     Pi,
     /// Any other harness identity (fail-closed non-deferred default).
     Other(String),
@@ -284,14 +268,14 @@ pub enum SurfaceActivationReason {
     DeferredLoadingFlag,
     /// Enabled automatically because the detected harness supports native deferred loading.
     DeferredLoadingHarness,
-    /// Default lean `27`-tool execution surface on non-deferred or unknown harnesses.
+    /// Default lean `16`-tool execution surface on non-deferred or unknown harnesses.
     LeanDefault,
 }
 
 /// Resolved MCP tool-surface decision produced during server initialization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SurfaceResolution {
-    /// Active surface mode (`ExecutionOnly` = 27 tools, `FullWithPlanning` = 39 tools).
+    /// Active surface mode (`ExecutionOnly` = 16 tools, `FullWithPlanning` = 27 tools).
     pub mode: ToolSurfaceMode,
     /// Audit reason explaining why `mode` was chosen.
     pub reason: SurfaceActivationReason,
@@ -302,13 +286,13 @@ pub struct SurfaceResolution {
 }
 
 impl SurfaceResolution {
-    /// Returns `true` when all `39` tools (including `12` planning tools) are enabled.
+    /// Returns `true` when all `27` tools (including `11` planning tools) are enabled.
     #[must_use]
     pub const fn planning_enabled(&self) -> bool {
         self.mode.planning_enabled()
     }
 
-    /// Expected number of visible tools in the router (`27` or `39`).
+    /// Expected number of visible tools in the router (`16` or `27`).
     #[must_use]
     pub const fn expected_tool_count(&self) -> usize {
         self.mode.expected_tool_count()
@@ -566,7 +550,7 @@ pub struct AnvilMcpServer {
 
 impl AnvilMcpServer {
     /// Construct a new MCP server using the current process environment to
-    /// resolve deferred-loading vs. lean `27`-tool `ToolRouter` gating.
+    /// resolve deferred-loading vs. lean `16`-tool `ToolRouter` gating.
     #[must_use]
     pub fn new(config: McpServerConfig) -> Self {
         let resolution = resolve_surface(&config);
@@ -601,9 +585,9 @@ impl AnvilMcpServer {
 
     /// Build the dynamic [`ToolRouter`] for a resolved [`ToolSurfaceMode`].
     ///
-    /// - [`ToolSurfaceMode::ExecutionOnly`] registers the `27` execution tools.
-    /// - [`ToolSurfaceMode::FullWithPlanning`] merges the `12` planning tools
-    ///   onto the execution router (`39` tools total).
+    /// - [`ToolSurfaceMode::ExecutionOnly`] registers the `16` execution tools.
+    /// - [`ToolSurfaceMode::FullWithPlanning`] merges the `11` planning tools
+    ///   onto the execution router (`27` tools total).
     #[must_use]
     pub fn build_tool_router(mode: ToolSurfaceMode) -> ToolRouter<Self> {
         let mut router = Self::execution_tool_router();
@@ -1007,200 +991,6 @@ impl AnvilMcpServer {
         })
         .await
     }
-
-    #[tool(
-        name = "list_bundles",
-        description = "List execution bundles and their current coordination states.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn list_bundles(
-        &self,
-        Parameters(params): Parameters<ProjectScopeParams>,
-    ) -> CallToolResult {
-        self.run_blocking("list_bundles", move |server, _| {
-            tools::handle_list_bundles(&server, params)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "get_bundle",
-        description = "Inspect a single execution bundle, its member tasks, and stage plan.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn get_bundle(&self, Parameters(params): Parameters<BundleIdParams>) -> CallToolResult {
-        self.run_blocking("get_bundle", move |server, _| {
-            tools::handle_get_bundle(&server, params)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "claim_bundle",
-        description = "Acquire an exclusive coordinator lease on a planned execution bundle.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn claim_bundle(
-        &self,
-        Parameters(_params): Parameters<ClaimBundleParams>,
-    ) -> CallToolResult {
-        finish_result(
-            "claim_bundle",
-            tools::handle_bundle_mutation_unwired("claim_bundle"),
-        )
-    }
-
-    #[tool(
-        name = "generate_bundle_packet",
-        description = "Render the coordinator work packet for an execution bundle.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn generate_bundle_packet(
-        &self,
-        Parameters(params): Parameters<BundleIdParams>,
-    ) -> CallToolResult {
-        self.run_blocking("generate_bundle_packet", move |server, _| {
-            tools::handle_generate_bundle_packet(&server, params)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "submit_bundle_progress",
-        description = "Record coordinator progress or stage completion for an active bundle.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn submit_bundle_progress(
-        &self,
-        Parameters(_params): Parameters<SubmitBundleProgressParams>,
-    ) -> CallToolResult {
-        finish_result(
-            "submit_bundle_progress",
-            tools::handle_bundle_mutation_unwired("submit_bundle_progress"),
-        )
-    }
-
-    #[tool(
-        name = "record_bundle_review",
-        description = "Record an independent multi-angle adversarial review receipt for a bundle.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn record_bundle_review(
-        &self,
-        Parameters(_params): Parameters<RecordBundleReviewParams>,
-    ) -> CallToolResult {
-        finish_result(
-            "record_bundle_review",
-            tools::handle_bundle_mutation_unwired("record_bundle_review"),
-        )
-    }
-
-    #[tool(
-        name = "finalize_bundle_review",
-        description = "Finalize an execution bundle's review gate once required angles pass.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn finalize_bundle_review(
-        &self,
-        Parameters(_params): Parameters<FinalizeBundleReviewParams>,
-    ) -> CallToolResult {
-        finish_result(
-            "finalize_bundle_review",
-            tools::handle_bundle_mutation_unwired("finalize_bundle_review"),
-        )
-    }
-
-    #[tool(
-        name = "checkpoint_bundle",
-        description = "Record a commit SHA and PR checkpoint against an execution bundle.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn checkpoint_bundle(
-        &self,
-        Parameters(_params): Parameters<CheckpointBundleParams>,
-    ) -> CallToolResult {
-        finish_result(
-            "checkpoint_bundle",
-            tools::handle_bundle_mutation_unwired("checkpoint_bundle"),
-        )
-    }
-
-    #[tool(
-        name = "reconcile_bundle",
-        description = "Reconcile bundle delivery state after partial completion or interruption.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn reconcile_bundle(
-        &self,
-        Parameters(_params): Parameters<BundleReasonParams>,
-    ) -> CallToolResult {
-        finish_result(
-            "reconcile_bundle",
-            tools::handle_bundle_mutation_unwired("reconcile_bundle"),
-        )
-    }
-
-    #[tool(
-        name = "supersede_bundle",
-        description = "Supersede a stale or released bundle with a replacement bundle ID.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn supersede_bundle(
-        &self,
-        Parameters(_params): Parameters<SupersedeBundleParams>,
-    ) -> CallToolResult {
-        finish_result(
-            "supersede_bundle",
-            tools::handle_bundle_mutation_unwired("supersede_bundle"),
-        )
-    }
-
-    #[tool(
-        name = "withdraw_bundle",
-        description = "Withdraw a pristine planned bundle with an explicit audit reason.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn withdraw_bundle(
-        &self,
-        Parameters(_params): Parameters<BundleReasonParams>,
-    ) -> CallToolResult {
-        finish_result(
-            "withdraw_bundle",
-            tools::handle_bundle_mutation_unwired("withdraw_bundle"),
-        )
-    }
 }
 
 #[tool_router(router = planning_tool_router)]
@@ -1378,25 +1168,6 @@ impl AnvilMcpServer {
     ) -> CallToolResult {
         CallToolResult::structured(self.describe_surface_payload())
     }
-
-    #[tool(
-        name = "create_bundle",
-        description = "Create a planned execution bundle grouping coordinated tasks and stages.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn create_bundle(
-        &self,
-        Parameters(_params): Parameters<CreateBundleParams>,
-    ) -> CallToolResult {
-        finish_result(
-            "create_bundle",
-            tools::handle_bundle_mutation_unwired("create_bundle"),
-        )
-    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -1404,14 +1175,18 @@ impl ServerHandler for AnvilMcpServer {
     fn get_info(&self) -> ServerConfig {
         let instructions = match self.resolution.mode {
             ToolSurfaceMode::ExecutionOnly => {
-                "Anvil State-RS MCP server running in lean execution mode (27 tools). Pass --planning or set ANVIL_MCP_PLANNING=1 to expose all 39 tools."
+                format!(
+                    "Anvil State-RS MCP server running in lean execution mode ({EXECUTION_TOOL_COUNT} tools). Pass --planning or set ANVIL_MCP_PLANNING=1 to expose all {TOTAL_TOOL_COUNT} tools."
+                )
             }
             ToolSurfaceMode::FullWithPlanning => {
-                "Anvil State-RS MCP server running with full execution + planning surface (39 tools)."
+                format!(
+                    "Anvil State-RS MCP server running with full execution + planning surface ({TOTAL_TOOL_COUNT} tools)."
+                )
             }
         };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("anvil-mcp", env!("CARGO_PKG_VERSION")))
-            .with_instructions(instructions.to_string())
+            .with_instructions(instructions)
     }
 }

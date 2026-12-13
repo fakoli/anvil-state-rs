@@ -244,6 +244,15 @@ pub enum StoreError {
         reason: String,
     },
 
+    /// The log uses an earlier native format that this reader cannot replay.
+    #[error(
+        "unsupported legacy execution group event at line {line}. Preserve this log and use the original reader"
+    )]
+    UnsupportedExecutionHistory {
+        /// One-based line number, or zero for a tail read.
+        line: usize,
+    },
+
     /// Event log failed sequence, parent hash-chain, EventId, genesis, or projection verification.
     #[error("corrupt event log ({kind}) at line {line}: {reason}")]
     CorruptEventLog {
@@ -261,15 +270,6 @@ pub enum StoreError {
         /// 1-based line number in `audit.jsonl`.
         line: usize,
         /// Specific integrity violation.
-        reason: String,
-    },
-
-    /// Coordinator execution bundle eligibility, deadlock, ownership, review, or replanning error.
-    #[error("bundle invariant failed ({code}): {reason}")]
-    BundleInvariant {
-        /// Machine-readable error code (e.g., `"bundle_dependency_cycle"`, `"bundle_not_pristine"`).
-        code: &'static str,
-        /// Actionable diagnostic detail.
         reason: String,
     },
 

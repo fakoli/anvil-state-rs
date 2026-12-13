@@ -14,11 +14,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anvil_core::{
-    AcceptanceDecision, ActorId, ApprovalAuthority, BundleReviewPolicy, ClaimId, ClosureResolution,
-    CommandProof, DiffProof, EvidenceBundle, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId,
-    ProofId, TaskId, TaskPriority, TaskStatus, Timestamp, TrustList, VerificationContract,
-    VerifiedCommandResult, VerifiedProof, load_or_create_signer, parse_prd, sha256_hex,
-    sign_verified_proof,
+    AcceptanceDecision, ActorId, ApprovalAuthority, ClaimId, ClosureResolution, CommandProof,
+    DiffProof, EvidenceBundle, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
+    TaskPriority, TaskStatus, Timestamp, TrustList, VerificationContract, VerifiedCommandResult,
+    VerifiedProof, load_or_create_signer, parse_prd, sha256_hex, sign_verified_proof,
 };
 use anvil_protocol::v2::{
     ActionConfirmation, ApiV2ErrorEnvelope, CatalogResponseV2, CloseResolution,
@@ -32,8 +31,7 @@ use anvil_server::{
     ServerError, WEB_UI_CSP_HEADER, embedded_asset_paths,
 };
 use anvil_store::{
-    ClaimBundleInput, ClaimIdentity, ClaimTaskInput, CompleteBundleInput, CreateBundleInput,
-    CreateTaskInput, EVENTS_LOG_FILENAME, ParsedPrdSyncMetadata, RecordBundleReviewInput,
+    ClaimIdentity, ClaimTaskInput, CreateTaskInput, EVENTS_LOG_FILENAME, ParsedPrdSyncMetadata,
     RecordProgressInput, ReviseTaskInput, Store,
 };
 use axum::body::Body;
@@ -1471,7 +1469,7 @@ async fn server_tdd_task_inspection_aligns_review_cockpit_task_editor_and_real_b
     run_git_test(&repo_root, &["commit", "-m", "implement workbench feature"]);
     let head_sha = run_git_test(&repo_root, &["rev-parse", "HEAD"]);
 
-    // Seed Anvil State-RS store with v0.3 task metadata, revised version, bundle review receipts, and diff proof.
+    // Seed Anvil State-RS store with v0.3 task metadata, revised version, independent verification, and diff proof.
     let actor = ActorId::new("human:operator").expect("actor");
     let now = Timestamp::now();
     let store = Store::init(
@@ -1567,46 +1565,19 @@ async fn server_tdd_task_inspection_aligns_review_cockpit_task_editor_and_real_b
         .transition_task(&tid, TaskStatus::Ready, None, actor.clone(), now)
         .expect("ready task");
 
-    // Create & claim execution bundle so we can record 3 independent adversarial reviewer receipts while needs_review.
+    let active_cid = ClaimId::new("CLM-COCKPIT-1").expect("claim id");
     store
-        .create_bundle(CreateBundleInput {
-            bundle_id: "B-COCKPIT-1".to_owned(),
-            prd_id: prd_id.clone(),
-            coordinator: actor.clone(),
-            member_task_ids: vec![tid.clone()],
-            review_policy: BundleReviewPolicy {
-                required_angles: vec![
-                    "correctness".to_owned(),
-                    "security".to_owned(),
-                    "architecture".to_owned(),
-                ],
-                min_independent_reviewers: 3,
-                max_review_rounds: 3,
-                max_tasks: 12,
-                max_serial_stages: 6,
-            },
-            replaces_bundle_id: None,
-            actor: actor.clone(),
-            now,
-        })
-        .expect("create bundle");
-    store
-        .claim_bundle(ClaimBundleInput {
-            bundle_id: "B-COCKPIT-1".to_owned(),
-            bundle_claim_id: "BCLM-COCKPIT-1".to_owned(),
-            actor: actor.clone(),
+        .claim_task(ClaimTaskInput {
+            task_id: tid.clone(),
+            claim_id: active_cid.clone(),
+            holder: actor.clone(),
             lease_ttl_secs: 3600,
             max_claim_age_secs: 14_400,
             identity: ClaimIdentity::default(),
             now,
         })
-        .expect("claim bundle");
+        .expect("claim T001");
 
-    let active_cid = store
-        .get_task(&tid)
-        .expect("task")
-        .active_claim_id
-        .expect("active claim");
     store
         .record_progress(RecordProgressInput {
             claim_id: active_cid.clone(),
@@ -1772,47 +1743,6 @@ async fn server_tdd_task_inspection_aligns_review_cockpit_task_editor_and_real_b
         .record_verification(vp, &trust, v_actor, now)
         .expect("record vp");
 
-    store
-        .complete_bundle(CompleteBundleInput {
-            bundle_id: "B-COCKPIT-1".to_owned(),
-            actor: actor.clone(),
-            now,
-        })
-        .expect("complete bundle");
-
-    for (angle, reviewer, decision, notes) in [
-        (
-            "correctness",
-            "agent:rev-correctness",
-            AcceptanceDecision::Approved,
-            "All assertions verified cleanly.",
-        ),
-        (
-            "security",
-            "agent:rev-security",
-            AcceptanceDecision::Approved,
-            "Bounded diff and redaction verified.",
-        ),
-        (
-            "architecture",
-            "agent:rev-arch",
-            AcceptanceDecision::Rejected,
-            "Follow up on clippy proof.",
-        ),
-    ] {
-        store
-            .record_bundle_review(RecordBundleReviewInput {
-                bundle_id: "B-COCKPIT-1".to_owned(),
-                review_round: 1,
-                angle: angle.to_owned(),
-                decision,
-                notes: Some(notes.to_owned()),
-                reviewer: ActorId::new(reviewer).expect("reviewer"),
-                now,
-            })
-            .expect("record bundle review");
-    }
-
     let enrolled = EnrolledRepository::new(
         "cockpit-repo",
         repo_root.clone(),
@@ -1908,11 +1838,8 @@ async fn server_tdd_task_inspection_aligns_review_cockpit_task_editor_and_real_b
         .as_array()
         .expect("evidencePreflight.problems");
     assert!(
-        problems
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .any(|p| p.contains("bundle_member_acceptance_blocked")),
-        "expected bundle acceptance blocker in T001 problems: {problems:?}"
+        problems.is_empty(),
+        "unexpected T001 problems: {problems:?}"
     );
 
     let (st_t2, insp_t2): (_, TaskInspectionResponseV2) = read_json(
@@ -1943,29 +1870,14 @@ async fn server_tdd_task_inspection_aligns_review_cockpit_task_editor_and_real_b
         "expected missing clippy command in T002 problems: {problems_t2:?}"
     );
 
-    // 1d. Flat attempt_view.current.reviews + top-level reviews with reviewed_by/angle/verdict/summary.
-    let current_reviews = insp.attempt_view["current"]["reviews"]
-        .as_array()
-        .expect("attemptView.current.reviews");
-    assert_eq!(current_reviews.len(), 3);
-    assert_eq!(insp.reviews.len(), 3);
-    assert!(current_reviews.iter().any(|r| {
-        r["reviewed_by"].as_str() == Some("agent:rev-correctness")
-            && r["angle"].as_str() == Some("correctness")
-            && r["verdict"].as_str() == Some("PASS")
-            && r["summary"].as_str() == Some("All assertions verified cleanly.")
-    }));
-    assert!(current_reviews.iter().any(|r| {
-        r["reviewed_by"].as_str() == Some("agent:rev-security")
-            && r["angle"].as_str() == Some("security")
-            && r["verdict"].as_str() == Some("PASS")
-    }));
-    assert!(current_reviews.iter().any(|r| {
-        r["reviewed_by"].as_str() == Some("agent:rev-arch")
-            && r["angle"].as_str() == Some("architecture")
-            && r["verdict"].as_str() == Some("FAIL")
-            && r["summary"].as_str() == Some("Follow up on clippy proof.")
-    }));
+    // 1d. Verification leaves the ordinary claim awaiting an independent decision.
+    assert_eq!(insp.task["status"], "needs_review");
+    let current = &insp.attempt_view["current"];
+    assert_eq!(current["claim_id"], "CLM-COCKPIT-1");
+    assert_eq!(current["claim_status"], "active");
+    assert_eq!(current["holder"], "human:operator");
+    assert_eq!(current["reviews"], serde_json::json!([]));
+    assert!(insp.reviews.is_empty());
 
     // 1e. Real bounded git_diff (numstat + unified patch <= 64 KiB + binary file handling).
     assert!(
@@ -3253,9 +3165,9 @@ async fn server_tdd_task_revise_enforces_cas_non_editable_csrf_origin_readonly_a
     let now = Timestamp::now();
     let prd_id = PrdId::new("PRD-default").expect("prd");
 
-    // Seed tasks covering every non-editable state + bundle ownership:
+    // Seed tasks covering non-editable states and a released lease:
     // T001 (ready -> claimed -> in_progress -> needs_review -> accepted -> done)
-    // T002 (blocked), T003 (closed), T004 (ready inside planned bundle)
+    // T002 (blocked), T003 (closed), T004 (claimed -> released)
     let make_ready = |id: &str| {
         let tid = TaskId::new(id).expect("tid");
         store
@@ -3315,18 +3227,18 @@ async fn server_tdd_task_revise_enforces_cas_non_editable_csrf_origin_readonly_a
             now,
         )
         .expect("close T003");
+    let temporary_lease = ClaimId::new("CLM-GUARD-4").expect("temporary claim");
     store
-        .create_bundle(CreateBundleInput {
-            bundle_id: "BND-LOCKED".to_owned(),
-            prd_id: prd_id.clone(),
-            coordinator: seeded.actor.clone(),
-            member_task_ids: vec![t4.clone()],
-            review_policy: BundleReviewPolicy::default(),
-            replaces_bundle_id: None,
-            actor: seeded.actor.clone(),
+        .claim_task(ClaimTaskInput {
+            task_id: t4,
+            claim_id: temporary_lease.clone(),
+            holder: seeded.actor.clone(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 1800,
+            identity: ClaimIdentity::default(),
             now,
         })
-        .expect("create bundle");
+        .expect("claim T004");
 
     let settings_dir = TempDir::new().expect("settings");
     let mut cfg = ServerConfig::loopback(settings_dir.path().join("settings.yaml"));
@@ -3535,7 +3447,7 @@ async fn server_tdd_task_revise_enforces_cas_non_editable_csrf_origin_readonly_a
         "all 403/409/400 rejections must leave events.jsonl byte-identical"
     );
 
-    // 5. Non-editable statuses: blocked (T002), closed (T003), planned bundle (T004),
+    // 5. Non-editable statuses: blocked (T002), closed (T003), active lease (T004),
     //    plus claimed -> in_progress -> needs_review -> accepted -> done (T001).
     let assert_409_not_editable = |tid_str: &str| {
         let router_c = router.clone();
@@ -3589,7 +3501,30 @@ async fn server_tdd_task_revise_enforces_cas_non_editable_csrf_origin_readonly_a
 
     assert_409_not_editable("T002").await; // blocked
     assert_409_not_editable("T003").await; // closed
-    assert_409_not_editable("T004").await; // planned bundle
+    assert_409_not_editable("T004").await; // active lease
+    store
+        .release_claim(
+            &temporary_lease,
+            "resume editing",
+            seeded.actor.clone(),
+            now,
+        )
+        .expect("release T004");
+    let (status, released): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T004/inspection"
+            )))
+            .await
+            .expect("inspect released task"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(released.task["status"], "ready");
+    assert!(released.editable);
+    assert!(released.editability_reason.is_none());
+    assert!(released.task["active_claim_id"].is_null());
 
     // Claimed -> InProgress -> NeedsReview -> Accepted -> Done on T001
     let worker = ActorId::new("agent:builder").expect("worker");
@@ -3710,6 +3645,30 @@ async fn server_tdd_task_revise_enforces_cas_non_editable_csrf_origin_readonly_a
         )
         .expect("apply review");
     assert_409_not_editable("T001").await; // accepted
+
+    // A signed ordinary task review appears in both review views.
+    let (status, accepted): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T001/inspection"
+            )))
+            .await
+            .expect("inspect accepted task"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(accepted.reviews.len(), 1);
+    assert_eq!(
+        accepted.attempt_view["current"]["reviews"],
+        serde_json::json!(accepted.reviews)
+    );
+    let review = &accepted.reviews[0];
+    assert_eq!(review["claim_id"], claim_id.as_str());
+    assert_eq!(review["reviewed_by"], "human:reviewer");
+    assert_eq!(review["angle"], "acceptance");
+    assert_eq!(review["verdict"], "PASS");
+    assert_eq!(review["summary"], "verified");
 
     store
         .complete_task(&t1, &claim_id, &r_trust, &v_trust, seeded.actor, now)

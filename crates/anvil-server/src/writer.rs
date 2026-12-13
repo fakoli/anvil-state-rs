@@ -17,15 +17,14 @@ use std::thread;
 use std::time::Duration;
 
 use anvil_core::{
-    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, BundleReviewPolicy, ClaimId,
-    ClosureResolution, ConfigError, ConfigLayer, DependencyEdit, DependencyGraph, EventPayload,
-    MIN_DELEGATED_REVIEW_RECEIPTS, ParsedPrd, PrdId, PrdStatus, ProofId, ScoringInput, TaskId,
-    TaskStatus, Timestamp, TrustList, VerificationContract, YamlLimits, apply_dependency_edits,
-    load_or_create_signer, normalize_conflict_path, parse_prd, score_task, sign_acceptance_proof,
+    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, ClosureResolution,
+    ConfigError, ConfigLayer, DependencyEdit, DependencyGraph, EventPayload, ParsedPrd, PrdId,
+    PrdStatus, ProofId, ScoringInput, TaskId, TaskStatus, Timestamp, TrustList,
+    VerificationContract, YamlLimits, apply_dependency_edits, load_or_create_signer,
+    normalize_conflict_path, parse_prd, score_task, sign_acceptance_proof,
 };
 use anvil_protocol::v2::{
-    API_V2_VERSION, ActionOutcomeV2, BundleCheckpointOutcomeV2, BundleClaimOutcomeV2,
-    BundleCreateOutcomeV2, BundleCreatePreviewRequestV2, ClaimRenewOutcomeV2, CloseResolution,
+    API_V2_VERSION, ActionOutcomeV2, ClaimRenewOutcomeV2, CloseResolution,
     ConfirmTaskActionOutcomeV2, ExecutionOperation, HostLogLevelV2, HostLogSourceV2,
     LlmProviderNameV2, LlmReasoningEffortV2, PlanOutcomeV2, PrdActionKind, PrdDocumentResponseV2,
     ReviewTaskBlockedItemV2, ReviewTasksOutcomeV2, ScoreExpansionCandidateV2, ScoreJobStateV2,
@@ -33,14 +32,13 @@ use anvil_protocol::v2::{
     TaskLockActionKind, TaskLockOutcomeV2, TaskReviseRequestV2,
 };
 use anvil_store::{
-    BatchMutation, BundleCheckpointInput, ClaimBundleInput, ClaimIdentity, ClaimTaskInput,
-    CreateBundleInput, CreateTaskInput, MAX_BUNDLE_REVIEW_ROUNDS, MAX_BUNDLE_SERIAL_STAGES,
-    MAX_BUNDLE_TASKS, ParsedPrdSyncMetadata, PrdView, RecordProgressInput, RenewClaimInput,
-    ReviseTaskInput, Store, StoreError, TaskView, analyze_bundle_graph, open_readonly_connection,
+    BatchMutation, ClaimIdentity, ClaimTaskInput, CreateTaskInput, ParsedPrdSyncMetadata, PrdView,
+    RecordProgressInput, RenewClaimInput, ReviseTaskInput, Store, StoreError, TaskView,
+    open_readonly_connection,
 };
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::error::{ApiError, ServerError, map_store_error, sanitize_message};
@@ -259,31 +257,6 @@ pub enum WriteCommand {
         rescore: bool,
         entries: Vec<PersistedTaskScoreEntry>,
         reply: oneshot::Sender<Result<(), ApiError>>,
-    },
-    ConfirmBundleCreate {
-        repo: EnrolledRepository,
-        actor: ActorId,
-        request: BundleCreatePreviewRequestV2,
-        expected_scope_digest: String,
-        reply: oneshot::Sender<Result<BundleCreateOutcomeV2, ApiError>>,
-    },
-    ConfirmBundleClaim {
-        repo: EnrolledRepository,
-        actor: ActorId,
-        bundle_id: String,
-        expected_status: String,
-        expected_updated_at: String,
-        reply: oneshot::Sender<Result<BundleClaimOutcomeV2, ApiError>>,
-    },
-    ConfirmBundleCheckpoint {
-        repo: EnrolledRepository,
-        actor: ActorId,
-        bundle_id: String,
-        expected_status: String,
-        expected_updated_at: String,
-        commit_sha: Option<String>,
-        pr_url: Option<String>,
-        reply: oneshot::Sender<Result<BundleCheckpointOutcomeV2, ApiError>>,
     },
     ConfirmExecutionRun {
         repo: EnrolledRepository,
@@ -720,94 +693,6 @@ fn handle_command(
             let res = exec_persist_score_metadata(&repo, &job_id, &scored_at, rescore, entries);
             let _ = reply.send(res);
         }
-        WriteCommand::ConfirmBundleCreate {
-            repo,
-            actor,
-            request,
-            expected_scope_digest,
-            reply,
-        } => {
-            let res =
-                exec_confirm_bundle_create(&repo, actor.clone(), &request, &expected_scope_digest);
-            if res.is_ok() {
-                host_logs.record(
-                    HostLogSourceV2::Controller,
-                    HostLogLevelV2::Info,
-                    "bundle.create",
-                    Some(repo.id.clone()),
-                    Some(repo.label.clone()),
-                    Some(actor.to_string()),
-                    Some(request.bundle_id),
-                    "Execution bundle created.",
-                );
-                emit_frontier(frontier_tx, Some(&repo.id), "bundle_create");
-            }
-            let _ = reply.send(res);
-        }
-        WriteCommand::ConfirmBundleClaim {
-            repo,
-            actor,
-            bundle_id,
-            expected_status,
-            expected_updated_at,
-            reply,
-        } => {
-            let res = exec_confirm_bundle_claim(
-                &repo,
-                actor.clone(),
-                &bundle_id,
-                &expected_status,
-                &expected_updated_at,
-            );
-            if res.is_ok() {
-                host_logs.record(
-                    HostLogSourceV2::Controller,
-                    HostLogLevelV2::Info,
-                    "bundle.claim",
-                    Some(repo.id.clone()),
-                    Some(repo.label.clone()),
-                    Some(actor.to_string()),
-                    Some(bundle_id),
-                    "Execution bundle claimed.",
-                );
-                emit_frontier(frontier_tx, Some(&repo.id), "bundle_claim");
-            }
-            let _ = reply.send(res);
-        }
-        WriteCommand::ConfirmBundleCheckpoint {
-            repo,
-            actor,
-            bundle_id,
-            expected_status,
-            expected_updated_at,
-            commit_sha,
-            pr_url,
-            reply,
-        } => {
-            let res = exec_confirm_bundle_checkpoint(
-                &repo,
-                actor.clone(),
-                &bundle_id,
-                &expected_status,
-                &expected_updated_at,
-                commit_sha,
-                pr_url,
-            );
-            if res.is_ok() {
-                host_logs.record(
-                    HostLogSourceV2::Controller,
-                    HostLogLevelV2::Info,
-                    "bundle.checkpoint",
-                    Some(repo.id.clone()),
-                    Some(repo.label.clone()),
-                    Some(actor.to_string()),
-                    Some(bundle_id),
-                    "Execution bundle checkpoint recorded.",
-                );
-                emit_frontier(frontier_tx, Some(&repo.id), "bundle_checkpoint");
-            }
-            let _ = reply.send(res);
-        }
         WriteCommand::ConfirmExecutionRun {
             repo,
             stored_task_id,
@@ -842,86 +727,6 @@ fn handle_command(
             let _ = reply.send(res);
         }
     }
-}
-
-/// Validate `BundleCreatePreviewRequestV2` policy limits and fields strictly without silent clamping.
-pub(crate) fn validate_bundle_create_policy(
-    req: &BundleCreatePreviewRequestV2,
-) -> Result<(u32, u32, u32), ApiError> {
-    if req.task_ids.is_empty() {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "Bundle must include at least one member task.",
-        ));
-    }
-    if req.task_ids.len() > MAX_BUNDLE_TASKS as usize {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            format!("Bundle cannot exceed {MAX_BUNDLE_TASKS} member tasks."),
-        ));
-    }
-    for raw_tid in &req.task_ids {
-        validate_task_id_param(raw_tid, "task_id")?;
-    }
-    if !(1..=u64::from(MAX_BUNDLE_REVIEW_ROUNDS)).contains(&req.max_reviews) {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            format!("max_reviews must be between 1 and {MAX_BUNDLE_REVIEW_ROUNDS}."),
-        ));
-    }
-    if !(1..=u64::from(MAX_BUNDLE_TASKS)).contains(&req.max_tasks) {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            format!("max_tasks must be between 1 and {MAX_BUNDLE_TASKS}."),
-        ));
-    }
-    if !(1..=u64::from(MAX_BUNDLE_SERIAL_STAGES)).contains(&req.max_serial_stages) {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            format!("max_serial_stages must be between 1 and {MAX_BUNDLE_SERIAL_STAGES}."),
-        ));
-    }
-    if req.task_ids.len() as u64 > req.max_tasks {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "Bundle task_ids count cannot exceed max_tasks.",
-        ));
-    }
-    if req.required_angles.len() > 20 {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "required_angles cannot exceed 20 items.",
-        ));
-    }
-    let mut seen_angles = HashSet::with_capacity(req.required_angles.len());
-    for angle in &req.required_angles {
-        reject_secret_or_control(angle, "required_angles")?;
-        let trimmed = angle.trim();
-        if trimmed.is_empty() || trimmed.len() > 64 {
-            return Err(ApiError::bad_request(
-                "invalid_request",
-                "Each required_angles entry must be between 1 and 64 characters.",
-            ));
-        }
-        if !seen_angles.insert(trimmed.to_ascii_lowercase()) {
-            return Err(ApiError::bad_request(
-                "invalid_request",
-                "required_angles cannot contain duplicate entries.",
-            ));
-        }
-    }
-    if let Some(ref coord) = req.coordinator {
-        reject_secret_or_control(coord, "coordinator")?;
-        ActorId::new(coord.clone())
-            .map_err(|e| ApiError::bad_request("invalid_request", e.to_string()))?;
-    }
-    let max_reviews = u32::try_from(req.max_reviews)
-        .map_err(|_| ApiError::bad_request("invalid_request", "max_reviews out of range."))?;
-    let max_tasks = u32::try_from(req.max_tasks)
-        .map_err(|_| ApiError::bad_request("invalid_request", "max_tasks out of range."))?;
-    let max_stages = u32::try_from(req.max_serial_stages)
-        .map_err(|_| ApiError::bad_request("invalid_request", "max_serial_stages out of range."))?;
-    Ok((max_reviews, max_tasks, max_stages))
 }
 
 /// Validated task creation tuple prepared from a parsed PRD before any store write.
@@ -1925,7 +1730,6 @@ fn exec_confirm_plan_prd(
         warning_count,
         llm_generated,
         llm_provider_used,
-        bundle_plan: None,
     })
 }
 
@@ -2595,240 +2399,6 @@ pub(crate) async fn run_background_score_job(
     );
     emit_frontier(&frontier_tx, Some(&repo.id), "score_job");
     drop(permit);
-}
-
-fn exec_confirm_bundle_create(
-    repo: &EnrolledRepository,
-    actor: ActorId,
-    req: &BundleCreatePreviewRequestV2,
-    expected_scope_digest: &str,
-) -> Result<BundleCreateOutcomeV2, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let (max_reviews, max_tasks, max_stages) = validate_bundle_create_policy(req)?;
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
-    let pid = normalize_prd_id(&req.prd_id)?;
-    let slug = pid.as_str().strip_prefix("PRD-").unwrap_or(pid.as_str());
-
-    let mut member_ids = Vec::with_capacity(req.task_ids.len());
-    let mut seen_member_ids = HashSet::with_capacity(req.task_ids.len());
-    let mut member_views = Vec::with_capacity(req.task_ids.len());
-    let mut digest_items = Vec::with_capacity(req.task_ids.len());
-    for raw_tid in &req.task_ids {
-        let parsed_tid = TaskId::new(raw_tid.clone())
-            .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
-        let candidate_tid = if pid.as_str() != "PRD-default" && parsed_tid.prd_prefix().is_none() {
-            TaskId::qualify(slug, parsed_tid.as_str())
-                .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?
-        } else {
-            parsed_tid.clone()
-        };
-        let task = match store.get_task(&candidate_tid) {
-            Ok(t) => t,
-            Err(_) if candidate_tid != parsed_tid => store
-                .get_task(&parsed_tid)
-                .map_err(|e| map_store_error(&e, &forbidden))?,
-            Err(e) => return Err(map_store_error(&e, &forbidden)),
-        };
-        if task.prd_id != pid {
-            return Err(ApiError::conflict(
-                "task_prd_mismatch",
-                format!(
-                    "Task {} belongs to {} rather than {}.",
-                    task.task_id, task.prd_id, pid
-                ),
-            ));
-        }
-        if !seen_member_ids.insert(task.task_id.clone()) {
-            return Err(ApiError::bad_request(
-                "duplicate_task_id",
-                format!("Duplicate bundle member task {}.", task.task_id),
-            ));
-        }
-        digest_items.push((
-            task.task_id.to_string(),
-            task.status.to_string(),
-            task.updated_at.to_rfc3339_z(),
-        ));
-        member_ids.push(task.task_id.clone());
-        member_views.push(task);
-    }
-    digest_items.sort();
-    let live_digest = compute_selection_digest(b"anvil.v2.bundle_create\0", &digest_items);
-    if live_digest != expected_scope_digest {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "Bundle member task state changed since preview. Preview again.",
-        ));
-    }
-
-    let coordinator = match req.coordinator.as_deref() {
-        Some(c) => ActorId::new(c.to_owned())
-            .map_err(|e| ApiError::bad_request("invalid_request", e.to_string()))?,
-        None => actor.clone(),
-    };
-    let required_angles = if req.required_angles.is_empty() {
-        BundleReviewPolicy::default().required_angles
-    } else {
-        req.required_angles
-            .iter()
-            .map(|a| a.trim().to_owned())
-            .collect()
-    };
-    let policy = BundleReviewPolicy {
-        required_angles,
-        min_independent_reviewers: MIN_DELEGATED_REVIEW_RECEIPTS,
-        max_review_rounds: max_reviews,
-        max_tasks,
-        max_serial_stages: max_stages,
-    };
-
-    let graph = analyze_bundle_graph(&member_views, policy.max_serial_stages)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-
-    store
-        .create_bundle(CreateBundleInput {
-            bundle_id: req.bundle_id.clone(),
-            prd_id: pid,
-            coordinator,
-            member_task_ids: member_ids,
-            review_policy: policy,
-            replaces_bundle_id: None,
-            actor,
-            now: Timestamp::now(),
-        })
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-
-    let detail = store
-        .get_bundle(&req.bundle_id)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-
-    let mut bundle_map = Map::new();
-    bundle_map.insert(
-        "bundle_id".to_owned(),
-        Value::String(detail.bundle.bundle_id),
-    );
-    bundle_map.insert(
-        "prd_id".to_owned(),
-        Value::String(detail.bundle.prd_id.to_string()),
-    );
-    bundle_map.insert(
-        "coordinator".to_owned(),
-        Value::String(detail.bundle.coordinator.to_string()),
-    );
-    bundle_map.insert("status".to_owned(), Value::String(detail.bundle.status));
-
-    let mut plan_map = Map::new();
-    plan_map.insert(
-        "execution_order".to_owned(),
-        json!(
-            graph
-                .execution_order
-                .iter()
-                .map(TaskId::as_str)
-                .collect::<Vec<_>>()
-        ),
-    );
-    plan_map.insert(
-        "max_serial_stages".to_owned(),
-        json!(graph.max_serial_stages),
-    );
-
-    Ok(BundleCreateOutcomeV2 {
-        ok: true,
-        bundle: bundle_map,
-        execution_plan: plan_map,
-    })
-}
-
-fn exec_confirm_bundle_claim(
-    repo: &EnrolledRepository,
-    actor: ActorId,
-    bundle_id: &str,
-    expected_status: &str,
-    expected_updated_at: &str,
-) -> Result<BundleClaimOutcomeV2, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
-    let detail = store
-        .get_bundle(bundle_id)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-    if detail.bundle.status != expected_status
-        || detail.bundle.updated_at.to_rfc3339_z() != expected_updated_at
-    {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "Bundle state changed since preview. Preview again.",
-        ));
-    }
-    let suffix = generate_hex_token(8)
-        .map_err(|e| ApiError::bad_gateway("csprng_failed", e.to_string(), &forbidden))?
-        .to_ascii_uppercase();
-    store
-        .claim_bundle(ClaimBundleInput {
-            bundle_id: bundle_id.to_owned(),
-            bundle_claim_id: format!("BCLM-{suffix}"),
-            actor,
-            lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
-            max_claim_age_secs: DEFAULT_MAX_CLAIM_AGE_SECS,
-            identity: ClaimIdentity {
-                harness_name: Some("anvil-server".to_owned()),
-                session_id: None,
-                session_tag: None,
-                worktree_kind: None,
-            },
-            now: Timestamp::now(),
-        })
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-    Ok(BundleClaimOutcomeV2 {
-        ok: true,
-        bundle_id: bundle_id.to_owned(),
-    })
-}
-
-fn exec_confirm_bundle_checkpoint(
-    repo: &EnrolledRepository,
-    actor: ActorId,
-    bundle_id: &str,
-    expected_status: &str,
-    expected_updated_at: &str,
-    commit_sha: Option<String>,
-    pr_url: Option<String>,
-) -> Result<BundleCheckpointOutcomeV2, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
-    let detail = store
-        .get_bundle(bundle_id)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-    if detail.bundle.status != expected_status
-        || detail.bundle.updated_at.to_rfc3339_z() != expected_updated_at
-    {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "Bundle state changed since preview. Preview again.",
-        ));
-    }
-    let now = Timestamp::now();
-    store
-        .checkpoint_bundle(BundleCheckpointInput {
-            bundle_id: bundle_id.to_owned(),
-            actor: actor.clone(),
-            commit_sha: commit_sha.clone(),
-            pr_url: pr_url.clone(),
-            now,
-        })
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-    let refreshed = store
-        .get_bundle(bundle_id)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-    Ok(BundleCheckpointOutcomeV2 {
-        ok: true,
-        bundle_id: bundle_id.to_owned(),
-        commit_sha,
-        pr_url,
-        recorded_at: now.to_rfc3339_z(),
-        recorded_by: actor.to_string(),
-        status: refreshed.bundle.status,
-    })
 }
 
 fn exec_prepare_execution_context(

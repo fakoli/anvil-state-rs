@@ -585,7 +585,7 @@ impl AnvilServer {
         })
     }
 
-    /// Build the Axum [`Router`] serving all 46 API v2 endpoints.
+    /// Build the Axum [`Router`] serving all API v2 endpoints.
     pub fn router(&self) -> Router {
         build_api_v2_router(Arc::clone(&self.state))
     }

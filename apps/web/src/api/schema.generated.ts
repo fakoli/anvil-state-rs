@@ -41,74 +41,6 @@ export interface ApiV2ErrorEnvelope {
   ok?: false;
 }
 
-export interface BundleCheckpointConfirmRequestV2 {
-  confirmed: true;
-  preview_id: string;
-}
-
-export interface BundleCheckpointOutcomeV2 {
-  bundle_id: string;
-  commit_sha?: string | null;
-  ok?: true;
-  pr_url?: string | null;
-  recorded_at: string;
-  recorded_by: string;
-  status: string;
-}
-
-export interface BundleCheckpointPreviewRequestV2 {
-  bundle_id?: string | null;
-  commit_sha?: string | null;
-  pr_url?: string | null;
-}
-
-export interface BundleClaimConfirmRequestV2 {
-  confirmed: true;
-  preview_id: string;
-}
-
-export interface BundleClaimOutcomeV2 {
-  bundle_id: string;
-  ok?: true;
-}
-
-export interface BundleClaimPreviewRequestV2 {
-  bundle_id?: string | null;
-}
-
-export interface BundleCreateConfirmRequestV2 {
-  confirmed: true;
-  preview_id: string;
-}
-
-export interface BundleCreateOutcomeV2 {
-  bundle: Record<string, unknown>;
-  execution_plan: Record<string, unknown>;
-  ok?: true;
-}
-
-export interface BundleCreatePreviewRequestV2 {
-  bundle_id: string;
-  coordinator?: string | null;
-  max_rereviews?: number;
-  max_reviews?: number;
-  max_serial_stages?: number;
-  max_tasks?: number;
-  prd_id?: string;
-  required_angles?: string[];
-  task_ids: string[];
-}
-
-export interface BundlesResponseV2 {
-  api_version?: "2.0";
-  pagination: Record<string, unknown>;
-  plans: Record<string, unknown>[];
-  prd_id?: string | null;
-  project_id: string;
-  repository_id: string;
-  truncated: boolean;
-}
-
 export interface CatalogResponseV2 {
   api_version?: "2.0";
   csrf_token?: string | null;
@@ -496,7 +428,6 @@ export interface PlanConfirmRequestV2 {
 }
 
 export interface PlanOutcomeV2 {
-  bundle_plan?: Record<string, unknown> | null;
   conflict_groups: number;
   features: number;
   llm_generated?: number;
@@ -512,13 +443,11 @@ export interface PlanOutcomeV2 {
 }
 
 export interface PlanPreviewRequestV2 {
-  acknowledge_bundle_limits?: boolean;
   expected_prd_revision?: number | null;
   expected_source_digest?: string | null;
   model?: string | null;
   no_llm?: boolean;
   prd_id?: string | null;
-  propose_bundles?: boolean;
   provider?: "agent-sdk" | "codex" | "agy" | "harness" | "openai" | "anthropic" | "bedrock" | "custom" | null;
   prune_force?: boolean;
   reasoning_effort?: "low" | "medium" | "high" | "xhigh" | "max" | null;

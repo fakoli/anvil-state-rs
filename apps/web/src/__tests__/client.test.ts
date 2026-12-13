@@ -59,7 +59,7 @@ describe("AnvilApiClient", () => {
     const client = new AnvilApiClient({ fetchImpl: fetchMock });
 
     await expect(
-      client.confirmBundleClaim(REPO_ID, "B001", {
+      client.confirmTaskAction(REPO_ID, "default", "T001", {
         preview_id: "p".repeat(43),
         confirmed: true,
       }),
@@ -70,10 +70,13 @@ describe("AnvilApiClient", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("rejects colons and traversal in prd_id/task_id and encodes bundle_id cleanly", async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      jsonResponse({ ok: true, bundle_id: "ui:B001" }),
-    );
+  it("exposes no retired execution bundle operations", () => {
+    const methods = Object.getOwnPropertyNames(AnvilApiClient.prototype);
+    expect(methods.filter((name) => /bundle/i.test(name))).toEqual([]);
+  });
+
+  it("rejects colons and traversal in prd_id/task_id", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
     const client = new AnvilApiClient({ fetchImpl: fetchMock, csrfToken: "tok" });
 
     await expect(client.getPrdDocument(REPO_ID, "ui:extra")).rejects.toMatchObject({
@@ -85,15 +88,6 @@ describe("AnvilApiClient", () => {
       code: "invalid_identifier",
     });
     expect(fetchMock).not.toHaveBeenCalled();
-
-    const bundleRes = await client.confirmBundleClaim(REPO_ID, "ui:B001", {
-      preview_id: "p".repeat(43),
-      confirmed: true,
-    });
-    expect(bundleRes.bundle_id).toBe("ui:B001");
-    expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      `/api/v2/repositories/${REPO_ID}/bundles/ui%3AB001/claim/confirm`,
-    );
   });
 
   it("parses JSON error envelopes (including 409 outcome_unknown) and HTML/empty HTTP errors", async () => {
@@ -142,7 +136,7 @@ describe("AnvilApiClient", () => {
       isOutcomeUnknown: false,
     });
 
-    await expect(client.listBundles(REPO_ID, { prd_id: "default" })).rejects.toMatchObject({
+    await expect(client.getConflicts(REPO_ID, { prd_id: "default" })).rejects.toMatchObject({
       status: 503,
       code: "http_503",
     });
@@ -181,7 +175,7 @@ describe("AnvilApiClient", () => {
       preview_id: "p".repeat(43),
       confirmed: true,
     });
-    await client.previewBundleClaim(REPO_ID, "B001");
+    await client.previewClaimRenew(REPO_ID, "default", "T001");
     await client.previewExecution(REPO_ID, {
       operation: "run",
       prd_id: "default",
@@ -214,7 +208,7 @@ describe("AnvilApiClient", () => {
     );
 
     client.setCsrfToken("bad\ntoken");
-    await expect(client.previewBundleClaim(REPO_ID, "B001")).rejects.toMatchObject({
+    await expect(client.previewClaimRenew(REPO_ID, "default", "T001")).rejects.toMatchObject({
       status: 403,
       code: "csrf_missing",
     });
@@ -281,7 +275,7 @@ describe("AnvilApiClient", () => {
     });
   });
 
-  it("supports overseer score, plan, review-tasks, prd create, and bundle create/checkpoint endpoints", async () => {
+  it("supports overseer score, plan, review-tasks, and PRD create endpoints", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({ ok: true }));
     const client = new AnvilApiClient({
       baseUrl: "http://127.0.0.1:8780",
@@ -299,22 +293,8 @@ describe("AnvilApiClient", () => {
     await client.confirmPlan(REPO_ID, { preview_id: "l".repeat(43), confirmed: true });
     await client.previewReviewTasks(REPO_ID, { prd_id: "default" });
     await client.confirmReviewTasks(REPO_ID, { preview_id: "r".repeat(43), confirmed: true });
-    await client.previewBundleCreate(REPO_ID, {
-      bundle_id: "B001",
-      prd_id: "default",
-      task_ids: ["T001", "T002"],
-    });
-    await client.confirmBundleCreate(REPO_ID, { preview_id: "b".repeat(43), confirmed: true });
-    await client.previewBundleCheckpoint(REPO_ID, "B001", {
-      commit_sha: "abc1234",
-      pr_url: "https://example.test/pull/1",
-    });
-    await client.confirmBundleCheckpoint(REPO_ID, "B001", {
-      preview_id: "k".repeat(43),
-      confirmed: true,
-    });
 
-    expect(fetchMock).toHaveBeenCalledTimes(14);
+    expect(fetchMock).toHaveBeenCalledTimes(10);
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/prds/create/preview`,
     );
@@ -324,16 +304,13 @@ describe("AnvilApiClient", () => {
     expect(fetchMock.mock.calls[5]?.[0]).toBe(
       `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/score/jobs/job123`,
     );
-    expect(fetchMock.mock.calls[12]?.[0]).toBe(
-      `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/bundles/B001/checkpoint/preview`,
+    expect(fetchMock.mock.calls[9]?.[0]).toBe(
+      `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/review-tasks/confirm`,
     );
 
     await expect(
       client.previewPrdCreate(REPO_ID, { prd_id: "create", title: "Bad" }),
     ).rejects.toMatchObject({ code: "invalid_identifier" });
-    await expect(
-      client.previewBundleCheckpoint(REPO_ID, "B001", { pr_url: "javascript:alert(1)" }),
-    ).rejects.toMatchObject({ code: "invalid_request" });
     await expect(client.getScoreJob(REPO_ID, "bad..job")).rejects.toMatchObject({
       code: "invalid_identifier",
     });

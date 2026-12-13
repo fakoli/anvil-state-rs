@@ -3157,7 +3157,8 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
     let managed = Path::new(parsed["managed_prd_path"].as_str().unwrap());
     let lean_events = events(&state);
     assert!(!lean_events.contains("rich_context"));
-    let lean_digest = checkpoint(&state, &["snapshot", "state"])["state_sha256"].clone();
+    let checkpoint_state = checkpoint(&state, &["--full", "snapshot", "state"]);
+    let lean_digest = &checkpoint_state["state_sha256"];
 
     // A snapshot covers the event log and database. Archive the matching Markdown separately.
     let backup = temp.path().join("checkpoint");
@@ -3175,8 +3176,36 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
         manifest["events_sha256"],
         sha256_hex(lean_events.as_bytes())
     );
-    assert_eq!(manifest["state_sha256"], lean_digest);
-    assert_eq!(run(&state, &["replay"])["state_sha256"], lean_digest);
+    assert_eq!(&manifest["state_sha256"], lean_digest);
+
+    // Only four empty execution tables disappeared from this checkpoint.
+    // Verify the original digest on restore, and the new one on replay.
+    let mut expected_document = checkpoint_state["document"].clone();
+    if pinned_reader.is_some() {
+        for table in [
+            "bundles",
+            "bundle_claims",
+            "bundle_members",
+            "bundle_review_verdicts",
+        ] {
+            assert_eq!(
+                expected_document.as_object_mut().unwrap().remove(table),
+                Some(serde_json::json!([]))
+            );
+        }
+        let (ok, _, out, err) = invoke(current, &state, &["snapshot", "verify", backup_path]);
+        assert!(
+            !ok && format!("{out}{err}").contains("original reader"),
+            "{out} / {err}"
+        );
+        let current_state = run(&state, &["--full", "snapshot", "state"]);
+        assert_eq!(current_state["document"], expected_document);
+    }
+    let current_digest =
+        anvil_core::domain_separated_sha256(anvil_core::DOMAIN_STATE_SNAPSHOT, &expected_document)
+            .unwrap();
+    assert_eq!(digest(&state), current_digest);
+    assert_eq!(run(&state, &["replay"])["state_sha256"], current_digest);
     assert_eq!(events(&state), lean_events);
     let original = run(&state, &["prd", "show"]);
 
@@ -3184,7 +3213,7 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
     fs::write(&source, &rich).unwrap();
     assert_eq!(run(&state, &parse)["revision"], 2);
     let upgraded_digest = digest(&state);
-    assert_ne!(upgraded_digest, lean_digest);
+    assert_ne!(upgraded_digest, current_digest);
     assert_eq!(run(&state, &["replay"])["state_sha256"], upgraded_digest);
     let expected = parse_prd(&rich).unwrap();
     assert!(!expected.rich_context.is_empty());
@@ -3236,10 +3265,10 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
         ],
     );
     assert_eq!(report["matched_backup_db_snapshot"], true);
-    assert_eq!(report["state_sha256"], lean_digest);
+    assert_eq!(&report["state_sha256"], lean_digest);
     assert_eq!(events(&restored), lean_events);
     assert_eq!(
-        checkpoint(&restored, &["snapshot", "state"])["state_sha256"],
+        &checkpoint(&restored, &["snapshot", "state"])["state_sha256"],
         lean_digest
     );
     let recovered_source = restored.join("prds/PRD-default.md");
@@ -8154,5 +8183,34 @@ fn cli_rejects_legacy_config_file_symlinks_before_loading_any_layer() {
             assert!(!stderr.contains("SymlinkGuard"));
         }
         assert_eq!(fs::read_link(config).unwrap(), sentinel);
+    }
+}
+
+#[test]
+fn gap_chk_12_bundle_creation_with_a_task_id_is_rejected_before_state_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    for args in [
+        &["bundle", "create", "T001", "T002", "--coordinator", "lead"][..],
+        &["bundle", "review", "--help"],
+        &["bundle", "--help"],
+    ] {
+        let output = anvil_bin()
+            .env_clear()
+            .env("HOME", temp.path())
+            .env("USERPROFILE", temp.path())
+            .current_dir(temp.path())
+            .arg("--state-dir")
+            .arg(&state)
+            .args(args)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?} {error}");
+        assert!(
+            error.contains("unrecognized subcommand 'bundle'"),
+            "{error}"
+        );
+        assert!(temp.path().read_dir().unwrap().next().is_none());
     }
 }

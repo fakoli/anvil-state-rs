@@ -194,33 +194,6 @@ describe("ReviewInbox cross-repo navigation", () => {
           git_diff: { available: true, files_changed_count: 2 },
         });
       }
-      if (url.includes(`/repositories/${REPO_A}/bundles`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_A,
-          project_id: "proj-a",
-          plans: [
-            {
-              bundle_id: "STALE-A-BUNDLE",
-              status: "planned",
-              counts: { total: 1, runnable: 1, pending_review: 0, completed: 0 },
-              coordinator: {},
-            },
-          ],
-          truncated: false,
-          pagination: {},
-        });
-      }
-      if (url.includes(`/repositories/${REPO_B}/bundles`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_B,
-          project_id: "proj-b",
-          plans: [],
-          truncated: false,
-          pagination: {},
-        });
-      }
       if (url.includes(`/repositories/${REPO_B}/prds/mobile`)) {
         return jsonResponse({
           api_version: "2.0",
@@ -242,13 +215,7 @@ describe("ReviewInbox cross-repo navigation", () => {
     const client = new AnvilApiClient({ fetchImpl: fetchMock });
     render(<App client={client} createEventSource={passiveSource} />);
 
-    // Open Bundles lens on REPO_A so STALE-A-BUNDLE is cached
-    fireEvent.click(await screen.findByRole("button", { name: "Bundles" }));
-    await waitFor(() => {
-      expect(screen.getByText("STALE-A-BUNDLE")).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: /Review Inbox/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Review Inbox/i }));
     await waitFor(() => {
       expect(screen.getByText(/offline-repo/)).toBeTruthy();
       expect(screen.getByText("Verify menu bar notification")).toBeTruthy();
@@ -260,12 +227,6 @@ describe("ReviewInbox cross-repo navigation", () => {
     await waitFor(() => {
       expect(screen.getByText("Delivered menu bar hook.")).toBeTruthy();
       expect((screen.getByLabelText("Active PRD") as HTMLSelectElement).value).toBe("mobile");
-    });
-
-    // Switching to Bundles lens must NOT show REPO_A's STALE-A-BUNDLE
-    fireEvent.click(screen.getByRole("button", { name: "Bundles" }));
-    await waitFor(() => {
-      expect(screen.queryByText("STALE-A-BUNDLE")).toBeNull();
     });
 
     // Jump via decision item -> opens PRD editor view directly

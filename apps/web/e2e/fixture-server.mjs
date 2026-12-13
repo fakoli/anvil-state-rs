@@ -217,7 +217,6 @@ function seedAlphaRepo(anvilBin, repoDir, actor, env) {
       "src/middleware.mjs": "export function wrapHandler(fn) {\n  return (req) => fn(req);\n}\n",
       "src/telemetry.mjs": "export function recordMetric(name, value) {\n  return { name, value };\n}\n",
       "src/config.mjs": "export function validateConfig(cfg) {\n  return Boolean(cfg);\n}\n",
-      "src/notes.mjs": "export function formatReleaseNote(version) {\n  return `Release ${version}`;\n}\n",
       "tests/math.test.mjs":
         'import test from "node:test";\n' +
         'import assert from "node:assert/strict";\n' +
@@ -322,17 +321,6 @@ Export structured metrics after core helpers land.
 Validate startup configuration bounds and defaults.
 **Acceptance criteria:**
 - Invalid port values are rejected cleanly
-**Verification:**
-- \`node --test tests/math.test.mjs\`
-
-### T005: Publish release notes helper
-**Feature:** F001
-**Priority:** low
-**Type:** feature
-**Likely files:** src/notes.mjs
-Provide a deterministic release note formatter for bundle checkpoint testing.
-**Acceptance criteria:**
-- Formatter returns non-empty version banner
 **Verification:**
 - \`node --test tests/math.test.mjs\`
 `;
@@ -453,78 +441,6 @@ Provide a deterministic release note formatter for bundle checkpoint testing.
     ],
     { cwd: t2Worktree, env },
   );
-
-  // Seed a completed execution bundle B000 (T005) with 3 independent PASS reviews so J08 can checkpoint it cleanly.
-  runAnvilJson(
-    anvilBin,
-    ["bundle", "create", "B000", "T005", "--coordinator", actor, "--actor", actor],
-    { cwd: repoDir, env },
-  );
-  runAnvilJson(anvilBin, ["bundle", "claim", "B000", "--actor", actor], {
-    cwd: repoDir,
-    env,
-  });
-  runAnvilJson(
-    anvilBin,
-    [
-      "progress",
-      "T005",
-      "--phase",
-      "implement",
-      "--summary",
-      "Implemented release note formatter",
-      "--file",
-      "src/notes.mjs",
-      "--actor",
-      actor,
-    ],
-    { cwd: repoDir, env },
-  );
-  runAnvilJson(
-    anvilBin,
-    [
-      "submit",
-      "T005",
-      "--cmd",
-      "node --test tests/math.test.mjs",
-      "--diff-file",
-      "src/notes.mjs",
-      "--actor",
-      actor,
-    ],
-    { cwd: repoDir, env },
-  );
-  runAnvilJson(anvilBin, ["bundle", "complete", "B000", "--actor", actor], {
-    cwd: repoDir,
-    env,
-  });
-  for (const [angle, reviewer] of [
-    ["architecture", "rev-arch"],
-    ["correctness", "rev-corr"],
-    ["security", "rev-sec"],
-  ]) {
-    runAnvilJson(
-      anvilBin,
-      [
-        "bundle",
-        "review",
-        "B000",
-        "--angle",
-        angle,
-        "--decision",
-        "approved",
-        "--notes",
-        `${angle} check passed`,
-        "--actor",
-        reviewer,
-      ],
-      { cwd: repoDir, env },
-    );
-  }
-  runAnvilJson(anvilBin, ["bundle", "finalize-review", "B000", "--actor", actor], {
-    cwd: repoDir,
-    env,
-  });
 
   // Secondary named PRD `mobile-companion` in draft with unresolved OQ001 decision
   const mobilePrd = `# Mobile Companion

@@ -15,7 +15,6 @@
 //!   then replays `events.jsonl` from empty into a fresh WAL v2 `state.db` and asserts
 //!   exact `CanonicalStateSnapshot::state_sha256` equality with the backed-up DB.
 
-use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Write};
 #[cfg(unix)]
@@ -31,13 +30,13 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{EventLogCorruptionKind, StoreError};
 use crate::projection;
-use crate::schema::{BUSY_TIMEOUT_MS, REQUIRED_TABLES, SCHEMA_VERSION, verify_foreign_keys};
+use crate::schema::{BUSY_TIMEOUT_MS, SCHEMA_VERSION, verify_foreign_keys, verify_required_tables};
 use crate::store::{
     EVENTS_LOG_FILENAME, MAX_EVENT_LINE_BYTES, RegularOpenMode, STATE_DB_FILENAME, Store,
     acquire_sidecar_lock, cleanup_sqlite_files, ensure_real_directory, inspect_regular_file,
-    inspect_sqlite_files, open_regular_file, open_store_db, read_and_verify_event_log,
-    read_bounded_line, remove_wal_sidecars, replay_events_into_staging_db, sqlite_sidecar_path,
-    sync_dir,
+    inspect_sqlite_files, open_regular_file, open_store_db, parse_event_line,
+    read_and_verify_event_log, read_bounded_line, remove_wal_sidecars,
+    replay_events_into_staging_db, sqlite_sidecar_path, sync_dir,
 };
 
 /// Filename of the checkpointed SQLite online backup inside a snapshot backup directory.
@@ -84,7 +83,7 @@ pub struct SnapshotBackupManifest {
     pub events_filename: String,
     /// Lowercase hex SHA-256 of backed-up `snapshot.db`.
     pub db_sha256: String,
-    /// Domain-separated canonical state snapshot SHA-256 covering all 15 v2 tables.
+    /// Domain-separated canonical state snapshot SHA-256 covering all projected v2 tables.
     pub state_sha256: String,
 }
 
@@ -418,7 +417,7 @@ pub fn verify_snapshot_backup(
     let snapshot = projection::build_canonical_snapshot(&mut ro_conn)?;
     if snapshot.state_sha256 != manifest.state_sha256 {
         return Err(StoreError::InvalidSchema(format!(
-            "backup snapshot.db canonical state_sha256 mismatch: expected {}, got {}",
+            "backup snapshot.db canonical state_sha256 mismatch: expected {}, got {}. Preserve this backup. If it predates execution group removal, verify and restore with the original reader",
             manifest.state_sha256, snapshot.state_sha256
         )));
     }
@@ -616,28 +615,7 @@ fn open_backup_db_readonly(db_path: &Path) -> Result<Connection, StoreError> {
         });
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT name FROM sqlite_master
-         WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-    )?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    let mut found = BTreeSet::new();
-    for row in rows {
-        found.insert(row?);
-    }
-    drop(stmt);
-    let missing: Vec<&str> = REQUIRED_TABLES
-        .iter()
-        .copied()
-        .filter(|table| !found.contains(*table))
-        .collect();
-    if !missing.is_empty() {
-        return Err(StoreError::InvalidSchema(format!(
-            "backup SQLite database missing required table(s): {}",
-            missing.join(", ")
-        )));
-    }
-
+    verify_required_tables(&conn)?;
     verify_sqlite_integrity(&conn)?;
     verify_foreign_keys(&conn)?;
     Ok(conn)
@@ -695,12 +673,7 @@ fn copy_verified_event_prefix(
             continue;
         }
 
-        let event: Event =
-            serde_json::from_str(&line).map_err(|e| StoreError::CorruptEventLog {
-                line: line_no,
-                kind: EventLogCorruptionKind::MalformedJson,
-                reason: format!("invalid event JSON during online backup: {e}"),
-            })?;
+        let event = parse_event_line(&line, line_no)?;
 
         if event.seq != expected_seq {
             return Err(StoreError::CorruptEventLog {

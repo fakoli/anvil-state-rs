@@ -403,25 +403,12 @@ pub(crate) fn build_holder_diagnostics(
         .num_seconds()
         .max(0);
     let heartbeat_age_secs = u64::try_from(elapsed_secs).unwrap_or(0);
-    let stale_reapable = if let Some(bc_id) = claim.bundle_claim_id.as_deref() {
-        claim.status == ClaimStatus::Active
-            && matches!(
-                blocking_task.status,
-                TaskStatus::Claimed | TaskStatus::InProgress | TaskStatus::Blocked
-            )
-            && projection::load_bundle_claim(conn, bc_id).is_ok_and(|bc| {
-                bc.status == ClaimStatus::Active
-                    && (now >= bc.lease_expires_at || now >= bc.max_expires_at)
-            })
-    } else {
-        let task_reapable = !matches!(
+    let stale_reapable = claim.status == ClaimStatus::Active
+        && !matches!(
             blocking_task.status,
             TaskStatus::Accepted | TaskStatus::Done | TaskStatus::Closed
-        );
-        claim.status == ClaimStatus::Active
-            && task_reapable
-            && (now >= claim.lease_expires_at || now >= claim.max_expires_at)
-    };
+        )
+        && (now >= claim.lease_expires_at || now >= claim.max_expires_at);
 
     Ok(ConflictHolderDiagnostics {
         conflict_kind,

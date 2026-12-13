@@ -136,9 +136,6 @@ pub enum ToolError {
 
     #[error("{message}")]
     BatchPartialFailure { message: String, details: Value },
-
-    #[error("{0}")]
-    NotImplemented(String),
 }
 
 impl ToolError {
@@ -155,7 +152,6 @@ impl ToolError {
             Self::PrdParseFailed { .. } => "prd_parse_failed",
             Self::GateRejected { .. } => "evidence_gate_failed",
             Self::BatchPartialFailure { .. } => "batch_partial_failure",
-            Self::NotImplemented(_) => "not_implemented",
             Self::Store(StoreError::FileConflict { .. }) => "file_conflict",
             Self::Store(StoreError::ClaimConflict { .. }) => "claim_conflict",
             Self::Store(StoreError::NotInitialized(_)) => "not_initialized",
@@ -377,7 +373,7 @@ struct ScopeArgs<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// 39 typed MCP tool parameter structs (1:1 CLI flag parity, deny_unknown_fields)
+// Typed MCP tool parameter structs (1:1 CLI flag parity, deny_unknown_fields)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -1002,229 +998,6 @@ pub struct EditDependenciesParams {
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
 pub struct DescribeSurfaceParams {}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(deny_unknown_fields)]
-pub struct BundleIdParams {
-    /// Execution bundle ID (e.g., `B001`).
-    pub bundle_id: String,
-    /// Working directory or repository root (CLI: `--cwd` / `--root`).
-    #[serde(default, alias = "root")]
-    pub cwd: Option<String>,
-    /// Explicit direct `.anvil-rs` state directory override (CLI: `--state-dir`).
-    #[serde(default)]
-    pub state_dir: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(deny_unknown_fields)]
-pub struct CreateBundleParams {
-    /// Bundle ID to create (e.g., `B001`).
-    pub bundle_id: String,
-    /// Member task IDs included in the bundle.
-    pub task_ids: Vec<String>,
-    /// Coordinator actor owning bundle mutations.
-    #[serde(default)]
-    pub coordinator: Option<String>,
-    /// Maximum member tasks allowed.
-    #[serde(default)]
-    pub max_tasks: Option<u64>,
-    /// Maximum serial stages allowed.
-    #[serde(default)]
-    pub max_serial_stages: Option<u64>,
-    /// Required independent review count.
-    #[serde(default)]
-    pub max_reviews: Option<u64>,
-    /// Maximum re-review rounds.
-    #[serde(default)]
-    pub max_rereviews: Option<u64>,
-    /// Distinct adversarial review angles required.
-    #[serde(default)]
-    pub required_angles: Vec<String>,
-    /// Working directory or repository root (CLI: `--cwd` / `--root`).
-    #[serde(default, alias = "root")]
-    pub cwd: Option<String>,
-    /// Explicit direct `.anvil-rs` state directory override (CLI: `--state-dir`).
-    #[serde(default)]
-    pub state_dir: Option<String>,
-    /// Target PRD partition (CLI: `--prd`).
-    #[serde(default)]
-    pub prd: Option<String>,
-    /// Actor identity (CLI: `--actor`).
-    #[serde(default)]
-    pub actor: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(deny_unknown_fields)]
-pub struct ClaimBundleParams {
-    /// Execution bundle ID to claim.
-    pub bundle_id: String,
-    /// Lease TTL in seconds (CLI: `--ttl-secs`).
-    #[serde(default)]
-    pub ttl_secs: Option<i64>,
-    /// Explicit harness name override (CLI: `--harness`).
-    #[serde(default, alias = "harness_name")]
-    pub harness: Option<String>,
-    /// Explicit session ID override (CLI: `--session-id`).
-    #[serde(default)]
-    pub session_id: Option<String>,
-    /// Optional session tag (CLI: `--session-tag`).
-    #[serde(default)]
-    pub session_tag: Option<String>,
-    /// Explicit worktree kind override (CLI: `--worktree-kind`).
-    #[serde(default)]
-    pub worktree_kind: Option<WorktreeKindParam>,
-    /// Working directory or repository root (CLI: `--cwd` / `--root`).
-    #[serde(default, alias = "root")]
-    pub cwd: Option<String>,
-    /// Explicit direct `.anvil-rs` state directory override (CLI: `--state-dir`).
-    #[serde(default)]
-    pub state_dir: Option<String>,
-    /// Actor identity (CLI: `--actor`).
-    #[serde(default)]
-    pub actor: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(deny_unknown_fields)]
-pub struct SubmitBundleProgressParams {
-    /// Execution bundle ID.
-    pub bundle_id: String,
-    /// Short phase label (CLI: `--phase`).
-    pub phase: String,
-    /// Concise progress summary (CLI: `--summary`).
-    pub summary: String,
-    /// Mark coordinator bundle execution complete (CLI: `bundle complete`).
-    #[serde(default)]
-    pub complete: bool,
-    /// Working directory or repository root (CLI: `--cwd` / `--root`).
-    #[serde(default, alias = "root")]
-    pub cwd: Option<String>,
-    /// Explicit direct `.anvil-rs` state directory override (CLI: `--state-dir`).
-    #[serde(default)]
-    pub state_dir: Option<String>,
-    /// Actor identity (CLI: `--actor`).
-    #[serde(default)]
-    pub actor: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(deny_unknown_fields)]
-pub struct RecordBundleReviewParams {
-    /// Execution bundle ID.
-    pub bundle_id: String,
-    /// Adversarial review angle (e.g., `security`, `design`, `verification`).
-    pub angle: String,
-    /// Independent reviewer actor ID (CLI: `--reviewer`).
-    #[serde(default)]
-    pub reviewer: Option<String>,
-    /// Verdict (`approved` | `rejected`) (CLI: `--decision`).
-    pub decision: DecisionParam,
-    /// Optional review notes (CLI: `--notes`).
-    #[serde(default)]
-    pub notes: Option<String>,
-    /// Working directory or repository root (CLI: `--cwd` / `--root`).
-    #[serde(default, alias = "root")]
-    pub cwd: Option<String>,
-    /// Explicit direct `.anvil-rs` state directory override (CLI: `--state-dir`).
-    #[serde(default)]
-    pub state_dir: Option<String>,
-    /// Actor identity (CLI: `--actor`).
-    #[serde(default)]
-    pub actor: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(deny_unknown_fields)]
-pub struct FinalizeBundleReviewParams {
-    /// Execution bundle ID.
-    pub bundle_id: String,
-    /// Final review disposition (CLI: `--decision`).
-    pub decision: DecisionParam,
-    /// Optional audit rationale (CLI: `--rationale`).
-    #[serde(default)]
-    pub rationale: Option<String>,
-    /// Working directory or repository root (CLI: `--cwd` / `--root`).
-    #[serde(default, alias = "root")]
-    pub cwd: Option<String>,
-    /// Explicit direct `.anvil-rs` state directory override (CLI: `--state-dir`).
-    #[serde(default)]
-    pub state_dir: Option<String>,
-    /// Actor identity (CLI: `--actor`).
-    #[serde(default)]
-    pub actor: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(deny_unknown_fields)]
-pub struct CheckpointBundleParams {
-    /// Execution bundle ID.
-    pub bundle_id: String,
-    /// Commit SHA recorded at checkpoint (CLI: `--commit-sha`).
-    #[serde(default)]
-    pub commit_sha: Option<String>,
-    /// Pull request URL recorded at checkpoint (CLI: `--pr-url`).
-    #[serde(default)]
-    pub pr_url: Option<String>,
-    /// Working directory or repository root (CLI: `--cwd` / `--root`).
-    #[serde(default, alias = "root")]
-    pub cwd: Option<String>,
-    /// Explicit direct `.anvil-rs` state directory override (CLI: `--state-dir`).
-    #[serde(default)]
-    pub state_dir: Option<String>,
-    /// Actor identity (CLI: `--actor`).
-    #[serde(default)]
-    pub actor: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(deny_unknown_fields)]
-pub struct BundleReasonParams {
-    /// Execution bundle ID.
-    pub bundle_id: String,
-    /// Audit reason (CLI: `--reason`).
-    pub reason: String,
-    /// Working directory or repository root (CLI: `--cwd` / `--root`).
-    #[serde(default, alias = "root")]
-    pub cwd: Option<String>,
-    /// Explicit direct `.anvil-rs` state directory override (CLI: `--state-dir`).
-    #[serde(default)]
-    pub state_dir: Option<String>,
-    /// Actor identity (CLI: `--actor`).
-    #[serde(default)]
-    pub actor: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(deny_unknown_fields)]
-pub struct SupersedeBundleParams {
-    /// Execution bundle ID being superseded.
-    pub bundle_id: String,
-    /// Replacement bundle ID (CLI: `--replacement`).
-    pub replacement: String,
-    /// Audit reason (CLI: `--reason`).
-    #[serde(default)]
-    pub reason: Option<String>,
-    /// Working directory or repository root (CLI: `--cwd` / `--root`).
-    #[serde(default, alias = "root")]
-    pub cwd: Option<String>,
-    /// Explicit direct `.anvil-rs` state directory override (CLI: `--state-dir`).
-    #[serde(default)]
-    pub state_dir: Option<String>,
-    /// Actor identity (CLI: `--actor`).
-    #[serde(default)]
-    pub actor: Option<String>,
-}
 
 // ---------------------------------------------------------------------------
 // Workspace, identity, PRD/task resolution, and bounded file I/O helpers
@@ -2445,7 +2218,7 @@ fn derive_project_slug(raw: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Execution surface tool handlers (27 tools)
+// Execution surface tool handlers
 // ---------------------------------------------------------------------------
 
 pub(crate) fn handle_get_project_status(
@@ -3977,100 +3750,8 @@ pub(crate) fn handle_get_dependency_graph(
     }))
 }
 
-pub(crate) fn handle_list_bundles(
-    server: &AnvilMcpServer,
-    params: ProjectScopeParams,
-) -> Result<Value, ToolError> {
-    let scope = ScopeArgs {
-        cwd: params.cwd.as_deref(),
-        state_dir: params.state_dir.as_deref(),
-        prd: params.prd.as_deref(),
-        ..ScopeArgs::default()
-    };
-    let ws = resolve_workspace(server, &scope, None)?;
-    let store = Store::open(&ws.state_dir)?;
-    let snap = store.canonical_snapshot()?;
-    let prd_filter = match effective_prd(scope.prd, server.env_lookup()) {
-        Some(raw) => Some(normalize_prd_input(&raw)?),
-        None => None,
-    };
-
-    let bundles: Vec<_> = snap
-        .document
-        .bundles
-        .into_iter()
-        .filter(|b| prd_filter.as_ref().is_none_or(|p| &b.prd_id == p))
-        .collect();
-
-    Ok(json!({
-        "count": bundles.len(),
-        "bundles": bundles,
-    }))
-}
-
-pub(crate) fn handle_get_bundle(
-    server: &AnvilMcpServer,
-    params: BundleIdParams,
-) -> Result<Value, ToolError> {
-    let scope = ScopeArgs {
-        cwd: params.cwd.as_deref(),
-        state_dir: params.state_dir.as_deref(),
-        ..ScopeArgs::default()
-    };
-    let ws = resolve_workspace(server, &scope, None)?;
-    let store = Store::open(&ws.state_dir)?;
-    let snap = store.canonical_snapshot()?;
-    let bundle = snap
-        .document
-        .bundles
-        .into_iter()
-        .find(|b| b.bundle_id == params.bundle_id)
-        .ok_or_else(|| ToolError::NotFound(format!("bundle '{}' not found", params.bundle_id)))?;
-    let members: Vec<_> = snap
-        .document
-        .bundle_members
-        .into_iter()
-        .filter(|m| m.bundle_id == bundle.bundle_id)
-        .collect();
-    let claims: Vec<_> = snap
-        .document
-        .bundle_claims
-        .into_iter()
-        .filter(|c| c.bundle_id == bundle.bundle_id)
-        .collect();
-    let verdicts: Vec<_> = snap
-        .document
-        .bundle_review_verdicts
-        .into_iter()
-        .filter(|v| v.bundle_id == bundle.bundle_id)
-        .collect();
-
-    Ok(json!({
-        "bundle": bundle,
-        "members": members,
-        "claims": claims,
-        "review_verdicts": verdicts,
-    }))
-}
-
-pub(crate) fn handle_generate_bundle_packet(
-    server: &AnvilMcpServer,
-    params: BundleIdParams,
-) -> Result<Value, ToolError> {
-    let bundle_data = handle_get_bundle(server, params)?;
-    Ok(json!({
-        "packet": bundle_data,
-    }))
-}
-
-pub(crate) fn handle_bundle_mutation_unwired(tool_name: &str) -> Result<Value, ToolError> {
-    Err(ToolError::NotImplemented(format!(
-        "bundle mutation `{tool_name}` requires the coordinator execution-bundle engine (T016)"
-    )))
-}
-
 // ---------------------------------------------------------------------------
-// Planning surface tool handlers (12 tools)
+// Planning surface tool handlers
 // ---------------------------------------------------------------------------
 
 pub(crate) fn handle_init_project(

@@ -1,6 +1,6 @@
 //! Frozen API v2 wire DTOs and enums matching `contracts/api-v2.openapi.json`.
 //!
-//! Every one of the `94` DTO structs enforces `#[serde(deny_unknown_fields)]`
+//! Each DTO enforces `#[serde(deny_unknown_fields)]`
 //! and fails closed on OpenAPI `const` invariants during deserialization while
 //! preserving source and wire compatibility with `apps/desktop`.
 
@@ -29,31 +29,21 @@ pub const API_V2_ACCEPTANCE_NOT_GRANTED: &str = "not_granted";
 pub const API_V2_REPOSITORY_CLOSED_ACTION: &str = "closed";
 
 /// Frozen count of API v2 DTO structs in `contracts/api-v2.openapi.json`.
-pub const API_V2_DTO_COUNT: usize = 94;
+pub const API_V2_DTO_COUNT: usize = 84;
 
 /// Frozen count of API v2 HTTP/SSE endpoint paths in `contracts/api-v2.openapi.json`.
-pub const API_V2_ENDPOINT_COUNT: usize = 46;
+pub const API_V2_ENDPOINT_COUNT: usize = 39;
 
 /// Maximum permitted claim renewal lease duration in minutes (`(0, 1440]`).
 pub const MAX_CLAIM_RENEW_LEASE_MINUTES: f64 = 1440.0;
 
-/// Sorted manifest of all `94` frozen API v2 DTO schema names.
+/// Sorted manifest of all frozen API v2 DTO schema names.
 pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "ActionConfirmation",
     "ActionOutcomeV2",
     "ActiveClaimSummaryV2",
     "ApiV2ErrorDetail",
     "ApiV2ErrorEnvelope",
-    "BundleCheckpointConfirmRequestV2",
-    "BundleCheckpointOutcomeV2",
-    "BundleCheckpointPreviewRequestV2",
-    "BundleClaimConfirmRequestV2",
-    "BundleClaimOutcomeV2",
-    "BundleClaimPreviewRequestV2",
-    "BundleCreateConfirmRequestV2",
-    "BundleCreateOutcomeV2",
-    "BundleCreatePreviewRequestV2",
-    "BundlesResponseV2",
     "CatalogResponseV2",
     "CatalogWorkflowV2",
     "ClaimRenewConfirmRequestV2",
@@ -173,26 +163,6 @@ fn default_expand_threshold() -> u64 {
 
 fn default_reasoning_effort() -> LlmReasoningEffortV2 {
     LlmReasoningEffortV2::Medium
-}
-
-fn default_prd_id() -> String {
-    "default".to_string()
-}
-
-fn default_max_tasks() -> u64 {
-    12
-}
-
-fn default_max_serial_stages() -> u64 {
-    6
-}
-
-fn default_max_reviews() -> u64 {
-    3
-}
-
-fn default_max_rereviews() -> u64 {
-    1
 }
 
 fn deserialize_const_str<'de, D>(
@@ -718,22 +688,6 @@ pub struct PrdDocumentResponseV2 {
     pub readiness: Option<PrdReadinessV2>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BundlesResponseV2 {
-    #[serde(
-        default = "default_api_version",
-        deserialize_with = "deserialize_api_version"
-    )]
-    pub api_version: String,
-    pub repository_id: String,
-    pub project_id: String,
-    pub prd_id: Option<String>,
-    pub plans: Vec<Map<String, Value>>,
-    pub truncated: bool,
-    pub pagination: Map<String, Value>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrontierRepoStateV2 {
@@ -933,29 +887,6 @@ pub struct PrdActionConfirmRequestV2 {
     pub notes: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolution: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BundleClaimPreviewRequestV2 {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bundle_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BundleClaimConfirmRequestV2 {
-    pub preview_id: String,
-    #[serde(deserialize_with = "deserialize_true_const")]
-    pub confirmed: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BundleClaimOutcomeV2 {
-    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
-    pub ok: bool,
-    pub bundle_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1625,10 +1556,6 @@ pub struct PlanPreviewRequestV2 {
     pub reasoning_effort: Option<LlmReasoningEffortV2>,
     #[serde(default)]
     pub prune_force: bool,
-    #[serde(default)]
-    pub propose_bundles: bool,
-    #[serde(default)]
-    pub acknowledge_bundle_limits: bool,
 }
 
 impl Default for PlanPreviewRequestV2 {
@@ -1643,8 +1570,6 @@ impl Default for PlanPreviewRequestV2 {
             model: None,
             reasoning_effort: None,
             prune_force: false,
-            propose_bundles: false,
-            acknowledge_bundle_limits: false,
         }
     }
 }
@@ -1680,8 +1605,6 @@ pub struct PlanOutcomeV2 {
     pub llm_generated: u64,
     #[serde(default)]
     pub llm_provider_used: Option<String>,
-    #[serde(default)]
-    pub bundle_plan: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1727,78 +1650,6 @@ pub struct ReviewTasksOutcomeV2 {
     pub blocked: Vec<ReviewTaskBlockedItemV2>,
     #[serde(default)]
     pub prd_status_hint: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BundleCreatePreviewRequestV2 {
-    pub bundle_id: String,
-    #[serde(default = "default_prd_id")]
-    pub prd_id: String,
-    pub task_ids: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub coordinator: Option<String>,
-    #[serde(default = "default_max_tasks")]
-    pub max_tasks: u64,
-    #[serde(default = "default_max_serial_stages")]
-    pub max_serial_stages: u64,
-    #[serde(default = "default_max_reviews")]
-    pub max_reviews: u64,
-    #[serde(default = "default_max_rereviews")]
-    pub max_rereviews: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub required_angles: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BundleCreateConfirmRequestV2 {
-    pub preview_id: String,
-    #[serde(deserialize_with = "deserialize_true_const")]
-    pub confirmed: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BundleCreateOutcomeV2 {
-    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
-    pub ok: bool,
-    pub bundle: Map<String, Value>,
-    pub execution_plan: Map<String, Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BundleCheckpointPreviewRequestV2 {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bundle_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub commit_sha: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pr_url: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BundleCheckpointConfirmRequestV2 {
-    pub preview_id: String,
-    #[serde(deserialize_with = "deserialize_true_const")]
-    pub confirmed: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BundleCheckpointOutcomeV2 {
-    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
-    pub ok: bool,
-    pub bundle_id: String,
-    #[serde(default)]
-    pub commit_sha: Option<String>,
-    #[serde(default)]
-    pub pr_url: Option<String>,
-    pub recorded_at: String,
-    pub recorded_by: String,
-    pub status: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
