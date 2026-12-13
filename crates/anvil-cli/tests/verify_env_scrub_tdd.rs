@@ -154,41 +154,19 @@ exit 1
         let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
         let shim_path = format!("{}:{orig_path}", shim_bin.display());
 
-        // Bootstrap project -> parse -> approve -> plan -> ready -> claim -> progress
+        // Bootstrap project -> parse -> approve -> plan -> claim
         let (ok, _) = run_cli(&state_dir, &work_dir, &["init", "--name", "EnvScrub"], &[]);
         assert!(ok);
         let (ok, _) = run_cli(&state_dir, &work_dir, &["prd", "parse"], &[]);
         assert!(ok);
-        let (ok, _) = run_cli(&state_dir, &work_dir, &["prd", "review"], &[]);
-        assert!(ok);
-        let (ok, _) = run_cli(&state_dir, &work_dir, &["prd", "review", "--approve"], &[]);
+        let (ok, _) = run_cli(&state_dir, &work_dir, &["prd", "approve"], &[]);
         assert!(ok);
         let (ok, _) = run_cli(&state_dir, &work_dir, &["plan"], &[]);
-        assert!(ok);
-        let (ok, _) = run_cli(&state_dir, &work_dir, &["review", "tasks", "--ready"], &[]);
         assert!(ok);
         let (ok, _) = run_cli(
             &state_dir,
             &work_dir,
             &["--actor", "builder-a", "claim", "T001"],
-            &[],
-        );
-        assert!(ok);
-        let (ok, _) = run_cli(
-            &state_dir,
-            &work_dir,
-            &[
-                "--actor",
-                "builder-a",
-                "progress",
-                "T001",
-                "--phase",
-                "impl",
-                "--summary",
-                "updated app",
-                "--file",
-                "src/app.py",
-            ],
             &[],
         );
         assert!(ok);
@@ -333,23 +311,9 @@ exit 1
         for args in [
             vec!["init", "--name", "RealPytest"],
             vec!["prd", "parse"],
-            vec!["prd", "review"],
-            vec!["prd", "review", "--approve"],
+            vec!["prd", "approve"],
             vec!["plan"],
-            vec!["review", "tasks", "--ready"],
             vec!["--actor", "builder-a", "claim", "T001"],
-            vec![
-                "--actor",
-                "builder-a",
-                "progress",
-                "T001",
-                "--phase",
-                "impl",
-                "--summary",
-                "updated",
-                "--file",
-                "src/app.py",
-            ],
         ] {
             let (ok, resp) = run_cli(&state_dir, &work_dir, &args, &[]);
             assert!(ok, "bootstrap {args:?} failed: {resp}");

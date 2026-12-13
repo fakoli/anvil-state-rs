@@ -317,3 +317,132 @@ fn assisted_plan_skips_foreign_ids_without_adopting_their_dependencies() {
             .is_empty()
     );
 }
+
+#[test]
+fn lean_draft_approval_binds_one_human_decision_to_the_current_source() {
+    use anvil_core::PrdStatus;
+    let (_dir, store) = fixture();
+    let prd = reviewed(&store, SOURCE);
+    let now = Timestamp::now();
+    store
+        .transition_prd(&prd.prd_id, PrdStatus::Draft, None, None, actor(), now)
+        .unwrap();
+    let draft = store.get_prd(&prd.prd_id).unwrap();
+    let before = std::fs::read(store.events_log_path()).unwrap();
+    let confirm = |authority| approve(&store, &draft, None, authority, actor(), now);
+    assert_refusal(confirm(None).unwrap_err(), RefusalKind::ApprovalRequired);
+    let authority = ApprovalAuthority::human_confirmed(actor());
+    let managed = store.managed_prd_path(&prd.prd_id);
+    std::fs::write(&managed, SOURCE.replace("Example", "Changed")).unwrap();
+    assert_refusal(
+        confirm(Some(&authority)).unwrap_err(),
+        RefusalKind::StaleRevision,
+    );
+    assert_eq!(std::fs::read(store.events_log_path()).unwrap(), before);
+    std::fs::write(&managed, SOURCE).unwrap();
+    confirm(Some(&authority)).unwrap();
+    store
+        .get_prd(&prd.prd_id)
+        .unwrap()
+        .validate_approval()
+        .unwrap();
+}
+
+#[test]
+fn lean_plan_promotes_the_entire_approved_batch_with_priority_and_replays() {
+    use anvil_core::{TaskPriority, TaskStatus};
+    let (dir, store) = fixture();
+    let now = Timestamp::now();
+    let draft = reviewed(&store, SOURCE);
+    let authority = ApprovalAuthority::human_confirmed(actor());
+    approve(&store, &draft, None, Some(&authority), actor(), now).unwrap();
+    let approved = store.get_prd(&draft.prd_id).unwrap();
+    let outcome = plan(&store, &approved, SOURCE, false, actor(), now).unwrap();
+    let task = store.get_task(&outcome.created_tasks[0]).unwrap();
+    assert_eq!(task.status, TaskStatus::Ready);
+    assert_eq!(task.priority, TaskPriority::High);
+    let before = store.canonical_snapshot().unwrap();
+    assert!(
+        plan(&store, &approved, SOURCE, false, actor(), now)
+            .unwrap()
+            .created_tasks
+            .is_empty()
+    );
+    let (replayed, _) = anvil_store::Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(replayed.canonical_snapshot().unwrap(), before);
+}
+
+#[test]
+fn lean_plan_with_one_missing_check_leaves_no_partial_tasks() {
+    let (_dir, store) = fixture();
+    let now = Timestamp::now();
+    let source = format!(
+        "{SOURCE}\n### T002: No check\n**Feature:** F001\n**Priority:** low\n**Acceptance criteria:**\n- Check manually.\n"
+    );
+    let draft = reviewed(&store, &source);
+    let authority = ApprovalAuthority::human_confirmed(actor());
+    approve(&store, &draft, None, Some(&authority), actor(), now).unwrap();
+    let approved = store.get_prd(&draft.prd_id).unwrap();
+    let before = std::fs::read(store.events_log_path()).unwrap();
+    assert!(plan(&store, &approved, &source, false, actor(), now).is_err());
+    assert_eq!(std::fs::read(store.events_log_path()).unwrap(), before);
+    assert!(store.list_tasks().unwrap().is_empty());
+}
+
+#[test]
+fn historical_plans_are_drafted_until_their_recorded_status_changes() {
+    use anvil_core::{
+        Event, EventPayload, TaskCreatedData, TaskId, TaskOrigin, TaskPriority, TaskStatus,
+        canonical_json_bytes,
+    };
+    use anvil_store::Store;
+    let (dir, store) = fixture();
+    let draft = reviewed(&store, SOURCE);
+    let authority = ApprovalAuthority::human_confirmed(actor());
+    let now = Timestamp::now();
+    approve(&store, &draft, None, Some(&authority), actor(), now).unwrap();
+    let status = store.status().unwrap();
+    let id = TaskId::new("demo:T001").unwrap();
+    let created = Event::new(
+        status.last_event_seq + 1,
+        status.last_event_id,
+        now,
+        actor(),
+        EventPayload::TaskCreated(TaskCreatedData {
+            origin: Some(TaskOrigin::Planned),
+            task_id: id.clone(),
+            prd_id: draft.prd_id,
+            title: "Historical plan".into(),
+            description: String::new(),
+            priority: None,
+            acceptance_criteria: vec!["Check source.".into()],
+            conflict_files: vec![],
+            conflict_groups: vec![],
+            depends_on: vec![],
+            verification_contract: anvil_core::VerificationContract {
+                required_commands: vec!["cargo test".into()],
+                ..Default::default()
+            },
+        }),
+    )
+    .unwrap();
+    let mut log = std::fs::read(store.events_log_path()).unwrap();
+    log.extend(canonical_json_bytes(&created).unwrap());
+    log.push(b'\n');
+    std::fs::write(store.events_log_path(), &log).unwrap();
+    let (store, _) = Store::replay_from_empty(dir.path()).unwrap();
+    let task = store.get_task(&id).unwrap();
+    assert_eq!(task.status, TaskStatus::Drafted);
+    assert_eq!(task.priority, TaskPriority::Medium);
+    let approved = store.get_prd(&task.prd_id).unwrap();
+    plan(&store, &approved, SOURCE, false, actor(), now).unwrap();
+    assert_eq!(std::fs::read(store.events_log_path()).unwrap(), log);
+    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(&id, status, None, actor(), now)
+            .unwrap();
+    }
+    let before = store.canonical_snapshot().unwrap();
+    let (store, _) = Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+}

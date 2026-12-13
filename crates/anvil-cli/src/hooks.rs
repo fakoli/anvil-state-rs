@@ -1,6 +1,6 @@
 //! Coalesced silent `<10 ms` native hooks (`session-start`, `pre-edit`, `post-edit`,
 //! `post-bash`, `heartbeat`, `smoke`, `dispatch`) and opt-in strictly read-only
-//! `gate-check` / `stop-gate` (`R017`, `A004`, `T013`).
+//! `stop-gate` (`R017`, `A004`, `T013`).
 //!
 //! Contract invariants:
 //! - Auto-wired hooks (`session-start`, `pre-edit`, `post-edit`, `post-bash`, `heartbeat`)
@@ -8,7 +8,7 @@
 //! - Outside an initialized workspace, hooks emit **zero bytes** on stdout and stderr.
 //! - Hooks scope workspace resolution and language detection to the active tool target path
 //!   rather than a hardcoded root or stale `ANVIL_ROOT`, and never emit `install-skew` warnings.
-//! - `gate-check` and `hook stop-gate` open SQLite strictly read-only (`SQLITE_OPEN_READ_ONLY` +
+//! - `hook stop-gate` open SQLite strictly read-only (`SQLITE_OPEN_READ_ONLY` +
 //!   `PRAGMA query_only = ON`) and share `anvil_core::gates` verification matchers with `post-bash`.
 
 use std::collections::BTreeSet;
@@ -27,110 +27,46 @@ use anvil_store::{
     ClaimView, ReadOnlyStore, RecordEvidenceAttemptInput, RecordProgressInput, RenewClaimInput,
     STATE_DB_FILENAME, Store,
 };
-use clap::{Args, Subcommand};
+use clap::{Args, ValueEnum};
 use serde_json::{Map, Value, json};
 
 use crate::commands::CommandOutput;
 use crate::commands::prd::try_load_task_prd;
-use crate::commands::tasks::build_task_evidence_contract;
 use crate::workspace::{
     CliError, GlobalOpts, ResolvedWorkspace, detect_harness_name, detect_session_id,
     detect_worktree_kind, is_initialized_state_dir, normalize_prd_input, resolve_actor,
     resolve_workspace, resolve_workspace_for_target,
 };
+use anvil_actions::submit::build_task_evidence_contract;
 
 const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
 const MAX_SUMMARY_CHARS: usize = 200;
 
 #[derive(Debug, Args)]
 pub struct HookArgs {
-    #[command(subcommand)]
+    #[arg(value_enum)]
     pub action: HookCommand,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, ValueEnum)]
 pub enum HookCommand {
-    /// Read-only session initialization hook (`detect-state` alias); silent on uninitialized dirs.
-    #[command(visible_alias = "detect-state")]
+    /// Read-only session initialization hook; silent on uninitialized dirs.
     SessionStart,
-    /// Non-blocking pre-edit conflict inspection (`check-claim` alias); silent on uninitialized dirs.
-    #[command(visible_alias = "check-claim")]
+    /// Non-blocking pre-edit conflict inspection; silent on uninitialized dirs.
     PreEdit,
     /// Coalesced single-invocation post-edit hook (file-change progress + lease heartbeat).
     PostEdit,
     /// Coalesced single-invocation post-bash hook (shared-matcher evidence capture + lease heartbeat).
     PostBash,
-    /// Strictly opt-in read-only stop hook sharing `gate-check` (exits 0 continue / 2 block).
+    /// Strictly opt-in read-only stop hook (exits 0 continue / 2 block).
     StopGate,
     /// Standalone silent progress-gated lease heartbeat.
     Heartbeat,
     /// Fast low-latency hook smoke probe.
     Smoke,
-    /// Compatibility dispatcher routing hook event names (`session-start`, `post-edit`, `post-bash`, ...).
-    Dispatch {
-        /// Hook event name to execute.
-        event: String,
-    },
 }
 
-#[derive(Debug, Args)]
-pub struct GateCheckArgs {
-    /// Exit-code only (`0` continue / `2` block); print zero bytes to stdout and stderr.
-    #[arg(short = 'q', long)]
-    pub quiet: bool,
-}
-
-#[derive(Debug, Clone)]
-struct GateDecision {
-    block: bool,
-    action: &'static str,
-    actor: String,
-    task: Option<String>,
-    claim: Option<String>,
-    passed: bool,
-    missing: Vec<String>,
-    rejected_gaming_commands: Vec<String>,
-    passing_verification_attempts: usize,
-    instruction: String,
-}
-
-impl GateDecision {
-    fn allow(actor: impl Into<String>, instruction: impl Into<String>) -> Self {
-        Self {
-            block: false,
-            action: "continue",
-            actor: actor.into(),
-            task: None,
-            claim: None,
-            passed: true,
-            missing: Vec::new(),
-            rejected_gaming_commands: Vec::new(),
-            passing_verification_attempts: 0,
-            instruction: redact_text(&instruction.into()),
-        }
-    }
-
-    fn to_json(&self) -> Value {
-        let raw = json!({
-            "block": self.block,
-            "action": self.action,
-            "actor": self.actor,
-            "task": self.task,
-            "claim": self.claim,
-            "evidence_gate": {
-                "passed": self.passed,
-                "missing": self.missing,
-                "rejected_gaming_commands": self.rejected_gaming_commands,
-                "passing_verification_attempts": self.passing_verification_attempts,
-            },
-            "instruction": self.instruction,
-        });
-        redact_json_value(&raw)
-    }
-}
-
-/// Dispatch `anvil-rs hook <action>` before `resolve_workspace` so target-path resolution and
-/// silent uninitialized short-circuiting run with `<10 ms` latency and zero noise (`R017`).
+/// Dispatch hooks before workspace resolution so uninitialized directories remain silent.
 pub fn handle_hook(args: HookArgs, global: &GlobalOpts, now: Timestamp) -> CommandOutput {
     match args.action {
         HookCommand::Smoke => handle_smoke(global),
@@ -140,60 +76,7 @@ pub fn handle_hook(args: HookArgs, global: &GlobalOpts, now: Timestamp) -> Comma
         HookCommand::PostBash => handle_post_bash(global, now),
         HookCommand::Heartbeat => handle_heartbeat(global, now),
         HookCommand::StopGate => handle_stop_gate(global),
-        HookCommand::Dispatch { event } => match event.trim().to_ascii_lowercase().as_str() {
-            "session-start" | "detect-state" => handle_session_start(global),
-            "pre-edit" | "check-claim" => handle_pre_edit(global),
-            "post-edit" | "record-file-change" => handle_post_edit(global, now),
-            "post-bash" | "capture-evidence" => handle_post_bash(global, now),
-            "heartbeat" => handle_heartbeat(global, now),
-            "stop-gate" => handle_stop_gate(global),
-            "smoke" => handle_smoke(global),
-            _ => CommandOutput::silent(0),
-        },
     }
-}
-
-/// Top-level strictly read-only `anvil-rs gate-check` (`0` continue, `2` block, `1` invalid input / unsafe or corrupt state).
-pub fn handle_gate_check(
-    args: GateCheckArgs,
-    global: &GlobalOpts,
-) -> Result<CommandOutput, CliError> {
-    let actor = resolve_actor(global.actor.as_deref(), "agent")?;
-    let prd_filter = match global
-        .prd
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => Some(normalize_prd_input(raw)?),
-        None => None,
-    };
-    let ws = resolve_workspace(global, None)?;
-
-    let decision = if !is_initialized_state_dir(&ws.state_dir)
-        && fs::symlink_metadata(ws.state_dir.join(STATE_DB_FILENAME)).is_err()
-        && fs::symlink_metadata(ws.state_dir.join(anvil_store::EVENTS_LOG_FILENAME)).is_err()
-    {
-        GateDecision::allow(
-            actor.as_str(),
-            "Directory is not a tracked anvil project; finalization may proceed.",
-        )
-    } else {
-        evaluate_actor_gate_readonly(&ws, &actor, prd_filter.as_ref())?
-    };
-
-    let exit_code = if decision.block { 2 } else { 0 };
-    if args.quiet {
-        return Ok(CommandOutput::silent(exit_code));
-    }
-    Ok(CommandOutput {
-        text: redact_text(&decision.instruction),
-        data: decision.to_json(),
-        exit_code,
-        silent: false,
-        raw_stdout: false,
-        raw_stderr: None,
-    })
 }
 
 fn handle_smoke(global: &GlobalOpts) -> CommandOutput {
@@ -569,16 +452,12 @@ fn handle_stop_gate(global: &GlobalOpts) -> CommandOutput {
         None => None,
     };
 
-    let Ok(decision) = evaluate_actor_gate_readonly(&ws, &actor, prd_filter.as_ref()) else {
-        // Default-OPEN on any read failure so stop-gate never bricks a session.
+    // Allow on read failure so the stop hook cannot brick a session.
+    let Ok(Some(instruction)) = evaluate_actor_gate_readonly(&ws, &actor, prd_filter.as_ref())
+    else {
         return CommandOutput::silent(0);
     };
-
-    if !decision.block {
-        return CommandOutput::silent(0);
-    }
-
-    let reason = redact_text(&decision.instruction);
+    let reason = redact_text(&instruction);
     let stdout_json = redact_json_value(&json!({
         "decision": "block",
         "reason": reason,
@@ -597,16 +476,12 @@ fn handle_stop_gate(global: &GlobalOpts) -> CommandOutput {
     }
 }
 
-/// Strictly read-only evidence-gate evaluation shared by `gate-check` and `hook stop-gate`.
-///
-/// Opens SQLite via [`ReadOnlyStore::open`] (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`)
-/// and evaluates every active claim held by `actor` through the shared `preview_evidence_gate`
-/// and `is_verification_command` matcher.
+/// Evaluate evidence for all active claims held by this actor without taking a write lock.
 fn evaluate_actor_gate_readonly(
     ws: &ResolvedWorkspace,
     actor: &ActorId,
     prd_filter: Option<&PrdId>,
-) -> Result<GateDecision, CliError> {
+) -> Result<Option<String>, CliError> {
     let ro = ReadOnlyStore::open(&ws.state_dir)?;
     let status = ro.status()?;
     let active_claims: Vec<ClaimView> = ro
@@ -616,19 +491,10 @@ fn evaluate_actor_gate_readonly(
         .filter(|c| prd_filter.is_none_or(|pid| &c.prd_id == pid))
         .collect();
 
-    if active_claims.is_empty() {
-        return Ok(GateDecision::allow(
-            actor.as_str(),
-            "No active anvil claims held by this actor; finalization may proceed.",
-        ));
-    }
-
     struct IncompleteClaim {
         task_id: String,
         claim_id: String,
         missing: Vec<String>,
-        rejected_gaming: Vec<String>,
-        passing_attempts: usize,
     }
 
     let mut incomplete = Vec::new();
@@ -645,18 +511,6 @@ fn evaluate_actor_gate_readonly(
         );
         let bundle = ro.get_evidence_bundle(&task.task_id, &claim.claim_id)?;
         let verified_proof = ro.get_latest_verified_proof(&task.task_id, &claim.claim_id)?;
-        let attempts = ro.list_evidence_attempts(&task.task_id, Some(&claim.claim_id))?;
-
-        let passing_attempts = attempts
-            .iter()
-            .filter(|a| {
-                a.passed
-                    && is_verification_command(
-                        &a.command,
-                        &task.verification_contract.required_commands,
-                    )
-            })
-            .count();
 
         let submission = bundle.map(|b| {
             let commands_run: Vec<String> =
@@ -696,17 +550,12 @@ fn evaluate_actor_gate_readonly(
                 task_id: task.task_id.to_string(),
                 claim_id: claim.claim_id.to_string(),
                 missing: missing_set.into_iter().collect(),
-                rejected_gaming: report.completeness.rejected_gaming_commands,
-                passing_attempts,
             });
         }
     }
 
     if incomplete.is_empty() {
-        return Ok(GateDecision::allow(
-            actor.as_str(),
-            "No claimed-but-unverified anvil task; finalization may proceed.",
-        ));
+        return Ok(None);
     }
 
     incomplete.sort_by(|a, b| a.task_id.cmp(&b.task_id).then(a.claim_id.cmp(&b.claim_id)));
@@ -727,18 +576,7 @@ fn evaluate_actor_gate_readonly(
         first.task_id, first.claim_id, actor, missing_summary
     ));
 
-    Ok(GateDecision {
-        block: true,
-        action: "revise",
-        actor: actor.to_string(),
-        task: Some(first.task_id.clone()),
-        claim: Some(first.claim_id.clone()),
-        passed: false,
-        missing: first.missing.clone(),
-        rejected_gaming_commands: first.rejected_gaming.clone(),
-        passing_verification_attempts: first.passing_attempts,
-        instruction,
-    })
+    Ok(Some(instruction))
 }
 
 fn matching_hook_claims(

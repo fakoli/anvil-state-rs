@@ -1,5 +1,5 @@
 //! Security guards: strict `127.0.0.1`/`https://` origin policy, constant-time CSRF check,
-//! single-use preview/confirm token store, bounded host log ring, and bounded score job tracker.
+//! single-use preview/confirm token store and bounded host log ring.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
@@ -18,19 +18,17 @@ use anvil_core::{Timestamp, sha256_hex};
 use anvil_protocol::v2::{
     API_V2_VERSION, ExecutionOperation, ExecutionOptions, HarnessBillingModeV2,
     HarnessCapabilityV2, HarnessIdV2, HarnessesResponseV2, HostLogEntryV2, HostLogLevelV2,
-    HostLogSourceV2, LlmProviderNameV2, LlmReasoningEffortV2, PrdActionKind, ScoreJobStateV2,
-    ScoreJobStatusV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
+    HostLogSourceV2, LlmProviderNameV2, LlmReasoningEffortV2, PrdActionKind, TaskActionKind,
 };
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use tokio::sync::Semaphore;
 
 use crate::error::{ApiError, ServerError, apply_security_headers, sanitize_message};
 use crate::execution::LocalHarnessCli;
-use crate::settings::{StoredGlobalSettings, ensure_no_symlink_target};
+use crate::settings::ensure_no_symlink_target;
 
 /// Default environment variable consulted when `--auth-mode api-key` is used without `--api-key-file` or `--api-key-env`.
 pub const DEFAULT_API_KEY_ENV: &str = "ANVIL_WEB_API_KEY";
@@ -48,12 +46,6 @@ pub const MAX_TRUSTED_PROXY_IPS: usize = 8;
 const MAX_TAILSCALE_PRINCIPAL_LEN: usize = 256;
 
 const MAX_HOST_LOGS: usize = 256;
-const MAX_SCORE_JOBS_PER_REPO: usize = 128;
-const MAX_SCORE_JOB_UPDATES: usize = 256;
-/// Maximum active (`queued` + `running`) background scoring jobs across the controller.
-pub const MAX_ACTIVE_SCORE_JOBS: usize = 8;
-/// Maximum concurrently executing background scoring jobs.
-pub const MAX_CONCURRENT_SCORE_JOBS: usize = 2;
 
 /// Generate a cryptographically random lowercase hex token of `byte_len * 2` characters.
 pub fn generate_hex_token(byte_len: usize) -> Result<String, ServerError> {
@@ -1167,11 +1159,8 @@ pub enum PreviewKind {
     PrdCreate,
     PrdAction,
     PlanPrd,
-    ReviewTasks,
-    ScoreTasks,
     ExecutionRun,
     ExecutionMetadata,
-    SettingsUpdate,
 }
 
 /// Typed CAS-bound payload stored behind a single-use `preview_id`.
@@ -1217,24 +1206,6 @@ pub enum PreviewBinding {
         reasoning_effort: Option<LlmReasoningEffortV2>,
         resolved_harness: Option<LocalHarnessCli>,
     },
-    ReviewTasks {
-        prd_id: Option<String>,
-        all_prds: bool,
-        task_ids: Vec<String>,
-        selection_digest: String,
-    },
-    ScoreTasks {
-        prd_id: Option<String>,
-        all_prds: bool,
-        task_id: Option<String>,
-        rescore: bool,
-        use_llm: bool,
-        provider: Option<LlmProviderNameV2>,
-        model: Option<String>,
-        reasoning_effort: Option<LlmReasoningEffortV2>,
-        resolved_harness: Option<LocalHarnessCli>,
-        scope_digest: String,
-    },
     ExecutionRun {
         inspection_id: String,
         operation: ExecutionOperation,
@@ -1250,11 +1221,6 @@ pub enum PreviewBinding {
         inspection_id: String,
         provider: Option<String>,
         model: Option<String>,
-    },
-    SettingsUpdate {
-        request: SettingsUpdatePreviewRequestV2,
-        expected_config_digest: String,
-        diff_keys: Vec<String>,
     },
 }
 
@@ -1475,208 +1441,6 @@ impl HostLogRing {
     }
 }
 
-#[derive(Debug, Default)]
-struct ScoreJobState {
-    jobs_by_repo: HashMap<String, VecDeque<ScoreJobStatusV2>>,
-    seq: u64,
-    updates: VecDeque<(u64, ScoreJobStatusV2)>,
-}
-
-impl ScoreJobState {
-    fn active_count(&self) -> usize {
-        self.jobs_by_repo
-            .values()
-            .flat_map(|q| q.iter())
-            .filter(|j| matches!(j.state, ScoreJobStateV2::Queued | ScoreJobStateV2::Running))
-            .count()
-    }
-
-    fn record_upsert(&mut self, job: ScoreJobStatusV2) {
-        let queue = self
-            .jobs_by_repo
-            .entry(job.repository_id.clone())
-            .or_default();
-        if let Some(existing) = queue.iter_mut().find(|j| j.job_id == job.job_id) {
-            *existing = job.clone();
-        } else {
-            if queue.len() >= MAX_SCORE_JOBS_PER_REPO
-                && let Some(pos) = queue.iter().rposition(|j| {
-                    matches!(
-                        j.state,
-                        ScoreJobStateV2::Succeeded | ScoreJobStateV2::Failed
-                    )
-                })
-            {
-                queue.remove(pos);
-            }
-            queue.push_front(job.clone());
-        }
-        self.seq = self.seq.saturating_add(1);
-        if self.updates.len() >= MAX_SCORE_JOB_UPDATES {
-            self.updates.pop_front();
-        }
-        self.updates.push_back((self.seq, job));
-    }
-}
-
-/// Bounded in-memory score job registry scoped by `repository_id` with SSE update feed
-/// and bounded background execution concurrency (`T005.2`).
-#[derive(Debug)]
-pub struct ScoreJobRegistry {
-    state: Mutex<ScoreJobState>,
-    slots: Arc<Semaphore>,
-}
-
-impl Default for ScoreJobRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ScoreJobRegistry {
-    /// Construct a new bounded score job registry.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            state: Mutex::new(ScoreJobState::default()),
-            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SCORE_JOBS)),
-        }
-    }
-
-    /// Return the bounded concurrency semaphore governing background score workers.
-    #[must_use]
-    pub fn concurrency_semaphore(&self) -> Arc<Semaphore> {
-        Arc::clone(&self.slots)
-    }
-
-    /// Return the number of currently active (`queued` + `running`) scoring jobs.
-    #[must_use]
-    pub fn active_count(&self) -> usize {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.active_count()
-    }
-
-    /// Atomically enqueue a new active score job while enforcing [`MAX_ACTIVE_SCORE_JOBS`].
-    pub fn try_enqueue(&self, job: ScoreJobStatusV2) -> Result<ScoreJobStatusV2, ApiError> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.active_count() >= MAX_ACTIVE_SCORE_JOBS {
-            return Err(ApiError::busy(
-                "busy",
-                "Too many active scoring jobs. Retry shortly.",
-            ));
-        }
-        guard.record_upsert(job.clone());
-        Ok(job)
-    }
-
-    /// Record or update a score job for `repository_id` and append an SSE update frame.
-    pub fn upsert(&self, job: ScoreJobStatusV2) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.record_upsert(job);
-    }
-
-    /// Return the current monotonic update sequence cursor for SSE subscription bootstrapping.
-    #[must_use]
-    pub fn current_seq(&self) -> u64 {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.seq
-    }
-
-    /// Return `(latest_seq, updates)` strictly after `since_seq`, optionally filtered to one repository.
-    #[must_use]
-    pub fn updates_since(
-        &self,
-        since_seq: u64,
-        filter_repo_id: Option<&str>,
-    ) -> (u64, Vec<ScoreJobStatusV2>) {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let matched = guard
-            .updates
-            .iter()
-            .filter(|(seq, status)| {
-                *seq > since_seq
-                    && filter_repo_id.is_none_or(|want| want == status.repository_id.as_str())
-            })
-            .map(|(_, status)| status.clone())
-            .collect();
-        (guard.seq, matched)
-    }
-
-    /// List all tracked score jobs for a repository (newest first).
-    #[must_use]
-    pub fn list(&self, repository_id: &str) -> Vec<ScoreJobStatusV2> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .jobs_by_repo
-            .get(repository_id)
-            .map(|q| q.iter().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    /// Look up one tracked score job strictly scoped to `repository_id`.
-    #[must_use]
-    pub fn get(&self, repository_id: &str, job_id: &str) -> Option<ScoreJobStatusV2> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .jobs_by_repo
-            .get(repository_id)
-            .and_then(|q| q.iter().find(|j| j.job_id == job_id).cloned())
-    }
-
-    /// List up to `limit` most recent tracked score jobs across all repositories, newest first.
-    ///
-    /// Returns `(jobs, truncated)`.
-    #[must_use]
-    pub fn list_all(&self, limit: usize) -> (Vec<ScoreJobStatusV2>, bool) {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut all: Vec<ScoreJobStatusV2> = guard
-            .jobs_by_repo
-            .values()
-            .flat_map(|q| q.iter().cloned())
-            .collect();
-        all.sort_by(|a, b| {
-            let a_ts = a
-                .finished_at
-                .as_deref()
-                .or(a.started_at.as_deref())
-                .unwrap_or(&a.queued_at);
-            let b_ts = b
-                .finished_at
-                .as_deref()
-                .or(b.started_at.as_deref())
-                .unwrap_or(&b.queued_at);
-            b_ts.cmp(a_ts).then_with(|| b.job_id.cmp(&a.job_id))
-        });
-        let truncated = all.len() > limit;
-        all.truncate(limit);
-        (all, truncated)
-    }
-}
-
 /// Availability of supported local subscription CLI executables on `PATH`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LocalCliProbe {
@@ -1778,65 +1542,11 @@ pub fn probe_local_cli_binaries(path_var: Option<&OsStr>) -> LocalCliProbe {
     }
 }
 
-fn is_safe_env_var_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 128
-        && !bytes[0].is_ascii_digit()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-}
-
-/// Build [`HarnessesResponseV2`] using explicit `PATH` and environment lookup closures.
-///
-/// Environment values are inspected solely for non-empty presence and are never echoed
-/// into `status_detail` or any response field.
+/// Report the local launchers available on the supplied search path.
 #[must_use]
-pub fn probe_harnesses_with_env<F>(
-    settings: &StoredGlobalSettings,
-    path_var: Option<&OsStr>,
-    mut env_get: F,
-) -> HarnessesResponseV2
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    let active_provider = match settings.llm_provider {
-        Some(LlmProviderNameV2::AgentSdk) | None => "agent-sdk",
-        Some(LlmProviderNameV2::Codex) => "codex",
-        Some(LlmProviderNameV2::Agy) => "agy",
-        Some(LlmProviderNameV2::Harness) => "harness",
-        Some(LlmProviderNameV2::Openai) => "openai",
-        Some(LlmProviderNameV2::Anthropic) => "anthropic",
-        Some(LlmProviderNameV2::Bedrock) => "bedrock",
-        Some(LlmProviderNameV2::Custom) => "custom",
-    }
-    .to_owned();
-    let allow_api = settings.llm_allow_api;
-    let cli = probe_local_cli_binaries(path_var);
-
-    let mut has_env = |name: &str| -> bool { env_get(name).is_some_and(|v| !v.trim().is_empty()) };
-
-    let has_anthropic_key = has_env("ANTHROPIC_API_KEY");
-    let has_openai_key = has_env("OPENAI_API_KEY");
-    let has_aws_region = settings
-        .bedrock_region
-        .as_deref()
-        .is_some_and(|v| !v.trim().is_empty())
-        || has_env("AWS_REGION")
-        || has_env("AWS_DEFAULT_REGION");
-    let has_custom_url = settings
-        .custom_base_url
-        .as_deref()
-        .is_some_and(|v| !v.trim().is_empty())
-        || has_env("CUSTOM_LLM_BASE_URL");
-    let has_named_custom_key = settings
-        .custom_api_key_env
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|var_name| is_safe_env_var_name(var_name) && has_env(var_name));
-    let has_custom_key = has_named_custom_key || has_env("CUSTOM_LLM_API_KEY") || has_openai_key;
-
+pub fn probe_harnesses(path: Option<&OsStr>) -> HarnessesResponseV2 {
+    let cli = probe_local_cli_binaries(path);
+    let active_provider = "agent-sdk".to_owned();
     let cli_entry = |id: HarnessIdV2,
                      id_str: &str,
                      binary: &str,
@@ -1858,11 +1568,6 @@ where
         supports_reasoning_effort: effort,
         supports_tiers: tiers,
     };
-
-    let anthropic_avail = allow_api && has_anthropic_key;
-    let openai_avail = allow_api && has_openai_key;
-    let bedrock_avail = allow_api && has_aws_region;
-    let custom_avail = allow_api && has_custom_url && has_custom_key;
 
     let harnesses = vec![
         cli_entry(
@@ -1892,161 +1597,12 @@ where
             true,
             false,
         ),
-        HarnessCapabilityV2 {
-            id: HarnessIdV2::Anthropic,
-            label: "Anthropic API (Token)".to_owned(),
-            billing_mode: HarnessBillingModeV2::ApiToken,
-            recommended: false,
-            available: anthropic_avail,
-            configured: anthropic_avail && active_provider == "anthropic",
-            status_detail: if !allow_api {
-                "Requires llm_allow_api=true".to_owned()
-            } else if has_anthropic_key {
-                "ANTHROPIC_API_KEY present in env".to_owned()
-            } else {
-                "ANTHROPIC_API_KEY not set".to_owned()
-            },
-            supports_reasoning_effort: false,
-            supports_tiers: true,
-        },
-        HarnessCapabilityV2 {
-            id: HarnessIdV2::Openai,
-            label: "OpenAI API (Token)".to_owned(),
-            billing_mode: HarnessBillingModeV2::ApiToken,
-            recommended: false,
-            available: openai_avail,
-            configured: openai_avail && active_provider == "openai",
-            status_detail: if !allow_api {
-                "Requires llm_allow_api=true".to_owned()
-            } else if has_openai_key {
-                "OPENAI_API_KEY present in env".to_owned()
-            } else {
-                "OPENAI_API_KEY not set".to_owned()
-            },
-            supports_reasoning_effort: true,
-            supports_tiers: false,
-        },
-        HarnessCapabilityV2 {
-            id: HarnessIdV2::Bedrock,
-            label: "AWS Bedrock (Token)".to_owned(),
-            billing_mode: HarnessBillingModeV2::ApiToken,
-            recommended: false,
-            available: bedrock_avail,
-            configured: bedrock_avail && active_provider == "bedrock",
-            status_detail: if !allow_api {
-                "Requires llm_allow_api=true".to_owned()
-            } else if has_aws_region {
-                "Bedrock region configured".to_owned()
-            } else {
-                "Set bedrock_region or AWS_REGION".to_owned()
-            },
-            supports_reasoning_effort: false,
-            supports_tiers: true,
-        },
-        HarnessCapabilityV2 {
-            id: HarnessIdV2::Custom,
-            label: "Custom OpenAI-Compatible Endpoint (Token)".to_owned(),
-            billing_mode: HarnessBillingModeV2::ApiToken,
-            recommended: false,
-            available: custom_avail,
-            configured: custom_avail && active_provider == "custom",
-            status_detail: if !allow_api {
-                "Requires llm_allow_api=true".to_owned()
-            } else if has_custom_url && has_custom_key {
-                "Custom base URL and env key configured".to_owned()
-            } else {
-                "Configure custom_base_url and API key env var".to_owned()
-            },
-            supports_reasoning_effort: false,
-            supports_tiers: false,
-        },
     ];
 
     HarnessesResponseV2 {
         api_version: API_V2_VERSION.to_owned(),
         active_provider,
-        llm_allow_api: allow_api,
+        llm_allow_api: false,
         harnesses,
-    }
-}
-
-/// Probe live system `PATH` and process environment to build [`HarnessesResponseV2`].
-#[must_use]
-pub fn probe_harnesses_from_system(settings: &StoredGlobalSettings) -> HarnessesResponseV2 {
-    let path_var = std::env::var_os("PATH");
-    probe_harnesses_with_env(settings, path_var.as_deref(), |name| {
-        std::env::var(name).ok()
-    })
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-
-    fn dummy_job(repo_id: &str, job_id: &str, state: ScoreJobStateV2) -> ScoreJobStatusV2 {
-        ScoreJobStatusV2 {
-            api_version: API_V2_VERSION.to_owned(),
-            job_id: job_id.to_owned(),
-            repository_id: repo_id.to_owned(),
-            state,
-            prd_id: Some("default".to_owned()),
-            all_prds: false,
-            task_id: None,
-            rescore: false,
-            use_llm: false,
-            provider: None,
-            model: None,
-            reasoning_effort: None,
-            queued_at: "2026-12-09T00:00:00Z".to_owned(),
-            started_at: None,
-            finished_at: None,
-            scored_count: 0,
-            scored_task_ids: Vec::new(),
-            provider_used: None,
-            expansion_queue: Vec::new(),
-            error_code: None,
-            error_message: None,
-        }
-    }
-
-    #[test]
-    fn score_job_registry_enforces_active_cap_and_filtered_update_feed() {
-        let reg = ScoreJobRegistry::new();
-        assert_eq!(reg.current_seq(), 0);
-        for idx in 0..MAX_ACTIVE_SCORE_JOBS {
-            let repo = if idx % 2 == 0 { "repo-a" } else { "repo-b" };
-            reg.try_enqueue(dummy_job(
-                repo,
-                &format!("{idx:032x}"),
-                ScoreJobStateV2::Queued,
-            ))
-            .expect("enqueue within cap");
-        }
-        assert_eq!(reg.active_count(), MAX_ACTIVE_SCORE_JOBS);
-        let overflow = reg
-            .try_enqueue(dummy_job(
-                "repo-a",
-                &format!("{:032x}", 999),
-                ScoreJobStateV2::Queued,
-            ))
-            .expect_err("9th active job must return busy");
-        assert_eq!(overflow.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(overflow.code, "busy");
-
-        // Completing one active job frees capacity and emits an update at seq > cursor.
-        let cursor = reg.current_seq();
-        reg.upsert(dummy_job(
-            "repo-a",
-            &format!("{:032x}", 0),
-            ScoreJobStateV2::Succeeded,
-        ));
-        assert_eq!(reg.active_count(), MAX_ACTIVE_SCORE_JOBS - 1);
-        let (next_seq_a, updates_a) = reg.updates_since(cursor, Some("repo-a"));
-        assert!(next_seq_a > cursor);
-        assert_eq!(updates_a.len(), 1);
-        assert_eq!(updates_a[0].state, ScoreJobStateV2::Succeeded);
-        let (_, updates_b) = reg.updates_since(cursor, Some("repo-b"));
-        assert!(updates_b.is_empty());
     }
 }

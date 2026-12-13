@@ -37,7 +37,7 @@ pub use prd_store::{
     resolve_rust_home_dir_from_env, resolve_workspace_paths, resolve_workspace_paths_from_env,
     resolve_workspace_paths_in_rust_home, validate_direct_rust_state_dir, workspace_key_for_root,
 };
-pub use projection::small_list_owner;
+pub use projection::{checkout_overlaps, small_list_owner};
 pub use schema::{
     BUSY_TIMEOUT_MS, REQUIRED_TABLES, SCHEMA_V2_DDL, SCHEMA_VERSION, SchemaPragmas,
     inspect_pragmas, inspect_readonly_schema_version, open_connection, open_readonly_connection,

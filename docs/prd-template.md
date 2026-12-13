@@ -6,12 +6,11 @@ someone will build, test or roll back.
 
 ## Start a draft
 
-These commands create and assess a draft offline. Choose an unused filename.
-You can assess an explicit file before initializing an Anvil workspace.
+Create a draft offline with an unused filename. To check its readiness,
+parse the draft and inspect the saved revision as shown below.
 
 ```sh
 anvil-rs prd template --profile rich --title "Draft recovery" --output draft.md
-anvil-rs prd assess --file draft.md --profile rich --json
 ```
 
 Omit `--output` to print the Markdown. Replacing an existing regular file
@@ -19,7 +18,7 @@ requires `--force`. The template command refuses symlinks even with that flag.
 If you need a fresh draft, use another filename.
 
 A generated template contains questions. A successful assessment can still
-return findings in `data.report.findings`. Replace each prompt with a decision
+return findings in `data.readiness.findings`. Replace each prompt with a decision
 or remove an optional section that does not apply. Leave unanswered targets
 open for the owner. A made-up number can mislead the team even if it passes
 a rubric.
@@ -32,7 +31,7 @@ a rubric.
 
 Template generation and assessment default to `standard`, including for
 versioned PRDs. Choose the assessment profile separately from the template.
-Use `anvil-rs prd assess --help` to inspect the assessment options.
+Use `anvil-rs prd show --help` to inspect the assessment options.
 MCP exposes `parse_prd` and `show_prd` for reading a PRD into the workspace and inspecting its current revision.
 
 ## One interview for `start-prd` and `prd`
@@ -132,7 +131,7 @@ directory or Git repository. It initializes local Rust state, saves the
   mkdir -m 700 "$ANVIL_RS_STATE_DIR"
   anvil-rs init --layout local
   anvil-rs prd parse --file draft.md
-  anvil-rs prd assess --profile lean --json
+  anvil-rs prd show --profile lean --json
   anvil-rs prd show --json
 )
 ```

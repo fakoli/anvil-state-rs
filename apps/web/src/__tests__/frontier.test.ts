@@ -137,7 +137,6 @@ describe("useFrontierEvents", () => {
     const signals: AbortSignal[] = [];
 
     const onFrontier = vi.fn();
-    const onScoreJob = vi.fn();
     const onAuthError = vi.fn();
 
     let callIndex = 0;
@@ -165,7 +164,6 @@ describe("useFrontierEvents", () => {
           enabled: true,
           openStream: opener,
           onFrontier,
-          onScoreJob,
           onAuthError,
           baseBackoffMs: 250,
           maxBackoffMs: 2000,
@@ -194,10 +192,6 @@ describe("useFrontierEvents", () => {
                 size_bytes: 128,
               },
             ],
-          })}\n\nevent: score_job\ndata: ${JSON.stringify({
-            job_id: "job-1",
-            repository_id: "0123456789abcdef01234567",
-            state: "succeeded",
           })}\n\n`,
         ),
       );
@@ -207,8 +201,6 @@ describe("useFrontierEvents", () => {
 
     expect(onFrontier).toHaveBeenCalledTimes(1);
     expect(onFrontier.mock.calls[0]?.[1]).toEqual({ eventType: "hello" });
-    expect(onScoreJob).toHaveBeenCalledTimes(1);
-    expect(onScoreJob.mock.calls[0]?.[0]).toMatchObject({ job_id: "job-1", state: "succeeded" });
 
     // Clean server EOF triggers backoff reconnect.
     await act(async () => {

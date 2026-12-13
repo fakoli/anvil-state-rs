@@ -35,11 +35,7 @@ fn prepare_tasks(store: &Store, second_path: &str) -> Vec<TaskId> {
         .unwrap()
         .created_tasks;
     for task in &tasks {
-        for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
-            store
-                .transition_task(task, status, None, actor(), now)
-                .unwrap();
-        }
+        assert_eq!(store.get_task(task).unwrap().status, TaskStatus::Ready);
     }
     tasks
 }
@@ -306,4 +302,185 @@ fn check_blocker(second_path: &str, branch: Option<&str>) {
     let after = store.canonical_snapshot().unwrap();
     let (replayed, _) = Store::replay_from_empty(dir.path()).unwrap();
     assert_eq!(replayed.canonical_snapshot().unwrap(), after);
+}
+
+#[test]
+fn lean_next_observes_contention_handoff_and_lease_expiry_without_writes() {
+    use anvil_actions::claims::next;
+    let (dir, store) = fixture();
+    let tasks = prepare_tasks(&store, "src/lib.rs");
+    let now = Timestamp::now();
+    let worker = ActorId::new("worker").unwrap();
+    let acquire = |task_id: &TaskId, id: &str, now| {
+        let claim_id = ClaimId::new(id).unwrap();
+        store
+            .claim_task(ClaimTaskInput {
+                task_id: task_id.clone(),
+                claim_id: claim_id.clone(),
+                holder: worker.clone(),
+                lease_ttl_secs: 60,
+                max_claim_age_secs: 240,
+                identity: Default::default(),
+                now,
+            })
+            .unwrap();
+        claim_id
+    };
+    let offer = |actor: &ActorId, now| {
+        next(&store, None, actor, None, now, dir.path())
+            .unwrap()
+            .map(|task| task.task_id)
+    };
+    assert_eq!(offer(&worker, now), Some(tasks[0].clone()));
+    acquire(&tasks[0], "CLM-src", now);
+    let free = offer(&worker, now).unwrap();
+    assert_eq!(free, tasks[2]);
+    let displaced = acquire(&free, "CLM-other", now);
+    assert_eq!(offer(&worker, now), None);
+    store
+        .force_release_claim(&displaced, "handoff", actor(), now)
+        .unwrap();
+    assert_eq!(offer(&worker, now), None);
+    assert_eq!(offer(&actor(), now), Some(tasks[2].clone()));
+
+    let before = store.canonical_snapshot().unwrap();
+    let expires = now.checked_add_secs(60).unwrap();
+    let expired = offer(&worker, expires).unwrap();
+    assert_eq!(expired, tasks[0]);
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+    acquire(&expired, "CLM-replaced", expires);
+}
+
+#[test]
+fn lean_next_orders_by_priority_then_age_skipping_unmet_dependencies_and_draft_owners() {
+    use anvil_actions::claims::next;
+    use anvil_core::TaskPriority;
+    let (dir, store) = fixture();
+    let tasks = prepare_tasks(&store, "src/lib.rs");
+    let first = store.get_task(&tasks[0]).unwrap();
+    let now = Timestamp::now();
+    let create = |id, offset, depends_on| {
+        let task_id = TaskId::new(id).unwrap();
+        let time = now.checked_add_secs(offset).unwrap();
+        store
+            .create_task_with_metadata(
+                anvil_store::CreateTaskInput {
+                    task_id: task_id.clone(),
+                    prd_id: first.prd_id.clone(),
+                    title: first.title.clone(),
+                    acceptance_criteria: first.acceptance_criteria.clone(),
+                    conflict_files: vec![],
+                    conflict_groups: vec![],
+                    depends_on,
+                    verification_contract: first.verification_contract.clone(),
+                },
+                String::new(),
+                TaskPriority::Critical,
+                actor(),
+                time,
+            )
+            .unwrap();
+        for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+            store
+                .transition_task(&task_id, status, None, actor(), time)
+                .unwrap();
+        }
+        task_id
+    };
+    create("demo:T005", 0, vec![tasks[0].clone()]);
+    let older = create("demo:T007", 1, vec![]);
+    create("demo:T006", 2, vec![]);
+    let offer = || {
+        next(
+            &store,
+            Some(&first.prd_id),
+            &actor(),
+            None,
+            now.checked_add_secs(3).unwrap(),
+            dir.path(),
+        )
+        .unwrap()
+    };
+    assert_eq!(offer().unwrap().task_id, older);
+    let changed = SOURCE.replace("Example", "Changed");
+    store
+        .sync_prd_bytes(
+            first.prd_id.clone(),
+            changed.as_bytes(),
+            anvil_store::ParsedPrdSyncMetadata::from_parsed_prd(
+                &anvil_core::parse_prd(&changed).unwrap(),
+            ),
+            actor(),
+            now,
+        )
+        .unwrap();
+    assert!(offer().is_none());
+}
+
+#[test]
+fn lean_next_skips_a_leased_linked_checkout_until_it_expires() {
+    let (dir, store) = fixture();
+    let tasks = prepare_tasks(&store, "docs/guide.md");
+    let git = |args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    git(&["init", "-b", "main", "repo"]);
+    git(&[
+        "-C",
+        "repo",
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.test",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Start",
+    ]);
+    git(&["-C", "repo", "worktree", "add", "-b", "agent", "../linked"]);
+    let linked = dir.path().join("linked");
+    let config = AnvilConfig::default();
+    let request = |index: usize, now| ClaimRequest {
+        task_id: tasks[index].clone(),
+        holder: actor(),
+        claim_id: None,
+        acknowledge_release: None,
+        identity: ClaimIdentity::default(),
+        ttl_secs: Some(60),
+        max_age_secs: Some(240),
+        config: &config,
+        now,
+        working_dir: &linked,
+        mode: ClaimIsolationMode::Auto,
+        worktree_path: None,
+        base_ref: None,
+        worktree_kind: None,
+    };
+    let first = claim(&store, request(0, Timestamp::now())).unwrap().claim;
+    let offer =
+        |now| anvil_actions::claims::next(&store, None, &actor(), None, now, &linked).unwrap();
+    let before = store.canonical_snapshot().unwrap();
+    assert!(offer(first.claimed_at).is_none());
+    let primary = dir.path().join("repo");
+    assert_eq!(
+        anvil_actions::claims::next(&store, None, &actor(), None, first.claimed_at, &primary)
+            .unwrap()
+            .unwrap()
+            .task_id,
+        tasks[1]
+    );
+    assert_eq!(offer(first.lease_expires_at).unwrap().task_id, tasks[0]);
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+    claim(&store, request(0, first.lease_expires_at)).unwrap();
 }

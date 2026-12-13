@@ -18,19 +18,15 @@ use anvil_core::{
 use anvil_protocol::v2::{
     API_V2_ACCEPTANCE_NOT_GRANTED, API_V2_ENDPOINT_COUNT, ActionConfirmation, ApiV2ErrorEnvelope,
     CatalogResponseV2, ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2,
-    ClearableSettingFieldV2, CloseResolution, ConfirmTaskActionOutcomeV2, ConflictsResponseV2,
-    DispatchState, ExecutionConfirmation, ExecutionOperation, ExecutionPreviewOperation,
-    ExecutionPreviewRequest, ExecutionPreviewResponseV2, ExecutionStatusResponseV2,
-    FrontierEventV2, GlobalSettingsResponseV2, HarnessIdV2, HarnessesResponseV2,
-    HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogSourceV2, InboxResponseV2,
-    LlmProviderNameV2, MergeCheckResponseV2, MetadataPreviewRequest, PlanConfirmRequestV2,
-    PlanOutcomeV2, PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind,
-    PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2,
-    PrdDocumentResponseV2, PrdReviseRequestV2, PreviewResponseV2, RepositorySnapshotResponseV2,
-    ReviewTasksConfirmRequestV2, ReviewTasksOutcomeV2, ReviewTasksPreviewRequestV2,
-    ScoreConfirmRequestV2, ScoreJobListResponseV2, ScoreJobStatusV2, ScorePreviewRequestV2,
-    SettingsConfirmRequestV2, SettingsPreviewResponseV2, SettingsUpdateOutcomeV2,
-    SettingsUpdatePreviewRequestV2, TaskActionKind, TaskActionPreviewRequestV2,
+    CloseResolution, ConfirmTaskActionOutcomeV2, ConflictsResponseV2, DispatchState,
+    ExecutionConfirmation, ExecutionOperation, ExecutionPreviewOperation, ExecutionPreviewRequest,
+    ExecutionPreviewResponseV2, ExecutionStatusResponseV2, FrontierEventV2,
+    GlobalSettingsResponseV2, HarnessIdV2, HarnessesResponseV2, HostDiagnosticsResponseV2,
+    HostDirectoryResponseV2, HostLogSourceV2, InboxResponseV2, MergeCheckResponseV2,
+    MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
+    PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2,
+    PrdCreatePreviewRequestV2, PrdDocumentResponseV2, PrdReviseRequestV2, PreviewResponseV2,
+    RepositorySnapshotResponseV2, TaskActionKind, TaskActionPreviewRequestV2,
     TaskInspectionResponseV2, TaskLockActionKind, TaskReviseRequestV2,
 };
 use anvil_server::{AnvilServer, EnrolledRepository, ServerConfig, ServerError};
@@ -348,13 +344,11 @@ async fn openapi_v2_all_routes_mounted_and_method_enforced() {
     let paths = spec["paths"].as_object().expect("paths object");
 
     let mut total_ops = 0usize;
-    let fake_job = "0123456789abcdef0123456789abcdef";
     for (template, item) in paths {
         let concrete = template
             .replace("{repository_id}", &h.repo_id)
             .replace("{prd_id}", "default")
-            .replace("{task_id}", "T001")
-            .replace("{job_id}", fake_job);
+            .replace("{task_id}", "T001");
 
         for (method_str, _) in item.as_object().expect("path item") {
             let method = match method_str.as_str() {
@@ -609,20 +603,6 @@ async fn read_endpoints_match_frozen_protocol_dtos_and_security_headers() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(missing.error.code, "task_not_found");
-
-    let (status, jobs): (_, ScoreJobListResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/score/jobs",
-                h.repo_id
-            )))
-            .await
-            .expect("score jobs"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(jobs.jobs.is_empty());
 }
 
 #[tokio::test]
@@ -697,11 +677,11 @@ async fn enforces_origin_host_csrf_read_only_and_body_limit_guards() {
     // POST without Origin is rejected 403.
     let missing_origin = Request::builder()
         .method(Method::POST)
-        .uri("/api/v2/settings/preview")
+        .uri("/api/v2/repositories/open")
         .header(header::HOST, "127.0.0.1:8780")
         .header("X-Anvil-CSRF", &csrf)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"auto_expand":false}"#))
+        .body(Body::from(r#"{"path":"."}"#))
         .expect("missing origin");
     assert_eq!(
         router
@@ -717,12 +697,12 @@ async fn enforces_origin_host_csrf_read_only_and_body_limit_guards() {
     for bad_csrf in ["", "wrong-token"] {
         let req = Request::builder()
             .method(Method::POST)
-            .uri("/api/v2/settings/preview")
+            .uri("/api/v2/repositories/open")
             .header(header::HOST, "127.0.0.1:8780")
             .header(header::ORIGIN, "http://127.0.0.1:8780")
             .header("X-Anvil-CSRF", bad_csrf)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"auto_expand":false}"#))
+            .body(Body::from(r#"{"path":"."}"#))
             .expect("bad csrf");
         assert_eq!(
             router.clone().oneshot(req).await.expect("oneshot").status(),
@@ -733,9 +713,9 @@ async fn enforces_origin_host_csrf_read_only_and_body_limit_guards() {
     // Read-only server refuses POST mutations with 403.
     let ro_server = h.build_server(false);
     let ro_req = post_json_req(
-        "/api/v2/settings/preview",
+        "/api/v2/repositories/open",
         "anything",
-        &serde_json::json!({ "auto_expand": false }),
+        &serde_json::json!({ "path": "." }),
     );
     assert_eq!(
         ro_server
@@ -758,12 +738,12 @@ async fn enforces_origin_host_csrf_read_only_and_body_limit_guards() {
     let big_body = "a".repeat(256);
     let big_req = Request::builder()
         .method(Method::POST)
-        .uri("/api/v2/settings/preview")
+        .uri("/api/v2/repositories/open")
         .header(header::HOST, "127.0.0.1:8780")
         .header(header::ORIGIN, "http://127.0.0.1:8780")
         .header("X-Anvil-CSRF", &small_csrf)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(format!(r#"{{"llm_model":"{big_body}"}}"#)))
+        .body(Body::from(format!(r#"{{"path":"{big_body}"}}"#)))
         .expect("big req");
     assert_eq!(
         small_server
@@ -1195,143 +1175,6 @@ async fn enforces_single_use_preview_confirm_and_cas_digests_on_task_actions() {
     assert_eq!(st, StatusCode::OK);
 }
 
-#[tokio::test]
-async fn refuses_secret_literals_and_enforces_cas_on_settings_writes() {
-    let h = TestHarness::new();
-    let server = h.build_server(true);
-    let router = server.router();
-    let csrf = server.csrf_token().expect("csrf").to_owned();
-
-    // Every secret literal shape must be refused with 400.
-    let secret_payloads = [
-        SettingsUpdatePreviewRequestV2 {
-            llm_model: Some("sk-proj-1234567890abcdefghijklmnopqrstuvwxyz".to_owned()),
-            ..Default::default()
-        },
-        SettingsUpdatePreviewRequestV2 {
-            default_actor: Some("ghp_1234567890abcdefghijklmnopqrstuvwxyz".to_owned()),
-            ..Default::default()
-        },
-        SettingsUpdatePreviewRequestV2 {
-            bedrock_profile: Some("AKIAIOSFODNN7EXAMPLE".to_owned()),
-            ..Default::default()
-        },
-        SettingsUpdatePreviewRequestV2 {
-            custom_base_url: Some("https://user:supersecret@api.example.test/v1".to_owned()),
-            ..Default::default()
-        },
-        SettingsUpdatePreviewRequestV2 {
-            custom_api_key_env: Some("sk-live-secret-token-value".to_owned()),
-            ..Default::default()
-        },
-        SettingsUpdatePreviewRequestV2 {
-            bedrock_region: Some("-----BEGIN PRIVATE KEY-----".to_owned()),
-            ..Default::default()
-        },
-    ];
-    for payload in secret_payloads {
-        let (st, err): (_, ApiV2ErrorEnvelope) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req("/api/v2/settings/preview", &csrf, &payload))
-                .await
-                .expect("secret preview"),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {payload:?}");
-        assert!(!err.ok);
-    }
-    assert!(
-        !h.settings_path.exists(),
-        "secret previews must never touch disk"
-    );
-
-    // Clean settings write with preview -> confirm + CAS + single-use replay rejection.
-    let (_, initial): (_, GlobalSettingsResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req("/api/v2/settings"))
-            .await
-            .expect("get settings"),
-    )
-    .await;
-
-    let clean_req = SettingsUpdatePreviewRequestV2 {
-        llm_provider: Some(LlmProviderNameV2::Codex),
-        custom_base_url: Some("https://api.example.test/v1".to_owned()),
-        custom_api_key_env: Some("OPENAI_API_KEY".to_owned()),
-        expected_config_digest: Some(initial.config_digest.clone()),
-        ..Default::default()
-    };
-    let (st, prev): (_, SettingsPreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req("/api/v2/settings/preview", &csrf, &clean_req))
-            .await
-            .expect("clean preview"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(prev.requires_confirmation);
-    assert!(!prev.diff_keys.is_empty());
-
-    let (st, outcome): (_, SettingsUpdateOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                "/api/v2/settings/confirm",
-                &csrf,
-                &SettingsConfirmRequestV2 {
-                    preview_id: prev.preview_id.clone(),
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("confirm settings"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(outcome.settings.exists);
-    assert_eq!(
-        outcome.settings.llm_provider,
-        Some(LlmProviderNameV2::Codex)
-    );
-    assert_eq!(
-        outcome.settings.custom_api_key_env.as_deref(),
-        Some("OPENAI_API_KEY")
-    );
-    assert_ne!(outcome.settings.config_digest, initial.config_digest);
-
-    // Replay must return 409.
-    let (st, _): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                "/api/v2/settings/confirm",
-                &csrf,
-                &SettingsConfirmRequestV2 {
-                    preview_id: prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("replay settings"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT);
-
-    // Stale expected_config_digest must return 409.
-    let (st, _): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req("/api/v2/settings/preview", &csrf, &clean_req))
-            .await
-            .expect("stale settings digest"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT);
-}
-
 async fn request_prd_document(
     server: &AnvilServer,
     request: Request<Body>,
@@ -1760,7 +1603,7 @@ async fn rich_prd_document_withholds_sensitive_markdown_decisions_and_resolved_l
 }
 
 #[tokio::test]
-async fn prd_plan_review_score_and_execution_flows_preserve_store_parity() {
+async fn prd_plan_and_execution_flows_preserve_store_parity() {
     let h = TestHarness::new();
     let server = h.build_server(true);
     let router = server.router();
@@ -1911,89 +1754,17 @@ async fn prd_plan_review_score_and_execution_flows_preserve_store_parity() {
     assert_eq!(plan_out.prd_id, "PRD-auth-v2");
     assert!(plan_out.tasks >= 1);
 
-    // 5. Bulk review-tasks promotes drafted tasks to ready.
-    let (_, rt_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/review-tasks/preview", h.repo_id),
-                &csrf,
-                &ReviewTasksPreviewRequestV2 {
-                    prd_id: Some("default".to_owned()),
-                    all_prds: false,
-                    task_ids: None,
-                },
-            ))
-            .await
-            .expect("rt prev"),
-    )
-    .await;
-    let (st, rt_out): (_, ReviewTasksOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/review-tasks/confirm", h.repo_id),
-                &csrf,
-                &ReviewTasksConfirmRequestV2 {
-                    preview_id: rt_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("rt confirm"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(rt_out.promoted_to_ready.len(), 2);
+    let planned = Store::open(&h.state_dir)
+        .unwrap()
+        .get_task(&TaskId::new("auth-v2:T010").unwrap())
+        .unwrap();
+    assert_eq!(planned.status, TaskStatus::Ready);
+    assert_eq!(
+        planned.verification_contract.required_commands,
+        ["cargo test -p anvil-server"]
+    );
 
-    // 6. Score tasks preview -> confirm returns 202 and tracks job in GET /score/jobs/{job_id}.
-    let (_, score_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/score/preview", h.repo_id),
-                &csrf,
-                &ScorePreviewRequestV2 {
-                    prd_id: Some("default".to_owned()),
-                    ..Default::default()
-                },
-            ))
-            .await
-            .expect("score prev"),
-    )
-    .await;
-    let (st, job): (_, ScoreJobStatusV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/score/confirm", h.repo_id),
-                &csrf,
-                &ScoreConfirmRequestV2 {
-                    preview_id: score_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("score confirm"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::ACCEPTED);
-    assert_eq!(job.job_id.len(), 32);
-    let (st, fetched_job): (_, ScoreJobStatusV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/score/jobs/{}",
-                h.repo_id, job.job_id
-            )))
-            .await
-            .expect("get score job"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(fetched_job.job_id, job.job_id);
-
-    // 7. Execution & execution metadata preview -> confirm (200 OK, real local CLI runner, acceptance = not_granted).
+    // 5. Execution & execution metadata preview -> confirm (200 OK, real local CLI runner, acceptance = not_granted).
     let (_, meta_prev): (_, ExecutionPreviewResponseV2) = read_json(
         router
             .clone()
@@ -2753,7 +2524,7 @@ async fn live_loopback_bind_and_sse_frontier_stream_work_end_to_end() {
 async fn refuses_symlinked_settings_file_cross_origin_get_and_sse_saturation() {
     let h = TestHarness::new();
     let real_target = h._tmp.path().join("outside.yaml");
-    std::fs::write(&real_target, "auto_expand: true\n").expect("write outside");
+    std::fs::write(&real_target, "default_lease_secs: 300\n").expect("write outside");
     std::os::unix::fs::symlink(&real_target, &h.settings_path).expect("symlink settings");
 
     let mut cfg = ServerConfig::loopback(h.settings_path.clone());
@@ -2770,9 +2541,8 @@ async fn refuses_symlinked_settings_file_cross_origin_get_and_sse_saturation() {
     )];
     let server = AnvilServer::new(cfg).expect("server");
     let router = server.router();
-    let csrf = server.csrf_token().expect("csrf").to_owned();
 
-    // Symlinked settings path must be refused fail-closed on GET and POST preview.
+    // Symlinked settings path must be refused fail-closed on GET.
     let (st_get, err_get): (_, ApiV2ErrorEnvelope) = read_json(
         router
             .clone()
@@ -2783,24 +2553,6 @@ async fn refuses_symlinked_settings_file_cross_origin_get_and_sse_saturation() {
     .await;
     assert_eq!(st_get, StatusCode::BAD_REQUEST);
     assert_eq!(err_get.error.code, "symlink_refused");
-
-    let (st_post, err_post): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                "/api/v2/settings/preview",
-                &csrf,
-                &SettingsUpdatePreviewRequestV2 {
-                    auto_expand: Some(false),
-                    ..Default::default()
-                },
-            ))
-            .await
-            .expect("post symlink settings"),
-    )
-    .await;
-    assert_eq!(st_post, StatusCode::BAD_REQUEST);
-    assert_eq!(err_post.error.code, "symlink_refused");
 
     // Cross-origin GET between loopback Host and allowed https:// Origin must be rejected 403.
     let cross_get = Request::builder()
@@ -4030,7 +3782,7 @@ Keep verification commands intact.
 }
 
 #[tokio::test]
-async fn non_default_prd_bare_task_ids_plan_dag_and_score() {
+async fn non_default_prd_bare_task_ids_plan_dag_and_readiness() {
     let h = TestHarness::new();
     let server = h.build_server(true);
     let router = server.router();
@@ -4325,7 +4077,7 @@ Wire middleware.
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
-        plan_out.promoted_to_drafted,
+        plan_out.created_tasks,
         vec!["auth-v2:T010".to_owned(), "auth-v2:T011".to_owned()]
     );
     let store = Store::open(&h.state_dir).expect("store");
@@ -4333,130 +4085,38 @@ Wire middleware.
         .get_task(&TaskId::new("auth-v2:T010").expect("t10"))
         .expect("get t10");
     assert_eq!(t10.conflict_files, vec!["src/auth".to_owned()]);
+    assert_eq!(t10.status, TaskStatus::Ready);
+    let t11 = store
+        .get_task(&TaskId::new("auth-v2:T011").unwrap())
+        .unwrap();
+    assert_eq!(t11.status, TaskStatus::Ready);
+    assert_eq!(t11.depends_on, [t10.task_id]);
 
-    // 3. review-tasks with bare `task_ids: ["T010", "T011"]` under `prd_id: "auth-v2"` promotes both to ready!
-    let (st, rt_prev): (_, PreviewResponseV2) = read_json(
+    let (status, inspection): (_, TaskInspectionResponseV2) = read_json(
         router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/review-tasks/preview", h.repo_id),
-                &csrf,
-                &ReviewTasksPreviewRequestV2 {
-                    prd_id: Some("auth-v2".to_owned()),
-                    all_prds: false,
-                    task_ids: Some(vec!["T010".to_owned(), "T011".to_owned()]),
-                },
-            ))
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{}/tasks/auth-v2/T011/inspection",
+                h.repo_id
+            )))
             .await
-            .expect("rt prev"),
+            .unwrap(),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, rt_out): (_, ReviewTasksOutcomeV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/review-tasks/confirm", h.repo_id),
-                &csrf,
-                &ReviewTasksConfirmRequestV2 {
-                    preview_id: rt_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("rt conf"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(rt_out.promoted_to_ready.len(), 2);
-
-    // 4. score with `prd_id: "auth-v2", task_id: "T010"` scores ONLY `auth-v2:T010`,
-    //    and `prd_id: "auth-v2", task_id: "T001"` scores 0 tasks (does NOT leak PRD-default's T001!).
-    let (_, sc_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/score/preview", h.repo_id),
-                &csrf,
-                &ScorePreviewRequestV2 {
-                    prd_id: Some("auth-v2".to_owned()),
-                    all_prds: false,
-                    task_id: Some("T010".to_owned()),
-                    ..Default::default()
-                },
-            ))
-            .await
-            .expect("sc prev"),
-    )
-    .await;
-    let (st, sc_job): (_, ScoreJobStatusV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/score/confirm", h.repo_id),
-                &csrf,
-                &ScoreConfirmRequestV2 {
-                    preview_id: sc_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("sc conf"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::ACCEPTED);
-    assert_eq!(sc_job.job_id.len(), 32);
-    let mut final_sc_job = sc_job.clone();
-    for _ in 0..100 {
-        if final_sc_job.state == anvil_protocol::v2::ScoreJobStateV2::Succeeded {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let (st_poll, polled): (_, ScoreJobStatusV2) = read_json(
-            router
-                .clone()
-                .oneshot(get_req(&format!(
-                    "/api/v2/repositories/{}/score/jobs/{}",
-                    h.repo_id, sc_job.job_id
-                )))
-                .await
-                .expect("poll sc job"),
-        )
-        .await;
-        assert_eq!(st_poll, StatusCode::OK);
-        final_sc_job = polled;
+    assert_eq!(status, StatusCode::OK);
+    let task = inspection.task;
+    assert_eq!(task["status"], "ready");
+    assert_eq!(
+        task["verification_commands"],
+        serde_json::json!(["cargo test -p anvil-server"])
+    );
+    assert_eq!(task["depends_on"], serde_json::json!(["auth-v2:T010"]));
+    for key in ["score", "scores", "review_tier", "risk_ceiling", "governor"] {
+        assert!(task.get(key).is_none(), "{key}");
     }
-    assert_eq!(
-        final_sc_job.state,
-        anvil_protocol::v2::ScoreJobStateV2::Succeeded
-    );
-    assert_eq!(
-        final_sc_job.scored_task_ids,
-        vec!["auth-v2:T010".to_owned()]
-    );
-
-    let (_, sc_zero_prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/score/preview", h.repo_id),
-                &csrf,
-                &ScorePreviewRequestV2 {
-                    prd_id: Some("auth-v2".to_owned()),
-                    all_prds: false,
-                    task_id: Some("T001".to_owned()),
-                    ..Default::default()
-                },
-            ))
-            .await
-            .expect("sc zero prev"),
-    )
-    .await;
-    assert!(sc_zero_prev.title.contains("0 task"));
 }
 
 #[tokio::test]
-async fn security_hardening_settings_bounds_redaction_symlinks_and_config_validation() {
+async fn security_hardening_settings_redaction_symlinks_and_config_validation() {
     let h = TestHarness::new();
 
     // 1. ServerConfig::validate() rejects zero and excessive preview_ttl / sse_keepalive_interval.
@@ -4493,50 +4153,8 @@ async fn security_hardening_settings_bounds_redaction_symlinks_and_config_valida
         Err(ServerError::InvalidConfig(_))
     ));
 
-    // 2. OpenAPI v2 settings bounds: auto_expand_threshold (1..=5), score_ceiling (1..=5),
-    //    custom_base_url (<= 512), clear_fields (<= 16), uppercase expected_config_digest -> 400.
     let server = h.build_server(true);
     let router = server.router();
-    let csrf = server.csrf_token().expect("csrf").to_owned();
-    let bad_settings = [
-        SettingsUpdatePreviewRequestV2 {
-            auto_expand_threshold: Some(6),
-            ..Default::default()
-        },
-        SettingsUpdatePreviewRequestV2 {
-            score_ceiling: Some(0),
-            ..Default::default()
-        },
-        SettingsUpdatePreviewRequestV2 {
-            score_ceiling: Some(6),
-            ..Default::default()
-        },
-        SettingsUpdatePreviewRequestV2 {
-            custom_base_url: Some(format!("https://api.example.test/{}", "a".repeat(500))),
-            ..Default::default()
-        },
-        SettingsUpdatePreviewRequestV2 {
-            clear_fields: vec![ClearableSettingFieldV2::LlmModel; 17],
-            ..Default::default()
-        },
-        SettingsUpdatePreviewRequestV2 {
-            auto_expand: Some(false),
-            expected_config_digest: Some("A".repeat(64)),
-            ..Default::default()
-        },
-    ];
-    for req in bad_settings {
-        assert_eq!(
-            router
-                .clone()
-                .oneshot(post_json_req("/api/v2/settings/preview", &csrf, &req))
-                .await
-                .expect("bad settings")
-                .status(),
-            StatusCode::BAD_REQUEST
-        );
-    }
-
     // 3. Externally written on-disk config.yaml with a secret literal is refused fail-closed on GET /settings.
     std::fs::write(
         &h.settings_path,
@@ -4552,7 +4170,7 @@ async fn security_hardening_settings_bounds_redaction_symlinks_and_config_valida
     )
     .await;
     assert_eq!(st_secret, StatusCode::BAD_GATEWAY);
-    assert_eq!(secret_err.error.code, "settings_secret_rejected");
+    assert_eq!(secret_err.error.code, "settings_parse_failed");
     assert!(!secret_err.error.message.contains("sk-proj-"));
     std::fs::remove_file(&h.settings_path).expect("cleanup settings");
 
@@ -4679,7 +4297,7 @@ async fn security_hardening_settings_bounds_redaction_symlinks_and_config_valida
         "task_inspection evidence records must scrub repo_root"
     );
 
-    // 5. Unix symlinked missing-parent ancestor on save_global_settings & symlinked state_dir in ReadOnlyPool + frontier scan.
+    // 5. Unix symlinked missing-parent ancestor on load_global_settings & symlinked state_dir in ReadOnlyPool + frontier scan.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -4692,11 +4310,8 @@ async fn security_hardening_settings_bounds_redaction_symlinks_and_config_valida
             .join("missing_sub")
             .join("deep")
             .join("config.yaml");
-        let err = anvil_server::settings::save_global_settings(
-            &nested_missing_settings,
-            &anvil_server::settings::StoredGlobalSettings::default(),
-        )
-        .expect_err("must refuse missing parent under symlinked ancestor");
+        let err = anvil_server::settings::load_global_settings(&nested_missing_settings)
+            .expect_err("must refuse missing parent under symlinked ancestor");
         assert_eq!(err.code, "symlink_refused");
         assert!(!outside_dir.join("missing_sub").exists());
 
@@ -6333,11 +5948,10 @@ async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfa
 }
 
 #[tokio::test]
-async fn harnesses_probe_real_path_executables_and_env_readiness_without_leaking_secrets() {
+async fn harnesses_probe_local_executables_only() {
     use anvil_server::security::{
-        find_executable_in_path, probe_harnesses_with_env, probe_local_cli_binaries,
+        find_executable_in_path, probe_harnesses, probe_local_cli_binaries,
     };
-    use anvil_server::settings::StoredGlobalSettings;
 
     let tmp = TempDir::new().expect("tempdir");
     let bin_dir = tmp.path().join("fake-bin");
@@ -6360,11 +5974,9 @@ async fn harnesses_probe_real_path_executables_and_env_readiness_without_leaking
     };
 
     // 1. Empty PATH + llm_allow_api=false -> every harness unavailable!
-    let empty_settings = StoredGlobalSettings::default();
     let empty_probe = probe_local_cli_binaries(Some(std::ffi::OsStr::new("")));
     assert!(!empty_probe.claude && !empty_probe.codex && !empty_probe.agy && !empty_probe.pi);
-    let empty_resp =
-        probe_harnesses_with_env(&empty_settings, Some(std::ffi::OsStr::new("")), |_| None);
+    let empty_resp = probe_harnesses(Some(std::ffi::OsStr::new("")));
     assert!(
         empty_resp
             .harnesses
@@ -6375,7 +5987,7 @@ async fn harnesses_probe_real_path_executables_and_env_readiness_without_leaking
     );
 
     // 2. Populated PATH (`claude`, `codex`, `pi` executable; `agy` non-executable on Unix;
-    //    and a directory named `fake-dir-bin` must never be treated as an executable!) + API keys.
+    //    and a directory named `fake-dir-bin` must never be treated as an executable!).
     make_bin("claude", true);
     make_bin("codex", true);
     make_bin("pi", true);
@@ -6400,20 +6012,14 @@ async fn harnesses_probe_real_path_executables_and_env_readiness_without_leaking
         "non-executable file must not count as available"
     );
 
-    let secret_val = "sk-ant-api03-supersecretvalue1234567890abcdef";
-    let settings = StoredGlobalSettings {
-        llm_provider: Some(LlmProviderNameV2::Codex),
-        llm_allow_api: true,
-        bedrock_region: Some("us-east-1".to_owned()),
-        custom_base_url: Some("https://llm.example.test/v1".to_owned()),
-        custom_api_key_env: Some("MY_CORP_API_KEY".to_owned()),
-        ..StoredGlobalSettings::default()
-    };
-
-    let env_resp = probe_harnesses_with_env(&settings, Some(path_os), |k| match k {
-        "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "MY_CORP_API_KEY" => Some(secret_val.to_owned()),
-        _ => None,
-    });
+    let env_resp = probe_harnesses(Some(path_os));
+    assert!(!env_resp.llm_allow_api);
+    assert!(
+        env_resp
+            .harnesses
+            .iter()
+            .all(|h| h.billing_mode == anvil_protocol::v2::HarnessBillingModeV2::Subscription)
+    );
     let by_id = |id: HarnessIdV2| {
         env_resp
             .harnesses
@@ -6423,20 +6029,10 @@ async fn harnesses_probe_real_path_executables_and_env_readiness_without_leaking
             .clone()
     };
     assert!(by_id(HarnessIdV2::AgentSdk).available);
-    assert!(!by_id(HarnessIdV2::AgentSdk).configured);
+    assert!(by_id(HarnessIdV2::AgentSdk).configured);
     assert!(by_id(HarnessIdV2::Codex).available);
-    assert!(by_id(HarnessIdV2::Codex).configured);
+    assert!(!by_id(HarnessIdV2::Codex).configured);
     assert!(!by_id(HarnessIdV2::Agy).available);
-    assert!(by_id(HarnessIdV2::Anthropic).available);
-    assert!(by_id(HarnessIdV2::Openai).available);
-    assert!(by_id(HarnessIdV2::Bedrock).available);
-    assert!(by_id(HarnessIdV2::Custom).available);
-
-    let serialized = serde_json::to_string(&env_resp).expect("serialize harnesses");
-    assert!(
-        !serialized.contains(secret_val),
-        "secret env values must NEVER leak into /api/v2/harnesses"
-    );
 
     // 3. Live GET /api/v2/harnesses matches live PATH executable probing!
     let h = TestHarness::new();
@@ -6481,7 +6077,7 @@ async fn harnesses_probe_real_path_executables_and_env_readiness_without_leaking
 }
 
 #[tokio::test]
-async fn host_diagnostics_merges_redacted_events_jsonl_tails_score_jobs_and_controller_logs() {
+async fn host_diagnostics_merges_redacted_events_jsonl_tails_and_controller_logs() {
     let h = TestHarness::new();
     let secret_lit = "ghp_123456789012345678901234567890123456";
 
@@ -6527,50 +6123,9 @@ async fn host_diagnostics_merges_redacted_events_jsonl_tails_score_jobs_and_cont
         EnrolledRepository::new("Bad Repo", bad_repo_root, bad_state_dir, "bad-proj"),
     ];
     let server = AnvilServer::new(cfg).expect("server");
-    let csrf = server.csrf_token().expect("csrf").to_owned();
     let router = server.router();
 
-    // Trigger a real score job so `HostLogSourceV2::ScoreJob` AND `HostLogSourceV2::Controller` populate!
-    let (st_sp, sp): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/score/preview", h.repo_id),
-                &csrf,
-                &ScorePreviewRequestV2 {
-                    prd_id: Some("default".to_owned()),
-                    all_prds: false,
-                    task_id: None,
-                    rescore: true,
-                    use_llm: false,
-                    provider: None,
-                    model: None,
-                    reasoning_effort: None,
-                },
-            ))
-            .await
-            .expect("score preview"),
-    )
-    .await;
-    assert_eq!(st_sp, StatusCode::OK);
-    let (st_sc, _job): (_, ScoreJobStatusV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/score/confirm", h.repo_id),
-                &csrf,
-                &ScoreConfirmRequestV2 {
-                    preview_id: sp.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("score confirm"),
-    )
-    .await;
-    assert_eq!(st_sc, StatusCode::ACCEPTED);
-
-    // Query GET /api/v2/host and verify all 3 sources merged, sorted descending, and strictly redacted!
+    // Query GET /api/v2/host and verify both sources merged, sorted descending, and strictly redacted!
     let (st_host, diag): (_, HostDiagnosticsResponseV2) = read_json(
         router
             .oneshot(get_req("/api/v2/host"))
@@ -6587,13 +6142,6 @@ async fn host_diagnostics_merges_redacted_events_jsonl_tails_score_jobs_and_cont
                 && l.repository_id.as_deref() == Some(h.repo_id.as_str())),
         "expected frontier events.jsonl tail entries in GET /api/v2/host: {:?}",
         diag.logs
-    );
-    assert!(
-        diag.logs
-            .iter()
-            .any(|l| l.source == HostLogSourceV2::ScoreJob
-                && l.repository_id.as_deref() == Some(h.repo_id.as_str())),
-        "expected score_job entries in GET /api/v2/host"
     );
     assert!(
         diag.logs
@@ -6962,7 +6510,7 @@ async fn unplanned_tasks_and_a_user_prd_named_small_have_distinct_web_identities
     let claim_id = store.get_task(&id).unwrap().active_claim_id.unwrap();
     assert_eq!(
         store.get_task(&planned[0]).unwrap().status,
-        TaskStatus::Drafted
+        TaskStatus::Ready
     );
     store
         .submit_evidence(
@@ -7007,4 +6555,40 @@ async fn unplanned_tasks_and_a_user_prd_named_small_have_distinct_web_identities
         inspection.task["dependency_refs"][1],
         json!({"prd_id":slug,"task_id":"T002"})
     );
+}
+
+#[tokio::test]
+async fn retired_score_review_and_settings_writes_are_unregistered() {
+    let h = TestHarness::new();
+    let server = h.build_server(true);
+    let router = server.router();
+    let csrf = server.csrf_token().expect("csrf");
+    let before = std::fs::read(h.state_dir.join("events.jsonl")).unwrap();
+    for action in ["score", "review-tasks", "settings"] {
+        let base = if action == "settings" {
+            "/api/v2/settings".to_owned()
+        } else {
+            format!("/api/v2/repositories/{}/{action}", h.repo_id)
+        };
+        for step in ["preview", "confirm"] {
+            let path = format!("{base}/{step}");
+            let response = router
+                .clone()
+                .oneshot(post_json_req(&path, csrf, &serde_json::json!({})))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+    for suffix in ["jobs", "jobs/00000000000000000000000000000000"] {
+        let path = format!("/api/v2/repositories/{}/score/{suffix}", h.repo_id);
+        let response = router.clone().oneshot(get_req(&path)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(
+        std::fs::read(h.state_dir.join("events.jsonl")).unwrap(),
+        before
+    );
+    assert!(!h.settings_path.exists());
+    assert!(!h.state_dir.join("scores.json").exists());
 }

@@ -8,9 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, ClaimId, DelegatedApprovalPolicy, EvidenceGatePolicy, PrdStatus,
-    ProjectId, ProofId, ReviewerReceipt, ReviewerReceiptRef, SignerKey, StateLayout, TaskId,
-    TaskStatus, Timestamp, TrustList, VerificationOutcome, VerificationRequest, WorktreeKind,
+    ActorId, ApprovalAuthority, ClaimId, DelegatedApprovalPolicy, EvidenceGatePolicy, ProjectId,
+    ProofId, ReviewerReceipt, ReviewerReceiptRef, SignerKey, StateLayout, TaskId, TaskStatus,
+    Timestamp, TrustList, VerificationOutcome, VerificationRequest, WorktreeKind,
     load_or_create_signer, verify_task_commands_outcome,
 };
 use anvil_mcp::{AnvilMcpServer, McpServerConfig, tools::detect_worktree_kind};
@@ -62,18 +62,7 @@ fn prepare_tasks(state_dir: &Path, qualify_default: bool) {
     for prd in store.list_prds().unwrap() {
         let id = &prd.prd_id;
         let now = Timestamp::now();
-        store
-            .transition_prd(id, PrdStatus::Reviewed, None, None, fixture_actor(), now)
-            .unwrap();
-        approve(
-            &store,
-            &store.get_prd(id).unwrap(),
-            None,
-            Some(&authority),
-            fixture_actor(),
-            now,
-        )
-        .unwrap();
+        approve(&store, &prd, None, Some(&authority), fixture_actor(), now).unwrap();
         let approved = store.get_prd(id).unwrap();
         let source = fs::read_to_string(store.managed_prd_path(id)).unwrap();
         let qualifications: &[bool] = if qualify_default {
@@ -84,11 +73,7 @@ fn prepare_tasks(state_dir: &Path, qualify_default: bool) {
         for &qualify in qualifications {
             let planned = plan(&store, &approved, &source, qualify, fixture_actor(), now).unwrap();
             for task in planned.created_tasks {
-                for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
-                    store
-                        .transition_task(&task, status, None, fixture_actor(), now)
-                        .unwrap();
-                }
+                assert_eq!(store.get_task(&task).unwrap().status, TaskStatus::Ready);
             }
         }
     }
@@ -871,14 +856,14 @@ async fn shared_lifecycle_matches_cli_refusals_and_records_the_submitted_head() 
         }})
     };
 
-    for (situation, expected) in situations::lifecycle() {
+    for (situation, expected) in situations::for_client(situations::Client::Mcp) {
         let (name, args) = match situation {
             PlanDraft
             | ApproveWithoutConfirmation
             | Approve
             | PlanOtherRevision
             | Plan
-            | PlanAgain => continue,
+            | PlanAgain => unreachable!(),
             ClaimDirtyCheckout => {
                 fs::write(checkout.join("other.md"), "draft").unwrap();
                 ("claim", json!({"task_id":"T001","actor":"author"}))
@@ -3380,10 +3365,8 @@ async fn mcp_packet_context_is_complete_scoped_and_fails_closed_before_writing()
     );
     fs::write(&source, rich).unwrap();
     client.call_ok("parse_prd", parse_args.clone()).await;
-    for (task_id, variant, limit) in [
-        ("feature-x:T001", "full", 8192),
-        ("feature-x:T002", "lightweight", 2048),
-    ] {
+    let limit = 2048;
+    for task_id in ["feature-x:T001", "feature-x:T002"] {
         let response = client
             .call_raw(tool, json!({"task_id":task_id,"write_to_packets_dir":true}))
             .await;
@@ -3401,7 +3384,12 @@ async fn mcp_packet_context_is_complete_scoped_and_fails_closed_before_writing()
             markdown,
             fs::read_to_string(data["written_path"].as_str().unwrap()).unwrap()
         );
-        assert_eq!(packet["variant"], variant);
+        assert_eq!(packet["variant"], "lightweight");
+        for view in [data, packet] {
+            for key in ["scores", "review_tier", "risk_ceiling", "governor"] {
+                assert!(view.get(key).is_none(), "unexpected {key}: {view}");
+            }
+        }
         assert_eq!(packet["decisions"][0]["decision"], decision);
         assert!(markdown.contains(decision));
         for text in [non_goal, "Keep changes local.", &tree, "Keep backups."] {

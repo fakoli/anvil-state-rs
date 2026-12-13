@@ -90,16 +90,13 @@ pub enum CliError {
     Gate(#[from] anvil_core::GateError),
 
     #[error(transparent)]
-    Scoring(#[from] anvil_core::ScoringError),
-
-    #[error(transparent)]
     Dependency(#[from] anvil_core::DependencyError),
 
     #[error(transparent)]
     Packet(#[from] anvil_core::PacketError),
 
     #[error(transparent)]
-    Governor(#[from] anvil_core::GovernorError),
+    Rejection(#[from] anvil_core::RejectionError),
 
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -141,9 +138,6 @@ pub enum CliError {
     #[error("{0}")]
     InvalidInput(String),
 
-    #[error("{0}")]
-    SecretLiteralForbidden(String),
-
     #[error("{message}")]
     GateRejected { message: String, details: Value },
 
@@ -162,7 +156,6 @@ impl CliError {
             Self::AmbiguousPrd { .. } => "ambiguous_prd",
             Self::NotFound(_) => anvil_actions::RefusalKind::NotFound.code(),
             Self::InvalidInput(_) => anvil_actions::RefusalKind::InvalidInput.code(),
-            Self::SecretLiteralForbidden(_) => "secret_literal_forbidden",
             Self::PrdParseFailed { .. } => "prd_parse_failed",
             Self::GateRejected { .. } => anvil_actions::RefusalKind::GateRejected.code(),
             Self::BatchPartialFailure { .. } => "batch_partial_failure",
@@ -180,10 +173,9 @@ impl CliError {
             Self::Verify(_) => "verify_error",
             Self::Config(_) => anvil_actions::RefusalKind::ConfigError.code(),
             Self::Gate(_) => "gate_error",
-            Self::Scoring(_) => "scoring_error",
             Self::Dependency(_) => "dependency_error",
             Self::Packet(_) => "packet_error",
-            Self::Governor(_) => "governor_error",
+            Self::Rejection(_) => "rejection_error",
             Self::Json(_) => "json_error",
             Self::Io(_) => anvil_actions::RefusalKind::IoError.code(),
         }
@@ -616,7 +608,7 @@ pub fn read_bounded_json_file(path: &Path) -> Result<String, CliError> {
     read_bounded_utf8_with_limit(path, MAX_LOCAL_JSON_FILE_BYTES)
 }
 
-pub(crate) use anvil_actions::workspace::{is_default_prd, prd_slug, resolve_scoped_task};
+pub(crate) use anvil_actions::workspace::{is_default_prd, resolve_scoped_task};
 
 pub fn normalize_prd_input(raw: &str) -> Result<PrdId, CliError> {
     Ok(anvil_actions::workspace::normalize_prd_input(raw)?)
@@ -640,7 +632,7 @@ pub fn resolve_target_prd_from_views(prds: Vec<anvil_store::PrdView>) -> Result<
     }
     if prds.is_empty() {
         return Err(CliError::NotFound(
-            "no PRD exists yet; run `anvil-rs prd parse` or `anvil-rs prd create` first".to_owned(),
+            "no PRD exists yet; run `anvil-rs prd parse` first".to_owned(),
         ));
     }
     Err(CliError::AmbiguousPrd {

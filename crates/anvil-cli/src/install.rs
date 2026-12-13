@@ -1,5 +1,4 @@
-//! Crash-safe multi-harness installer (`anvil-rs install`) and paste-ready MCP config
-//! generator (`anvil-rs mcp-config`) for Pi, Claude Code, Codex, and Antigravity
+//! Crash-safe multi-harness installer for Pi, Claude Code, Codex, and Antigravity
 //! (`R021`, `F006`, `T015.3`).
 //!
 //! Safety & contract invariants:
@@ -77,18 +76,7 @@ Use `anvil-rs` or the `anvil` MCP server to track PRDs, task leases, evidence, a
 - Check `anvil-rs status --json` and respect exclusive file and conflict locks.
 - Use `anvil-rs claim <TASK>`, then `anvil-rs packet <TASK>`. Use `--worktree` for concurrent tasks.
 - Submit evidence with `anvil-rs submit <TASK> --cmd ... --diff-file ...`. Follow the required verification and review gates before applying a decision.
-- Every MCP client can use `status`, `list_tasks`, `get_task`, `claim`, `get_packet`, `submit`, `apply`, `release`, `parse_prd` and `show_prd`.";
-
-/// CLI arguments for `anvil-rs mcp-config <target>`.
-#[derive(Debug, Clone, Args)]
-pub struct McpConfigArgs {
-    /// First-class target harness (`pi`, `claude-code`, `codex`, `antigravity`; aliases: `claude`, `agy`, `pi-coding-agent`).
-    pub target: String,
-
-    /// Explicit absolute path to the `anvil-rs` executable (defaults to canonicalized current binary).
-    #[arg(long)]
-    pub binary: Option<PathBuf>,
-}
+- Every MCP client can use `add_task`, `status`, `list_tasks`, `get_task`, `claim`, `get_packet`, `submit`, `apply`, `release`, `parse_prd` and `show_prd`.";
 
 /// CLI arguments for `anvil-rs install <target>`.
 #[derive(Debug, Clone, Args)]
@@ -186,14 +174,6 @@ impl InstallTarget {
     }
 
     #[must_use]
-    pub const fn mcp_format(self) -> &'static str {
-        match self {
-            Self::Codex => "toml",
-            Self::Pi | Self::ClaudeCode | Self::Antigravity => "json",
-        }
-    }
-
-    #[must_use]
     pub const fn mcp_top_key(self) -> &'static str {
         match self {
             Self::Codex => "mcp_servers",
@@ -257,24 +237,6 @@ impl McpServerSpec {
             Value::Array(self.args.iter().cloned().map(Value::String).collect()),
         );
         Value::Object(obj)
-    }
-
-    fn render_config_text(&self) -> Result<String, CliError> {
-        match self.target.mcp_format() {
-            "toml" => render_toml_config(self.target.mcp_top_key(), self),
-            "json" => {
-                let mut servers = Map::new();
-                servers.insert(ANVIL_MCP_SERVER_ID.to_owned(), self.to_json_entry());
-                let mut doc = Map::new();
-                doc.insert(self.target.mcp_top_key().to_owned(), Value::Object(servers));
-                let mut rendered = serde_json::to_string_pretty(&Value::Object(doc))?;
-                rendered.push('\n');
-                Ok(rendered)
-            }
-            other => Err(CliError::InvalidInput(format!(
-                "unsupported config format {other:?}"
-            ))),
-        }
     }
 }
 
@@ -405,55 +367,6 @@ impl NativePlan {
             _ => None,
         }
     }
-}
-
-/// Read-only, project-free `anvil-rs mcp-config <target>` handler (`R021`).
-pub fn handle_mcp_config(
-    args: McpConfigArgs,
-    global: &GlobalOpts,
-) -> Result<CommandOutput, CliError> {
-    let target = InstallTarget::parse(&args.target)?;
-    let binary_path = resolve_anvil_binary_path(args.binary.as_deref())?;
-    let pinned_root = match global.cwd.as_deref() {
-        Some(dir) => Some(resolve_pinned_root(dir)?),
-        None => None,
-    };
-    let spec = build_mcp_server_spec(target, binary_path, pinned_root.as_deref())?;
-    let config_text = spec.render_config_text()?;
-
-    let data = redact_json_value(&json!({
-        "target": target.as_str(),
-        "display_name": target.display_name(),
-        "format": target.mcp_format(),
-        "target_file": target.mcp_target_hint(),
-        "binary_path": spec.binary_path.display().to_string(),
-        "tool_count": TOTAL_TOOL_COUNT,
-        "server_id": ANVIL_MCP_SERVER_ID,
-        "server_spec": spec.to_json_entry(),
-        "config_text": config_text,
-    }));
-
-    let paste_text = config_text
-        .strip_suffix('\n')
-        .unwrap_or(&config_text)
-        .to_owned();
-    let stderr_hint = if global.json {
-        None
-    } else {
-        Some(format!(
-            "# paste into {} ({TOTAL_TOOL_COUNT} tools)",
-            target.mcp_target_hint(),
-        ))
-    };
-
-    Ok(CommandOutput {
-        text: paste_text,
-        data,
-        exit_code: 0,
-        silent: false,
-        raw_stdout: false,
-        raw_stderr: stderr_hint,
-    })
 }
 
 /// Crash-safe multi-harness `anvil-rs install <target> [--write|--rollback]` handler (`R021`).
@@ -1805,7 +1718,7 @@ fn parse_strict_json_object(
     }
     let parsed: StrictUniqueJson = serde_json::from_str(text).map_err(|err| {
         CliError::InvalidInput(format!(
-            "{} is not mergeable plain JSON ({err}); run `anvil-rs mcp-config {}` and merge manually",
+            "{} is not mergeable plain JSON ({err}); fix the {} configuration before retrying",
             path.display(),
             target.as_str()
         ))
@@ -1813,7 +1726,7 @@ fn parse_strict_json_object(
     match parsed.0 {
         Value::Object(map) => Ok(map),
         _ => Err(CliError::InvalidInput(format!(
-            "{} does not hold a top-level JSON object; run `anvil-rs mcp-config {}` and merge manually",
+            "{} does not hold a top-level JSON object; fix the {} configuration before retrying",
             path.display(),
             target.as_str()
         ))),
@@ -1837,7 +1750,7 @@ fn merge_json_mcp_config(
         Some(Value::Object(map)) => map,
         Some(_) => {
             return Err(CliError::InvalidInput(format!(
-                "key {top_key:?} in {} is not a JSON object; refusing to overwrite — run `anvil-rs mcp-config {}` to merge manually",
+                "key {top_key:?} in {} is not a JSON object; refusing to overwrite — fix the {} configuration before retrying",
                 path.display(),
                 target.as_str()
             )));
@@ -2030,14 +1943,6 @@ fn rollback_json_config_file(
     Ok(Value::Object(out))
 }
 
-fn render_toml_config(top_key: &str, spec: &McpServerSpec) -> Result<String, CliError> {
-    let cmd_escaped = serde_json::to_string(&spec.binary_path.display().to_string())?;
-    let args_escaped = serde_json::to_string(&spec.args)?;
-    Ok(format!(
-        "[{top_key}.{ANVIL_MCP_SERVER_ID}]\ncommand = {cmd_escaped}\nargs = {args_escaped}\n"
-    ))
-}
-
 // ---------------------------------------------------------------------------
 // Path, binary, package, and symlink-safe atomic filesystem helpers
 // ---------------------------------------------------------------------------
@@ -2099,15 +2004,6 @@ fn resolve_anvil_binary_path(override_bin: Option<&Path>) -> Result<PathBuf, Cli
         )));
     }
     Ok(resolved)
-}
-
-fn resolve_pinned_root(raw: &Path) -> Result<PathBuf, CliError> {
-    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(CliError::InvalidInput(
-            "invalid project root path (cannot contain '..')".to_owned(),
-        ));
-    }
-    resolve_project_root(raw)
 }
 
 fn resolve_project_root(raw: &Path) -> Result<PathBuf, CliError> {

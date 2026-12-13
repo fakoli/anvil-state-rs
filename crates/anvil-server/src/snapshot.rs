@@ -35,8 +35,7 @@ use anvil_protocol::v2::{
     MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2, MergeCheckSiblingSkippedV2,
     MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2,
     PrdDecisionItemV2, PrdDocumentResponseV2, PrdReadinessV2, RepositorySnapshotResponseV2,
-    RepositorySourceV2, RepositorySummaryV2, ScoreJobStateV2, ScoreJobStatusV2, TaskEditabilityV2,
-    TaskInspectionResponseV2,
+    RepositorySourceV2, RepositorySummaryV2, TaskEditabilityV2, TaskInspectionResponseV2,
 };
 use anvil_store::{
     EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME, STATE_LOCK_FILENAME,
@@ -74,18 +73,6 @@ pub fn validate_repo_id(raw: &str) -> Result<&str, ApiError> {
         Err(ApiError::bad_request(
             "invalid_identifier",
             "Invalid repository_id parameter.",
-        ))
-    }
-}
-
-/// Validate a 32-character lowercase hex `job_id` (`^[0-9a-f]{32}$`).
-pub fn validate_job_id(raw: &str) -> Result<&str, ApiError> {
-    if raw.len() == 32 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        Ok(raw)
-    } else {
-        Err(ApiError::bad_request(
-            "invalid_identifier",
-            "Invalid job_id identifier.",
         ))
     }
 }
@@ -143,27 +130,6 @@ pub fn validate_task_id_param<'a>(raw: &'a str, field: &str) -> Result<&'a str, 
             format!("Invalid {field} identifier."),
         ))
     }
-}
-
-/// Return `true` when `stored_task_id` (belonging to `stored_prd_id`) matches a caller-supplied
-/// bare or qualified `requested_task_id`.
-#[must_use]
-pub fn task_id_matches(stored_task_id: &str, stored_prd_id: &str, requested_task_id: &str) -> bool {
-    if stored_task_id == requested_task_id {
-        return true;
-    }
-    if let Some((prefix, _)) = requested_task_id.split_once(':') {
-        // A small:Tnnn reference identifies an exact stored ID. An ordinary
-        // PRD-small:Tnnn must never match it via a shortened alias.
-        if prefix == TaskId::SMALL_LIST {
-            return false;
-        }
-        let slug = stored_prd_id.strip_prefix("PRD-").unwrap_or(stored_prd_id);
-        let bare = local_task_id(stored_task_id, stored_prd_id);
-        return requested_task_id == format!("{slug}:{bare}")
-            || requested_task_id == format!("{stored_prd_id}:{bare}");
-    }
-    local_task_id(stored_task_id, stored_prd_id) == requested_task_id
 }
 
 /// Compute the live 64-hex board `snapshot.digest` inside a read-only SQLite connection,
@@ -1344,21 +1310,6 @@ pub fn compute_task_version(
     // File and contract edits can share the preceding timestamp.
     hasher.update(revision.to_be_bytes());
     hasher.update(latest_evidence_seq.unwrap_or(0).to_be_bytes());
-    hex::encode(hasher.finalize())
-}
-
-/// Compute a deterministic 64-hex CAS digest over a sorted slice of `(task_id, status, updated_at)`.
-#[must_use]
-pub fn compute_selection_digest(domain: &[u8], items: &[(String, String, String)]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(domain);
-    hasher.update((items.len() as u64).to_be_bytes());
-    for (id, status, updated) in items {
-        for field in [id.as_str(), status.as_str(), updated.as_str()] {
-            hasher.update((field.len() as u64).to_be_bytes());
-            hasher.update(field.as_bytes());
-        }
-    }
     hex::encode(hasher.finalize())
 }
 
@@ -6177,70 +6128,6 @@ fn read_repo_frontier_log_tail(
     (entries, truncated)
 }
 
-fn score_job_to_host_log(
-    job: ScoreJobStatusV2,
-    repo_labels: &HashMap<String, String>,
-    observed_at: &str,
-    forbidden: &[&Path],
-) -> HostLogEntryV2 {
-    let (state_str, level) = match job.state {
-        ScoreJobStateV2::Queued => ("queued", HostLogLevelV2::Info),
-        ScoreJobStateV2::Running => ("running", HostLogLevelV2::Info),
-        ScoreJobStateV2::Succeeded => ("succeeded", HostLogLevelV2::Info),
-        ScoreJobStateV2::Failed => ("failed", HostLogLevelV2::Error),
-    };
-    let action = format!("score.{state_str}");
-    let raw_ts = job
-        .finished_at
-        .as_deref()
-        .or(job.started_at.as_deref())
-        .unwrap_or(&job.queued_at);
-    let timestamp = normalize_host_timestamp(Some(raw_ts), observed_at);
-    let repository_label = repo_labels
-        .get(&job.repository_id)
-        .map(|l| sanitize_host_log_text(l, forbidden, 256, &job.repository_id));
-    let target = job
-        .task_id
-        .as_deref()
-        .or(job.prd_id.as_deref())
-        .or(Some(job.job_id.as_str()))
-        .map(|t| sanitize_host_log_text(t, forbidden, 256, ""))
-        .filter(|t| !t.is_empty());
-
-    let mut msg_parts = vec![format!(
-        "Score job {} {state_str} (scored={})",
-        job.job_id, job.scored_count
-    )];
-    if let Some(ref prov) = job.provider_used
-        && !prov.trim().is_empty()
-    {
-        msg_parts.push(format!("provider={}", prov.trim()));
-    }
-    if let Some(ref code) = job.error_code
-        && !code.trim().is_empty()
-    {
-        msg_parts.push(format!("error={}", code.trim()));
-    }
-    if let Some(ref err_msg) = job.error_message
-        && !err_msg.trim().is_empty()
-    {
-        msg_parts.push(err_msg.trim().to_owned());
-    }
-    let message = sanitize_host_log_text(&msg_parts.join("; "), forbidden, 1_024, &action);
-
-    HostLogEntryV2 {
-        timestamp,
-        source: HostLogSourceV2::ScoreJob,
-        level,
-        action,
-        repository_id: Some(job.repository_id),
-        repository_label,
-        actor: None,
-        target,
-        message,
-    }
-}
-
 fn sanitize_controller_log_entry(
     entry: HostLogEntryV2,
     observed_at: &str,
@@ -6274,8 +6161,7 @@ fn sanitize_controller_log_entry(
 }
 
 /// Build bounded, path-redacted [`HostDiagnosticsResponseV2`] merging enrolled repositories'
-/// `events.jsonl` tails, tracked score jobs, and controller diagnostic logs (`R005`, `F003`).
-#[allow(clippy::too_many_arguments)]
+/// `events.jsonl` tails and controller diagnostic logs (`R005`, `F003`).
 pub async fn build_host_diagnostics(
     machine: MachineIdentityV2,
     allow_writes: bool,
@@ -6283,7 +6169,6 @@ pub async fn build_host_diagnostics(
     allowed_origins_count: u64,
     repositories: Vec<EnrolledRepository>,
     controller_logs: (Vec<HostLogEntryV2>, bool),
-    score_jobs: (Vec<ScoreJobStatusV2>, bool),
 ) -> HostDiagnosticsResponseV2 {
     let observed_at = Timestamp::now().to_rfc3339_z();
     let writable_count = repositories
@@ -6299,17 +6184,14 @@ pub async fn build_host_diagnostics(
 
     tokio::task::spawn_blocking(move || {
         let mut forbidden_owned: Vec<PathBuf> = Vec::with_capacity(repositories.len() * 2);
-        let mut repo_labels: HashMap<String, String> = HashMap::with_capacity(repositories.len());
         for repo in &repositories {
             forbidden_owned.push(repo.repo_root.clone());
             forbidden_owned.push(repo.state_dir.clone());
-            repo_labels.insert(repo.id.clone(), repo.label.clone());
         }
         let forbidden_refs: Vec<&Path> = forbidden_owned.iter().map(PathBuf::as_path).collect();
 
         let (raw_controller_logs, controller_truncated) = controller_logs;
-        let (raw_score_jobs, score_jobs_truncated) = score_jobs;
-        let mut logs_truncated = controller_truncated || score_jobs_truncated;
+        let mut logs_truncated = controller_truncated;
         let mut entries: Vec<HostLogEntryV2> = Vec::new();
 
         // 1. Enrolled repository `events.jsonl` bounded tails (O_NOFOLLOW + fstat)
@@ -6340,17 +6222,7 @@ pub async fn build_host_diagnostics(
             }
         }
 
-        // 2. Score job records.
-        for job in raw_score_jobs {
-            entries.push(score_job_to_host_log(
-                job,
-                &repo_labels,
-                &observed_at,
-                &forbidden_refs,
-            ));
-        }
-
-        // 3. Controller logs (re-scrubbed against all enrolled repo/state paths).
+        // 2. Controller logs (re-scrubbed against all enrolled repo/state paths).
         let has_controller_entry = raw_controller_logs
             .iter()
             .any(|e| e.source == HostLogSourceV2::Controller);

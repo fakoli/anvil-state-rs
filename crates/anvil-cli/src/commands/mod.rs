@@ -1,7 +1,6 @@
 //! Command dispatcher and root-level commands (`init`, `status`, `replay`, `snapshot`,
-//! `drift`, `keygen`, `proof`, `hook`).
+//! `keygen`, `proof`, `hook`).
 
-pub mod git;
 pub mod prd;
 pub mod tasks;
 
@@ -10,39 +9,32 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
-    AcceptanceProof, DelegatedApprovalPolicy, DriftClaimRef, DriftInputs, DriftTaskRef,
-    EventPayload, EvidenceGatePolicy, MIN_DELEGATED_REVIEW_RECEIPTS, ProjectId, StateLayout,
-    TaskId, Timestamp, TrustList, VerifiedProof, diagnose_local_drift, load_or_create_signer,
-    verify_acceptance, verify_verified_proof,
+    AcceptanceProof, DelegatedApprovalPolicy, EventPayload, EvidenceGatePolicy,
+    MIN_DELEGATED_REVIEW_RECEIPTS, ProjectId, StateLayout, TaskId, Timestamp, TrustList,
+    VerifiedProof, load_or_create_signer, verify_acceptance, verify_verified_proof,
 };
-use anvil_store::{ReadOnlyStore, Store, restore_from_snapshot_backup, verify_snapshot_backup};
-use clap::{Args, Command as ClapCommand, Subcommand, ValueEnum};
+use anvil_store::{ReadOnlyStore, Store, restore_from_snapshot_backup};
+use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
-use crate::commands::git::{MergeCheckArgs, handle_merge_check};
-use crate::commands::prd::{
-    NextArgs, PlanArgs, PrdAction, PrdArgs, ReviewArgs, ScoreArgs, handle_next, handle_plan,
-    handle_prd, handle_review, handle_score,
+use self::prd::{PlanArgs, PrdAction, PrdArgs, handle_plan, handle_prd};
+use self::tasks::{
+    AddArgs, ApplyArgs, ClaimArgs, ListArgs, PacketArgs, PreflightArgs, ReleaseArgs, ShowArgs,
+    SubmitArgs, VerifyArgs, handle_add, handle_apply, handle_claim, handle_evidence_preflight,
+    handle_list, handle_next, handle_packet, handle_release, handle_show, handle_submit,
+    handle_verify,
 };
-use crate::commands::tasks::{
-    AddArgs, ApplyArgs, ClaimArgs, ConflictsArgs, GraphArgs, ListArgs, PacketArgs, PreflightArgs,
-    ProgressArgs, ReapArgs, ReleaseArgs, RenewArgs, ShowArgs, SubmitArgs, TaskArgs, VerifyArgs,
-    handle_add, handle_apply, handle_claim, handle_conflicts, handle_evidence_preflight,
-    handle_graph, handle_list, handle_packet, handle_progress, handle_reap, handle_release,
-    handle_renew, handle_show, handle_submit, handle_task, handle_verify,
-};
-use crate::describe::{DescribeArgs, handle_describe};
 use crate::doctor::{DoctorArgs, handle_doctor};
-use crate::hooks::{GateCheckArgs, HookArgs, handle_gate_check, handle_hook};
-use crate::install::{InstallArgs, McpConfigArgs, handle_install, handle_mcp_config};
+use crate::hooks::{HookArgs, handle_hook};
+use crate::install::{InstallArgs, handle_install};
 use crate::mcp::{McpArgs, handle_mcp};
 use crate::serve::{ServeArgs, handle_serve};
 use crate::workspace::{
     CliError, GlobalOpts, PROOFS_DIRNAME, ResolvedWorkspace, count_tasks_by_status,
     encode_canonical_proof_json, normalize_prd_input, proof_export_filename,
     read_bounded_json_file, resolve_actor, resolve_task_id, resolve_task_id_from_views,
-    resolve_workspace, safe_task_filename, validate_proofs_dir_under,
-    validate_symlink_safe_out_dir, write_symlink_safe_file_under,
+    resolve_workspace, validate_proofs_dir_under, validate_symlink_safe_out_dir,
+    write_symlink_safe_file_under,
 };
 
 /// Uniform rendered output & exit code produced by every CLI command handler.
@@ -51,9 +43,9 @@ pub struct CommandOutput {
     pub text: String,
     pub data: Value,
     pub exit_code: u8,
-    /// Emit zero bytes to stdout (used by silent hooks and `gate-check --quiet`).
+    /// Emit zero bytes to stdout (used by silent hooks).
     pub silent: bool,
-    /// Emit raw `text` directly to stdout even when `--json` is false (hook envelopes / `describe`).
+    /// Emit raw `text` directly to stdout even when `--json` is false (hook envelopes).
     pub raw_stdout: bool,
     /// Optional raw stderr line (used by opt-in `hook stop-gate` exit-2 continuation prompt).
     pub raw_stderr: Option<String>,
@@ -114,81 +106,55 @@ impl From<LayoutArg> for StateLayout {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Initialize a new v2 Anvil State-RS workspace (`~/.anvil-rs/workspaces/<slug>-<hash8>/.anvil-rs/` by default).
+    /// Initialize a workspace.
     Init(InitArgs),
-    /// Show project status summary and canonical managed PRD paths.
+    /// Show the project, state location and task counts.
     Status,
-    /// Manage PRDs (`template`, `create`, `parse`, `assess`, `find-decisions`, `resolve-decision`, `show`, `list`, `review`, `approve-bulk`, `supersede`).
+    /// Parse, inspect and approve requirements.
     Prd(PrdArgs),
-    /// Draft tasks from a managed PRD Markdown document with cycle-free dependency validation.
+    /// Plan ready tasks from an approved PRD.
     Plan(PlanArgs),
-    /// Compute deterministic six-dimension task scores, review tiers, and risk-ceiling eligibility.
-    Score(ScoreArgs),
-    /// Review and promote tasks (`review tasks`, `review task`).
-    Review(ReviewArgs),
-    /// Select the next claimable task through the shared pull-boundary governor & risk ceiling.
-    Next(NextArgs),
-    /// Show detailed view for a single task (with `--prd` qualification and bare-ID disambiguation).
-    Show(ShowArgs),
-    /// List tasks with optional `--prd`, `--status`, `--open`, and compact `--limit` bounds.
-    List(ListArgs),
-    /// Strictly read-only task dependency graph (`text`, `mermaid`, or `json`) with cross-PRD `Done` resolution.
-    Graph(GraphArgs),
-    /// Strictly read-only cross-PRD conflict lock and planned file/group overlap inspection.
-    Conflicts(ConflictsArgs),
-    /// Task namespace (`anvil-rs task <verb>` aliases for all task lifecycle commands).
-    Task(TaskArgs),
-    /// Add an unplanned small task with a required check, optionally claiming it now.
+    /// Add a small task with a required check.
     Add(AddArgs),
-    /// Atomically claim a ready task lease with cross-PRD locks and harness/session identity capture.
+    /// Show the highest-priority available task, oldest first.
+    Next,
+    /// List tasks and their holders.
+    List(ListArgs),
+    /// Show a task, its dependencies and overlaps.
+    Show(ShowArgs),
+    /// Claim a task by ID or take the next available task.
     Claim(ClaimArgs),
-    /// Record progress or generation-bound attestation on an active claim (`claimed -> in_progress`).
-    Progress(ProgressArgs),
-    /// Renew an active claim lease (progress-gated with hard `4x` max-age cutoff).
-    Renew(RenewArgs),
-    /// Reap all expired or over-age active claims.
-    Reap(ReapArgs),
-    /// Release a claim as its holder, or use --force with a reason.
-    Release(ReleaseArgs),
-    /// Render compact/full work packet or canonically hashed `--attempt` view.
+    /// Read the task instructions and verification requirements.
     Packet(PacketArgs),
-    /// Read-only advisory preflight combining proof coverage and the shared evidence gate preview.
-    EvidencePreflight(PreflightArgs),
-    /// Execute verification commands, record lossless attempts, and submit completion evidence.
+    /// Run checks and submit evidence.
     Submit(SubmitArgs),
-    /// Independently re-execute verification commands and countersign a `VerifiedProof`.
-    Verify(VerifyArgs),
-    /// Apply a signed `AcceptanceProof` (human confirmation, delegated `N >= 3` receipts, or batch/supersede).
+    /// Apply a signed review decision.
     Apply(Box<ApplyArgs>),
-    /// Rebuild `state.db` cleanly from `events.jsonl` while verifying event hash-chain integrity.
-    Replay,
-    /// Warm SQLite online backup, read-only verification, replay restore, and canonical state snapshots.
-    Snapshot(SnapshotArgs),
-    /// Read-only three-source local drift detection (`orphan_branch`, `orphan_packet`, `orphan_worktree`, `stale_claim`, `missing_expected_file`).
-    Drift,
-    /// Non-mutating Git base-freshness and merge-tree conflict diagnostics for a task branch (`R006`).
-    MergeCheck(MergeCheckArgs),
-    /// Generate or load a `0600` Ed25519 PKCS#8 PEM keypair and print its public key/fingerprint.
-    Keygen(KeygenArgs),
-    /// Export, inspect, list, or offline-verify portable Ed25519 `AcceptanceProof` and `VerifiedProof` files.
-    Proof(ProofArgs),
-    /// Coalesced silent `<10 ms` native hooks (`session-start`, `pre-edit`, `post-edit`, `post-bash`, `stop-gate`, `heartbeat`, `smoke`, `dispatch`).
-    Hook(HookArgs),
-    /// Strictly read-only opt-in finish gate (`0` continue / `2` block / `1` invalid root).
-    GateCheck(GateCheckArgs),
-    /// Self-describing live `clap::CommandFactory` CLI surface manifest (offline, no project required).
-    Describe(DescribeArgs),
-    /// Strictly read-only one-shot health diagnosis (`state_db`, `config`, `claims`, `head_parity`, `replay`, `reconciliation`, `--preflight`).
+    /// Release a claim or force a handoff with a reason.
+    Release(ReleaseArgs),
+    /// Diagnose workspace health without writing.
     Doctor(DoctorArgs),
-    /// Serve the built-in MCP JSON-RPC 2.0 server over stdio with one tool set for every harness.
-    Mcp(McpArgs),
-    /// Print paste-ready MCP config with the absolute binary path (`pi`, `claude-code`, `codex`, `antigravity`).
-    McpConfig(McpConfigArgs),
-    /// Crash-safe multi-harness installer & rollback (`pi`, `claude-code`, `codex`, `antigravity`; dry-run unless `--write`).
+    /// Create or restore a verified backup.
+    Snapshot(SnapshotArgs),
+    /// Preview or apply harness installation.
     Install(InstallArgs),
-    /// Serve the loopback Axum API v2 HTTP/SSE server and embedded Web UI (`127.0.0.1` only), or manage catalog enrollment (`enroll`, `list`, `unenroll`).
-    #[command(visible_alias = "web")]
+    /// Serve MCP over standard input and output.
+    Mcp(McpArgs),
+    /// Run a harness hook event.
+    Hook(HookArgs),
+    /// Serve the Workbench or manage its catalog.
+    #[command(name = "web", visible_alias = "serve")]
     Serve(ServeArgs),
+    /// Verify evidence independently.
+    Verify(VerifyArgs),
+    /// Preview the evidence checks for a task.
+    EvidencePreflight(PreflightArgs),
+    /// Generate or load a signing key.
+    Keygen(KeygenArgs),
+    /// Inspect, export and verify signed proofs.
+    Proof(ProofArgs),
+    /// Rebuild state from verified events.
+    Replay,
 }
 
 #[derive(Debug, Args)]
@@ -228,11 +194,6 @@ pub enum SnapshotCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Verify a backup directory read-only (manifest, digests, hash chain, SQLite integrity, `state_sha256`).
-    Verify {
-        /// Path to backup directory.
-        backup_dir: PathBuf,
-    },
     /// Restore a verified backup directory via `replay_from_empty` into a fresh target state directory.
     Restore {
         /// Path to backup directory.
@@ -241,8 +202,6 @@ pub enum SnapshotCommand {
         #[arg(long)]
         target_state_dir: PathBuf,
     },
-    /// Emit canonical zero-skip-list state snapshot summary (`--full` includes every projected table).
-    State,
 }
 
 #[derive(Debug, Args)]
@@ -299,19 +258,14 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
         Commands::Status => "status",
         Commands::Prd(_) => "prd",
         Commands::Plan(_) => "plan",
-        Commands::Score(_) => "score",
-        Commands::Review(_) => "review",
-        Commands::Next(_) => "next",
+
+        Commands::Next => "next",
         Commands::Show(_) => "show",
         Commands::List(_) => "list",
-        Commands::Graph(_) => "graph",
-        Commands::Conflicts(_) => "conflicts",
-        Commands::Task(_) => "task",
+
         Commands::Add(_) => "add",
         Commands::Claim(_) => "claim",
-        Commands::Progress(_) => "progress",
-        Commands::Renew(_) => "renew",
-        Commands::Reap(_) => "reap",
+
         Commands::Release(_) => "release",
         Commands::Packet(_) => "packet",
         Commands::EvidencePreflight(_) => "evidence-preflight",
@@ -320,16 +274,14 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
         Commands::Apply(_) => "apply",
         Commands::Replay => "replay",
         Commands::Snapshot(_) => "snapshot",
-        Commands::Drift => "drift",
-        Commands::MergeCheck(_) => "merge-check",
+
         Commands::Keygen(_) => "keygen",
         Commands::Proof(_) => "proof",
         Commands::Hook(_) => "hook",
-        Commands::GateCheck(_) => "gate-check",
-        Commands::Describe(_) => "describe",
+
         Commands::Doctor(_) => "doctor",
         Commands::Mcp(_) => "mcp",
-        Commands::McpConfig(_) => "mcp-config",
+
         Commands::Install(_) => "install",
         Commands::Serve(_) => "serve",
     }
@@ -379,21 +331,14 @@ fn list_output(text: String, data: Value, global: &GlobalOpts) -> CommandOutput 
     }
 }
 
-pub fn dispatch(
-    command: Commands,
-    global: &GlobalOpts,
-    root_cmd: &ClapCommand,
-) -> Result<CommandOutput, CliError> {
+pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput, CliError> {
     let now = Timestamp::now();
 
     // Offline, target-path hook, and read-only diagnostic commands dispatch before `resolve_workspace`.
     match command {
-        Commands::Describe(args) => handle_describe(args, root_cmd),
         Commands::Hook(args) => Ok(handle_hook(args, global, now)),
-        Commands::GateCheck(args) => handle_gate_check(args, global),
         Commands::Doctor(args) => handle_doctor(args, global, now),
         Commands::Mcp(args) => Ok(handle_mcp(args, global)),
-        Commands::McpConfig(args) => handle_mcp_config(args, global),
         Commands::Install(args) => handle_install(args, global, now),
         Commands::Serve(args) => handle_serve(args, global),
         Commands::Prd(args) => {
@@ -408,11 +353,6 @@ pub fn dispatch(
                     let output = output.map(|path| resolve_offline_path(global, &path));
                     prd::handle_template(profile, &title, output.as_deref(), force)?
                 }
-                PrdAction::Assess { id, file, profile } => {
-                    let profile = profile.map_err(|err| CliError::InvalidInput(err.to_string()))?;
-                    let ws = resolve_workspace(global, None)?;
-                    prd::handle_assess(id, file, profile, global, &ws)?
-                }
                 PrdAction::Managed(action) => {
                     let ws = resolve_workspace(global, None)?;
                     let list = matches!(action, prd::PrdCommand::List);
@@ -424,14 +364,6 @@ pub fn dispatch(
                 }
             };
             Ok(CommandOutput::ok(text, data))
-        }
-        Commands::Graph(args) => {
-            let ws = resolve_workspace(global, None)?;
-            handle_graph(args, global, &ws)
-        }
-        Commands::Conflicts(args) => {
-            let ws = resolve_workspace(global, None)?;
-            handle_conflicts(args, global, &ws, now)
         }
         Commands::Init(args) => {
             let layout_override = args.layout.map(StateLayout::from);
@@ -468,12 +400,6 @@ pub fn dispatch(
             Ok(CommandOutput::ok(text, data))
         }
         Commands::Snapshot(SnapshotArgs {
-            action: SnapshotCommand::Verify { backup_dir },
-        }) => {
-            let (text, data) = handle_snapshot_verify(&resolve_offline_path(global, &backup_dir))?;
-            Ok(CommandOutput::ok(text, data))
-        }
-        Commands::Snapshot(SnapshotArgs {
             action:
                 SnapshotCommand::Restore {
                     backup_dir,
@@ -488,27 +414,15 @@ pub fn dispatch(
         }
         other => {
             let ws = resolve_workspace(global, None)?;
-            let list = matches!(
-                &other,
-                Commands::List(_)
-                    | Commands::Task(TaskArgs {
-                        action: tasks::TaskCommand::List(_)
-                    })
-            );
+            let list = matches!(&other, Commands::List(_));
             let (text, data) = match other {
                 Commands::Status => handle_status(global, &ws)?,
                 Commands::Plan(args) => handle_plan(args, global, &ws, now)?,
-                Commands::Score(args) => handle_score(args, global, &ws)?,
-                Commands::Review(args) => handle_review(args, global, &ws, now)?,
-                Commands::Next(args) => handle_next(args, global, &ws, now)?,
+                Commands::Next => handle_next(global, &ws, now)?,
                 Commands::Show(args) => handle_show(args, global, &ws)?,
                 Commands::List(args) => handle_list(args, global, &ws)?,
-                Commands::Task(args) => handle_task(args, global, &ws, now)?,
                 Commands::Add(args) => handle_add(args, global, &ws, now)?,
                 Commands::Claim(args) => handle_claim(args, global, &ws, now)?,
-                Commands::Progress(args) => handle_progress(args, global, &ws, now)?,
-                Commands::Renew(args) => handle_renew(args, global, &ws, now)?,
-                Commands::Reap(args) => handle_reap(args, global, &ws, now)?,
                 Commands::Release(args) => handle_release(args, global, &ws, now)?,
                 Commands::Packet(args) => handle_packet(args, global, &ws, now)?,
                 Commands::EvidencePreflight(args) => {
@@ -518,23 +432,16 @@ pub fn dispatch(
                 Commands::Verify(args) => handle_verify(args, global, &ws, now)?,
                 Commands::Apply(args) => handle_apply(*args, global, &ws, now)?,
                 Commands::Replay => handle_replay(&ws)?,
-                Commands::Snapshot(args) => handle_snapshot(args, global, &ws, now)?,
-                Commands::Drift => handle_drift(&ws, now)?,
-                Commands::MergeCheck(args) => handle_merge_check(args, global, &ws)?,
+                Commands::Snapshot(args) => handle_snapshot(args, &ws, now)?,
                 Commands::Proof(args) => handle_proof(args, global, &ws)?,
                 Commands::Init(_)
                 | Commands::Prd(_)
                 | Commands::Keygen(_)
                 | Commands::Hook(_)
-                | Commands::GateCheck(_)
-                | Commands::Describe(_)
                 | Commands::Doctor(_)
                 | Commands::Mcp(_)
-                | Commands::McpConfig(_)
                 | Commands::Install(_)
-                | Commands::Serve(_)
-                | Commands::Graph(_)
-                | Commands::Conflicts(_) => {
+                | Commands::Serve(_) => {
                     return Err(CliError::InvalidInput(
                         "unexpected command dispatch".to_owned(),
                     ));
@@ -691,7 +598,6 @@ fn handle_replay(ws: &ResolvedWorkspace) -> Result<(String, Value), CliError> {
 
 fn handle_snapshot(
     args: SnapshotArgs,
-    global: &GlobalOpts,
     ws: &ResolvedWorkspace,
     now: Timestamp,
 ) -> Result<(String, Value), CliError> {
@@ -722,54 +628,11 @@ fn handle_snapshot(
                 }),
             ))
         }
-        SnapshotCommand::Verify { backup_dir } => handle_snapshot_verify(&backup_dir),
         SnapshotCommand::Restore {
             backup_dir,
             target_state_dir,
         } => handle_snapshot_restore(&backup_dir, &target_state_dir),
-        SnapshotCommand::State => {
-            let store = Store::open(&ws.state_dir)?;
-            let snap = store.canonical_snapshot()?;
-            let text = format!(
-                "Canonical state snapshot: seq={} state_sha256={}",
-                snap.document.status.last_event_seq, snap.state_sha256
-            );
-            if global.full {
-                Ok((text, serde_json::to_value(snap)?))
-            } else {
-                Ok((
-                    text,
-                    json!({
-                        "compact": true,
-                        "state_sha256": snap.state_sha256,
-                        "last_event_seq": snap.document.status.last_event_seq,
-                        "prd_count": snap.document.prds.len(),
-                        "task_count": snap.document.tasks.len(),
-                        "claim_count": snap.document.claims.len(),
-                        "evidence_attempt_count": snap.document.evidence_attempts.len(),
-                    }),
-                ))
-            }
-        }
     }
-}
-
-fn handle_snapshot_verify(backup_dir: &Path) -> Result<(String, Value), CliError> {
-    let manifest = verify_snapshot_backup(backup_dir)?;
-    let text = format!(
-        "Verified snapshot {} (seq={}, state_sha256={})",
-        backup_dir.display(),
-        manifest.last_event_seq,
-        manifest.state_sha256
-    );
-    Ok((
-        text,
-        json!({
-            "backup_dir": backup_dir.display().to_string(),
-            "verified": true,
-            "manifest": manifest,
-        }),
-    ))
 }
 
 fn handle_snapshot_restore(
@@ -794,92 +657,6 @@ fn handle_snapshot_restore(
             "matched_backup_db_snapshot": report.matched_backup_db_snapshot,
         }),
     ))
-}
-
-fn handle_drift(ws: &ResolvedWorkspace, now: Timestamp) -> Result<(String, Value), CliError> {
-    let store = Store::open(&ws.state_dir)?;
-    let snap = store.canonical_snapshot()?;
-
-    let tasks: Vec<DriftTaskRef> = snap
-        .document
-        .tasks
-        .iter()
-        .map(|t| DriftTaskRef {
-            id: t.task_id.clone(),
-            status: t.status,
-            likely_files: t.conflict_files.clone(),
-        })
-        .collect();
-
-    let claims: Vec<DriftClaimRef> = snap
-        .document
-        .claims
-        .iter()
-        .map(|c| DriftClaimRef {
-            claim_id: c.claim_id.clone(),
-            task_id: c.task_id.clone(),
-            status: c.status,
-            lease_expires_at: c.lease_expires_at,
-            branch: None,
-            worktree_path: None,
-        })
-        .collect();
-
-    // Collect rendered packet task IDs from `<state_dir>/packets` (read-only),
-    // handling both bare (`T001.md`) and NTFS-safe qualified (`feature-x-T001.md`) filenames.
-    let mut packet_task_ids = Vec::new();
-    let packets_dir = ws.state_dir.join("packets");
-    if let Ok(entries) = fs::read_dir(&packets_dir) {
-        for entry in entries.flatten() {
-            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
-                continue;
-            }
-            if let Some(stem) = entry
-                .path()
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(ToOwned::to_owned)
-            {
-                if let Ok(tid) = TaskId::new(&stem) {
-                    packet_task_ids.push(tid);
-                } else if let Some(existing) =
-                    tasks.iter().find(|t| safe_task_filename(&t.id) == stem)
-                {
-                    packet_task_ids.push(existing.id.clone());
-                } else if let Some((prefix, bare)) = stem.rsplit_once('-')
-                    && let Ok(qualified) = TaskId::qualify(prefix, bare)
-                {
-                    packet_task_ids.push(qualified);
-                }
-            }
-        }
-    }
-
-    // Check existence of plan-declared likely files under active `checkout_root` (read-only).
-    let mut existing_files = BTreeSet::new();
-    for task in &tasks {
-        for rel in &task.likely_files {
-            if ws.checkout_root.join(rel).exists() {
-                existing_files.insert(rel.clone());
-            }
-        }
-    }
-
-    let report = diagnose_local_drift(&DriftInputs {
-        as_of: now,
-        tasks,
-        claims,
-        agent_branches: Vec::new(),
-        git_worktrees: Vec::new(),
-        packet_task_ids,
-        existing_files,
-    });
-
-    let text = format!(
-        "Local drift check (read-only): {} discrepancy(ies)",
-        report.summary.total
-    );
-    Ok((text, serde_json::to_value(report)?))
 }
 
 fn handle_keygen(keys_dir: &Path) -> Result<(String, Value), CliError> {

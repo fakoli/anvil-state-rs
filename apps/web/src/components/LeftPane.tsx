@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { ClaimTelemetryV2, ScoreJobStatusV2 } from "../api/schema.generated";
+import type { ClaimTelemetryV2 } from "../api/schema.generated";
 import type { ParsedSnapshot, TaskEntry, WorkflowActionEntry } from "../api/snapshotTypes";
 import { ColumnsView } from "./ColumnsView";
 import { DependencyGraph } from "./DependencyGraph";
@@ -13,7 +13,6 @@ export interface LeftPaneProps {
   parsedSnapshot: ParsedSnapshot | null;
   taskRevisions: Record<string, number>;
   claimTelemetry?: Record<string, ClaimTelemetryV2>;
-  latestScoreJob?: ScoreJobStatusV2 | null;
   loading: boolean;
   selectedPrdId: string | null;
   selectedTaskKey: string | null;
@@ -23,9 +22,7 @@ export interface LeftPaneProps {
   onSelectPrd: (prdId: string) => void;
   onOpenPrdEditor: (prdId: string) => void;
   onOpenCreatePrd?: () => void;
-  onOpenScoreModal?: () => void;
   onRequestPlan?: (prdId: string) => void;
-  onRequestPromoteReady?: (prdId: string) => void;
   onSelectTask: (task: TaskEntry) => void;
   onRequestTransition: (
     task: TaskEntry,
@@ -41,7 +38,6 @@ export function LeftPane({
   parsedSnapshot,
   taskRevisions,
   claimTelemetry = {},
-  latestScoreJob = null,
   loading,
   selectedPrdId,
   selectedTaskKey,
@@ -51,9 +47,7 @@ export function LeftPane({
   onSelectPrd,
   onOpenPrdEditor,
   onOpenCreatePrd,
-  onOpenScoreModal,
   onRequestPlan,
-  onRequestPromoteReady,
   onSelectTask,
   onRequestTransition,
   onRefuseTransition,
@@ -68,7 +62,6 @@ export function LeftPane({
   const prds = parsedSnapshot?.prds ?? [];
   const activePrd = prds.find((item) => item.prd_id === selectedPrdId) ?? prds[0] ?? null;
 
-  const canScore = parsedSnapshot?.workflowEnabled && !activePrd?.unplanned && onOpenScoreModal;
   const visibleTasks = useMemo(() => {
     const allTasks = parsedSnapshot?.tasks ?? [];
     const prdFiltered = activePrd
@@ -143,20 +136,6 @@ export function LeftPane({
                 Plan
               </button>
             )}
-            {canScore && (
-              <button type="button" className="btn-secondary" onClick={onOpenScoreModal}>
-                Score
-              </button>
-            )}
-            {parsedSnapshot?.workflowEnabled && activePrd?.status === "approved" && onRequestPromoteReady && (
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => onRequestPromoteReady(activePrd.prd_id)}
-              >
-                Promote Ready
-              </button>
-            )}
           </div>
         </div>
 
@@ -208,38 +187,6 @@ export function LeftPane({
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
-
-        {latestScoreJob && (
-          <div className="score-job-banner" data-testid="score-job-banner" role="status">
-            <div className="claim-detail-badges">
-              <span
-                className={`verdict-pill ${
-                  latestScoreJob.state === "succeeded"
-                    ? "is-pass"
-                    : latestScoreJob.state === "failed"
-                      ? "is-danger"
-                      : "is-warn"
-                }`}
-              >
-                Score: {latestScoreJob.state}
-              </span>
-              {typeof latestScoreJob.scored_count === "number" && (
-                <span className="rev-pill">{latestScoreJob.scored_count} scored</span>
-              )}
-              {Array.isArray(latestScoreJob.expansion_queue) &&
-                latestScoreJob.expansion_queue.length > 0 && (
-                  <span className="rev-pill is-alert">
-                    {latestScoreJob.expansion_queue.length} expansion candidate(s)
-                  </span>
-                )}
-            </div>
-            {canScore && (
-              <button type="button" className="btn-ghost" onClick={onOpenScoreModal}>
-                Score Details
-              </button>
-            )}
-          </div>
-        )}
       </div>
 
       <div className="left-pane-content">

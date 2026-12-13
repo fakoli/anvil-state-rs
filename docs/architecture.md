@@ -29,7 +29,7 @@ A reservation for `src` conflicts with `src/lib.rs` in either order. A reservati
 
 ### Resume interrupted work
 
-Claim the same eligible task again after release or expiration. After a rejection, use `anvil-rs task review T001` and then `anvil-rs task ready T001` before reclaiming. The original review remains in the event log.
+Claim the same eligible task again after release or expiration. To return a rejected task to the ready queue, run `anvil-rs apply T001 --reopen --rationale "Add the missing test"` with the task ID and reason. The original review remains in the event log.
 
 Every lease advances the generation. A state-only lease leaves the previous verified checkout available for recovery. A legacy branch name alone cannot authorize reuse. Anvil checks the repository, checkout registration, branch and task marker before reuse. It reports private commits and uncommitted paths. Only a clean checkout with no private commits can fast-forward to a newer default. If the checkout is missing or its identity changed, inspect `git worktree list` and restore the original worktree before retrying. Keep any existing branch and edits intact.
 

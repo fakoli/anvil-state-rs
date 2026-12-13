@@ -23,7 +23,6 @@ use anvil_protocol::v2::{
     ActionConfirmation, ApiV2ErrorEnvelope, CatalogResponseV2, CloseResolution,
     ConfirmTaskActionOutcomeV2, FrontierEventV2, InboxResponseV2, PlanConfirmRequestV2,
     PlanOutcomeV2, PlanPreviewRequestV2, PreviewResponseV2, RepositorySnapshotResponseV2,
-    ScoreConfirmRequestV2, ScoreJobStateV2, ScoreJobStatusV2, ScorePreviewRequestV2,
     TaskActionKind, TaskActionPreviewRequestV2, TaskInspectionResponseV2, TaskReviseRequestV2,
 };
 use anvil_server::{
@@ -76,6 +75,22 @@ struct SeededRepo {
     state_dir: PathBuf,
     enrolled: EnrolledRepository,
     actor: ActorId,
+}
+
+fn enroll_write_fixture(config: &mut ServerConfig) -> (SeededRepo, String, String, PathBuf) {
+    let repo = SeededRepo::new("writes", "write-fixture");
+    config.browse_root = Some(repo._tmp.path().to_path_buf());
+    config.repositories.push(repo.enrolled.clone());
+    let route = format!("/api/v2/repositories/{}/prds/create", repo.enrolled.id);
+    let managed = Store::open(&repo.state_dir)
+        .unwrap()
+        .managed_prd_path(&PrdId::new("PRD-authenticated").unwrap());
+    (
+        repo,
+        format!("{route}/preview"),
+        format!("{route}/confirm"),
+        managed,
+    )
 }
 
 impl SeededRepo {
@@ -3676,313 +3691,6 @@ async fn server_tdd_task_revise_enforces_cas_non_editable_csrf_origin_readonly_a
     assert_409_not_editable("T001").await; // done
 }
 
-async fn try_read_next_raw_sse_frame(
-    client: &mut SseClient,
-    timeout: Duration,
-) -> Result<(String, Option<String>, String), tokio::time::error::Elapsed> {
-    tokio::time::timeout(timeout, async {
-        let mut event_name = String::new();
-        let mut event_id: Option<String> = None;
-        let mut data_payload = String::new();
-        loop {
-            let mut line = String::new();
-            let n = client
-                .reader
-                .read_line(&mut line)
-                .await
-                .expect("read sse line");
-            assert!(n > 0, "SSE stream closed unexpectedly");
-            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-            if trimmed.is_empty() {
-                if !event_name.is_empty() && !data_payload.is_empty() {
-                    return (event_name, event_id, data_payload);
-                }
-                continue;
-            }
-            if trimmed.starts_with(':') || trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-                continue;
-            }
-            if let Some(ev) = trimmed.strip_prefix("event:") {
-                event_name = ev.trim().to_owned();
-            } else if let Some(id) = trimmed.strip_prefix("id:") {
-                event_id = Some(id.trim().to_owned());
-            } else if let Some(d) = trimmed.strip_prefix("data:") {
-                data_payload = d.trim().to_owned();
-            }
-        }
-    })
-    .await
-}
-
-async fn read_next_raw_sse_frame(
-    client: &mut SseClient,
-    timeout: Duration,
-) -> (String, Option<String>, String) {
-    try_read_next_raw_sse_frame(client, timeout)
-        .await
-        .expect("timed out waiting for raw SSE frame")
-}
-
-#[tokio::test]
-async fn server_tdd_score_confirm_runs_in_background_persists_scores_and_streams_sse_score_job_frames()
- {
-    let repo_a = SeededRepo::new("score-alpha", "score-alpha-proj");
-    let repo_b = SeededRepo::new("score-beta", "score-beta-proj");
-    let settings_tmp = TempDir::new().expect("settings tmp");
-    let settings_path = settings_tmp.path().join("settings.yaml");
-
-    let mut cfg = ServerConfig::loopback(settings_path);
-    cfg.allow_writes = true;
-    cfg.actor = Some(ActorId::new("human:operator").expect("actor"));
-    cfg.repositories = vec![repo_a.enrolled.clone(), repo_b.enrolled.clone()];
-    cfg.enable_fs_watcher = false;
-    cfg.frontier_rescan_interval = Duration::from_secs(60);
-
-    let server = AnvilServer::new(cfg).expect("server");
-    let bound = server.bind_loopback().await.expect("bind");
-    let addr = bound.local_addr();
-    let port = addr.port();
-    let csrf = bound.csrf_token().expect("csrf").to_owned();
-    let router = bound.router();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let handle = tokio::spawn(async move {
-        let _ = bound
-            .serve_with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
-
-    // Connect two repo-filtered SSE streams BEFORE triggering score jobs.
-    let mut sse_a = connect_sse(
-        addr,
-        &format!("/api/v2/events?repository_id={}", repo_a.enrolled.id),
-    )
-    .await;
-    let (ev_a0, _, _) = read_next_raw_sse_frame(&mut sse_a, Duration::from_secs(3)).await;
-    assert_eq!(ev_a0, "hello");
-
-    let mut sse_b = connect_sse(
-        addr,
-        &format!("/api/v2/events?repository_id={}", repo_b.enrolled.id),
-    )
-    .await;
-    let (ev_b0, _, _) = read_next_raw_sse_frame(&mut sse_b, Duration::from_secs(3)).await;
-    assert_eq!(ev_b0, "hello");
-
-    // 1. Trigger POST /score/preview -> POST /score/confirm on repo_a.
-    let (st_prev, prev): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req_port(
-                &format!("/api/v2/repositories/{}/score/preview", repo_a.enrolled.id),
-                port,
-                &csrf,
-                &ScorePreviewRequestV2 {
-                    prd_id: Some("default".to_owned()),
-                    all_prds: false,
-                    task_id: None,
-                    rescore: false,
-                    use_llm: false,
-                    provider: None,
-                    model: None,
-                    reasoning_effort: None,
-                },
-            ))
-            .await
-            .expect("score preview"),
-    )
-    .await;
-    assert_eq!(st_prev, StatusCode::OK);
-
-    let (st_conf, queued_job): (_, ScoreJobStatusV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req_port(
-                &format!("/api/v2/repositories/{}/score/confirm", repo_a.enrolled.id),
-                port,
-                &csrf,
-                &ScoreConfirmRequestV2 {
-                    preview_id: prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("score confirm"),
-    )
-    .await;
-    assert_eq!(st_conf, StatusCode::ACCEPTED);
-    assert_eq!(queued_job.job_id.len(), 32);
-    assert_eq!(
-        queued_job.state,
-        ScoreJobStateV2::Queued,
-        "POST /score/confirm must return queued job handle immediately before background execution"
-    );
-
-    // 2. Receive live `event: score_job` SSE frames on repo_a's stream until terminal `succeeded`.
-    let mut observed_states = Vec::new();
-    let mut final_sse_job: Option<ScoreJobStatusV2> = None;
-    for _ in 0..8 {
-        let (ev_name, ev_id, data_json) =
-            read_next_raw_sse_frame(&mut sse_a, Duration::from_secs(5)).await;
-        if ev_name == "score_job" {
-            let status: ScoreJobStatusV2 =
-                serde_json::from_str(&data_json).expect("decode SSE ScoreJobStatusV2");
-            assert_eq!(status.job_id, queued_job.job_id);
-            assert_eq!(status.repository_id, repo_a.enrolled.id);
-            let expected_state_str = match status.state {
-                ScoreJobStateV2::Queued => "queued",
-                ScoreJobStateV2::Running => "running",
-                ScoreJobStateV2::Succeeded => "succeeded",
-                ScoreJobStateV2::Failed => "failed",
-            };
-            assert_eq!(
-                ev_id.as_deref(),
-                Some(format!("score-{}-{expected_state_str}", status.job_id).as_str())
-            );
-            observed_states.push(status.state);
-            if status.state == ScoreJobStateV2::Succeeded {
-                final_sse_job = Some(status);
-                break;
-            }
-        }
-    }
-    let done_sse = final_sse_job.expect("expected live `event: score_job` succeeded frame");
-    assert!(
-        observed_states.contains(&ScoreJobStateV2::Queued)
-            && observed_states.contains(&ScoreJobStateV2::Running)
-            && observed_states.contains(&ScoreJobStateV2::Succeeded),
-        "expected queued -> running -> succeeded SSE progression, saw {observed_states:?}"
-    );
-    assert_eq!(done_sse.scored_count, 1);
-    assert_eq!(done_sse.scored_task_ids, vec!["T001".to_owned()]);
-    assert_eq!(
-        done_sse.provider_used.as_deref(),
-        Some("heuristic-deterministic")
-    );
-
-    // 3. Confirm GET /score/jobs/{job_id} reflects terminal `succeeded` state.
-    let (st_get, fetched): (_, ScoreJobStatusV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req_port(
-                &format!(
-                    "/api/v2/repositories/{}/score/jobs/{}",
-                    repo_a.enrolled.id, queued_job.job_id
-                ),
-                port,
-            ))
-            .await
-            .expect("get score job"),
-    )
-    .await;
-    assert_eq!(st_get, StatusCode::OK);
-    assert_eq!(fetched.state, ScoreJobStateV2::Succeeded);
-    assert_eq!(fetched.scored_task_ids, vec!["T001".to_owned()]);
-
-    // 4. Confirm persisted score metadata exists atomically under `<state_dir>/scores.json`
-    //    and never perturbs `Store::replay_from_empty()` parity.
-    let scores_path = repo_a.state_dir.join("scores.json");
-    let scores_meta = std::fs::symlink_metadata(&scores_path).expect("scores.json metadata");
-    assert!(scores_meta.is_file() && !scores_meta.file_type().is_symlink());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(scores_meta.permissions().mode() & 0o777, 0o600);
-    }
-    let scores_doc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&scores_path).expect("read scores.json"))
-            .expect("parse scores.json");
-    assert_eq!(scores_doc["last_job_id"], queued_job.job_id);
-    assert_eq!(scores_doc["tasks"]["T001"]["job_id"], queued_job.job_id);
-    assert!(scores_doc["tasks"]["T001"]["complexity"].as_u64().is_some());
-
-    let store_a = Store::open(&repo_a.state_dir).expect("open store_a");
-    let live_snap = store_a.canonical_snapshot().expect("live snap");
-    let fresh_db = settings_tmp.path().join("replay-a.db");
-    let (_replayed, report) =
-        Store::replay_into_fresh_db(store_a.events_log_path(), &fresh_db).expect("replay");
-    assert_eq!(live_snap.state_sha256, report.state_sha256);
-
-    // 5. Confirm repo_b's filtered SSE stream did NOT receive repo_a's score_job frames,
-    //    and verify symlinked `<state_dir>/scores.json` on repo_b fails closed with `failed` SSE frame!
-    let leaked = try_read_next_raw_sse_frame(&mut sse_b, Duration::from_millis(200)).await;
-    assert!(
-        leaked.is_err(),
-        "repo_b filtered SSE must not receive repo_a score_job frames"
-    );
-
-    #[cfg(unix)]
-    {
-        let decoy = settings_tmp.path().join("decoy-scores.json");
-        std::fs::write(&decoy, "UNTOUCHED").expect("write decoy");
-        std::os::unix::fs::symlink(&decoy, repo_b.state_dir.join("scores.json"))
-            .expect("symlink scores.json");
-
-        let (_, prev_b): (_, PreviewResponseV2) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req_port(
-                    &format!("/api/v2/repositories/{}/score/preview", repo_b.enrolled.id),
-                    port,
-                    &csrf,
-                    &ScorePreviewRequestV2 {
-                        prd_id: Some("default".to_owned()),
-                        ..Default::default()
-                    },
-                ))
-                .await
-                .expect("score preview b"),
-        )
-        .await;
-        let (st_cb, job_b): (_, ScoreJobStatusV2) = read_json(
-            router
-                .clone()
-                .oneshot(post_json_req_port(
-                    &format!("/api/v2/repositories/{}/score/confirm", repo_b.enrolled.id),
-                    port,
-                    &csrf,
-                    &ScoreConfirmRequestV2 {
-                        preview_id: prev_b.preview_id,
-                        confirmed: true,
-                    },
-                ))
-                .await
-                .expect("score confirm b"),
-        )
-        .await;
-        assert_eq!(st_cb, StatusCode::ACCEPTED);
-        let mut failed_job: Option<ScoreJobStatusV2> = None;
-        for _ in 0..8 {
-            let (ev_name, ev_id, data_json) =
-                read_next_raw_sse_frame(&mut sse_b, Duration::from_secs(5)).await;
-            if ev_name == "score_job" {
-                let st_ev: ScoreJobStatusV2 =
-                    serde_json::from_str(&data_json).expect("decode failed score job");
-                if st_ev.state == ScoreJobStateV2::Failed {
-                    assert_eq!(
-                        ev_id.as_deref(),
-                        Some(format!("score-{}-failed", job_b.job_id).as_str())
-                    );
-                    failed_job = Some(st_ev);
-                    break;
-                }
-            }
-        }
-        let fj = failed_job.expect("expected live failed score_job SSE frame for symlinked scores");
-        assert_eq!(fj.error_code.as_deref(), Some("symlink_refused"));
-        assert_eq!(
-            std::fs::read_to_string(&decoy).expect("read decoy"),
-            "UNTOUCHED"
-        );
-    }
-
-    drop(sse_a);
-    drop(sse_b);
-    let _ = shutdown_tx.send(());
-    let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
-}
-
 #[tokio::test]
 async fn server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity() {
     let seeded = SeededRepo::new("plan-scale", "plan-scale-proj");
@@ -4106,7 +3814,7 @@ async fn server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with
     assert_eq!(st_conf, StatusCode::OK);
     assert!(outcome.ok);
     assert_eq!(outcome.tasks, 1_000);
-    assert_eq!(outcome.promoted_to_drafted.len(), 1_000);
+    assert_eq!(outcome.created_tasks.len(), 1_000);
     assert!(
         elapsed < Duration::from_millis(1_000),
         "1000-task batched POST /plan/confirm exceeded 1000ms budget: {elapsed:?}"
@@ -4120,7 +3828,9 @@ async fn server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with
     assert_eq!(planned_tasks.len(), 1_000);
     let batch_ts = planned_tasks[0].created_at;
     assert!(
-        planned_tasks.iter().all(|t| t.created_at == batch_ts),
+        planned_tasks
+            .iter()
+            .all(|t| t.created_at == batch_ts && t.status == TaskStatus::Ready),
         "all 1,000 planned tasks must share the single batched write timestamp"
     );
 
@@ -4176,7 +3886,7 @@ async fn server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with
     )
     .await;
     assert_eq!(st_conf2, StatusCode::OK);
-    assert!(outcome2.promoted_to_drafted.is_empty());
+    assert!(outcome2.created_tasks.is_empty());
 }
 
 #[tokio::test]
@@ -4190,7 +3900,7 @@ async fn server_tdd_read_pool_drains_ui_burst_without_spurious_503() {
     let router = server.router();
 
     // 8 parallel GET requests against a 2-connection pool emulate a multi-panel browser SSE
-    // refresh burst (`inbox` + `snapshot` + `prd` + `conflicts` + `score-jobs`); bounded acquire
+    // refresh burst (`inbox` + `snapshot` + `prd` + `conflicts`); bounded acquire
     // wait must drain all 8 cleanly with HTTP 200 and zero spurious 503 storms.
     let mut handles = Vec::new();
     for _ in 0..8 {
@@ -4427,6 +4137,7 @@ async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_z
     cfg.actor = Some(ActorId::new("container-op").expect("actor"));
     cfg.auth_mode = WebAuthMode::ApiKey;
     cfg.api_key = Some(loaded_secret);
+    let (seeded, preview_route, confirm_route, managed) = enroll_write_fixture(&mut cfg);
     cfg.enable_fs_watcher = false;
     assert!(
         !format!("{cfg:?}").contains(bearer_key),
@@ -4551,8 +4262,8 @@ async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_z
     }
 
     // AC3: Writes without or with wrong Bearer return 401 with zero mutations; valid Bearer without CSRF returns 403;
-    //      valid Bearer + Host + Origin + CSRF succeeds and writes settings without leaking token.
-    let post_settings = |uri: &str, body_str: &str, auth: Option<&str>, csrf_hdr: Option<&str>| {
+    //      valid Bearer + Host + Origin + CSRF succeeds and creates a PRD without leaking the token.
+    let post_prd = |uri: &str, body_str: &str, auth: Option<&str>, csrf_hdr: Option<&str>| {
         let mut b = Request::builder()
             .method(Method::POST)
             .uri(uri)
@@ -4568,24 +4279,19 @@ async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_z
         b.body(Body::from(body_str.to_owned())).expect("post req")
     };
 
-    let preview_payload = r#"{"default_actor":"auth-op","auto_expand":false}"#;
+    let preview_payload = r#"{"prd_id":"authenticated"}"#;
     let unauth_write = router
         .clone()
-        .oneshot(post_settings(
-            "/api/v2/settings/preview",
-            preview_payload,
-            None,
-            Some(&csrf),
-        ))
+        .oneshot(post_prd(&preview_route, preview_payload, None, Some(&csrf)))
         .await
         .expect("unauth write");
     assert_eq!(unauth_write.status(), StatusCode::UNAUTHORIZED);
-    assert!(!settings_path.exists());
+    assert!(!managed.exists());
 
     let wrong_key_write = router
         .clone()
-        .oneshot(post_settings(
-            "/api/v2/settings/preview",
+        .oneshot(post_prd(
+            &preview_route,
             preview_payload,
             Some("Bearer wrong-token-0000000000000000"),
             Some(&csrf),
@@ -4593,12 +4299,12 @@ async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_z
         .await
         .expect("wrong key write");
     assert_eq!(wrong_key_write.status(), StatusCode::UNAUTHORIZED);
-    assert!(!settings_path.exists());
+    assert!(!managed.exists());
 
     let no_csrf_write = router
         .clone()
-        .oneshot(post_settings(
-            "/api/v2/settings/preview",
+        .oneshot(post_prd(
+            &preview_route,
             preview_payload,
             Some(&valid_auth),
             None,
@@ -4606,12 +4312,12 @@ async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_z
         .await
         .expect("no csrf write");
     assert_eq!(no_csrf_write.status(), StatusCode::FORBIDDEN);
-    assert!(!settings_path.exists());
+    assert!(!managed.exists());
 
     let prev_resp = router
         .clone()
-        .oneshot(post_settings(
-            "/api/v2/settings/preview",
+        .oneshot(post_prd(
+            &preview_route,
             preview_payload,
             Some(&valid_auth),
             Some(&csrf),
@@ -4632,8 +4338,8 @@ async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_z
     .to_string();
     let conf_resp = router
         .clone()
-        .oneshot(post_settings(
-            "/api/v2/settings/confirm",
+        .oneshot(post_prd(
+            &confirm_route,
             &conf_payload,
             Some(&valid_auth),
             Some(&csrf),
@@ -4646,14 +4352,12 @@ async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_z
         .expect("conf bytes");
     assert!(
         !String::from_utf8_lossy(&conf_bytes).contains(bearer_key),
-        "settings confirm response must never contain bearer token"
+        "PRD confirm response must never contain bearer token"
     );
-    assert!(settings_path.is_file());
-    assert!(
-        !std::fs::read_to_string(&settings_path)
-            .expect("read settings")
-            .contains(bearer_key)
-    );
+
+    assert!(managed.is_file());
+    let log = std::fs::read_to_string(seeded.state_dir.join("events.jsonl")).expect("events");
+    assert!(!log.contains(bearer_key));
 
     // AC3: Live SSE `/api/v2/events` over TCP requires Bearer auth (401 without / wrong / query-string)
     //      and streams `event: hello` with valid Bearer + remapped Host.
@@ -4815,6 +4519,7 @@ async fn server_tdd_v04_t010_tailscale_serve_trusted_ingress_allowlist_tagged_cl
     let mut valid_ts = missing_origin_cfg;
     valid_ts.allowed_https_origins = vec!["https://anvil.example.ts.net".to_owned()];
     valid_ts.enable_fs_watcher = false;
+    let (_seeded, preview_route, confirm_route, managed) = enroll_write_fixture(&mut valid_ts);
 
     let server = AnvilServer::new(valid_ts).expect("tailscale server");
     let bound = server.bind().await.expect("bind 0.0.0.0:0");
@@ -5012,7 +4717,7 @@ async fn server_tdd_v04_t010_tailscale_serve_trusted_ingress_allowlist_tagged_cl
     );
 
     // Denied / untrusted / absent writes produce ZERO mutations on disk.
-    let preview_body = r#"{"default_actor":"ts-authed-op","auto_expand":false}"#;
+    let preview_body = r#"{"prd_id":"authenticated"}"#;
     for (login, peer, expected) in [
         (None, Some(trusted_peer), StatusCode::UNAUTHORIZED),
         (
@@ -5035,7 +4740,7 @@ async fn server_tdd_v04_t010_tailscale_serve_trusted_ingress_allowlist_tagged_cl
             .clone()
             .oneshot(make_req(
                 Method::POST,
-                "/api/v2/settings/preview",
+                &preview_route,
                 "anvil.example.ts.net",
                 Some("https://anvil.example.ts.net"),
                 login,
@@ -5046,15 +4751,15 @@ async fn server_tdd_v04_t010_tailscale_serve_trusted_ingress_allowlist_tagged_cl
             .await
             .expect("rejected write");
         assert_eq!(resp.status(), expected);
-        assert!(!settings_path_ts.exists());
+        assert!(!managed.exists());
     }
 
-    // Allowed identity write with valid Origin + CSRF succeeds (`200`) and persists settings.
+    // Allowed identity write with valid Origin + CSRF succeeds (`200`) and persists a PRD.
     let prev_resp = router
         .clone()
         .oneshot(make_req(
             Method::POST,
-            "/api/v2/settings/preview",
+            &preview_route,
             "anvil.example.ts.net",
             Some("https://anvil.example.ts.net"),
             Some("alice@example.test"),
@@ -5079,7 +4784,7 @@ async fn server_tdd_v04_t010_tailscale_serve_trusted_ingress_allowlist_tagged_cl
         .clone()
         .oneshot(make_req(
             Method::POST,
-            "/api/v2/settings/confirm",
+            &confirm_route,
             "anvil.example.ts.net",
             Some("https://anvil.example.ts.net"),
             Some("alice@example.test"),
@@ -5090,7 +4795,7 @@ async fn server_tdd_v04_t010_tailscale_serve_trusted_ingress_allowlist_tagged_cl
         .await
         .expect("ts confirm");
     assert_eq!(conf_resp.status(), StatusCode::OK);
-    assert!(settings_path_ts.is_file());
+    assert!(managed.is_file());
 
     // Live TCP SSE (`into_make_service_with_connect_info` populates `127.0.0.1` peer automatically):
     // Absent identity -> 401; denied -> 403; allowed -> 200 + `event: hello`.
@@ -5492,18 +5197,11 @@ async fn gap_surface_4_shared_lifecycle_through_http_matches_cli_codes() {
     let renew = "tasks/default/T001/claim/renew";
     let prd_actions = "prds/default/actions";
     let mut checked = 0;
-    for (situation, expected) in situations::lifecycle() {
+    for (situation, expected) in situations::for_client(situations::Client::Workbench) {
         let mut before = store.canonical_snapshot().unwrap();
         let (status, response) = match situation {
             PlanDraft | Plan | PlanAgain => author.action("plan", json!({})).await,
             ApproveWithoutConfirmation => {
-                let (status, reviewed) = author
-                    .action(
-                        prd_actions,
-                        json!({"action":"review", "expected_revision":1}),
-                    )
-                    .await;
-                assert_eq!(status, StatusCode::OK, "{reviewed}");
                 let (status, preview) = author
                     .post(
                         &format!("{prd_actions}/preview"),
@@ -5512,7 +5210,6 @@ async fn gap_surface_4_shared_lifecycle_through_http_matches_cli_codes() {
                     .await;
                 assert_eq!(status, StatusCode::OK, "{preview}");
                 // The HTTP schema requires literal true before a decision reaches the writer.
-                let reviewed = store.canonical_snapshot().unwrap();
                 for body in [
                     json!({"preview_id":preview["preview_id"]}),
                     json!({"preview_id":preview["preview_id"], "confirmed":false}),
@@ -5521,7 +5218,7 @@ async fn gap_surface_4_shared_lifecycle_through_http_matches_cli_codes() {
                         author.post(&format!("{prd_actions}/confirm"), body).await;
                     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
                     assert_eq!(error["error"]["code"], "invalid_request");
-                    assert_eq!(store.canonical_snapshot().unwrap(), reviewed);
+                    assert_eq!(store.canonical_snapshot().unwrap(), before);
                 }
                 continue;
             }
@@ -5542,10 +5239,6 @@ async fn gap_surface_4_shared_lifecycle_through_http_matches_cli_codes() {
                     .await
             }
             ClaimDirtyCheckout => {
-                for id in ["T001", "T002"] {
-                    let (status, ready) = author.task(id, "ready").await;
-                    assert_eq!(status, StatusCode::OK, "{ready}");
-                }
                 std::fs::write(checkout.join("other.md"), "draft").unwrap();
                 before = store.canonical_snapshot().unwrap();
                 author.task("T001", "claim").await
@@ -5595,7 +5288,7 @@ async fn gap_surface_4_shared_lifecycle_through_http_matches_cli_codes() {
                     .await
             }
             // Force and submission are not web operations.
-            ForceWithoutReason | ForceRelease | SubmitWithoutChecks | Submit => continue,
+            ForceWithoutReason | ForceRelease | SubmitWithoutChecks | Submit => unreachable!(),
         };
         checked += 1;
         if let Some(kind) = expected {
@@ -5616,7 +5309,7 @@ async fn gap_surface_4_shared_lifecycle_through_http_matches_cli_codes() {
         assert_eq!(status, StatusCode::OK, "{situation:?} {response}");
         match situation {
             Approve => assert_eq!(response["status"], "approved"),
-            Plan => assert_eq!(response["promoted_to_drafted"].as_array().unwrap().len(), 2),
+            Plan => assert_eq!(response["created_tasks"].as_array().unwrap().len(), 2),
             PlanAgain => assert_eq!(store.canonical_snapshot().unwrap(), before),
             Claim | ReplacementClaim | FreshClaim => {
                 let claim = store.get_claim(&active_claim()).unwrap();

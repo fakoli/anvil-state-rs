@@ -2,7 +2,7 @@
 //! (surviving atomic `events.jsonl` renames), hot workspace watch reloading (`T004.1`),
 //! normalized zero-byte WAL `state_revision_tag` tracking, and periodic rescan fallback (`R022`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anvil_core::sha256_hex;
-use anvil_protocol::v2::{HostLogLevelV2, HostLogSourceV2, ScoreJobStateV2};
+use anvil_protocol::v2::{HostLogLevelV2, HostLogSourceV2};
 use anvil_store::{ANVIL_STATE_DIRNAME, EVENTS_LOG_FILENAME, STATE_DB_FILENAME};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -22,7 +22,7 @@ use notify::{Event as NotifyEvent, EventKind, RecommendedWatcher, RecursiveMode,
 use tokio::sync::{OwnedSemaphorePermit, broadcast, watch};
 
 use crate::error::{ApiError, ServerError, sanitize_message};
-use crate::security::{HostLogRing, ScoreJobRegistry};
+use crate::security::HostLogRing;
 use crate::settings::{ensure_no_symlink_target, ensure_no_symlink_under};
 use crate::snapshot::{FrontierSample, scan_for_stream, scan_single_repo_frontier};
 use crate::workspaces::WorkspaceRegistry;
@@ -734,34 +734,18 @@ fn scan_and_broadcast_changes<'a>(
     }
 }
 
-fn score_job_state_wire(state: ScoreJobStateV2) -> &'static str {
-    match state {
-        ScoreJobStateV2::Queued => "queued",
-        ScoreJobStateV2::Running => "running",
-        ScoreJobStateV2::Succeeded => "succeeded",
-        ScoreJobStateV2::Failed => "failed",
-    }
-}
-
 /// Build an owned, deduplicated SSE `/api/v2/events` HTTP response.
 ///
-/// Subscribes to `frontier_tx` BEFORE capturing the initial `score_jobs` cursor and performing
-/// the initial `hello` scan so no frontier or `event: score_job` updates occurring between
-/// subscription and initial response can be lost, queries the live [`WorkspaceRegistry`] on
-/// every notification so dynamically opened/closed workspaces stream immediately without
-/// reconnecting, and deduplicates consecutive identical frontier snapshots.
-#[allow(clippy::too_many_arguments)]
+/// Subscribe before the first scan so writes during setup wake the stream.
 pub async fn build_sse_response(
     permit: OwnedSemaphorePermit,
     frontier_tx: &broadcast::Sender<FrontierNotification>,
     shutdown_rx: watch::Receiver<bool>,
     workspaces: Arc<WorkspaceRegistry>,
-    score_jobs: Arc<ScoreJobRegistry>,
     filter_repo_id: Option<String>,
     keepalive: Duration,
 ) -> Result<Response, ApiError> {
     let rx = frontier_tx.subscribe();
-    let initial_score_seq = score_jobs.current_seq();
     let initial_repos = workspaces.enrolled_repositories();
     let initial = scan_for_stream(initial_repos, filter_repo_id.clone(), &[], None).await?;
     if !initial.deferred.is_empty() {
@@ -782,11 +766,9 @@ pub async fn build_sse_response(
         initial_id,
         initial_json,
         initial.samples,
-        initial_score_seq,
         rx,
         shutdown_rx,
         workspaces,
-        score_jobs,
         filter_repo_id,
     );
     let sse = Sse::new(stream).keep_alive(KeepAlive::new().interval(keepalive).text("keepalive"));
@@ -804,11 +786,9 @@ fn make_sse_stream(
     initial_id: String,
     initial_json: String,
     initial_samples: Vec<FrontierSample>,
-    initial_score_seq: u64,
     rx: broadcast::Receiver<FrontierNotification>,
     shutdown_rx: watch::Receiver<bool>,
     workspaces: Arc<WorkspaceRegistry>,
-    score_jobs: Arc<ScoreJobRegistry>,
     filter_repo_id: Option<String>,
 ) -> Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible>> + Send>> {
     struct InnerState {
@@ -816,40 +796,16 @@ fn make_sse_stream(
         rx: broadcast::Receiver<FrontierNotification>,
         shutdown_rx: watch::Receiver<bool>,
         workspaces: Arc<WorkspaceRegistry>,
-        score_jobs: Arc<ScoreJobRegistry>,
         filter_repo_id: Option<String>,
         last_sent: Vec<FrontierSample>,
         deferred: HashSet<String>,
         retry_at: Option<tokio::time::Instant>,
-        last_score_seq: u64,
-        pending_events: VecDeque<SseEvent>,
     }
 
     type NextFut =
         Pin<Box<dyn std::future::Future<Output = Option<(SseEvent, InnerState)>> + Send>>;
 
-    fn enqueue_score_job_updates(state: &mut InnerState) {
-        let (latest_seq, updates) = state
-            .score_jobs
-            .updates_since(state.last_score_seq, state.filter_repo_id.as_deref());
-        state.last_score_seq = latest_seq;
-        for job in updates {
-            if let Ok(json) = serde_json::to_string(&job) {
-                let id = format!("score-{}-{}", job.job_id, score_job_state_wire(job.state));
-                state
-                    .pending_events
-                    .push_back(SseEvent::default().event("score_job").id(id).data(json));
-            }
-        }
-    }
-
     async fn wait_next_frontier(mut state: InnerState) -> Option<(SseEvent, InnerState)> {
-        if *state.shutdown_rx.borrow() {
-            return None;
-        }
-        if let Some(ev) = state.pending_events.pop_front() {
-            return Some((ev, state));
-        }
         loop {
             if *state.shutdown_rx.borrow() {
                 return None;
@@ -863,13 +819,13 @@ fn make_sse_stream(
                         Ok(()) => continue,
                     }
                 }
-                // Keep the original deadline across unrelated and score-job signals.
+                // Keep the original deadline across unrelated signals.
                 _ = tokio::time::sleep_until(state.retry_at.unwrap_or_else(tokio::time::Instant::now)),
                     if state.retry_at.is_some() => None,
                 msg = state.rx.recv() => Some(msg),
             };
             let retry_only = recv_res.is_none() && !state.deferred.is_empty();
-            let rescan = match recv_res {
+            match recv_res {
                 Some(Ok(notif)) => {
                     if state.filter_repo_id.is_some()
                         && notif.repository_id.is_some()
@@ -877,44 +833,41 @@ fn make_sse_stream(
                     {
                         continue;
                     }
-                    notif.reason != "score_job"
                 }
-                Some(Err(broadcast::error::RecvError::Lagged(_))) | None => true,
+                Some(Err(broadcast::error::RecvError::Lagged(_))) | None => {}
                 Some(Err(broadcast::error::RecvError::Closed)) => return None,
             };
-            enqueue_score_job_updates(&mut state);
-            if rescan {
-                let repos = state.workspaces.enrolled_repositories();
-                let scan = scan_for_stream(
-                    repos,
-                    state.filter_repo_id.clone(),
-                    &state.last_sent,
-                    retry_only.then(|| std::mem::take(&mut state.deferred)),
-                )
-                .await;
-                if let Ok(scan) = scan {
-                    state.retry_at = (!scan.deferred.is_empty())
-                        .then(|| tokio::time::Instant::now() + DEFERRED_SCAN_RETRY);
-                    let changed = !scan
-                        .samples
-                        .iter()
-                        .map(|s| &s.state)
-                        .eq(state.last_sent.iter().map(|s| &s.state));
-                    if changed && let Ok(json) = serde_json::to_string(&scan.event()) {
-                        let id: String = sha256_hex(json.as_bytes()).chars().take(16).collect();
-                        state
-                            .pending_events
-                            .push_back(SseEvent::default().event("frontier").id(id).data(json));
-                    }
-                    state.deferred = scan.deferred;
-                    state.last_sent = scan.samples;
-                } else {
-                    state.deferred.clear();
-                    state.retry_at = Some(tokio::time::Instant::now() + DEFERRED_SCAN_RETRY);
+            let repos = state.workspaces.enrolled_repositories();
+            let scan = scan_for_stream(
+                repos,
+                state.filter_repo_id.clone(),
+                &state.last_sent,
+                retry_only.then(|| std::mem::take(&mut state.deferred)),
+            )
+            .await;
+            if let Ok(scan) = scan {
+                state.retry_at = (!scan.deferred.is_empty())
+                    .then(|| tokio::time::Instant::now() + DEFERRED_SCAN_RETRY);
+                let changed = !scan
+                    .samples
+                    .iter()
+                    .map(|s| &s.state)
+                    .eq(state.last_sent.iter().map(|s| &s.state));
+                let event = changed.then(|| scan.event());
+                state.deferred = scan.deferred;
+                state.last_sent = scan.samples;
+                if let Some(event) = event
+                    && let Ok(json) = serde_json::to_string(&event)
+                {
+                    let id: String = sha256_hex(json.as_bytes()).chars().take(16).collect();
+                    return Some((
+                        SseEvent::default().event("frontier").id(id).data(json),
+                        state,
+                    ));
                 }
-            }
-            if let Some(ev) = state.pending_events.pop_front() {
-                return Some((ev, state));
+            } else {
+                state.deferred.clear();
+                state.retry_at = Some(tokio::time::Instant::now() + DEFERRED_SCAN_RETRY);
             }
         }
     }
@@ -976,13 +929,10 @@ fn make_sse_stream(
                 rx,
                 shutdown_rx,
                 workspaces,
-                score_jobs,
                 filter_repo_id,
                 last_sent: initial_samples,
                 deferred: HashSet::new(),
                 retry_at: None,
-                last_score_seq: initial_score_seq,
-                pending_events: VecDeque::new(),
             })),
         },
     })

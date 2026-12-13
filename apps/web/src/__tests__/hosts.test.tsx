@@ -389,11 +389,11 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
               },
               {
                 timestamp: "2026-12-07T15:59:00Z",
-                source: "score_job",
+                source: "frontier",
                 level: "warn",
-                action: "score.queued",
+                action: "frontier.updated",
                 repository_label: "repo-companion",
-                message: "Companion queued score run",
+                message: "Companion frontier updated",
               },
             ],
             logs_truncated: false,
@@ -403,41 +403,10 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
           return jsonResponse({
             api_version: "2.0",
             exists: true,
-            writable: true,
-            llm_provider: "codex",
-            llm_allow_api: false,
-            llm_model: "gpt-5.4",
-            llm_tier: null,
-            llm_reasoning_effort: "high",
-            auto_expand: true,
-            auto_expand_threshold: 4,
-            score_ceiling: 3,
-            default_actor: "companion-op",
-            bedrock_region: null,
-            bedrock_profile: null,
-            custom_base_url: null,
-            custom_api_key_env: null,
+            writable: false,
+            default_lease_secs: 3600,
+            max_command_timeout_secs: 120,
             config_digest: "b".repeat(64),
-          });
-        }
-        if (url.endsWith("/api/v2/harnesses")) {
-          return jsonResponse({
-            api_version: "2.0",
-            active_provider: "codex",
-            llm_allow_api: false,
-            harnesses: [
-              {
-                id: "codex",
-                label: "Codex CLI (Subscription)",
-                billing_mode: "subscription",
-                recommended: true,
-                available: true,
-                configured: true,
-                status_detail: "codex CLI found",
-                supports_reasoning_effort: true,
-                supports_tiers: false,
-              },
-            ],
           });
         }
       }
@@ -578,41 +547,10 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
         return jsonResponse({
           api_version: "2.0",
           exists: true,
-          writable: true,
-          llm_provider: "agent-sdk",
-          llm_allow_api: false,
-          llm_model: "claude-opus-4-6",
-          llm_tier: "opus",
-          llm_reasoning_effort: "medium",
-          auto_expand: true,
-          auto_expand_threshold: 4,
-          score_ceiling: 4,
-          default_actor: "local-op",
-          bedrock_region: null,
-          bedrock_profile: null,
-          custom_base_url: null,
-          custom_api_key_env: null,
+          writable: false,
+          default_lease_secs: 3600,
+          max_command_timeout_secs: 120,
           config_digest: "a".repeat(64),
-        });
-      }
-      if (url.endsWith("/api/v2/harnesses")) {
-        return jsonResponse({
-          api_version: "2.0",
-          active_provider: "agent-sdk",
-          llm_allow_api: false,
-          harnesses: [
-            {
-              id: "agent-sdk",
-              label: "Claude Code (Subscription)",
-              billing_mode: "subscription",
-              recommended: true,
-              available: true,
-              configured: true,
-              status_detail: "claude CLI found",
-              supports_reasoning_effort: true,
-              supports_tiers: true,
-            },
-          ],
         });
       }
       return jsonResponse({ ok: false, error: { code: "not_found", message: url } }, 404);
@@ -635,7 +573,6 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
       expect(screen.getByText("Local Host Task")).toBeTruthy();
       expect(screen.getByLabelText("1 pending items")).toBeTruthy();
       expect(screen.getByText("write: local-op")).toBeTruthy();
-      expect(screen.getByText("agent-sdk")).toBeTruthy();
     });
 
     // Open Task A and emit an SSE event on Host A so frontierLog is non-empty
@@ -689,7 +626,6 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
       expect(screen.getByText("Companion Host Task")).toBeTruthy();
       expect(screen.getByLabelText("5 pending items")).toBeTruthy();
       expect(screen.getByText("write: companion-op")).toBeTruthy();
-      expect(screen.getByText("codex")).toBeTruthy();
     });
 
     // Host A's task & editor state were cleared
@@ -711,7 +647,6 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
     expect(
       hostBCalls.some((c) => c.url.endsWith(`/api/v2/repositories/${REPO_B_ID}/snapshot`)),
     ).toBe(true);
-    expect(hostBCalls.some((c) => c.url.endsWith("/api/v2/settings"))).toBe(true);
     expect(hostBCalls.every((c) => c.auth === "Bearer tok-memory-b")).toBe(true);
 
     // localStorage contains the host profile URL but NEVER the bearer token
@@ -727,9 +662,12 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
     // Open Settings modal -> loads Host B's settings, not Host A's
     fireEvent.click(screen.getByRole("button", { name: /Open global settings/i }));
     const settingsDialog = await screen.findByRole("dialog", {
-      name: /Global Settings and Harnesses/i,
+      name: /Global Settings/i,
     });
     expect(await within(settingsDialog).findByText(/digest bbbbbbbbbbbb/i)).toBeTruthy();
+    expect(seenAuthHeaders.some((c) =>
+      c.url === "https://companion.example.test:8443/api/v2/settings" && c.auth === "Bearer tok-memory-b"
+    )).toBe(true);
     fireEvent.click(within(settingsDialog).getByRole("button", { name: "Close" }));
 
     // Open Host Config & Logs -> loads Host B's diagnostics and supports log filtering
@@ -738,12 +676,12 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
     expect(await within(diagB).findByText("companion-node")).toBeTruthy();
     expect(within(diagB).getByText("v0.2.9")).toBeTruthy();
     expect(within(diagB).getByText("Companion Node controller ready (redacted)")).toBeTruthy();
-    expect(within(diagB).getByText("Companion queued score run")).toBeTruthy();
+    expect(within(diagB).getByText("Companion frontier updated")).toBeTruthy();
     fireEvent.change(within(diagB).getByLabelText("Filter logs by source"), {
-      target: { value: "score_job" },
+      target: { value: "frontier" },
     });
     expect(within(diagB).queryByText("Companion Node controller ready (redacted)")).toBeNull();
-    expect(within(diagB).getByText("Companion queued score run")).toBeTruthy();
+    expect(within(diagB).getByText("Companion frontier updated")).toBeTruthy();
     fireEvent.click(within(diagB).getByRole("button", { name: "Close host diagnostics" }));
 
     // Switch back to Host A using the rail <select>

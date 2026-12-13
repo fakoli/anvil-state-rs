@@ -8,16 +8,17 @@
 pub mod assertions;
 pub mod canonical;
 pub mod config;
+pub mod dependencies;
+pub mod drift;
 pub mod error;
 pub mod gates;
-pub mod governor;
 pub mod ids;
 pub mod models;
 pub mod packets;
 pub mod prd_parser;
 pub mod readiness;
 pub mod redact;
-pub mod scoring;
+pub mod rejection;
 pub mod signing;
 pub mod time;
 pub mod transitions;
@@ -34,17 +35,21 @@ pub use canonical::{
     sha256_hex,
 };
 pub use config::{
-    AnvilConfig, ConfigLayer, ConfigLoadOptions, DEFAULT_AUTO_EXPAND_THRESHOLD,
-    DEFAULT_FAST_LANE_BLAST_RADIUS_MAX, DEFAULT_FAST_LANE_COMPLEXITY_MAX, DEFAULT_HEARTBEAT_SECS,
-    DEFAULT_LEASE_SECS, DEFAULT_LEASE_WARNING_SECS, DEFAULT_MAX_CLAIM_AGE_SECS,
-    DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_REVIEW_TIER_LIGHT_RISK_MAX,
-    DEFAULT_REVIEW_TIER_MAX_MIN, DelegatedApprovalPolicyLayer, EvidenceGatePolicyLayer,
+    AnvilConfig, ConfigLayer, ConfigLoadOptions, DEFAULT_HEARTBEAT_SECS, DEFAULT_LEASE_SECS,
+    DEFAULT_LEASE_WARNING_SECS, DEFAULT_MAX_CLAIM_AGE_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
+    DEFAULT_MAX_OUTPUT_BYTES, DelegatedApprovalPolicyLayer, EvidenceGatePolicyLayer,
     GitProvenanceChecker, MAX_CONFIG_BYTES, MAX_YAML_EVENTS, MAX_YAML_NESTING_DEPTH,
-    MAX_YAML_NODES, MAX_YAML_SCALAR_BYTES, MergeCheckMode, RepoProvenanceChecker, StateLayout,
-    WorktreeIsolation, YamlLimits, global_config_path, load_config, load_config_layer_from_path,
-    load_config_layer_from_str, load_config_with_checker, merge_config_layers, parse_bounded_yaml,
-    parse_bounded_yaml_default, read_bounded_utf8_file, resolve_global_config_path,
-    validate_yaml_events,
+    MAX_YAML_NODES, MAX_YAML_SCALAR_BYTES, RepoProvenanceChecker, StateLayout, YamlLimits,
+    global_config_path, load_config, load_config_layer_from_path, load_config_layer_from_str,
+    load_config_with_checker, merge_config_layers, parse_bounded_yaml, parse_bounded_yaml_default,
+    read_bounded_utf8_file, resolve_global_config_path, validate_yaml_events,
+};
+pub use dependencies::{
+    DependencyEdit, DependencyError, DependencyGraph, apply_dependency_edits, detect_cycle,
+};
+pub use drift::{
+    DriftClaimRef, DriftDiscrepancy, DriftInputs, DriftKind, DriftReport, DriftSeverity,
+    DriftSummary, DriftTargetKind, DriftTaskRef, diagnose_local_drift,
 };
 pub use error::{
     CanonicalJsonError, ConfigError, CoreError, SigningError, TransitionError, VerifyError,
@@ -59,17 +64,6 @@ pub use gates::{
     enforce_evidence_gate, evaluate_claims, evaluate_delegated_review_receipts,
     evaluate_evidence_gate, evidence_complete, is_collect_only_test_command, is_valid_test_command,
     is_verification_command, lint_intent, preview_evidence_gate,
-};
-pub use governor::{
-    ActiveClaimRef, BASIS_POINTS_SCALE, DEFAULT_ACCEPT_RATE_FLOOR_BPS,
-    DEFAULT_ACCEPT_RATE_WINDOW_SECS, DEFAULT_NEEDS_REVIEW_CAP, DriftClaimRef, DriftDiscrepancy,
-    DriftInputs, DriftKind, DriftReport, DriftSeverity, DriftSummary, DriftTargetKind,
-    DriftTaskRef, ESCALATION_FLOOR_BPS, ESCALATION_REJECT_THRESHOLD, EvidenceSubmissionRecord,
-    GovernorConfig, GovernorError, GovernorProjection, MAX_REJECTION_QUALITY_FINDINGS,
-    OfferCandidate, OfferDiagnosis, OfferRequest, RejectionCategory, RejectionDerivationInput,
-    RejectionProcessPredicate, RejectionQualityFindingCode, RejectionReasonCode,
-    ReviewDecisionRecord, ReviewOutcome, TaskRejectionProvenance, WithholdReason,
-    derive_task_rejection_provenance, diagnose_local_drift, diagnose_next_offer,
 };
 pub use ids::{
     ActorId, ClaimId, EventId, PrdId, ProjectId, ProofId, TaskId, claim_paths_overlap,
@@ -116,11 +110,10 @@ pub use redact::{
     REDACTED_DEPTH_LIMIT, contains_secret_literal, is_sensitive_key, redact_json_value,
     redact_json_value_with_max_depth, redact_text, redact_text_cow,
 };
-pub use scoring::{
-    CompleteScore, DependencyEdit, DependencyError, DependencyGraph, MAX_SCORE_DIM, MIN_SCORE_DIM,
-    ReviewTier, ReviewTierThresholds, RiskCeiling, ScoringError, ScoringInput, TaskScore,
-    apply_dependency_edits, derive_review_tier, detect_cycle, is_lightweight,
-    require_complete_score, score_task, within_risk_ceiling,
+pub use rejection::{
+    MAX_REJECTION_QUALITY_FINDINGS, RejectionCategory, RejectionDerivationInput, RejectionError,
+    RejectionProcessPredicate, RejectionQualityFindingCode, RejectionReasonCode,
+    TaskRejectionProvenance, derive_task_rejection_provenance,
 };
 pub use signing::{
     ALGORITHM_ED25519, PRIVATE_KEY_FILENAME, SignerKey, TrustList, fingerprint,

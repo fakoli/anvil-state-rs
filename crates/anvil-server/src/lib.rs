@@ -46,7 +46,7 @@ pub use security::{
     WebAuthMode, load_api_key_from_env, load_api_key_from_file, parse_trusted_proxy_ip,
     validate_api_key_env_name, validate_tailscale_user_principal,
 };
-use security::{HostLogRing, PreviewStore, ScoreJobRegistry, SecurityPolicy};
+use security::{HostLogRing, PreviewStore, SecurityPolicy};
 use snapshot::validate_repo_id;
 pub use sse::{
     DEFAULT_FRONTIER_RESCAN_MS, DEFAULT_WATCHER_DEBOUNCE_MS, FrontierWatcher,
@@ -145,12 +145,12 @@ pub fn parse_bind_addr(
     )))
 }
 
-/// Notification broadcast when a repository's event frontier or score job changes.
+/// Notification broadcast when a repository's event frontier changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontierNotification {
     /// Repository ID whose state changed, or `None` for global changes.
     pub repository_id: Option<String>,
-    /// Human-safe reason tag (for example `"task_action"` or `"score_job"`).
+    /// Human-safe reason tag (for example `"task_action"`).
     pub reason: String,
 }
 
@@ -240,7 +240,7 @@ pub struct ServerConfig {
     pub actor: Option<ActorId>,
     /// Additional explicitly authorized `https://<host>[:port]` origins.
     pub allowed_https_origins: Vec<String>,
-    /// Global settings YAML file path read/written by `/api/v2/settings*`.
+    /// Global settings YAML file path read by `/api/v2/settings`.
     pub settings_path: PathBuf,
     /// Optional persistent clean-slate `~/.anvil-rs/serve-catalog.json` v2 workspace catalog path.
     pub catalog_path: Option<PathBuf>,
@@ -525,12 +525,7 @@ impl AnvilServer {
         let (frontier_tx, _) = broadcast::channel(128);
         let (shutdown_tx, _) = watch::channel(false);
         let host_logs = Arc::new(HostLogRing::new());
-        let score_jobs = Arc::new(ScoreJobRegistry::default());
-        let writer = WriteActorHandle::spawn(
-            frontier_tx.clone(),
-            Arc::clone(&host_logs),
-            Arc::clone(&score_jobs),
-        )?;
+        let writer = WriteActorHandle::spawn(frontier_tx.clone(), Arc::clone(&host_logs))?;
         let workspaces = Arc::new(
             WorkspaceRegistry::new(config.repositories, config.catalog_path, config.home_dir)?
                 .with_browse_root(config.browse_root)?,
@@ -572,7 +567,6 @@ impl AnvilServer {
             shutdown_tx,
             sse_permits,
             host_logs,
-            score_jobs,
             execution_runner,
             execution_path_override: config.execution_path_override,
             started_at: std::time::Instant::now(),

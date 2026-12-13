@@ -24,8 +24,7 @@ pub mod canonical {
 pub mod domain {
     pub use anvil_core::{
         AcceptanceDecision, ActorId, ClaimId, ClaimStatus, ClosureResolution, EventId, PrdId,
-        PrdStatus, ProjectId, ProofId, ProofKind, ReviewTier, TaskId, TaskPriority, TaskStatus,
-        TaskType,
+        PrdStatus, ProjectId, ProofId, ProofKind, TaskId, TaskPriority, TaskStatus, TaskType,
     };
 }
 
@@ -36,7 +35,6 @@ pub use canonical::{
     sha256_hex,
 };
 pub use domain::{
-    AcceptanceDecision, ClaimStatus, ClosureResolution, PrdStatus, ProofKind, ReviewTier,
-    TaskStatus, TaskType,
+    AcceptanceDecision, ClaimStatus, ClosureResolution, PrdStatus, ProofKind, TaskStatus, TaskType,
 };
 pub use v2::*;

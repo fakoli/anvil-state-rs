@@ -8,7 +8,6 @@ import type {
   ExecutionPreviewResponseV2,
   ExecutionStatusResponseV2,
   FrontierEventV2,
-  GlobalSettingsResponseV2,
   InboxResponseV2,
   MergeCheckResponseV2,
   PrdActionPreviewRequestV2,
@@ -18,8 +17,6 @@ import type {
   RepositoryOpenResponseV2,
   RepositorySnapshotResponseV2,
   RepositorySummaryV2,
-  ScoreJobStatusV2,
-  ScorePreviewRequestV2,
   TaskInspectionResponseV2,
   TaskReviseRequestV2,
 } from "./api/schema.generated";
@@ -45,7 +42,6 @@ import type { WorkbenchLens } from "./components/NavigationRail";
 import { OpenRepositoryModal } from "./components/OpenRepositoryModal";
 import { PrdEditor } from "./components/PrdEditor";
 import { ReviewInbox } from "./components/ReviewInbox";
-import { ScoreModal } from "./components/ScoreModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { SplitPane } from "./components/SplitPane";
 import { TaskEditor } from "./components/TaskEditor";
@@ -89,9 +85,7 @@ type PendingModal =
       preview: ConfirmModalPreview;
     }
   | { kind: "prd_create"; repoId: string; prdId: string; preview: ConfirmModalPreview }
-  | { kind: "score"; repoId: string; preview: ConfirmModalPreview }
   | { kind: "plan"; repoId: string; prdId: string; preview: ConfirmModalPreview }
-  | { kind: "review_tasks"; repoId: string; prdId: string; preview: ConfirmModalPreview }
   | {
       kind: "claim_renew";
       repoId: string;
@@ -171,7 +165,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
 
   const [catalog, setCatalog] = useState<CatalogResponseV2 | null>(null);
   const [inbox, setInbox] = useState<InboxResponseV2 | null>(null);
-  const [hostSettings, setHostSettings] = useState<GlobalSettingsResponseV2 | null>(null);
   const [selectedRepoId, setSelectedRepoId] = useState<string | null>(null);
   const [selectedPrdId, setSelectedPrdId] = useState<string | null>(null);
   const [rightMode, setRightMode] = useState<RightMode>(null);
@@ -199,12 +192,8 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   const [casLoading, setCasLoading] = useState<boolean>(false);
   const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
-  const [scoreModalOpen, setScoreModalOpen] = useState<boolean>(false);
   const [createPrdModalOpen, setCreatePrdModalOpen] = useState<boolean>(false);
   const [openRepoModalOpen, setOpenRepoModalOpen] = useState<boolean>(false);
-  const [scoreJobsByRepoId, setScoreJobsByRepoId] = useState<Record<string, ScoreJobStatusV2[]>>(
-    {},
-  );
   const [executionByTaskKey, setExecutionByTaskKey] = useState<
     Record<string, ExecutionStatusResponseV2>
   >({});
@@ -234,13 +223,9 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   const bootstrapSeqRef = useRef(0);
   const selectionSeqRef = useRef(0);
   const inboxSeqRef = useRef(0);
-  const settingsSeqRef = useRef(0);
   const rightSeqRef = useRef(0);
   const conflictsSeqRef = useRef(0);
   const mergeCheckSeqRef = useRef(0);
-  const scoreJobsSeqRef = useRef(0);
-  const scoreJobsByRepoRef = useRef<Record<string, ScoreJobStatusV2[]>>({});
-  scoreJobsByRepoRef.current = scoreJobsByRepoId;
   const previewSeqRef = useRef(0);
   const saveSeqRef = useRef(0);
   const casEpochRef = useRef(0);
@@ -309,27 +294,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     [client],
   );
 
-  const refreshHostSettings = useCallback(
-    async (signal?: AbortSignal) => {
-      const seq = ++settingsSeqRef.current;
-      try {
-        const nextSettings = await client.getSettings({ signal });
-        if (
-          !signal?.aborted &&
-          seq === settingsSeqRef.current &&
-          nextSettings &&
-          typeof nextSettings === "object" &&
-          typeof nextSettings.config_digest === "string"
-        ) {
-          setHostSettings(nextSettings);
-        }
-      } catch {
-        // Best-effort preload; SettingsModal displays explicit errors if opened.
-      }
-    },
-    [client],
-  );
-
   const loadBootstrap = useCallback(
     async (signal?: AbortSignal) => {
       const seq = ++bootstrapSeqRef.current;
@@ -368,9 +332,9 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           setLoading(false);
         }
       }
-      await Promise.all([refreshInbox(signal), refreshHostSettings(signal)]);
+      await refreshInbox(signal);
     },
-    [client, refreshInbox, refreshHostSettings],
+    [client, refreshInbox],
   );
 
   useEffect(() => {
@@ -615,117 +579,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     return () => controller.abort();
   }, [client, activeLens, selectedRepoId, selectedPrdId, refreshTick]);
 
-  const upsertScoreJob = useCallback((repoId: string, job: ScoreJobStatusV2) => {
-    const existingList = scoreJobsByRepoRef.current[repoId] ?? [];
-    const prior = existingList.find((item) => item.job_id === job.job_id);
-    const nextList = [job, ...existingList.filter((item) => item.job_id !== job.job_id)].slice(0, 20);
-    setScoreJobsByRepoId((prev) => ({
-      ...prev,
-      [repoId]: [job, ...(prev[repoId] ?? []).filter((item) => item.job_id !== job.job_id)].slice(
-        0,
-        20,
-      ),
-    }));
-    if (prior?.state !== job.state) {
-      if (job.state === "succeeded") {
-        setRefreshTick((t) => t + 1);
-        setNoticeBanner(
-          `Score job ${job.job_id} finished (${job.scored_count ?? 0} task(s) scored).`,
-        );
-      } else if (job.state === "failed") {
-        setNoticeBanner(
-          `Score job ${job.job_id} failed: ${job.error_message ?? job.error_code ?? "error"}`,
-        );
-      }
-    }
-    scoreJobsByRepoRef.current = { ...scoreJobsByRepoRef.current, [repoId]: nextList };
-  }, []);
-
-  const mergeSyncedScoreJobs = useCallback((repoId: string, jobs: ScoreJobStatusV2[]) => {
-    setScoreJobsByRepoId((prev) => {
-      const existing = prev[repoId] ?? [];
-      const merged = [...jobs];
-      for (const local of existing) {
-        if (!merged.some((item) => item.job_id === local.job_id)) {
-          merged.push(local);
-        }
-      }
-      const next = merged.slice(0, 20);
-      if (
-        existing.length === next.length &&
-        existing.every((item, idx) => {
-          const candidate = next[idx];
-          return (
-            candidate !== undefined &&
-            item.job_id === candidate.job_id &&
-            item.state === candidate.state &&
-            item.scored_count === candidate.scored_count &&
-            item.finished_at === candidate.finished_at &&
-            (item.expansion_queue?.length ?? 0) === (candidate.expansion_queue?.length ?? 0)
-          );
-        })
-      ) {
-        return prev;
-      }
-      return { ...prev, [repoId]: next };
-    });
-  }, []);
-
-  const scoreSelectedTask = useMemo(
-    () =>
-      rightMode?.kind === "task" ? { prdId: rightMode.prdId, taskId: rightMode.taskId } : null,
-    [rightMode],
-  );
-
-  const handleSyncScoreJobs = useCallback(
-    (jobs: ScoreJobStatusV2[]) => {
-      if (selectedRepoId) {
-        mergeSyncedScoreJobs(selectedRepoId, jobs);
-      }
-    },
-    [selectedRepoId, mergeSyncedScoreJobs],
-  );
-
-  const activeRepoScoreJobs = selectedRepoId ? (scoreJobsByRepoId[selectedRepoId] ?? []) : [];
-  const hasRunningScoreJob = activeRepoScoreJobs.some(
-    (job) => job.state === "queued" || job.state === "running",
-  );
-
-  // Poll active background score jobs until terminal state (alongside score_job SSE frames)
-  useEffect(() => {
-    if (!selectedRepoId || !hasRunningScoreJob) {
-      return;
-    }
-    const repoId = selectedRepoId;
-    const seq = scoreJobsSeqRef.current;
-    const controller = new AbortController();
-
-    const pollPending = () => {
-      const pending = (scoreJobsByRepoRef.current[repoId] ?? []).filter(
-        (job) => job.state === "queued" || job.state === "running",
-      );
-      for (const job of pending) {
-        void client
-          .getScoreJob(repoId, job.job_id, { signal: controller.signal })
-          .then((updated) => {
-            if (controller.signal.aborted || seq !== scoreJobsSeqRef.current) {
-              return;
-            }
-            upsertScoreJob(repoId, updated);
-          })
-          .catch(() => {
-            // Keep polling on transient errors; SSE or next poll will refresh.
-          });
-      }
-    };
-
-    const timer = window.setInterval(pollPending, 600);
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-    };
-  }, [client, selectedRepoId, hasRunningScoreJob, upsertScoreJob]);
-
   const eventsUrl = useMemo(() => client.getEventsUrl(), [client]);
   const openEventsStream = useMemo<UseFrontierEventsOptions["openStream"]>(() => {
     if (createEventSource) {
@@ -837,9 +690,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         void refreshInbox();
       }
     },
-    onScoreJob: (job) => {
-      upsertScoreJob(job.repository_id, job);
-    },
   });
 
   const handleManualRefresh = useCallback(() => {
@@ -919,11 +769,9 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     bootstrapSeqRef.current += 1;
     selectionSeqRef.current += 1;
     inboxSeqRef.current += 1;
-    settingsSeqRef.current += 1;
     rightSeqRef.current += 1;
     conflictsSeqRef.current += 1;
     mergeCheckSeqRef.current += 1;
-    scoreJobsSeqRef.current += 1;
     previewSeqRef.current += 1;
     saveSeqRef.current += 1;
     casEpochRef.current += 1;
@@ -939,7 +787,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
 
     setCatalog(null);
     setInbox(null);
-    setHostSettings(null);
     setSelectedRepoId(null);
     setSelectedPrdId(null);
     setRightMode(null);
@@ -951,7 +798,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     setFrontierLog([]);
     setExecutionByTaskKey({});
     setExecutionMetadataByRepoId({});
-    setScoreJobsByRepoId({});
     setMergeCheckByTaskKey({});
     setMergeCheckLoadingByTaskKey({});
     setMergeCheckErrorByTaskKey({});
@@ -968,7 +814,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     setPaletteOpen(false);
     setSettingsOpen(false);
     setHostDiagnosticsOpen(false);
-    setScoreModalOpen(false);
     setCreatePrdModalOpen(false);
     setOpenRepoModalOpen(false);
     setLoading(true);
@@ -1066,7 +911,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       rightSeqRef.current += 1;
       conflictsSeqRef.current += 1;
       mergeCheckSeqRef.current += 1;
-      scoreJobsSeqRef.current += 1;
       previewSeqRef.current += 1;
       modalEpochRef.current += 1;
       loadedSnapshotRepoIdRef.current = null;
@@ -1095,7 +939,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       setCasConflict(null);
       setCasLoading(false);
       setPaletteOpen(false);
-      setScoreModalOpen(false);
       setCreatePrdModalOpen(false);
       casLatestTaskRef.current = null;
       casLatestPrdRef.current = null;
@@ -1426,36 +1269,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     [client, selectedRepoId],
   );
 
-  const handleRequestScore = useCallback(
-    async (request: ScorePreviewRequestV2) => {
-      const repoId = selectedRepoId;
-      if (!repoId || modalBusyRef.current) {
-        return;
-      }
-      const previewSeq = ++previewSeqRef.current;
-      setNoticeBanner(null);
-      setModalError(null);
-      setModalRetryBlocked(false);
-      try {
-        const preview = await client.previewScore(repoId, request);
-        if (previewSeq !== previewSeqRef.current || modalBusyRef.current) {
-          return;
-        }
-        setPendingModal({
-          kind: "score",
-          repoId,
-          preview,
-        });
-      } catch (err) {
-        if (previewSeq !== previewSeqRef.current) {
-          return;
-        }
-        setNoticeBanner(formatError(err, "Could not preview task scoring."));
-      }
-    },
-    [client, selectedRepoId],
-  );
-
   const handleRequestPlan = useCallback(
     async (prdId: string) => {
       const repoId = selectedRepoId;
@@ -1482,37 +1295,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           return;
         }
         setNoticeBanner(formatError(err, "Could not preview PRD planning."));
-      }
-    },
-    [client, selectedRepoId],
-  );
-
-  const handleRequestReviewTasks = useCallback(
-    async (prdId: string) => {
-      const repoId = selectedRepoId;
-      if (!repoId || modalBusyRef.current) {
-        return;
-      }
-      const previewSeq = ++previewSeqRef.current;
-      setNoticeBanner(null);
-      setModalError(null);
-      setModalRetryBlocked(false);
-      try {
-        const preview = await client.previewReviewTasks(repoId, { prd_id: prdId });
-        if (previewSeq !== previewSeqRef.current || modalBusyRef.current) {
-          return;
-        }
-        setPendingModal({
-          kind: "review_tasks",
-          repoId,
-          prdId,
-          preview,
-        });
-      } catch (err) {
-        if (previewSeq !== previewSeqRef.current) {
-          return;
-        }
-        setNoticeBanner(formatError(err, "Could not preview Promote Ready."));
       }
     },
     [client, selectedRepoId],
@@ -1614,15 +1396,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
             setActiveLens("workbench");
             setNoticeBanner(`Created PRD ${createdPrd.prd_id}.`);
           }
-        } else if (pendingModal.kind === "score") {
-          const scoreJob = await client.confirmScore(pendingModal.repoId, {
-            preview_id: payload.preview_id,
-            confirmed: true,
-          });
-          if (confirmEpoch === modalEpochRef.current) {
-            upsertScoreJob(pendingModal.repoId, scoreJob);
-            setNoticeBanner(`Dispatched scoring job ${scoreJob.job_id} (${scoreJob.state}).`);
-          }
         } else if (pendingModal.kind === "plan") {
           const planOutcome = await client.confirmPlan(pendingModal.repoId, {
             preview_id: payload.preview_id,
@@ -1631,18 +1404,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           if (confirmEpoch === modalEpochRef.current) {
             setNoticeBanner(
               `Planned ${planOutcome.tasks} task(s) across ${planOutcome.features} feature(s) in ${planOutcome.prd_id}.`,
-            );
-          }
-        } else if (pendingModal.kind === "review_tasks") {
-          const rtOutcome = await client.confirmReviewTasks(pendingModal.repoId, {
-            preview_id: payload.preview_id,
-            confirmed: true,
-          });
-          if (confirmEpoch === modalEpochRef.current) {
-            const promoted = rtOutcome.promoted_to_ready?.length ?? 0;
-            const blocked = rtOutcome.blocked?.length ?? 0;
-            setNoticeBanner(
-              `Promoted ${promoted} task(s) to ready${blocked > 0 ? ` (${blocked} blocked)` : ""}.`,
             );
           }
         } else if (pendingModal.kind === "claim_renew") {
@@ -1774,7 +1535,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         }
       }
     },
-    [client, pendingModal, modalRetryBlocked, upsertScoreJob],
+    [client, pendingModal, modalRetryBlocked],
   );
 
   const handleRequestPrdAction = useCallback(
@@ -2169,7 +1930,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     settingsOpen ||
     hostManagerOpen ||
     hostDiagnosticsOpen ||
-    scoreModalOpen ||
     createPrdModalOpen ||
     openRepoModalOpen;
 
@@ -2292,7 +2052,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       },
       {
         id: "action-settings",
-        label: "Open Global Settings & Harnesses",
+        label: "Open Global Settings",
         category: "Preference",
         onSelect: () => setSettingsOpen(true),
       },
@@ -2310,14 +2070,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         category: "Overseer",
         onSelect: () => setCreatePrdModalOpen(true),
       });
-      if (!unplannedList) {
-        items.push({
-          id: "action-score-tasks",
-          label: "Score Tasks & Inspect Expansion Queue",
-          category: "Overseer",
-          onSelect: () => setScoreModalOpen(true),
-        });
-      }
     }
     for (const host of hostStore.hosts) {
       if (host.id !== activeHost.id) {
@@ -2372,7 +2124,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     handleSelectHost,
     repositories,
     parsedSnapshot,
-    unplannedList,
     handleSelectRepository,
     handleSelectPrd,
     handleOpenPrdEditor,
@@ -2441,7 +2192,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         parsedSnapshot={parsedSnapshot}
         taskRevisions={snapshot?.task_revisions ?? {}}
         claimTelemetry={snapshot?.claim_telemetry ?? {}}
-        latestScoreJob={activeRepoScoreJobs[0] ?? null}
         loading={loading || snapshotLoading}
         selectedPrdId={selectedPrdId}
         selectedTaskKey={selectedTaskKey}
@@ -2455,12 +2205,8 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         onSelectPrd={handleSelectPrd}
         onOpenPrdEditor={handleOpenPrdEditor}
         onOpenCreatePrd={() => setCreatePrdModalOpen(true)}
-        onOpenScoreModal={() => setScoreModalOpen(true)}
         onRequestPlan={(prdId) => {
           void handleRequestPlan(prdId);
-        }}
-        onRequestPromoteReady={(prdId) => {
-          void handleRequestReviewTasks(prdId);
         }}
         onSelectTask={handleSelectTask}
         onRequestTransition={(task, action, version) => {
@@ -2656,11 +2402,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
             >
               Refresh
             </button>
-            {hostSettings?.llm_provider && (
-              <span className="mode-badge" title="Active host harness provider">
-                {hostSettings.llm_provider}
-              </span>
-            )}
             <button
               type="button"
               className="btn-secondary"
@@ -2751,14 +2492,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         open={settingsOpen}
         client={client}
         onClose={() => setSettingsOpen(false)}
-        onSaved={(outcome) => {
-          setHostSettings(outcome.settings);
-          setNoticeBanner(
-            outcome.updated_keys.length > 0
-              ? `Saved global settings (${outcome.updated_keys.join(", ")}).`
-              : "Saved global settings.",
-          );
-        }}
       />
 
       <HostManagerModal
@@ -2779,26 +2512,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         activeHost={activeHost}
         activeHostHasToken={Boolean(activeHostToken)}
         onClose={() => setHostDiagnosticsOpen(false)}
-      />
-
-      <ScoreModal
-        key={`score-${hostSwitchEpoch}-${selectedRepoId ?? "none"}`}
-        open={scoreModalOpen}
-        client={client}
-        repositoryId={selectedRepoId}
-        activePrdId={selectedPrdId}
-        selectedTask={scoreSelectedTask}
-        scoreJobs={activeRepoScoreJobs}
-        onClose={() => setScoreModalOpen(false)}
-        onPreviewScore={(req) => {
-          void handleRequestScore(req);
-        }}
-        onSyncScoreJobs={handleSyncScoreJobs}
-        onOpenTask={(prdId, taskId) => {
-          setSelectedPrdId(prdId);
-          setRightMode({ kind: "task", prdId, taskId });
-          setActiveLens("workbench");
-        }}
       />
 
       <CreatePrdModal

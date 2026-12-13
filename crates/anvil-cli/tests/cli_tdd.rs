@@ -129,49 +129,10 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     );
     assert_eq!(status_json["data"]["policy"]["strict_evidence_gate"], true);
 
-    // 3. PRD create -> review -> approve
-    let (ok, _) = run_json(
-        &state_dir,
-        &["prd", "create", "--id", "PRD-001", "--title", "CLI Core"],
-    );
-    assert!(ok);
-    let (ok, _) = run_json(&state_dir, &["prd", "review", "--id", "PRD-001"]);
-    assert!(ok);
-    let (ok, _) = run_json(
-        &state_dir,
-        &["prd", "review", "--id", "PRD-001", "--approve"],
-    );
-    assert!(ok);
-
-    // 4. Task create -> review -> ready (with 2 verification commands to exercise multi-cmd digest parity)
+    // A source-less task with multiple required commands exercises digest parity.
     let verify_cmd_1 = "printf 'cli-e2e-ok-1'";
     let verify_cmd_2 = "printf 'cli-e2e-ok-2'";
-    let (ok, _) = run_json(
-        &state_dir,
-        &[
-            "task",
-            "create",
-            "--id",
-            "T001",
-            "--prd",
-            "PRD-001",
-            "--title",
-            "Ship fast CLI",
-            "--acceptance-criterion",
-            "CLI executes full strict lifecycle cleanly",
-            "--verify-cmd",
-            verify_cmd_1,
-            "--verify-cmd",
-            verify_cmd_2,
-            "--conflict-file",
-            "crates/anvil-cli/src/main.rs",
-        ],
-    );
-    assert!(ok);
-    let (ok, _) = run_json(&state_dir, &["task", "review", "--id", "T001"]);
-    assert!(ok);
-    let (ok, _) = run_json(&state_dir, &["task", "ready", "--id", "T001"]);
-    assert!(ok);
+    seed_sourceless_task(&state_dir, &[verify_cmd_1, verify_cmd_2]);
 
     // A manually created PRD and task have no managed source.
     let (ok, packet) = run_json(&state_dir, &["packet", "T001"]);
@@ -182,7 +143,7 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
         verify_cmd_2
     );
 
-    // 5. Claim -> Progress-gated Renew -> Submit
+    // Claim and submit without a separate progress step.
     let (ok, claim) = run_json(
         &state_dir,
         &[
@@ -196,63 +157,6 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     );
     assert!(ok, "{claim}");
     assert_eq!(claim["data"]["isolation_action"], "non_git");
-
-    // Renew without observed file progress MUST no-op without extending lease
-    let (ok_renew_early, renew_early_json) = run_json(
-        &state_dir,
-        &[
-            "renew",
-            "CLM-0001",
-            "--actor",
-            "agent:worker",
-            "--ttl-secs",
-            "1800",
-        ],
-    );
-    assert!(ok_renew_early, "renew without progress should return no-op");
-    assert_eq!(renew_early_json["data"]["renewed"], false);
-    assert_eq!(renew_early_json["data"]["noop"], true);
-    assert_eq!(renew_early_json["data"]["claim"]["renewed_count"], 0);
-
-    let (ok, _) = run_json(
-        &state_dir,
-        &[
-            "progress",
-            "T001",
-            "--claim",
-            "CLM-0001",
-            "--actor",
-            "agent:worker",
-            "--phase",
-            "impl",
-            "--summary",
-            "Wired CLI commands",
-            "--file",
-            "crates/anvil-cli/src/main.rs",
-        ],
-    );
-    assert!(ok);
-
-    // Renew AFTER observed file progress succeeds
-    let (ok_renew, renew_json) = run_json(
-        &state_dir,
-        &[
-            "renew",
-            "CLM-0001",
-            "--actor",
-            "agent:worker",
-            "--ttl-secs",
-            "1800",
-        ],
-    );
-    assert!(ok_renew, "renew after progress should succeed");
-    assert_eq!(renew_json["data"]["renewed"], true);
-    assert_eq!(renew_json["data"]["claim"]["renewed_count"], 1);
-
-    // Reap smoke check (0 expired claims)
-    let (ok_reap, reap_json) = run_json(&state_dir, &["reap"]);
-    assert!(ok_reap);
-    assert_eq!(reap_json["data"]["reaped_count"], 0);
 
     let (ok, submit_json) = run_json(
         &state_dir,
@@ -399,7 +303,11 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     assert!(ok, "apply failed: {apply_json}");
     assert_eq!(apply_json["data"]["task_status"], "done");
 
-    // 11. Wipe SQLite projection and verify `anvil-rs replay --json`
+    // Replay must reproduce the entire lifecycle, including the signed decision.
+    let expected_count = fs::read_to_string(state_dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .count();
     for suffix in ["", "-wal", "-shm"] {
         let p = state_dir.join(format!("state.db{suffix}"));
         if p.exists() {
@@ -408,9 +316,9 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     }
     let (ok, replay_json) = run_json(&state_dir, &["replay"]);
     assert!(ok, "replay failed: {replay_json}");
-    assert!(replay_json["data"]["events_replayed"].as_u64().unwrap() >= 12);
+    assert_eq!(replay_json["data"]["events_replayed"], expected_count);
 
-    let (ok, task_json) = run_json(&state_dir, &["task", "show", "--id", "T001"]);
+    let (ok, task_json) = run_json(&state_dir, &["show", "T001"]);
     assert!(ok, "task show after replay failed: {task_json}");
     assert_eq!(task_json["data"]["status"], "done");
 }
@@ -550,6 +458,82 @@ Wire CLI command into consumer.
 - `printf 'cli-ok'`
 "#
     )
+}
+
+// Source-less and cross-PRD records cannot be expressed by a single parsed PRD.
+fn seed_ready_task(
+    store: &anvil_store::Store,
+    prd_id: &str,
+    id: &str,
+    checks: &[&str],
+    dependencies: &[&str],
+) {
+    use anvil_core::{ActorId, PrdId, TaskId, TaskStatus, Timestamp, VerificationContract};
+    let task_id = TaskId::new(id).unwrap();
+    let actor = ActorId::new("lead").unwrap();
+    store
+        .create_task(
+            anvil_store::CreateTaskInput {
+                task_id: task_id.clone(),
+                prd_id: PrdId::new(prd_id).unwrap(),
+                title: "Submit work".to_owned(),
+                acceptance_criteria: vec!["All checks pass".to_owned()],
+                conflict_files: vec![],
+                conflict_groups: vec![],
+                depends_on: dependencies
+                    .iter()
+                    .map(|id| TaskId::new(*id).unwrap())
+                    .collect(),
+                verification_contract: VerificationContract {
+                    required_commands: checks.iter().map(|check| check.to_string()).collect(),
+                    require_independent_verification: true,
+                    ..VerificationContract::default()
+                },
+            },
+            actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(&task_id, status, None, actor.clone(), Timestamp::now())
+            .unwrap();
+    }
+}
+
+fn seed_sourceless_task(state: &Path, checks: &[&str]) {
+    use anvil_core::{ActorId, PrdId, Timestamp, sha256_hex};
+    let store = anvil_store::Store::open(state).unwrap();
+    store
+        .create_prd(
+            PrdId::new("PRD-001").unwrap(),
+            "Submission",
+            sha256_hex(b"Submission"),
+            ActorId::new("lead").unwrap(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let (ok, reply) = run_json(state, &["prd", "approve", "--id", "PRD-001"]);
+    assert!(ok, "{reply}");
+    seed_ready_task(&store, "PRD-001", "T001", checks, &[]);
+}
+
+fn plan_source(repo: &Path, home: &str, slug: &str, source: &str, qualify: bool) {
+    let file = format!("{slug}.md");
+    fs::write(repo.join(&file), source).unwrap();
+    for args in [
+        &["prd", "parse", "--file", &file][..],
+        &["prd", "approve"],
+        if qualify {
+            &["plan", "--qualify"]
+        } else {
+            &["plan"]
+        },
+    ] {
+        let command = [&["--actor", "lead", "--json", "--prd", slug][..], args].concat();
+        let (ok, data, _, err) = run_cli_with_env(Some(repo), &[("HOME", home)], &command);
+        assert!(ok, "{command:?} {data} {err}");
+    }
 }
 
 #[test]
@@ -711,106 +695,21 @@ fn cli_prd_qualification_and_bare_id_disambiguation_never_cross_targets_default(
     );
     assert!(ok);
 
-    // Create & approve PRD-default and PRD-feature-x
-    for (prd, title) in [
-        ("PRD-default", "Default PRD"),
-        ("PRD-feature-x", "Feature X PRD"),
-    ] {
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--json", "--actor", "lead", "prd", "create", "--id", prd,
-                "--title", title,
-            ],
-        );
-        assert!(ok);
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--json", "--actor", "lead", "prd", "review", "--id", prd,
-            ],
-        );
-        assert!(ok);
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "--actor",
-                "lead",
-                "prd",
-                "review",
-                "--id",
-                prd,
-                "--approve",
-            ],
-        );
-        assert!(ok);
-    }
-
-    // Create default:T001, feature-x:T001, and unique feature-x:T002
-    for (tid, prd, title, file) in [
-        ("default:T001", "PRD-default", "Default task 1", "src/a.rs"),
-        (
-            "feature-x:T001",
-            "PRD-feature-x",
-            "Feature X task 1",
-            "src/b.rs",
-        ),
-        (
-            "feature-x:T002",
-            "PRD-feature-x",
-            "Feature X unique task 2",
-            "src/c.rs",
-        ),
-    ] {
-        let (ok, created, _, err) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "--actor",
-                "lead",
-                "task",
-                "create",
-                "--id",
-                tid,
-                "--prd",
-                prd,
-                "--title",
-                title,
-                "--acceptance-criterion",
-                "Passes verify",
-                "--verify-cmd",
-                "printf 'ok'",
-                "--conflict-file",
-                file,
-            ],
-        );
-        assert!(ok, "create {tid} failed: {created} / {err}");
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--json", "--actor", "lead", "task", "review", "--id", tid,
-            ],
-        );
-        assert!(ok);
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--json", "--actor", "lead", "task", "ready", "--id", tid,
-            ],
-        );
-        assert!(ok);
-    }
+    let source = sample_prd_markdown("Default");
+    plan_source(
+        &repo,
+        home,
+        "default",
+        source.split("### T002").next().unwrap(),
+        true,
+    );
+    plan_source(
+        &repo,
+        home,
+        "feature-x",
+        &sample_prd_markdown("Feature X").replace("src/core.rs", "src/x.rs"),
+        true,
+    );
 
     // 1. Bare `show T001` WITHOUT `--prd` MUST fail with `ambiguous_task_id` listing candidates!
     let (ok_amb, amb_json, _, _) = run_cli_with_env(
@@ -828,11 +727,11 @@ fn cli_prd_qualification_and_bare_id_disambiguation_never_cross_targets_default(
             "feature-x:T001 (prd=PRD-feature-x)",
         ]
     );
-    for command in [["proof", "export"], ["conflicts", "--task"]] {
+    {
         let (ok, result, _, _) = run_cli_with_env(
             None,
             &[("HOME", home)],
-            &["--cwd", repo_s, "--json", command[0], command[1], "T001"],
+            &["--cwd", repo_s, "--json", "proof", "export", "T001"],
         );
         assert!(!ok);
         assert_eq!(
@@ -939,10 +838,8 @@ fn prepare_project(source: &str) -> tempfile::TempDir {
     for args in [
         &["init"][..],
         &["prd", "parse"],
-        &["prd", "review"],
-        &["prd", "review", "--approve"],
+        &["prd", "approve"],
         &["plan"],
-        &["review", "tasks", "--ready"],
     ] {
         lease_command(repo.path(), "lead", args, true);
     }
@@ -1011,12 +908,12 @@ fn gap_trust_12_release_requires_ownership_or_explicit_force_and_reason() {
 }
 
 #[test]
-fn gap_surface_12_claim_and_renew_return_the_holder_and_a_runnable_remedy() {
+fn gap_surface_12_claim_and_release_return_the_holder_and_a_runnable_remedy() {
     let temp = claimed_project();
     let repo = temp.path();
     for (args, kind) in [
         (["claim", "T001"], RefusalKind::ClaimConflict),
-        (["renew", "CLM-A"], RefusalKind::ClaimNotHolder),
+        (["release", "CLM-A"], RefusalKind::ClaimNotHolder),
     ] {
         let result = lease_command(repo, "worker-b", &args, false);
         assert_lease_refusal(repo, repo, &result, kind, "worker-a");
@@ -1051,19 +948,7 @@ fn active_session_rejects_same_actor_before_submission_or_release() {
         "printf 'core-ok'",
     ];
     for session in [&[][..], &["--session-id", "unrelated"]] {
-        for command in [
-            &submit[..],
-            &[
-                "progress",
-                "T001",
-                "--phase",
-                "build",
-                "--summary",
-                "editing",
-            ],
-            &["renew", "CLM-A"],
-            &["release", "CLM-A"],
-        ] {
+        for command in [&submit[..], &["release", "CLM-A"]] {
             let mut args = command.to_vec();
             args.extend_from_slice(session);
             let refusal = run(&args, false);
@@ -1083,32 +968,8 @@ fn active_session_rejects_same_actor_before_submission_or_release() {
 fn active_sessionless_claim_remains_usable_from_a_harness() {
     let temp = claimed_project();
     let repo = temp.path();
-    let context = anvil_core::sha256_hex(b"source review");
     for args in [
-        &[
-            "progress",
-            "T001",
-            "--phase",
-            "build",
-            "--summary",
-            "edited core",
-            "--file",
-            "src/core.rs",
-        ][..],
-        &["renew", "CLM-A"],
-        &[
-            "progress",
-            "T001",
-            "--phase",
-            "review",
-            "--summary",
-            "reviewed core",
-            "--attest",
-            "--context-sha256",
-            &context,
-        ],
-        &["renew", "CLM-A"],
-        &["submit", "T001", "--cmd", "printf 'core-ok'"],
+        &["submit", "T001", "--cmd", "printf 'core-ok'"][..],
         &["release", "CLM-A"],
     ] {
         let mut command = vec!["--json", "--actor", "worker-a"];
@@ -1122,13 +983,6 @@ fn active_sessionless_claim_remains_usable_from_a_harness() {
             &command,
         );
         assert!(ok, "{args:?} {result} {stderr}");
-        if args[0] == "renew" {
-            assert_eq!(result["data"]["renewed"], true, "{result}");
-            assert!(result["data"]["claim"]["session_id"].is_null());
-        }
-        if args.contains(&"--attest") {
-            assert_eq!(result["data"]["attested"], true, "{result}");
-        }
     }
 }
 
@@ -1156,7 +1010,7 @@ fn active_session_force_release_requires_a_reason_even_for_the_same_actor() {
     let status = run(&["status"], true);
     let state = status["data"]["state_dir"].as_str().unwrap();
     anvil_store::Store::replay_from_empty(state).unwrap();
-    let stale = run(&["renew", "CLM-A", "--session-id", "original"], false);
+    let stale = run(&["release", "CLM-A", "--session-id", "original"], false);
     assert_eq!(stale["error"]["code"], "stale_claim", "{stale}");
     assert!(stale.to_string().contains("session ended"), "{stale}");
     let reclaimed = run(&["claim", "T001", "--session-id", "original"], false);
@@ -1180,7 +1034,7 @@ fn active_session_force_release_requires_a_reason_even_for_the_same_actor() {
 }
 
 #[test]
-fn progress_only_revives_an_expired_lease_for_the_same_holder_generation_and_session() {
+fn work_only_revives_an_expired_lease_for_the_same_holder_generation_and_session() {
     use anvil_core::{ActorId, ClaimId, TaskId, Timestamp};
     use anvil_store::{ClaimIdentity, ClaimTaskInput, Store};
 
@@ -1214,28 +1068,19 @@ fn progress_only_revives_an_expired_lease_for_the_same_holder_generation_and_ses
         lookup(&["prd", "list"])["prds"][0]["holders"],
         serde_json::json!([])
     );
-    let progress = |actor: &str, generation: &str, session: &str, success| {
-        lease_command(
-            repo,
-            actor,
-            &[
-                "progress",
-                "T001",
-                "--phase",
-                "build",
-                "--summary",
-                "checkpoint",
-                "--expected-generation",
-                generation,
-                "--session-id",
-                session,
-            ],
-            success,
-        )
+    let resume = |actor: &str, generation: u64, session: &str| {
+        store.resume_for_work(anvil_store::RenewClaimInput {
+            claim_id: claim_id.clone(),
+            actor: ActorId::new(actor).unwrap(),
+            expected_generation: Some(generation),
+            session_id: Some(session.to_owned()),
+            lease_ttl_secs: 600,
+            now: Timestamp::now(),
+        })
     };
-    progress("worker-b", "1", "test-worker", false);
-    progress("worker-a", "2", "test-worker", false);
-    progress("worker-a", "1", "wrong-worker", false);
+    assert!(resume("worker-b", 1, "test-worker").is_err());
+    assert!(resume("worker-a", 2, "test-worker").is_err());
+    assert!(resume("worker-a", 1, "wrong-worker").is_err());
     assert_eq!(store.get_claim(&claim_id).unwrap(), expired);
     store
         .reap_stale_claims(ActorId::new("other").unwrap(), Timestamp::now())
@@ -1251,35 +1096,11 @@ fn progress_only_revives_an_expired_lease_for_the_same_holder_generation_and_ses
             "--cmd",
             "pytest --collect-only",
         ],
-        &[
-            "progress",
-            "T001",
-            "--session-id",
-            "test-worker",
-            "--phase",
-            "build",
-            "--summary",
-            "checkpoint",
-            "--attest",
-        ],
-        &[
-            "progress",
-            "T001",
-            "--session-id",
-            "test-worker",
-            "--phase",
-            "build",
-            "--summary",
-            "checkpoint",
-            "--attest",
-            "--context-sha256",
-            "bad",
-        ],
     ] {
         lease_command(repo, "worker-a", args, false);
         assert_eq!(store.canonical_snapshot().unwrap(), before, "{args:?}");
     }
-    progress("worker-a", "1", "test-worker", true);
+    resume("worker-a", 1, "test-worker").unwrap();
     let renewed = store.get_claim(&claim_id).unwrap();
     assert!(renewed.lease_expires_at > Timestamp::now());
     assert_eq!(renewed.generation, expired.generation);
@@ -1347,16 +1168,6 @@ fn handoff_survives_an_intervening_holder_and_a_session_change() {
         for args in [
             &["claim", "T001", "--session-id", "original"][..],
             &[
-                "progress",
-                "T001",
-                "--session-id",
-                "original",
-                "--phase",
-                "build",
-                "--summary",
-                "checking",
-            ],
-            &[
                 "submit",
                 "T001",
                 "--session-id",
@@ -1380,19 +1191,21 @@ fn handoff_survives_an_intervening_holder_and_a_session_change() {
         }
         assert!(!repo.join("stale-command-ran").exists());
         if session.is_none() {
-            let progress = [
-                "progress",
-                "T001",
-                "--phase",
-                "build",
-                "--summary",
-                "checking",
-            ];
             for identity in [
                 &["--session-id", "unrelated"][..],
                 &["--session-id", "original", "--claim", "CLM-B"],
             ] {
-                lease_command(repo, "worker-a", &[&progress[..], identity].concat(), true);
+                let rejected = lease_command(
+                    repo,
+                    "worker-a",
+                    &[&["submit", "T001"][..], identity].concat(),
+                    false,
+                );
+                assert_eq!(
+                    rejected["error"]["code"],
+                    RefusalKind::MissingEvidence.code(),
+                    "{rejected}"
+                );
             }
         }
     }
@@ -1439,28 +1252,13 @@ fn handoff_command_reclaims_the_correct_task_across_prds() {
     let repo = temp.path();
     force_handoff(repo, "CLM-A");
     lease_command(repo, "lead", &["plan", "--qualify"], true);
-    let prd = "PRD-other";
-    for args in [
-        &["prd", "create", "--id", prd, "--title", "Other"][..],
-        &["prd", "review", "--id", prd],
-        &["prd", "review", "--id", prd, "--approve"],
-        &[
-            "task",
-            "create",
-            "--id",
-            "other:T001",
-            "--prd",
-            prd,
-            "--title",
-            "Other task",
-            "--acceptance-criterion",
-            "Passes check",
-            "--verify-cmd",
-            "printf ok",
-        ],
-    ] {
-        lease_command(repo, "lead", args, true);
-    }
+    plan_source(
+        repo,
+        repo.to_str().unwrap(),
+        "other",
+        &sample_prd_markdown("Other"),
+        true,
+    );
     let store = reclaim_using_store_remedy(repo, "T001", "PRD-default");
     let sibling = anvil_core::TaskId::new("default:T001").unwrap();
     assert!(store.get_task(&sibling).unwrap().active_claim_id.is_none());
@@ -1473,10 +1271,8 @@ fn handoff_command_preserves_a_prd_slug_that_is_also_an_alias() {
     let prd = "PRD-prd";
     for args in [
         &["prd", "parse", "--id", prd, "--file", "prd.md"][..],
-        &["prd", "review", "--id", prd],
-        &["prd", "review", "--id", prd, "--approve"],
+        &["prd", "approve", "--id", prd],
         &["plan", "--prd", prd],
-        &["review", "tasks", "--ready", "--prd", prd],
     ] {
         lease_command(repo, "lead", args, true);
     }
@@ -1538,29 +1334,6 @@ fn reclaim_using_store_remedy(repo: &Path, id: &str, prd: &str) -> anvil_store::
     if task.prd_prefix().is_none() {
         let unscoped = lease_command(repo, "worker-a", &["show", id], false);
         assert_eq!(unscoped["error"]["code"], "ambiguous_task_id");
-        lease_command(
-            repo,
-            "worker-a",
-            &[
-                "progress",
-                id,
-                "--prd",
-                prd,
-                "--claim",
-                active.as_str(),
-                "--phase",
-                "build",
-                "--summary",
-                "resumed work",
-                "--file",
-                "src/core.rs",
-            ],
-            true,
-        );
-        assert_eq!(
-            store.get_task(&task).unwrap().status,
-            anvil_core::TaskStatus::InProgress
-        );
     }
     let submit = lease_command(
         repo,
@@ -1624,8 +1397,12 @@ fn gap_chk_23_stale_holder_receives_the_forced_handoff_record() {
     let temp = claimed_project();
     let repo = temp.path();
     let released_at = force_handoff(repo, "CLM-A");
-    let progress = ["progress", "T001", "--phase", "build", "--summary", "stale"];
-    let stale = lease_command(repo, "worker-a", &progress, false);
+    let stale = lease_command(
+        repo,
+        "worker-a",
+        &["submit", "T001", "--cmd", "mkdir stale-command-ran"],
+        false,
+    );
     assert_lease_refusal(repo, repo, &stale, RefusalKind::StaleClaim, "operator");
     assert!(
         stale["error"]["detail"]
@@ -1640,12 +1417,10 @@ fn gap_chk_23_stale_holder_receives_the_forced_handoff_record() {
         true,
     );
     for args in [
-        &["renew", "CLM-A"][..],
-        &["release", "CLM-A"],
+        &["release", "CLM-A"][..],
         &["claim", "T001"],
         &["claim", "T001", "--claim-id", "CLM-A"],
         &["claim", "T001", "--acknowledge-release", "CLM-A"],
-        &progress,
         &["submit", "T001", "--cmd", "mkdir stale-command-ran"],
     ] {
         let result = lease_command(repo, "worker-a", args, false);
@@ -1660,7 +1435,7 @@ fn gap_chk_23_stale_holder_receives_the_forced_handoff_record() {
     let (ok, _, _, stderr) = run_cli_with_env(
         Some(repo),
         &[("HOME", repo.to_str().unwrap())],
-        &["--actor", "worker-a", "renew", "CLM-A"],
+        &["--actor", "worker-a", "release", "CLM-A"],
     );
     assert!(!ok);
     for required in [
@@ -1696,90 +1471,11 @@ fn cli_captures_harness_session_and_worktree_identity_and_rich_conflict_diagnost
         &["--cwd", repo_s, "--json", "init", "--name", "Identity Test"],
     );
     assert!(ok);
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "prd",
-            "create",
-            "--id",
-            "PRD-default",
-            "--title",
-            "Default",
-        ],
-    );
-    assert!(ok);
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "prd",
-            "review",
-            "--id",
-            "PRD-default",
-        ],
-    );
-    assert!(ok);
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "prd",
-            "review",
-            "--id",
-            "PRD-default",
-            "--approve",
-        ],
-    );
-    assert!(ok);
-
-    for (tid, title) in [("T001", "Shared file 1"), ("T002", "Shared file 2")] {
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "task",
-                "create",
-                "--id",
-                tid,
-                "--prd",
-                "PRD-default",
-                "--title",
-                title,
-                "--acceptance-criterion",
-                "Passes",
-                "--verify-cmd",
-                "printf 'ok'",
-                "--conflict-file",
-                "src/shared.rs",
-            ],
-        );
-        assert!(ok);
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &["--cwd", repo_s, "--json", "task", "review", "--id", tid],
-        );
-        assert!(ok);
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &["--cwd", repo_s, "--json", "task", "ready", "--id", tid],
-        );
-        assert!(ok);
-    }
+    let source = sample_prd_markdown("Default")
+        .replace("**Dependencies:** T001", "")
+        .replace("src/core.rs", "src/shared.rs")
+        .replace("src/cli.rs", "src/shared.rs");
+    plan_source(&repo, home, "default", &source, false);
 
     // Claim T001 with harness + session + session_tag metadata (`OQ001`)
     let (ok, claim_json, _, err) = run_cli_with_env(
@@ -1816,7 +1512,7 @@ fn cli_captures_harness_session_and_worktree_identity_and_rich_conflict_diagnost
             ("ANVIL_SESSION_ID", "sess-beta-77"),
         ],
         &[
-            "--cwd", repo_s, "--json", "--actor", "worker-b", "task", "claim", "T002",
+            "--cwd", repo_s, "--json", "--actor", "worker-b", "claim", "T002",
         ],
     );
     assert!(!ok_conflict);
@@ -1869,26 +1565,9 @@ fn cli_rich_prd_templates_are_offline_parseable_and_described() {
         assert!(result.status.success(), "{args:?}: {result:?}");
         String::from_utf8(result.stdout).unwrap()
     };
-    let manifest: Value = serde_json::from_str(&offline(&["describe", "--json"])).unwrap();
-    for path in ["prd template", "prd assess"] {
-        let flags = manifest["data"]["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|cmd| cmd["path"] == path)
-            .unwrap_or_else(|| panic!("missing {path}"))["flags"]
-            .as_array()
-            .unwrap();
-        let profile = flags.iter().find(|flag| flag["long"] == "profile").unwrap();
-        assert_eq!(
-            profile["possible_values"],
-            serde_json::json!(["lean", "standard", "rich"])
-        );
-        if path == "prd template" {
-            for name in ["title", "output", "force"] {
-                assert!(flags.iter().any(|flag| flag["long"] == name), "{name}");
-            }
-        }
+    let help = offline(&["prd", "template", "--help"]);
+    for flag in ["--profile", "--title", "--output", "--force"] {
+        assert!(help.contains(flag), "{help}");
     }
     assert_eq!(
         offline(&["prd", "template"]),
@@ -2065,15 +1744,23 @@ fn cli_rich_prd_show_withholds_markdown_when_resolved_destinations_need_redactio
 }
 
 #[test]
-fn cli_rich_prd_assess_never_substitutes_the_checkout_default_for_a_named_prd() {
+fn cli_rich_prd_show_never_substitutes_the_checkout_default_for_a_named_prd() {
     let temp = rich_prd_checkout();
     let repo = temp.path().join("repo");
-    let home = temp.path().join("home");
     let default = sample_prd_markdown("Default");
     let release = sample_prd_markdown("Release");
     fs::write(repo.join("prd.md"), &default).unwrap();
     fs::write(repo.join("release.md"), &release).unwrap();
-    let assess = ["prd", "assess", "--profile", "rich", "--json"];
+    run_rich_prd(&temp, &["prd", "parse", "--json"]);
+    let assess = [
+        "prd",
+        "show",
+        "--id",
+        "default",
+        "--profile",
+        "rich",
+        "--json",
+    ];
     let (initial, _) = run_rich_prd(&temp, &assess);
     assert_eq!(initial["prd_id"], "PRD-default");
     assert_eq!(
@@ -2094,13 +1781,10 @@ fn cli_rich_prd_assess_never_substitutes_the_checkout_default_for_a_named_prd() 
     );
     fs::remove_file(parsed["managed_prd_path"].as_str().unwrap()).unwrap();
     for option in ["--id", "--prd"] {
-        let args = [&assess[..], &[option, "v4"]].concat();
-        let (ok, error, _, _) =
-            run_cli_with_env(Some(&repo), &[("HOME", home.to_str().unwrap())], &args);
-        assert!(!ok, "{option} v4 must not use the default PRD");
-        assert_eq!(error["error"]["code"], "not_found");
-        let (explicit, _) = run_rich_prd(&temp, &[&args[..], &["--file", "release.md"]].concat());
-        assert_eq!(explicit["source_sha256"], parsed["source_sha256"]);
+        let (shown, _) = run_rich_prd(&temp, &["prd", "show", option, "v4", "--json"]);
+        assert_eq!(shown["source_sha256"], parsed["source_sha256"]);
+        assert_eq!(shown.get("readiness"), Some(&Value::Null));
+        assert_eq!(shown.get("open_decisions"), Some(&Value::Null));
     }
     let (fallback, _) = run_rich_prd(&temp, &assess);
     assert_eq!(fallback, initial);
@@ -2135,12 +1819,12 @@ fn cli_rich_prd_profiles_and_show_follow_only_the_current_managed_revision() {
         shown["rich_context"]["sections"].as_array().unwrap().len(),
         6
     );
-    let rich = ["prd", "assess", "--profile", "rich"];
+    let rich = ["prd", "show", "--profile", "rich"];
     let assessment = data(&rich);
     assert_eq!(assessment["source_sha256"], first["source_sha256"]);
     assert_eq!(assessment, data(&rich));
-    assert_eq!(assessment["advisory_only"], true);
-    let report = &assessment["report"];
+    assert_eq!(assessment["readiness"]["advisory_only"], true);
+    let report = &assessment["readiness"];
     assert_eq!(report["profile"], "rich");
     assert_eq!(report["rich_sections_present"].as_array().unwrap().len(), 6);
     let findings = report["findings"].as_array().unwrap();
@@ -2163,18 +1847,18 @@ fn cli_rich_prd_profiles_and_show_follow_only_the_current_managed_revision() {
         );
         assert!(human.contains(code), "{human}");
     }
-    let standard = data(&["prd", "assess"]);
-    assert_eq!(standard, data(&["prd", "assess", "--profile", "standard"]));
-    assert_eq!(standard["report"]["profile"], "standard");
-    let lean = data(&["prd", "assess", "--profile", "lean"]);
-    assert_eq!(lean["report"]["profile"], "lean");
+    let standard = data(&["prd", "show"]);
+    assert_eq!(standard, data(&["prd", "show", "--profile", "standard"]));
+    assert_eq!(standard["readiness"]["profile"], "standard");
+    let lean = data(&["prd", "show", "--profile", "lean"]);
+    assert_eq!(lean["readiness"]["profile"], "lean");
     for result in [standard, lean] {
         assert!(!result.to_string().contains("BR-RICH-"));
     }
     let (ok, error, _, _) = run_cli_with_env(
         Some(&repo),
         &[("HOME", home.to_str().unwrap())],
-        &["prd", "assess", "--profile", "release", "--json"],
+        &["prd", "show", "--profile", "release", "--json"],
     );
     assert!(!ok);
     assert_eq!(error["error"]["code"], "invalid_input");
@@ -2207,7 +1891,7 @@ Pilot with editors and disable saves if latency grows.
 ";
     fs::write(repo.join("draft.md"), completed).unwrap();
     assert_eq!(parse()["revision"], 2);
-    assert_eq!(data(&rich)["report"]["findings"], serde_json::json!([]));
+    assert_eq!(data(&rich)["readiness"]["findings"], serde_json::json!([]));
     let current = show();
     assert_eq!(current["revision"], 2);
     assert_eq!(
@@ -2253,7 +1937,7 @@ Pilot with editors and disable saves if latency grows.
 }
 
 #[test]
-fn cli_full_surface_prd_parse_plan_score_next_packet_preflight_snapshot_drift_and_proof() {
+fn cli_full_surface_prd_parse_plan_next_packet_preflight_snapshot_and_proof() {
     let temp = tempfile::tempdir().unwrap();
     let fake_home = temp.path().join("home");
     let repo = temp.path().join("repo");
@@ -2265,7 +1949,7 @@ fn cli_full_surface_prd_parse_plan_score_next_packet_preflight_snapshot_drift_an
     let prd_file = repo.join("prd.md");
     fs::write(&prd_file, sample_prd_markdown("Full Surface")).unwrap();
 
-    // 1. init -> prd parse --file -> prd assess -> prd show -> prd review --approve
+    // Initialize, parse, inspect and approve the current PRD.
     let (ok, _, _, _) = run_cli_with_env(
         None,
         &[("HOME", home)],
@@ -2297,14 +1981,6 @@ fn cli_full_surface_prd_parse_plan_score_next_packet_preflight_snapshot_drift_an
             .ends_with("PRD-default.md")
     );
 
-    let (ok, assess_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "prd", "assess"],
-    );
-    assert!(ok, "prd assess failed: {assess_json} / {err}");
-    assert_eq!(assess_json["command"], "prd");
-
     let (ok, prd_show_json, _, err) = run_cli_with_env(
         None,
         &[("HOME", home)],
@@ -2317,27 +1993,12 @@ fn cli_full_surface_prd_parse_plan_score_next_packet_preflight_snapshot_drift_an
         None,
         &[("HOME", home)],
         &[
-            "--cwd", repo_s, "--json", "--actor", "lead", "prd", "review",
-        ],
-    );
-    assert!(ok);
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "prd",
-            "review",
-            "--approve",
+            "--cwd", repo_s, "--json", "--actor", "lead", "prd", "approve",
         ],
     );
     assert!(ok);
 
-    // 2. plan -> score -> review tasks --ready -> list (compact vs --full) -> next
+    // Plan and inspect the ready queue in compact and full modes.
     let (ok, plan_json, _, err) = run_cli_with_env(
         None,
         &[("HOME", home)],
@@ -2345,24 +2006,6 @@ fn cli_full_surface_prd_parse_plan_score_next_packet_preflight_snapshot_drift_an
     );
     assert!(ok, "plan failed: {plan_json} / {err}");
     assert_eq!(plan_json["data"]["created_count"], 2);
-
-    let (ok, score_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "score"],
-    );
-    assert!(ok, "score failed: {score_json} / {err}");
-    assert_eq!(score_json["data"]["scores"].as_array().unwrap().len(), 2);
-
-    let (ok, rev_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--json", "--actor", "lead", "review", "tasks", "--ready",
-        ],
-    );
-    assert!(ok, "review tasks --ready failed: {rev_json} / {err}");
-    assert_eq!(rev_json["data"]["ready_count"], 2);
 
     // Compact list vs --full list
     let (ok, list_compact, _, _) = run_cli_with_env(
@@ -2390,7 +2033,7 @@ fn cli_full_surface_prd_parse_plan_score_next_packet_preflight_snapshot_drift_an
     assert!(ok, "next failed: {next_json} / {err}");
     assert_eq!(next_json["data"]["offered_task_id"], "T001");
 
-    // 3. packet + packet --attempt + evidence-preflight + drift + snapshot create/verify/restore
+    // Packet, evidence preflight and snapshot recovery.
     let (ok, pkt_json, _, err) = run_cli_with_env(
         None,
         &[("HOME", home)],
@@ -2430,14 +2073,6 @@ fn cli_full_surface_prd_parse_plan_score_next_packet_preflight_snapshot_drift_an
     assert!(ok, "evidence-preflight failed: {pre_json} / {err}");
     assert_eq!(pre_json["data"]["gate_preview"]["passed"], false);
 
-    let (ok, drift_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "drift"],
-    );
-    assert!(ok, "drift failed: {drift_json} / {err}");
-    assert_eq!(drift_json["data"]["summary"]["total"], 0);
-
     let backup_dir = temp.path().join("backup-1");
     let restore_dir = temp.path().join("restored-state");
     let (ok, snap_json, _, err) = run_cli_with_env(
@@ -2454,19 +2089,11 @@ fn cli_full_surface_prd_parse_plan_score_next_packet_preflight_snapshot_drift_an
         ],
     );
     assert!(ok, "snapshot create failed: {snap_json} / {err}");
-    let (ok, ver_snap, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "snapshot",
-            "verify",
-            backup_dir.to_str().unwrap(),
-        ],
+    let manifest = anvil_store::verify_snapshot_backup(&backup_dir).unwrap();
+    assert_eq!(
+        snap_json["data"]["manifest"],
+        serde_json::to_value(manifest).unwrap()
     );
-    assert!(ok, "snapshot verify failed: {ver_snap} / {err}");
     let (ok, rest_snap, _, err) = run_cli_with_env(
         None,
         &[("HOME", home)],
@@ -2494,7 +2121,7 @@ fn cli_full_surface_prd_parse_plan_score_next_packet_preflight_snapshot_drift_an
 }
 
 #[test]
-fn cli_bulk_prd_approval_delegated_n_ge_3_policy_and_batch_closeout() {
+fn cli_delegated_approval_requires_three_independent_receipts() {
     let temp = tempfile::tempdir().unwrap();
     let fake_home = temp.path().join("home");
     let repo = temp.path().join("repo");
@@ -2538,77 +2165,8 @@ fn cli_bulk_prd_approval_delegated_n_ge_3_policy_and_batch_closeout() {
     );
     assert!(ok, "init with delegated N=3 failed: {err}");
 
-    // 2. Create 2 PRDs and move both to `reviewed`, then test explicit bulk PRD approval!
-    for (id, title) in [("PRD-wave-1", "Wave 1"), ("PRD-wave-2", "Wave 2")] {
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--json", "prd", "create", "--id", id, "--title", title,
-            ],
-        );
-        assert!(ok);
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &["--cwd", repo_s, "--json", "prd", "review", "--id", id],
-        );
-        assert!(ok);
-    }
-
-    // Preview WITHOUT --confirm MUST NOT mutate PRDs!
-    let (ok_prev, prev_bulk, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "human:lead",
-            "prd",
-            "approve-bulk",
-            "--prds",
-            "PRD-wave-1,PRD-wave-2",
-        ],
-    );
-    assert!(
-        !ok_prev,
-        "bulk approval without --confirm must fail closed (preview only)"
-    );
-    let expected = RefusalKind::ApprovalRequired;
-    assert_eq!(prev_bulk["error"]["code"], expected.code());
-    assert_eq!(
-        prev_bulk["error"]["next_command"].as_str(),
-        expected.next_command()
-    );
-    let preview = prev_bulk["error"]["detail"].as_str().unwrap();
-    assert!(preview.contains("--confirm"));
-    assert!(preview.contains("PRD-wave-1") && preview.contains("PRD-wave-2"));
-
-    // WITH --confirm approves both PRDs cleanly!
-    let (ok_bulk, bulk_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "human:lead",
-            "prd",
-            "approve-bulk",
-            "--prds",
-            "PRD-wave-1,PRD-wave-2",
-            "--confirm",
-        ],
-    );
-    assert!(
-        ok_bulk,
-        "bulk approval with --confirm failed: {bulk_json} / {err}"
-    );
-    assert_eq!(bulk_json["data"]["approved"].as_array().unwrap().len(), 2);
-
+    let source = sample_prd_markdown("Campaign").replace("printf 'core-ok'", "printf 'wave-ok'");
+    plan_source(&repo, home, "default", &source, false);
     // 3. Setup keys & trust lists for verifier + delegated coordinator signer
     let v_keys = temp.path().join("v-keys");
     let r_keys = temp.path().join("r-keys");
@@ -2651,51 +2209,7 @@ fn cli_bulk_prd_approval_delegated_n_ge_3_policy_and_batch_closeout() {
     )
     .unwrap();
 
-    // Create 3 tasks: T001 (delegated N=3 apply), T002 & T003 (batch supersede closeout)
-    for (tid, file) in [
-        ("T001", "src/1.rs"),
-        ("T002", "src/2.rs"),
-        ("T003", "src/3.rs"),
-    ] {
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "task",
-                "create",
-                "--id",
-                tid,
-                "--prd",
-                "PRD-wave-1",
-                "--title",
-                "Task",
-                "--acceptance-criterion",
-                "Verified",
-                "--verify-cmd",
-                "printf 'wave-ok'",
-                "--conflict-file",
-                file,
-            ],
-        );
-        assert!(ok);
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &["--cwd", repo_s, "--json", "task", "review", "--id", tid],
-        );
-        assert!(ok);
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &["--cwd", repo_s, "--json", "task", "ready", "--id", tid],
-        );
-        assert!(ok);
-    }
-
-    // Claim -> progress -> submit -> verify T001
+    // Claim, submit and verify under the delegated policy.
     let (ok, c1, _, _) = run_cli_with_env(
         None,
         &[("HOME", home)],
@@ -2712,26 +2226,6 @@ fn cli_bulk_prd_approval_delegated_n_ge_3_policy_and_batch_closeout() {
         ],
     );
     assert!(ok, "claim T001 failed: {c1}");
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "builder-1",
-            "progress",
-            "T001",
-            "--phase",
-            "impl",
-            "--summary",
-            "done",
-            "--file",
-            "src/1.rs",
-        ],
-    );
-    assert!(ok);
     let (ok, sub1, _, err) = run_cli_with_env(
         None,
         &[("HOME", home)],
@@ -2884,27 +2378,21 @@ fn cli_bulk_prd_approval_delegated_n_ge_3_policy_and_batch_closeout() {
         "3 distinct-angle delegated receipts should pass: {three_json} / {err}"
     );
     assert_eq!(three_json["data"]["task_status"], "done");
-
-    // 4. Batch supersede closeout across T002 and T003!
-    let (ok_sup, sup_json, _, err) = run_cli_with_env(
-        None,
+    // Close the remaining work without accepting it.
+    let (ok, closed, _, err) = run_cli_with_env(
+        Some(&repo),
         &[("HOME", home)],
         &[
-            "--cwd",
-            repo_s,
             "--json",
-            "--actor",
-            "coord-lead",
-            "task",
-            "supersede",
+            "apply",
             "T002",
-            "T003",
-            "--reason",
-            "Superseded by wave-2 architecture",
+            "--supersede",
+            "--rationale",
+            "Replaced by follow-up",
         ],
     );
-    assert!(ok_sup, "batch supersede failed: {sup_json} / {err}");
-    assert_eq!(sup_json["data"]["closed"].as_array().unwrap().len(), 2);
+    assert!(ok, "{closed} {err}");
+    assert_eq!(closed["data"]["closed"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -2947,16 +2435,11 @@ fn cli_anti_gaming_offline_proof_verify_and_disabled_delegated_policy_fail_close
         "status",
         "prd",
         "plan",
-        "score",
-        "review",
         "next",
         "show",
         "list",
-        "task",
+        "add",
         "claim",
-        "progress",
-        "renew",
-        "reap",
         "release",
         "packet",
         "evidence-preflight",
@@ -2965,7 +2448,6 @@ fn cli_anti_gaming_offline_proof_verify_and_disabled_delegated_policy_fail_close
         "apply",
         "replay",
         "snapshot",
-        "drift",
         "keygen",
         "proof",
     ] {
@@ -2980,83 +2462,13 @@ fn cli_anti_gaming_offline_proof_verify_and_disabled_delegated_policy_fail_close
         }
     }
 
-    // Create + approve PRD + ready task + claim + progress
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "prd",
-            "create",
-            "--cwd",
-            repo_s,
-            "--json",
-            "--prd",
-            "PRD-default",
-            "--actor",
-            "lead",
-            "--title",
-            "Default",
-        ],
+    plan_source(
+        &repo,
+        home,
+        "default",
+        &sample_prd_markdown("Anti-gaming test").replace("printf 'core-ok'", "printf 'real-pass'"),
+        false,
     );
-    assert!(ok);
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "prd", "review", "--cwd", repo_s, "--json", "--prd", "default", "--actor", "lead",
-        ],
-    );
-    assert!(ok);
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "prd",
-            "review",
-            "--approve",
-            "--cwd",
-            repo_s,
-            "--json",
-            "--prd",
-            "default",
-            "--actor",
-            "lead",
-        ],
-    );
-    assert!(ok);
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "task",
-            "create",
-            "--id",
-            "T001",
-            "--title",
-            "Anti-gaming test",
-            "--acceptance-criterion",
-            "Real tests pass",
-            "--verify-cmd",
-            "printf 'real-pass'",
-            "--cwd",
-            repo_s,
-            "--json",
-            "--prd",
-            "default",
-            "--actor",
-            "lead",
-        ],
-    );
-    assert!(ok);
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "review", "tasks", "--ready", "--cwd", repo_s, "--json", "--prd", "default", "--actor",
-            "lead",
-        ],
-    );
-    assert!(ok);
     let (ok, _, _, _) = run_cli_with_env(
         None,
         &[("HOME", home)],
@@ -3065,28 +2477,6 @@ fn cli_anti_gaming_offline_proof_verify_and_disabled_delegated_policy_fail_close
             "T001",
             "--claim-id",
             "CLM-AG1",
-            "--cwd",
-            repo_s,
-            "--json",
-            "--prd",
-            "default",
-            "--actor",
-            "builder-1",
-        ],
-    );
-    assert!(ok);
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "progress",
-            "T001",
-            "--phase",
-            "impl",
-            "--summary",
-            "coded",
-            "--file",
-            "src/x.rs",
             "--cwd",
             repo_s,
             "--json",
@@ -3338,10 +2728,8 @@ fn cli_non_completion_submit_categories_refuse_transition_and_preserve_attempts(
     fs::write(repo.join("prd.md"), sample_prd_markdown("Category Gate")).unwrap();
     for args in [
         &["prd", "parse"][..],
-        &["prd", "review"][..],
-        &["prd", "review", "--approve"][..],
+        &["prd", "approve"][..],
         &["plan"][..],
-        &["review", "tasks", "--ready"][..],
     ] {
         let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
         full.extend_from_slice(args);
@@ -3364,28 +2752,8 @@ fn cli_non_completion_submit_categories_refuse_transition_and_preserve_attempts(
         ],
     );
     assert!(ok);
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "builder-1",
-            "progress",
-            "T001",
-            "--phase",
-            "impl",
-            "--summary",
-            "working",
-            "--file",
-            "src/core.rs",
-        ],
-    );
-    assert!(ok);
 
-    // Every non-completion category MUST fail closed, leave task in `in_progress`,
+    // Every non-completion category MUST fail closed, leave task in `claimed`,
     // and retain the lossless command attempt in `evidence_attempts`.
     for (idx, cat) in ["diagnostic", "blocked", "advisory"].iter().enumerate() {
         let (ok_sub, sub_json, _, _) = run_cli_with_env(
@@ -3418,8 +2786,8 @@ fn cli_non_completion_submit_categories_refuse_transition_and_preserve_attempts(
         );
         assert!(ok_show);
         assert_eq!(
-            show_json["data"]["status"], "in_progress",
-            "task must remain in_progress after '{cat}' submit: {show_json}"
+            show_json["data"]["status"], "claimed",
+            "task must remain claimed after '{cat}' submit: {show_json}"
         );
         assert_eq!(
             show_json["data"]["evidence_attempts"]
@@ -3547,8 +2915,7 @@ fn cli_qualified_default_task_id_and_anvil_root_subdir_resolution() {
     fs::write(repo.join("prd.md"), sample_prd_markdown("Bare Default")).unwrap();
     for args in [
         &["prd", "parse"][..],
-        &["prd", "review"][..],
-        &["prd", "review", "--approve"][..],
+        &["prd", "approve"][..],
         &["plan"][..],
     ] {
         let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
@@ -3578,7 +2945,7 @@ fn cli_qualified_default_task_id_and_anvil_root_subdir_resolution() {
 }
 
 #[test]
-fn cli_linked_worktree_artifact_assertions_and_drift_use_checkout_root() {
+fn cli_linked_worktree_artifact_assertions_use_checkout_root() {
     let temp = tempfile::tempdir().unwrap();
     let fake_home = temp.path().join("home");
     let repo = temp.path().join("repo-wt");
@@ -3642,7 +3009,7 @@ fn cli_linked_worktree_artifact_assertions_and_drift_use_checkout_root() {
 
 ## Summary
 
-Verify linked worktree artifact assertions and drift evaluate against active checkout_root.
+Verify linked worktree artifact assertions evaluate against active checkout_root.
 
 ## Goals
 
@@ -3662,7 +3029,7 @@ Verify linked worktree artifact assertions and drift evaluate against active che
 
 ## Requirements
 
-- R001: Evaluate artifact assertions and drift checks against the active checkout root.
+- R001: Evaluate artifact assertions against the active checkout root.
 
 ## Acceptance Criteria
 
@@ -3717,10 +3084,8 @@ Produce worktree-local source and JSON artifact.
     fs::write(repo.join("prd.md"), prd_with_assertion).unwrap();
     for args in [
         &["prd", "parse"][..],
-        &["prd", "review"][..],
-        &["prd", "review", "--approve"][..],
+        &["prd", "approve"][..],
         &["plan"][..],
-        &["review", "tasks", "--ready"][..],
     ] {
         let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
         full.extend_from_slice(args);
@@ -3756,42 +3121,6 @@ Produce worktree-local source and JSON artifact.
     .unwrap();
     assert!(!repo.join("src").join("worktree_only.rs").exists());
     assert!(!repo.join("artifacts").join("result.json").exists());
-
-    let (ok, _, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            wt_s,
-            "--json",
-            "--actor",
-            "builder-wt",
-            "progress",
-            "T001",
-            "--phase",
-            "impl",
-            "--summary",
-            "wrote worktree files",
-            "--file",
-            "src/worktree_only.rs",
-        ],
-    );
-    assert!(ok, "progress in wt failed: {err}");
-
-    // Drift from `wt` MUST find `src/worktree_only.rs` (zero missing_expected_file discrepancies).
-    let (ok_drift, drift_json, _, err) =
-        run_cli_with_env(None, &[("HOME", home)], &["--cwd", wt_s, "--json", "drift"]);
-    assert!(ok_drift, "drift failed: {drift_json} / {err}");
-    let drift_items = drift_json["data"]["discrepancies"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        !drift_items
-            .iter()
-            .any(|d| d["kind"] == "missing_expected_file"),
-        "drift from linked worktree must not report worktree-local file as missing: {drift_json}"
-    );
 
     let (ok_sub, sub_json, _, err) = run_cli_with_env(
         None,
@@ -3978,11 +3307,12 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
     let run = |state: &Path, args: &[&str]| checked(current, state, args);
     let checkpoint = |state: &Path, args: &[&str]| checked(checkpoint_reader, state, args);
     let events = |state: &Path| fs::read_to_string(state.join("events.jsonl")).unwrap();
-    let digest = |state: &Path| {
-        run(state, &["snapshot", "state"])["state_sha256"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+    let snapshot = |state: &Path| Store::open(state).unwrap().canonical_snapshot().unwrap();
+    let digest = |state: &Path| snapshot(state).state_sha256;
+    // Only the pinned v0.3 reader exposes its original snapshot document via the CLI.
+    let checkpoint_snapshot = |state: &Path| match pinned_reader {
+        Some(reader) => checked(reader, state, &["--full", "snapshot", "state"]),
+        None => serde_json::to_value(snapshot(state)).unwrap(),
     };
 
     let state = repo.join(".anvil-rs");
@@ -3995,7 +3325,7 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
     let managed = Path::new(parsed["managed_prd_path"].as_str().unwrap());
     let lean_events = events(&state);
     assert!(!lean_events.contains("rich_context"));
-    let checkpoint_state = checkpoint(&state, &["--full", "snapshot", "state"]);
+    let checkpoint_state = checkpoint_snapshot(&state);
     let lean_digest = &checkpoint_state["state_sha256"];
 
     // A snapshot covers the event log and database. Archive the matching Markdown separately.
@@ -4008,7 +3338,15 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
         parsed["source_sha256"]
     );
     let created = checkpoint(&state, &["snapshot", "create", "--out", backup_path]);
-    let manifest = &checkpoint(&state, &["snapshot", "verify", backup_path])["manifest"];
+    let verified = match pinned_reader {
+        Some(reader) => {
+            checked(reader, &state, &["snapshot", "verify", backup_path])["manifest"].clone()
+        }
+        None => {
+            serde_json::to_value(anvil_store::verify_snapshot_backup(&backup).unwrap()).unwrap()
+        }
+    };
+    let manifest = &verified;
     assert_eq!(manifest, &created["manifest"]);
     assert_eq!(
         manifest["events_sha256"],
@@ -4031,12 +3369,9 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
                 Some(serde_json::json!([]))
             );
         }
-        let (ok, _, out, err) = invoke(current, &state, &["snapshot", "verify", backup_path]);
-        assert!(
-            !ok && format!("{out}{err}").contains("original reader"),
-            "{out} / {err}"
-        );
-        let current_state = run(&state, &["--full", "snapshot", "state"]);
+        let error = anvil_store::verify_snapshot_backup(&backup).unwrap_err();
+        assert!(error.to_string().contains("original reader"), "{error}");
+        let current_state = serde_json::to_value(snapshot(&state)).unwrap();
         assert_eq!(current_state["document"], expected_document);
     }
     let current_digest =
@@ -4105,10 +3440,7 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
     assert_eq!(report["matched_backup_db_snapshot"], true);
     assert_eq!(&report["state_sha256"], lean_digest);
     assert_eq!(events(&restored), lean_events);
-    assert_eq!(
-        &checkpoint(&restored, &["snapshot", "state"])["state_sha256"],
-        lean_digest
-    );
+    assert_eq!(&checkpoint_snapshot(&restored)["state_sha256"], lean_digest);
     let recovered_source = restored.join("prds/PRD-default.md");
     fs::create_dir_all(recovered_source.parent().unwrap()).unwrap();
     fs::copy(&archived, &recovered_source).unwrap();
@@ -4142,10 +3474,8 @@ fn cli_offline_proof_and_snapshot_commands_succeed_without_home_env() {
     fs::write(repo.join("prd.md"), sample_prd_markdown("Offline Verify")).unwrap();
     for args in [
         &["prd", "parse"][..],
-        &["prd", "review"][..],
-        &["prd", "review", "--approve"][..],
+        &["prd", "approve"][..],
         &["plan"][..],
-        &["review", "tasks", "--ready"][..],
     ] {
         let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
         full.extend_from_slice(args);
@@ -4165,26 +3495,6 @@ fn cli_offline_proof_and_snapshot_commands_succeed_without_home_env() {
             "T001",
             "--claim-id",
             "CLM-OFF1",
-        ],
-    );
-    assert!(ok);
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "worker",
-            "progress",
-            "T001",
-            "--phase",
-            "impl",
-            "--summary",
-            "done",
-            "--file",
-            "src/core.rs",
         ],
     );
     assert!(ok);
@@ -4297,11 +3607,6 @@ fn cli_offline_proof_and_snapshot_commands_succeed_without_home_env() {
     assert!(ok, "proof verify without HOME failed: {raw}");
     assert_eq!(j["data"]["verified"], true);
 
-    // 3. `snapshot verify` without HOME
-    let (ok, j, raw) = run_no_home(&["snapshot", "verify", backup_dir.to_str().unwrap(), "--json"]);
-    assert!(ok, "snapshot verify without HOME failed: {raw}");
-    assert_eq!(j["data"]["verified"], true);
-
     // 4. `snapshot restore` without HOME
     let restored_dir = temp.path().join("restored-offline-state");
     let (ok, j, raw) = run_no_home(&[
@@ -4337,10 +3642,8 @@ fn cli_security_hardening_deep_error_redaction_and_symlink_config_guards() {
     fs::write(repo.join("prd.md"), sample_prd_markdown("Security Gate")).unwrap();
     for args in [
         &["prd", "parse"][..],
-        &["prd", "review"][..],
-        &["prd", "review", "--approve"][..],
+        &["prd", "approve"][..],
         &["plan"][..],
-        &["review", "tasks", "--ready"][..],
     ] {
         let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
         full.extend_from_slice(args);
@@ -4360,26 +3663,6 @@ fn cli_security_hardening_deep_error_redaction_and_symlink_config_guards() {
             "T001",
             "--claim-id",
             "CLM-SEC1",
-        ],
-    );
-    assert!(ok);
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "worker",
-            "progress",
-            "T001",
-            "--phase",
-            "impl",
-            "--summary",
-            "coding",
-            "--file",
-            "src/core.rs",
         ],
     );
     assert!(ok);
@@ -4480,700 +3763,25 @@ fn cli_security_hardening_deep_error_redaction_and_symlink_config_guards() {
 }
 
 #[test]
-fn cli_tdd_prd_decisions_find_and_resolve_end_to_end_multi_prd_and_inline_markers() {
-    let temp = tempfile::tempdir().unwrap();
-    let home_dir = temp.path().join("home");
-    let repo_dir = temp.path().join("demo-repo");
-    fs::create_dir_all(&home_dir).unwrap();
-    fs::create_dir_all(&repo_dir).unwrap();
-
-    let home = home_dir.to_str().unwrap();
-    let repo_s = repo_dir.to_str().unwrap();
-
-    let (ok_init, init_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "init",
-            "--name",
-            "Decisions Demo",
-        ],
+fn cli_prd_show_tracks_decisions_by_revision_and_prd() {
+    let temp = ready_project();
+    let repo = temp.path();
+    let draft = format!(
+        "{}\n## Open Questions\n\n- Which format?\n",
+        sample_prd_markdown("Revision")
     );
-    assert!(ok_init, "init failed: {init_json}");
-
-    let default_prd = r#"# Project: Default PRD
-
-## Summary
-
-Default PRD verifying open question resolution.
-
-## Goals
-
-- Keep tasks intact when resolving decisions.
-
-## Requirements
-
-- R001: Validate audit retention configuration.
-
-## Open Questions
-
-- Should audit retention default to 30 days or 90 days?
-
-## Features
-
-### F001: Audit Config
-
-Audit retention controls.
-
-**Requirements:** R001
-
-## Tasks
-
-### T001: Enforce retention window
-
-**Feature:** F001
-**Priority:** high
-**Type:** feature
-**Likely files:** src/audit.rs
-
-Enforce configured retention window.
-
-**Acceptance criteria:**
-
-- Retention defaults cleanly.
-
-**Verification:**
-
-- `cargo test -p anvil-cli cli_tdd`
-"#;
-
-    let feature_prd = r#"# Project: Feature Decisions PRD
-
-## Summary
-
-Feature PRD with inline markers and open questions, plus a fenced fake Decisions block.
-
-```markdown
-## Decisions
-
-- FAKE001: Fenced heading must be ignored
-```
-
-## Goals
-
-- Serialize envelopes using [NEEDS DECISION: JSON or CBOR?].
-
-## Requirements
-
-- R001: Wire CLI find-decisions and resolve-decision cleanly.
-
-## Open Questions
-
-- Should default lease TTL remain 60 minutes?
-- Should SSE keepalive default to 15 seconds?
-
-## Features
-
-### F001: Decisions CLI
-
-Expose offline decision inspection and resolution.
-
-**Requirements:** R001
-
-## Tasks
-
-### T001: Keep task verification exact
-
-**Feature:** F001
-**Priority:** high
-**Type:** feature
-**Likely files:** crates/anvil-cli/src/commands/prd.rs
-
-Ensure task block survives decision edits untouched.
-
-**Acceptance criteria:**
-
-- Verification command stays exact.
-
-**Verification:**
-
-- `cargo test -p anvil-cli cli_tdd`
-"#;
-
-    let default_src = temp.path().join("default.md");
-    let feature_src = temp.path().join("feature.md");
-    fs::write(&default_src, default_prd).unwrap();
-    fs::write(&feature_src, feature_prd).unwrap();
-
-    let (ok_p1, p1_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "prd",
-            "parse",
-            "--file",
-            default_src.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_p1, "default prd parse failed: {p1_json}");
-
-    let (ok_p2, p2_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "prd",
-            "parse",
-            "--prd",
-            "feature-decisions",
-            "--file",
-            feature_src.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_p2, "feature prd parse failed: {p2_json}");
-
-    // 1. `anvil-rs describe --json` automatically exposes both new PRD commands.
-    let (ok_desc, desc_json, _, _) =
-        run_cli_with_env(None, &[("HOME", home)], &["describe", "--json"]);
-    assert!(ok_desc, "describe failed: {desc_json}");
-    let cmd_paths: Vec<&str> = desc_json["data"]["commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|c| c["path"].as_str())
-        .collect();
-    assert!(
-        cmd_paths.contains(&"prd find-decisions"),
-        "missing prd find-decisions in describe"
-    );
-    assert!(
-        cmd_paths.contains(&"prd resolve-decision"),
-        "missing prd resolve-decision in describe"
-    );
-
-    // 2. `prd find-decisions --prd feature-decisions --json` finds inline marker + both open questions.
-    let (ok_find, find_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "find-decisions",
-            "--prd",
-            "feature-decisions",
-            "--json",
-        ],
-    );
-    assert!(ok_find, "find-decisions failed: {find_json}");
-    assert_eq!(find_json["ok"], true);
-    assert_eq!(find_json["data"]["prd_id"], "PRD-feature-decisions");
-    assert_eq!(find_json["data"]["count"], 3);
-    assert_eq!(find_json["data"]["decision_count"], 3);
-    assert_eq!(find_json["data"]["counts_by_kind"]["needs_decision"], 1);
-    assert_eq!(find_json["data"]["counts_by_kind"]["open_question"], 2);
-    let ids: Vec<&str> = find_json["data"]["decisions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|d| d["id"].as_str())
-        .collect();
-    assert_eq!(ids, vec!["ND-001", "OQ001", "OQ002"]);
-
-    // 3. Resolve OQ001 on feature PRD -> updates ## Decisions, preserves ## Tasks, clears OQ001, keeps OQ002/ND-001 stable.
-    let (ok_res1, res1_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "resolve-decision",
-            "OQ001",
-            "--resolution",
-            "Keep 60-minute default lease TTL.",
-            "--prd",
-            "feature-decisions",
-            "--json",
-        ],
-    );
-    assert!(ok_res1, "resolve-decision OQ001 failed: {res1_json}");
-    assert_eq!(res1_json["ok"], true);
-    assert_eq!(res1_json["data"]["decision_id"], "OQ001");
-    assert_eq!(res1_json["data"]["decision_kind"], "open_question");
-    assert_eq!(res1_json["data"]["outcome"], "revised");
-    assert_eq!(res1_json["data"]["revision"], 2);
-    assert_eq!(res1_json["data"]["remaining_decision_count"], 2);
-
-    let managed_feature = Path::new(res1_json["data"]["managed_prd_path"].as_str().unwrap());
-    let updated_md = fs::read_to_string(managed_feature).unwrap();
-    let reparsed = anvil_core::parse_prd(&updated_md).expect("reparse updated feature PRD");
-    assert_eq!(reparsed.tasks.len(), 1);
-    assert_eq!(
-        reparsed.tasks[0].verification_commands,
-        vec!["cargo test -p anvil-cli cli_tdd".to_owned()]
-    );
-    assert!(
-        reparsed
-            .decisions
-            .iter()
-            .any(|d| d == "OQ001: Keep 60-minute default lease TTL.")
-    );
-
-    // Subsequent find-decisions clears OQ001 while preserving ND-001 and OQ002!
-    let (ok_find2, find2_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "find-decisions",
-            "--prd",
-            "feature-decisions",
-            "--json",
-        ],
-    );
-    assert!(ok_find2, "find-decisions after OQ001 failed: {find2_json}");
-    let ids2: Vec<&str> = find2_json["data"]["decisions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|d| d["id"].as_str())
-        .collect();
-    assert_eq!(ids2, vec!["ND-001", "OQ002"]);
-
-    // 4. Resolve inline marker ND-001 -> rewrites marker inline, records in ## Decisions, leaves OQ002.
-    let (ok_res2, res2_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "resolve-decision",
-            "ND-001",
-            "--resolution",
-            "canonical UTF-8 JSON",
-            "--prd",
-            "feature-decisions",
-            "--json",
-        ],
-    );
-    assert!(ok_res2, "resolve-decision ND-001 failed: {res2_json}");
-    assert_eq!(res2_json["data"]["decision_kind"], "needs_decision");
-    assert_eq!(res2_json["data"]["remaining_decision_count"], 1);
-
-    let (ok_find3, find3_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "find-decisions",
-            "--prd",
-            "feature-decisions",
-            "--json",
-        ],
-    );
-    assert!(ok_find3);
-    let ids3: Vec<&str> = find3_json["data"]["decisions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|d| d["id"].as_str())
-        .collect();
-    assert_eq!(ids3, vec!["OQ002"]);
-
-    // 5. Default PRD remained strictly isolated; resolve OQ001 on default PRD cleanly.
-    let (ok_def_find, def_find_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "prd", "find-decisions", "--json"],
-    );
-    assert!(
-        ok_def_find,
-        "default find-decisions failed: {def_find_json}"
-    );
-    assert_eq!(def_find_json["data"]["prd_id"], "PRD-default");
-    assert_eq!(def_find_json["data"]["count"], 1);
-    assert_eq!(def_find_json["data"]["decisions"][0]["id"], "OQ001");
-
-    let (ok_def_res, def_res_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "resolve-decision",
-            "OQ001",
-            "--resolution",
-            "Default audit retention is 30 days.",
-            "--json",
-        ],
-    );
-    assert!(
-        ok_def_res,
-        "default resolve-decision failed: {def_res_json}"
-    );
-    assert_eq!(def_res_json["data"]["remaining_decision_count"], 0);
-
-    let (ok_def_after, def_after_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "prd", "find-decisions", "--json"],
-    );
-    assert!(ok_def_after);
-    assert_eq!(def_after_json["data"]["count"], 0);
-}
-
-#[test]
-fn cli_tdd_prd_decisions_fail_closed_on_unknown_id_control_chars_secrets_missing_prd_and_symlinks()
-{
-    let temp = tempfile::tempdir().unwrap();
-    let home_dir = temp.path().join("home");
-    let repo_dir = temp.path().join("sec-repo");
-    fs::create_dir_all(&home_dir).unwrap();
-    fs::create_dir_all(&repo_dir).unwrap();
-
-    let home = home_dir.to_str().unwrap();
-    let repo_s = repo_dir.to_str().unwrap();
-
-    let (ok_init, init_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "init", "--name", "Sec Demo"],
-    );
-    assert!(ok_init, "init failed: {init_json}");
-
-    let sample_prd = r#"# Project: Security PRD
-
-## Summary
-
-Validate fail-closed decision security invariants.
-
-## Goals
-
-- Never corrupt markdown or accept secret literals.
-
-## Requirements
-
-- R001: Reject control chars and literal credentials in resolutions.
-
-## Open Questions
-
-- Should tokens expire after 1 hour?
-
-## Features
-
-### F001: Security
-
-Fail-closed guards.
-
-**Requirements:** R001
-
-## Tasks
-
-### T001: Guard decision resolution
-
-**Feature:** F001
-**Priority:** high
-**Type:** feature
-**Likely files:** crates/anvil-cli/src/commands/prd.rs
-
-Keep tasks pristine.
-
-**Acceptance criteria:**
-
-- Secret literals are refused.
-
-**Verification:**
-
-- `cargo test -p anvil-cli cli_tdd`
-"#;
-
-    // Place a default `prd.md` in repo_root to verify named missing PRDs never fall back to it!
-    fs::write(repo_dir.join("prd.md"), sample_prd).unwrap();
-    let (ok_parse, parse_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "prd", "parse"],
-    );
-    assert!(ok_parse, "parse failed: {parse_json}");
-    let managed_path = Path::new(parse_json["data"]["managed_prd_path"].as_str().unwrap());
-    let before_bytes = fs::read_to_string(managed_path).unwrap();
-
-    // 1. Named non-existent PRD MUST fail NotFound (never fall back to `<repo_root>/prd.md`).
-    let (ok_missing_prd, missing_prd_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "find-decisions",
-            "--prd",
-            "does-not-exist",
-            "--json",
-        ],
-    );
-    assert!(!ok_missing_prd);
-    assert_eq!(missing_prd_json["error"]["code"], "not_found");
-
-    // 2. Unknown decision ID MUST fail closed (`not_found`) without mutating file.
-    let (ok_missing_dec, missing_dec_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "resolve-decision",
-            "OQ999",
-            "--resolution",
-            "Not present",
-            "--json",
-        ],
-    );
-    assert!(!ok_missing_dec);
-    assert_eq!(missing_dec_json["error"]["code"], "not_found");
-    assert_eq!(fs::read_to_string(managed_path).unwrap(), before_bytes);
-
-    // 3. Newline / heading injection MUST fail closed (`invalid_input`) without mutating file.
-    let (ok_nl, nl_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "resolve-decision",
-            "OQ001",
-            "--resolution",
-            "Expire in 1h\n## Tasks\n### T999: Injected",
-            "--json",
-        ],
-    );
-    assert!(!ok_nl);
-    assert_eq!(nl_json["error"]["code"], "invalid_input");
-    assert_eq!(fs::read_to_string(managed_path).unwrap(), before_bytes);
-
-    // 4. Literal secret MUST fail closed (`secret_literal_forbidden`) and NEVER echo secret.
-    let fake_token = "ghp_1234567890abcdef1234567890abcdef1234";
-    let res_with_secret = format!("Use {fake_token} for auth");
-    let (ok_sec, sec_json, stdout, stderr) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "resolve-decision",
-            "OQ001",
-            "--resolution",
-            &res_with_secret,
-            "--json",
-        ],
-    );
-    assert!(!ok_sec);
-    assert_eq!(sec_json["error"]["code"], "secret_literal_forbidden");
-    assert!(
-        !stdout.contains(fake_token) && !stderr.contains(fake_token),
-        "raw secret leaked into CLI output!"
-    );
-    assert_eq!(fs::read_to_string(managed_path).unwrap(), before_bytes);
-
-    // 5. Explicit `--file` updates BOTH the explicit file and managed store atomically.
-    let explicit_file = temp.path().join("explicit-prd.md");
-    fs::write(&explicit_file, sample_prd).unwrap();
-    let (ok_exp, exp_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "resolve-decision",
-            "OQ001",
-            "--resolution",
-            "Expire tokens after 1 hour.",
-            "--prd",
-            "explicit-case",
-            "--file",
-            explicit_file.to_str().unwrap(),
-            "--json",
-        ],
-    );
-    assert!(ok_exp, "explicit --file resolve failed: {exp_json}");
-    let updated_explicit = fs::read_to_string(&explicit_file).unwrap();
-    assert!(updated_explicit.contains("- OQ001: Expire tokens after 1 hour."));
-    let (ok_exp_after, exp_after_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "find-decisions",
-            "--prd",
-            "explicit-case",
-            "--json",
-        ],
-    );
-    assert!(ok_exp_after);
-    assert_eq!(exp_after_json["data"]["count"], 0);
-
-    // 6. Superseded PRD MUST reject decision resolution without editing `--file`.
-    let (ok_rev, rev_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "prd", "review", "--prd", "default", "--json",
-        ],
-    );
-    assert!(ok_rev, "review failed: {rev_json}");
-    let (ok_app, app_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "review",
-            "--prd",
-            "default",
-            "--approve",
-            "--json",
-        ],
-    );
-    assert!(ok_app, "approve failed: {app_json}");
-    let (ok_sup, sup_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "supersede",
-            "--prd",
-            "default",
-            "--note",
-            "Retired",
-            "--json",
-        ],
-    );
-    assert!(ok_sup, "supersede failed: {sup_json}");
-    let (ok_sup_res, sup_res_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "prd",
-            "resolve-decision",
-            "OQ001",
-            "--resolution",
-            "Should fail on superseded PRD.",
-            "--prd",
-            "default",
-            "--json",
-        ],
-    );
-    assert!(
-        !ok_sup_res,
-        "superseded PRD must refuse resolve-decision: {sup_res_json}"
-    );
-    assert_eq!(fs::read_to_string(managed_path).unwrap(), before_bytes);
-
-    // 7. Unix symlink fail-closed check on `--file`.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-        let real_target = temp.path().join("real-target.md");
-        fs::write(&real_target, sample_prd).unwrap();
-        let link_file = temp.path().join("linked-prd.md");
-        symlink(&real_target, &link_file).unwrap();
-
-        let (ok_link, link_json, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "prd",
-                "find-decisions",
-                "--prd",
-                "symlink-case",
-                "--file",
-                link_file.to_str().unwrap(),
-                "--json",
-            ],
-        );
-        assert!(
-            !ok_link,
-            "symlinked PRD file must fail closed on O_NOFOLLOW: {link_json}"
-        );
-
-        // Symlinked parent directory on explicit `--file` MUST fail closed BEFORE mutating store!
-        let real_dir = temp.path().join("real-dir");
-        fs::create_dir_all(&real_dir).unwrap();
-        let real_in_dir = real_dir.join("prd.md");
-        fs::write(&real_in_dir, sample_prd).unwrap();
-        let link_dir = temp.path().join("link-dir");
-        symlink(&real_dir, &link_dir).unwrap();
-        let via_link_dir = link_dir.join("prd.md");
-
-        let (ok_link_dir, link_dir_json, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "prd",
-                "resolve-decision",
-                "OQ001",
-                "--resolution",
-                "Should fail before touching store.",
-                "--prd",
-                "symlink-parent-case",
-                "--file",
-                via_link_dir.to_str().unwrap(),
-                "--json",
-            ],
-        );
-        assert!(
-            !ok_link_dir,
-            "symlinked parent dir on --file must fail closed: {link_dir_json}"
-        );
-        assert_eq!(link_dir_json["error"]["code"], "invalid_input");
-        let (ok_check_missing, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "prd",
-                "show",
-                "--prd",
-                "symlink-parent-case",
-                "--json",
-            ],
-        );
-        assert!(
-            !ok_check_missing,
-            "symlink-parent failure must not have created a PRD in the store"
-        );
-    }
+    let run = |args: &[&str]| lease_command(repo, "lead", args, true)["data"].clone();
+    fs::write(repo.join("other.md"), draft).unwrap();
+    run(&["--prd", "other", "prd", "parse", "--file", "other.md"]);
+    let show = || run(&["--prd", "other", "prd", "show"]);
+    assert_eq!(show()["open_decisions"][0]["id"], "OQ001");
+    let default = run(&["--prd", "default", "prd", "show"]);
+    assert_eq!(default["open_decisions"], serde_json::json!([]));
+    fs::write(repo.join("other.md"), sample_prd_markdown("Revision")).unwrap();
+    run(&["--prd", "other", "prd", "parse", "--file", "other.md"]);
+    assert_eq!(show()["revision"], 2);
+    assert_eq!(show()["open_decisions"], serde_json::json!([]));
+    assert_eq!(run(&["--prd", "default", "prd", "show"]), default);
 }
 
 fn generate_scale_prd_markdown(task_count: usize) -> String {
@@ -5191,12 +3799,12 @@ fn generate_scale_prd_markdown(task_count: usize) -> String {
          **Rationale:** Single buffered append and SQLite commit.\n\n\
          **Requirements:** R001\n\n\
          ## Requirements\n\n\
-         - R001: Plan, score, review, and replay 1,000 tasks deterministically.\n\n\
+         - R001: Plan and replay 1,000 tasks deterministically.\n\n\
          ## Acceptance Criteria\n\n\
          - All 1,000 tasks plan in under 1,000 ms.\n\n\
          ## Features\n\n\
          ### F001: Scale Planning\n\n\
-         Bulk planning and scoring feature.\n\n\
+         Bulk planning feature.\n\n\
          **Requirements:** R001\n\n\
          ## Tasks\n\n",
     );
@@ -5220,7 +3828,7 @@ fn generate_scale_prd_markdown(task_count: usize) -> String {
 }
 
 #[test]
-fn cli_tdd_batched_plan_score_review_tasks_1000_tasks_under_1000ms_and_replay_identical() {
+fn cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical() {
     let temp = tempfile::tempdir().unwrap();
     let fake_home = temp.path().join("home");
     let repo = temp.path().join("repo");
@@ -5266,27 +3874,11 @@ fn cli_tdd_batched_plan_score_review_tasks_1000_tasks_under_1000ms_and_replay_id
     );
     assert!(ok, "prd parse 1000 failed: {parse_json} / {err}");
 
-    let (ok, rev_prd, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--json", "--actor", "lead", "prd", "review",
-        ],
-    );
-    assert!(ok, "prd review failed: {rev_prd} / {err}");
-
     let (ok, app_prd, _, err) = run_cli_with_env(
         None,
         &[("HOME", home)],
         &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "prd",
-            "review",
-            "--approve",
+            "--cwd", repo_s, "--json", "--actor", "lead", "prd", "approve",
         ],
     );
     assert!(ok, "prd approve failed: {app_prd} / {err}");
@@ -5318,33 +3910,19 @@ fn cli_tdd_batched_plan_score_review_tasks_1000_tasks_under_1000ms_and_replay_id
     assert_eq!(replan_json["data"]["created_count"], 0);
     assert_eq!(replan_json["data"]["existing_count"], 1_000);
 
-    // 3. `anvil-rs score` scores all 1,000 tasks in O(N log N).
-    let (ok, score_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "score"],
-    );
-    assert!(ok, "1000-task score failed: {score_json} / {err}");
-    assert_eq!(score_json["data"]["count"], 1_000);
-
-    // 4. Batched `anvil-rs review tasks --ready` promotes all 1,000 tasks atomically.
-    let (ok, review_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--json", "--actor", "lead", "review", "tasks", "--ready",
-        ],
-    );
-    assert!(
-        ok,
-        "1000-task review tasks --ready failed: {review_json} / {err}"
-    );
-    assert_eq!(review_json["data"]["reviewed_count"], 1_000);
-    assert_eq!(review_json["data"]["ready_count"], 1_000);
-
-    // 5. Verify live canonical state_sha256 matches `anvil-rs replay --json` byte-for-byte.
+    // Every task is ready immediately. Replaying reconstructs the same document.
     let store_before = anvil_store::Store::open(&state_dir).unwrap();
-    let live_sha = store_before.canonical_snapshot().unwrap().state_sha256;
+    let snapshot = store_before.canonical_snapshot().unwrap();
+    assert_eq!(snapshot.document.tasks.len(), 1000);
+    assert!(
+        snapshot
+            .document
+            .tasks
+            .iter()
+            .all(|t| t.status == anvil_core::TaskStatus::Ready)
+    );
+    let event_count = snapshot.document.status.last_event_seq;
+    let live_sha = snapshot.state_sha256;
     drop(store_before);
 
     for suffix in ["", "-wal", "-shm"] {
@@ -5360,7 +3938,7 @@ fn cli_tdd_batched_plan_score_review_tasks_1000_tasks_under_1000ms_and_replay_id
     );
     assert!(ok, "1000-task replay failed: {replay_json} / {err}");
     assert_eq!(replay_json["data"]["state_sha256"], live_sha);
-    assert_eq!(replay_json["data"]["events_replayed"], 3_004);
+    assert_eq!(replay_json["data"]["events_replayed"], event_count);
 }
 
 #[test]
@@ -5393,9 +3971,7 @@ fn cli_plan_requires_approved_matching_source_and_reports_the_shared_remedy() {
         &["--json", "plan", "--file", "missing.md"],
         RefusalKind::PrdNotApproved,
     );
-    run_rich_prd(&temp, &["--json", "prd", "review"]);
-    refused(&["--json", "plan"], RefusalKind::PrdNotApproved);
-    let (approval, _) = run_rich_prd(&temp, &["--json", "prd", "review", "--approve"]);
+    let (approval, _) = run_rich_prd(&temp, &["--json", "prd", "approve"]);
     assert_eq!(approval["status"], "approved");
     fs::write(repo.join("other.md"), sample_prd_markdown("Changed")).unwrap();
     refused(
@@ -5436,15 +4012,11 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
     assert!(ok, "init failed: {init_json} / {err}");
     let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
 
-    // 1. Plan an approved PRD, then revise the source to invalidate approval. Neither
-    // task can be promoted until the new revision is reviewed and approved.
+    // The previous plan must survive a new draft revision unchanged.
     let approve = |prd: &str| {
-        for command in [&["prd", "review"][..], &["prd", "review", "--approve"]] {
-            let mut args = vec!["--json", "--actor", "lead", "--prd", prd];
-            args.extend_from_slice(command);
-            let (ok, response, _, err) = run_cli_with_env(Some(&repo), &[("HOME", home)], &args);
-            assert!(ok, "{args:?}: {response} / {err}");
-        }
+        let args = ["--json", "--actor", "lead", "--prd", prd, "prd", "approve"];
+        let (ok, response, _, err) = run_cli_with_env(Some(&repo), &[("HOME", home)], &args);
+        assert!(ok, "{args:?}: {response} / {err}");
     };
     let ok_file = repo.join("ok.md");
     fs::write(&ok_file, sample_prd_markdown("Valid PRD")).unwrap();
@@ -5484,13 +4056,11 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
     let (ok_rev_unapproved, rev_unapproved_json, _, _) = run_cli_with_env(
         None,
         &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--json", "--actor", "lead", "review", "tasks", "--ready",
-        ],
+        &["--cwd", repo_s, "--json", "--actor", "lead", "plan"],
     );
     assert!(
         !ok_rev_unapproved,
-        "review tasks --ready on unapproved PRD must fail atomically: {rev_unapproved_json}"
+        "plan on unapproved PRD must fail atomically: {rev_unapproved_json}"
     );
     for tid in ["T001", "T002"] {
         assert_eq!(
@@ -5498,43 +4068,30 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
                 .get_task(&anvil_core::TaskId::new(tid).unwrap())
                 .unwrap()
                 .status,
-            anvil_core::TaskStatus::Drafted,
-            "failed review tasks --ready batch must leave {tid} in drafted"
+            anvil_core::TaskStatus::Ready,
+            "failed plan must leave {tid} unchanged"
         );
     }
     assert!(store.verify_head_parity().is_ok());
 
-    // 2. Batch supersede with one nonexistent task ID fails atomically leaving T001 untouched.
-    let (ok_bad_sup, bad_sup_json, _, _) = run_cli_with_env(
-        None,
+    // A missing member aborts the whole batch, preserving the earlier ready task.
+    let before = store.canonical_snapshot().unwrap();
+    let (ok, refused, _, err) = run_cli_with_env(
+        Some(&repo),
         &[("HOME", home)],
         &[
-            "--cwd",
-            repo_s,
             "--json",
-            "--actor",
-            "lead",
-            "task",
-            "supersede",
+            "apply",
             "T001",
             "T999",
-            "--reason",
-            "Partial missing target",
+            "--supersede",
+            "--rationale",
+            "Replaced",
         ],
     );
-    assert!(
-        !ok_bad_sup,
-        "supersede with nonexistent task must fail: {bad_sup_json}"
-    );
-    assert_eq!(
-        store
-            .get_task(&anvil_core::TaskId::new("T001").unwrap())
-            .unwrap()
-            .status,
-        anvil_core::TaskStatus::Drafted,
-        "failed batch supersede must leave T001 untouched"
-    );
-
+    assert!(!ok, "{refused} {err}");
+    assert_eq!(refused["error"]["code"], "batch_partial_failure");
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
     // 3. Mid-batch `plan` failure on a second named PRD: inject a SQLite fault on `wave2:T002`
     //    and verify `anvil-rs plan` fails non-zero, writes ZERO partial rows (`wave2:T001` rolled back),
     //    records `WriteFailedAfterLog`, and `anvil-rs replay` recovers cleanly.
@@ -5812,24 +4369,7 @@ fn cli_tdd_proof_auto_export_0600_batch_apply_and_deterministic_export_regenerat
             None,
             &[("HOME", home)],
             &[
-                "--cwd", repo_s, "--json", "--actor", "lead", "--prd", prd_arg, "prd", "review",
-            ],
-        );
-        assert!(ok);
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "--actor",
-                "lead",
-                "--prd",
-                prd_arg,
-                "prd",
-                "review",
-                "--approve",
+                "--cwd", repo_s, "--json", "--actor", "lead", "--prd", prd_arg, "prd", "approve",
             ],
         );
         assert!(ok);
@@ -5841,19 +4381,10 @@ fn cli_tdd_proof_auto_export_0600_batch_apply_and_deterministic_export_regenerat
             ],
         );
         assert!(ok);
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--json", "--actor", "lead", "--prd", prd_arg, "review", "tasks",
-                "--ready",
-            ],
-        );
-        assert!(ok);
     }
 
-    // Helper closure to claim -> progress -> submit -> verify a task and assert auto-exported 0600 proof
-    let verify_task = |tid: &str, cmd_str: &str, file_touched: &str| -> (String, String) {
+    // Helper closure to claim -> submit -> verify a task and assert auto-exported 0600 proof
+    let verify_task = |tid: &str, cmd_str: &str| -> (String, String) {
         let (ok, j, _, e) = run_cli_with_env(
             None,
             &[("HOME", home)],
@@ -5868,26 +4399,6 @@ fn cli_tdd_proof_auto_export_0600_batch_apply_and_deterministic_export_regenerat
             ],
         );
         assert!(ok, "claim {tid} failed: {j} / {e}");
-        let (ok, j, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "--actor",
-                "agent:worker",
-                "progress",
-                tid,
-                "--phase",
-                "impl",
-                "--summary",
-                "implemented",
-                "--file",
-                file_touched,
-            ],
-        );
-        assert!(ok, "progress {tid} failed: {j} / {e}");
         let (ok, j, _, e) = run_cli_with_env(
             None,
             &[("HOME", home)],
@@ -5956,7 +4467,7 @@ fn cli_tdd_proof_auto_export_0600_batch_apply_and_deterministic_export_regenerat
     };
 
     // 3. Single-task verify + apply on `default:T001` (resolving cleanly to `T001`)
-    let (t1_ver_ev, t1_ver_path) = verify_task("default:T001", "printf 'core-ok'", "src/core.rs");
+    let (t1_ver_ev, t1_ver_path) = verify_task("default:T001", "printf 'core-ok'");
     assert!(
         t1_ver_path.ends_with(&format!("proofs/T001-{t1_ver_ev}.json")),
         "unexpected verified proof path: {t1_ver_path}"
@@ -6056,9 +4567,8 @@ fn cli_tdd_proof_auto_export_0600_batch_apply_and_deterministic_export_regenerat
     assert!(!ok_tamper, "tampered proof JSON must fail proof verify");
 
     // 4. Multi-task batch `apply` across `default:T002` and qualified `feature-x:T001` emits `proof_paths`
-    let (_t2_ver_ev, _t2_ver_path) = verify_task("default:T002", "printf 'cli-ok'", "src/cli.rs");
-    let (_fx_ver_ev, fx_ver_path) =
-        verify_task("feature-x:T001", "printf 'core-ok'", "src/fx_core.rs");
+    let (_t2_ver_ev, _t2_ver_path) = verify_task("default:T002", "printf 'cli-ok'");
+    let (_fx_ver_ev, fx_ver_path) = verify_task("feature-x:T001", "printf 'core-ok'");
     assert!(
         Path::new(&fx_ver_path)
             .file_name()
@@ -6213,14 +4723,7 @@ fn cli_tdd_proof_auto_export_0600_batch_apply_and_deterministic_export_regenerat
         assert_eq!(fs::read(p).unwrap(), original_files[name]);
     }
 
-    // 6. Verify `describe --json` publishes `proof export`
-    let (ok_desc, desc_json, _, e) = run_cli_with_env(None, &[("HOME", home)], &["describe"]);
-    assert!(ok_desc, "describe failed: {desc_json} / {e}");
-    let cmds = desc_json["data"]["commands"].as_array().unwrap();
-    assert!(
-        cmds.iter().any(|c| c["path"] == "proof export"),
-        "describe --json must list 'proof export'"
-    );
+    assert!(lookup_text(&repo, &["proof", "--help"]).contains("export"));
 }
 
 #[test]
@@ -6279,22 +4782,9 @@ fn cli_tdd_proof_export_and_auto_export_refuse_symlinks_and_invalid_inputs_fail_
             prd_file.to_str().unwrap(),
         ],
         vec![
-            "--cwd", repo_s, "--json", "--actor", "lead", "prd", "review",
-        ],
-        vec![
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "prd",
-            "review",
-            "--approve",
+            "--cwd", repo_s, "--json", "--actor", "lead", "prd", "approve",
         ],
         vec!["--cwd", repo_s, "--json", "--actor", "lead", "plan"],
-        vec![
-            "--cwd", repo_s, "--json", "--actor", "lead", "review", "tasks", "--ready",
-        ],
         vec![
             "--cwd",
             repo_s,
@@ -6303,21 +4793,6 @@ fn cli_tdd_proof_export_and_auto_export_refuse_symlinks_and_invalid_inputs_fail_
             "agent:worker",
             "claim",
             "T001",
-        ],
-        vec![
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "agent:worker",
-            "progress",
-            "T001",
-            "--phase",
-            "impl",
-            "--summary",
-            "done",
-            "--file",
-            "src/core.rs",
         ],
         vec![
             "--cwd",
@@ -6552,1085 +5027,60 @@ fn cli_tdd_proof_export_and_auto_export_refuse_symlinks_and_invalid_inputs_fail_
 }
 
 #[test]
-fn cli_tdd_graph_json_mermaid_text_cross_prd_done_resolution_and_readonly_lock_free() {
-    let temp = tempfile::tempdir().unwrap();
-    let home_dir = temp.path().join("home");
-    let repo_dir = temp.path().join("graph-repo");
-    let uninit_dir = temp.path().join("uninit-repo");
-    fs::create_dir_all(&home_dir).unwrap();
-    fs::create_dir_all(&repo_dir).unwrap();
-    fs::create_dir_all(&uninit_dir).unwrap();
-
-    let home = home_dir.to_str().unwrap();
-    let repo_s = repo_dir.to_str().unwrap();
-    let uninit_s = uninit_dir.to_str().unwrap();
-
-    // 0. `describe --json` automatically advertises top-level `graph` and `conflicts`.
-    let (ok_desc, desc_json, _, err_desc) =
-        run_cli_with_env(None, &[("HOME", home)], &["describe", "--json"]);
-    assert!(ok_desc, "describe failed: {desc_json} / {err_desc}");
-    let cmds = desc_json["data"]["commands"].as_array().unwrap();
-    let graph_cmd = cmds
-        .iter()
-        .find(|c| c["path"].as_str() == Some("graph"))
-        .expect("describe must advertise top-level `graph` command");
-    assert!(
-        graph_cmd["flags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["long"].as_str() == Some("format")),
-        "graph command must advertise --format flag: {graph_cmd}"
+fn cli_show_reads_cross_prd_conflicts_and_dependencies_without_writing() {
+    let temp = ready_project();
+    let repo = temp.path();
+    let home = repo.to_str().unwrap();
+    plan_source(
+        repo,
+        home,
+        "other",
+        &sample_prd_markdown("Other").replace("src/core.rs", "src"),
+        true,
     );
-    let conflicts_cmd = cmds
-        .iter()
-        .find(|c| c["path"].as_str() == Some("conflicts"))
-        .expect("describe must advertise top-level `conflicts` command");
-    assert!(
-        conflicts_cmd["flags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["long"].as_str() == Some("task")),
-        "conflicts command must advertise --task flag: {conflicts_cmd}"
-    );
-
-    // 1. Uninitialized workspace fails closed without creating any files.
-    let (ok_uninit, uninit_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", uninit_s, "--json", "graph"],
-    );
-    assert!(!ok_uninit, "graph on uninitialized repo must fail closed");
-    assert_eq!(uninit_json["error"]["code"], "not_initialized");
-    assert!(
-        !uninit_dir.join(".anvil").exists(),
-        "read-only graph must not create local .anvil"
-    );
-
-    // 2. Initialize project and verify empty graph output across formats.
-    let (ok_init, init_json, _, err_init) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "init", "--name", "Graph Demo"],
-    );
-    assert!(ok_init, "init failed: {init_json} / {err_init}");
-    let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
-
-    let (ok_empty_m, _, empty_mermaid, err_em) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "graph", "--format", "mermaid"],
-    );
-    assert!(ok_empty_m, "empty mermaid graph failed: {err_em}");
-    assert!(
-        empty_mermaid.starts_with("graph LR\n"),
-        "expected valid Mermaid header on empty graph: {empty_mermaid}"
-    );
-    assert!(
-        empty_mermaid.contains("%% no tasks in scope"),
-        "expected safe Mermaid placeholder comment on empty graph: {empty_mermaid}"
-    );
-
-    // 3. Create & approve default PRD plus two named PRDs (`feature-x` and `feature_x`)
-    //    to verify cross-PRD dependencies, collision-free Mermaid node IDs, and title escaping.
-    for (prd_name, prd_title) in [
-        ("default", "Default Core"),
-        ("feature-x", "Feature X Dash"),
-        ("feature_x", "Feature X Underscore"),
-    ] {
-        let (ok, j, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--json", "--actor", "lead", "prd", "create", "--prd", prd_name,
-                "--title", prd_title,
-            ],
-        );
-        assert!(ok, "create {prd_name} failed: {j} / {e}");
-        let (ok, j, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--json", "--actor", "lead", "prd", "review", "--prd", prd_name,
-            ],
-        );
-        assert!(ok, "review {prd_name} failed: {j} / {e}");
-        let (ok, j, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "--actor",
-                "lead",
-                "prd",
-                "review",
-                "--prd",
-                prd_name,
-                "--approve",
-            ],
-        );
-        assert!(ok, "approve {prd_name} failed: {j} / {e}");
-    }
-
-    // Create default T001 (root) and T002 (depends on T001; title tests Mermaid HTML/syntax escaping).
-    for args in [
-        vec![
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "task",
-            "create",
-            "--prd",
-            "default",
-            "--id",
-            "T001",
-            "--title",
-            "Foundation schema",
-            "--acceptance-criterion",
-            "Schema compiles",
-            "--verify-cmd",
-            "echo ok",
-        ],
-        vec![
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "task",
-            "create",
-            "--prd",
-            "default",
-            "--id",
-            "T002",
-            "--title",
-            "Handle \"quotes\" <script>alert(1)</script> [brackets]; click evil",
-            "--acceptance-criterion",
-            "Escapes cleanly",
-            "--verify-cmd",
-            "echo ok",
-            "--depends-on",
-            "T001",
-        ],
-        vec![
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "task",
-            "create",
-            "--prd",
-            "feature-x",
-            "--id",
-            "feature-x:T001",
-            "--title",
-            "Cross-PRD dependent task",
-            "--acceptance-criterion",
-            "Cross-PRD dep resolves",
-            "--verify-cmd",
-            "echo ok",
-            "--depends-on",
-            "T001",
-        ],
-        vec![
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "task",
-            "create",
-            "--prd",
-            "feature-x",
-            "--id",
-            "feature-x:T002",
-            "--title",
-            "Downstream feature task",
-            "--acceptance-criterion",
-            "Waits for feature-x:T001",
-            "--verify-cmd",
-            "echo ok",
-            "--depends-on",
-            "feature-x:T001",
-        ],
-        vec![
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "task",
-            "create",
-            "--prd",
-            "feature_x",
-            "--id",
-            "feature_x:T001",
-            "--title",
-            "Distinct underscore PRD task",
-            "--acceptance-criterion",
-            "Node ID must not collide with feature-x:T001",
-            "--verify-cmd",
-            "echo ok",
-        ],
-    ] {
-        let (ok, j, _, e) = run_cli_with_env(None, &[("HOME", home)], &args);
-        assert!(ok, "task create {args:?} failed: {j} / {e}");
-    }
-
-    // Promote all tasks to `ready` (passing explicit `--prd` to disambiguate bare `T001`/`T002`).
-    for (prd_name, tid) in [
-        ("default", "T001"),
-        ("default", "T002"),
-        ("feature-x", "feature-x:T001"),
-        ("feature-x", "feature-x:T002"),
-        ("feature_x", "feature_x:T001"),
-    ] {
-        let (ok, j, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--prd", prd_name, "--json", "--actor", "lead", "task", "review",
-                tid,
-            ],
-        );
-        assert!(ok, "review {tid} failed: {j} / {e}");
-        let (ok, j, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--prd", prd_name, "--json", "--actor", "lead", "task", "ready",
-                tid,
-            ],
-        );
-        assert!(ok, "ready {tid} failed: {j} / {e}");
-    }
-
-    // 4. `anvil-rs graph --format json` (WITHOUT global `--json`!) emits valid JSON envelope directly.
-    let (ok_fmt_json, fmt_json, fmt_stdout, err_fmt) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "graph", "--format", "json"],
-    );
-    assert!(
-        ok_fmt_json,
-        "graph --format json failed: {fmt_stdout} / {err_fmt}"
-    );
-    assert_eq!(fmt_json["ok"], true);
-    assert_eq!(fmt_json["command"], "graph");
-    assert_eq!(fmt_json["data"]["node_count"], 5);
-    assert_eq!(fmt_json["data"]["edge_count"], 3);
-    assert_eq!(fmt_json["data"]["has_cycle"], false);
-    assert!(fmt_json["data"]["cycle"].is_null());
-
-    // `graph --json` and `graph --format json --json` emit identical canonical envelopes (no double-wrap!).
-    let (ok_gjson, gjson, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "graph"],
-    );
-    assert!(ok_gjson);
-    assert_eq!(gjson, fmt_json);
-    let (ok_both, both_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "graph", "--format", "json"],
-    );
-    assert!(ok_both);
-    assert_eq!(both_json, fmt_json);
-
-    // 5. `anvil-rs graph --prd feature-x --json` resolves cross-PRD dep `T001` as NOT satisfied yet.
-    let (ok_prd, prd_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--prd", "feature-x", "--json", "graph"],
-    );
-    assert!(ok_prd, "graph --prd feature-x failed: {prd_json}");
-    assert_eq!(prd_json["data"]["node_count"], 2);
-    assert_eq!(prd_json["data"]["edge_count"], 2);
-    let fx_nodes = prd_json["data"]["nodes"].as_array().unwrap();
-    let fx1 = fx_nodes
-        .iter()
-        .find(|n| n["task_id"].as_str() == Some("feature-x:T001"))
-        .unwrap();
-    assert_eq!(fx1["dependencies_satisfied"], false);
-    assert_eq!(fx1["unsatisfied_dependencies"], serde_json::json!(["T001"]));
-    assert_eq!(prd_json["data"]["ready_to_claim"], serde_json::json!([]));
-
-    // 6. `anvil-rs graph --format mermaid` emits valid escaped Mermaid with collision-free node IDs.
-    let (ok_m, _, mermaid_out, err_m) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "graph", "--format", "mermaid"],
-    );
-    assert!(ok_m, "graph --format mermaid failed: {err_m}");
-    assert!(mermaid_out.starts_with("graph LR\n"));
-    assert!(mermaid_out.contains(" --> "));
-    assert!(mermaid_out.contains("classDef ready "));
-    assert!(
-        !mermaid_out.contains("<script>"),
-        "Mermaid output MUST escape raw HTML tags: {mermaid_out}"
-    );
-    assert!(
-        mermaid_out.contains("&lt;script&gt;") && mermaid_out.contains("&quot;quotes&quot;"),
-        "expected escaped HTML/quotes in Mermaid output: {mermaid_out}"
-    );
-    assert!(
-        mermaid_out.contains("&#91;brackets&#93;&#59; click evil"),
-        "Mermaid output MUST escape brackets and semicolons in task titles: {mermaid_out}"
-    );
-    // Node IDs for `feature-x:T001` and `feature_x:T001` must be distinct (collision-free!).
-    let node_ids: Vec<&str> = mermaid_out
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            trimmed.split_once("[\"").map(|(id, _)| id)
-        })
-        .collect();
-    let unique_ids: std::collections::BTreeSet<&str> = node_ids.iter().copied().collect();
-    assert_eq!(
-        node_ids.len(),
-        unique_ids.len(),
-        "Mermaid node IDs collided: {node_ids:?}\n{mermaid_out}"
-    );
-    assert_eq!(node_ids.len(), 5);
-
-    // Scoped `--prd feature-x --format mermaid --json` includes external dependency node `T001` in diagram.
-    let (ok_pm, pm_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "feature-x",
-            "--json",
-            "graph",
-            "--format",
-            "mermaid",
-        ],
-    );
-    assert!(
-        ok_pm,
-        "graph --prd --format mermaid --json failed: {pm_json}"
-    );
-    let diagram = pm_json["data"]["diagram"].as_str().unwrap();
-    assert!(diagram.starts_with("graph LR\n"));
-    assert!(
-        diagram.contains("T001") && diagram.contains("feature-x:T001") && diagram.contains(" --> "),
-        "scoped mermaid diagram must render external cross-PRD dep edge: {diagram}"
-    );
-
-    // 7. Human-readable default text format succeeds and summarizes nodes/edges/ready tasks.
-    let (ok_txt, _, txt_out, err_txt) =
-        run_cli_with_env(None, &[("HOME", home)], &["--cwd", repo_s, "graph"]);
-    assert!(ok_txt, "graph text failed: {err_txt}");
-    assert!(txt_out.contains("5 node(s)") && txt_out.contains("3 edge(s)"));
-    assert!(txt_out.contains("T001"));
-
-    // 8. Complete `T001` (`claim -> progress -> submit -> verify -> apply`) so it reaches `done`.
-    let keys_dir = temp.path().join("keys");
-    let (ok_kg, kg_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "keygen",
-            "--keys-dir",
-            keys_dir.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_kg, "keygen failed: {kg_json}");
-    let trust_path = temp.path().join("trust.txt");
-    fs::write(
-        &trust_path,
-        format!("{}\n", kg_json["data"]["public_key"].as_str().unwrap()),
-    )
-    .unwrap();
-
-    let (ok, j, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--prd", "default", "--json", "--actor", "worker", "claim", "T001",
-        ],
-    );
-    assert!(ok, "claim T001 failed: {j}");
-    let (ok, j, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "default",
-            "--json",
-            "--actor",
-            "worker",
-            "progress",
-            "T001",
-            "--phase",
-            "impl",
-            "--summary",
-            "done",
-            "--file",
-            "src/schema.rs",
-        ],
-    );
-    assert!(ok, "progress T001 failed: {j}");
-    let (ok, j, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--prd", "default", "--json", "--actor", "worker", "submit", "T001",
-            "--cmd", "echo ok",
-        ],
-    );
-    assert!(ok, "submit T001 failed: {j}");
-    let (ok, j, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "default",
-            "--json",
-            "verify",
-            "T001",
-            "--verifier",
-            "agent:verifier",
-            "--keys-dir",
-            keys_dir.to_str().unwrap(),
-            "--trust-list",
-            trust_path.to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "verify T001 failed: {j}");
-    let (ok, j, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "default",
-            "--json",
-            "apply",
-            "T001",
-            "--decision",
-            "approved",
-            "--reviewer",
-            "human:reviewer",
-            "--keys-dir",
-            keys_dir.to_str().unwrap(),
-            "--trust-list",
-            trust_path.to_str().unwrap(),
-            "--verifier-trust-list",
-            trust_path.to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "apply T001 failed: {j}");
-
-    // 9. Cross-PRD `Done` resolution: `feature-x:T001` MUST now report `dependencies_satisfied: true`!
-    let (ok_prd2, prd2_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--prd", "feature-x", "--json", "graph"],
-    );
-    assert!(
-        ok_prd2,
-        "graph --prd feature-x after done failed: {prd2_json}"
-    );
-    let fx_nodes2 = prd2_json["data"]["nodes"].as_array().unwrap();
-    let fx1_after = fx_nodes2
-        .iter()
-        .find(|n| n["task_id"].as_str() == Some("feature-x:T001"))
-        .unwrap();
-    assert_eq!(fx1_after["dependencies_satisfied"], true);
-    assert_eq!(fx1_after["unsatisfied_dependencies"], serde_json::json!([]));
-    assert_eq!(
-        prd2_json["data"]["ready_to_claim"],
-        serde_json::json!(["feature-x:T001"])
-    );
-
-    // 10. Process-level read-only proof: hold exclusive `state.lock` while invoking `graph`.
+    let state = lease_command(repo, "worker", &["status"], true);
+    let state_dir = Path::new(state["data"]["state_dir"].as_str().unwrap());
+    lease_command(repo, "worker", &["claim", "T001", "--prd", "default"], true);
     let events_before = fs::read(state_dir.join("events.jsonl")).unwrap();
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
+    let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(state_dir.join("state.lock"))
         .unwrap();
-    lock_file.lock().unwrap();
-
-    for graph_args in [
-        vec!["--cwd", repo_s, "--json", "graph"],
-        vec!["--cwd", repo_s, "graph", "--format", "json"],
-        vec!["--cwd", repo_s, "graph", "--format", "mermaid"],
-        vec!["--cwd", repo_s, "--prd", "feature-x", "--json", "graph"],
-    ] {
-        let (ok_ro, _, out_ro, err_ro) = run_cli_with_env(None, &[("HOME", home)], &graph_args);
-        assert!(
-            ok_ro,
-            "read-only graph {graph_args:?} MUST succeed while state.lock is exclusively held: {out_ro} / {err_ro}"
-        );
-    }
-    drop(lock_file);
-    assert_eq!(
-        fs::read(state_dir.join("events.jsonl")).unwrap(),
-        events_before,
-        "read-only graph must not modify events.jsonl"
-    );
-
-    // 11. Invalid `--prd` fails closed.
-    let (ok_bad_prd, bad_prd_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--prd", "../../etc", "--json", "graph"],
-    );
-    assert!(!ok_bad_prd);
-    assert_eq!(bad_prd_json["error"]["code"], "core_error");
-}
-
-#[test]
-fn cli_tdd_conflicts_active_locks_planned_cross_prd_overlaps_and_readonly_lock_free() {
-    assert_lock_free_conflicts("src/shared.py");
-    assert_lock_free_conflicts("src/shared");
-}
-
-fn assert_lock_free_conflicts(reserved: &str) {
-    let requested = if reserved == "src/shared" {
-        "src/shared/module.py"
-    } else {
-        reserved
-    };
-    let temp = tempfile::tempdir().unwrap();
-    let home_dir = temp.path().join("home");
-    let repo_dir = temp.path().join("conflicts-repo");
-    let uninit_dir = temp.path().join("uninit-conflicts");
-    fs::create_dir_all(&home_dir).unwrap();
-    fs::create_dir_all(&repo_dir).unwrap();
-    fs::create_dir_all(&uninit_dir).unwrap();
-
-    let home = home_dir.to_str().unwrap();
-    let repo_s = repo_dir.to_str().unwrap();
-    let uninit_s = uninit_dir.to_str().unwrap();
-
-    // 0. Uninitialized directory fails closed without creating files.
-    let (ok_u, u_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", uninit_s, "--json", "conflicts"],
-    );
-    assert!(!ok_u);
-    assert_eq!(u_json["error"]["code"], "not_initialized");
-    assert!(!uninit_dir.join(".anvil").exists());
-
-    // 1. Initialize workspace, create & approve `default` and `v2` PRDs.
-    let (ok_init, init_json, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "init",
-            "--name",
-            "Conflicts Demo",
-        ],
-    );
-    assert!(ok_init, "init failed: {init_json} / {e}");
-    let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
-
-    for (prd_id, title) in [("default", "Default PRD"), ("v2", "V2 PRD")] {
-        let (ok, j, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--json", "--actor", "lead", "prd", "create", "--prd", prd_id,
-                "--title", title,
-            ],
-        );
-        assert!(ok, "create {prd_id} failed: {j} / {e}");
-        let (ok, j, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--json", "--actor", "lead", "prd", "review", "--prd", prd_id,
-            ],
-        );
-        assert!(ok, "review {prd_id} failed: {j} / {e}");
-        let (ok, j, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "--actor",
-                "lead",
-                "prd",
-                "review",
-                "--prd",
-                prd_id,
-                "--approve",
-            ],
-        );
-        assert!(ok, "approve {prd_id} failed: {j} / {e}");
-    }
-
-    // Create overlapping tasks across `default` and `v2` (both likely_files and conflict_groups).
-    for args in [
-        vec![
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "task",
-            "create",
-            "--prd",
-            "default",
-            "--id",
-            "T001",
-            "--title",
-            "Edit shared module in default",
-            "--acceptance-criterion",
-            "Works",
-            "--verify-cmd",
-            "echo ok",
-            "--conflict-file",
-            reserved,
-            "--conflict-file",
-            "src/default_only.py",
-            "--conflict-group",
-            "cg-auth",
-        ],
-        vec![
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "task",
-            "create",
-            "--prd",
-            "v2",
-            "--id",
-            "v2:T001",
-            "--title",
-            "Edit shared module in v2",
-            "--acceptance-criterion",
-            "Works",
-            "--verify-cmd",
-            "echo ok",
-            "--conflict-file",
-            requested,
-            "--conflict-group",
-            "cg-auth",
-        ],
-        vec![
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "task",
-            "create",
-            "--prd",
-            "v2",
-            "--id",
-            "v2:T002",
-            "--title",
-            "Isolated v2 task",
-            "--acceptance-criterion",
-            "No overlaps",
-            "--verify-cmd",
-            "echo ok",
-            "--conflict-file",
-            "src/v2_isolated.py",
-        ],
-    ] {
-        let (ok, j, _, e) = run_cli_with_env(None, &[("HOME", home)], &args);
-        assert!(ok, "task create {args:?} failed: {j} / {e}");
-    }
-    for (prd_name, tid) in [("default", "T001"), ("v2", "v2:T001"), ("v2", "v2:T002")] {
-        let (ok, j, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--prd", prd_name, "--json", "--actor", "lead", "task", "review",
-                tid,
-            ],
-        );
-        assert!(ok, "review {tid}: {j}");
-        let (ok, j, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--prd", prd_name, "--json", "--actor", "lead", "task", "ready",
-                tid,
-            ],
-        );
-        assert!(ok, "ready {tid}: {j}");
-    }
-
-    let (ok, shown, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--prd", "v2", "--json", "show", "T001"],
-    );
-    assert!(ok, "{shown} / {err}");
-    let overlaps = shown["data"]["overlaps"].as_array().unwrap();
-    assert_eq!(overlaps.len(), 1);
-    assert_eq!(overlaps[0]["task_id"], "T001");
-    assert_eq!(
-        overlaps[0]["conflict_groups"],
-        serde_json::json!(["cg-auth"])
-    );
-
-    // 2. Phase A (no active claims yet): planned cross-PRD overlaps MUST be reported!
-    let (ok_pre, pre_json, _, err_pre) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "conflicts"],
-    );
-    assert!(ok_pre, "conflicts pre-claim failed: {pre_json} / {err_pre}");
-    assert_eq!(pre_json["ok"], true);
-    assert_eq!(pre_json["command"], "conflicts");
-    assert_eq!(pre_json["data"]["has_conflicts"], true);
-    assert_eq!(pre_json["data"]["lock_count"], 0);
-    assert_eq!(pre_json["data"]["active_collision_count"], 0);
-    assert_eq!(pre_json["data"]["planned_file_overlap_count"], 1);
-    assert_eq!(pre_json["data"]["planned_group_overlap_count"], 1);
-    let file_overlap = &pre_json["data"]["planned_file_overlaps"][0];
-    assert_eq!(file_overlap["file_path"], requested);
-    assert_eq!(file_overlap["cross_prd"], true);
-    assert_eq!(file_overlap["task_count"], 2);
-    let group_overlap = &pre_json["data"]["planned_group_overlaps"][0];
-    assert_eq!(group_overlap["conflict_group"], "cg-auth");
-    assert_eq!(group_overlap["cross_prd"], true);
-
-    // `--format json` without global `--json` emits identical envelope!
-    let (ok_fmt, fmt_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "conflicts", "--format", "json"],
-    );
-    assert!(ok_fmt);
-    assert_eq!(fmt_json, pre_json);
-
-    // `--prd v2` STILL surfaces the cross-PRD planned overlap involving `default:T001`!
-    let (ok_v2_pre, v2_pre_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--prd", "v2", "--json", "conflicts"],
-    );
-    assert!(ok_v2_pre);
-    assert_eq!(v2_pre_json["data"]["planned_file_overlap_count"], 1);
-    assert_eq!(
-        v2_pre_json["data"]["planned_file_overlaps"][0]["file_path"],
-        requested
-    );
-
-    // Human-readable text format mentions the planned overlap.
-    let (ok_txt, _, txt_out, err_txt) =
-        run_cli_with_env(None, &[("HOME", home)], &["--cwd", repo_s, "conflicts"]);
-    assert!(ok_txt, "conflicts text failed: {err_txt}");
-    assert!(txt_out.contains(requested) && txt_out.contains("cg-auth"));
-
-    // 3. Phase B (active claim on `T001`): BOTH active lock collisions AND planned overlaps reported!
-    let (ok_clm, clm_json, _, err_clm) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "default",
-            "--json",
-            "--actor",
-            "worker-a",
-            "--session-tag",
-            "wave3",
-            "claim",
-            "T001",
-            "--harness",
-            "codex",
-            "--session-id",
-            "sess-alpha",
-        ],
-    );
-    assert!(ok_clm, "claim T001 failed: {clm_json} / {err_clm}");
-    let claim_id = clm_json["data"]["claim"]["claim_id"]
-        .as_str()
-        .or_else(|| clm_json["data"]["claim_id"].as_str())
-        .unwrap_or_else(|| panic!("missing claim_id in claim output: {clm_json}"))
-        .to_owned();
-
-    let (ok_act, act_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "conflicts"],
-    );
-    assert!(ok_act, "conflicts active failed: {act_json}");
-    assert_eq!(act_json["data"]["has_conflicts"], true);
-    assert_eq!(act_json["data"]["lock_count"], 3);
-    assert_eq!(act_json["data"]["active_claim_count"], 1);
-    assert_eq!(act_json["data"]["active_collision_count"], 2);
-    assert_eq!(act_json["data"]["planned_file_overlap_count"], 1);
-    assert_eq!(act_json["data"]["planned_group_overlap_count"], 1);
-    assert_eq!(
-        act_json["data"]["planned_file_overlaps"][0]["locked_by_claim_id"],
-        claim_id
-    );
-
-    let collisions = act_json["data"]["active_collisions"].as_array().unwrap();
-    assert!(collisions.iter().any(|c| {
-        c["kind"] == "file_overlap"
-            && c["resource"] == requested
-            && c["blocked_task_id"] == "v2:T001"
-            && c["cross_prd"] == true
-            && c["holder"]["claim_id"] == claim_id
-            && c["holder"]["blocking_path"].as_str() == (reserved != requested).then_some(reserved)
-            && c["holder"]["actor"] == "worker-a"
-            && c["holder"]["harness_name"] == "codex"
-            && c["holder"]["session_id"] == "sess-alpha"
-            && c["holder"]["session_tag"] == "wave3"
-            && c["holder"]["stale_reapable"] == false
-    }));
-    assert!(collisions.iter().any(|c| {
-        c["kind"] == "conflict_group"
-            && c["resource"] == "cg-auth"
-            && c["blocked_task_id"] == "v2:T001"
-            && c["cross_prd"] == true
-    }));
-
-    // `--prd v2` surfaces the active cross-PRD locks colliding with v2, NOT unrelated `src/default_only.py`.
-    let (ok_v2_act, v2_act_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--prd", "v2", "--json", "conflicts"],
-    );
-    assert!(ok_v2_act);
-    assert_eq!(v2_act_json["data"]["active_collision_count"], 2);
-    let v2_locks = v2_act_json["data"]["conflict_locks"].as_array().unwrap();
-    assert_eq!(v2_locks.len(), 2);
+    lock.lock().unwrap();
+    let other = lease_command(repo, "lead", &["show", "other:T001"], true);
+    let overlaps = other["data"]["overlaps"].as_array().unwrap();
     assert!(
-        v2_locks
+        overlaps
             .iter()
-            .all(|l| l["file_path"] != "src/default_only.py"),
-        "PRD-scoped conflicts should not include unrelated non-colliding locks: {v2_locks:?}"
+            .any(|row| row["task_id"] == "T001" && row["holder"] == "worker")
     );
-
-    // `--task v2:T001` reports both active lock holders and planned overlaps for that task.
-    let (ok_t, t_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "conflicts", "--task", "v2:T001"],
+    let dependent = lease_command(
+        repo,
+        "lead",
+        &["--full", "--prd", "other", "show", "T002"],
+        true,
     );
-    assert!(ok_t, "conflicts --task v2:T001 failed: {t_json}");
-    let tc = &t_json["data"]["task_conflicts"];
-    assert_eq!(tc["task_id"], "v2:T001");
-    assert_eq!(tc["has_active_conflicts"], true);
-    assert_eq!(tc["has_planned_overlaps"], true);
-    assert_eq!(tc["conflicts"].as_array().unwrap().len(), 2);
-
-    // `--prd default --task T001` reports `same_task` active conflict (matching `anvil-mcp` `check_conflicts`).
-    let (ok_t1, t1_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "default",
-            "--json",
-            "conflicts",
-            "--task",
-            "T001",
-        ],
+    assert_eq!(
+        dependent["data"]["depends_on"],
+        serde_json::json!(["other:T001"])
     );
-    assert!(ok_t1, "conflicts --task T001 failed: {t1_json}");
-    assert!(
-        t1_json["data"]["task_conflicts"]["conflicts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c["conflict_kind"] == "same_task")
-    );
-
-    if reserved != requested {
-        let (ok, _, text, _) =
-            run_cli_with_env(None, &[("HOME", home)], &["--cwd", repo_s, "conflicts"]);
-        assert!(
-            ok && text.contains(requested) && text.contains("(reserved src/shared)"),
-            "{text}"
-        );
-        assert!(
-            tc["conflicts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|h| h["resource"] == requested && h["blocking_path"] == reserved)
-        );
-    }
-
-    // 4. Phase C: Process-level read-only proof — hold exclusive `state.lock` while invoking `conflicts`.
-    let events_before = fs::read(state_dir.join("events.jsonl")).unwrap();
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(state_dir.join("state.lock"))
-        .unwrap();
-    lock_file.lock().unwrap();
     for args in [
-        vec!["--cwd", repo_s, "--json", "conflicts"],
-        vec!["--cwd", repo_s, "conflicts", "--format", "json"],
-        vec!["--cwd", repo_s, "--json", "conflicts", "--task", "v2:T001"],
+        &["show", "other:T001"][..],
+        &["list"],
+        &["prd", "list"],
+        &["prd", "show", "--id", "other"],
     ] {
-        let (ok_ro, _, out_ro, err_ro) = run_cli_with_env(None, &[("HOME", home)], &args);
-        assert!(
-            ok_ro,
-            "read-only conflicts {args:?} MUST succeed while state.lock is held: {out_ro} / {err_ro}"
-        );
+        assert!(!lookup_text(repo, args).is_empty());
     }
-    drop(lock_file);
     assert_eq!(
         fs::read(state_dir.join("events.jsonl")).unwrap(),
         events_before
     );
-
-    // 5. Phase D: Releasing & closing `T001` clears both active locks and planned overlaps.
-    let (ok_rel, rel_j, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home), ("ANVIL_SESSION_ID", "sess-alpha")],
-        &[
-            "--cwd", repo_s, "--json", "--actor", "worker-a", "release", &claim_id,
-        ],
-    );
-    assert!(ok_rel, "release failed: {rel_j}");
-    let (ok_cls, cls_j, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "default",
-            "--json",
-            "--actor",
-            "lead",
-            "task",
-            "close",
-            "T001",
-            "--reason",
-            "superseded",
-        ],
-    );
-    assert!(ok_cls, "close T001 failed: {cls_j}");
-
-    let (ok_after, after_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "conflicts"],
-    );
-    assert!(ok_after);
-    assert_eq!(after_json["data"]["has_conflicts"], false);
-    assert_eq!(after_json["data"]["lock_count"], 0);
-    assert_eq!(after_json["data"]["active_collision_count"], 0);
-    assert_eq!(after_json["data"]["planned_file_overlap_count"], 0);
-    assert_eq!(after_json["data"]["planned_group_overlap_count"], 0);
-
-    // 6. Phase E: Ambiguous bare `--task` across two named PRDs fails closed; `--prd` disambiguates.
-    let amb_repo = temp.path().join("amb-repo");
-    fs::create_dir_all(&amb_repo).unwrap();
-    let amb_s = amb_repo.to_str().unwrap();
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", amb_s, "--json", "init", "--name", "Amb Demo"],
-    );
-    assert!(ok);
-    for p in ["alpha", "beta"] {
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", amb_s, "--json", "--actor", "lead", "prd", "create", "--prd", p,
-                "--title", p,
-            ],
-        );
-        assert!(ok);
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                amb_s,
-                "--json",
-                "--actor",
-                "lead",
-                "task",
-                "create",
-                "--prd",
-                p,
-                "--id",
-                &format!("{p}:T001"),
-                "--title",
-                p,
-            ],
-        );
-        assert!(ok);
-    }
-    let (ok_amb, amb_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", amb_s, "--json", "conflicts", "--task", "T001"],
-    );
-    assert!(
-        !ok_amb,
-        "ambiguous bare --task must fail closed: {amb_json}"
-    );
-    assert_eq!(amb_json["error"]["code"], "ambiguous_task_id");
-
-    let (ok_disamb, disamb_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            amb_s,
-            "--prd",
-            "alpha",
-            "--json",
-            "conflicts",
-            "--task",
-            "T001",
-        ],
-    );
-    assert!(
-        ok_disamb,
-        "disambiguated --prd --task failed: {disamb_json}"
-    );
-    assert_eq!(
-        disamb_json["data"]["task_conflicts"]["task_id"],
-        "alpha:T001"
-    );
 }
 
 #[test]
-fn cli_tdd_v02_parity_describe_cold_start_and_all_eight_capabilities_end_to_end() {
+fn cli_tdd_retained_commands_cold_start_and_end_to_end() {
     let temp = tempfile::tempdir().unwrap();
     let home_dir = temp.path().join("home");
     let repo_dir = temp.path().join("v02-parity-repo");
@@ -7642,78 +5092,20 @@ fn cli_tdd_v02_parity_describe_cold_start_and_all_eight_capabilities_end_to_end(
     let home = home_dir.to_str().unwrap();
     let repo_s = repo_dir.to_str().unwrap();
 
-    // 0. `describe --json` must publish every newly wired v0.2 parity command, alias, and flag.
-    let (ok_desc, desc_json, _, err_desc) =
-        run_cli_with_env(None, &[("HOME", home)], &["describe", "--json"]);
-    assert!(ok_desc, "describe failed: {desc_json} / {err_desc}");
-    let commands = desc_json["data"]["commands"].as_array().unwrap();
-
-    let find_cmd = |path: &str| -> &Value {
-        commands
-            .iter()
-            .find(|c| c["path"].as_str() == Some(path))
-            .unwrap_or_else(|| panic!("describe missing required v0.2 command `{path}`"))
-    };
-    let assert_has_flag = |cmd: &Value, flag_long: &str| {
-        assert!(
-            cmd["flags"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|f| f["long"].as_str() == Some(flag_long)),
-            "command {} must expose --{flag_long}: {cmd}",
-            cmd["path"]
-        );
-    };
-
-    // T008 & v0.3 web surface: serve / web alias + catalog/host/config subcommands
-    let serve_cmd = find_cmd("serve");
-    assert!(
-        serve_cmd["aliases"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("web"))),
-        "serve command must expose `web` alias: {serve_cmd}"
-    );
-    assert_has_flag(serve_cmd, "host");
-    assert_has_flag(serve_cmd, "port");
-    assert_has_flag(serve_cmd, "allow-writes");
-    let _ = find_cmd("serve enroll");
-    let _ = find_cmd("serve list");
-    let _ = find_cmd("serve unenroll");
-    let _ = find_cmd("serve host-add");
-    let _ = find_cmd("serve host-list");
-    let _ = find_cmd("serve host-remove");
-    let _ = find_cmd("serve config");
-
-    // T005: merge-check
-    let mc_cmd = find_cmd("merge-check");
-    assert_has_flag(mc_cmd, "base");
-    assert_has_flag(mc_cmd, "branch");
-
-    // T004: claim --worktree / --shared-tree / --worktree-path / --base-ref
-    let claim_cmd = find_cmd("claim");
-    for f in ["worktree", "shared-tree", "worktree-path", "base-ref"] {
-        assert_has_flag(claim_cmd, f);
+    let claim_help = lookup_text(&repo_dir, &["claim", "--help"]);
+    for option in [
+        "--worktree",
+        "--shared-tree",
+        "--worktree-path",
+        "--base-ref",
+    ] {
+        assert!(claim_help.contains(option), "{claim_help}");
     }
-
-    // T006: prd find-decisions & resolve-decision
-    let _ = find_cmd("prd find-decisions");
-    let resolve_cmd = find_cmd("prd resolve-decision");
-    assert_has_flag(resolve_cmd, "resolution");
-
-    // T007: graph & conflicts
-    let graph_cmd = find_cmd("graph");
-    assert_has_flag(graph_cmd, "format");
-    let conflicts_cmd = find_cmd("conflicts");
-    assert_has_flag(conflicts_cmd, "format");
-    assert_has_flag(conflicts_cmd, "task");
-
-    // T003: proof export
-    let proof_exp_cmd = find_cmd("proof export");
-    assert_has_flag(proof_exp_cmd, "all");
-    assert_has_flag(proof_exp_cmd, "out-dir");
-
-    // Verify `anvil-rs web --help` alias runs cleanly and advertises the v0.3 host/config surface.
+    let proof_help = lookup_text(&repo_dir, &["proof", "export", "--help"]);
+    assert!(
+        proof_help.contains("--all") && proof_help.contains("--out-dir"),
+        "{proof_help}"
+    );
     let web_help = anvil_bin().args(["web", "--help"]).output().unwrap();
     assert!(
         web_help.status.success(),
@@ -7946,70 +5338,28 @@ Extend shared module alongside default PRD.
     fs::write(prds_dir.join("PRD-default.md"), &default_prd_md).unwrap();
     fs::write(prds_dir.join("PRD-v2.md"), v2_prd_md).unwrap();
 
-    // T006: `prd find-decisions` and `prd resolve-decision`
-    let (ok_fd, fd_json, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "default",
-            "--json",
-            "prd",
-            "find-decisions",
-        ],
+    let inspect = |args: &[&str]| {
+        let mut command = vec!["--json", "--cwd", repo_s];
+        command.extend_from_slice(args);
+        let (ok, response, _, err) = run_cli_with_env(None, &[("HOME", home)], &command);
+        assert!(ok, "{args:?}: {response} {err}");
+        response["data"].clone()
+    };
+    inspect(&["prd", "parse"]);
+    assert_eq!(
+        inspect(&["prd", "show"])["open_decisions"][0]["id"],
+        "OQ001"
     );
-    assert!(ok_fd, "prd find-decisions failed: {fd_json} / {e}");
-    let first_decision_id = fd_json["data"]["decisions"][0]["id"]
-        .as_str()
-        .expect("expected open decision ID")
-        .to_owned();
-    let (ok_rd, rd_json, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "default",
-            "--json",
-            "--actor",
-            "lead",
-            "prd",
-            "resolve-decision",
-            &first_decision_id,
-            "--resolution",
-            "Keep read-only cache mode by default.",
-        ],
-    );
-    assert!(ok_rd, "prd resolve-decision failed: {rd_json} / {e}");
-    let (ok_fd2, fd2_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "default",
-            "--json",
-            "prd",
-            "find-decisions",
-        ],
-    );
-    assert!(ok_fd2);
-    assert_eq!(fd2_json["data"]["count"], 0);
+    let revised = default_prd_md
+        .replace(
+            "Should default cache mode remain read-only?",
+            "Default cache mode remains read-only.",
+        )
+        .replace("## Open Questions", "## Decisions");
+    fs::write(prds_dir.join("PRD-default.md"), revised).unwrap();
 
-    // T002: batched `prd parse`, `review`, `plan`, `score`, `review tasks` across `default` & `v2`.
     for prd_name in ["default", "v2"] {
-        for sub in [
-            vec!["prd", "parse"],
-            vec!["prd", "review"],
-            vec!["prd", "review", "--approve"],
-            vec!["plan"],
-            vec!["score"],
-            vec!["review", "tasks", "--ready"],
-        ] {
+        for sub in [vec!["prd", "parse"], vec!["prd", "approve"], vec!["plan"]] {
             let mut argv = vec![
                 "--cwd", repo_s, "--prd", prd_name, "--json", "--actor", "lead",
             ];
@@ -8019,70 +5369,19 @@ Extend shared module alongside default PRD.
         }
     }
 
-    // Also add a cross-PRD task `v2:T002` depending on `T001` to exercise cross-PRD `Done` resolution.
-    let (ok_x, j_x, _, e_x) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--prd",
-            "v2",
-            "--json",
-            "--actor",
-            "lead",
-            "task",
-            "create",
-            "--id",
-            "v2:T002",
-            "--title",
-            "Cross-PRD dependent follow-up",
-            "--acceptance-criterion",
-            "Waits for default T001",
-            "--verify-cmd",
-            "echo ok",
-            "--depends-on",
-            "T001",
-        ],
-    );
-    assert!(ok_x, "create cross-PRD v2:T002 failed: {j_x} / {e_x}");
-    for step in ["review", "ready"] {
-        let (ok, j, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--prd", "v2", "--json", "--actor", "lead", "task", step,
-                "v2:T002",
-            ],
-        );
-        assert!(ok, "task {step} v2:T002 failed: {j}");
-    }
-
-    // T007: `graph` & `conflicts` strictly read-only before claim.
-    let (ok_g, g_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "graph", "--format", "json"],
-    );
-    assert!(ok_g && g_json["data"]["node_count"] == 4);
-    assert_eq!(g_json["data"]["edge_count"], 2);
-    let (ok_gm, _, gm_out, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "graph", "--format", "mermaid"],
-    );
-    assert!(ok_gm && gm_out.starts_with("graph LR\n") && gm_out.contains(" --> "));
-    let (ok_c, c_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "conflicts"],
-    );
-    assert!(ok_c && c_json["data"]["planned_file_overlap_count"] == 1);
+    let store = anvil_store::Store::open(&state_dir).unwrap();
+    seed_ready_task(&store, "PRD-v2", "v2:T002", &["printf ok"], &["T001"]);
+    let sibling = inspect(&["show", "v2:T001"]);
     assert_eq!(
-        c_json["data"]["planned_file_overlaps"][0]["file_path"],
+        sibling["overlaps"][0]["file_paths"][0]["path"],
         "src/shared.py"
     );
-
+    let dependent = inspect(&["show", "v2:T002"]);
+    assert_eq!(dependent["depends_on"], serde_json::json!(["T001"]));
+    assert_eq!(
+        inspect(&["next", "--prd", "v2"])["offered_task_id"],
+        "v2:T001"
+    );
     // T004: `claim --worktree` isolates the task into a linked Git worktree + `agent/` branch.
     let (ok_clm, clm_json, _, e) = run_cli_with_env(
         None,
@@ -8110,7 +5409,7 @@ Extend shared module alongside default PRD.
     assert!(wt_path.is_dir(), "linked worktree dir must exist");
     let wt_s = wt_path.to_str().unwrap();
 
-    // Make a clean commit inside the linked worktree and run T005 `merge-check`.
+    // Commit a change in the claimed linked checkout.
     fs::write(wt_path.join("src/app.py"), "VALUE = 2\n").unwrap();
     run_git(&wt_path, &["add", "src/app.py"]);
     run_git(
@@ -8123,48 +5422,7 @@ Extend shared module alongside default PRD.
             "feat: update app",
         ],
     );
-    let (ok_mc, mc_json, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            wt_s,
-            "--prd",
-            "default",
-            "--json",
-            "merge-check",
-            "T001",
-            "--base",
-            "main",
-        ],
-    );
-    assert!(ok_mc, "merge-check failed: {mc_json} / {e}");
-    assert_eq!(mc_json["data"]["fresh"], true);
-    assert_eq!(mc_json["data"]["has_conflicts"], false);
-
-    // T001: progress + submit under poisoned `PYTEST_ADDOPTS=--co` succeeds with scrubbed env.
-    let (ok_p, p_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            wt_s,
-            "--prd",
-            "default",
-            "--json",
-            "--actor",
-            "worker",
-            "progress",
-            "T001",
-            "--phase",
-            "impl",
-            "--summary",
-            "updated app",
-            "--file",
-            "src/app.py",
-        ],
-    );
-    assert!(ok_p, "progress failed: {p_json}");
+    // Submission must scrub PYTEST_ADDOPTS from the verification environment.
 
     let (ok_sub, sub_json, _, e) = run_cli_with_env(
         None,
@@ -8268,21 +5526,9 @@ Extend shared module alongside default PRD.
     );
     assert!(ok_pv, "offline proof verify failed: {pv_json} / {e}");
 
-    // T007: cross-PRD `Done` resolution now marks `v2:T002` dependencies satisfied.
-    let (ok_g2, g2_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--prd", "v2", "--json", "graph"],
-    );
-    assert!(ok_g2);
-    let v2_t2 = g2_json["data"]["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|n| n["task_id"].as_str() == Some("v2:T002"))
-        .expect("v2:T002 node must exist");
-    assert_eq!(v2_t2["dependencies_satisfied"], true);
-
+    // After approval, the previously blocked cross-PRD dependency can be claimed.
+    let followup = inspect(&["claim", "v2:T002", "--actor", "followup"]);
+    assert_eq!(followup["claim"]["task_id"], "v2:T002");
     // T008: `serve enroll` / `serve list` / `serve unenroll` catalog lifecycle.
     let catalog_path = temp.path().join("serve-catalog.json");
     let cat_s = catalog_path.to_str().unwrap();
@@ -9062,8 +6308,7 @@ fn cli_packet_context_preserves_controls_and_refuses_unverified_source_or_unsafe
         .replace("## Non-Goals\n\n- No external network calls.\n", "")
         .replace("src/core.rs", "tests/core.rs");
     let managed = parse(&lean);
-    success(&["prd", "review"]);
-    success(&["prd", "review", "--approve"]);
+    success(&["prd", "approve"]);
     success(&["plan"]);
     let packet_args = ["packet", "T001", "--write-to-packets-dir"];
     let initial = success(&packet_args);
@@ -9094,8 +6339,11 @@ fn cli_packet_context_preserves_controls_and_refuses_unverified_source_or_unsafe
         "🌍".repeat(3_000)
     );
     parse(&rich);
-    for (task_id, variant, limit) in [("T001", "lightweight", 2048), ("T002", "full", 8192)] {
-        let data = success(&["packet", task_id, "--write-to-packets-dir"]);
+    for (task_id, options, variant, limit) in [
+        ("T001", &[][..], "lightweight", 2048),
+        ("T002", &["--full"][..], "full", 8192),
+    ] {
+        let data = success(&[&["packet", task_id, "--write-to-packets-dir"][..], options].concat());
         let packet = &data["packet"];
         let markdown = data["markdown"].as_str().unwrap();
         assert_eq!(
@@ -9242,31 +6490,9 @@ fn gap_chk_12_bundle_creation_with_a_task_id_is_rejected_before_state_access() {
 fn claimed_submission() -> (tempfile::TempDir, std::path::PathBuf) {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
-    for args in [
-        &["init", "--name", "Submission"][..],
-        &["prd", "create", "--id", "PRD-001", "--title", "Submission"],
-        &["prd", "review", "--id", "PRD-001"],
-        &["prd", "review", "--id", "PRD-001", "--approve"],
-        &[
-            "task",
-            "create",
-            "--id",
-            "T001",
-            "--prd",
-            "PRD-001",
-            "--title",
-            "Submit work",
-            "--acceptance-criterion",
-            "The check passes",
-            "--verify-cmd",
-            "printf ok",
-        ],
-        &["task", "review", "--id", "T001"],
-        &["task", "ready", "--id", "T001"],
-    ] {
-        let (ok, data) = run_json(&state, args);
-        assert!(ok, "{args:?} {data}");
-    }
+    let (ok, response) = run_json(&state, &["init", "--name", "Submission"]);
+    assert!(ok, "{response}");
+    seed_sourceless_task(&state, &["printf ok"]);
     for args in [
         &["init", "-b", "main"][..],
         &[
@@ -9480,30 +6706,23 @@ fn shared_lifecycle_returns_the_expected_code_and_runnable_remedy() {
     run("lead", &["init"], true);
     let parsed = run("lead", &["prd", "parse"], true);
     let managed = std::path::Path::new(parsed["data"]["managed_prd_path"].as_str().unwrap());
-    for (situation, expected) in situations::lifecycle() {
+    for (situation, expected) in situations::for_client(situations::Client::Cli) {
         let (actor, args): (&str, &[&str]) = match situation {
             PlanDraft | Plan | PlanAgain => ("lead", &["plan"]),
-            ApproveWithoutConfirmation => {
-                run("lead", &["prd", "review"], true);
-                ("lead", &["prd", "approve-bulk", "--all-reviewed"])
-            }
-            Approve => ("lead", &["prd", "review", "--approve"]),
+            // Only transports with explicit confirmation and renewal fields test those calls.
+            ApproveWithoutConfirmation | Renew | RenewByOther | StaleRenew => unreachable!(),
+            Approve => ("lead", &["prd", "approve"]),
             PlanOtherRevision => {
                 fs::write(checkout.join("other.md"), sample_prd_markdown("Changed")).unwrap();
                 ("lead", &["plan", "--file", "other.md"])
             }
-            ClaimDirtyCheckout => {
-                run("lead", &["review", "tasks", "--ready"], true);
-                ("author", &["claim", "T001"])
-            }
+            ClaimDirtyCheckout => ("author", &["claim", "T001"]),
             Claim => {
                 fs::remove_file(checkout.join("other.md")).unwrap();
                 ("author", &["claim", "T001", "--claim-id", "CLM-A"])
             }
             CompetingClaim => ("other", &["claim", "T001"]),
             OverlappingClaim => ("other", &["claim", "T002"]),
-            Renew | StaleRenew => ("author", &["renew", "CLM-A"]),
-            RenewByOther => ("other", &["renew", "CLM-A"]),
             ReleaseByOther => ("other", &["release", "CLM-A"]),
             ForceWithoutReason => ("other", &["release", "CLM-A", "--force"]),
             ForceRelease => (
@@ -9620,16 +6839,8 @@ fn unplanned_gate_ignores_unrelated_markdown_with_the_same_local_id() {
     let added = call(&["add", "Standalone", "--check", "cargo test", "--claim"]);
     let id = added["task_id"].as_str().unwrap();
     let task = call(&["show", id]);
-    let gate = || {
-        let (ok, output, _, err) = run_cli_with_env(
-            Some(repo),
-            &[("HOME", repo.to_str().unwrap())],
-            &["--actor", "worker", "--json", "gate-check"],
-        );
-        assert!(!ok && output["data"]["block"] == true, "{output} {err}");
-        assert_eq!(output["data"]["task"], id);
-        output["data"]["evidence_gate"].clone()
-    };
+    let gate = || call(&["evidence-preflight", id])["gate_preview"].clone();
+    assert_eq!(gate()["passed"], false);
     let before = gate();
     let path = Path::new(state["state_dir"].as_str().unwrap()).join("prds");
     fs::create_dir_all(&path).unwrap();
@@ -9686,11 +6897,7 @@ fn small_tasks_are_claimable_and_distinct_from_prd_work() {
     let packet = call(&["packet", id]);
     assert_eq!(packet["packet"]["unplanned"], true);
     assert!(packet["markdown"].as_str().unwrap().contains("[unplanned]"));
-    for args in [
-        &["graph"][..],
-        &["graph", "--format", "mermaid"],
-        &["packet", id, "--attempt"],
-    ] {
+    for args in [&["list"][..], &["show", id], &["packet", id, "--attempt"]] {
         let (ok, _, output, error) =
             run_cli_with_env(Some(repo), &[("HOME", repo.to_str().unwrap())], args);
         assert!(
@@ -9734,35 +6941,14 @@ fn unplanned_work_and_a_prd_named_small_keep_their_own_approval_rules() {
     fs::write(repo.join("prd.md"), sample_prd_markdown("Planned work")).unwrap();
     let parse = ["prd", "parse", "--id", "PRD-small", "--file", "prd.md"];
     run(&parse);
-    run(&["prd", "review", "--id", "PRD-small"]);
-    run(&["prd", "review", "--id", "PRD-small", "--approve"]);
+    run(&["prd", "approve", "--id", "PRD-small"]);
     run(&["plan", "--prd", "small"]);
-    run(&["review", "tasks", "--ready", "--prd", "small"]);
     // Before the second unplanned task exists, never retarget its public ID.
     assert_eq!(
         lease_command(repo, "lead", &["show", "small:T002"], false)["error"]["code"],
         "not_found"
     );
     assert_eq!(run(&["show", "PRD-small:T002"])["unplanned"], false);
-    for (supplied, flags) in [
-        ("small:T002", vec!["--qualify"]),
-        ("small:T002", vec![]),
-        ("T002", vec![]),
-    ] {
-        let mut args = vec![
-            "task",
-            "create",
-            "--prd",
-            "small",
-            "--id",
-            supplied,
-            "--title",
-            "Duplicate",
-        ];
-        args.extend(flags);
-        let denied = lease_command(repo, "lead", &args, false);
-        assert_eq!(denied["error"]["code"], "already_exists", "{denied}");
-    }
     assert_eq!(
         run(&["plan", "--prd", "small"])["created_tasks"],
         serde_json::json!([])
@@ -9775,22 +6961,15 @@ fn unplanned_work_and_a_prd_named_small_keep_their_own_approval_rules() {
         run(&["show", "T001", "--prd", "small"])["task_id"],
         "PRD-small:T001"
     );
-    let followup = run(&[
-        "task",
-        "create",
-        "--prd",
-        "small",
-        "--qualify",
-        "--id",
-        "T099",
-        "--title",
-        "Related work",
-        "--depends-on",
-        "T001",
-        "--depends-on",
-        "small:T001",
-    ]);
-    assert_eq!(followup["task_id"], "PRD-small:T099");
+    let status = run(&["status"]);
+    let store = anvil_store::Store::open(status["state_dir"].as_str().unwrap()).unwrap();
+    seed_ready_task(
+        &store,
+        "PRD-small",
+        "PRD-small:T099",
+        &["printf ok"],
+        &["PRD-small:T001", "small:T001"],
+    );
     assert_eq!(
         run(&["show", "T099", "--prd", "small"])["depends_on"],
         serde_json::json!(["PRD-small:T001", "small:T001"])
@@ -9834,21 +7013,16 @@ fn lookup_empty_lists_write_zero_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path();
     lease_command(repo, "lead", &["init"], true);
-    for (args, key) in [
-        (&["list"][..], "tasks"),
-        (&["task", "list"][..], "tasks"),
-        (&["prd", "list"][..], "prds"),
-    ] {
+    for (args, key) in [(&["list"][..], "tasks"), (&["prd", "list"][..], "prds")] {
         let result = lease_command(repo, "lead", args, true);
         assert_eq!(result["data"][key], serde_json::json!([]));
     }
     assert_eq!(
         [
             lookup_text(repo, &["list"]),
-            lookup_text(repo, &["task", "list"]),
             lookup_text(repo, &["prd", "list"])
         ],
-        ["", "", ""]
+        ["", ""]
     );
 }
 
@@ -10019,5 +7193,325 @@ fn lookup_prd_show_reports_managed_readiness_and_open_decisions() {
     for output in [json, run(&["prd", "show"]).1] {
         assert!(!output.contains("Unverified question?"));
         assert!(!output.contains("Should we support two layouts?"));
+    }
+}
+
+#[test]
+fn lean_help_lists_everyday_commands_first_and_keeps_a_bounded_surface() {
+    let temp = tempfile::tempdir().unwrap();
+    let help = lookup_text(temp.path(), &["--help"]);
+    let (_, commands) = help
+        .split_once("Everyday commands")
+        .unwrap_or_else(|| panic!("{help}"));
+    let (everyday, other) = commands
+        .split_once("Other commands")
+        .unwrap_or_else(|| panic!("{help}"));
+    let rows = |section: &str| {
+        section
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim_start();
+                let name = line.split("  ").next()?.trim();
+                name.starts_with(|c: char| c.is_ascii_lowercase())
+                    .then(|| name.to_string())
+            })
+            .collect::<Vec<_>>()
+    };
+    let main = rows(everyday);
+    assert_eq!(
+        main,
+        [
+            "init",
+            "status",
+            "prd parse",
+            "prd show",
+            "prd list",
+            "prd approve",
+            "plan",
+            "add",
+            "next",
+            "list",
+            "show",
+            "claim",
+            "packet",
+            "submit",
+            "apply",
+            "release"
+        ]
+    );
+    let secondary = rows(other.split("Options:").next().unwrap());
+    assert_eq!(
+        secondary,
+        [
+            "doctor",
+            "prd template",
+            "snapshot create",
+            "snapshot restore",
+            "install",
+            "mcp",
+            "hook",
+            "web",
+            "verify",
+            "evidence-preflight",
+            "keygen",
+            "proof",
+            "replay"
+        ]
+    );
+    for command in main.iter().chain(&secondary) {
+        let mut args: Vec<_> = command.split_whitespace().collect();
+        args.push("--help");
+        let help = lookup_text(temp.path(), &args);
+        assert!(help.contains("Usage:"), "{command}: {help}");
+    }
+    // Expand the two top-level groups that advertise several operations in a single row.
+    let mut count = main.len() + secondary.len();
+    for (group, commands) in [
+        ("prd", &["parse", "show", "list", "approve", "template"][..]),
+        ("snapshot", &["create", "restore"][..]),
+        ("proof", &["list", "export", "inspect", "verify"][..]),
+        (
+            "web",
+            &[
+                "enroll",
+                "list",
+                "unenroll",
+                "host-add",
+                "host-list",
+                "host-remove",
+                "config",
+                "healthcheck",
+            ][..],
+        ),
+    ] {
+        let help = lookup_text(temp.path(), &[group, "--help"]);
+        let section = help
+            .split_once("Commands:")
+            .unwrap_or_else(|| panic!("{help}"))
+            .1;
+        let mut advertised: Vec<_> = section
+            .split("Options:")
+            .next()
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("  ").filter(|row| !row.starts_with(' ')))
+            .filter_map(|row| row.split_whitespace().next())
+            .collect();
+        advertised.sort_unstable();
+        let mut expected = commands.to_vec();
+        expected.sort_unstable();
+        assert_eq!(advertised, expected, "{help}");
+        match group {
+            "web" => count += advertised.len(), // web itself starts the server
+            "proof" => count += advertised.len() - 1,
+            _ => (),
+        }
+    }
+    assert!(count <= 40, "{count} commands");
+}
+
+#[test]
+fn lean_removed_commands_refuse_with_specific_replacements_before_state_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut failures = Vec::new();
+    for (retired, replacement) in [
+        ("score", "show"),
+        ("review tasks", "plan"),
+        ("review task", "show"),
+        ("prd review", "prd approve"),
+        ("prd find-decisions", "prd show"),
+        ("prd assess", "prd show"),
+        ("graph", "show"),
+        ("conflicts", "show"),
+        ("task create", "add"),
+        ("task show", "show"),
+        ("task list", "list"),
+        ("progress", "claim"),
+        ("renew", "claim"),
+        ("reap", "status"),
+        ("describe", "--help"),
+    ] {
+        let args: Vec<_> = retired.split_whitespace().collect();
+        let (ok, _, stdout, stderr) = run_cli_with_env(
+            Some(temp.path()),
+            &[("HOME", temp.path().to_str().unwrap())],
+            &args,
+        );
+        if ok || !stderr.contains(&format!("anvil-rs {replacement}")) {
+            failures.push(format!("{retired} -> {replacement}: {stdout} {stderr}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn lean_plan_promotes_all_tasks_and_implicit_claim_skips_unmet_dependencies() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    fs::write(
+        repo.join("prd.md"),
+        sample_prd_markdown("Ready").replace("high", "low"),
+    )
+    .unwrap();
+    let run = |args: &[&str]| lease_command(repo, "lead", args, true)["data"].clone();
+    run(&["init"]);
+    run(&["prd", "parse"]);
+    run(&["prd", "approve"]);
+    run(&["plan"]);
+    let status = run(&["--full", "status"]);
+    assert_eq!(status["task_count"], 2);
+    assert_eq!(status["task_counts_by_status"]["ready"], 2);
+    assert!(
+        status["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["status"] == "ready")
+    );
+    assert_eq!(run(&["next"])["offered_task_id"], "T001");
+    assert_eq!(run(&["claim"])["claim"]["task_id"], "T001");
+    assert!(run(&["next"])["offered_task_id"].is_null());
+}
+
+#[test]
+fn lean_implicit_claim_empty_queue_writes_no_lease_or_event() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    lease_command(repo, "lead", &["init"], true);
+    let before = lease_command(repo, "lead", &["status"], true);
+    let denied = lease_command(repo, "lead", &["claim"], false);
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("No available work"),
+        "{denied}"
+    );
+    let after = lease_command(repo, "lead", &["status"], true);
+    assert_eq!(
+        after["data"]["last_event_seq"],
+        before["data"]["last_event_seq"]
+    );
+    assert_eq!(after["data"]["active_claim_count"], 0);
+}
+
+#[test]
+fn lean_next_and_implicit_claim_agree_on_priority_age_contention_and_draft_prds() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    let run = |args: &[&str]| lease_command(repo, "lead", args, true)["data"].clone();
+    run(&["init"]);
+    // A higher priority task in a previously approved PRD is no longer eligible after editing.
+    let source = sample_prd_markdown("Draft");
+    fs::write(repo.join("prd.md"), &source).unwrap();
+    run(&["prd", "parse", "--file", "prd.md"]);
+    run(&["prd", "approve"]);
+    run(&["plan"]);
+    fs::write(
+        repo.join("prd.md"),
+        source.replace("Build core module", "Rebuild module"),
+    )
+    .unwrap();
+    run(&["prd", "parse", "--file", "prd.md"]);
+    assert_eq!(run(&["prd", "show"])["lineage"]["status"], "draft");
+
+    // The first eligible task by age sorts last lexically.
+    for (slug, priority) in [
+        ("older-low", "low"),
+        ("z", "medium"),
+        ("a", "medium"),
+        ("locked", "high"),
+    ] {
+        let document = sample_prd_markdown(slug)
+            .replace("**Dependencies:** T001", "")
+            .replace("high", priority)
+            .replace("medium", priority)
+            .replace("src/", &format!("{slug}/"));
+        let path = format!("{slug}.md");
+        fs::write(repo.join(&path), document).unwrap();
+        run(&["--prd", slug, "prd", "parse", "--file", &path]);
+        run(&["--prd", slug, "prd", "approve"]);
+        run(&["--prd", slug, "plan"]);
+    }
+    lease_command(
+        repo,
+        "peer",
+        &[
+            "add",
+            "Reserve folder",
+            "--file",
+            "locked",
+            "--check",
+            "cargo test",
+            "--claim",
+        ],
+        true,
+    );
+    for task in ["locked:T001", "locked:T002"] {
+        let refusal = lease_command(repo, "lead", &["claim", task], false);
+        assert_eq!(refusal["error"]["code"], "file_conflict", "{refusal}");
+    }
+    let offered = run(&["next"]);
+    assert_eq!(offered["offered_task_id"], "z:T001");
+    assert_eq!(
+        run(&["claim"])["claim"]["task_id"],
+        offered["offered_task_id"]
+    );
+    assert_eq!(run(&["next", "--prd", "a"])["offered_task_id"], "a:T001");
+    assert_eq!(run(&["claim", "--prd", "a"])["claim"]["task_id"], "a:T001");
+}
+
+#[test]
+fn lean_removed_settings_fail_closed_with_key_and_line() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    let init = lease_command(repo, "lead", &["init"], true);
+    let state = Path::new(init["data"]["state_dir"].as_str().unwrap());
+    fs::write(
+        state.join("config.yaml"),
+        "# fixture\ndefault_lease_secs: 900\nreview_tier_max_min: 3\n",
+    )
+    .unwrap();
+    let (ok, doctor, _, _) = run_cli_with_env(
+        Some(repo),
+        &[("HOME", repo.to_str().unwrap())],
+        &["--json", "doctor", "--preflight"],
+    );
+    assert!(!ok);
+    assert_eq!(doctor["data"]["go"], false);
+    let findings = doctor["data"]["findings"].to_string();
+    assert!(
+        findings.contains("review_tier_max_min") && findings.contains("line 3"),
+        "{findings}"
+    );
+    for args in [&["status"][..], &["list"], &["claim"]] {
+        let result = lease_command(repo, "lead", args, false);
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("review_tier_max_min") && message.contains("line 3"),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn lean_packet_and_task_keep_checks_and_dependencies_without_scores() {
+    let project = ready_project();
+    let run = |args: &[&str]| lease_command(project.path(), "lead", args, true)["data"].clone();
+    let output = run(&["packet", "T002"]);
+    let packet = &output["packet"];
+    let task = run(&["--full", "show", "T002"]);
+    assert_eq!(packet["dependencies_open"][0]["id"], "T001");
+    assert_eq!(packet["required_proofs"][0]["command"], "printf 'cli-ok'");
+    assert_eq!(task["depends_on"], serde_json::json!(["T001"]));
+    assert_eq!(
+        task["verification_contract"]["required_commands"][0],
+        "printf 'cli-ok'"
+    );
+    for view in [&output, packet, &task] {
+        for key in ["score", "scores", "review_tier", "governor", "risk_ceiling"] {
+            assert!(view.get(key).is_none(), "unexpected {key}: {view}");
+        }
     }
 }

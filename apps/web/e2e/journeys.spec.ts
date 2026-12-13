@@ -625,12 +625,8 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     expect(linkedRequests).toEqual([]);
     await page.getByRole("tab", { name: "Write" }).click();
 
-    // Re-approve default PRD after material edit (draft -> reviewed -> approved) so downstream Plan workflows succeed.
-    const markReviewedBtn = page.getByRole("button", { name: "Mark Reviewed" });
-    if (await markReviewedBtn.isVisible()) {
-      await markReviewedBtn.click();
-      await confirmActionModal(page);
-    }
+    // Approve the edited PRD directly from draft.
+    await expect(page.getByRole("button", { name: "Mark Reviewed" })).toHaveCount(0);
     const approvePrdBtn = page.getByRole("button", { name: "Approve PRD" });
     await expect(approvePrdBtn).toBeVisible({ timeout: 15_000 });
     await approvePrdBtn.click();
@@ -665,7 +661,7 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     guards.assertClean();
   });
 
-  test("J05: Review Cockpit + Merge Check (verification proofs, real unified git_diff, Request changes confirm, Score SSE, Promote Ready)", async ({
+  test("J05: Review Cockpit + Merge Check (verification proofs, real unified git_diff, Request changes confirm without scoring or task promotion)", async ({
     page,
   }) => {
     const guards = attachStrictGuards(page);
@@ -697,21 +693,11 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
       timeout: 15_000,
     });
 
-    // Click Request changes -> enter reason -> confirm -> T001 returns to drafted.
+    // Click Request changes -> enter reason -> confirm.
     await page.getByRole("button", { name: /Request changes/i }).click();
     await confirmActionModal(page, { reason: "Add edge-case coverage for negative operands" });
 
-    // Score Tasks -> confirm -> verify SSE score_job succeeds cleanly.
-    await page.getByRole("button", { name: "Score", exact: true }).click();
-    const scoreDialog = page.getByRole("dialog", { name: "Score Tasks" });
-    await expect(scoreDialog).toBeVisible();
-    await scoreDialog.getByRole("button", { name: "Preview Score" }).click();
-    await confirmActionModal(page);
-    await expect(page.getByText(/Score: succeeded/i)).toBeVisible({ timeout: 20_000 });
-
-    // Promote Ready brings drafted tasks cleanly back to ready.
-    await page.getByRole("button", { name: "Promote Ready" }).click();
-    await confirmActionModal(page);
+    await expect(page.getByRole("button", { name: /^(Score|Score Details|Promote Ready)$/ })).toHaveCount(0);
 
     guards.assertClean();
   });
@@ -732,7 +718,7 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     guards.assertClean();
   });
 
-  test("J07: Claims & Conflicts (T002 active claim + Renew claim lease confirm + Check Merge)", async ({
+  test("J07: Claims & Conflicts (T002 active claim + progress-gated renewal + Check Merge)", async ({
     page,
   }) => {
     const guards = attachStrictGuards(page);
@@ -747,10 +733,14 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     const t2Card = activeClaims.locator(".lens-card", { hasText: "T002" });
     await expect(t2Card).toBeVisible();
 
-    // Renew T002's active claim lease via Preview -> Confirm.
-    await expect(t2Card.getByText(/0x renewed/i)).toBeVisible();
+    // The edit hook renewed once. The UI cannot spend the same progress twice.
+    await expect(t2Card.getByText(/1x renewed/i)).toBeVisible();
+    const confirmation = page.waitForResponse((response) =>
+      response.url().endsWith("/claim/renew/confirm") && response.request().method() === "POST",
+    );
     await t2Card.getByRole("button", { name: "Renew claim lease" }).click();
     await confirmActionModal(page);
+    expect(await (await confirmation).json()).toMatchObject({ ok: true, renewed: false, renewal_count: 1 });
     await expect(t2Card.getByText(/1x renewed/i)).toBeVisible({
       timeout: 15_000,
     });
@@ -937,14 +927,12 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
         timeout: 15_000,
       });
 
-      // 4. Verify Host B's global settings reflect Host B's isolated config (`gpt-5.4-mini`, `host-b-operator`).
+      // Verify Host B displays its own defaults.
       await page.getByRole("button", { name: "Open global settings" }).click();
-      const settingsDialog = page.getByRole("dialog", { name: "Global Settings and Harnesses" });
+      const settingsDialog = page.getByRole("dialog", { name: "Global Settings" });
       await expect(settingsDialog).toBeVisible();
-      await expect(settingsDialog.locator('input[value="gpt-5.4-mini"]')).toBeVisible({
-        timeout: 15_000,
-      });
-      await expect(settingsDialog.locator('input[value="host-b-operator"]')).toBeVisible();
+      await expect(settingsDialog.getByText("7200 seconds")).toBeVisible();
+      await expect(settingsDialog.getByText("180 seconds")).toBeVisible();
       await page.keyboard.press("Escape");
       await expect(settingsDialog).toBeHidden();
 
@@ -1003,7 +991,7 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     }
   });
 
-  test("J12: Settings + Themes + Command Palette (Forge Dark <-> Drafting Table & Global Settings persistence)", async ({
+  test("J12: Settings + Themes + Command Palette (Forge Dark <-> Drafting Table & read-only Global Settings)", async ({
     page,
   }) => {
     const guards = attachStrictGuards(page);
@@ -1031,31 +1019,20 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     await page.getByRole("button", { name: /Switch theme/i }).click();
     await expect(page.locator("html")).toHaveAttribute("data-theme", initialTheme!);
 
-    // Open Global Settings modal, verify initial values, update default_actor, confirm & persist across reload.
+    // Read-only settings and the theme survive reloads.
     await page.getByRole("button", { name: "Open global settings" }).click();
-    const settingsDialog = page.getByRole("dialog", { name: "Global Settings and Harnesses" });
+    const settingsDialog = page.getByRole("dialog", { name: "Global Settings" });
     await expect(settingsDialog).toBeVisible();
 
-    const actorInput = settingsDialog.locator('input[value="e2e-operator"]').first();
-    await expect(actorInput).toBeVisible({ timeout: 15_000 });
-    await actorInput.fill("e2e-operator-updated");
-    await settingsDialog.getByRole("button", { name: "Preview Changes" }).click();
-    await expect(settingsDialog.getByRole("button", { name: "Confirm Save" })).toBeVisible({
-      timeout: 15_000,
-    });
-    await settingsDialog.getByRole("button", { name: "Confirm Save" }).click();
-    await expect(settingsDialog.getByRole("button", { name: "Confirm Save" })).toBeHidden({
-      timeout: 15_000,
-    });
-    await settingsDialog.getByRole("button", { name: "Close", exact: true }).click();
-    await expect(settingsDialog).toBeHidden();
-
+    await expect(settingsDialog.getByText("3600 seconds")).toBeVisible();
+    await expect(settingsDialog.getByText("120 seconds")).toBeVisible();
+    await expect(settingsDialog.getByText(/Read-only web settings/)).toBeVisible();
+    await expect(settingsDialog.locator("input, select, textarea")).toHaveCount(0);
     await page.reload();
     await expect(page.getByText("Frontier: connected", { exact: true })).toBeVisible();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", initialTheme!);
     await page.getByRole("button", { name: "Open global settings" }).click();
-    await expect(settingsDialog.locator('input[value="e2e-operator-updated"]')).toBeVisible({
-      timeout: 15_000,
-    });
+    await expect(settingsDialog.getByText("3600 seconds")).toBeVisible();
 
     guards.assertClean();
   });

@@ -12,7 +12,7 @@ The [architecture guide](docs/architecture.md) explains how claims, approvals an
 
 - `crates/anvil-core`: Pure domain engine — zero-cost validated newtype IDs and conflict-path normalization, strongly typed `#[serde(deny_unknown_fields)]` models with strict RFC 3339 `Z` timestamps, pure state transitions with strict evidence gating ON by default, single canonical UTF-8 JSON encoder + NUL-delimited domain-separated SHA-256 hashing, Ed25519 `0600` PKCS#8 PEM (`O_NOFOLLOW`) signing + `verify_strict` + fail-closed trust lists, and bounded subprocess verification (`verify`).
 - `crates/anvil-store`: Event-sourced persistence — log-first append to `events.jsonl` with log/DB head integrity checks, dedicated sidecar `state.lock` (`std::fs::File::lock`), bundled `rusqlite` WAL projection with `BEGIN IMMEDIATE` and `foreign_keys = ON`, cross-PRD file conflict-group guards, progress-gated claim renewals with hard max-age cutoffs, stale claim reaping, and deterministic `replay_from_empty()`.
-- `crates/anvil-cli`: Thin `clap` binary (`anvil-rs`) with sub-2ms cold start covering `init`, `status`, `prd`, `task`, `claim`, `progress`, `renew`, `reap`, `submit`, `verify`, `apply`, `replay`, `keygen`, and `hook`.
+- `crates/anvil-cli` handles the command line. Run `anvil-rs --help` for everyday commands and administration tools.
 
 ## Small tasks
 
@@ -33,7 +33,7 @@ Run `anvil-rs mcp` over stdio. Every harness gets the same tools.
 - Use `claim`, `submit`, `apply` and `release` to deliver a task. Run checks from the checkout returned by `claim`. Submission records its Git commit and needs no progress call.
 - Use `parse_prd` and `show_prd` to register and inspect a PRD. Approve and plan through the CLI.
 
-For an existing client, run `anvil-rs mcp-config codex` with your harness name and update its launch arguments. To keep a client pinned to one project, run `anvil-rs mcp-config codex --cwd /path/to/project` and replace the old `ANVIL_ROOT` setting with the generated arguments. Remove the old planning and deferred-loading switches. A harness name identifies the caller and leaves tool availability unchanged.
+Run `anvil-rs install codex --json` with your harness name and use the preview’s `server_spec` to update an existing client. To pin the client to one project, run `anvil-rs install codex --pin-root` in that directory with `--json`. Replace the old `ANVIL_ROOT` setting with the generated arguments. Remove the old planning and deferred-loading switches.
 
 To request a lease renewal with a packet, pass the task ID and a nested `renew` object containing the claim ID. For example, use `{"task_id":"T001","renew":{"claim_id":"CLM-A"}}`. An ordinary packet request leaves the lease unchanged.
 

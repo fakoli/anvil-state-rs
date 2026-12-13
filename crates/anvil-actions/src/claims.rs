@@ -3,17 +3,18 @@
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
-    ActorId, AnvilConfig, ClaimGitContext, ClaimId, ClaimStatus, Event, PrdStatus, TaskId,
-    TaskStatus, Timestamp, WorktreeKind, sha256_hex,
+    ActorId, AnvilConfig, ClaimGitContext, ClaimId, ClaimStatus, Event, PrdId, TaskId, TaskStatus,
+    Timestamp, WorktreeKind, sha256_hex,
 };
 use anvil_git::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitError,
-    GitRepo, PreparedClaimWorktree, PriorClaimWorktree, prepare_claim_worktree,
-    rollback_created_claim_worktree,
+    GitRepo, PreparedClaimWorktree, PriorClaimWorktree, plan_claim_isolation,
+    prepare_claim_worktree, rollback_created_claim_worktree,
 };
 use anvil_store::{
-    ClaimIdentity, ClaimTaskInput, ClaimView, RenewClaimInput, RenewalOutcome, Store, StoreError,
-    TaskView, claims::ForcedRelease, validate_lease_window, verify_claim_discriminator,
+    ClaimIdentity, ClaimTaskInput, ClaimView, ReadOnlyStore, RenewClaimInput, RenewalOutcome,
+    Store, StoreError, TaskView, claims::ForcedRelease, validate_lease_window,
+    verify_claim_discriminator,
 };
 
 use crate::{Refusal, RefusalKind};
@@ -48,39 +49,113 @@ fn invalid_input(detail: impl Into<String>) -> Refusal {
     Refusal::new(RefusalKind::InvalidInput).with_detail(detail)
 }
 
-fn should_skip_git_for_known_store_rejection(
+/// Select from one consistent read. No lease is consumed or reaped here.
+/// A claim must repeat preflight and recheck under the writer lock.
+pub fn next(
     store: &Store,
-    task: &TaskView,
-    claim_id: &ClaimId,
-) -> Result<bool, Refusal> {
-    match store.get_claim(claim_id) {
-        Ok(_) => return Ok(true),
-        Err(StoreError::NotFound { .. }) => {}
-        Err(err) => return Err(err.into()),
-    }
-    if !matches!(
-        task.status,
-        TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::InProgress | TaskStatus::NeedsReview
-    ) {
-        return Ok(true);
-    }
-    if !task.unplanned && store.get_prd(&task.prd_id)?.status != PrdStatus::Approved {
-        return Ok(true);
-    }
-    for dep_id in &task.depends_on {
-        match store.get_task(dep_id) {
-            Ok(dependency) if dependency.status == TaskStatus::Done => {}
-            Ok(_) | Err(StoreError::NotFound { .. }) => return Ok(true),
-            Err(error) => return Err(error.into()),
+    prd: Option<&PrdId>,
+    actor: &ActorId,
+    session_id: Option<&str>,
+    now: Timestamp,
+    working_dir: &Path,
+) -> Result<Option<TaskView>, Refusal> {
+    let reader = ReadOnlyStore::open_consistent_read(store.state_dir())?;
+    let mut tasks = reader.list_tasks()?;
+    tasks.retain(|task| {
+        prd.is_none_or(|id| id == &task.prd_id)
+            && matches!(
+                task.status,
+                TaskStatus::Ready
+                    | TaskStatus::Claimed
+                    | TaskStatus::InProgress
+                    | TaskStatus::NeedsReview
+            )
+    });
+    // The projection already orders ties by task ID. Keep that order stable.
+    tasks.sort_by_key(|task| (std::cmp::Reverse(task.priority), task.created_at));
+    let reservations = reader
+        .list_blocking_claims(now)?
+        .into_iter()
+        .filter_map(|claim| Some((claim.git_context?, claim.branch)))
+        .collect::<Vec<_>>();
+    let repo = match GitRepo::discover(working_dir) {
+        Ok(repo) => Some(repo),
+        Err(GitError::NotARepository { .. }) => None,
+        Err(error) => return Err(error.into()),
+    };
+    for task in tasks {
+        let availability = reader.claim_availability(&task, actor, session_id, now)?;
+        if !availability.transition_allowed || availability.handoff.is_some() {
+            continue;
+        }
+        let previous = previous_worktree(&reader, availability.latest, now)?;
+        if checkout_available(repo.as_ref(), &task, previous, &reservations)? {
+            return Ok(Some(task));
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+// The default claim resumes a managed worktree before considering the
+// caller's checkout. Plan the target without fetching or changing Git state.
+fn checkout_available(
+    repo: Option<&GitRepo>,
+    task: &TaskView,
+    previous: Option<PriorClaimWorktree>,
+    reservations: &[(ClaimGitContext, Option<String>)],
+) -> Result<bool, Refusal> {
+    let Some(repo) = repo else {
+        return Ok(previous.is_none());
+    };
+    if previous
+        .as_ref()
+        .is_some_and(|prior| prior.repository_id != repo.repository_id())
+    {
+        return Ok(false);
+    }
+    if reservations.is_empty() {
+        return Ok(true);
+    }
+    let (root, branch) = if let Some(prior) = previous {
+        (prior.worktree_root, Some(prior.branch))
+    } else {
+        let plan = plan_claim_isolation(
+            repo,
+            &ClaimIsolationInput {
+                task_id: task.task_id.clone(),
+                task_title: task.title.clone(),
+                mode: ClaimIsolationMode::Auto,
+                custom_worktree_path: None,
+            },
+        )?;
+        (plan.target_path, plan.branch)
+    };
+    Ok(!reservations.iter().any(|(other, other_branch)| {
+        anvil_store::checkout_overlaps(
+            repo.repository_id(),
+            root.as_os_str(),
+            branch.as_deref(),
+            other,
+            other_branch.as_deref(),
+        )
+    }))
 }
 
 fn previous_worktree(
-    claim: &ClaimView,
+    reader: &ReadOnlyStore,
+    latest: Option<ClaimView>,
     now: Timestamp,
 ) -> Result<Option<PriorClaimWorktree>, Refusal> {
+    // State-only leases count for generation checks but cannot erase custody.
+    let checkout = match latest {
+        Some(lease) if lease.git_context.is_none() => {
+            reader.latest_git_claim_for_task(&lease.task_id)?
+        }
+        other => other,
+    };
+    let Some(claim) = checkout.as_ref() else {
+        return Ok(None);
+    };
     let resumable = match claim.status {
         ClaimStatus::Released | ClaimStatus::Expired | ClaimStatus::Superseded => true,
         ClaimStatus::Active => now >= claim.lease_expires_at || now >= claim.max_expires_at,
@@ -186,7 +261,8 @@ pub fn claim_with_precondition(
     let mode = args.mode;
     let mut preparation = store.prepare_live_claim(&task_id)?;
     let now = args.now.max(Timestamp::now());
-    let task = store.get_task(&task_id)?;
+    let reader = ReadOnlyStore::open_consistent_read(store.state_dir())?;
+    let task = reader.get_task(&task_id)?;
     if let Some(expected) = precondition {
         if expected.task != task {
             return Err(StoreError::ClaimPreparationChanged.into());
@@ -207,7 +283,7 @@ pub fn claim_with_precondition(
         i64::try_from(args.config.default_lease_secs)
             .map_err(|_| invalid_input("The configured lease duration is too large."))?,
     );
-    let default_max_age = i64::try_from(args.config.max_claim_age_secs)
+    let default_max_age = i64::try_from(anvil_core::DEFAULT_MAX_CLAIM_AGE_SECS)
         .map_err(|_| invalid_input("The configured maximum claim age is too large."))?
         .max(lease_ttl_secs)
         .min(lease_ttl_secs.saturating_mul(4));
@@ -225,19 +301,17 @@ pub fn claim_with_precondition(
         now,
     };
 
-    let latest = store.latest_claim_for_task(&task_id)?;
-    let conflicts = store.inspect_claim_conflicts(&task_id, now)?;
-    let blocker = conflicts.iter().find(|conflict| !conflict.stale_reapable);
+    let availability = reader.claim_availability(
+        &task,
+        &args.holder,
+        input.identity.session_id.as_deref(),
+        now,
+    )?;
+    let latest = availability.latest;
+    let blocker = availability.blocker.as_ref();
     // The displaced holder needs the handoff even when another refusal
     // (a duplicate ID or an overlapping reservation) precludes Git work.
-    if latest.is_some()
-        && let Some(handoff) = store.forced_release_for_holder(
-            &task_id,
-            &args.holder,
-            None,
-            input.identity.session_id.as_deref(),
-        )?
-    {
+    if let Some(handoff) = availability.handoff {
         if args.acknowledge_release.as_ref() != Some(&handoff.claim_id) || blocker.is_some() {
             let current = blocker
                 .filter(|conflict| conflict.task_id == task_id)
@@ -262,30 +336,27 @@ pub fn claim_with_precondition(
             "No matching forced release. Retry without --acknowledge-release.",
         ));
     }
-    let skip_git =
-        blocker.is_some() || should_skip_git_for_known_store_rejection(store, &task, &claim_id)?;
+    let skip_git = !availability.transition_allowed
+        || match reader.get_claim(&claim_id) {
+            Ok(_) => true,
+            Err(StoreError::NotFound { .. }) => false,
+            Err(error) => return Err(error.into()),
+        };
     let generation = latest
         .as_ref()
         .map_or(0, |claim| claim.generation)
         .checked_add(1)
         .ok_or_else(|| invalid_input("Claim generation overflow".to_owned()))?;
     let git_config = GitCommandConfig::default();
+    let previous = if skip_git {
+        None
+    } else {
+        previous_worktree(&reader, latest, now)?
+    };
+    drop(reader);
     let git = if skip_git {
         None
     } else {
-        // Count every lease for generation checks, but resume only an actual
-        // checkout. A state-only lease can neither grant nor erase custody.
-        let checkout = match latest {
-            Some(lease) if lease.git_context.is_none() => {
-                store.latest_git_claim_for_task(&task_id)?
-            }
-            other => other,
-        };
-        let previous = checkout
-            .as_ref()
-            .map(|claim| previous_worktree(claim, now))
-            .transpose()?
-            .flatten();
         prepare_claim_git_isolation(&task, &args, mode, previous, &git_config)?
     };
     let prepared = git.as_ref().map(|(_, prepared)| prepared);

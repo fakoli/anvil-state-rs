@@ -12,7 +12,7 @@ export interface HostDiagnosticsModalProps {
   onClose: () => void;
 }
 
-type LogSourceFilter = "all" | "controller" | "frontier" | "score_job";
+type LogSourceFilter = "all" | "controller" | "frontier";
 type LogLevelFilter = "all" | "info" | "warn" | "error";
 
 function formatDiagnosticsError(err: unknown): string {
@@ -279,7 +279,6 @@ export function HostDiagnosticsModal({
                       <option value="all">All sources</option>
                       <option value="controller">controller</option>
                       <option value="frontier">frontier</option>
-                      <option value="score_job">score_job</option>
                     </select>
                   </label>
                   <label className="host-diag-filter-field">

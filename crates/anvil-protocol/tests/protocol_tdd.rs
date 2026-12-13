@@ -10,34 +10,30 @@ use anvil_protocol::{
     ActionConfirmation, ActionOutcomeV2, ActiveClaimSummaryV2, ApiV2ErrorDetail,
     ApiV2ErrorEnvelope, CanonicalJsonError, CanonicalLimits, CatalogResponseV2, CatalogWorkflowV2,
     ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2, ClaimStatus,
-    ClaimTelemetryV2, ClearableSettingFieldV2, CloseResolution, ClosureResolution,
-    ConfirmTaskActionOutcomeV2, ConflictGroupItemV2, ConflictsResponseV2, ContinuationState,
-    DOMAIN_EVENT_ID, DOMAIN_STATE_SNAPSHOT, DispatchState, ExecutionConfirmation,
-    ExecutionContinuation, ExecutionOperation, ExecutionOptions, ExecutionPreviewOperation,
-    ExecutionPreviewRequest, ExecutionPreviewResponseV2, ExecutionRunState,
-    ExecutionStatusResponseV2, FilesystemBrowseResponseV2, FilesystemEntryV2, FilesystemRootV2,
-    FrontierEventV2, FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2,
-    GlobalSettingsResponseV2, HarnessBillingModeV2, HarnessCapabilityV2, HarnessIdV2,
-    HarnessesResponseV2, HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogEntryV2,
-    HostLogLevelV2, HostLogSourceV2, HostWriteModeV2, HostWritePolicyV2, InboxDecisionItemV2,
-    InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2, InboxTaskItemV2, LlmProviderNameV2,
-    LlmReasoningEffortV2, LlmTierNameV2, MachineIdentityV2, MergeCheckResponseV2,
-    MergeCheckSharedSurfaceHitV2, MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2,
-    MergeCheckSiblingSkippedV2, MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2,
-    MergeCheckSurfaceSkippedV2, MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2,
-    PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
-    PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDecisionItemV2, PrdDocumentResponseV2,
-    PrdReviseRequestV2, PrdStatus, PrdStatusFilter, PreviewResolutionV2, PreviewResponseV2,
-    ProofKind, RemoteHostSummaryV2, RepositoryCloseResponseV2, RepositoryOpenActionV2,
+    ClaimTelemetryV2, CloseResolution, ClosureResolution, ConfirmTaskActionOutcomeV2,
+    ConflictGroupItemV2, ConflictsResponseV2, ContinuationState, DOMAIN_EVENT_ID,
+    DOMAIN_STATE_SNAPSHOT, DispatchState, ExecutionConfirmation, ExecutionContinuation,
+    ExecutionOperation, ExecutionOptions, ExecutionPreviewOperation, ExecutionPreviewRequest,
+    ExecutionPreviewResponseV2, ExecutionRunState, ExecutionStatusResponseV2,
+    FilesystemBrowseResponseV2, FilesystemEntryV2, FilesystemRootV2, FrontierEventV2,
+    FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2, GlobalSettingsResponseV2,
+    HarnessBillingModeV2, HarnessCapabilityV2, HarnessIdV2, HarnessesResponseV2,
+    HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogEntryV2, HostLogLevelV2,
+    HostLogSourceV2, HostWriteModeV2, HostWritePolicyV2, InboxDecisionItemV2, InboxRepoErrorV2,
+    InboxResponseV2, InboxSummaryV2, InboxTaskItemV2, LlmProviderNameV2, LlmReasoningEffortV2,
+    MachineIdentityV2, MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2,
+    MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2, MergeCheckSiblingSkippedV2,
+    MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2,
+    MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
+    PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2,
+    PrdCreatePreviewRequestV2, PrdDecisionItemV2, PrdDocumentResponseV2, PrdReviseRequestV2,
+    PrdStatus, PrdStatusFilter, PreviewResolutionV2, PreviewResponseV2, ProofKind,
+    RemoteHostSummaryV2, RepositoryCloseResponseV2, RepositoryOpenActionV2,
     RepositoryOpenRequestV2, RepositoryOpenResponseV2, RepositorySnapshotResponseV2,
-    RepositorySourceV2, RepositorySummaryV2, ReviewTaskBlockedItemV2, ReviewTasksConfirmRequestV2,
-    ReviewTasksOutcomeV2, ReviewTasksPreviewRequestV2, ReviewTier, ScoreConfirmRequestV2,
-    ScoreExpansionCandidateV2, ScoreJobListResponseV2, ScoreJobStateV2, ScoreJobStatusV2,
-    ScorePreviewRequestV2, SettingsConfirmRequestV2, SettingsPreviewResponseV2,
-    SettingsUpdateOutcomeV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
-    TaskActionPreviewRequestV2, TaskEditabilityV2, TaskInspectionResponseV2, TaskLockActionKind,
-    TaskLockOutcomeV2, TaskPriority, TaskReviseRequestV2, TaskStatus, TaskType,
-    canonical_json_bytes, canonical_json_value_bytes, domain_separated_sha256, sha256_hex,
+    RepositorySourceV2, RepositorySummaryV2, TaskActionKind, TaskActionPreviewRequestV2,
+    TaskEditabilityV2, TaskInspectionResponseV2, TaskLockActionKind, TaskLockOutcomeV2,
+    TaskPriority, TaskReviseRequestV2, TaskStatus, TaskType, canonical_json_bytes,
+    canonical_json_value_bytes, domain_separated_sha256, sha256_hex,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -386,20 +382,9 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
     let global_settings = json!({
         "api_version": "2.0",
         "exists": true,
-        "writable": true,
-        "llm_provider": "agy",
-        "llm_allow_api": false,
-        "llm_model": "gemini-3-pro",
-        "llm_tier": "sonnet",
-        "llm_reasoning_effort": "high",
-        "auto_expand": true,
-        "auto_expand_threshold": 4,
-        "score_ceiling": 4,
-        "default_actor": "operator",
-        "bedrock_region": "us-west-2",
-        "bedrock_profile": "default",
-        "custom_base_url": "http://127.0.0.1:30000/v1",
-        "custom_api_key_env": "ANVIL_CUSTOM_API_KEY",
+        "writable": false,
+        "default_lease_secs": 14400,
+        "max_command_timeout_secs": 60,
         "config_digest": DIGEST_A
     });
     let harness_cap = json!({
@@ -471,40 +456,6 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "skipped": [sibling_skipped],
         "shared_surfaces": [sibling_surface],
         "surface_skipped": [surface_skipped]
-    });
-    let score_expansion = json!({
-        "task_id": "T001",
-        "title": "Large feature",
-        "complexity": 4,
-        "suggested_subtasks": 3,
-        "depth": 0
-    });
-    let score_job = json!({
-        "api_version": "2.0",
-        "job_id": JOB_ID,
-        "repository_id": REPO_ID,
-        "state": "succeeded",
-        "prd_id": "default",
-        "all_prds": false,
-        "task_id": null,
-        "rescore": false,
-        "use_llm": true,
-        "provider": "agy",
-        "model": "gemini-3-pro",
-        "reasoning_effort": "high",
-        "queued_at": "2026-12-07T22:00:00Z",
-        "started_at": "2026-12-07T22:00:01Z",
-        "finished_at": "2026-12-07T22:00:05Z",
-        "scored_count": 1,
-        "scored_task_ids": ["T001"],
-        "provider_used": "agy",
-        "expansion_queue": [score_expansion],
-        "error_code": null,
-        "error_message": null
-    });
-    let review_blocked = json!({
-        "task_id": "T002",
-        "reason": "Missing verification commands"
     });
     let host_write_policy = json!({
         "allow_writes": true,
@@ -797,7 +748,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
     );
     assert_dto_contract::<GlobalSettingsResponseV2>(
         "GlobalSettingsResponseV2",
-        global_settings.clone(),
+        global_settings,
         schemas,
         &mut seen,
     );
@@ -976,7 +927,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "prd_id": "default",
             "features": 1,
             "tasks": 2,
-            "promoted_to_drafted": ["T001", "T002"],
+            "created_tasks": ["T001", "T002"],
             "conflict_groups": 0,
             "pruned_task_ids": [],
             "pruned_feature_ids": [],
@@ -1164,142 +1115,6 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         schemas,
         &mut seen,
     );
-    assert_dto_contract::<ReviewTaskBlockedItemV2>(
-        "ReviewTaskBlockedItemV2",
-        review_blocked.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ReviewTasksConfirmRequestV2>(
-        "ReviewTasksConfirmRequestV2",
-        json!({
-            "preview_id": PREVIEW_ID,
-            "confirmed": true
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ReviewTasksOutcomeV2>(
-        "ReviewTasksOutcomeV2",
-        json!({
-            "ok": true,
-            "prd_id": "default",
-            "all_prds": false,
-            "promoted_to_reviewed": ["T001"],
-            "promoted_to_ready": ["T001"],
-            "blocked": [review_blocked],
-            "prd_status_hint": "draft"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ReviewTasksPreviewRequestV2>(
-        "ReviewTasksPreviewRequestV2",
-        json!({
-            "prd_id": "default",
-            "all_prds": false,
-            "task_ids": ["T017.1"]
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ScoreConfirmRequestV2>(
-        "ScoreConfirmRequestV2",
-        json!({
-            "preview_id": PREVIEW_ID,
-            "confirmed": true
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ScoreExpansionCandidateV2>(
-        "ScoreExpansionCandidateV2",
-        score_expansion,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ScoreJobListResponseV2>(
-        "ScoreJobListResponseV2",
-        json!({
-            "api_version": "2.0",
-            "repository_id": REPO_ID,
-            "jobs": [score_job]
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ScoreJobStatusV2>("ScoreJobStatusV2", score_job, schemas, &mut seen);
-    assert_dto_contract::<ScorePreviewRequestV2>(
-        "ScorePreviewRequestV2",
-        json!({
-            "prd_id": "default",
-            "all_prds": false,
-            "task_id": "T017.1",
-            "rescore": true,
-            "use_llm": true,
-            "provider": "agy",
-            "model": "gemini-3-pro",
-            "reasoning_effort": "high"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<SettingsConfirmRequestV2>(
-        "SettingsConfirmRequestV2",
-        json!({
-            "preview_id": PREVIEW_ID,
-            "confirmed": true
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<SettingsPreviewResponseV2>(
-        "SettingsPreviewResponseV2",
-        json!({
-            "api_version": "2.0",
-            "preview_id": PREVIEW_ID,
-            "expires_at": "2026-12-07T22:00:00Z",
-            "actor": "operator",
-            "requires_confirmation": true,
-            "summary": "Update llm_provider",
-            "diff_keys": ["llm_provider"],
-            "expected_config_digest": DIGEST_A
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<SettingsUpdateOutcomeV2>(
-        "SettingsUpdateOutcomeV2",
-        json!({
-            "api_version": "2.0",
-            "updated_keys": ["llm_provider"],
-            "settings": global_settings
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<SettingsUpdatePreviewRequestV2>(
-        "SettingsUpdatePreviewRequestV2",
-        json!({
-            "llm_provider": "agy",
-            "llm_allow_api": false,
-            "llm_model": "gemini-3-pro",
-            "llm_tier": "sonnet",
-            "llm_reasoning_effort": "high",
-            "auto_expand": true,
-            "auto_expand_threshold": 4,
-            "score_ceiling": 4,
-            "default_actor": "operator",
-            "bedrock_region": "us-west-2",
-            "bedrock_profile": "default",
-            "custom_base_url": "http://127.0.0.1:30000/v1",
-            "custom_api_key_env": "ANVIL_CUSTOM_API_KEY",
-            "clear_fields": ["score_ceiling"],
-            "expected_config_digest": DIGEST_A
-        }),
-        schemas,
-        &mut seen,
-    );
     assert_dto_contract::<TaskActionPreviewRequestV2>(
         "TaskActionPreviewRequestV2",
         json!({
@@ -1390,14 +1205,16 @@ fn minimal_payloads_apply_openapi_defaults() {
 
     let settings: GlobalSettingsResponseV2 = serde_json::from_value(json!({
         "exists": true,
-        "writable": true,
+        "writable": false,
+        "default_lease_secs": 14400,
+        "max_command_timeout_secs": 60,
         "config_digest": DIGEST_A
     }))
     .expect("minimal global settings");
     assert_eq!(settings.api_version, API_V2_VERSION);
-    assert_eq!(settings.llm_reasoning_effort, LlmReasoningEffortV2::Medium);
-    assert!(settings.auto_expand);
-    assert_eq!(settings.auto_expand_threshold, 4);
+    assert!(!settings.writable);
+    assert_eq!(settings.default_lease_secs, 14400);
+    assert_eq!(settings.max_command_timeout_secs, 60);
 
     let plan_default = PlanPreviewRequestV2::default();
     assert!(plan_default.no_llm);
@@ -1610,20 +1427,8 @@ fn const_fields_lease_bounds_and_csrf_debug_redaction_fail_closed() {
         }))
         .is_err()
     );
-    assert!(
-        serde_json::from_value::<SettingsPreviewResponseV2>(json!({
-            "preview_id": PREVIEW_ID,
-            "expires_at": "2026-12-07T22:00:00Z",
-            "actor": "operator",
-            "requires_confirmation": false,
-            "summary": "s",
-            "diff_keys": [],
-            "expected_config_digest": DIGEST_A
-        }))
-        .is_err()
-    );
 
-    // All 12 confirm requests reject confirmed: false and missing confirmed.
+    // All confirm requests reject confirmed: false and missing confirmed.
     let unconfirmed = json!({ "preview_id": PREVIEW_ID, "confirmed": false });
     let missing_confirmed = json!({ "preview_id": PREVIEW_ID });
     macro_rules! assert_confirm_fails_closed {
@@ -1646,9 +1451,6 @@ fn const_fields_lease_bounds_and_csrf_debug_redaction_fail_closed() {
     assert_confirm_fails_closed!(PlanConfirmRequestV2);
     assert_confirm_fails_closed!(PrdActionConfirmRequestV2);
     assert_confirm_fails_closed!(PrdCreateConfirmRequestV2);
-    assert_confirm_fails_closed!(ReviewTasksConfirmRequestV2);
-    assert_confirm_fails_closed!(ScoreConfirmRequestV2);
-    assert_confirm_fails_closed!(SettingsConfirmRequestV2);
 
     // ClaimRenewPreviewRequestV2.lease_minutes enforces (0, 1440].
     assert!(
@@ -1819,30 +1621,11 @@ fn all_24_api_v2_enums_and_core_domain_enums_roundtrip_and_reject_unknown() {
         (LlmProviderNameV2::Custom, "custom"),
     ]);
     assert_enum_wire(&[
-        (LlmTierNameV2::Opus, "opus"),
-        (LlmTierNameV2::Sonnet, "sonnet"),
-        (LlmTierNameV2::Haiku, "haiku"),
-    ]);
-    assert_enum_wire(&[
         (LlmReasoningEffortV2::Low, "low"),
         (LlmReasoningEffortV2::Medium, "medium"),
         (LlmReasoningEffortV2::High, "high"),
         (LlmReasoningEffortV2::Xhigh, "xhigh"),
         (LlmReasoningEffortV2::Max, "max"),
-    ]);
-    assert_enum_wire(&[
-        (ClearableSettingFieldV2::LlmProvider, "llm_provider"),
-        (ClearableSettingFieldV2::LlmModel, "llm_model"),
-        (ClearableSettingFieldV2::LlmTier, "llm_tier"),
-        (ClearableSettingFieldV2::ScoreCeiling, "score_ceiling"),
-        (ClearableSettingFieldV2::DefaultActor, "default_actor"),
-        (ClearableSettingFieldV2::BedrockRegion, "bedrock_region"),
-        (ClearableSettingFieldV2::BedrockProfile, "bedrock_profile"),
-        (ClearableSettingFieldV2::CustomBaseUrl, "custom_base_url"),
-        (
-            ClearableSettingFieldV2::CustomApiKeyEnv,
-            "custom_api_key_env",
-        ),
     ]);
     assert_enum_wire(&[
         (HarnessBillingModeV2::Subscription, "subscription"),
@@ -1858,19 +1641,12 @@ fn all_24_api_v2_enums_and_core_domain_enums_roundtrip_and_reject_unknown() {
         (HarnessIdV2::Custom, "custom"),
     ]);
     assert_enum_wire(&[
-        (ScoreJobStateV2::Queued, "queued"),
-        (ScoreJobStateV2::Running, "running"),
-        (ScoreJobStateV2::Succeeded, "succeeded"),
-        (ScoreJobStateV2::Failed, "failed"),
-    ]);
-    assert_enum_wire(&[
         (HostWriteModeV2::ReadOnly, "read_only"),
         (HostWriteModeV2::ReadWrite, "read_write"),
     ]);
     assert_enum_wire(&[
         (HostLogSourceV2::Controller, "controller"),
         (HostLogSourceV2::Frontier, "frontier"),
-        (HostLogSourceV2::ScoreJob, "score_job"),
     ]);
     assert_enum_wire(&[
         (HostLogLevelV2::Info, "info"),
@@ -1936,11 +1712,6 @@ fn all_24_api_v2_enums_and_core_domain_enums_roundtrip_and_reject_unknown() {
     assert_enum_wire(&[
         (AcceptanceDecision::Approved, "approved"),
         (AcceptanceDecision::Rejected, "rejected"),
-    ]);
-    assert_enum_wire(&[
-        (ReviewTier::Light, "light"),
-        (ReviewTier::Standard, "standard"),
-        (ReviewTier::Max, "max"),
     ]);
     assert_enum_wire(&[
         (TaskType::Feature, "feature"),

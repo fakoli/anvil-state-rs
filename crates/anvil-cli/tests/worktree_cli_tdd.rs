@@ -129,42 +129,24 @@ fn bootstrap_ready_tasks(repo: &Path, home: &Path, tasks: &[(&str, &str, &str)])
     assert!(ok, "init failed: {init_j} / {err}");
 
     let prd_path = init_j["data"]["prd_path"].as_str().expect("prd_path");
-    fs::write(
-        prd_path,
-        "# PRD: Worktree CLI Project\n\n## Summary\nVerify worktree isolation in CLI claim.\n\n## Goals\n- Verify worktree isolation in CLI claim.\n\n## Requirements\n- R001: Support worktree isolation.\n",
-    )
-    .unwrap();
-
-    let (ok, j, _, err) = run_cli(repo, home, &[], &["--json", "prd", "parse"]);
-    assert!(ok, "prd parse failed: {j} / {err}");
-    let (ok, j, _, err) = run_cli(repo, home, &[], &["--json", "prd", "review"]);
-    assert!(ok, "prd review failed: {j} / {err}");
-    let (ok, j, _, err) = run_cli(repo, home, &[], &["--json", "prd", "review", "--approve"]);
-    assert!(ok, "prd approve failed: {j} / {err}");
-
-    for (tid, title, conflict_file) in tasks {
-        let mut args = vec![
-            "--json",
-            "task",
-            "create",
-            "--id",
-            tid,
-            "--title",
-            title,
-            "--acceptance-criterion",
-            "Passes worktree verification",
-            "--verify-cmd",
-            "git diff --check",
-        ];
-        if !conflict_file.is_empty() {
-            args.extend(["--conflict-file", conflict_file]);
+    let mut source = String::from(
+        "# Project: Worktree CLI Project\n\n## Summary\nVerify checkout isolation.\n\n## Goals\n- Isolate worktrees.\n\n## Requirements\n- R001: Support worktree isolation.\n\n## Features\n\n### F001: Worktrees\n\n**Requirements:** R001\n\n## Tasks\n",
+    );
+    for (id, title, file) in tasks {
+        source.push_str(&format!("\n### {id}: {title}\n\n**Feature:** F001\n"));
+        if !file.is_empty() {
+            source.push_str(&format!("**Likely files:** {file}\n"));
         }
-        let (ok, j, _, err) = run_cli(repo, home, &[], &args);
-        assert!(ok, "task create {tid} failed: {j} / {err}");
-        let (ok, j, _, err) = run_cli(repo, home, &[], &["--json", "task", "review", "--id", tid]);
-        assert!(ok, "task review {tid} failed: {j} / {err}");
-        let (ok, j, _, err) = run_cli(repo, home, &[], &["--json", "task", "ready", "--id", tid]);
-        assert!(ok, "task ready {tid} failed: {j} / {err}");
+        source.push_str("\nVerify worktree isolation.\n\n**Acceptance criteria:**\n\n- Passes worktree verification.\n\n**Verification:**\n\n- `git diff --check`\n");
+    }
+    fs::write(prd_path, source).unwrap();
+    for args in [
+        &["--json", "prd", "parse"][..],
+        &["--json", "prd", "approve"],
+        &["--json", "plan"],
+    ] {
+        let (ok, j, _, err) = run_cli(repo, home, &[], args);
+        assert!(ok, "{args:?}: {j} / {err}");
     }
 }
 
@@ -256,31 +238,6 @@ fn worktree_cli_tdd_explicit_worktree_creates_linked_worktree_branch_and_metadat
         primary_repo.head_info().unwrap().branch.as_deref(),
         Some("main")
     );
-
-    // `describe --json` must expose `--worktree` and `--shared-tree` on `claim` and `task claim`.
-    let (ok_desc, desc_json, _, err_desc) = run_cli(&repo, &home, &[], &["describe", "--json"]);
-    assert!(ok_desc, "describe failed: {desc_json} / {err_desc}");
-    let cmds = desc_json["data"]["commands"].as_array().unwrap();
-    for path in ["claim", "task claim"] {
-        let entry = cmds
-            .iter()
-            .find(|c| c["path"].as_str() == Some(path))
-            .unwrap_or_else(|| panic!("describe missing command {path}"));
-        let flag_longs: Vec<&str> = entry["flags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|f| f["long"].as_str())
-            .collect();
-        assert!(
-            flag_longs.contains(&"worktree"),
-            "{path} must advertise --worktree: {flag_longs:?}"
-        );
-        assert!(
-            flag_longs.contains(&"shared-tree"),
-            "{path} must advertise --shared-tree: {flag_longs:?}"
-        );
-    }
 }
 
 #[test]
@@ -1162,339 +1119,6 @@ fn worktree_cli_tdd_invalid_identity_fails_before_git_mutation_without_leaking_w
     assert_eq!(retry_j["data"]["claim"]["session_tag"], "lane-clean");
 }
 
-#[test]
-fn worktree_cli_tdd_merge_check_clean_stale_and_conflicting_branches_without_mutating_git_status() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&home).unwrap();
-    let _initial_sha = init_git_repo(&repo);
-    bootstrap_ready_tasks(
-        &repo,
-        &home,
-        &[("T001", "Implement Alpha Guard", "src/alpha.rs")],
-    );
-
-    // 1. Claim T001 in a managed worktree (primary checkout stays on `main`).
-    let (ok_claim, claim_j, _, err_claim) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "worker-1",
-            "claim",
-            "T001",
-            "--worktree",
-        ],
-    );
-    assert!(ok_claim, "claim --worktree failed: {claim_j} / {err_claim}");
-    let wt_path = PathBuf::from(claim_j["data"]["worktree_path"].as_str().unwrap());
-    let expected_branch = claim_j["data"]["branch"].as_str().unwrap().to_owned();
-
-    // Commit a branch change in wt-t001 touching src/alpha.rs.
-    fs::write(
-        wt_path.join("src/alpha.rs"),
-        "pub fn alpha() -> u32 { 101 }\n",
-    )
-    .unwrap();
-    git_cmd(&wt_path, &["commit", "-am", "t001 alpha update"]);
-
-    // 2. Clean / up-to-date branch (probed from primary `main` checkout -> resolves T001's worktree branch!).
-    let main_status_before = git_cmd(&repo, &["status", "--porcelain"]);
-    let wt_status_before = git_cmd(&wt_path, &["status", "--porcelain"]);
-    let (ok_clean, clean_j, _, err_clean) =
-        run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
-    assert!(
-        ok_clean,
-        "clean merge-check failed: {clean_j} / {err_clean}"
-    );
-    assert_eq!(clean_j["ok"], true);
-    assert_eq!(clean_j["command"], "merge-check");
-    assert_eq!(clean_j["data"]["task_id"], "T001");
-    assert_eq!(clean_j["data"]["branch"], expected_branch);
-    assert_eq!(clean_j["data"]["branch_source"], "task_worktree");
-    assert_eq!(clean_j["data"]["base_ref"], "main");
-    assert_eq!(clean_j["data"]["ahead_commits"], 1);
-    assert_eq!(clean_j["data"]["behind_commits"], 0);
-    assert_eq!(clean_j["data"]["status"], "up_to_date");
-    assert_eq!(clean_j["data"]["fresh"], true);
-    assert_eq!(clean_j["data"]["has_conflicts"], false);
-    assert_eq!(clean_j["data"]["conflict_files"], serde_json::json!([]));
-    assert_eq!(clean_j["data"]["clean_to_merge"], true);
-    assert_eq!(
-        git_cmd(&repo, &["status", "--porcelain"]),
-        main_status_before
-    );
-    assert_eq!(
-        git_cmd(&wt_path, &["status", "--porcelain"]),
-        wt_status_before
-    );
-
-    // 3. Stale non-conflicting branch: advance `main` on an unrelated file (`src/gamma.rs`).
-    fs::write(repo.join("src/gamma.rs"), "pub fn gamma() -> u32 { 300 }\n").unwrap();
-    git_cmd(&repo, &["commit", "-am", "main non-conflicting update"]);
-    let main_sha_stale = git_cmd(&repo, &["rev-parse", "HEAD"]);
-    let wt_sha_stale = git_cmd(&wt_path, &["rev-parse", "HEAD"]);
-
-    let (ok_stale, stale_j, _, err_stale) =
-        run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
-    assert!(
-        ok_stale,
-        "stale merge-check must exit 0: {stale_j} / {err_stale}"
-    );
-    assert_eq!(stale_j["ok"], true);
-    assert_eq!(stale_j["data"]["base_ref"], "main");
-    assert_eq!(stale_j["data"]["ahead_commits"], 1);
-    assert_eq!(stale_j["data"]["behind_commits"], 1);
-    assert_eq!(stale_j["data"]["status"], "behind_base");
-    assert_eq!(stale_j["data"]["fresh"], false);
-    assert_eq!(stale_j["data"]["has_conflicts"], false);
-    assert_eq!(stale_j["data"]["conflict_probe"], "merge-tree");
-    assert_eq!(stale_j["data"]["conflict_files"], serde_json::json!([]));
-    assert_eq!(stale_j["data"]["clean_to_merge"], false);
-    assert_eq!(git_cmd(&repo, &["rev-parse", "HEAD"]), main_sha_stale);
-    assert_eq!(git_cmd(&wt_path, &["rev-parse", "HEAD"]), wt_sha_stale);
-    assert_eq!(
-        git_cmd(&repo, &["status", "--porcelain"]),
-        main_status_before
-    );
-    assert_eq!(
-        git_cmd(&wt_path, &["status", "--porcelain"]),
-        wt_status_before
-    );
-
-    // 4. Stale AND conflicting branch: advance `main` modifying `src/alpha.rs`.
-    fs::write(repo.join("src/alpha.rs"), "pub fn alpha() -> u32 { 999 }\n").unwrap();
-    git_cmd(&repo, &["commit", "-am", "main conflicting alpha update"]);
-    let main_sha_conflict = git_cmd(&repo, &["rev-parse", "HEAD"]);
-
-    let (ok_conf, conf_j, _, err_conf) =
-        run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
-    assert!(
-        ok_conf,
-        "conflicting merge-check must exit 0 with diagnostic payload: {conf_j} / {err_conf}"
-    );
-    assert_eq!(conf_j["ok"], true);
-    assert_eq!(conf_j["data"]["base_ref"], "main");
-    assert_eq!(conf_j["data"]["ahead_commits"], 1);
-    assert_eq!(conf_j["data"]["behind_commits"], 2);
-    assert_eq!(conf_j["data"]["status"], "behind_base");
-    assert_eq!(conf_j["data"]["fresh"], false);
-    assert_eq!(conf_j["data"]["has_conflicts"], true);
-    assert_eq!(conf_j["data"]["conflict_probe"], "merge-tree");
-    assert_eq!(
-        conf_j["data"]["conflict_files"],
-        serde_json::json!(["src/alpha.rs"])
-    );
-    assert_eq!(conf_j["data"]["clean_to_merge"], false);
-    assert_eq!(git_cmd(&repo, &["rev-parse", "HEAD"]), main_sha_conflict);
-    assert_eq!(git_cmd(&wt_path, &["rev-parse", "HEAD"]), wt_sha_stale);
-    assert_eq!(
-        git_cmd(&repo, &["status", "--porcelain"]),
-        main_status_before
-    );
-    assert_eq!(
-        git_cmd(&wt_path, &["status", "--porcelain"]),
-        wt_status_before
-    );
-
-    // Human-readable output also succeeds with conflict summary and leaves git status untouched.
-    let (ok_human, _, stdout_human, err_human) =
-        run_cli(&repo, &home, &[], &["merge-check", "T001"]);
-    assert!(
-        ok_human,
-        "human merge-check failed: {stdout_human} / {err_human}"
-    );
-    assert!(
-        stdout_human.contains("status=behind_base")
-            && stdout_human.contains("behind=2")
-            && stdout_human.contains("src/alpha.rs"),
-        "unexpected human output: {stdout_human}"
-    );
-
-    // 5. `describe --json` must publish `merge-check` with all declared flags (`--base`, `--branch`) and `task_id`.
-    let (ok_desc, desc_j, _, err_desc) = run_cli(&repo, &home, &[], &["describe", "--json"]);
-    assert!(ok_desc, "describe failed: {desc_j} / {err_desc}");
-    let cmds = desc_j["data"]["commands"].as_array().unwrap();
-    let entry = cmds
-        .iter()
-        .find(|c| c["path"].as_str() == Some("merge-check"))
-        .expect("describe must expose merge-check command");
-    let pos_ids: Vec<&str> = entry["positionals"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|p| p["id"].as_str())
-        .collect();
-    assert_eq!(pos_ids, vec!["task_id"]);
-    let flag_longs: Vec<&str> = entry["flags"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|f| f["long"].as_str())
-        .collect();
-    assert!(
-        flag_longs.contains(&"base") && flag_longs.contains(&"branch"),
-        "merge-check flags must include --base and --branch: {flag_longs:?}"
-    );
-}
-
-#[test]
-fn worktree_cli_tdd_merge_check_explicit_base_branch_current_task_branch_and_dirty_worktree() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&home).unwrap();
-    let _initial = init_git_repo(&repo);
-    bootstrap_ready_tasks(
-        &repo,
-        &home,
-        &[
-            ("T001", "Primary Branch Task", "src/alpha.rs"),
-            ("T002", "Explicit Base Target", "src/beta.rs"),
-        ],
-    );
-
-    // 1. Without a recorded checkout, a manual task branch can be probed directly.
-    git_cmd(&repo, &["checkout", "-b", "agent/t001-custom"]);
-
-    let (ok_mc1, mc1_j, _, err_mc1) =
-        run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
-    assert!(
-        ok_mc1,
-        "merge-check on current task branch failed: {mc1_j} / {err_mc1}"
-    );
-    assert_eq!(mc1_j["data"]["branch"], "agent/t001-custom");
-    assert_eq!(mc1_j["data"]["branch_source"], "current_task_branch");
-    assert_eq!(mc1_j["data"]["base_ref"], "main");
-    assert_eq!(mc1_j["data"]["behind_commits"], 0);
-    assert_eq!(mc1_j["data"]["has_conflicts"], false);
-    assert_eq!(mc1_j["data"]["clean_to_merge"], true);
-
-    // 2. Dirty file in current task checkout flips `worktree_is_dirty` without mutating git status.
-    fs::write(repo.join("src/uncommitted.rs"), "pub const X: u32 = 1;\n").unwrap();
-    let dirty_status_before = git_cmd(&repo, &["status", "--porcelain"]);
-    let (ok_dirty, dirty_j, _, _) = run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
-    assert!(ok_dirty);
-    assert_eq!(dirty_j["data"]["worktree_is_dirty"], true);
-    assert_eq!(dirty_j["data"]["fresh"], false);
-    assert_eq!(dirty_j["data"]["clean_to_merge"], false);
-    assert!(
-        dirty_j["data"]["dirty_paths"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p.as_str() == Some("src/uncommitted.rs"))
-    );
-    assert_eq!(
-        git_cmd(&repo, &["status", "--porcelain"]),
-        dirty_status_before
-    );
-    fs::remove_file(repo.join("src/uncommitted.rs")).unwrap();
-
-    // 3. Explicit `--base` and `--branch` against a non-main integration branch (`release/v2`).
-    git_cmd(&repo, &["checkout", "main"]);
-    git_cmd(&repo, &["checkout", "-b", "release/v2"]);
-    fs::write(repo.join("src/beta.rs"), "pub fn beta() -> u32 { 200 }\n").unwrap();
-    git_cmd(&repo, &["commit", "-am", "release v2 beta change"]);
-
-    git_cmd(&repo, &["checkout", "-b", "feat/t002-custom", "main"]);
-    fs::write(repo.join("src/beta.rs"), "pub fn beta() -> u32 { 201 }\n").unwrap();
-    git_cmd(
-        &repo,
-        &["commit", "-am", "feat t002 conflicting beta change"],
-    );
-    git_cmd(&repo, &["checkout", "main"]);
-
-    // Probe with poisoned `GIT_DIR` / `GIT_CONFIG_PARAMETERS` env vars to verify env scrubbing!
-    let (ok_exp, exp_j, _, err_exp) = run_cli(
-        &repo,
-        &home,
-        &[
-            ("GIT_DIR", "/nonexistent/poisoned-git-dir"),
-            ("GIT_CONFIG_PARAMETERS", "'core.hooksPath=/tmp/evil'"),
-        ],
-        &[
-            "--json",
-            "merge-check",
-            "T002",
-            "--base",
-            "release/v2",
-            "--branch",
-            "feat/t002-custom",
-        ],
-    );
-    assert!(
-        ok_exp,
-        "explicit --base/--branch merge-check failed: {exp_j} / {err_exp}"
-    );
-    assert_eq!(exp_j["data"]["branch"], "feat/t002-custom");
-    assert_eq!(exp_j["data"]["branch_source"], "explicit");
-    assert_eq!(exp_j["data"]["base_ref"], "release/v2");
-    assert_eq!(exp_j["data"]["ahead_commits"], 1);
-    assert_eq!(exp_j["data"]["behind_commits"], 1);
-    assert_eq!(exp_j["data"]["has_conflicts"], true);
-    assert_eq!(
-        exp_j["data"]["conflict_files"],
-        serde_json::json!(["src/beta.rs"])
-    );
-}
-
-#[test]
-fn worktree_cli_tdd_merge_check_fails_closed_on_unknown_task_bad_refs_non_git_and_unborn_head() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&home).unwrap();
-    let _initial = init_git_repo(&repo);
-    bootstrap_ready_tasks(&repo, &home, &[("T001", "Guard Task", "src/alpha.rs")]);
-
-    // 1. Unknown task ID fails closed (`not_found`).
-    let (ok_task, task_j, _, _) = run_cli(&repo, &home, &[], &["--json", "merge-check", "T999"]);
-    assert!(!ok_task);
-    assert_eq!(task_j["error"]["code"], "not_found");
-
-    // 2. Unknown or option-injected `--base` fails closed (`invalid_git_revision`).
-    for bad_base in ["refs/heads/no-such-base", "--exec=evil"] {
-        let flag = format!("--base={bad_base}");
-        let (ok_b, b_j, _, _) =
-            run_cli(&repo, &home, &[], &["--json", "merge-check", "T001", &flag]);
-        assert!(!ok_b, "bad --base {bad_base:?} must fail closed: {b_j}");
-        assert_eq!(b_j["error"]["code"], "invalid_git_revision");
-    }
-
-    // 3. Unknown or option-injected `--branch` fails closed (`invalid_git_revision`).
-    for bad_branch in ["refs/heads/no-such-branch", "-bad-ref"] {
-        let flag = format!("--branch={bad_branch}");
-        let (ok_br, br_j, _, _) =
-            run_cli(&repo, &home, &[], &["--json", "merge-check", "T001", &flag]);
-        assert!(
-            !ok_br,
-            "bad --branch {bad_branch:?} must fail closed: {br_j}"
-        );
-        assert_eq!(br_j["error"]["code"], "invalid_git_revision");
-    }
-
-    // 4. Non-git workspace fails closed (`not_a_git_repository`).
-    let non_git = tmp.path().join("non-git");
-    fs::create_dir_all(&non_git).unwrap();
-    bootstrap_ready_tasks(&non_git, &home, &[("T001", "Non Git Task", "src/a.rs")]);
-    let (ok_ng, ng_j, _, _) = run_cli(&non_git, &home, &[], &["--json", "merge-check", "T001"]);
-    assert!(!ok_ng, "non-git merge-check must fail closed: {ng_j}");
-    assert_eq!(ng_j["error"]["code"], "not_a_git_repository");
-
-    // 5. Unborn Git repository (0 commits) fails closed (`unborn_head`).
-    let unborn = tmp.path().join("unborn-repo");
-    fs::create_dir_all(&unborn).unwrap();
-    git_cmd(&unborn, &["init", "-b", "main"]);
-    bootstrap_ready_tasks(&unborn, &home, &[("T001", "Unborn Task", "src/a.rs")]);
-    let (ok_ub, ub_j, _, _) = run_cli(&unborn, &home, &[], &["--json", "merge-check", "T001"]);
-    assert!(!ok_ub, "unborn HEAD merge-check must fail closed: {ub_j}");
-    assert_eq!(ub_j["error"]["code"], "unborn_head");
-}
-
 fn claim_fixture(root: &Path) -> (PathBuf, PathBuf) {
     let home = root.join("home");
     let repo = root.join("repo");
@@ -1809,7 +1433,7 @@ fn broken_worktree_metadata_cannot_downgrade_to_a_state_only_claim() {
 }
 
 #[test]
-fn resume_rejected_task_requires_explicit_review_and_ready() {
+fn resume_rejected_task_requires_explicit_reopen() {
     let tmp = tempfile::tempdir().unwrap();
     let (repo, home) = claim_fixture(tmp.path());
     let first = claim_command(&repo, &home, &["claim", "T001"]);
@@ -1817,20 +1441,6 @@ fn resume_rejected_task_requires_explicit_review_and_ready() {
     fs::write(path.join("src/alpha.rs"), "// draft\n").unwrap();
     git_cmd(path, &["commit", "-am", "draft"]);
     let draft = git_cmd(path, &["rev-parse", "HEAD"]);
-    claim_command(
-        path,
-        &home,
-        &[
-            "progress",
-            "T001",
-            "--phase",
-            "implementation",
-            "--summary",
-            "First draft",
-            "--file",
-            "src/alpha.rs",
-        ],
-    );
     claim_command(
         path,
         &home,
@@ -1875,27 +1485,39 @@ fn resume_rejected_task_requires_explicit_review_and_ready() {
         "rejected"
     );
     assert!(!run_cli(&repo, &home, &[], &["--json", "claim", "T001"]).0);
-    assert!(!run_cli(&repo, &home, &[], &["--json", "task", "ready", "T001"]).0);
-
-    let (ok, reviewed, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &["--json", "--actor", "human:lead", "task", "review", "T001"],
-    );
-    assert!(ok, "{reviewed}");
-    assert_eq!(
-        claim_command(&repo, &home, &["show", "T001"])["status"],
-        "reviewed"
-    );
-    assert!(!run_cli(&repo, &home, &[], &["--json", "claim", "T001"]).0);
-    let (ok, ready, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &["--json", "--actor", "human:lead", "task", "ready", "T001"],
-    );
-    assert!(ok, "{ready}");
+    for invalid in [
+        &["apply", "T001", "--reopen"][..],
+        &["apply", "T001", "--reopen", "--rationale", " "],
+        &[
+            "apply",
+            "T001",
+            "--reopen",
+            "--rationale",
+            "Retry",
+            "--decision",
+            "approved",
+        ],
+        &[
+            "apply",
+            "T001",
+            "--reopen",
+            "--rationale",
+            "Retry",
+            "--supersede",
+        ],
+        &["apply", "T001", "T002", "--reopen", "--rationale", "Retry"],
+    ] {
+        assert!(!run_cli(&repo, &home, &[], invalid).0, "{invalid:?}");
+    }
+    let reopen = [
+        "apply",
+        "T001",
+        "--reopen",
+        "--rationale",
+        "Add the missing test",
+    ];
+    assert_eq!(claim_command(&repo, &home, &reopen)["status"], "ready");
+    assert!(!run_cli(&repo, &home, &[], &reopen).0);
     let resumed = claim_command(&repo, &home, &["claim", "T001"]);
     assert_eq!(resumed["start_sha"], draft);
     assert_eq!(resumed["branch"], first["branch"]);
@@ -1961,294 +1583,6 @@ fn local_trunk_supports_two_claims_and_reclaim() {
     for claim in [first, second, resumed] {
         assert_eq!(claim["base_sha"], initial);
     }
-    git_cmd(&repo, &["commit", "--allow-empty", "-m", "trunk moved"]);
-    let result = claim_command(&repo, &home, &["merge-check", "T001"]);
-    assert_eq!(result["base_ref"], "trunk");
-    assert_eq!(result["behind_commits"], 1);
-    assert_eq!(result["clean_to_merge"], false);
-
-    git_cmd(&repo, &["branch", "another-possible-base"]);
-    let (ok, result, _, _) = run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
-    assert!(!ok);
-    assert!(
-        result["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("--base")
-    );
-    let selected = claim_command(&repo, &home, &["merge-check", "T001", "--base", "trunk"]);
-    assert_eq!(selected["behind_commits"], 1);
-}
-
-#[test]
-fn merge_check_rejects_a_longer_task_prefix_as_a_match() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (repo, home) = claim_fixture(tmp.path());
-    let first = claim_command(&repo, &home, &["claim", "T001"]);
-    git_cmd(&repo, &["switch", "-c", "agent/t001-t002--other"]);
-    let result = claim_command(&repo, &home, &["merge-check", "T001"]);
-    assert_eq!(result["branch"], first["branch"]);
-    assert_eq!(result["branch_source"], "task_worktree");
-}
-
-#[test]
-fn merge_check_does_not_report_main_for_an_unattached_legacy_task_branch() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (repo, home) = claim_fixture(tmp.path());
-    claim_command(
-        &repo,
-        &home,
-        &["prd", "create", "--prd", "billing", "--title", "Billing"],
-    );
-    claim_command(&repo, &home, &["prd", "review", "--prd", "billing"]);
-    claim_command(
-        &repo,
-        &home,
-        &["prd", "review", "--prd", "billing", "--approve"],
-    );
-    let key = "billing:T001";
-    claim_command(
-        &repo,
-        &home,
-        &[
-            "task",
-            "create",
-            "--prd",
-            "billing",
-            "--id",
-            key,
-            "--title",
-            "Fix payment",
-            "--acceptance-criterion",
-            "Verify the correct branch",
-            "--verify-cmd",
-            "git diff --check",
-        ],
-    );
-    let old = "agent/billing-t001-fix-payment";
-    git_cmd(&repo, &["switch", "-c", old]);
-    fs::write(repo.join("README.md"), "private branch edit\n").unwrap();
-    git_cmd(&repo, &["commit", "-am", "private task edit"]);
-    let tip = git_cmd(&repo, &["rev-parse", "HEAD"]);
-    git_cmd(&repo, &["switch", "main"]);
-    fs::write(repo.join("README.md"), "new main edit\n").unwrap();
-    git_cmd(&repo, &["commit", "-am", "conflicting main edit"]);
-    let (ok, result, _, _) = run_cli(&repo, &home, &[], &["--json", "merge-check", key]);
-    assert!(
-        !ok,
-        "ambiguous legacy branch must require --branch: {result}"
-    );
-    assert!(
-        result["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("--branch")
-    );
-    let explicit = claim_command(&repo, &home, &["merge-check", key, "--branch", old]);
-    assert_eq!(explicit["head_sha"], tip);
-    assert_eq!(explicit["has_conflicts"], true);
-    assert_eq!(explicit["clean_to_merge"], false);
-}
-
-#[test]
-fn merge_check_uses_the_recorded_custom_checkout_after_release() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (repo, home) = claim_fixture(tmp.path());
-    let claim = claim_command(
-        &repo,
-        &home,
-        &["claim", "T001", "--worktree-path", "custom"],
-    );
-    let checkout = Path::new(claim["worktree_path"].as_str().unwrap());
-    fs::write(checkout.join("README.md"), "private edit\n").unwrap();
-    git_cmd(checkout, &["commit", "-am", "task work"]);
-    let tip = git_cmd(checkout, &["rev-parse", "HEAD"]);
-    release_task(&repo, &home, &claim);
-    let decoy = tmp.path().join("wt-t001");
-    git_cmd(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "other-work",
-            decoy.to_str().unwrap(),
-        ],
-    );
-    let result = claim_command(&repo, &home, &["merge-check", "T001"]);
-    assert_eq!(result["head_sha"], tip);
-    assert_eq!(result["worktree_root"], claim["worktree_path"]);
-    git_cmd(checkout, &["switch", "-c", "substituted"]);
-    let (ok, result, _, _) = run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
-    assert!(!ok, "checkout substitution must not select main: {result}");
-}
-
-#[test]
-fn merge_check_prefers_the_recorded_checkout_over_a_matching_primary_branch() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (repo, home) = claim_fixture(tmp.path());
-    git_cmd(&repo, &["switch", "-c", "agent/t001-custom"]);
-    let claim = claim_command(&repo, &home, &["claim", "T001"]);
-    let checkout = Path::new(claim["worktree_path"].as_str().unwrap());
-    fs::write(checkout.join("README.md"), "private edit").unwrap();
-
-    let result = claim_command(&repo, &home, &["merge-check", "T001"]);
-    assert_eq!(result["worktree_root"], claim["worktree_path"]);
-    assert_eq!(result["branch"], claim["branch"]);
-    assert_eq!(result["worktree_is_dirty"], true);
-    assert_eq!(result["clean_to_merge"], false);
-
-    let manual = claim_command(
-        &repo,
-        &home,
-        &["merge-check", "T001", "--branch", "agent/t001-custom"],
-    );
-    assert_eq!(manual["branch_source"], "explicit");
-    assert_eq!(manual["branch"], "agent/t001-custom");
-    assert_eq!(manual["worktree_is_dirty"], false);
-}
-
-#[test]
-fn merge_check_verifies_the_recorded_tool_checkout_without_an_agent_prefix() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (repo, home) = claim_fixture(tmp.path());
-    let tool = tmp.path().join("tool");
-    git_cmd(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "tool/topic",
-            tool.to_str().unwrap(),
-        ],
-    );
-    let claim = claim_command(&tool, &home, &["claim", "T001"]);
-    git_cmd(&repo, &["tag", "tool/topic", "main"]);
-    git_cmd(&tool, &["commit", "--allow-empty", "-m", "tool work"]);
-    git_cmd(&tool, &["tag", "main", "HEAD"]);
-    fs::create_dir(tool.join(".worktrees")).unwrap();
-    fs::write(tool.join(".worktrees/uncommitted"), "private work").unwrap();
-    let result = claim_command(&repo, &home, &["merge-check", "T001"]);
-    assert_eq!(result["branch"], "tool/topic");
-    assert_eq!(
-        result["base_sha"],
-        git_cmd(&repo, &["rev-parse", "refs/heads/main"])
-    );
-    assert_eq!(result["head_sha"], git_cmd(&tool, &["rev-parse", "HEAD"]));
-    assert_eq!(result["worktree_root"], claim["worktree_path"]);
-    assert_eq!(result["worktree_is_dirty"], true);
-    assert_eq!(result["clean_to_merge"], false);
-
-    let tags = claim_command(
-        &repo,
-        &home,
-        &[
-            "merge-check",
-            "T001",
-            "--branch",
-            "refs/tags/tool/topic",
-            "--base",
-            "refs/tags/main",
-        ],
-    );
-    assert_eq!(tags["head_sha"], result["base_sha"]);
-    assert_eq!(tags["base_sha"], result["head_sha"]);
-    assert_eq!(tags["branch"], "refs/tags/tool/topic");
-    assert_eq!(tags["base_ref"], "refs/tags/main");
-    assert_eq!(tags["worktree_is_dirty"], false);
-
-    git_cmd(&tool, &["switch", "-c", "tool/other"]);
-    let (ok, result, _, _) = run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
-    assert!(
-        !ok,
-        "a different branch cannot stand in for the recorded tool checkout: {result}"
-    );
-}
-
-#[test]
-fn merge_check_requires_explicit_selection_after_removing_the_task_checkout() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (repo, home) = claim_fixture(tmp.path());
-    let claim = claim_command(&repo, &home, &["claim", "T001"]);
-    let branch = claim["branch"].as_str().unwrap();
-    let checkout = claim["worktree_path"].as_str().unwrap();
-    release_task(&repo, &home, &claim);
-    git_cmd(&repo, &["worktree", "remove", checkout]);
-
-    let (ok, result, _, stderr) = run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
-    assert!(!ok);
-    assert!(
-        format!("{result} {stderr}").contains("--branch"),
-        "{result} / {stderr}"
-    );
-    let selected = claim_command(&repo, &home, &["merge-check", "T001", "--branch", branch]);
-    assert_eq!(selected["branch"], branch);
-    assert_eq!(selected["head_sha"], git_cmd(&repo, &["rev-parse", branch]));
-}
-
-#[test]
-fn merge_check_keeps_inferred_branch_names_distinct_from_explicit_refs() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (repo, home) = claim_fixture(tmp.path());
-    let main = git_cmd(&repo, &["rev-parse", "HEAD"]);
-    let tool = tmp.path().join("tool");
-    let branch = "refs/heads/main";
-    git_cmd(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            branch,
-            tool.to_str().unwrap(),
-            "HEAD",
-        ],
-    );
-    let claim = claim_command(&tool, &home, &["claim", "T001"]);
-    assert_eq!(claim["branch"], branch);
-    git_cmd(&tool, &["commit", "--allow-empty", "-m", "tool changes"]);
-    let tip = git_cmd(&tool, &["rev-parse", "HEAD"]);
-    assert_ne!(tip, main);
-
-    let task = claim_command(&repo, &home, &["merge-check", "T001"]);
-    assert_eq!(task["head_sha"], tip);
-    assert_eq!(task["base_sha"], main);
-    assert_eq!(task["ahead_commits"], 1);
-    let explicit = claim_command(
-        &repo,
-        &home,
-        &["merge-check", "T001", "--branch", "refs/heads/main"],
-    );
-    assert_eq!(explicit["head_sha"], main);
-    let qualified = claim_command(
-        &repo,
-        &home,
-        &[
-            "merge-check",
-            "T001",
-            "--branch",
-            "refs/heads/refs/heads/main",
-        ],
-    );
-    assert_eq!(qualified["head_sha"], tip);
-    assert_eq!(qualified["worktree_root"], claim["worktree_path"]);
-
-    git_cmd(&repo, &["config", "init.defaultBranch", branch]);
-    let inferred = claim_command(
-        &repo,
-        &home,
-        &["merge-check", "T001", "--branch", "refs/heads/main"],
-    );
-    assert_eq!(inferred["base_sha"], tip);
-    assert_eq!(inferred["behind_commits"], 1);
-    let selected = claim_command(
-        &repo,
-        &home,
-        &["merge-check", "T001", "--base", "refs/heads/main"],
-    );
-    assert_eq!(selected["base_sha"], main);
-    assert_eq!(selected["head_sha"], tip);
 }
 
 #[test]

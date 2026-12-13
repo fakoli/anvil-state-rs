@@ -724,7 +724,72 @@ pub struct ForcedRelease {
     pub reason: String,
 }
 
+/// Read-only preflight. A claim must recheck all of this under the writer lock.
+#[derive(Debug)]
+pub struct ClaimAvailability {
+    pub latest: Option<ClaimView>,
+    pub handoff: Option<ForcedRelease>,
+    pub blocker: Option<ConflictHolderDiagnostics>,
+    pub transition_allowed: bool,
+}
+
 impl crate::ReadOnlyStore {
+    /// Inspect the same contention, handoff and transition gates as a write,
+    /// including the effect of its automatic stale-lease reap, without writing.
+    pub fn claim_availability(
+        &self,
+        task: &TaskView,
+        holder: &ActorId,
+        session_id: Option<&str>,
+        now: Timestamp,
+    ) -> Result<ClaimAvailability, StoreError> {
+        let latest = projection::latest_claim_for_task(&self.conn, &task.task_id, false)?;
+        let handoff = if latest.is_some() {
+            load_forced_release(&self.conn, &task.task_id, holder, None, session_id)?
+        } else {
+            None
+        };
+        let mut blocker = None;
+        let mut reaps_self = false;
+        visit_claim_conflicts(
+            &self.conn,
+            task,
+            &projection::normalize_unique_paths(&task.conflict_files)?,
+            &normalize_unique_conflict_groups(&task.conflict_groups)?,
+            now,
+            |conflict| {
+                if !conflict.stale_reapable {
+                    blocker.get_or_insert(conflict);
+                } else if conflict.conflict_kind == ConflictKind::SameTask {
+                    reaps_self = true;
+                }
+                Ok(())
+            },
+        )?;
+        let transition_allowed = if blocker.is_some() {
+            false
+        } else {
+            let mut context = projection::load_task_transition_context(&self.conn, &task.task_id)?;
+            if reaps_self
+                && matches!(
+                    context.status,
+                    TaskStatus::Claimed | TaskStatus::InProgress | TaskStatus::NeedsReview
+                )
+            {
+                context.status = TaskStatus::Ready;
+                context.active_claim_id = None;
+                context.active_claim_holder = None;
+            }
+            anvil_core::validate_task_claim(&context).is_ok()
+        };
+        Ok(ClaimAvailability {
+            latest,
+            handoff,
+            blocker,
+            transition_allowed,
+        })
+    }
+
     /// Hooks must distinguish displaced sessions before matching a sessionless lease.
     pub fn session_was_displaced(
         &self,

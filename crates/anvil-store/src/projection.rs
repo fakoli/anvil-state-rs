@@ -2126,14 +2126,16 @@ pub(crate) fn latest_claim_for_task(
         .transpose()
 }
 
-pub(crate) fn checkout_overlaps(
-    git: &anvil_core::ClaimGitContext,
+/// Compare a planned or recorded checkout against a live Git reservation.
+pub fn checkout_overlaps(
+    repository_id: &str,
+    worktree_root: &std::ffi::OsStr,
     branch: Option<&str>,
     other: &anvil_core::ClaimGitContext,
     other_branch: Option<&str>,
 ) -> bool {
-    git.repository_id == other.repository_id
-        && (git.worktree_root == other.worktree_root
+    repository_id == other.repository_id
+        && (worktree_root == std::ffi::OsStr::new(&other.worktree_root)
             || (branch.is_some() && branch == other_branch))
 }
 
@@ -2167,7 +2169,8 @@ pub(crate) fn check_checkout_available(
     while let Some(row) = rows.next()? {
         let active: anvil_core::ClaimGitContext = serde_json::from_str(&row.get::<_, String>(3)?)?;
         if checkout_overlaps(
-            git,
+            &git.repository_id,
+            git.worktree_root.as_ref(),
             branch,
             &active,
             row.get::<_, Option<String>>(2)?.as_deref(),

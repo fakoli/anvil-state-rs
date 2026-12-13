@@ -332,11 +332,8 @@ Validate startup configuration bounds and defaults.
   const prdPath = path.join(repoDir, "prd.md");
   fs.writeFileSync(prdPath, prdMarkdown, "utf8");
   runAnvilJson(anvilBin, ["prd", "parse", "--file", prdPath], { cwd: repoDir, env });
-  runAnvilJson(anvilBin, ["prd", "review"], { cwd: repoDir, env });
-  runAnvilJson(anvilBin, ["prd", "review", "--approve"], { cwd: repoDir, env });
+  runAnvilJson(anvilBin, ["prd", "approve"], { cwd: repoDir, env });
   runAnvilJson(anvilBin, ["plan"], { cwd: repoDir, env });
-  runAnvilJson(anvilBin, ["score"], { cwd: repoDir, env });
-  runAnvilJson(anvilBin, ["review", "tasks", "--ready"], { cwd: repoDir, env });
 
   // T001 -> claimed & submitted by distinct builder actor (respecting forbid_self_review)
   const builderActor = "e2e-builder";
@@ -373,26 +370,6 @@ Validate startup configuration bounds and defaults.
   runAnvilJson(
     anvilBin,
     [
-      "progress",
-      "T001",
-      "--claim",
-      t1ClaimId,
-      "--phase",
-      "implement",
-      "--summary",
-      "Implemented subtract helper and unit tests",
-      "--file",
-      "src/math_ops.mjs",
-      "--file",
-      "tests/math.test.mjs",
-      "--actor",
-      builderActor,
-    ],
-    { cwd: t1Worktree, env },
-  );
-  runAnvilJson(
-    anvilBin,
-    [
       "submit",
       "T001",
       "--claim",
@@ -409,7 +386,7 @@ Validate startup configuration bounds and defaults.
     { cwd: t1Worktree, env },
   );
 
-  // T002 -> claimed in a linked worktree + progress recorded (eligible for lease renewal + merge-check)
+  // T002 remains active for lease and merge checks.
   const t2Claim = runAnvilJson(
     anvilBin,
     ["claim", "T002", "--worktree", "--actor", actor],
@@ -427,24 +404,16 @@ Validate startup configuration bounds and defaults.
   );
   runCmd("git", ["add", "src/middleware.mjs"], { cwd: t2Worktree, env });
   runCmd("git", ["commit", "-m", "Draft request middleware wrapper"], { cwd: t2Worktree, env });
-  runAnvilJson(
-    anvilBin,
-    [
-      "progress",
-      "T002",
-      "--claim",
-      t2ClaimId,
-      "--phase",
-      "implement",
-      "--summary",
-      "Implemented initial middleware wrapper",
-      "--file",
-      "src/middleware.mjs",
-      "--actor",
-      actor,
-    ],
-    { cwd: t2Worktree, env },
-  );
+  // A real editor hook records this change and consumes its renewal credit.
+  execFileSync(anvilBin, ["hook", "post-edit", "--actor", actor], {
+    cwd: t2Worktree,
+    env,
+    input: JSON.stringify({
+      cwd: t2Worktree,
+      tool_name: "Edit",
+      tool_input: { file_path: path.join(t2Worktree, "src/middleware.mjs") },
+    }),
+  });
 
   // Secondary named PRD `mobile-companion` in draft with unresolved OQ001 decision
   const mobilePrd = `# Mobile Companion
@@ -482,11 +451,6 @@ Persist pending mutations cleanly across restarts.
 `;
   const mobilePrdPath = path.join(repoDir, "mobile-companion.md");
   fs.writeFileSync(mobilePrdPath, mobilePrd, "utf8");
-  runAnvilJson(
-    anvilBin,
-    ["prd", "create", "--id", "mobile-companion", "--title", "Mobile Companion"],
-    { cwd: repoDir, env },
-  );
   runAnvilJson(
     anvilBin,
     ["prd", "parse", "--id", "mobile-companion", "--file", mobilePrdPath],
@@ -549,11 +513,8 @@ Implement ${taskTitle.toLowerCase()}.
     "utf8",
   );
   runAnvilJson(anvilBin, ["prd", "parse", "--file", prdPath], { cwd: repoDir, env });
-  runAnvilJson(anvilBin, ["prd", "review"], { cwd: repoDir, env });
-  runAnvilJson(anvilBin, ["prd", "review", "--approve"], { cwd: repoDir, env });
+  runAnvilJson(anvilBin, ["prd", "approve"], { cwd: repoDir, env });
   runAnvilJson(anvilBin, ["plan"], { cwd: repoDir, env });
-  runAnvilJson(anvilBin, ["score"], { cwd: repoDir, env });
-  runAnvilJson(anvilBin, ["review", "tasks", "--ready"], { cwd: repoDir, env });
 }
 
 function ensureSafeMetadataParent(parentDir) {
@@ -771,9 +732,8 @@ async function main() {
   try {
     if (opts.variant === "default") {
       writeSettingsFile(settingsPath, [
-        "llm_provider: agent-sdk",
-        "llm_model: claude-sonnet-4-6",
-        "default_actor: e2e-operator",
+        "default_lease_secs: 3600",
+        "max_command_timeout_secs: 120",
       ]);
 
       const alphaDir = path.join(workspacesRoot, "alpha-app");
@@ -818,9 +778,8 @@ async function main() {
       );
     } else {
       writeSettingsFile(settingsPath, [
-        "llm_provider: codex",
-        "llm_model: gpt-5.4-mini",
-        "default_actor: host-b-operator",
+        "default_lease_secs: 7200",
+        "max_command_timeout_secs: 180",
       ]);
 
       const gammaDir = path.join(workspacesRoot, "gamma-worker");

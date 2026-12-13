@@ -343,27 +343,17 @@ fn mcp_stdio_launches_without_python_and_exposes_one_tool_set() {
         assert_eq!(server.shutdown_cleanly(), (String::new(), String::new()));
     }
 
-    let manifest = run_cli_ok(&["describe"], &home);
-    let mcp = manifest["data"]["commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|command| command["path"] == "mcp")
-        .unwrap();
-    let flags: Vec<_> = mcp["flags"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|flag| flag["long"].as_str())
-        .collect();
-    assert!(flags.contains(&"harness"));
+    let help = run_cli(&["mcp", "--help"], &home);
+    assert!(help.status.success());
+    let flags = String::from_utf8(help.stdout).unwrap();
+    assert!(flags.contains("--harness"));
     for retired in [
         "planning",
         "no-planning",
         "deferred-loading",
         "no-deferred-loading",
     ] {
-        assert!(!flags.contains(&retired), "{flags:?}");
+        assert!(!flags.contains(&format!("--{retired}")), "{flags:?}");
         let flag = format!("--{retired}");
         let output = run_cli(&["mcp", &flag], &home);
         assert!(!output.status.success(), "{flag}");
@@ -452,12 +442,7 @@ fn mcp_stdio_shows_only_verified_prd_context_like_the_cli() {
 }
 
 fn approve_and_plan(global: &[&str], home: &Path) {
-    for step in [
-        &["prd", "review"][..],
-        &["prd", "review", "--approve"],
-        &["plan"],
-        &["review", "tasks", "--ready"],
-    ] {
+    for step in [&["prd", "approve"][..], &["plan"]] {
         run_cli_ok(
             &[global, &["--json", "--actor", "human:lead"], step].concat(),
             home,

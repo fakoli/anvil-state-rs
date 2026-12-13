@@ -15,16 +15,12 @@ use anvil_protocol::v2::{
     ExecutionPreviewOperation, ExecutionPreviewRequest, ExecutionPreviewResponseV2,
     ExecutionRunState, ExecutionStatusResponseV2, FilesystemBrowseResponseV2,
     GlobalSettingsResponseV2, HarnessesResponseV2, HostDiagnosticsResponseV2,
-    HostDirectoryResponseV2, HostLogLevelV2, HostLogSourceV2, InboxResponseV2, LlmProviderNameV2,
-    MachineIdentityV2, MergeCheckResponseV2, MetadataPreviewRequest, PlanConfirmRequestV2,
-    PlanOutcomeV2, PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind,
-    PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2,
-    PrdDocumentResponseV2, PrdReviseRequestV2, PreviewResolutionV2, PreviewResponseV2,
-    RemoteHostSummaryV2, RepositoryCloseResponseV2, RepositoryOpenActionV2,
-    RepositoryOpenResponseV2, ReviewTasksConfirmRequestV2, ReviewTasksOutcomeV2,
-    ReviewTasksPreviewRequestV2, ScoreConfirmRequestV2, ScoreJobListResponseV2, ScoreJobStatusV2,
-    ScorePreviewRequestV2, SettingsConfirmRequestV2, SettingsPreviewResponseV2,
-    SettingsUpdateOutcomeV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
+    HostDirectoryResponseV2, HostLogLevelV2, HostLogSourceV2, InboxResponseV2, MachineIdentityV2,
+    MergeCheckResponseV2, MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2,
+    PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
+    PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDocumentResponseV2,
+    PrdReviseRequestV2, PreviewResolutionV2, PreviewResponseV2, RemoteHostSummaryV2,
+    RepositoryCloseResponseV2, RepositoryOpenActionV2, RepositoryOpenResponseV2, TaskActionKind,
     TaskActionPreviewRequestV2, TaskInspectionResponseV2, TaskReviseRequestV2,
 };
 use axum::body::Bytes;
@@ -48,21 +44,18 @@ use crate::proxy::{
 };
 use crate::read_pool::ReadOnlyPool;
 use crate::security::{
-    HostLogRing, MAX_ACTIVE_SCORE_JOBS, PreviewBinding, PreviewKind, PreviewStore,
-    ScoreJobRegistry, SecurityPolicy, find_executable_in_path, generate_hex_token,
-    probe_harnesses_from_system, security_middleware,
+    HostLogRing, PreviewBinding, PreviewKind, PreviewStore, SecurityPolicy,
+    find_executable_in_path, generate_hex_token, probe_harnesses, security_middleware,
 };
 use crate::settings::{
     load_global_settings, reject_secret_or_control, reject_secret_or_control_multiline,
-    validate_and_apply_settings_patch,
 };
 use crate::snapshot::{
     build_conflicts, build_host_diagnostics, build_inbox, build_merge_check, build_prd_document,
-    build_repository_snapshot_json_bytes_with_source, build_task_inspection,
-    compute_selection_digest, compute_task_version, extract_prd_decisions, normalize_prd_id,
-    read_managed_prd_markdown, read_task_revision, resolve_stored_task_id_in_conn,
-    resolve_stored_task_id_with_owner, snapshot_stamp, starter_prd_markdown, task_id_matches,
-    task_revision_sql, unplanned_owner, validate_entity_id, validate_job_id, validate_repo_id,
+    build_repository_snapshot_json_bytes_with_source, build_task_inspection, compute_task_version,
+    extract_prd_decisions, normalize_prd_id, read_managed_prd_markdown, read_task_revision,
+    resolve_stored_task_id_in_conn, resolve_stored_task_id_with_owner, snapshot_stamp,
+    starter_prd_markdown, task_revision_sql, unplanned_owner, validate_entity_id, validate_repo_id,
     validate_sha256_hex, validate_task_id_param,
 };
 use crate::sse::{FrontierWatcher, build_sse_response};
@@ -72,7 +65,7 @@ use crate::workspaces::{
 use crate::writer::{
     WriteActorHandle, WriteCommand, action_error, build_execution_task_prompt,
     build_plan_llm_prompt, map_reasoning_effort_to_thinking, parse_llm_proposed_plan_tasks,
-    resolve_execution_provider_to_cli, resolve_llm_provider_to_cli, run_background_score_job,
+    resolve_execution_provider_to_cli, resolve_llm_provider_to_cli,
 };
 use crate::{EnrolledRepository, FrontierNotification};
 
@@ -97,7 +90,6 @@ pub struct AppState {
     pub shutdown_tx: watch::Sender<bool>,
     pub sse_permits: Arc<Semaphore>,
     pub host_logs: Arc<HostLogRing>,
-    pub score_jobs: Arc<ScoreJobRegistry>,
     pub execution_runner: Arc<LocalExecutionRunner>,
     pub execution_path_override: Option<OsString>,
     pub started_at: Instant,
@@ -110,17 +102,6 @@ impl AppState {
             .or_else(|| std::env::var_os("PATH"))
     }
 
-    async fn configured_settings_provider(&self) -> Option<LlmProviderNameV2> {
-        let path = self.settings_path.clone();
-        tokio::task::spawn_blocking(move || {
-            load_global_settings(&path)
-                .ok()
-                .and_then(|(s, _)| s.llm_provider)
-        })
-        .await
-        .ok()
-        .flatten()
-    }
     fn lookup_managed_repo(&self, raw_id: &str) -> Result<ManagedRepository, ApiError> {
         self.workspaces.lookup_managed(raw_id)
     }
@@ -373,32 +354,6 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
             "/api/v2/repositories/{repository_id}/prds/{prd_id}/revise",
             post(revise_prd),
         )
-        // Review tasks
-        .route(
-            "/api/v2/repositories/{repository_id}/review-tasks/preview",
-            post(preview_review_tasks),
-        )
-        .route(
-            "/api/v2/repositories/{repository_id}/review-tasks/confirm",
-            post(confirm_review_tasks),
-        )
-        // Score & jobs
-        .route(
-            "/api/v2/repositories/{repository_id}/score/preview",
-            post(preview_score_tasks),
-        )
-        .route(
-            "/api/v2/repositories/{repository_id}/score/confirm",
-            post(confirm_score_tasks),
-        )
-        .route(
-            "/api/v2/repositories/{repository_id}/score/jobs",
-            get(list_score_jobs),
-        )
-        .route(
-            "/api/v2/repositories/{repository_id}/score/jobs/{job_id}",
-            get(get_score_job_status),
-        )
         // Snapshot
         .route(
             "/api/v2/repositories/{repository_id}/snapshot",
@@ -435,8 +390,6 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
         )
         // Global settings
         .route("/api/v2/settings", get(get_settings))
-        .route("/api/v2/settings/preview", post(preview_settings_update))
-        .route("/api/v2/settings/confirm", post(confirm_settings_update))
         // Multi-host gateway reverse proxy (`/hosts/{host_id}/api/v2/*` JSON + SSE)
         .route(
             "/hosts/{host_id}/api/v2/{*subpath}",
@@ -674,8 +627,6 @@ async fn list_hosts(
     }))
 }
 
-const MAX_HOST_DIAGNOSTIC_SCORE_JOBS: usize = 32;
-
 async fn get_healthz(
     State(state): State<Arc<AppState>>,
     uri: Uri,
@@ -700,7 +651,6 @@ async fn get_host_diagnostics(
     let allow_writes = state.security.allow_writes();
     let repos = state.workspaces.enrolled_repositories();
     let controller_logs = state.host_logs.snapshot();
-    let score_jobs = state.score_jobs.list_all(MAX_HOST_DIAGNOSTIC_SCORE_JOBS);
     let diag = build_host_diagnostics(
         state.machine.clone(),
         allow_writes,
@@ -708,7 +658,6 @@ async fn get_host_diagnostics(
         state.security.allowed_origins_count(),
         repos,
         controller_logs,
-        score_jobs,
     )
     .await;
     Ok(Json(diag))
@@ -719,13 +668,10 @@ async fn list_harnesses(
     uri: Uri,
 ) -> Result<Json<HarnessesResponseV2>, ApiError> {
     reject_any_query(&uri)?;
-    let settings_path = state.settings_path.clone();
-    let resp = tokio::task::spawn_blocking(move || -> Result<HarnessesResponseV2, ApiError> {
-        let (settings, _) = load_global_settings(&settings_path)?;
-        Ok(probe_harnesses_from_system(&settings))
-    })
-    .await
-    .map_err(|e| ApiError::bad_gateway("settings_worker_failed", e.to_string(), &[]))??;
+    let path = state.effective_execution_path();
+    let resp = tokio::task::spawn_blocking(move || probe_harnesses(path.as_deref()))
+        .await
+        .map_err(|e| ApiError::bad_gateway("probe_worker_failed", e.to_string(), &[]))?;
     Ok(Json(resp))
 }
 
@@ -764,7 +710,6 @@ async fn stream_events(State(state): State<Arc<AppState>>, uri: Uri) -> Result<R
         &state.frontier_tx,
         state.shutdown_tx.subscribe(),
         Arc::clone(&state.workspaces),
-        Arc::clone(&state.score_jobs),
         filter_repo_id,
         state.sse_keepalive_interval,
     )
@@ -772,7 +717,7 @@ async fn stream_events(State(state): State<Arc<AppState>>, uri: Uri) -> Result<R
 }
 
 // ---------------------------------------------------------------------------
-// Repository Read Endpoints (Conflicts, Snapshot, PRD, Task, Score Jobs)
+// Repository Read Endpoints (Conflicts, Snapshot, PRD, Task)
 // ---------------------------------------------------------------------------
 
 async fn get_repository_snapshot(
@@ -857,35 +802,6 @@ async fn get_prd_document(
     let repo = state.lookup_repo(&repository_id)?;
     let resp = build_prd_document(&state.read_pool, &repo, &prd_id).await?;
     Ok(Json(resp))
-}
-
-async fn list_score_jobs(
-    State(state): State<Arc<AppState>>,
-    AxumPath(repository_id): AxumPath<String>,
-    uri: Uri,
-) -> Result<Json<ScoreJobListResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let repo = state.lookup_repo(&repository_id)?;
-    Ok(Json(ScoreJobListResponseV2 {
-        api_version: API_V2_VERSION.to_owned(),
-        repository_id: repo.id.clone(),
-        jobs: state.score_jobs.list(&repo.id),
-    }))
-}
-
-async fn get_score_job_status(
-    State(state): State<Arc<AppState>>,
-    AxumPath((repository_id, job_id)): AxumPath<(String, String)>,
-    uri: Uri,
-) -> Result<Json<ScoreJobStatusV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let repo = state.lookup_repo(&repository_id)?;
-    let valid_job = validate_job_id(&job_id)?;
-    let job = state
-        .score_jobs
-        .get(&repo.id, valid_job)
-        .ok_or_else(|| ApiError::not_found("job_not_found", "Scoring job not found."))?;
-    Ok(Json(job))
 }
 
 // ---------------------------------------------------------------------------
@@ -1386,7 +1302,7 @@ async fn revise_task(
 }
 
 // ---------------------------------------------------------------------------
-// PRDs, Plan, Review Tasks, and Score
+// PRDs and Plan
 // ---------------------------------------------------------------------------
 
 async fn preview_prd_create(
@@ -1781,12 +1697,10 @@ async fn preview_plan_prd(
     }
 
     let (resolved_harness, llm_detail) = if req.use_llm {
-        let settings_provider = state.configured_settings_provider().await;
         let eff_path = state.effective_execution_path();
         let req_provider = req.provider;
         let (harness, available) = tokio::task::spawn_blocking(move || {
-            let h =
-                resolve_llm_provider_to_cli(req_provider, settings_provider, eff_path.as_deref())?;
+            let h = resolve_llm_provider_to_cli(req_provider, eff_path.as_deref())?;
             let avail = find_executable_in_path(h.binary_name(), eff_path.as_deref()).is_some();
             Ok::<_, ApiError>((h, avail))
         })
@@ -1900,18 +1814,11 @@ async fn confirm_plan_prd(
     };
 
     let (extra_tasks, llm_provider_used, llm_warnings) = if use_llm {
-        let settings_provider = if resolved_harness.is_some() {
-            None
-        } else {
-            state.configured_settings_provider().await
-        };
         let eff_path = state.effective_execution_path();
         let (harness, available) = tokio::task::spawn_blocking(move || {
             let h = match resolved_harness {
                 Some(pinned) => pinned,
-                None => {
-                    resolve_llm_provider_to_cli(provider, settings_provider, eff_path.as_deref())?
-                }
+                None => resolve_llm_provider_to_cli(provider, eff_path.as_deref())?,
             };
             let avail = find_executable_in_path(h.binary_name(), eff_path.as_deref()).is_some();
             Ok::<_, ApiError>((h, avail))
@@ -2018,427 +1925,6 @@ async fn confirm_plan_prd(
     Ok(Json(outcome))
 }
 
-async fn preview_review_tasks(
-    State(state): State<Arc<AppState>>,
-    AxumPath(repository_id): AxumPath<String>,
-    uri: Uri,
-    StrictJson(req): StrictJson<ReviewTasksPreviewRequestV2>,
-) -> Result<Json<PreviewResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, _) = state.lookup_writable_repo(&repository_id)?;
-    let prd_canon = match req.prd_id.as_deref() {
-        Some(pid) => Some(normalize_prd_id(pid)?.to_string()),
-        None => None,
-    };
-    if let Some(ref want_ids) = req.task_ids {
-        for raw_tid in want_ids {
-            validate_task_id_param(raw_tid, "task_id")?;
-        }
-    }
-
-    let prd_opt = req.prd_id.clone();
-    let all_prds = req.all_prds;
-    let explicit_ids = req.task_ids.clone();
-    let repo_root_c = repo.repo_root.clone();
-    let state_dir_c = repo.state_dir.clone();
-    let (selected_ids, selection_digest) = state
-        .read_pool
-        .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT task_id, prd_id, status, updated_at
-                     FROM tasks
-                     WHERE status IN ('drafted', 'reviewed')
-                     ORDER BY prd_id, task_id",
-                )
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let mut items = Vec::new();
-            let mut ids = Vec::new();
-            for r in rows {
-                let (tid, pid, st, upd) = r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?;
-                if !all_prds
-                    && let Some(ref want_prd) = prd_canon
-                    && &pid != want_prd
-                    && prd_opt.as_deref() != Some(pid.as_str())
-                {
-                    continue;
-                }
-                if let Some(ref want_ids) = explicit_ids
-                    && !want_ids.iter().any(|w| task_id_matches(&tid, &pid, w))
-                {
-                    continue;
-                }
-                ids.push(tid.clone());
-                items.push((tid, st, upd));
-            }
-            items.sort();
-            let digest = compute_selection_digest(b"anvil.v2.review_tasks\0", &items);
-            Ok((ids, digest))
-        })
-        .await?;
-
-    let count = selected_ids.len();
-    let (preview_id, _) = state.previews.insert(
-        PreviewKind::ReviewTasks,
-        Some(repo.id.clone()),
-        PreviewBinding::ReviewTasks {
-            prd_id: req.prd_id,
-            all_prds: req.all_prds,
-            task_ids: selected_ids,
-            selection_digest,
-        },
-    )?;
-
-    Ok(Json(PreviewResponseV2 {
-        preview_id,
-        title: format!("Review {count} task(s)"),
-        details: vec![format!("Eligible drafted/reviewed tasks: {count}")],
-        requires_confirmation: true,
-        requires_reason: false,
-        resolutions: None,
-    }))
-}
-
-async fn confirm_review_tasks(
-    State(state): State<Arc<AppState>>,
-    AxumPath(repository_id): AxumPath<String>,
-    uri: Uri,
-    StrictJson(req): StrictJson<ReviewTasksConfirmRequestV2>,
-) -> Result<Json<ReviewTasksOutcomeV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
-    let binding = state.previews.take_single_use(
-        &req.preview_id,
-        PreviewKind::ReviewTasks,
-        Some(&repo.id),
-    )?;
-    let PreviewBinding::ReviewTasks {
-        prd_id,
-        all_prds,
-        task_ids,
-        selection_digest,
-    } = binding
-    else {
-        return Err(ApiError::conflict(
-            "preview_kind_mismatch",
-            "Preview does not match review-tasks confirmation.",
-        ));
-    };
-    let repo_owned = repo.clone();
-    let outcome = state
-        .writer
-        .execute(|reply| WriteCommand::ConfirmReviewTasks {
-            repo: repo_owned,
-            actor,
-            prd_id,
-            all_prds,
-            task_ids,
-            expected_selection_digest: selection_digest,
-            reply,
-        })
-        .await?;
-    Ok(Json(outcome))
-}
-
-async fn preview_score_tasks(
-    State(state): State<Arc<AppState>>,
-    AxumPath(repository_id): AxumPath<String>,
-    uri: Uri,
-    StrictJson(req): StrictJson<ScorePreviewRequestV2>,
-) -> Result<Json<PreviewResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, _) = state.lookup_writable_repo(&repository_id)?;
-    let prd_canon = match req.prd_id.as_deref() {
-        Some(pid) => Some(normalize_prd_id(pid)?.to_string()),
-        None => None,
-    };
-    if let Some(ref tid) = req.task_id {
-        validate_task_id_param(tid, "task_id")?;
-    }
-    if let Some(ref m) = req.model {
-        reject_secret_or_control(m, "model")?;
-    }
-
-    let (resolved_harness, llm_detail) = if req.use_llm {
-        let settings_provider = state.configured_settings_provider().await;
-        let eff_path = state.effective_execution_path();
-        let req_provider = req.provider;
-        let (harness, available) = tokio::task::spawn_blocking(move || {
-            let h =
-                resolve_llm_provider_to_cli(req_provider, settings_provider, eff_path.as_deref())?;
-            let avail = find_executable_in_path(h.binary_name(), eff_path.as_deref()).is_some();
-            Ok::<_, ApiError>((h, avail))
-        })
-        .await
-        .map_err(|e| ApiError::bad_gateway("probe_worker_failed", e.to_string(), &[]))??;
-        let thinking = map_reasoning_effort_to_thinking(req.reasoning_effort);
-        let _ = harness
-            .build_args(req.model.as_deref(), thinking.as_deref())
-            .map_err(|e| e.to_api_error())?;
-        (
-            Some(harness),
-            Some(format!(
-                "Mode: bounded local CLI ({}, {})",
-                harness.binary_name(),
-                if available {
-                    "available on PATH"
-                } else {
-                    "missing on PATH"
-                }
-            )),
-        )
-    } else {
-        (None, None)
-    };
-
-    let prd_opt = req.prd_id.clone();
-    let task_opt = req.task_id.clone();
-    let all_prds = req.all_prds;
-    let repo_root_c = repo.repo_root.clone();
-    let state_dir_c = repo.state_dir.clone();
-    let (count, scope_digest) = state
-        .read_pool
-        .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
-            let mut stmt = conn
-                .prepare_cached("SELECT task_id, prd_id, status, updated_at FROM tasks")
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let mut items = Vec::new();
-            for r in rows {
-                let (tid, pid, st, upd) = r.map_err(|e| {
-                    ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                })?;
-                if !all_prds
-                    && let Some(ref want_prd) = prd_canon
-                    && &pid != want_prd
-                    && prd_opt.as_deref() != Some(pid.as_str())
-                {
-                    continue;
-                }
-                if let Some(ref want_tid) = task_opt
-                    && !task_id_matches(&tid, &pid, want_tid)
-                {
-                    continue;
-                }
-                items.push((tid, st, upd));
-            }
-            items.sort();
-            let count = items.len();
-            let digest = compute_selection_digest(b"anvil.v2.score_scope\0", &items);
-            Ok((count, digest))
-        })
-        .await?;
-
-    let (preview_id, _) = state.previews.insert(
-        PreviewKind::ScoreTasks,
-        Some(repo.id.clone()),
-        PreviewBinding::ScoreTasks {
-            prd_id: req.prd_id,
-            all_prds: req.all_prds,
-            task_id: req.task_id,
-            rescore: req.rescore,
-            use_llm: req.use_llm,
-            provider: req.provider,
-            model: req.model,
-            reasoning_effort: req.reasoning_effort,
-            resolved_harness,
-            scope_digest,
-        },
-    )?;
-
-    let mut details = vec![format!("Scoped tasks: {count}")];
-    if let Some(mode_line) = llm_detail {
-        details.push(mode_line);
-    }
-
-    Ok(Json(PreviewResponseV2 {
-        preview_id,
-        title: format!("Score {count} task(s)"),
-        details,
-        requires_confirmation: true,
-        requires_reason: false,
-        resolutions: None,
-    }))
-}
-
-async fn confirm_score_tasks(
-    State(state): State<Arc<AppState>>,
-    AxumPath(repository_id): AxumPath<String>,
-    uri: Uri,
-    StrictJson(req): StrictJson<ScoreConfirmRequestV2>,
-) -> Result<(StatusCode, Json<ScoreJobStatusV2>), ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
-    if *state.shutdown_tx.borrow() {
-        return Err(ApiError::busy(
-            "server_shutdown",
-            "Server is shutting down.",
-        ));
-    }
-    if state.score_jobs.active_count() >= MAX_ACTIVE_SCORE_JOBS {
-        return Err(ApiError::busy(
-            "busy",
-            "Too many active scoring jobs. Retry shortly.",
-        ));
-    }
-    let binding =
-        state
-            .previews
-            .take_single_use(&req.preview_id, PreviewKind::ScoreTasks, Some(&repo.id))?;
-    let PreviewBinding::ScoreTasks {
-        prd_id,
-        all_prds,
-        task_id,
-        rescore,
-        use_llm,
-        provider,
-        model,
-        reasoning_effort,
-        resolved_harness,
-        scope_digest,
-    } = binding
-    else {
-        return Err(ApiError::conflict(
-            "preview_kind_mismatch",
-            "Preview does not match score confirmation.",
-        ));
-    };
-
-    // Fail closed with 503 BEFORE enqueueing any background score job when `use_llm: true`
-    // targets a missing harness CLI binary on PATH.
-    let pinned_score_harness = if use_llm {
-        let settings_provider = if resolved_harness.is_some() {
-            None
-        } else {
-            state.configured_settings_provider().await
-        };
-        let eff_path = state.effective_execution_path();
-        let (harness, available) = tokio::task::spawn_blocking(move || {
-            let h = match resolved_harness {
-                Some(pinned) => pinned,
-                None => {
-                    resolve_llm_provider_to_cli(provider, settings_provider, eff_path.as_deref())?
-                }
-            };
-            let avail = find_executable_in_path(h.binary_name(), eff_path.as_deref()).is_some();
-            Ok::<_, ApiError>((h, avail))
-        })
-        .await
-        .map_err(|e| ApiError::bad_gateway("probe_worker_failed", e.to_string(), &[]))??;
-        let binary_name = harness.binary_name();
-        if !available {
-            let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-            let msg = format!(
-                "Harness CLI '{binary_name}' is not available on PATH for LLM-assisted scoring."
-            );
-            state.host_logs.record_with_forbidden_paths(
-                HostLogSourceV2::ScoreJob,
-                HostLogLevelV2::Warn,
-                "score.unavailable",
-                Some(repo.id.clone()),
-                Some(repo.label.clone()),
-                Some(actor.to_string()),
-                task_id.clone(),
-                &msg,
-                &forbidden,
-            );
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "harness_unavailable",
-                msg,
-            ));
-        }
-        Some(harness)
-    } else {
-        None
-    };
-
-    let (enqueue_tx, enqueue_rx) =
-        tokio::sync::oneshot::channel::<Result<ScoreJobStatusV2, ApiError>>();
-    let bg_writer = state.writer.clone();
-    let bg_score_jobs = Arc::clone(&state.score_jobs);
-    let bg_host_logs = Arc::clone(&state.host_logs);
-    let bg_execution_runner = Arc::clone(&state.execution_runner);
-    let bg_execution_path = state.execution_path_override.clone();
-    let bg_settings_path = state.settings_path.clone();
-    let bg_actor = Some(actor.to_string());
-    let bg_frontier_tx = state.frontier_tx.clone();
-    let bg_shutdown_rx = state.shutdown_tx.subscribe();
-    tokio::spawn(async move {
-        let repo_for_writer = repo.clone();
-        let plan_res = bg_writer
-            .execute(|reply| WriteCommand::ConfirmScoreTasks {
-                repo: repo_for_writer,
-                prd_id,
-                all_prds,
-                task_id,
-                rescore,
-                use_llm,
-                provider,
-                model,
-                reasoning_effort,
-                expected_scope_digest: scope_digest,
-                reply,
-            })
-            .await;
-        match plan_res {
-            Ok(plan) => {
-                let queued_job = plan.job.clone();
-                let _ = enqueue_tx.send(Ok(queued_job));
-                run_background_score_job(
-                    repo,
-                    plan,
-                    bg_writer,
-                    bg_score_jobs,
-                    bg_host_logs,
-                    bg_execution_runner,
-                    bg_execution_path,
-                    pinned_score_harness,
-                    bg_settings_path,
-                    bg_actor,
-                    bg_frontier_tx,
-                    bg_shutdown_rx,
-                )
-                .await;
-            }
-            Err(err) => {
-                let _ = enqueue_tx.send(Err(err));
-            }
-        }
-    });
-    let queued_job = enqueue_rx.await.map_err(|_| {
-        ApiError::bad_gateway(
-            "score_worker_failed",
-            "Background score task dropped before enqueueing.",
-            &[],
-        )
-    })??;
-    Ok((StatusCode::ACCEPTED, Json(queued_job)))
-}
-
 // ---------------------------------------------------------------------------
 // Execution Preview/Confirm
 // ---------------------------------------------------------------------------
@@ -2474,17 +1960,13 @@ async fn preview_execution(
         }
     }
 
-    let settings_provider = state.configured_settings_provider().await;
     let eff_path = state.effective_execution_path();
     let explicit_provider = req.options.as_ref().and_then(|o| o.provider.clone());
     let model_opt = req.options.as_ref().and_then(|o| o.model.as_deref());
     let thinking_opt = req.options.as_ref().and_then(|o| o.thinking.as_deref());
     let (harness, binary_available) = tokio::task::spawn_blocking(move || {
-        let h = resolve_execution_provider_to_cli(
-            explicit_provider.as_deref(),
-            settings_provider,
-            eff_path.as_deref(),
-        )?;
+        let h =
+            resolve_execution_provider_to_cli(explicit_provider.as_deref(), eff_path.as_deref())?;
         let avail = find_executable_in_path(h.binary_name(), eff_path.as_deref()).is_some();
         Ok::<_, ApiError>((h, avail))
     })
@@ -2899,7 +2381,7 @@ async fn confirm_execution_metadata(
 }
 
 // ---------------------------------------------------------------------------
-// Global Settings (GET, Preview, Confirm)
+// Global Settings (GET)
 // ---------------------------------------------------------------------------
 
 async fn get_settings(
@@ -2912,91 +2394,6 @@ async fn get_settings(
         tokio::task::spawn_blocking(move || load_global_settings(&settings_path))
             .await
             .map_err(|e| ApiError::bad_gateway("settings_worker_failed", e.to_string(), &[]))??;
-    let resp = settings.to_response(exists, state.security.allow_writes())?;
+    let resp = settings.to_response(exists)?;
     Ok(Json(resp))
-}
-
-async fn preview_settings_update(
-    State(state): State<Arc<AppState>>,
-    uri: Uri,
-    StrictJson(req): StrictJson<SettingsUpdatePreviewRequestV2>,
-) -> Result<Json<SettingsPreviewResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let actor = state.require_write_actor()?;
-    if let Some(ref expected) = req.expected_config_digest {
-        validate_sha256_hex(expected, "expected_config_digest")?;
-    }
-    let settings_path = state.settings_path.clone();
-    let (current, exists) =
-        tokio::task::spawn_blocking(move || load_global_settings(&settings_path))
-            .await
-            .map_err(|e| ApiError::bad_gateway("settings_worker_failed", e.to_string(), &[]))??;
-    let live_digest = current.config_digest(exists)?;
-    if let Some(ref expected) = req.expected_config_digest
-        && expected != &live_digest
-    {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "Global settings changed since read. Refresh and preview again.",
-        ));
-    }
-
-    let (_, diff_keys) = validate_and_apply_settings_patch(&current, &req)?;
-    let (preview_id, expires_at) = state.previews.insert(
-        PreviewKind::SettingsUpdate,
-        None,
-        PreviewBinding::SettingsUpdate {
-            request: req,
-            expected_config_digest: live_digest.clone(),
-            diff_keys: diff_keys.clone(),
-        },
-    )?;
-
-    Ok(Json(SettingsPreviewResponseV2 {
-        api_version: API_V2_VERSION.to_owned(),
-        preview_id,
-        expires_at: expires_at.to_rfc3339_z(),
-        actor: actor.to_string(),
-        requires_confirmation: true,
-        summary: format!("Update {} global setting field(s).", diff_keys.len()),
-        diff_keys,
-        expected_config_digest: live_digest,
-    }))
-}
-
-async fn confirm_settings_update(
-    State(state): State<Arc<AppState>>,
-    uri: Uri,
-    StrictJson(req): StrictJson<SettingsConfirmRequestV2>,
-) -> Result<Json<SettingsUpdateOutcomeV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let actor = state.require_write_actor()?;
-    let binding =
-        state
-            .previews
-            .take_single_use(&req.preview_id, PreviewKind::SettingsUpdate, None)?;
-    let PreviewBinding::SettingsUpdate {
-        request,
-        expected_config_digest,
-        ..
-    } = binding
-    else {
-        return Err(ApiError::conflict(
-            "preview_kind_mismatch",
-            "Preview does not match settings update confirmation.",
-        ));
-    };
-
-    let settings_path = state.settings_path.clone();
-    let outcome = state
-        .writer
-        .execute(|reply| WriteCommand::ConfirmSettingsUpdate {
-            settings_path,
-            actor,
-            request,
-            expected_config_digest,
-            reply,
-        })
-        .await?;
-    Ok(Json(outcome))
 }
