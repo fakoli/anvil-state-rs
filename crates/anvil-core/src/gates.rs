@@ -483,13 +483,82 @@ fn contains_runner_phrase(lower_cmd: &str, phrase: &str) -> bool {
     false
 }
 
+/// Only forward options with known check semantics. In particular Cargo
+/// accepts global options after the operation, even without a manifest.
+fn cargo_check<'a>(operation: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
+    match operation {
+        "fmt" => {
+            let mut check = false;
+            for arg in args {
+                match arg {
+                    "--all" | "--" => {}
+                    "--check" => check = true,
+                    _ => return false,
+                }
+            }
+            return check;
+        }
+        "nextest" if args.next() == Some("run") => {}
+        "audit" => return args.next().is_none(),
+        "deny" => return args.next() == Some("check") && args.next().is_none(),
+        "test" | "check" | "build" | "clippy" | "bench" | "run" | "doc" => {}
+        _ => return false,
+    }
+    while let Some(arg) = args.next() {
+        match arg {
+            "--workspace"
+            | "--all"
+            | "--all-targets"
+            | "--all-features"
+            | "--release"
+            | "--no-default-features"
+            | "--no-fail-fast"
+            | "--lib"
+            | "--bins"
+            | "--tests"
+            | "--locked"
+            | "--frozen"
+            | "--offline"
+            | "--doc"
+            | "--verbose"
+            | "-v"
+            | "-vv"
+            | "-q"
+            | "--quiet" => {}
+            "-p" | "--package" | "--test" | "--bin" | "--features" | "--manifest-path"
+            | "--target" | "--example" | "--profile" | "--exclude" | "-j" | "--jobs" => {
+                if !args.next().is_some_and(check_input) {
+                    return false;
+                }
+            }
+            "--" if operation == "clippy" => return args.eq(["-D", "warnings"]),
+            "--" if operation == "test" => {
+                return args.all(|flag| {
+                    matches!(
+                        flag,
+                        "--nocapture"
+                            | "--no-capture"
+                            | "--exact"
+                            | "--ignored"
+                            | "--include-ignored"
+                            | "--test-threads=1"
+                    ) || check_input(flag)
+                });
+            }
+            name if operation == "test" && check_input(name) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Identify the operation after global options. Option values (e.g. the path
 /// following `-C`) are never operations themselves.
 fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
     while let Some(arg) = args.next() {
         match (program, arg) {
             ("git", "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace")
-            | ("cargo", "--color" | "--config" | "-Z" | "-C")
+            | ("cargo", "--color")
             | (
                 "npm" | "pnpm" | "yarn",
                 "--prefix" | "--dir" | "--cwd" | "-C" | "--workspace" | "-w" | "--filter",
@@ -587,13 +656,7 @@ fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a st
             ("git", op) => {
                 return matches!(op, "fsck" | "check-ignore" | "verify-commit" | "verify-tag");
             }
-            ("cargo", "nextest") => return args.next() == Some("run"),
-            ("cargo", "fmt") => return args.any(|flag| flag == "--check"),
-            (
-                "cargo",
-                "test" | "check" | "build" | "clippy" | "bench" | "run" | "doc" | "audit" | "deny"
-                | "llvm-cov" | "miri",
-            ) => return true,
+            ("cargo", op) => return cargo_check(op, args),
             _ => return false,
         }
     }
@@ -781,12 +844,6 @@ pub fn is_effective_small_check(check: &str) -> bool {
                 "--help" | "--version" | "--versions" | "--list" | "--dry-run"
             ) || (arg == "-h" && !matches!(program, "test" | "["))
                 || (arg == "-V" && program != "ctest")
-                || (program == "cargo"
-                    && (arg.starts_with("--explain")
-                        || arg.starts_with("--print")
-                        || arg.strip_prefix('-').is_some_and(|flags| {
-                            flags.trim_start_matches(['v', 'q']).starts_with(['V', 'h'])
-                        })))
         }) {
             return false;
         }
@@ -803,7 +860,11 @@ pub fn is_effective_small_check(check: &str) -> bool {
                         "--edition=2015" | "--edition=2018" | "--edition=2021"
                         | "--edition=2024" | "--emit=metadata" | "--test" | "--crate-type=lib"
                         | "-O" => {}
-                        file if !source && check_input(file) && file.ends_with(".rs") => {
+                        file if !source
+                            && !file.starts_with('@')
+                            && check_input(file)
+                            && file.ends_with(".rs") =>
+                        {
                             source = true
                         }
                         _ => return false,
@@ -852,7 +913,7 @@ pub fn is_effective_small_check(check: &str) -> bool {
                     return false;
                 };
                 flag.strip_prefix('-')
-                    .is_some_and(|f| f.len() == 1 && "bcdefghkLlprsuwx".contains(f))
+                    .is_some_and(|f| f.len() == 1 && "bcdefghkLprsuwx".contains(f))
                     && check_input(path)
                     && tokens.next() == end
                     && tokens.next().is_none()
