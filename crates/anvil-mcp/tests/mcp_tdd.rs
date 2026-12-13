@@ -708,30 +708,6 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
             &["task_id", "add", "remove", "cwd", "state_dir", "prd"],
         ),
         ("find_decisions", &["id", "file", "cwd", "state_dir", "prd"]),
-        (
-            "create_bundle",
-            &[
-                "bundle_id",
-                "task_ids",
-                "coordinator",
-                "max_tasks",
-                "max_serial_stages",
-                "max_reviews",
-                "max_rereviews",
-                "required_angles",
-            ],
-        ),
-        (
-            "claim_bundle",
-            &[
-                "bundle_id",
-                "ttl_secs",
-                "harness",
-                "session_id",
-                "session_tag",
-                "worktree_kind",
-            ],
-        ),
     ];
 
     for (tool_name, required_keys) in expected_params {
@@ -2018,22 +1994,7 @@ async fn security_fail_closed_invariants_multi_prd_delegation_cycles_redaction_a
         "expected [REDACTED] placeholder in MCP error envelope: {serialized_err}"
     );
 
-    // 7. Bundle read tools work cleanly; unwired bundle mutations return structured `not_implemented`.
-    let bundles = client.call_ok("list_bundles", json!({})).await;
-    assert_eq!(bundles["count"], 0);
-    let missing_bundle = client
-        .call_tool_err("get_bundle", json!({ "bundle_id": "B001" }))
-        .await;
-    assert_eq!(missing_bundle["code"], "not_found");
-    let unwired_bundle = client
-        .call_tool_err(
-            "create_bundle",
-            json!({ "bundle_id": "B001", "task_ids": ["T001"] }),
-        )
-        .await;
-    assert_eq!(unwired_bundle["code"], "not_implemented");
-
-    // 8. Symlink fail-closed defenses on Unix.
+    // 7. Symlink fail-closed defenses on Unix.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;

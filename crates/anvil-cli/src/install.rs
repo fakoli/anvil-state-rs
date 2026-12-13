@@ -7,9 +7,9 @@
 //!   path to `anvil-rs` (resolved from `std::env::current_exe()` or validated `--binary`),
 //!   preventing non-login daemon `ENOENT` failures.
 //! - Applies `OQ002` tool-surface defaults: deferred-loading harnesses (`claude-code`,
-//!   `antigravity`) configure full `39`-tool MCP mode (`--planning` + `ANVIL_MCP_PLANNING=1`);
-//!   non-deferred harnesses (`codex`, `pi`) default to lean `27`-tool execution mode unless
-//!   `--planning` is passed (and any target can force `27` via `--no-planning`).
+//!   `antigravity`) configure full `27`-tool MCP mode (`--planning` + `ANVIL_MCP_PLANNING=1`);
+//!   non-deferred harnesses (`codex`, `pi`) default to lean `16`-tool execution mode unless
+//!   `--planning` is passed (and any target can force `16` via `--no-planning`).
 //! - Delegates natively to externally owned configs (`codex mcp add/remove`, `pi install/remove -l`,
 //!   `agy plugin install/uninstall`, opt-in `claude mcp add/remove`) without hand-editing
 //!   externally owned files such as `~/.codex/config.toml` or `.pi/settings.json`.
@@ -81,7 +81,7 @@ PRDs, task leases, verification evidence, and review gates:
 
 - **Core loop:** `anvil-rs next` -> `anvil-rs claim <TASK>` -> `anvil-rs packet <TASK>` -> `anvil-rs progress <TASK> <phase>` -> `anvil-rs submit <TASK> --commands ... --files-changed ...` -> `anvil-rs verify <TASK>` -> `anvil-rs apply <TASK>`.
 - **Status is downstream of proof:** never bypass verification commands, proof checks, or human/delegated acceptance gates.
-- **MCP tool surfaces (`OQ002`):** deferred-loading harnesses (`claude-code`, `antigravity`) expose all `39` tools (`--planning` / `ANVIL_MCP_PLANNING=1`); non-deferred harnesses (`codex`, `pi`) default to the lean `27`-tool execution surface and can opt into planning tools with `--planning`.
+- **MCP tool surfaces (`OQ002`):** deferred-loading harnesses (`claude-code`, `antigravity`) expose all `27` tools (`--planning` / `ANVIL_MCP_PLANNING=1`); non-deferred harnesses (`codex`, `pi`) default to the lean `16`-tool execution surface and can opt into planning tools with `--planning`.
 - **Safe coordination:** check `anvil-rs status --json`, respect exclusive file/conflict-group leases, and use `--worktree` isolation when multiple tasks run concurrently.";
 
 /// CLI arguments for `anvil-rs mcp-config <target>`.
@@ -90,11 +90,11 @@ pub struct McpConfigArgs {
     /// First-class target harness (`pi`, `claude-code`, `codex`, `antigravity`; aliases: `claude`, `agy`, `pi-coding-agent`).
     pub target: String,
 
-    /// Force full 39-tool MCP surface (`--planning` + `ANVIL_MCP_PLANNING=1`) regardless of harness default.
+    /// Force full 27-tool MCP surface (`--planning` + `ANVIL_MCP_PLANNING=1`) regardless of harness default.
     #[arg(long, conflicts_with = "no_planning")]
     pub planning: bool,
 
-    /// Force lean 27-tool execution-only MCP surface (`--no-planning`) regardless of harness default.
+    /// Force lean 16-tool execution-only MCP surface (`--no-planning`) regardless of harness default.
     #[arg(long, conflicts_with = "planning")]
     pub no_planning: bool,
 
@@ -117,11 +117,11 @@ pub struct InstallArgs {
     #[arg(long, conflicts_with = "write")]
     pub rollback: bool,
 
-    /// Force full 39-tool MCP surface (`--planning` + `ANVIL_MCP_PLANNING=1`) regardless of harness default.
+    /// Force full 27-tool MCP surface (`--planning` + `ANVIL_MCP_PLANNING=1`) regardless of harness default.
     #[arg(long, conflicts_with = "no_planning")]
     pub planning: bool,
 
-    /// Force lean 27-tool execution-only MCP surface (`--no-planning`) regardless of harness default.
+    /// Force lean 16-tool execution-only MCP surface (`--no-planning`) regardless of harness default.
     #[arg(long, conflicts_with = "planning")]
     pub no_planning: bool,
 

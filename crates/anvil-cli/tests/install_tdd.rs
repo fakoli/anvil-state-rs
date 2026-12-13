@@ -171,8 +171,7 @@ fn query_live_mcp_tool_count(home: &Path, cwd: &Path, server_spec: &Value) -> us
 }
 
 #[test]
-fn install_mcp_config_emits_absolute_binary_and_exact_39_vs_27_tool_surfaces_across_all_4_targets()
-{
+fn install_mcp_config_emits_absolute_binary_and_exact_tool_surfaces_across_all_4_targets() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let proj = tmp.path().join("project");
@@ -182,16 +181,16 @@ fn install_mcp_config_emits_absolute_binary_and_exact_39_vs_27_tool_surfaces_acr
 
     // 1. Default surfaces for all 4 first-class targets (`OQ002` + `R021`)
     let cases = [
-        ("claude-code", "json", ".mcp.json", true, 39u64),
+        ("claude-code", "json", ".mcp.json", true, 27u64),
         (
             "antigravity",
             "json",
             "~/.gemini/config/mcp_config.json",
             true,
-            39u64,
+            27u64,
         ),
-        ("codex", "toml", "~/.codex/config.toml", false, 27u64),
-        ("pi", "json", ".pi/mcp.json", false, 27u64),
+        ("codex", "toml", "~/.codex/config.toml", false, 16u64),
+        ("pi", "json", ".pi/mcp.json", false, 16u64),
     ];
 
     for (target, fmt, hint, deferred, expected_tools) in cases {
@@ -267,7 +266,7 @@ fn install_mcp_config_emits_absolute_binary_and_exact_39_vs_27_tool_surfaces_acr
         ],
         &[],
     );
-    assert_eq!(codex_full["tool_count"], 39);
+    assert_eq!(codex_full["tool_count"], 27);
     assert_eq!(codex_full["planning_enabled"], true);
     let codex_toml = codex_full["config_text"].as_str().unwrap();
     assert!(codex_toml.contains("[mcp_servers.anvil.env]"));
@@ -280,7 +279,7 @@ fn install_mcp_config_emits_absolute_binary_and_exact_39_vs_27_tool_surfaces_acr
         &["mcp-config", "claude-code", "--no-planning"],
         &[],
     );
-    assert_eq!(claude_lean["tool_count"], 27);
+    assert_eq!(claude_lean["tool_count"], 16);
     assert_eq!(claude_lean["planning_enabled"], false);
     assert!(
         claude_lean["server_spec"]["args"]
@@ -330,7 +329,7 @@ fn install_mcp_config_emits_absolute_binary_and_exact_39_vs_27_tool_surfaces_acr
 }
 
 #[test]
-fn install_generated_configs_launch_live_stdio_mcp_with_exact_39_and_27_tools() {
+fn install_generated_configs_launch_live_stdio_mcp_with_expected_tools() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let proj = tmp.path().join("project");
@@ -338,12 +337,12 @@ fn install_generated_configs_launch_live_stdio_mcp_with_exact_39_and_27_tools() 
     fs::create_dir_all(&proj).unwrap();
 
     let live_matrix: [(&[&str], usize); 6] = [
-        (&["mcp-config", "claude-code"], 39),
-        (&["mcp-config", "antigravity"], 39),
-        (&["mcp-config", "codex"], 27),
-        (&["mcp-config", "pi"], 27),
-        (&["mcp-config", "codex", "--planning"], 39),
-        (&["mcp-config", "claude-code", "--no-planning"], 27),
+        (&["mcp-config", "claude-code"], 27),
+        (&["mcp-config", "antigravity"], 27),
+        (&["mcp-config", "codex"], 16),
+        (&["mcp-config", "pi"], 16),
+        (&["mcp-config", "codex", "--planning"], 27),
+        (&["mcp-config", "claude-code", "--no-planning"], 16),
     ];
 
     for (args, expected_count) in live_matrix {
@@ -391,7 +390,7 @@ fn install_dry_run_default_direct_json_merge_and_surgical_rollback_preserve_user
 
     let applied = run_json_ok(&home, &proj, &["install", "claude-code", "--write"], &[]);
     assert_eq!(applied["write"], true);
-    assert_eq!(applied["tool_count"], 39);
+    assert_eq!(applied["tool_count"], 27);
     assert_eq!(applied["mcp"]["action"], "merged");
     assert_eq!(applied["instruction"]["action"], "wrote");
     assert!(proj.join(".mcp.json.anvil-bak").is_file());
@@ -461,7 +460,7 @@ fn install_dry_run_default_direct_json_merge_and_surgical_rollback_preserve_user
         &["install", "antigravity", "--write", "--no-instructions"],
         &[],
     );
-    assert_eq!(agy_write["tool_count"], 39);
+    assert_eq!(agy_write["tool_count"], 27);
     let agy_merged: Value =
         serde_json::from_str(&fs::read_to_string(&agy_cfg_path).unwrap()).unwrap();
     assert_eq!(agy_merged["mcpServers"]["anvil"]["command"], expected_bin);
@@ -475,14 +474,14 @@ fn install_dry_run_default_direct_json_merge_and_surgical_rollback_preserve_user
     assert_eq!(fs::read_to_string(&agy_cfg_path).unwrap(), agy_orig);
     assert!(!agy_cfg_dir.join("mcp_config.json.anvil-bak").exists());
 
-    // 4. Standalone Pi project `.pi/mcp.json` (lean 27-tool default + `--pin-root`) creates and deletes cleanly
+    // 4. Standalone Pi project `.pi/mcp.json` (lean 16-tool default + `--pin-root`) creates and deletes cleanly
     let pi_write = run_json_ok(
         &home,
         &proj,
         &["install", "pi", "--pin-root", "--write"],
         &[],
     );
-    assert_eq!(pi_write["tool_count"], 27);
+    assert_eq!(pi_write["tool_count"], 16);
     let pi_mcp = proj.join(".pi/mcp.json");
     let pi_doc: Value = serde_json::from_str(&fs::read_to_string(&pi_mcp).unwrap()).unwrap();
     assert_eq!(pi_doc["mcpServers"]["anvil"]["command"], expected_bin);
@@ -724,7 +723,7 @@ fn install_native_delegation_never_hand_edits_externally_owned_configs_and_refco
         &[("PATH", &custom_path)],
     );
     assert_eq!(codex_a["mcp"]["action"], "delegated");
-    assert_eq!(codex_a["tool_count"], 27);
+    assert_eq!(codex_a["tool_count"], 16);
     assert_eq!(codex_a["native"][0]["ran"], true);
     assert_eq!(codex_a["native"][0]["ok"], true);
     assert!(
@@ -1490,7 +1489,7 @@ fn install_concurrent_writes_serialize_cleanly_under_install_lock() {
     for handle in handles {
         let res = handle.join().unwrap();
         assert_eq!(res["write"], true);
-        assert_eq!(res["tool_count"], 39);
+        assert_eq!(res["tool_count"], 27);
     }
 
     // Verify manifest recorded all 4 installs & all 4 refs on shared `~/.gemini/config/mcp_config.json`

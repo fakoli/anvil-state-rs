@@ -15,14 +15,14 @@ use serde_json::Value;
 use crate::commands::CommandOutput;
 use crate::workspace::GlobalOpts;
 
-/// CLI flags for `anvil-rs mcp` (`OQ002` dynamic 27-vs-39 tool surface gating).
+/// CLI flags for `anvil-rs mcp` (`OQ002` dynamic 16-vs-27 tool surface gating).
 #[derive(Debug, Clone, Default, Args)]
 pub struct McpArgs {
-    /// Expose all 39 tools (27 execution + 12 planning tools) regardless of harness or env.
+    /// Expose all 27 tools (16 execution + 11 planning tools) regardless of harness or env.
     #[arg(long, conflicts_with = "no_planning")]
     pub planning: bool,
 
-    /// Force the lean 27-tool execution-only surface regardless of harness or `ANVIL_MCP_PLANNING`.
+    /// Force the lean 16-tool execution-only surface regardless of harness or `ANVIL_MCP_PLANNING`.
     #[arg(long, conflicts_with = "planning")]
     pub no_planning: bool,
 

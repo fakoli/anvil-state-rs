@@ -26,10 +26,10 @@ fn repo_root() -> PathBuf {
 }
 
 #[test]
-fn tool_manifests_are_sorted_disjoint_and_total_39() {
-    assert_eq!(EXECUTION_TOOL_COUNT, 27);
-    assert_eq!(PLANNING_TOOL_COUNT, 12);
-    assert_eq!(TOTAL_TOOL_COUNT, 39);
+fn tool_manifests_are_sorted_disjoint_and_complete() {
+    assert_eq!(EXECUTION_TOOL_COUNT, 16);
+    assert_eq!(PLANNING_TOOL_COUNT, 11);
+    assert_eq!(TOTAL_TOOL_COUNT, 27);
 
     let mut exec_sorted = EXECUTION_TOOL_NAMES.to_vec();
     exec_sorted.sort_unstable();
@@ -171,7 +171,7 @@ fn harness_detection_and_deferred_loading_capabilities() {
 }
 
 #[test]
-fn router_exposes_27_in_lean_mode_and_39_in_deferred_or_planning_modes() {
+fn router_exposes_only_execution_tools_until_planning_is_enabled() {
     let expected_exec: Vec<String> = EXECUTION_TOOL_NAMES
         .iter()
         .map(|s| (*s).to_string())
@@ -183,7 +183,7 @@ fn router_exposes_27_in_lean_mode_and_39_in_deferred_or_planning_modes() {
         .collect();
     expected_all.sort();
 
-    // 1. Default lean mode (unset env, no flags) -> 27 tools.
+    // 1. Default lean mode (unset env, no flags) -> 16 tools.
     let lean = AnvilMcpServer::new_with_env(McpServerConfig::default(), env_from(&[]));
     assert_eq!(
         lean.surface_resolution().mode,
@@ -193,26 +193,26 @@ fn router_exposes_27_in_lean_mode_and_39_in_deferred_or_planning_modes() {
         lean.surface_resolution().reason,
         SurfaceActivationReason::LeanDefault
     );
-    assert_eq!(lean.visible_tools().len(), 27);
+    assert_eq!(lean.visible_tools().len(), 16);
     assert_eq!(lean.visible_tool_names(), expected_exec);
     for tool in PLANNING_TOOL_NAMES {
         assert!(!lean.has_tool(tool), "lean router must hide {tool}");
     }
 
-    // 2. Non-deferred harnesses (Codex, Pi) -> 27 tools by default.
+    // 2. Non-deferred harnesses (Codex, Pi) -> 16 tools by default.
     for pairs in [
         &[("CODEX_SESSION_ID", "codex-1")][..],
         &[("PI_SESSION_ID", "pi-1")][..],
     ] {
         let srv = AnvilMcpServer::new_with_env(McpServerConfig::default(), env_from(pairs));
-        assert_eq!(srv.visible_tools().len(), 27);
+        assert_eq!(srv.visible_tools().len(), 16);
         assert_eq!(
             srv.surface_resolution().reason,
             SurfaceActivationReason::LeanDefault
         );
     }
 
-    // 3. Deferred-loading harnesses (Claude Code, Antigravity) -> 39 tools automatically.
+    // 3. Deferred-loading harnesses (Claude Code, Antigravity) -> 27 tools automatically.
     for pairs in [
         &[("CLAUDE_CODE", "1")][..],
         &[("CLAUDE_CODE_SESSION_ID", "cc-1")][..],
@@ -222,7 +222,7 @@ fn router_exposes_27_in_lean_mode_and_39_in_deferred_or_planning_modes() {
         &[(HARNESS_ENV_VAR, "antigravity")][..],
     ] {
         let srv = AnvilMcpServer::new_with_env(McpServerConfig::default(), env_from(pairs));
-        assert_eq!(srv.visible_tools().len(), 39);
+        assert_eq!(srv.visible_tools().len(), 27);
         assert_eq!(srv.visible_tool_names(), expected_all);
         assert_eq!(
             srv.surface_resolution().mode,
@@ -235,7 +235,7 @@ fn router_exposes_27_in_lean_mode_and_39_in_deferred_or_planning_modes() {
         assert!(srv.surface_resolution().deferred_loading_supported);
     }
 
-    // 4. Explicit --planning CLI flag on non-deferred harness -> 39 tools.
+    // 4. Explicit --planning CLI flag on non-deferred harness -> 27 tools.
     let cli_planning = AnvilMcpServer::new_with_env(
         McpServerConfig {
             planning_override: Some(true),
@@ -243,13 +243,13 @@ fn router_exposes_27_in_lean_mode_and_39_in_deferred_or_planning_modes() {
         },
         env_from(&[("CODEX_SESSION_ID", "codex-1"), (PLANNING_ENV_VAR, "0")]),
     );
-    assert_eq!(cli_planning.visible_tools().len(), 39);
+    assert_eq!(cli_planning.visible_tools().len(), 27);
     assert_eq!(
         cli_planning.surface_resolution().reason,
         SurfaceActivationReason::CliPlanningFlag
     );
 
-    // 5. Explicit --no-planning CLI flag on deferred-loading harness -> 27 tools.
+    // 5. Explicit --no-planning CLI flag on deferred-loading harness -> 16 tools.
     let cli_no_planning = AnvilMcpServer::new_with_env(
         McpServerConfig {
             planning_override: Some(false),
@@ -257,37 +257,37 @@ fn router_exposes_27_in_lean_mode_and_39_in_deferred_or_planning_modes() {
         },
         env_from(&[("CLAUDE_CODE", "1"), (PLANNING_ENV_VAR, "1")]),
     );
-    assert_eq!(cli_no_planning.visible_tools().len(), 27);
+    assert_eq!(cli_no_planning.visible_tools().len(), 16);
     assert_eq!(
         cli_no_planning.surface_resolution().reason,
         SurfaceActivationReason::CliExecutionOnlyFlag
     );
 
-    // 6. ANVIL_MCP_PLANNING=1 on non-deferred harness -> 39 tools.
+    // 6. ANVIL_MCP_PLANNING=1 on non-deferred harness -> 27 tools.
     let env_planning = AnvilMcpServer::new_with_env(
         McpServerConfig::default(),
         env_from(&[("PI_SESSION_ID", "pi-1"), (PLANNING_ENV_VAR, "1")]),
     );
-    assert_eq!(env_planning.visible_tools().len(), 39);
+    assert_eq!(env_planning.visible_tools().len(), 27);
     assert_eq!(
         env_planning.surface_resolution().reason,
         SurfaceActivationReason::PlanningEnvEnabled
     );
 
-    // 7. ANVIL_MCP_PLANNING=0 or invalid non-empty value fails closed to 27 even on Claude Code.
+    // 7. ANVIL_MCP_PLANNING=0 or invalid non-empty value fails closed to 16 even on Claude Code.
     for val in ["0", "false", "off", "bogus"] {
         let srv = AnvilMcpServer::new_with_env(
             McpServerConfig::default(),
             env_from(&[("CLAUDE_CODE", "1"), (PLANNING_ENV_VAR, val)]),
         );
-        assert_eq!(srv.visible_tools().len(), 27);
+        assert_eq!(srv.visible_tools().len(), 16);
         assert_eq!(
             srv.surface_resolution().reason,
             SurfaceActivationReason::PlanningEnvDisabled
         );
     }
 
-    // 8. Blank ANVIL_MCP_PLANNING="" is treated as unset (preserves deferred-loading auto 39).
+    // 8. Blank ANVIL_MCP_PLANNING="" is treated as unset (preserves deferred-loading auto 27).
     let blank_env = resolve_surface_with_env(
         &McpServerConfig::default(),
         env_from(&[("ANTIGRAVITY_SESSION_ID", "ag-1"), (PLANNING_ENV_VAR, "  ")]),
@@ -298,7 +298,7 @@ fn router_exposes_27_in_lean_mode_and_39_in_deferred_or_planning_modes() {
         SurfaceActivationReason::DeferredLoadingHarness
     );
 
-    // 9. Explicit deferred_loading_override controls 39-vs-27 when planning flags are unset.
+    // 9. Explicit deferred_loading_override controls 27-vs-16 when planning flags are unset.
     let explicit_deferred = AnvilMcpServer::new_with_env(
         McpServerConfig {
             deferred_loading_override: Some(true),
@@ -306,7 +306,7 @@ fn router_exposes_27_in_lean_mode_and_39_in_deferred_or_planning_modes() {
         },
         env_from(&[("CODEX_SESSION_ID", "codex-1")]),
     );
-    assert_eq!(explicit_deferred.visible_tools().len(), 39);
+    assert_eq!(explicit_deferred.visible_tools().len(), 27);
     assert_eq!(
         explicit_deferred.surface_resolution().reason,
         SurfaceActivationReason::DeferredLoadingFlag
@@ -319,7 +319,7 @@ fn router_exposes_27_in_lean_mode_and_39_in_deferred_or_planning_modes() {
         },
         env_from(&[("CLAUDE_CODE", "1")]),
     );
-    assert_eq!(explicit_no_deferred.visible_tools().len(), 27);
+    assert_eq!(explicit_no_deferred.visible_tools().len(), 16);
     assert_eq!(
         explicit_no_deferred.surface_resolution().reason,
         SurfaceActivationReason::LeanDefault
@@ -333,7 +333,7 @@ fn router_exposes_27_in_lean_mode_and_39_in_deferred_or_planning_modes() {
         },
         env_from(&[("CLAUDE_CODE", "1")]),
     );
-    assert_eq!(harness_override_lean.visible_tools().len(), 27);
+    assert_eq!(harness_override_lean.visible_tools().len(), 16);
     assert_eq!(
         harness_override_lean.surface_resolution().detected_harness,
         Some(HarnessKind::Codex)
@@ -360,9 +360,54 @@ async fn recv_json_line(reader: &mut BufReader<tokio::io::DuplexStream>) -> Valu
     serde_json::from_str(&line).expect("parse JSON-RPC response")
 }
 
+async fn assert_bundle_tools_retired(
+    writer: &mut tokio::io::DuplexStream,
+    reader: &mut BufReader<tokio::io::DuplexStream>,
+    listed: &[Value],
+) {
+    let retired = [
+        "checkpoint_bundle",
+        "claim_bundle",
+        "create_bundle",
+        "finalize_bundle_review",
+        "generate_bundle_packet",
+        "get_bundle",
+        "list_bundles",
+        "reconcile_bundle",
+        "record_bundle_review",
+        "submit_bundle_progress",
+        "supersede_bundle",
+        "withdraw_bundle",
+    ];
+    for name in retired {
+        send_json_line(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": name,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": {}},
+            }),
+        )
+        .await;
+        let response = recv_json_line(reader).await;
+        assert_eq!(response["id"], name);
+        assert_eq!(response["error"]["code"], -32602, "{name}: {response}");
+        assert_eq!(
+            response["error"]["message"], "tool not found",
+            "{name}: {response}"
+        );
+        assert_eq!(classify_tool(name), None);
+    }
+    for tool in listed {
+        let name = tool["name"].as_str().expect("tool name");
+        assert!(!name.contains("bundle"), "{name} must not be listed");
+    }
+}
+
 #[tokio::test]
-async fn live_mcp_wire_session_enforces_27_vs_39_tools_list_and_call_gating() {
-    // --- Session A: Lean 27-tool mode over real rmcp async transport ---
+async fn live_mcp_wire_session_enforces_tools_list_and_call_gating() {
+    // --- Session A: Lean 16-tool mode over real rmcp async transport ---
     let (client_to_server_w, client_to_server_r) = tokio::io::duplex(64 * 1024);
     let (server_to_client_w, server_to_client_r) = tokio::io::duplex(64 * 1024);
 
@@ -418,7 +463,8 @@ async fn live_mcp_wire_session_enforces_27_vs_39_tools_list_and_call_gating() {
     let lean_tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(lean_tools.len(), 27);
+    assert_bundle_tools_retired(&mut client_w, &mut client_r, lean_tools).await;
+    assert_eq!(lean_tools.len(), 16);
     let lean_names: Vec<&str> = lean_tools
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))
@@ -479,7 +525,7 @@ async fn live_mcp_wire_session_enforces_27_vs_39_tools_list_and_call_gating() {
         .expect("join lean server")
         .expect("clean lean server shutdown");
 
-    // --- Session B: Deferred-loading Claude Code 39-tool mode ---
+    // --- Session B: Deferred-loading Claude Code 27-tool mode ---
     let (client_to_server_w, client_to_server_r) = tokio::io::duplex(64 * 1024);
     let (server_to_client_w, server_to_client_r) = tokio::io::duplex(64 * 1024);
 
@@ -535,7 +581,8 @@ async fn live_mcp_wire_session_enforces_27_vs_39_tools_list_and_call_gating() {
     let full_tools = full_list["result"]["tools"]
         .as_array()
         .expect("full tools array");
-    assert_eq!(full_tools.len(), 39);
+    assert_bundle_tools_retired(&mut client_w, &mut client_r, full_tools).await;
+    assert_eq!(full_tools.len(), 27);
 
     let mut expected_all: Vec<&str> = EXECUTION_TOOL_NAMES
         .iter()
@@ -549,7 +596,7 @@ async fn live_mcp_wire_session_enforces_27_vs_39_tools_list_and_call_gating() {
         .collect();
     assert_eq!(full_names, expected_all);
 
-    // Calling planning tool `describe_surface` succeeds in full 39-tool mode.
+    // Calling planning tool `describe_surface` succeeds in full 27-tool mode.
     send_json_line(
         &mut client_w,
         &json!({
@@ -567,7 +614,7 @@ async fn live_mcp_wire_session_enforces_27_vs_39_tools_list_and_call_gating() {
     assert_eq!(describe_resp["id"], 12);
     assert_eq!(describe_resp["result"]["isError"], false);
     let data = &describe_resp["result"]["structuredContent"]["data"];
-    assert_eq!(data["visible_tool_count"], 39);
+    assert_eq!(data["visible_tool_count"], 27);
     assert_eq!(data["planning_enabled"], true);
     assert_eq!(data["detected_harness"], "claude-code");
     assert_eq!(data["deferred_loading_supported"], true);
