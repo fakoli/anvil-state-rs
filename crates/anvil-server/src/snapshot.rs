@@ -210,11 +210,12 @@ pub fn compute_snapshot_digest_in_conn(
         snap_hasher.update(eid.as_bytes());
     }
 
+    let revision = task_revision_sql(conn);
     let mut stmt = conn
-        .prepare_cached(
-            "SELECT task_id, prd_id, title, status, updated_at, active_claim_id, revision
-             FROM tasks ORDER BY prd_id, task_id",
-        )
+        .prepare_cached(&format!(
+            "SELECT task_id, prd_id, title, status, updated_at, active_claim_id, {revision}
+             FROM tasks ORDER BY prd_id, task_id"
+        ))
         .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
     let rows = stmt
         .query_map([], |row| {
@@ -1260,6 +1261,16 @@ pub fn repository_summary_with_source(
 #[must_use]
 pub fn repository_summary(repo: &EnrolledRepository, allow_writes: bool) -> RepositorySummaryV2 {
     repository_summary_with_source(repo, allow_writes, RepositorySourceV2::Config)
+}
+
+/// Pre-v0.3 Rust v2 projections use revision 1 until the first writer upgrades them.
+/// Resolve this inside each read transaction so a pooled connection sees the upgrade.
+pub(crate) fn task_revision_sql(conn: &Connection) -> &'static str {
+    if table_has_column(conn, "tasks", "revision") {
+        "revision"
+    } else {
+        "1"
+    }
 }
 
 pub(crate) fn read_task_revision(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {

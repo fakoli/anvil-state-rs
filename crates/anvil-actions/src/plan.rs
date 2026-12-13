@@ -36,9 +36,9 @@ pub fn require_approved(inspected: &PrdView) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Preview and write validate the same source and expose the same refusal codes.
-pub fn parse_approved_source(inspected: &PrdView, markdown: &str) -> Result<ParsedPrd, Refusal> {
-    require_approved(inspected)?;
+/// Bind source bytes to an inspected revision. Approval is a separate
+/// precondition, checked before reading the source and again when writing.
+pub fn parse_inspected_source(inspected: &PrdView, markdown: &str) -> Result<ParsedPrd, Refusal> {
     if anvil_core::sha256_hex(markdown.as_bytes()) != inspected.content_sha256 {
         return Err(Refusal::new(RefusalKind::StaleRevision));
     }
@@ -85,7 +85,8 @@ pub fn plan_with_extras(
     actor: ActorId,
     now: Timestamp,
 ) -> Result<ExtendedPlanOutcome, Refusal> {
-    let parsed = parse_approved_source(inspected, markdown)?;
+    require_approved(inspected)?;
+    let parsed = parse_inspected_source(inspected, markdown)?;
     let feature_count = parsed.features.len();
     let prd_id = &inspected.prd_id;
     let mut known: BTreeSet<TaskId> = store
@@ -168,11 +169,17 @@ pub fn planned_id(
         // Older projects may have planned a user PRD called "small" before
         // this namespace was reserved. Keep its IDs and dependencies stable.
         let original = TaskId::qualify(slug, task.bare_part())?;
-        return if existing.contains(&original) {
-            Ok(original)
+        let canonical = TaskId::qualify(prd_id.as_str(), task.bare_part())?;
+        let bare = TaskId::new(task.bare_part())?;
+        return Ok(if existing.contains(&canonical) {
+            canonical
+        } else if existing.contains(&original) {
+            original
+        } else if existing.contains(&bare) {
+            bare
         } else {
-            Ok(TaskId::qualify(prd_id.as_str(), task.bare_part())?)
-        };
+            canonical
+        });
     }
     if (qualify || !crate::workspace::is_default_prd(prd_id)) && task.prd_prefix().is_none() {
         Ok(TaskId::qualify(slug, task.as_str())?)

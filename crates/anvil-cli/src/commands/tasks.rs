@@ -554,7 +554,7 @@ pub fn handle_task(
                 BTreeSet::new()
             };
             let qualify_id = |id: TaskId| -> Result<TaskId, CliError> {
-                if qualify && id.prd_prefix().is_none() {
+                if qualify {
                     Ok(anvil_actions::plan::planned_id(
                         &prd_id, &id, true, &existing,
                     )?)

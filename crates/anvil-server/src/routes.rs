@@ -61,8 +61,8 @@ use crate::snapshot::{
     build_repository_snapshot_json_bytes_with_source, build_task_inspection,
     compute_selection_digest, compute_snapshot_digest_in_conn, compute_task_version,
     extract_prd_decisions, normalize_prd_id, read_managed_prd_markdown, read_task_revision,
-    resolve_stored_task_id_in_conn, starter_prd_markdown, task_id_matches, unplanned_owner,
-    validate_entity_id, validate_job_id, validate_repo_id, validate_sha256_hex,
+    resolve_stored_task_id_in_conn, starter_prd_markdown, task_id_matches, task_revision_sql,
+    unplanned_owner, validate_entity_id, validate_job_id, validate_repo_id, validate_sha256_hex,
     validate_task_id_param,
 };
 use crate::sse::{FrontierWatcher, build_sse_response};
@@ -932,6 +932,7 @@ async fn preview_task_action(
                     "Task does not exist in this campaign.",
                 ));
             };
+            let revision_sql = task_revision_sql(conn);
             let (stored_prd, title, status, updated_at, active_claim, revision, no_files): (
                 String,
                 String,
@@ -942,7 +943,7 @@ async fn preview_task_action(
                 bool,
             ) = conn
                 .query_row(
-                    "SELECT prd_id, title, status, updated_at, active_claim_id, revision, json_array_length(conflict_files_json) = 0 FROM tasks WHERE task_id = ?1",
+                    &format!("SELECT prd_id, title, status, updated_at, active_claim_id, {revision_sql}, json_array_length(conflict_files_json) = 0 FROM tasks WHERE task_id = ?1"),
                     params![stored],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, read_task_revision(r, 5)?, r.get(6)?)),
                 )
@@ -1732,7 +1733,7 @@ fn read_plan_source(
             "Managed PRD markdown is unavailable for planning.",
         )
     })?;
-    let parsed = plan::parse_approved_source(&prd, &markdown).map_err(action_error)?;
+    let parsed = plan::parse_inspected_source(&prd, &markdown).map_err(action_error)?;
     let mut existing = BTreeSet::new();
     // Assisted confirmation also deduplicates proposals against this campaign.
     if expected.is_some() || anvil_actions::workspace::prd_slug(id) == TaskId::SMALL_LIST {
@@ -2503,6 +2504,7 @@ async fn preview_execution(
             let Some(stored) = resolve_stored_task_id_in_conn(conn, &prd_c, &task_c)? else {
                 return Err(ApiError::not_found("task_not_found", "Task does not exist."));
             };
+            let revision_sql = task_revision_sql(conn);
             let (stored_prd, title, status, updated_at, active_claim, revision): (
                 String,
                 String,
@@ -2512,7 +2514,7 @@ async fn preview_execution(
                 u64,
             ) = conn
                 .query_row(
-                    "SELECT prd_id, title, status, updated_at, active_claim_id, revision FROM tasks WHERE task_id = ?1",
+                    &format!("SELECT prd_id, title, status, updated_at, active_claim_id, {revision_sql} FROM tasks WHERE task_id = ?1"),
                     params![stored],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, read_task_revision(r, 5)?)),
                 )

@@ -805,7 +805,7 @@ impl Store {
         let actor_ref = actor.clone();
         self.run_locked_mutation(&actor_ref, "task_created", &target_id, now, |lock, conn| {
             let _ = projection::load_prd(conn, &input.prd_id)?;
-            if task_exists_in_db(conn, &input.task_id)? {
+            if task_creation_conflicts(conn, &input)? {
                 return Err(StoreError::AlreadyExists {
                     kind: "Task",
                     id: input.task_id.to_string(),
@@ -1239,6 +1239,7 @@ impl Store {
             let mut payloads = Vec::with_capacity(mutations.len());
 
             let small_owner = projection::small_list_owner(conn)?;
+            let mut small_local_ids = std::collections::HashSet::new();
             for (index, mutation) in mutations.into_iter().enumerate() {
                 match mutation {
                     BatchMutation::CreateTask(input) => {
@@ -1250,7 +1251,9 @@ impl Store {
                             prd_cache.insert(input.prd_id.clone(), (prd, lineage));
                         }
                         if task_cache.contains_key(&input.task_id)
-                            || task_exists_in_db(conn, &input.task_id)?
+                            || (input.prd_id.as_str() == "PRD-small"
+                                && !small_local_ids.insert(input.task_id.bare_part().to_owned()))
+                            || task_creation_conflicts(conn, &input)?
                         {
                             return Err(StoreError::AlreadyExists {
                                 kind: "Task",
@@ -4221,6 +4224,24 @@ fn small_task_owner(conn: &Connection) -> Result<PrdId, StoreError> {
         }
         suffix += 1;
     }
+}
+
+/// A user PRD named small can contain legacy slug IDs, bare IDs or new
+/// fully qualified IDs. Its board has one row per local ID. Check under
+/// the same writer lock as insertion and never include the built-in list.
+fn task_creation_conflicts(conn: &Connection, input: &CreateTaskInput) -> Result<bool, StoreError> {
+    if task_exists_in_db(conn, &input.task_id)? {
+        return Ok(true);
+    }
+    if input.prd_id.as_str() != "PRD-small" {
+        return Ok(false);
+    }
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM tasks WHERE prd_id = ?1
+         AND substr(task_id, instr(task_id, ':') + 1) = ?2",
+        )?
+        .exists(params![input.prd_id.as_str(), input.task_id.bare_part()])?)
 }
 
 fn task_exists_in_db(conn: &Connection, task_id: &TaskId) -> Result<bool, StoreError> {

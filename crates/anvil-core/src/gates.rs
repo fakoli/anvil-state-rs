@@ -483,6 +483,25 @@ fn contains_runner_phrase(lower_cmd: &str, phrase: &str) -> bool {
     false
 }
 
+/// A command that only reports tool information is not a check. Preserve
+/// case and distinguish global flags from arguments to the actual subcommand.
+fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
+    while let Some(arg) = args.next() {
+        match (program, arg) {
+            (_, "help" | "version" | "-V") | ("npm" | "yarn" | "pnpm", "-v") => return false,
+            ("git", "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace")
+            | ("cargo", "--color" | "--config" | "-Z" | "-C")
+            | ("npm" | "pnpm" | "yarn", "--prefix" | "--dir" | "--cwd" | "-C" | "--workspace") => {
+                args.next();
+            }
+            ("cargo", flag) if flag.starts_with('+') => {}
+            (_, flag) if flag.starts_with('-') => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Accept direct checks and success chains. The runner sees only the shell's
 /// final exit code, so pipelines, fallbacks and detached jobs cannot attest
 /// the selected command. Arbitrary scripts still need independent review.
@@ -491,92 +510,89 @@ pub fn is_effective_small_check(check: &str) -> bool {
     if is_collect_only_test_command(check) {
         return false;
     }
-    check
-        .to_ascii_lowercase()
-        .split("&&")
-        .enumerate()
-        .all(|(index, command)| {
-            if command.contains([';', '|', '&', '\n', '\r', '`', '#', '<', '>']) {
-                return false;
+    check.split("&&").enumerate().all(|(index, command)| {
+        if command.contains([';', '|', '&', '\n', '\r', '`', '#', '<', '>']) {
+            return false;
+        }
+        let Some(words) = shlex::split(command) else {
+            return false;
+        };
+        if words.iter().any(|arg| is_collect_only_test_command(arg)) {
+            return false;
+        }
+        let mut tokens = words.iter().map(String::as_str);
+        let Some(word) = tokens.find(|word| !word.contains('=')) else {
+            return false;
+        };
+        if word.starts_with(['!', '(', '{', '-'])
+            || word.contains(['*', '?', '%', '^', '$', '[']) && !matches!(word, "[" | "[[")
+        {
+            return false;
+        }
+        let word = word.to_ascii_lowercase();
+        let exe = word.rsplit(['/', '\\']).next().unwrap_or_default();
+        // The runner closes stdin. A bare interpreter, inline snippet,
+        // help or version request cannot stand in for a check script.
+        let exe = exe.strip_suffix(".exe").unwrap_or(exe);
+        if tokens
+            .clone()
+            .any(|arg| matches!(arg, "--help" | "--version" | "-h" | "--list"))
+        {
+            return false;
+        }
+        let program = exe.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        match program {
+            "cargo" | "git" | "npm" | "yarn" | "pnpm" | "go" | "rustc" => {
+                has_check_subcommand(program, tokens)
             }
-            let Some(words) = shlex::split(command) else {
-                return false;
-            };
-            if words.iter().any(|arg| is_collect_only_test_command(arg)) {
-                return false;
+            // Printing after a successful check preserves its failure status.
+            "echo" | "printf" => index > 0,
+            "" | ":" | "true" | "return" | "exit" | "eval" | "exec" | "command" | "env"
+            | "builtin" | "set" | "export" | "alias" | "rem" | "pwd" | "cd" | "sleep" | "unset"
+            | "readonly" | "shift" | "times" | "wait" | "trap" | "umask" | "ulimit" | "hash"
+            | "help" | "break" | "continue" | "if" | "while" | "for" | "until" | "case"
+            | "time" | "nohup" | "timeout" | "nice" | "xargs" => false,
+            "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "cmd" | "powershell" | "pwsh"
+            | "python" | "pypy" | "node" | "nodejs" | "ruby" | "perl" | "php" | "deno" | "bun"
+            | "lua" | "rscript" => {
+                let target = match tokens.next() {
+                    Some("-m") if matches!(program, "python" | "pypy") => tokens.next(),
+                    first => first,
+                };
+                target.is_some_and(|name| {
+                    !name.is_empty()
+                        && !name.starts_with(['-', '$'])
+                        && !name.contains(['%', '`'])
+                        && !matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            "/dev/null" | "/dev/stdin" | "/dev/fd/0" | "nul" | "nul:"
+                        )
+                        && match program {
+                            "cmd" => name.ends_with(".cmd") || name.ends_with(".bat"),
+                            "powershell" | "pwsh" => name.ends_with(".ps1"),
+                            _ => true,
+                        }
+                })
             }
-            let mut tokens = words.iter().map(String::as_str);
-            let Some(word) = tokens.find(|word| !word.contains('=')) else {
-                return false;
-            };
-            if word.starts_with(['!', '(', '{', '-'])
-                || word.contains(['*', '?', '%', '^', '$', '[']) && !matches!(word, "[" | "[[")
-            {
-                return false;
+            predicate @ ("test" | "[" | "[[") => {
+                let end = match predicate {
+                    "[" => Some("]"),
+                    "[[" => Some("]]"),
+                    _ => None,
+                };
+                let (Some(flag), Some(path)) = (tokens.next(), tokens.next()) else {
+                    return false;
+                };
+                flag.strip_prefix('-')
+                    .is_some_and(|f| f.len() == 1 && "bcdefghklprsuwx".contains(f))
+                    && !matches!(path, "" | "." | "./" | "/")
+                    && !path.contains('$')
+                    && tokens.next() == end
+                    && tokens.next().is_none()
             }
-            let exe = word.rsplit(['/', '\\']).next().unwrap_or_default();
-            // The runner closes stdin. A bare interpreter, inline snippet,
-            // help or version request cannot stand in for a check script.
-            let exe = exe.strip_suffix(".exe").unwrap_or(exe);
-            if tokens
-                .clone()
-                .any(|arg| matches!(arg, "--help" | "--version" | "-h"))
-            {
-                return false;
-            }
-            let program = exe.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-            match program {
-                "cargo" | "git" | "npm" | "yarn" | "pnpm" | "go" | "rustc" => tokens
-                    .next()
-                    .is_some_and(|arg| !matches!(arg, "help" | "version" | "-v")),
-                // Printing after a successful check preserves its failure status.
-                "echo" | "printf" => index > 0,
-                "" | ":" | "true" | "return" | "exit" | "eval" | "exec" | "command" | "env"
-                | "builtin" | "set" | "export" | "alias" | "rem" | "pwd" | "cd" | "sleep"
-                | "unset" | "readonly" | "shift" | "times" | "wait" | "trap" | "umask"
-                | "ulimit" | "hash" | "help" | "break" | "continue" | "if" | "while" | "for"
-                | "until" | "case" | "time" | "nohup" | "timeout" | "nice" | "xargs" => false,
-                "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "cmd" | "powershell" | "pwsh"
-                | "python" | "pypy" | "node" | "nodejs" | "ruby" | "perl" | "php" | "deno"
-                | "bun" | "lua" | "rscript" => {
-                    let target = match tokens.next() {
-                        Some("-m") if matches!(program, "python" | "pypy") => tokens.next(),
-                        first => first,
-                    };
-                    target.is_some_and(|name| {
-                        !name.is_empty()
-                            && !name.starts_with(['-', '$'])
-                            && !name.contains(['%', '`'])
-                            && !matches!(
-                                name,
-                                "/dev/null" | "/dev/stdin" | "/dev/fd/0" | "nul" | "nul:"
-                            )
-                            && match program {
-                                "cmd" => name.ends_with(".cmd") || name.ends_with(".bat"),
-                                "powershell" | "pwsh" => name.ends_with(".ps1"),
-                                _ => true,
-                            }
-                    })
-                }
-                predicate @ ("test" | "[" | "[[") => {
-                    let end = match predicate {
-                        "[" => Some("]"),
-                        "[[" => Some("]]"),
-                        _ => None,
-                    };
-                    let (Some(flag), Some(path)) = (tokens.next(), tokens.next()) else {
-                        return false;
-                    };
-                    flag.strip_prefix('-')
-                        .is_some_and(|f| f.len() == 1 && "bcdefghklprsuwx".contains(f))
-                        && !matches!(path, "" | "." | "./" | "/")
-                        && !path.contains('$')
-                        && tokens.next() == end
-                        && tokens.next().is_none()
-                }
-                _ => true,
-            }
-        })
+            _ => true,
+        }
+    })
 }
 
 /// True iff `cmd` invokes a recognized test runner AND is NOT a collect-only invocation.

@@ -70,6 +70,11 @@ fn ineffective_checks_and_invalid_input_leave_no_task_or_list() {
         "node scripts/check.mjs",
         "sh ./checks.sh",
         "cargo test -p anvil-core",
+        "cargo -v test",
+        "git --no-pager diff --check version",
+        "npm --prefix apps/web test",
+        "git --no-pager diff --check",
+        "git diff --check -- version",
         "git diff --check",
     ] {
         assert!(
@@ -97,6 +102,16 @@ fn ineffective_checks_and_invalid_input_leave_no_task_or_list() {
         "node --help",
         "cargo -V",
         "git version",
+        "git --no-pager version",
+        "git -C . version",
+        "cargo -V test",
+        "npm --prefix apps/web version",
+        "cargo +stable version",
+        "cargo --color always version",
+        "npm --silent version",
+        "cargo test -- --help",
+        "git --no-pager help",
+        "cargo test -- --list",
         "pytest --collect'-only'",
         "powershell Write-Output ok",
         "node -e0",
@@ -252,6 +267,19 @@ fn existing_small_named_prd_and_task_never_gain_approval_or_get_overwritten() {
     assert!(
         store
             .transition_task(&old_id, TaskStatus::Ready, None, actor(), now)
+            .is_err()
+    );
+    // Both existing rows and two aliases in one batch must be checked
+    // atomically, without confusing a different owner's small:T002.
+    let mut other = input.clone();
+    other.task_id = TaskId::new("PRD-small:T001").unwrap();
+    assert!(store.create_task(other.clone(), actor(), now).is_err());
+    other.task_id = TaskId::new("PRD-small:T002").unwrap();
+    let mut bare = other.clone();
+    bare.task_id = TaskId::new("T002").unwrap();
+    assert!(
+        store
+            .create_tasks_batch(vec![other, bare], actor(), now)
             .is_err()
     );
     input.task_id = TaskId::new("small:T003").unwrap();

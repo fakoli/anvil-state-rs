@@ -9637,6 +9637,29 @@ fn unplanned_work_and_a_prd_named_small_keep_their_own_approval_rules() {
         "not_found"
     );
     assert_eq!(run(&["show", "PRD-small:T002"])["unplanned"], false);
+    for (supplied, flags) in [
+        ("small:T002", vec!["--qualify"]),
+        ("small:T002", vec![]),
+        ("T002", vec![]),
+    ] {
+        let mut args = vec![
+            "task",
+            "create",
+            "--prd",
+            "small",
+            "--id",
+            supplied,
+            "--title",
+            "Duplicate",
+        ];
+        args.extend(flags);
+        let denied = lease_command(repo, "lead", &args, false);
+        assert_eq!(denied["error"]["code"], "already_exists", "{denied}");
+    }
+    assert_eq!(
+        run(&["plan", "--prd", "small"])["created_tasks"],
+        serde_json::json!([])
+    );
     let second = run(&["add", "Another fix", "--check", "cargo test"]);
     assert_eq!(second["task_id"], "small:T002");
     assert_eq!(run(&["show", "small:T002"])["unplanned"], true);

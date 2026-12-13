@@ -2304,6 +2304,92 @@ async fn assert_stale_claim(
 }
 
 #[tokio::test]
+async fn pre_v03_task_previews_use_revision_one_until_writer_upgrade() {
+    use serde_json::json;
+
+    let h = TestHarness::new();
+    let task_id = TaskId::new("T001").unwrap();
+    {
+        let store = Store::open(&h.state_dir).unwrap();
+        for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+            store
+                .transition_task(&task_id, status, None, h.actor.clone(), Timestamp::now())
+                .unwrap();
+        }
+    }
+    // Recreate the pre-v0.3 Rust v2 task projection in the disposable repository.
+    let db = rusqlite::Connection::open(h.state_dir.join("state.db")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE tasks DROP COLUMN revision;
+         ALTER TABLE tasks DROP COLUMN priority;
+         ALTER TABLE tasks DROP COLUMN description;
+         ALTER TABLE tasks DROP COLUMN closure_resolution;",
+    )
+    .unwrap();
+
+    let server = h.build_server(true);
+    let csrf = server.csrf_token().unwrap();
+    let repo_url = format!("/api/v2/repositories/{}", h.repo_id);
+    let task_url = format!("{repo_url}/tasks/default/T001");
+    let (_, snapshot): (_, RepositorySnapshotResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req(&format!("{repo_url}/snapshot")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let version = &snapshot.workflow["versions"]["default:T001"];
+    let claim = post_json_req(
+        &format!("{task_url}/preview"),
+        csrf,
+        &json!({"action":"claim","task_version":version,"snapshot_digest":snapshot.snapshot["digest"]}),
+    );
+    let (status, preview): (_, PreviewResponseV2) =
+        read_json(server.router().oneshot(claim).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let execution = || {
+        post_json_req(
+            &format!("{repo_url}/execution/preview"),
+            csrf,
+            &json!({"operation":"run","prd_id":"default","task_id":"T001","task_version":version}),
+        )
+    };
+    let (status, _): (_, ExecutionPreviewResponseV2) =
+        read_json(server.router().oneshot(execution()).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM pragma_table_info('tasks') WHERE name='revision'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    drop(db);
+
+    // The very same server must see real revisions once a writer upgrades the schema.
+    let store = Store::open(&h.state_dir).unwrap();
+    let revised_log = revise_previewed_files(&h, &store);
+    let (status, error): (_, ApiV2ErrorEnvelope) =
+        read_json(server.router().oneshot(execution()).await.unwrap()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error.error.code, "stale_state");
+    let confirm = post_json_req(
+        &format!("{task_url}/confirm"),
+        csrf,
+        &json!({"preview_id":preview.preview_id,"confirmed":true}),
+    );
+    assert_stale_claim(
+        server.router().oneshot(confirm).await.unwrap(),
+        &store,
+        revised_log,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn web_claim_rejects_same_timestamp_revision_before_confirmation() {
     let h = TestHarness::new();
     let store = Store::open(&h.state_dir).unwrap();
