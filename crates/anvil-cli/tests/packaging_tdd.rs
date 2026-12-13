@@ -1497,7 +1497,28 @@ fn packaging_tdd_dockerfile_and_dockerignore_hardening_policy() {
     }
 }
 
+fn reject_legacy_setup(text: &str) -> Result<(), String> {
+    let lower = text.to_ascii_lowercase();
+    for word in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+        if matches!(
+            word,
+            "import"
+                | "importer"
+                | "importing"
+                | "host-anvil"
+                | "legacy-anvil"
+                | "anvil_legacy_home_dir"
+                | "anvil_home"
+        ) {
+            return Err(format!("obsolete setup reference `{word}`"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_compose_hardening(raw_yaml: &str) -> Result<(), String> {
+    // Inspect commented examples too. They disappear when the YAML is parsed.
+    reject_legacy_setup(raw_yaml)?;
     if raw_yaml.contains('\t') {
         return Err("compose YAML must not contain raw tab indentation".to_owned());
     }
@@ -1581,6 +1602,17 @@ fn validate_compose_hardening(raw_yaml: &str) -> Result<(), String> {
         .get("volumes")
         .and_then(Value::as_array)
         .ok_or_else(|| "services.anvil-web must declare volumes".to_owned())?;
+    if svc
+        .get("environment")
+        .and_then(|env| env["ANVIL_RS_HOME"].as_str())
+        != Some("/var/lib/anvil")
+        || volumes.len() != 2
+    {
+        return Err(
+            "Compose must use the isolated Rust home and only the state and workspace mounts"
+                .to_owned(),
+        );
+    }
     if !volumes
         .iter()
         .filter_map(Value::as_str)
@@ -1593,10 +1625,11 @@ fn validate_compose_hardening(raw_yaml: &str) -> Result<(), String> {
     if !volumes
         .iter()
         .filter_map(Value::as_str)
-        .any(|v| v.ends_with(":/workspaces:ro"))
+        .any(|v| v == "${ANVIL_WORKSPACES_DIR:-./workspaces}:/workspaces:ro")
     {
         return Err(
-            "services.anvil-web must mount `/workspaces` read-only (`:ro`) by default".to_owned(),
+            "services.anvil-web must mount ANVIL_WORKSPACES_DIR at `/workspaces` read-only"
+                .to_owned(),
         );
     }
     if doc
@@ -1670,6 +1703,23 @@ fn packaging_tdd_compose_and_container_docs_hardening_policy() {
             .is_err(),
         "writable default /workspaces mount must fail compose policy"
     );
+    for legacy_mount in [
+        "# - \"./legacy-anvil:/host-anvil:ro\"",
+        "- \"./legacy-anvil:/host-anvil:ro\"",
+        "- \"./.anvil:/old-state:ro\"",
+    ] {
+        let with_legacy_mount = compose_raw.replacen(
+            "    volumes:",
+            &format!("    volumes:\n      {legacy_mount}"),
+            1,
+        );
+        assert!(
+            validate_compose_hardening(&with_legacy_mount).is_err(),
+            "Compose must reject legacy home mount {legacy_mount}"
+        );
+    }
+    let legacy_workspace = compose_raw.replace("${ANVIL_WORKSPACES_DIR:-./workspaces}", "./.anvil");
+    assert!(validate_compose_hardening(&legacy_workspace).is_err());
 
     // 2. Proxy overlay hardening & authenticated writable configuration.
     let proxy_raw = fs::read_to_string(root.join("deploy/compose.proxy.yml"))
@@ -1725,7 +1775,6 @@ fn packaging_tdd_compose_and_container_docs_hardening_policy() {
     for required_topic in [
         "/var/lib/anvil",
         "/workspaces",
-        "/host-anvil",
         "anvil-rs web healthcheck",
         "/api/v2/healthz",
         "--auth-mode api-key",
@@ -1733,7 +1782,6 @@ fn packaging_tdd_compose_and_container_docs_hardening_policy() {
         "--allow-unsafe-wal-mount",
         "anvil.example.test",
         "/hosts/{id}/api/v2/*",
-        "anvil-rs import --source /host-anvil",
         "safe.directory",
         "harness_unavailable",
         "SIGTERM",
@@ -2046,7 +2094,7 @@ fn packaging_tdd_prd_guide_examples_parse_and_assess_without_findings() {
 }
 
 #[test]
-fn packaging_tdd_import_handoff_docs_commands_resolve_and_are_public_safe() {
+fn packaging_tdd_web_guides_document_fresh_rust_setup_and_valid_commands() {
     let root = repo_root();
     let anvil_bin = env!("CARGO_BIN_EXE_anvil-rs");
 
@@ -2054,7 +2102,8 @@ fn packaging_tdd_import_handoff_docs_commands_resolve_and_are_public_safe() {
         let content =
             fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("missing {rel}: {e}"));
 
-        // 1. No obsolete pre-v0.4 compatibility claims, dual-write promises, or auto legacy deletion.
+        // 1. No obsolete setup instructions, dual-write promises, or automatic deletion.
+        reject_legacy_setup(&content).unwrap_or_else(|error| panic!("{rel}: {error}"));
         let lower = content.to_ascii_lowercase();
         for forbidden_phrase in [
             "~/.anvil/serve-catalog.json",
@@ -2071,26 +2120,26 @@ fn packaging_tdd_import_handoff_docs_commands_resolve_and_are_public_safe() {
             );
         }
 
-        // 2. Must document explicit import, isolated Rust home, independent operation, and fresh init.
+        // 2. Both guides initialize and enroll from the repository in the isolated Rust home.
         for required_phrase in [
             "ANVIL_RS_HOME",
-            "anvil-rs import --source",
-            "--apply",
-            "--replace",
-            "independently",
-            "anvil-rs init",
+            "workspaces/<key>/.anvil-rs/",
+            "serve-catalog.json",
         ] {
             assert!(
                 content.contains(required_phrase),
-                "{rel} missing required handoff documentation phrase `{required_phrase}`"
+                "{rel} missing Rust setup detail `{required_phrase}`"
             );
         }
 
         // 3. Every `anvil-rs` command shown in fenced bash blocks must resolve its subcommand & flags!
         let commands = extract_documented_anvil_rs_commands(&content);
         assert!(
-            !commands.is_empty(),
-            "{rel} must contain documented anvil-rs bash command examples"
+            commands.windows(2).any(|pair| {
+                pair[0] == ["init", "--layout", "home"]
+                    && pair[1] == ["web", "enroll", "--read-only"]
+            }),
+            "{rel} must show fresh home initialization followed by read-only enrollment"
         );
 
         let global_flags = [
@@ -2128,10 +2177,6 @@ fn packaging_tdd_import_handoff_docs_commands_resolve_and_are_public_safe() {
                         && !matches!(
                             tok.as_str(),
                             "--json"
-                                | "--apply"
-                                | "--stage"
-                                | "--replace"
-                                | "--config-only"
                                 | "--allow-writes"
                                 | "--allow-non-loopback"
                                 | "--read-only"

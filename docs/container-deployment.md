@@ -24,13 +24,26 @@ curl -sS http://127.0.0.1:8780/api/v2/healthz
 
 To publish on a remapped loopback port (for example `127.0.0.1:18780`), set `ANVIL_WEB_PUBLIC_PORT=18780`. `anvil-rs web` uses `--public-port` / `ANVIL_WEB_PUBLIC_PORT` to authorize `Host: 127.0.0.1:18780` and `Origin: http://127.0.0.1:18780` while continuing to reject forged `Host`/`Origin` headers with HTTP `403`.
 
+## Start a fresh workspace
+
+By default, Compose mounts `deploy/workspaces/my-app` at `/workspaces/my-app`. Run these commands from the directory containing `deploy/`, replacing `my-app` with your repository name. Skip the first command if the repository already has Rust state.
+
+```bash
+docker compose -f deploy/compose.yml exec -w /workspaces/my-app anvil-web anvil-rs init --layout home
+docker compose -f deploy/compose.yml exec -w /workspaces/my-app anvil-web anvil-rs web enroll --read-only
+docker compose -f deploy/compose.yml exec anvil-web anvil-rs web list
+```
+
+Check that the list includes `/workspaces/my-app`. The CLI writes project state and the catalog to the named volume at `/var/lib/anvil`. The repository mount stays read-only.
+
+When the server allows writes, `POST /api/v2/repositories/open` accepts `path_mappings` to locate an existing Rust workspace if host and container paths differ. Linked worktrees reuse their primary repository’s workspace. Discovery ignores Python `.anvil` state and creates no files. Opening a repository without Rust state returns HTTP 400 (`not_an_anvil_workspace`) unless you explicitly request fresh initialization with `"initialize_fresh": true`.
+
 ## Volume Layout & SQLite WAL Safety
 
 | Container Path | Purpose | Default Mount |
 | --- | --- | --- |
 | `/var/lib/anvil` | Isolated Rust home (`ANVIL_RS_HOME`): `workspaces/<key>/.anvil-rs/`, `serve-catalog.json`, `web-settings.yaml`, `config.yaml` | Named local Docker volume (`anvil-state`, writable, `0700`) |
 | `/workspaces` | Confined repository browse root (`--browse-root /workspaces`) | Host bind mount (`:ro` read-only by default) |
-| `/host-anvil` | Optional legacy Anvil home for explicit `anvil-rs import` | Unmounted by default (mount `:ro` only when importing) |
 | `/tmp` | Ephemeral scratch space under `--read-only` rootfs | `tmpfs` (`rw,noexec,nosuid,size=64m`) |
 
 - **Settings separation:** Saving Web UI settings writes `$ANVIL_RS_HOME/web-settings.yaml` (`0600`) without touching CLI `$ANVIL_RS_HOME/config.yaml`.
@@ -117,32 +130,6 @@ docker compose -f deploy/compose.yml exec anvil-web \
 ```
 
 Verify registered hosts with `anvil-rs web host-list`. Remote hosts appear automatically in the Workbench Host selector.
-
-## Explicit Legacy Import & Workspace Registration
-
-Mount an existing legacy Anvil home read-only at `/host-anvil:ro` only as an explicit importer input (never as `ANVIL_RS_HOME` or `--browse-root`):
-
-```bash
-# 1. Inventory and preview (creates zero files, never mutates /host-anvil)
-docker compose -f deploy/compose.yml exec anvil-web \
-  anvil-rs import --source /host-anvil --map-path /srv/host-repos=/workspaces
-
-# 2. Optional: convert configuration/catalog files only (config.yaml, web-settings.yaml, serve-catalog.json)
-docker compose -f deploy/compose.yml exec anvil-web \
-  anvil-rs import --source /host-anvil --map-path /srv/host-repos=/workspaces --config-only --apply
-
-# 3. Stage and validate conversion into isolated Rust state without modifying final targets
-docker compose -f deploy/compose.yml exec anvil-web \
-  anvil-rs import --source /host-anvil --map-path /srv/host-repos=/workspaces --stage
-
-# 4. Explicitly apply into /var/lib/anvil (original /host-anvil remains untouched)
-docker compose -f deploy/compose.yml exec anvil-web \
-  anvil-rs import --source /host-anvil --map-path /srv/host-repos=/workspaces --apply
-```
-
-- **No-overwrite default & recoverable replacement:** Re-running an identical import against an unchanged destination returns a no-op (`unchanged`). Overwriting a modified destination requires explicit `--replace --apply --expected-revision <rev>`, which backs up the existing target as a unit under `/var/lib/anvil/.import-backups/`, excludes active target writers/claims, and never merges two event histories. If an import or replacement is interrupted, retry either recognizes the completed `import-receipt.json` or recovers the previous destination from the verified backup.
-- **Active claims & independent post-import operation:** Projects or PRDs with active, stale, or unverifiable source claims are blocked in preview and refused on `--apply` without creating the destination or altering source claims; unrelated dependency-complete PRDs can proceed via `--prd <id>`. No legacy lease or session token becomes a Rust claim. After import, legacy `/host-anvil` and containerized `/var/lib/anvil` operate completely independently (no dual-write synchronization and no automatic legacy source retirement or directory deletion; any final consolidation remains future work).
-- **Workspace discovery and fresh initialization.** If host and container paths differ, include `path_mappings` in `POST /api/v2/repositories/open` to locate the existing Rust workspace. Linked worktrees reuse their primary repository’s workspace. Discovery ignores Python `.anvil` state and creates no files. If the repository has no Rust workspace, opening it returns HTTP 400 (`not_an_anvil_workspace`). To start fresh, run `anvil-rs init` in the repository or send `"initialize_fresh": true` in the open request.
 
 ## Git Ownership, Worktrees & Non-Root Troubleshooting
 

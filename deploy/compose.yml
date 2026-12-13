@@ -34,8 +34,6 @@ services:
     volumes:
       - anvil-state:/var/lib/anvil
       - "${ANVIL_WORKSPACES_DIR:-./workspaces}:/workspaces:ro"
-      # Optional read-only legacy Anvil home for explicit `anvil-rs import --source /host-anvil`:
-      # - "${ANVIL_LEGACY_HOME_DIR:-./legacy-anvil}:/host-anvil:ro"
     healthcheck:
       test: ["CMD", "/usr/local/bin/anvil-rs", "web", "healthcheck"]
       interval: 30s
