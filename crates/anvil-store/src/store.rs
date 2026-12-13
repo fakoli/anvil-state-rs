@@ -190,7 +190,10 @@ pub enum BatchMutation {
 enum BatchKind<'a> {
     Mixed,
     Manual,
-    Plan(&'a PrdView),
+    Plan {
+        inspected: &'a PrdView,
+        planned_count: usize,
+    },
     Transitions,
 }
 
@@ -1060,15 +1063,39 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
-        if inputs.iter().any(|task| task.prd_id != inspected.prd_id) {
+        self.create_plan_with_extras(inspected, inputs, Vec::new(), actor, now)
+    }
+
+    /// Commit Markdown tasks and independent additions in a single inspected plan.
+    pub fn create_plan_with_extras(
+        &self,
+        inspected: &PrdView,
+        planned: Vec<CreateTaskInput>,
+        extras: Vec<CreateTaskInput>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
+        if planned
+            .iter()
+            .chain(&extras)
+            .any(|task| task.prd_id != inspected.prd_id)
+        {
             return Err(TransitionError::OwningPrdLineageMismatch {
                 prd_id: inspected.prd_id.to_string(),
                 reason: "plan contains tasks for another PRD".to_owned(),
             }
             .into());
         }
-        let mutations = inputs.into_iter().map(BatchMutation::CreateTask).collect();
-        self.run_batch_mutations(mutations, actor, now, BatchKind::Plan(inspected))
+        let kind = BatchKind::Plan {
+            inspected,
+            planned_count: planned.len(),
+        };
+        let mutations = planned
+            .into_iter()
+            .chain(extras)
+            .map(BatchMutation::CreateTask)
+            .collect();
+        self.run_batch_mutations(mutations, actor, now, kind)
     }
 
     /// Atomically apply multiple task status transitions in a single lock, fsync, and SQLite
@@ -1099,12 +1126,11 @@ impl Store {
         kind: BatchKind<'_>,
     ) -> Result<Vec<Event>, StoreError> {
         use anvil_core::TaskOrigin;
-        let (audit_action, origin, inspected_plan) = match kind {
-            // Workbench can mix Markdown tasks and extras in one batch.
-            BatchKind::Mixed => ("events_batch", None, None),
-            BatchKind::Manual => ("task_created_batch", Some(TaskOrigin::Manual), None),
-            BatchKind::Plan(prd) => ("task_created_batch", Some(TaskOrigin::Planned), Some(prd)),
-            BatchKind::Transitions => ("task_status_changed_batch", None, None),
+        let (audit_action, inspected_plan) = match kind {
+            BatchKind::Mixed => ("events_batch", None),
+            BatchKind::Manual => ("task_created_batch", None),
+            BatchKind::Plan { inspected, .. } => ("task_created_batch", Some(inspected)),
+            BatchKind::Transitions => ("task_status_changed_batch", None),
         };
         if mutations.is_empty() && inspected_plan.is_none() {
             return Ok(Vec::new());
@@ -1124,7 +1150,7 @@ impl Store {
             let mut project_id: Option<ProjectId> = None;
             let mut payloads = Vec::with_capacity(mutations.len());
 
-            for mutation in mutations {
+            for (index, mutation) in mutations.into_iter().enumerate() {
                 match mutation {
                     BatchMutation::CreateTask(input) => {
                         if !prd_cache.contains_key(&input.prd_id) {
@@ -1160,7 +1186,15 @@ impl Store {
                         );
 
                         payloads.push(EventPayload::TaskCreated(TaskCreatedData {
-                            origin,
+                            origin: match kind {
+                                BatchKind::Plan { planned_count, .. } if index < planned_count => {
+                                    Some(TaskOrigin::Planned)
+                                }
+                                BatchKind::Manual | BatchKind::Plan { .. } => {
+                                    Some(TaskOrigin::Manual)
+                                }
+                                BatchKind::Mixed | BatchKind::Transitions => None,
+                            },
                             task_id: input.task_id,
                             prd_id: input.prd_id,
                             title: input.title,

@@ -1771,7 +1771,7 @@ async fn preview_plan_prd(
             };
             let parsed = parse_prd(&md)
                 .map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-            let _ = prepare_validated_plan_tasks(&canon_prd_c, &parsed)?;
+            let _ = prepare_validated_plan_tasks(&canon_prd_c, &parsed, &sha)?;
             Ok((u64::try_from(r).unwrap_or(1), sha, parsed.tasks.len()))
         })
         .await?;
@@ -1941,7 +1941,7 @@ async fn confirm_plan_prd(
                 };
                 let parsed = parse_prd(&md)
                     .map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-                let prepared = prepare_validated_plan_tasks(&canon_prd_c, &parsed)?;
+                let prepared = prepare_validated_plan_tasks(&canon_prd_c, &parsed, &sha)?;
                 let mut existing: HashSet<String> = HashSet::new();
                 let mut stmt = conn
                     .prepare_cached("SELECT task_id FROM tasks")

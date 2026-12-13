@@ -124,17 +124,47 @@ fn workbench_batch_cannot_silently_retire_a_planned_tasks_checks() {
             ..Default::default()
         },
     };
-    store
-        .append_events_batch(
-            vec![anvil_store::BatchMutation::CreateTask(input)],
-            actor(),
-            now,
-        )
-        .unwrap();
+    let extra_id = TaskId::new("T003").unwrap();
+    let extra = anvil_store::CreateTaskInput {
+        task_id: extra_id.clone(),
+        ..input.clone()
+    };
+    let approved = store.get_prd(&input.prd_id).unwrap();
+    let create = |planned, extra| {
+        store.create_plan_with_extras(&approved, vec![planned], vec![extra], actor(), now)
+    };
+    create(input.clone(), extra.clone()).unwrap();
     store
         .inspect_evidence_source(&store.get_task(&task_id).unwrap(), Some(&parsed))
         .unwrap();
     assert_omitted_task_is_rejected(&store, task_id);
+
+    let revised = anvil_core::parse_prd(&source.replace("T001:", "T002:")).unwrap();
+    store
+        .inspect_evidence_source(&store.get_task(&extra_id).unwrap(), Some(&revised))
+        .unwrap();
+
+    let before = store.canonical_snapshot().unwrap();
+    let stale = create(
+        anvil_store::CreateTaskInput {
+            task_id: TaskId::new("T004").unwrap(),
+            ..input
+        },
+        anvil_store::CreateTaskInput {
+            task_id: TaskId::new("T005").unwrap(),
+            ..extra
+        },
+    );
+    assert!(
+        matches!(
+            stale,
+            Err(anvil_store::StoreError::Transition(
+                anvil_core::TransitionError::OwningPrdLineageMismatch { .. }
+            ))
+        ),
+        "{stale:?}"
+    );
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
 }
 
 fn assert_omitted_task_is_rejected(store: &Store, task_id: TaskId) {
