@@ -3,9 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
-    ApprovalAuthority, MAX_PRD_BYTES, MAX_TITLE_BYTES, ParsedPrd, PrdDecisionsReport, PrdId,
-    PrdParseError, PrdStatus, ReadinessProfile, ReadinessProfileError, ReadinessReport, Timestamp,
-    contains_secret_literal, parse_prd, redact_text,
+    ApprovalAuthority, DEFAULT_REDACT_MAX_DEPTH, MAX_PRD_BYTES, MAX_TITLE_BYTES, ParsedPrd,
+    PrdDecisionsReport, PrdId, PrdParseError, PrdStatus, REDACTED, REDACTED_DEPTH_LIMIT,
+    ReadinessProfile, ReadinessProfileError, ReadinessReport, Timestamp, contains_secret_literal,
+    is_sensitive_key, parse_prd, redact_text,
 };
 use anvil_store::{ParsedPrdSyncMetadata, PrdSyncOutcome, Store, TaskView};
 use clap::builder::{PossibleValue, StringValueParser, TypedValueParser};
@@ -532,11 +533,12 @@ pub fn handle_prd(
                 text.push_str("\nReadiness and open decisions unavailable. Rich context unavailable because the managed source is missing, unreadable, out of date or requires redaction.");
                 (None, None, None)
             };
-            let display_text = if contains_secret_literal(&text) {
-                redact_text(&text)
-            } else {
-                text
-            };
+            let display_text =
+                if contains_secret_literal(&text) || text.contains("PRIVATE KEY-----") {
+                    redact_text(&text)
+                } else {
+                    text
+                };
             let display_json = redact_secret_literals_in_json(json!({
                 "prd_id": lineage.prd_id,
                 "revision": lineage.current.revision,
@@ -672,36 +674,74 @@ pub fn handle_plan(
     ))
 }
 
-/// Scrub only strings that contain disallowed D001 secret literals so permitted PRD prose,
-/// `-env` uppercase flags, numeric token limits, and user-only SSH/HTTPS URLs survive readback
-/// verbatim while actual secrets remain redacted.
+/// Scrub PRD show JSON payloads with bounded recursion (`DEFAULT_REDACT_MAX_DEPTH`),
+/// `is_sensitive_key` protection, and key scrubbing while gating stored PRD text values on
+/// D001 secret literals / PEM headers so permitted PRD prose, `-env` uppercase flags, numeric
+/// token limits, and user-only SSH/HTTPS URLs survive readback verbatim.
 fn redact_secret_literals_in_json(value: Value) -> Value {
+    redact_secret_literals_in_json_recursive(value, 0, false)
+}
+
+fn redact_secret_literals_in_json_recursive(
+    value: Value,
+    depth: usize,
+    in_sensitive_subtree: bool,
+) -> Value {
     match value {
+        Value::Null | Value::Bool(_) => value,
+        Value::Number(_) => {
+            if in_sensitive_subtree {
+                Value::String(REDACTED.to_owned())
+            } else {
+                value
+            }
+        }
         Value::String(s) => {
-            if contains_secret_literal(&s) {
+            if in_sensitive_subtree {
+                Value::String(REDACTED.to_owned())
+            } else if contains_secret_literal(&s) || s.contains("PRIVATE KEY-----") {
                 Value::String(redact_text(&s))
             } else {
                 Value::String(s)
             }
         }
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(redact_secret_literals_in_json)
-                .collect(),
-        ),
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, v)| {
-                    let key = if contains_secret_literal(&k) {
-                        redact_text(&k)
-                    } else {
-                        k
-                    };
-                    (key, redact_secret_literals_in_json(v))
-                })
-                .collect(),
-        ),
-        other => other,
+        Value::Array(items) => {
+            if depth >= DEFAULT_REDACT_MAX_DEPTH {
+                return Value::String(REDACTED_DEPTH_LIMIT.to_owned());
+            }
+            let next_depth = depth.saturating_add(1);
+            Value::Array(
+                items
+                    .into_iter()
+                    .map(|item| {
+                        redact_secret_literals_in_json_recursive(
+                            item,
+                            next_depth,
+                            in_sensitive_subtree,
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        Value::Object(map) => {
+            if depth >= DEFAULT_REDACT_MAX_DEPTH {
+                return Value::String(REDACTED_DEPTH_LIMIT.to_owned());
+            }
+            let next_depth = depth.saturating_add(1);
+            Value::Object(
+                map.into_iter()
+                    .map(|(k, v)| {
+                        let child_sensitive = in_sensitive_subtree || is_sensitive_key(&k);
+                        let red_key = redact_text(&k);
+                        let red_val = redact_secret_literals_in_json_recursive(
+                            v,
+                            next_depth,
+                            child_sensitive,
+                        );
+                        (red_key, red_val)
+                    })
+                    .collect(),
+            )
+        }
     }
 }

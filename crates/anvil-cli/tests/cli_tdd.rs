@@ -8122,6 +8122,7 @@ Token limit: 4096; password: hashed before storage; clone ssh://git@example.test
         "token=12345678",
         "Basic dXNlcjpwYXNz",
         "[REDACTED]ghp_0123456789abcdef0123456789abcdef0123",
+        "-----BEGIN PRIVATE KEY-----",
     ] {
         let bad_title = format!("Leaked {secret}");
         let (ok_bad, j_bad, out_bad, err_bad) = run_cli_with_env(

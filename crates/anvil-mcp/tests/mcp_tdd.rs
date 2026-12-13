@@ -3827,6 +3827,7 @@ async fn t103_mcp_task_writes_preserve_d001_prose_and_reject_secret_literals() {
         "access_token=12345678",
         "Basic dXNlcjpwYXNz",
         "[REDACTED]ghp_0123456789abcdef0123456789abcdef0123",
+        "-----BEGIN PRIVATE KEY-----",
     ] {
         let err = client
             .call_tool_err(

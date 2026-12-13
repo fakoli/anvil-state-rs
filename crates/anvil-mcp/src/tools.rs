@@ -13,11 +13,12 @@ use anvil_actions::claims;
 use anvil_actions::workspace::{ResolvedWorkspace, is_default_prd, resolve_scoped_task};
 use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
-    AcceptanceDecision, ActorId, CanonicalLimits, ClaimId, EvidenceCategory, MAX_PRD_BYTES,
-    PacketClaimRef, PacketDependencyRef, PacketError, ParsedPrd, PrdId, ProofKind,
-    RequiredProofSpec, ReviewerReceipt, TaskId, TaskStatus, TaskType, Timestamp, TrustList,
-    WorkPacketInput, WorktreeKind, canonical_json_bytes_with_limits, contains_secret_literal,
-    parse_prd, redact_json_value, redact_text, render_work_packet,
+    AcceptanceDecision, ActorId, CanonicalLimits, ClaimId, DEFAULT_REDACT_MAX_DEPTH,
+    EvidenceCategory, MAX_PRD_BYTES, PacketClaimRef, PacketDependencyRef, PacketError, ParsedPrd,
+    PrdId, ProofKind, REDACTED, REDACTED_DEPTH_LIMIT, RequiredProofSpec, ReviewerReceipt, TaskId,
+    TaskStatus, TaskType, Timestamp, TrustList, WorkPacketInput, WorktreeKind,
+    canonical_json_bytes_with_limits, contains_secret_literal, is_sensitive_key, parse_prd,
+    redact_json_value, redact_text, render_work_packet,
 };
 use anvil_store::is_initialized_state_dir;
 use anvil_store::{
@@ -244,36 +245,106 @@ fn conflicts_to_json(conflicts: &[ConflictHolderDiagnostics]) -> Value {
     }
 }
 
-fn redact_secret_literals_in_json(value: Value) -> Value {
+fn is_stored_d001_prose_field(key: &str) -> bool {
+    matches!(
+        key,
+        "title"
+            | "description"
+            | "acceptance_criteria"
+            | "notes"
+            | "note"
+            | "summary"
+            | "markdown"
+            | "body"
+            | "content"
+            | "rationale"
+            | "reason"
+    )
+}
+
+fn redact_mcp_ok_json_recursive(
+    value: Value,
+    depth: usize,
+    in_sensitive_subtree: bool,
+    preserve_d001_prose: bool,
+) -> Value {
     match value {
-        Value::String(s) => {
-            if contains_secret_literal(&s) {
-                Value::String(redact_text(&s))
+        Value::Null | Value::Bool(_) => value,
+        Value::Number(_) => {
+            if in_sensitive_subtree {
+                Value::String(REDACTED.to_owned())
             } else {
-                Value::String(s)
+                value
             }
         }
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(redact_secret_literals_in_json)
-                .collect(),
-        ),
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, v)| (k, redact_secret_literals_in_json(v)))
-                .collect(),
-        ),
-        other => other,
+        Value::String(s) => {
+            if in_sensitive_subtree {
+                Value::String(REDACTED.to_owned())
+            } else if preserve_d001_prose {
+                if contains_secret_literal(&s) || s.contains("PRIVATE KEY-----") {
+                    Value::String(redact_text(&s))
+                } else {
+                    Value::String(s)
+                }
+            } else {
+                Value::String(redact_text(&s))
+            }
+        }
+        Value::Array(items) => {
+            if depth >= DEFAULT_REDACT_MAX_DEPTH {
+                return Value::String(REDACTED_DEPTH_LIMIT.to_owned());
+            }
+            let next_depth = depth.saturating_add(1);
+            Value::Array(
+                items
+                    .into_iter()
+                    .map(|item| {
+                        redact_mcp_ok_json_recursive(
+                            item,
+                            next_depth,
+                            in_sensitive_subtree,
+                            preserve_d001_prose,
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        Value::Object(map) => {
+            if depth >= DEFAULT_REDACT_MAX_DEPTH {
+                return Value::String(REDACTED_DEPTH_LIMIT.to_owned());
+            }
+            let next_depth = depth.saturating_add(1);
+            Value::Object(
+                map.into_iter()
+                    .map(|(k, v)| {
+                        let child_sensitive = in_sensitive_subtree || is_sensitive_key(&k);
+                        let child_preserve = !child_sensitive && is_stored_d001_prose_field(&k);
+                        let red_key = redact_text(&k);
+                        let red_val = redact_mcp_ok_json_recursive(
+                            v,
+                            next_depth,
+                            child_sensitive,
+                            child_preserve,
+                        );
+                        (red_key, red_val)
+                    })
+                    .collect(),
+            )
+        }
     }
 }
 
 pub(crate) fn ok_result(command: &str, data: &Value) -> CallToolResult {
-    CallToolResult::structured(redact_secret_literals_in_json(json!({
-        "ok": true,
-        "command": command,
-        "data": data,
-    })))
+    CallToolResult::structured(redact_mcp_ok_json_recursive(
+        json!({
+            "ok": true,
+            "command": command,
+            "data": data,
+        }),
+        0,
+        false,
+        false,
+    ))
 }
 
 pub(crate) fn err_result(command: &str, err: ToolError) -> CallToolResult {
@@ -2487,4 +2558,54 @@ fn apply_single_task(
         "completed_event_id": result.completion_event_id,
         "proof_path": result.proof_export.display().to_string(),
     }))
+}
+
+#[cfg(test)]
+mod d001_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn ok_result_preserves_sensitive_key_redaction_depth_cap_and_d001_prose() {
+        let allowed_title = "Auth policy: enforce --token-env ANTHROPIC_API_KEY (ssh://git@example.test/org/repo.git)";
+        let payload = json!({
+            "api_key": "opaque-secret-value",
+            "token": 9999,
+            "stdout": "api_key: my-real-secret",
+            "task": {
+                "title": allowed_title,
+                "description": "Token limit: 4096\npassword: hashed before storage",
+                "acceptance_criteria": ["When max_tokens=4096, return ok"]
+            }
+        });
+        let redacted = redact_mcp_ok_json_recursive(payload, 0, false, false);
+        assert_eq!(redacted["api_key"], REDACTED);
+        assert_eq!(redacted["token"], REDACTED);
+        assert!(
+            !redacted["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("my-real-secret"),
+            "non-prose output fields must keep broad redact_text: {redacted}"
+        );
+        assert_eq!(redacted["task"]["title"], allowed_title);
+        assert_eq!(
+            redacted["task"]["description"],
+            "Token limit: 4096\npassword: hashed before storage"
+        );
+        assert_eq!(
+            redacted["task"]["acceptance_criteria"],
+            json!(["When max_tokens=4096, return ok"])
+        );
+
+        // Deeply nested JSON is capped at DEFAULT_REDACT_MAX_DEPTH without stack overflow.
+        let mut deep = json!("leaf");
+        for _ in 0..(DEFAULT_REDACT_MAX_DEPTH + 4) {
+            deep = json!([deep]);
+        }
+        let capped = redact_mcp_ok_json_recursive(deep, 0, false, false);
+        assert!(
+            capped.to_string().contains(REDACTED_DEPTH_LIMIT),
+            "deep JSON must cap at REDACTED_DEPTH_LIMIT"
+        );
+    }
 }

@@ -774,7 +774,9 @@ impl Store {
                     });
                 }
                 if files.len() > MAX_TASK_CONFLICT_FILES
-                    || files.iter().any(|file| contains_secret_literal(file))
+                    || files
+                        .iter()
+                        .any(|file| contains_disallowed_secret_input(file))
                 {
                     return Err(StoreError::InvalidTaskRevision {
                         task_id: task_id.to_string(),
@@ -1054,7 +1056,7 @@ impl Store {
                     }
                     let normalized = projection::normalize_unique_paths(&files)?;
                     for path in &normalized {
-                        if contains_secret_literal(path) {
+                        if contains_disallowed_secret_input(path) {
                             return Err(StoreError::InvalidTaskRevision {
                                 task_id: task.task_id.to_string(),
                                 reason: "likely_files cannot contain secret literals".to_owned(),
@@ -1461,7 +1463,7 @@ impl Store {
                     }
                     BatchMutation::TransitionTask(input) => {
                         if let Some(ref reason) = input.reason
-                            && contains_secret_literal(reason)
+                            && contains_disallowed_secret_input(reason)
                         {
                             return Err(StoreError::InvalidTaskRevision {
                                 task_id: input.task_id.to_string(),
@@ -1682,7 +1684,7 @@ impl Store {
             |lock, conn| {
                 let policy = projection::load_policy(conn)?;
                 if let Some(ref r) = reason
-                    && contains_secret_literal(r)
+                    && contains_disallowed_secret_input(r)
                 {
                     return Err(StoreError::InvalidTaskRevision {
                         task_id: task_id.to_string(),
@@ -3701,7 +3703,7 @@ fn validate_single_line_task_text(
             reason: format!("{field} exceeds maximum length ({max_bytes} bytes)"),
         });
     }
-    if contains_secret_literal(trimmed) {
+    if contains_disallowed_secret_input(trimmed) {
         return Err(StoreError::InvalidTaskRevision {
             task_id: task_id.to_string(),
             reason: format!("{field} cannot contain secret literals"),
@@ -3731,7 +3733,7 @@ fn validate_multiline_task_text(
             reason: format!("{field} exceeds maximum length ({max_bytes} bytes)"),
         });
     }
-    if contains_secret_literal(raw) {
+    if contains_disallowed_secret_input(raw) {
         return Err(StoreError::InvalidTaskRevision {
             task_id: task_id.to_string(),
             reason: format!("{field} cannot contain secret literals"),
@@ -3740,11 +3742,15 @@ fn validate_multiline_task_text(
     Ok(())
 }
 
+fn contains_disallowed_secret_input(value: &str) -> bool {
+    contains_secret_literal(value) || value.contains("PRIVATE KEY-----")
+}
+
 fn validate_task_creation_inputs(
     input: &CreateTaskInput,
     description: &str,
 ) -> Result<(), StoreError> {
-    if contains_secret_literal(&input.title) {
+    if contains_disallowed_secret_input(&input.title) {
         return Err(StoreError::InvalidTaskRevision {
             task_id: input.task_id.to_string(),
             reason: "title cannot contain secret literals".to_owned(),
@@ -3759,7 +3765,7 @@ fn validate_task_creation_inputs(
         )?;
     }
     for criterion in &input.acceptance_criteria {
-        if contains_secret_literal(criterion) {
+        if contains_disallowed_secret_input(criterion) {
             return Err(StoreError::InvalidTaskRevision {
                 task_id: input.task_id.to_string(),
                 reason: "acceptance_criteria cannot contain secret literals".to_owned(),
@@ -3767,7 +3773,7 @@ fn validate_task_creation_inputs(
         }
     }
     for cmd in &input.verification_contract.required_commands {
-        if contains_secret_literal(cmd) {
+        if contains_disallowed_secret_input(cmd) {
             return Err(StoreError::InvalidTaskRevision {
                 task_id: input.task_id.to_string(),
                 reason: "verification_commands cannot contain secret literals".to_owned(),
@@ -3775,7 +3781,7 @@ fn validate_task_creation_inputs(
         }
     }
     for path in &input.conflict_files {
-        if contains_secret_literal(path) {
+        if contains_disallowed_secret_input(path) {
             return Err(StoreError::InvalidTaskRevision {
                 task_id: input.task_id.to_string(),
                 reason: "likely_files cannot contain secret literals".to_owned(),

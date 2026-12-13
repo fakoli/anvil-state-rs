@@ -4767,6 +4767,7 @@ fn t103_store_task_writes_enforce_shared_d001_input_rule_consistently() {
         "Basic dXNlcjpwYXNz",
         "API_KEY=real_secret_value_123",
         "[REDACTED]ghp_0123456789abcdef0123456789abcdef0123",
+        "-----BEGIN PRIVATE KEY-----",
     ];
     let events_before = std::fs::read(store.events_log_path()).unwrap();
 
