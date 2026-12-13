@@ -1396,6 +1396,7 @@ fn handoff_command_reclaims_the_correct_task_across_prds() {
     let temp = claimed_project();
     let repo = temp.path();
     force_handoff(repo, "CLM-A");
+    lease_command(repo, "lead", &["plan", "--qualify"], true);
     let prd = "PRD-other";
     for args in [
         &["prd", "create", "--id", prd, "--title", "Other"][..],
@@ -1418,9 +1419,39 @@ fn handoff_command_reclaims_the_correct_task_across_prds() {
     ] {
         lease_command(repo, "lead", args, true);
     }
+    let store = reclaim_using_store_remedy(repo, "T001", "PRD-default");
+    let sibling = anvil_core::TaskId::new("default:T001").unwrap();
+    assert!(store.get_task(&sibling).unwrap().active_claim_id.is_none());
+}
+
+#[test]
+fn handoff_command_preserves_a_prd_slug_that_is_also_an_alias() {
+    let temp = ready_project();
+    let repo = temp.path();
+    let prd = "PRD-prd";
+    for args in [
+        &["prd", "parse", "--id", prd, "--file", "prd.md"][..],
+        &["prd", "review", "--id", prd],
+        &["prd", "review", "--id", prd, "--approve"],
+        &["plan", "--prd", prd],
+        &["review", "tasks", "--ready", "--prd", prd],
+    ] {
+        lease_command(repo, "lead", args, true);
+    }
+    lease_command(
+        repo,
+        "worker-a",
+        &["claim", "prd:T001", "--claim-id", "CLM-A"],
+        true,
+    );
+    force_handoff(repo, "CLM-A");
+    reclaim_using_store_remedy(repo, "prd:T001", prd);
+}
+
+fn reclaim_using_store_remedy(repo: &Path, id: &str, prd: &str) -> anvil_store::Store {
     let status = lease_command(repo, "lead", &["status"], true);
     let store = anvil_store::Store::open(status["data"]["state_dir"].as_str().unwrap()).unwrap();
-    let task = anvil_core::TaskId::new("T001").unwrap();
+    let task = anvil_core::TaskId::new(id).unwrap();
     let error = store
         .claim_task(anvil_store::ClaimTaskInput {
             task_id: task.clone(),
@@ -1434,17 +1465,33 @@ fn handoff_command_reclaims_the_correct_task_across_prds() {
         .unwrap_err();
     let message = error.to_string();
     let remedy = message.split('`').nth(1).unwrap();
-    assert!(remedy.contains("--prd PRD-default"));
+    assert!(remedy.contains(&format!("--prd {prd}")));
     let mut words = remedy.split_whitespace();
     assert_eq!(words.next(), Some("anvil-rs"));
     let args: Vec<_> = words.collect();
+    let before = store.canonical_snapshot().unwrap();
+    for (original, wrong) in [
+        (id, "T002"),
+        (prd, "PRD-missing"),
+        ("worker-a", "different"),
+    ] {
+        let mismatched: Vec<_> = args
+            .iter()
+            .map(|&arg| if arg == original { wrong } else { arg })
+            .collect();
+        let (ok, _, _, _) =
+            run_cli_with_env(Some(repo), &[("HOME", repo.to_str().unwrap())], &mismatched);
+        assert!(!ok, "{mismatched:?}");
+        assert_eq!(store.canonical_snapshot().unwrap(), before);
+    }
     let (ok, _, _, stderr) = run_cli_with_env(
         Some(repo),
-        &[("HOME", repo.to_str().unwrap()), ("ANVIL_PRD", prd)],
+        &[("HOME", repo.to_str().unwrap()), ("ANVIL_PRD", "PRD-other")],
         &args,
     );
     assert!(ok, "{remedy}: {stderr}");
     assert!(store.get_task(&task).unwrap().active_claim_id.is_some());
+    store
 }
 
 #[test]
