@@ -97,11 +97,52 @@ fn a_changed_source_invalidates_the_inspected_contract_under_the_writer_lock() {
 #[test]
 fn approved_revision_cannot_silently_retire_a_planned_tasks_checks() {
     let (_dir, store, task_id, _) = claimed_task(Timestamp::now());
+    assert_omitted_task_is_rejected(&store, task_id);
+}
+
+#[test]
+fn workbench_batch_cannot_silently_retire_a_planned_tasks_checks() {
+    let (_dir, store) = fixture();
+    let now = Timestamp::now();
+    let source = reviewed_source();
+    let prd = reviewed(&store, &source);
+    let authority = ApprovalAuthority::human_confirmed(actor());
+    approve(&store, &prd, None, Some(&authority), actor(), now).unwrap();
+    let task_id = TaskId::new("T001").unwrap();
+    let parsed = anvil_core::parse_prd(&source).unwrap();
+    let task = &parsed.tasks[0];
+    let input = anvil_store::CreateTaskInput {
+        task_id: task_id.clone(),
+        prd_id: prd.prd_id,
+        title: task.title.clone(),
+        acceptance_criteria: task.acceptance_criteria.clone(),
+        conflict_files: vec![],
+        conflict_groups: vec![],
+        depends_on: vec![],
+        verification_contract: anvil_core::VerificationContract {
+            required_commands: task.verification_commands.clone(),
+            ..Default::default()
+        },
+    };
+    store
+        .append_events_batch(
+            vec![anvil_store::BatchMutation::CreateTask(input)],
+            actor(),
+            now,
+        )
+        .unwrap();
+    store
+        .inspect_evidence_source(&store.get_task(&task_id).unwrap(), Some(&parsed))
+        .unwrap();
+    assert_omitted_task_is_rejected(&store, task_id);
+}
+
+fn assert_omitted_task_is_rejected(store: &Store, task_id: TaskId) {
     let changed = reviewed_source().replace("T001:", "T002:");
-    let revision = reviewed(&store, &changed);
+    let revision = reviewed(store, &changed);
     let authority = ApprovalAuthority::human_confirmed(actor());
     approve(
-        &store,
+        store,
         &revision,
         None,
         Some(&authority),

@@ -3589,6 +3589,27 @@ fn replay_of_pre_origin_plans_does_not_drop_missing_artifact_checks() {
     assert!(!original.tasks[0].artifact_assertions.is_empty());
     prepare_tasks(&state, false);
 
+    let manual_id = TaskId::new("T004").unwrap();
+    store
+        .create_task(
+            anvil_store::CreateTaskInput {
+                task_id: manual_id.clone(),
+                prd_id: id.clone(),
+                title: "Additional manual check".into(),
+                acceptance_criteria: vec!["reports success".into()],
+                conflict_files: vec![],
+                conflict_groups: vec![],
+                depends_on: vec![],
+                verification_contract: anvil_core::VerificationContract {
+                    required_commands: vec!["printf ok".into()],
+                    ..Default::default()
+                },
+            },
+            fixture_actor(),
+            Timestamp::now(),
+        )
+        .unwrap();
+
     // Recreate the pre-origin fixture in a separate empty store. Recompute the
     // hash chain and require canonical replay without touching the source log.
     let replay = tempfile::tempdir().unwrap();
@@ -3597,7 +3618,12 @@ fn replay_of_pre_origin_plans_does_not_drop_missing_artifact_checks() {
     for line in fs::read_to_string(store.events_log_path()).unwrap().lines() {
         let mut old: anvil_core::Event = serde_json::from_str(line).unwrap();
         if let anvil_core::EventPayload::TaskCreated(data) = &mut old.payload {
-            assert_eq!(data.origin.take(), Some(anvil_core::TaskOrigin::Planned));
+            let expected = if data.task_id == manual_id {
+                anvil_core::TaskOrigin::Manual
+            } else {
+                anvil_core::TaskOrigin::Planned
+            };
+            assert_eq!(data.origin.take(), Some(expected));
         }
         let event =
             anvil_core::Event::new(old.seq, parent, old.timestamp, old.actor, old.payload).unwrap();
@@ -3613,6 +3639,10 @@ fn replay_of_pre_origin_plans_does_not_drop_missing_artifact_checks() {
     let task = restored.get_task(&TaskId::new("T001").unwrap()).unwrap();
     restored
         .inspect_evidence_source(&task, Some(&original))
+        .unwrap();
+    let manual = restored.get_task(&manual_id).unwrap();
+    restored
+        .inspect_evidence_source(&manual, Some(&original))
         .unwrap();
     let revised = sync(&restored, &SAMPLE_PRD_SIMPLE.replace("T001:", "T003:"));
     prepare_tasks(replay.path(), false);

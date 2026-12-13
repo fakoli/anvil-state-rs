@@ -187,6 +187,13 @@ pub enum BatchMutation {
     TransitionTask(TransitionTaskInput),
 }
 
+enum BatchKind<'a> {
+    Mixed,
+    Manual,
+    Plan(&'a PrdView),
+    Transitions,
+}
+
 /// Input parameters for claiming a task lease.
 #[derive(Debug, Clone)]
 pub struct ClaimTaskInput {
@@ -614,14 +621,25 @@ impl Store {
             .iter()
             .any(|entry| entry.id.as_str() == task.task_id.bare_part())
         {
-            let origin: Option<String> = conn.query_row(
-                "SELECT json_extract(payload_json, '$.data.origin')
-                 FROM events_index WHERE action = 'task_created'
-                 AND json_extract(payload_json, '$.data.task_id') = ?1",
-                [task.task_id.as_str()],
-                |row| row.get(0),
+            // Older logs and mixed batches have no origin. If the current
+            // content predates creation, the missing task was never part of
+            // this revision. A later revision makes that inference unsafe.
+            let (origin, added_after_content): (Option<String>, bool) = conn.query_row(
+                "SELECT json_extract(creation.payload_json, '$.data.origin'),
+                        creation.seq > content.seq
+                 FROM events_index AS creation JOIN events_index AS content
+                   ON content.event_id = ?2
+                 WHERE creation.action = 'task_created'
+                   AND json_extract(creation.payload_json, '$.data.task_id') = ?1",
+                params![
+                    task.task_id.as_str(),
+                    prd.content_event_id.as_ref().map(|id| id.as_str())
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            if origin.as_deref() != Some("manual") {
+            let manual =
+                origin.as_deref() == Some("manual") || (origin.is_none() && added_after_content);
+            if !manual {
                 return Err(stale("The approved PRD omits a planned or historical task. Restore the task and approve the revised PRD before proceeding.").into());
             }
         }
@@ -1015,7 +1033,7 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
-        self.run_batch_mutations(mutations, actor, now, "events_batch", None)
+        self.run_batch_mutations(mutations, actor, now, BatchKind::Mixed)
     }
 
     /// Atomically create multiple tasks in `drafted` state in a single lock, fsync, and SQLite
@@ -1031,7 +1049,7 @@ impl Store {
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
         let mutations = inputs.into_iter().map(BatchMutation::CreateTask).collect();
-        self.run_batch_mutations(mutations, actor, now, "task_created_batch", None)
+        self.run_batch_mutations(mutations, actor, now, BatchKind::Manual)
     }
 
     /// Persist a plan only while the inspected PRD and its approval are still current.
@@ -1050,7 +1068,7 @@ impl Store {
             .into());
         }
         let mutations = inputs.into_iter().map(BatchMutation::CreateTask).collect();
-        self.run_batch_mutations(mutations, actor, now, "task_created_batch", Some(inspected))
+        self.run_batch_mutations(mutations, actor, now, BatchKind::Plan(inspected))
     }
 
     /// Atomically apply multiple task status transitions in a single lock, fsync, and SQLite
@@ -1070,7 +1088,7 @@ impl Store {
             .into_iter()
             .map(BatchMutation::TransitionTask)
             .collect();
-        self.run_batch_mutations(mutations, actor, now, "task_status_changed_batch", None)
+        self.run_batch_mutations(mutations, actor, now, BatchKind::Transitions)
     }
 
     fn run_batch_mutations(
@@ -1078,9 +1096,16 @@ impl Store {
         mutations: Vec<BatchMutation>,
         actor: ActorId,
         now: Timestamp,
-        audit_action: &'static str,
-        inspected_plan: Option<&PrdView>,
+        kind: BatchKind<'_>,
     ) -> Result<Vec<Event>, StoreError> {
+        use anvil_core::TaskOrigin;
+        let (audit_action, origin, inspected_plan) = match kind {
+            // Workbench can mix Markdown tasks and extras in one batch.
+            BatchKind::Mixed => ("events_batch", None, None),
+            BatchKind::Manual => ("task_created_batch", Some(TaskOrigin::Manual), None),
+            BatchKind::Plan(prd) => ("task_created_batch", Some(TaskOrigin::Planned), Some(prd)),
+            BatchKind::Transitions => ("task_status_changed_batch", None, None),
+        };
         if mutations.is_empty() && inspected_plan.is_none() {
             return Ok(Vec::new());
         }
@@ -1135,11 +1160,7 @@ impl Store {
                         );
 
                         payloads.push(EventPayload::TaskCreated(TaskCreatedData {
-                            origin: Some(if inspected_plan.is_some() {
-                                anvil_core::TaskOrigin::Planned
-                            } else {
-                                anvil_core::TaskOrigin::Manual
-                            }),
+                            origin,
                             task_id: input.task_id,
                             prd_id: input.prd_id,
                             title: input.title,

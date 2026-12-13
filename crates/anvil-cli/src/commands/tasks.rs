@@ -1240,16 +1240,7 @@ pub fn handle_packet(
     if std::fs::symlink_metadata(&ws.managed_prds_dir).is_ok_and(|meta| !meta.is_dir()) {
         return Err(invalid_source().into());
     }
-    let managed_path = ws.managed_prd_path(&task.prd_id);
-    let parsed_prd = match std::fs::symlink_metadata(&managed_path) {
-        Ok(meta) if meta.is_file() => {
-            let (_, parsed) =
-                read_and_parse_prd_file(&managed_path).map_err(|_| invalid_source())?;
-            Some(parsed)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        _ => return Err(invalid_source().into()),
-    };
+    let parsed_prd = managed_evidence_source(ws, &task).map_err(|_| invalid_source())?;
     let lineage = store.get_prd_lineage(&task.prd_id)?;
     if !lineage.matches_managed_source(parsed_prd.as_ref()) {
         return Err(invalid_source().into());
