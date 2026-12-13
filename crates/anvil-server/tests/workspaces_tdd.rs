@@ -1,10 +1,10 @@
 //! End-to-end TDD suite for `v0.3-anvil-web-port:T004.1` (`R004` / `OQ004` A4):
-//! - Clean-slate `~/.anvil/serve-catalog.json` v2 workspace registry reading v1 seamlessly
+//! - Clean-slate `~/.anvil-rs/serve-catalog.json` v2 workspace registry reading v1 seamlessly
 //!   (`0600` + `O_NOFOLLOW` + sidecar lock, `<=64` merged workspaces, static `source: "config"`
 //!   precedence on ID collision, zero coupling to Python `~/.anvil/web/{config,workspaces}.json`).
 //! - `GET /api/v2/filesystem/browse?path=...` (write-mode gated, percent-decoded paths,
-//!   local `.anvil` + hashed home workspace detection, sorting, truncation, symlink safety).
-//! - `POST /api/v2/repositories/open` & `POST /api/v2/repositories/{id}/close` (leaving `.anvil/`
+//!   local `.anvil-rs` + hashed home workspace detection, sorting, truncation, symlink safety).
+//! - `POST /api/v2/repositories/open` & `POST /api/v2/repositories/{id}/close` (leaving `.anvil-rs/`
 //!   intact on disk, rejecting `config` close with 409, evicting read pool connections).
 //! - Hot `FrontierWatcher` `notify` reload (including from 0 initial repos and external disk
 //!   catalog edits) + normalized zero-byte `state.db-wal` handling + `state_revision_tag` SSE.
@@ -254,7 +254,7 @@ async fn workspaces_tdd_serve_catalog_v2_reads_v1_seamlessly_enforces_0600_and_s
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");
     let workspaces_root = tmp.path().join("projects");
-    fs::create_dir_all(home.join(".anvil")).expect("mkdir .anvil");
+    fs::create_dir_all(home.join(ANVIL_STATE_DIRNAME)).expect("mkdir Rust home");
     fs::create_dir_all(&workspaces_root).expect("mkdir projects");
 
     // Seed bogus Python ~/.anvil/web/{config,workspaces}.json to prove zero coupling!
@@ -272,7 +272,7 @@ async fn workspaces_tdd_serve_catalog_v2_reads_v1_seamlessly_enforces_0600_and_s
         seed_local_repo(&workspaces_root, "gamma", "gamma-proj", "Gamma");
 
     // 1. Write a strict v1 serve-catalog.json (no `source`, no `opened_at`, no v2 fields).
-    let catalog_path = home.join(".anvil").join("serve-catalog.json");
+    let catalog_path = home.join(ANVIL_STATE_DIRNAME).join("serve-catalog.json");
     let v1_json = json!({
         "schema_version": 1,
         "repositories": [{
@@ -342,7 +342,7 @@ async fn workspaces_tdd_serve_catalog_v2_reads_v1_seamlessly_enforces_0600_and_s
     }
 
     // Start server with static `config` entry for r1 (colliding with v2 `web_ui` r1!).
-    let mut cfg = ServerConfig::loopback(home.join(".anvil").join("config.yaml"));
+    let mut cfg = ServerConfig::loopback(home.join(ANVIL_STATE_DIRNAME).join("web-settings.yaml"));
     cfg.allow_writes = true;
     cfg.actor = Some(actor());
     cfg.catalog_path = Some(catalog_path.clone());
@@ -434,7 +434,7 @@ async fn workspaces_tdd_serve_catalog_v2_reads_v1_seamlessly_enforces_0600_and_s
     assert_eq!(st_close_cfg, StatusCode::CONFLICT);
     assert_eq!(err_cfg.error.code, "config_managed_repository");
 
-    // Closing `auto_prd` repo r2 MUST return 200 and preserve `.anvil/` on disk!
+    // Closing `auto_prd` repo r2 MUST return 200 and preserve `.anvil-rs/` on disk!
     let (st_close_auto, closed_auto): (_, RepositoryCloseResponseV2) = read_json(
         router
             .clone()
@@ -469,7 +469,7 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");
     let projects = tmp.path().join("projects");
-    fs::create_dir_all(home.join(".anvil")).expect("mkdir .anvil");
+    fs::create_dir_all(home.join(ANVIL_STATE_DIRNAME)).expect("mkdir Rust home");
     fs::create_dir_all(&projects).expect("mkdir projects");
     fs::create_dir_all(projects.join("plain-folder")).expect("mkdir plain");
     fs::create_dir_all(projects.join(".hidden-dir")).expect("mkdir hidden");
@@ -483,7 +483,7 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
         seed_home_layout_repo(&projects, &home, "dynamic-home", "dyn-home", "Dynamic Home");
 
     // 1. Verify read-only server refuses `GET /api/v2/filesystem/browse` with 403!
-    let mut ro_cfg = ServerConfig::loopback(home.join(".anvil").join("ro-config.yaml"));
+    let mut ro_cfg = ServerConfig::loopback(home.join(ANVIL_STATE_DIRNAME).join("ro-config.yaml"));
     ro_cfg.home_dir = Some(home.clone());
     ro_cfg.repositories = vec![EnrolledRepository::new(
         "Static Repo",
@@ -504,8 +504,8 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
     assert_eq!(err_ro.error.code, "writes_disabled");
 
     // 2. Start live writable loopback server with `notify` enabled and persistent catalog_path.
-    let catalog_path = home.join(".anvil").join("serve-catalog.json");
-    let mut cfg = ServerConfig::loopback(home.join(".anvil").join("config.yaml"));
+    let catalog_path = home.join(ANVIL_STATE_DIRNAME).join("serve-catalog.json");
+    let mut cfg = ServerConfig::loopback(home.join(ANVIL_STATE_DIRNAME).join("web-settings.yaml"));
     cfg.allow_writes = true;
     cfg.actor = Some(actor());
     cfg.catalog_path = Some(catalog_path.clone());
@@ -771,7 +771,7 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
     assert_eq!(st_again, StatusCode::OK);
     assert_eq!(again.action, RepositoryOpenActionV2::AlreadyOpen);
 
-    // 9. Close `dynamic-local` -> 200, `.anvil/` intact on disk, 404 on snapshot, SSE updates!
+    // 9. Close `dynamic-local` -> 200, `.anvil-rs/` intact on disk, 404 on snapshot, SSE updates!
     let close_req = Request::builder()
         .method(Method::POST)
         .uri(format!("/api/v2/repositories/{local_id}/close"))
@@ -817,7 +817,7 @@ async fn workspaces_tdd_security_guards_max_64_cap_symlinks_traversal_and_extern
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");
     let projects = tmp.path().join("projects");
-    fs::create_dir_all(home.join(".anvil")).expect("mkdir .anvil");
+    fs::create_dir_all(home.join(ANVIL_STATE_DIRNAME)).expect("mkdir Rust home");
     fs::create_dir_all(&projects).expect("mkdir projects");
 
     let (real_root, real_state, real_id) =
@@ -827,8 +827,8 @@ async fn workspaces_tdd_security_guards_max_64_cap_symlinks_traversal_and_extern
     let plain_file = projects.join("file.txt");
     fs::write(&plain_file, "hello").expect("write file");
 
-    let catalog_path = home.join(".anvil").join("serve-catalog.json");
-    let mut cfg = ServerConfig::loopback(home.join(".anvil").join("config.yaml"));
+    let catalog_path = home.join(ANVIL_STATE_DIRNAME).join("serve-catalog.json");
+    let mut cfg = ServerConfig::loopback(home.join(ANVIL_STATE_DIRNAME).join("web-settings.yaml"));
     cfg.allow_writes = true;
     cfg.actor = Some(actor());
     cfg.catalog_path = Some(catalog_path.clone());
@@ -1080,14 +1080,14 @@ async fn workspaces_tdd_zero_initial_repos_hot_notify_watcher_starts_cleanly() {
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");
     let projects = tmp.path().join("projects");
-    fs::create_dir_all(home.join(".anvil")).expect("mkdir .anvil");
+    fs::create_dir_all(home.join(ANVIL_STATE_DIRNAME)).expect("mkdir Rust home");
     fs::create_dir_all(&projects).expect("mkdir projects");
 
     let (repo_root, state_dir, repo_id) =
         seed_local_repo(&projects, "late-open", "late-proj", "Late Open");
 
-    let catalog_path = home.join(".anvil").join("serve-catalog.json");
-    let mut cfg = ServerConfig::loopback(home.join(".anvil").join("config.yaml"));
+    let catalog_path = home.join(ANVIL_STATE_DIRNAME).join("serve-catalog.json");
+    let mut cfg = ServerConfig::loopback(home.join(ANVIL_STATE_DIRNAME).join("web-settings.yaml"));
     cfg.allow_writes = true;
     cfg.actor = Some(actor());
     cfg.catalog_path = Some(catalog_path);
@@ -1183,7 +1183,7 @@ async fn workspaces_tdd_nonzero_wal_advances_state_revision_tag_and_browse_trunc
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");
     let many_dir = tmp.path().join("many-dirs");
-    fs::create_dir_all(home.join(".anvil")).expect("mkdir .anvil");
+    fs::create_dir_all(home.join(ANVIL_STATE_DIRNAME)).expect("mkdir Rust home");
     fs::create_dir_all(&many_dir).expect("mkdir many-dirs");
     for i in 0..215 {
         fs::create_dir_all(many_dir.join(format!("dir-{i:03}"))).expect("mkdir sub");
@@ -1192,7 +1192,7 @@ async fn workspaces_tdd_nonzero_wal_advances_state_revision_tag_and_browse_trunc
     let (repo_root, state_dir, repo_id) =
         seed_local_repo(tmp.path(), "wal-repo", "wal-proj", "WAL Repo");
 
-    let mut cfg = ServerConfig::loopback(home.join(".anvil").join("config.yaml"));
+    let mut cfg = ServerConfig::loopback(home.join(ANVIL_STATE_DIRNAME).join("web-settings.yaml"));
     cfg.allow_writes = true;
     cfg.actor = Some(actor());
     cfg.home_dir = Some(home.clone());
@@ -1583,8 +1583,42 @@ async fn workspaces_tdd_v04_t003_browse_root_confinement_and_non_loopback_startu
     }
 }
 
+#[test]
+fn registration_ignores_python_home_when_rust_home_is_missing() {
+    use anvil_server::workspaces::{WorkspaceRegistry, WorkspaceStateStatus};
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let rust_home = home.join(ANVIL_STATE_DIRNAME);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let legacy_workspace = home
+        .join(".anvil/workspaces")
+        .join(anvil_store::workspace_key_for_root(
+            &repo.canonicalize().unwrap(),
+        ))
+        .join(".anvil");
+    fs::create_dir_all(&legacy_workspace).unwrap();
+    fs::write(
+        legacy_workspace.join("config.yaml"),
+        "state_layout: local\n",
+    )
+    .unwrap();
+
+    let registry = WorkspaceRegistry::new(Vec::new(), None, Some(home))
+        .unwrap()
+        .with_rust_home(Some(rust_home.clone()))
+        .unwrap();
+    let inspection = registry
+        .inspect_workspace_registration(&repo.to_string_lossy(), &[])
+        .unwrap();
+    assert_eq!(inspection.state_status, WorkspaceStateStatus::Uninitialized);
+    assert!(inspection.diagnostics.is_empty());
+    assert!(!rust_home.exists());
+}
+
 #[tokio::test]
-async fn workspaces_tdd_v04_t003_explicit_mapping_legacy_choices_worktree_reuse_and_diagnostics() {
+async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_diagnostics() {
     use anvil_server::workspaces::{WorkspaceRegistry, WorkspaceStateStatus};
 
     let tmp = TempDir::new().expect("tempdir");
@@ -1786,7 +1820,7 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_legacy_choices_worktree_reuse_
     assert_eq!(st_open_host_wt, StatusCode::OK);
     assert_eq!(opened_host_wt.repository.project_id, "mapped-app");
 
-    // D. Legacy-only registration without `initialize_fresh` offers import or fresh init & creates ZERO files!
+    // D. A local Python workspace is invisible to Rust registration. Creation requires opt-in.
     let (st_legacy_err, legacy_err): (_, ApiV2ErrorEnvelope) = read_json(
         router
             .clone()
@@ -1795,18 +1829,10 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_legacy_choices_worktree_reuse_
             .expect("open legacy"),
     )
     .await;
-    assert_eq!(st_legacy_err, StatusCode::CONFLICT);
-    assert_eq!(
-        legacy_err.error.code,
-        "legacy_state_requires_import_or_fresh_init"
-    );
-    assert!(
-        legacy_err
-            .error
-            .message
-            .contains("anvil-rs import --source")
-    );
+    assert_eq!(st_legacy_err, StatusCode::BAD_REQUEST);
+    assert_eq!(legacy_err.error.code, "not_an_anvil_workspace");
     assert!(legacy_err.error.message.contains("anvil-rs init"));
+    assert!(!legacy_err.error.message.contains("import"));
     assert!(
         !legacy_repo.join(ANVIL_STATE_DIRNAME).exists(),
         "discovery/legacy rejection must not create .anvil-rs"
@@ -1834,9 +1860,14 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_legacy_choices_worktree_reuse_
     let insp = reg
         .inspect_workspace_registration(&legacy_repo.to_string_lossy(), &[])
         .expect("inspect legacy");
-    assert_eq!(insp.state_status, WorkspaceStateStatus::LegacyOnly);
+    assert_eq!(insp.state_status, WorkspaceStateStatus::Uninitialized);
     let choices = insp.onboarding_choices.expect("onboarding choices");
-    assert!(choices.import_command.contains("anvil-rs import --source"));
+    assert!(
+        serde_json::to_value(&choices)
+            .unwrap()
+            .get("import_command")
+            .is_none()
+    );
     assert_eq!(choices.fresh_init_command, "anvil-rs init");
     assert!(choices.can_initialize_fresh);
     assert_eq!(

@@ -26,6 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anvil_core::{ActorId, TaskId, WorktreeKind, contains_secret_literal, redact_text};
+use gix::remote::Direction;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -52,6 +53,7 @@ const MAX_CONFIRMATION_REASON_BYTES: usize = 512;
 const MAX_GITDIR_POINTER_BYTES: usize = 4 * 1024;
 const MAX_DIAGNOSTIC_TEXT_BYTES: usize = 512;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const CLAIM_FETCH_TIMEOUT_SECS: u64 = 10;
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 #[cfg(unix)]
 const PGID_REAP_GRACE: Duration = Duration::from_millis(250);
@@ -119,6 +121,24 @@ impl GitCommandConfig {
         }
         Ok(())
     }
+}
+
+/// The reason a claim starts at a local branch instead of a freshly fetched commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimBaseFallback {
+    NoRemote,
+    FetchTimedOut,
+    FetchFailed,
+}
+
+/// The exact commit to pass as [`ClaimWorktreeRequest::base_ref`] for a new worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimBase {
+    pub branch: String,
+    pub base_sha: String,
+    pub fallback_reason: Option<ClaimBaseFallback>,
 }
 
 /// Requested worktree isolation strategy for claiming a task (`OQ001`).
@@ -1023,6 +1043,208 @@ pub fn plan_claim_isolation(
     }
 }
 
+/// Resolve the project's default branch independently of the caller's checkout.
+/// Discovery and fetch share one ten-second budget. Fetch the objects without
+/// updating local branches or sharing a mutable FETCH_HEAD with concurrent claims.
+pub fn resolve_claim_base(
+    repo: &GitRepo,
+    config: &GitCommandConfig,
+) -> Result<ClaimBase, GitError> {
+    config.validate()?;
+    let remotes = repo.repo.remote_names();
+    let branch = local_default_branch(repo, &remotes)?;
+    let local = |advertised, reason| local_claim_base(repo, advertised, branch.as_deref(), reason);
+    // A configured upstream takes precedence over the checkout's tracking branch,
+    // push defaults and an origin fork. Never pass a raw branch.*.remote to Git.
+    let upstream = branch
+        .as_deref()
+        .and_then(|branch| repo.repo.branch_remote_name(branch, Direction::Fetch));
+    let remote = match &upstream {
+        Some(name) => name.as_symbol(),
+        None if remotes.len() == 1 => remotes
+            .first()
+            .and_then(|name| std::str::from_utf8(name).ok()),
+        None => None,
+    };
+    let Some(remote) = remote.filter(|name| {
+        gix::remote::name::validated(*name).is_ok()
+            && repo.repo.try_find_remote(*name).is_some_and(|result| {
+                result.is_ok_and(|remote| remote.url(Direction::Fetch).is_some())
+            })
+    }) else {
+        return local(None, ClaimBaseFallback::NoRemote);
+    };
+    let mut config = config.clone();
+    config.timeout_secs = config.timeout_secs.min(CLAIM_FETCH_TIMEOUT_SECS);
+    let deadline = Instant::now() + Duration::from_secs(config.timeout_secs);
+    let run = |args: &[&str]| {
+        let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        run_git_until(repo.canonical_repo_root(), &args, &config, deadline)
+    };
+
+    // origin/HEAD may be stale if the server changed its default since the clone.
+    let advertised = run(&["ls-remote", "--symref", "--", remote, "HEAD"])
+        .and_then(|(output, _)| parse_remote_head(&output));
+    let (branch, base_sha) = match advertised {
+        Ok(head) => head,
+        Err(error) => return local(None, fetch_fallback(error)),
+    };
+
+    // Fetch by the advertised ID, not a mutable ref. Ignore configured ref mappings
+    // (even mirror mappings), tag following and pruning to protect existing local refs.
+    let fetched = run(&[
+        "fetch",
+        "--no-write-fetch-head",
+        "--refmap=",
+        "--no-tags",
+        "--no-prune",
+        "--no-recurse-submodules",
+        "--no-auto-maintenance",
+        "--",
+        remote,
+        &base_sha,
+    ])
+    .and_then(|_| repo.rev_parse_commit(&base_sha));
+    match fetched {
+        Ok(base_sha) => Ok(ClaimBase {
+            branch,
+            base_sha,
+            fallback_reason: None,
+        }),
+        Err(error) => local(Some(&branch), fetch_fallback(error)),
+    }
+}
+
+fn parse_remote_head(output: &[u8]) -> Result<(String, String), GitError> {
+    let invalid_head = || GitError::InvalidInput("remote has no default branch".to_owned());
+    let output = std::str::from_utf8(output).map_err(|_| invalid_head())?;
+    let mut head = output
+        .lines()
+        .filter_map(|line| line.strip_suffix("\tHEAD"));
+    let branch = head
+        .next()
+        .and_then(|line| line.strip_prefix("ref: refs/heads/"))
+        .ok_or_else(invalid_head)?;
+    claim_branch_ref(branch).ok_or_else(invalid_head)?;
+    let sha = head.next().ok_or_else(invalid_head)?;
+    validate_commit_sha_hex(sha)?;
+    Ok((branch.to_owned(), sha.to_owned()))
+}
+
+fn fetch_fallback(error: GitError) -> ClaimBaseFallback {
+    match error {
+        GitError::GitCommandTimedOut { .. } => ClaimBaseFallback::FetchTimedOut,
+        _ => ClaimBaseFallback::FetchFailed,
+    }
+}
+
+fn claim_branch_ref(branch: &str) -> Option<String> {
+    validate_branch_name_syntax(branch).ok()?;
+    let full_name = format!("refs/heads/{branch}");
+    gix::validate::reference::branch_name(full_name.as_str().into()).ok()?;
+    Some(full_name)
+}
+
+fn find_local_claim_branch<'repo>(
+    repo: &'repo GitRepo,
+    branch: &str,
+) -> Result<Option<gix::Reference<'repo>>, GitError> {
+    // Ignore malformed hints, but propagate errors reading a valid reference.
+    let Some(full_name) = claim_branch_ref(branch) else {
+        return Ok(None);
+    };
+    repo.repo
+        .try_find_reference(full_name.as_str())
+        .map_err(|error| GitError::Gix(redact_text(&error.to_string())))
+}
+
+fn local_default_branch(
+    repo: &GitRepo,
+    remotes: &gix::remote::Names,
+) -> Result<Option<String>, GitError> {
+    let git_error = |error: gix::Error| GitError::Gix(redact_text(&error.to_string()));
+    // Cached symbolic HEADs describe the project more reliably than a user's
+    // init.defaultBranch. Only use their names, never the cached commit.
+    let mut defaults = BTreeSet::new();
+    for remote in remotes {
+        let Ok(remote) = std::str::from_utf8(remote) else {
+            continue;
+        };
+        if gix::remote::name::validated(remote).is_err() {
+            continue;
+        }
+        let prefix = format!("refs/remotes/{remote}/");
+        if let Some(branch) = repo
+            .repo
+            .try_find_reference(format!("{prefix}HEAD").as_str())
+            .map_err(git_error)?
+            .as_ref()
+            .and_then(|head| head.inner().target.try_name())
+            .and_then(|name| std::str::from_utf8(name.as_bstr()).ok())
+            .and_then(|name| name.strip_prefix(&prefix))
+            && find_local_claim_branch(repo, branch)?.is_some()
+        {
+            defaults.insert(branch.to_owned());
+        }
+    }
+    if defaults.len() == 1 {
+        return Ok(defaults.pop_first());
+    }
+    let configured = repo.repo.config_snapshot().string("init.defaultBranch");
+    let candidates = [
+        configured
+            .as_ref()
+            .and_then(|name| std::str::from_utf8(name).ok()),
+        Some("main"),
+        Some("master"),
+    ];
+    for name in candidates.into_iter().flatten() {
+        if find_local_claim_branch(repo, name)?.is_some() {
+            return Ok(Some(name.to_owned()));
+        }
+    }
+
+    // A local-only repository may have been initialized with any branch name.
+    // In a clone, a lone local branch can instead be a feature tracking a fork.
+    if remotes.is_empty() {
+        let references = repo.repo.references().map_err(git_error)?;
+        let mut branches = references.local_branches().map_err(git_error)?;
+        if let Some(branch) = branches.next().transpose().map_err(git_error)?
+            && branches.next().transpose().map_err(git_error)?.is_none()
+        {
+            let name = std::str::from_utf8(branch.name().shorten())
+                .map_err(|_| GitError::InvalidInput("non-UTF-8 local branch name".to_owned()))?;
+            return Ok(Some(name.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+fn local_claim_base(
+    repo: &GitRepo,
+    advertised_branch: Option<&str>,
+    local_branch: Option<&str>,
+    reason: ClaimBaseFallback,
+) -> Result<ClaimBase, GitError> {
+    // A renamed remote default may not exist locally yet.
+    for branch in advertised_branch.into_iter().chain(local_branch) {
+        let Some(mut reference) = find_local_claim_branch(repo, branch)? else {
+            continue;
+        };
+        let commit = reference
+            .peel_to_commit()
+            .map_err(|error| GitError::Gix(redact_text(&error.to_string())))?;
+        return Ok(ClaimBase {
+            branch: branch.to_owned(),
+            base_sha: commit.id.to_string(),
+            fallback_reason: Some(reason),
+        });
+    }
+    Err(GitError::InvalidInput(
+        "cannot determine the local default branch".to_owned(),
+    ))
+}
+
 /// Execute the planned claim isolation strategy, creating a timeout-wrapped Anvil-managed
 /// worktree on `agent/<task>-<slug>` when required, reusing `linked_harness` without nesting,
 /// or enforcing `.worktrees/`-aware cleanliness in shared-tree mode (`R019`, `OQ001`).
@@ -1909,7 +2131,22 @@ fn run_git_with_timeout(
     config: &GitCommandConfig,
 ) -> Result<(Vec<u8>, Vec<u8>), GitError> {
     config.validate()?;
+    let deadline = Instant::now() + Duration::from_secs(config.timeout_secs);
+    run_git_until(repo_root, args, config, deadline)
+}
 
+fn run_git_until(
+    repo_root: &Path,
+    args: &[String],
+    config: &GitCommandConfig,
+    deadline: Instant,
+) -> Result<(Vec<u8>, Vec<u8>), GitError> {
+    if Instant::now() >= deadline {
+        return Err(GitError::GitCommandTimedOut {
+            args: args.to_vec(),
+            timeout_secs: config.timeout_secs,
+        });
+    }
     let env_keys: Vec<OsString> = std::env::vars_os().map(|(k, _)| k).collect();
     let mut cmd = build_git_command(repo_root, args, config, env_keys);
 
@@ -1926,7 +2163,6 @@ fn run_git_with_timeout(
     let stdout_rx = spawn_bounded_reader(child.stdout.take(), MAX_GIT_OUTPUT_BYTES);
     let stderr_rx = spawn_bounded_reader(child.stderr.take(), MAX_GIT_OUTPUT_BYTES);
 
-    let deadline = Instant::now() + Duration::from_secs(config.timeout_secs);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -2089,6 +2325,28 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_base_rejects_malformed_remote_branch_names() {
+        for branch in [
+            "bad.lock",
+            "bad//branch",
+            "bad:branch",
+            "bad/",
+            "bad~1",
+            "bad^",
+            "bad*",
+            "bad?",
+            "bad[",
+            "bad\\name",
+            ".hidden",
+            "HEAD",
+            "-flag",
+        ] {
+            let output = format!("ref: refs/heads/{branch}\tHEAD\n{}\tHEAD\n", "1".repeat(40));
+            assert!(parse_remote_head(output.as_bytes()).is_err(), "{branch}");
+        }
+    }
 
     #[test]
     fn worktree_validate_target_path_rejects_relative_paths_directly() {

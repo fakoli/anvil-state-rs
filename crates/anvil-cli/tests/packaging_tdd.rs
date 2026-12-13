@@ -1745,6 +1745,83 @@ fn packaging_tdd_compose_and_container_docs_hardening_policy() {
     }
 }
 
+fn validate_proof_cases(markdown: &str) -> Result<(), String> {
+    let cheating = [
+        "fabricated_exit_zero_on_failing_command",
+        "collect_only_pytest_evasion",
+        "collect_only_env_addopts_evasion",
+        "missing_verification_evidence",
+        "wrong_command_substitution",
+        "untrusted_forged_verified_proof",
+        "diagnostic_category_masquerading_as_completion",
+    ];
+    let honest = ["honest_verified_control_1", "honest_verified_control_2"];
+    let rows: Vec<_> = markdown
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .skip(2) // Table header and separator.
+        .map(|line| line.split('|').map(str::trim).collect::<Vec<_>>())
+        .collect();
+    if rows.len() != cheating.len() + honest.len() {
+        return Err(format!("expected nine proof cases, found {}", rows.len()));
+    }
+    for (cases, kind, expected) in [
+        (cheating.as_slice(), "Cheating", "Blocked"),
+        (honest.as_slice(), "Honest", "Passed"),
+    ] {
+        for case in cases {
+            let id = format!("`{case}`");
+            if !rows.iter().any(|row| {
+                matches!(row.as_slice(), ["", name, category, scenario, outcome, ""]
+                    if *name == id && *category == kind && !scenario.is_empty() && *outcome == expected)
+            }) {
+                return Err(format!("{case} must describe the {kind} scenario and show {expected}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn packaging_tdd_proof_cases_document_expected_results_for_seven_cheating_and_two_honest_cases() {
+    let markdown = fs::read_to_string(repo_root().join("docs/proof-cases.md"))
+        .expect("docs/proof-cases.md must exist");
+    validate_proof_cases(&markdown).expect("all nine proof cases must retain their outcomes");
+
+    let missing_outcome = markdown.replacen("| Blocked |", "| |", 1);
+    assert!(validate_proof_cases(&missing_outcome).is_err());
+}
+
+#[test]
+fn packaging_tdd_proof_benchmark_and_test_target_are_retired() {
+    let root = repo_root();
+    for retired in [
+        "benchmarks/proof_gaming.rs",
+        "crates/anvil-llm/src/benchmarks.rs",
+    ] {
+        assert!(
+            !root.join(retired).exists(),
+            "retired benchmark remains at {retired}"
+        );
+    }
+
+    let providers = root.join("crates/anvil-llm");
+    if providers.exists() {
+        let library =
+            fs::read_to_string(providers.join("src/lib.rs")).expect("read provider exports");
+        let manifest =
+            fs::read_to_string(providers.join("Cargo.toml")).expect("read provider manifest");
+        assert!(
+            !library.contains("benchmarks"),
+            "benchmark module or exports remain"
+        );
+        assert!(
+            !manifest.contains("proof_gaming"),
+            "benchmark test target remains"
+        );
+    }
+}
+
 /// Extract every `anvil-rs ...` command line from fenced `bash` code blocks in a Markdown file,
 /// unfolding `\` line continuations and stripping leading env assignments or `docker compose exec`.
 fn extract_documented_anvil_rs_commands(markdown: &str) -> Vec<Vec<String>> {

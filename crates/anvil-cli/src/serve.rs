@@ -35,7 +35,7 @@ use anvil_server::{
     WebAuthMode, is_strict_loopback_v4, load_api_key_from_env, load_api_key_from_file,
     parse_bind_addr, parse_loopback_bind_addr, validate_remote_host_id,
 };
-use anvil_store::{LEGACY_ANVIL_STATE_DIRNAME, Store};
+use anvil_store::Store;
 use clap::{Args, Subcommand};
 use serde_json::json;
 
@@ -379,39 +379,6 @@ fn resolve_settings_path(
     validate_safe_path_chars(&path, "web settings path")?;
     validate_target_and_nearest_ancestor(&path, "web settings path")?;
     Ok((path, true))
-}
-
-/// Strictly read-only metadata probe checking whether legacy `~/.anvil/config.yaml` exists
-/// while isolated Rust `web-settings.yaml` is absent. Never opens, reads, follows symlinks,
-/// or modifies the legacy file.
-fn detect_legacy_settings_import_hint(
-    settings_path: &Path,
-    using_default_settings_path: bool,
-) -> Option<String> {
-    if !using_default_settings_path {
-        return None;
-    }
-    if fs::symlink_metadata(settings_path).is_ok() {
-        return None;
-    }
-    let user_home = env_home_dir().ok()?;
-    let legacy_dir = user_home.join(LEGACY_ANVIL_STATE_DIRNAME);
-    let legacy_dir_meta = fs::symlink_metadata(&legacy_dir).ok()?;
-    if legacy_dir_meta.file_type().is_symlink() || !legacy_dir_meta.is_dir() {
-        return None;
-    }
-    let legacy_cfg = legacy_dir.join("config.yaml");
-    if legacy_cfg == settings_path {
-        return None;
-    }
-    let cfg_meta = fs::symlink_metadata(&legacy_cfg).ok()?;
-    if cfg_meta.file_type().is_symlink() || !cfg_meta.is_file() {
-        return None;
-    }
-    Some(
-        "Legacy settings detected at ~/.anvil/config.yaml (not read as a fallback). Run `anvil-rs import --source ~/.anvil` to preview and import into isolated Rust settings."
-            .to_owned(),
-    )
 }
 
 /// Walk up from `path` through ALL existing ancestors using `symlink_metadata`, refusing
@@ -1309,8 +1276,6 @@ fn run_http_server(
     // 3. Resolve Web settings file (`web-settings.yaml`), validate `serve-catalog.json` v2, merge port/origins, and detect optional CWD fallback.
     let (settings_path, using_default_settings_path) =
         resolve_settings_path(args.settings_path.as_deref(), global)?;
-    let legacy_settings_import_hint =
-        detect_legacy_settings_import_hint(&settings_path, using_default_settings_path);
     let settings_path_str = settings_path.display().to_string();
     let catalog = load_catalog(catalog_loc)?;
     let effective_port = args
@@ -1414,7 +1379,6 @@ fn run_http_server(
             browse_root: browse_root_str.as_deref(),
             catalog_path: &catalog_path_str,
             settings_path: &settings_path_str,
-            legacy_settings_import_hint: legacy_settings_import_hint.as_deref(),
             repositories: &repo_summaries,
             remote_hosts: &remote_host_summaries,
             allowed_https_origins: &merged_origins,
@@ -1596,7 +1560,6 @@ struct ReadinessInfo<'a> {
     browse_root: Option<&'a str>,
     catalog_path: &'a str,
     settings_path: &'a str,
-    legacy_settings_import_hint: Option<&'a str>,
     repositories: &'a [serde_json::Value],
     remote_hosts: &'a [serde_json::Value],
     allowed_https_origins: &'a [String],
@@ -1634,9 +1597,6 @@ fn emit_readiness(info: ReadinessInfo<'_>) -> Result<(), CliError> {
             "settings_path".to_owned(),
             json!(redact_text(info.settings_path)),
         );
-        if let Some(hint) = info.legacy_settings_import_hint {
-            data.insert("legacy_settings_import_hint".to_owned(), json!(hint));
-        }
         data.insert("repositories".to_owned(), json!(info.repositories));
         data.insert("remote_hosts".to_owned(), json!(info.remote_hosts));
         data.insert(
@@ -1677,9 +1637,6 @@ fn emit_readiness(info: ReadinessInfo<'_>) -> Result<(), CliError> {
         if let Some(pub_port) = info.public_port {
             writeln!(stdout, "Public port: {pub_port}")?;
         }
-        if let Some(hint) = info.legacy_settings_import_hint {
-            writeln!(stdout, "Note: {hint}")?;
-        }
         if info.allow_unsafe_wal_mount {
             writeln!(
                 stdout,
@@ -1703,10 +1660,6 @@ fn emit_readiness(info: ReadinessInfo<'_>) -> Result<(), CliError> {
         )?;
     }
     stdout.flush()?;
-    if let Some(hint) = info.legacy_settings_import_hint {
-        let mut stderr = io::stderr().lock();
-        let _ = writeln!(stderr, "Note: {hint}");
-    }
     if info.allow_unsafe_wal_mount || info.has_non_local_wal_mount {
         let diag = json!({
             "event": if info.allow_unsafe_wal_mount {

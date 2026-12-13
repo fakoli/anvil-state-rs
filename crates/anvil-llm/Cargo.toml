@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Strictly opt-in LLM augmentation providers (HTTP, subscription CLI, recorded fixtures) and proof-gaming / critic evaluation benchmarks for Anvil State-RS"
+description = "Opt-in LLM providers for Anvil State-RS (HTTP, subscription CLI, recorded fixtures)"
 
 [dependencies]
 anvil-core.workspace = true
@@ -23,10 +23,6 @@ libc.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "macros", "io-util", "time"] }
-
-[[test]]
-name = "proof_gaming"
-path = "../../benchmarks/proof_gaming.rs"
 
 [lints]
 workspace = true
