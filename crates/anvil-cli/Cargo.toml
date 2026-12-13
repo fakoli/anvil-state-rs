@@ -11,6 +11,7 @@ name = "anvil-rs"
 path = "src/main.rs"
 
 [dependencies]
+anvil-actions.workspace = true
 anvil-core.workspace = true
 anvil-git.workspace = true
 anvil-mcp.workspace = true

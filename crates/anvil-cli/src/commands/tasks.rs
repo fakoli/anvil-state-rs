@@ -6,36 +6,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::time::Duration;
 
+use anvil_actions::claims::{self, ClaimRequest, ClaimResult};
 use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
-    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, AttemptClaimSnapshot,
-    AttemptEvidenceSnapshot, AttemptViewInput, CapturedCommandProof, ClaimBoundProofRequirement,
-    ClaimGitContext, ClaimId, ClaimStatus, CommandProof, CommandRunner, CommandSpec,
-    DelegatedReviewGateInput, DependencyGraph, DiffProof, EvidenceBundle, EvidenceCategory,
+    AcceptanceDecision, ActorId, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptViewInput,
+    CapturedCommandProof, ClaimId, ClaimStatus, CommandProof, DependencyGraph, EvidenceCategory,
     EvidenceGateSubmission, EvidencePreflightInput, LocalCommandRunner, PacketClaimRef,
-    PacketDependencyRef, PacketError, ParsedPrd, PrdId, PrdStatus, ProofId, ProofKind,
-    RequiredProofSpec, ReviewTierThresholds, ReviewerReceipt, TaskEvidenceContract, TaskId,
-    TaskPriority, TaskStatus, TaskType, Timestamp, TrustList, VerificationContract,
-    VerificationOutcome, VerificationRequest, WorkPacketInput, WorktreeKind, canonical_json_bytes,
-    detect_cycle, enforce_evidence_gate, evaluate_delegated_review_receipts,
-    is_collect_only_test_command, load_or_create_signer, normalize_conflict_path,
-    preview_evidence_gate, project_evidence_preflight, redact_json_value, redact_text,
-    render_attempt_view, render_work_packet, sha256_hex, sign_acceptance_proof,
-    verify_task_commands_outcome,
+    PacketDependencyRef, PacketError, PrdId, ProofId, ProofKind, RequiredProofSpec,
+    ReviewTierThresholds, ReviewerReceipt, TaskId, TaskPriority, TaskStatus, TaskType, Timestamp,
+    TrustList, VerificationContract, VerificationOutcome, VerificationRequest, WorkPacketInput,
+    WorktreeKind, canonical_json_bytes, detect_cycle, load_or_create_signer,
+    normalize_conflict_path, preview_evidence_gate, project_evidence_preflight, redact_json_value,
+    redact_text, render_attempt_view, render_work_packet, sha256_hex, verify_task_commands_outcome,
 };
-use anvil_git::{
-    ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitError,
-    GitRepo, IsolationAction, PreparedClaimWorktree, PriorClaimWorktree, prepare_claim_worktree,
-    rollback_created_claim_worktree,
-};
+use anvil_git::{ClaimIsolationMode, IsolationAction};
 use anvil_store::{
-    AttestProgressInput, ClaimTaskInput, ClaimView, ConflictHolderDiagnostics, ConflictKind,
-    ConflictLockView, CreateTaskInput, ReadOnlyStore, RecordEvidenceAttemptInput,
-    RecordProgressInput, RenewClaimInput, RenewalOutcome, Store, StoreError, TaskView,
-    TransitionTaskInput, decode_conflict_group_lock, encode_conflict_group_lock,
-    normalize_conflict_group_id, validate_lease_window,
+    AttestProgressInput, ClaimView, ConflictHolderDiagnostics, ConflictKind, ConflictLockView,
+    CreateTaskInput, ReadOnlyStore, RecordProgressInput, RenewClaimInput, RenewalOutcome, Store,
+    TaskView, TransitionTaskInput, decode_conflict_group_lock, encode_conflict_group_lock,
+    normalize_conflict_group_id,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -172,7 +162,7 @@ pub enum TaskCommand {
     Progress(ProgressArgs),
     /// Renew an active claim lease (alias for `anvil-rs renew`).
     Renew(RenewArgs),
-    /// Voluntarily release an active claim (alias for `anvil-rs release`).
+    /// Release an active claim (alias for `anvil-rs release`).
     Release(ReleaseArgs),
     /// Render work packet or `--attempt` view (alias for `anvil-rs packet`).
     Packet(PacketArgs),
@@ -266,6 +256,10 @@ pub struct ClaimArgs {
     /// Explicit claim ID (`CLM-...`). Generated deterministically if omitted.
     #[arg(long)]
     pub claim_id: Option<String>,
+
+    /// Acknowledge the forced release of your previous claim before reclaiming this task.
+    #[arg(long, value_name = "CLAIM_ID")]
+    pub acknowledge_release: Option<String>,
 
     /// Lease TTL in seconds (defaults to configured `default_lease_secs`).
     #[arg(long)]
@@ -365,12 +359,16 @@ pub struct ReapArgs {}
 
 #[derive(Debug, Args)]
 pub struct ReleaseArgs {
-    /// Claim ID to voluntarily release.
+    /// Claim ID to release.
     pub claim_id: String,
 
-    /// Release reason recorded in the event log.
-    #[arg(long, default_value = "released via cli")]
-    pub reason: String,
+    /// Allow an operator to release another holder's claim. Requires --reason.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Release reason recorded in the event log. Required with --force.
+    #[arg(long)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -517,45 +515,7 @@ fn resolve_claim_for_task(
     )))
 }
 
-pub(crate) fn build_task_evidence_contract(
-    task: &TaskView,
-    parsed_prd: Option<&ParsedPrd>,
-    strict_evidence: bool,
-) -> TaskEvidenceContract {
-    let bare = task.task_id.bare_part();
-    let parsed_task = parsed_prd.and_then(|p| p.tasks.iter().find(|t| t.id.as_str() == bare));
-
-    let required_proofs: Vec<ClaimBoundProofRequirement> = task
-        .verification_contract
-        .required_commands
-        .iter()
-        .map(|cmd| ClaimBoundProofRequirement {
-            spec: RequiredProofSpec {
-                kind: ProofKind::Command,
-                label: format!("`{cmd}` exits 0"),
-                command: Some(cmd.clone()),
-                passing_exit_codes: vec![0],
-            },
-            claim: None,
-        })
-        .collect();
-
-    TaskEvidenceContract {
-        task_id: task.task_id.clone(),
-        title: task.title.clone(),
-        description: parsed_task
-            .map(|t| t.description.clone())
-            .unwrap_or_default(),
-        verification: task.verification_contract.clone(),
-        required_proofs,
-        required_evidence: Vec::new(),
-        claims: parsed_task.map(|t| t.claims.clone()).unwrap_or_default(),
-        artifact_assertions: parsed_task
-            .map(|t| t.artifact_assertions.clone())
-            .unwrap_or_default(),
-        strict_evidence,
-    }
-}
+pub(crate) use anvil_actions::submit::build_task_evidence_contract;
 
 pub fn handle_task(
     args: TaskArgs,
@@ -889,133 +849,7 @@ const fn isolation_action_label(action: IsolationAction) -> &'static str {
     }
 }
 
-fn should_skip_git_for_known_store_rejection(
-    store: &Store,
-    task: &TaskView,
-    claim_id: &ClaimId,
-    now: Timestamp,
-) -> Result<bool, CliError> {
-    match store.get_claim(claim_id) {
-        Ok(_) => return Ok(true),
-        Err(StoreError::NotFound { .. }) => {}
-        Err(err) => return Err(err.into()),
-    }
-    if !matches!(
-        task.status,
-        TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::InProgress | TaskStatus::NeedsReview
-    ) {
-        return Ok(true);
-    }
-    let conflicts = store.inspect_claim_conflicts(&task.task_id, now)?;
-    if conflicts.iter().any(|c| !c.stale_reapable) {
-        return Ok(true);
-    }
-    if store.get_prd(&task.prd_id)?.status != PrdStatus::Approved {
-        return Ok(true);
-    }
-    for dep_id in &task.depends_on {
-        match store.get_task(dep_id) {
-            Ok(dependency) if dependency.status == TaskStatus::Done => {}
-            Ok(_) | Err(StoreError::NotFound { .. }) => return Ok(true),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(false)
-}
-
-fn previous_worktree(
-    claim: &ClaimView,
-    now: Timestamp,
-) -> Result<Option<PriorClaimWorktree>, CliError> {
-    let resumable = match claim.status {
-        ClaimStatus::Released | ClaimStatus::Expired | ClaimStatus::Superseded => true,
-        ClaimStatus::Active => now >= claim.lease_expires_at || now >= claim.max_expires_at,
-        ClaimStatus::Completed => false,
-    };
-    if !resumable || claim.worktree_kind != Some(WorktreeKind::AnvilManaged) {
-        return Ok(None);
-    }
-    checkout_record(claim).map(Some)
-}
-
-pub(super) fn checkout_record(claim: &ClaimView) -> Result<PriorClaimWorktree, CliError> {
-    let (Some(context), Some(branch)) = (&claim.git_context, &claim.branch) else {
-        return Err(CliError::InvalidInput(format!(
-            "Cannot verify ownership of the worktree for {}. Inspect the earlier branch and worktree before continuing.",
-            claim.task_id
-        )));
-    };
-    Ok(PriorClaimWorktree {
-        branch: branch.clone(),
-        worktree_root: PathBuf::from(&context.worktree_root),
-        repository_id: context.repository_id.clone(),
-    })
-}
-
-fn prepare_claim_git_isolation(
-    task: &TaskView,
-    args: &ClaimArgs,
-    ws: &ResolvedWorkspace,
-    mode: ClaimIsolationMode,
-    previous: Option<PriorClaimWorktree>,
-    git_config: &GitCommandConfig,
-) -> Result<Option<(GitRepo, PreparedClaimWorktree)>, CliError> {
-    let repo = match GitRepo::discover(ws.working_dir.canonicalize()?) {
-        Ok(repo) => repo,
-        Err(GitError::NotARepository { .. })
-            if mode == ClaimIsolationMode::Auto
-                && args.base_ref.is_none()
-                && previous.is_none() =>
-        {
-            if args
-                .worktree_kind
-                .is_some_and(|kind| WorktreeKind::from(kind) != WorktreeKind::Primary)
-            {
-                return Err(CliError::InvalidInput(
-                    "A linked worktree requires Git. Retry without --worktree-kind.".to_owned(),
-                ));
-            }
-            return Ok(None);
-        }
-        Err(err) => return Err(err.into()),
-    };
-    let target_kind = if previous.is_none() && repo.worktree_kind() == WorktreeKind::LinkedHarness {
-        WorktreeKind::LinkedHarness
-    } else {
-        WorktreeKind::AnvilManaged
-    };
-    if let Some(explicit_kind) = args.worktree_kind.map(WorktreeKind::from)
-        && explicit_kind != target_kind
-    {
-        return Err(CliError::InvalidInput(format!(
-            "This claim requires a {target_kind} worktree. Retry without --worktree-kind."
-        )));
-    }
-
-    let mut request = ClaimWorktreeRequest::new(ClaimIsolationInput {
-        task_id: task.task_id.clone(),
-        task_title: task.title.clone(),
-        mode,
-        custom_worktree_path: args.worktree_path.clone(),
-    });
-    request.base_ref = args.base_ref.clone();
-    request.previous = previous;
-    request.git_config = git_config.clone();
-    let prepared = prepare_claim_worktree(&repo, &request)?;
-    Ok(Some((repo, prepared)))
-}
-
-fn claim_git_context(prepared: &PreparedClaimWorktree) -> Result<ClaimGitContext, CliError> {
-    let worktree_root = prepared.worktree_root.to_str().ok_or_else(|| {
-        CliError::InvalidInput("The worktree path must be valid UTF-8.".to_owned())
-    })?;
-    Ok(ClaimGitContext {
-        worktree_root: worktree_root.to_owned(),
-        repository_id: prepared.repository_id.clone(),
-        start_sha: prepared.start_sha.clone(),
-        base_sha: prepared.base_sha.clone(),
-    })
-}
+pub(super) use anvil_actions::claims::checkout_record;
 
 pub fn handle_claim(
     args: ClaimArgs,
@@ -1025,58 +859,15 @@ pub fn handle_claim(
 ) -> Result<(String, Value), CliError> {
     let store = Store::open(&ws.state_dir)?;
     let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
-    let preparation = store.lock_claim_preparation(&task_id)?;
-    let now = now.max(Timestamp::now());
-    let task = store.get_task(&task_id)?;
     let holder = resolve_actor(global.actor.as_deref(), "agent")?;
-
-    let claim_id = match args.claim_id {
-        Some(ref raw) => ClaimId::new(raw)?,
-        None => {
-            let seed = format!("{task_id}:{holder}:{}", now.to_rfc3339_z());
-            let digest = sha256_hex(seed.as_bytes());
-            let short = digest.get(..12).unwrap_or("000000000000");
-            ClaimId::new(format!("CLM-{short}"))?
-        }
-    };
-
-    let lease_ttl_secs = args
-        .ttl_secs
-        .unwrap_or_else(|| i64::try_from(ws.config.default_lease_secs).unwrap_or(1800));
-    let default_max_age = i64::try_from(ws.config.max_claim_age_secs)
-        .unwrap_or(7200)
-        .max(lease_ttl_secs)
-        .min(lease_ttl_secs.saturating_mul(4));
-    let max_claim_age_secs = args.max_age_secs.unwrap_or(default_max_age);
-    validate_lease_window(lease_ttl_secs, max_claim_age_secs)?;
-
-    // Validate & normalize harness/session/session_tag identity BEFORE creating any Git
-    // worktree or branch so invalid identity inputs can never leak a newly created worktree.
+    let worktree_kind = args.worktree_kind.map(WorktreeKind::from);
     let identity = build_claim_identity(
         &ws.working_dir,
         args.harness.as_deref(),
         args.session_id.as_deref(),
         global.session_tag.as_deref(),
-        args.worktree_kind.map(WorktreeKind::from),
+        worktree_kind,
     )?;
-
-    let mut input = ClaimTaskInput {
-        task_id: task_id.clone(),
-        claim_id: claim_id.clone(),
-        holder,
-        lease_ttl_secs,
-        max_claim_age_secs,
-        identity,
-        now,
-    };
-
-    let skip_git = should_skip_git_for_known_store_rejection(&store, &task, &claim_id, now)?;
-    let latest = store.latest_claim_for_task(&task_id)?;
-    let generation = latest
-        .as_ref()
-        .map_or(0, |claim| claim.generation)
-        .checked_add(1)
-        .ok_or_else(|| CliError::InvalidInput("Claim generation overflow".to_owned()))?;
     let mode = if args.shared_tree {
         ClaimIsolationMode::SharedTree
     } else if args.worktree || args.worktree_path.is_some() {
@@ -1084,88 +875,35 @@ pub fn handle_claim(
     } else {
         ClaimIsolationMode::Auto
     };
-    let git_config = GitCommandConfig::default();
-    let git = if skip_git {
-        None
-    } else {
-        // Count every lease for generation checks, but resume only an actual
-        // checkout. A state-only lease can neither grant nor erase custody.
-        let checkout = match latest {
-            Some(lease) if lease.git_context.is_none() => {
-                store.latest_git_claim_for_task(&task_id)?
-            }
-            other => other,
-        };
-        let previous = checkout
-            .as_ref()
-            .map(|claim| previous_worktree(claim, now))
-            .transpose()?
-            .flatten();
-        prepare_claim_git_isolation(&task, &args, ws, mode, previous, &git_config)?
-    };
-    let prepared = git.as_ref().map(|(_, prepared)| prepared);
-    if let Some(worktree) = prepared {
-        input.identity.worktree_kind = Some(worktree.worktree_kind);
-        // A bounded fetch may still take longer than a short requested lease.
-        input.now = now.max(Timestamp::now());
-    }
-    let acquired = if skip_git {
-        // If contention cleared after preflight, require a retry with Git preparation.
-        store
-            .reject_unprepared_claim(input, &preparation)
-            .map_err(CliError::from)
-    } else {
-        prepared
-            .map(claim_git_context)
-            .transpose()
-            .and_then(|context| {
-                let branch = prepared.and_then(|worktree| worktree.branch.clone());
-                store
-                    .claim_prepared_task(input, branch, context, generation, &preparation)
-                    .map_err(CliError::from)
-            })
-    };
-    let ev = match acquired {
-        Ok(ev) => ev,
-        Err(primary) => {
-            if let Some((repo, prepared)) = &git
-                && prepared.created
-            {
-                // The log is authoritative. A failed projection or interrupted
-                // append can leave a durable claim even if SQLite cannot see it.
-                let rollback_error = if matches!(
-                    primary,
-                    CliError::Store(
-                        StoreError::Io(_) | StoreError::ProjectionFailedAfterLog { .. }
-                    )
-                ) {
-                    Some(format!(
-                        "Claim persistence is uncertain. Inspect the event log and claim {claim_id} before removing {}.",
-                        prepared.worktree_root.display()
-                    ))
-                } else {
-                    rollback_created_claim_worktree(repo, prepared, &git_config)
-                        .err()
-                        .map(|err| err.to_string())
-                };
-                if let Some(rollback_error) = rollback_error {
-                    return Err(CliError::ClaimRollbackFailed {
-                        primary_code: primary.code(),
-                        message: primary.to_string(),
-                        rollback_error,
-                    });
-                }
-            }
-            return Err(primary);
-        }
-    };
-
-    let claim = store.get_claim(&claim_id)?;
+    let ClaimResult {
+        event,
+        claim,
+        worktree,
+    } = claims::claim(
+        &store,
+        ClaimRequest {
+            task_id,
+            holder,
+            claim_id: args.claim_id.map(ClaimId::new).transpose()?,
+            acknowledge_release: args.acknowledge_release.map(ClaimId::new).transpose()?,
+            identity,
+            ttl_secs: args.ttl_secs,
+            max_age_secs: args.max_age_secs,
+            config: &ws.config,
+            now,
+            working_dir: &ws.working_dir,
+            mode,
+            worktree_path: args.worktree_path,
+            base_ref: args.base_ref,
+            worktree_kind,
+        },
+    )?;
+    let prepared = worktree.as_ref();
     let context = claim.git_context.as_ref();
     let dirty_paths = prepared.map_or(&[][..], |worktree| worktree.dirty_paths.as_slice());
     let mut text = format!(
         "Claimed {} as {} (gen={}, expires {})",
-        task_id, claim.claim_id, claim.generation, claim.lease_expires_at
+        claim.task_id, claim.claim_id, claim.generation, claim.lease_expires_at
     );
     if let Some(worktree) = prepared {
         let _ = write!(
@@ -1204,7 +942,7 @@ pub fn handle_claim(
     Ok((
         text,
         json!({
-            "event_id": ev.id,
+            "event_id": event.id,
             "claim": claim,
             "isolation_mode": isolation_mode_label(mode),
             "isolation_action": prepared.map_or("non_git", |worktree| isolation_action_label(worktree.action)),
@@ -1234,9 +972,17 @@ pub fn handle_progress(
     let store = Store::open(&ws.state_dir)?;
     let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
-    let claim_id = resolve_claim_for_task(&store, &task, args.claim.as_deref())?;
     let actor = resolve_actor(global.actor.as_deref(), "agent")?;
     let session_id = args.session_id.or_else(crate::workspace::detect_session_id);
+    let claim_id = claims::check_holder_with_identity(
+        &store,
+        &task,
+        &actor,
+        args.claim.as_deref(),
+        now,
+        args.expected_generation,
+        session_id.as_deref(),
+    )?;
 
     if args.attest {
         let claim = store.get_claim(&claim_id)?;
@@ -1307,14 +1053,17 @@ pub fn handle_renew(
     let lease_ttl_secs = args
         .ttl_secs
         .unwrap_or_else(|| i64::try_from(ws.config.default_lease_secs).unwrap_or(1800));
-    let outcome = store.renew_claim(RenewClaimInput {
-        claim_id: claim_id.clone(),
-        actor,
-        expected_generation: args.expected_generation,
-        session_id,
-        lease_ttl_secs,
-        now,
-    })?;
+    let outcome = claims::renew(
+        &store,
+        RenewClaimInput {
+            claim_id: claim_id.clone(),
+            actor,
+            expected_generation: args.expected_generation,
+            session_id,
+            lease_ttl_secs,
+            now,
+        },
+    )?;
     let claim = store.get_claim(&claim_id)?;
     match outcome {
         RenewalOutcome::Renewed { event, .. } => {
@@ -1384,7 +1133,7 @@ pub fn handle_release(
     let store = Store::open(&ws.state_dir)?;
     let claim_id = ClaimId::new(args.claim_id)?;
     let actor = resolve_actor(global.actor.as_deref(), "agent")?;
-    let ev = store.release_claim(&claim_id, args.reason, actor, now)?;
+    let ev = claims::release(&store, &claim_id, args.reason, actor, now, args.force)?;
     let claim = store.get_claim(&claim_id)?;
     let text = format!("Released {} (task {})", claim.claim_id, claim.task_id);
     Ok((
@@ -1763,6 +1512,22 @@ pub fn handle_evidence_preflight(
     ))
 }
 
+fn action_error(mut refusal: anvil_actions::Refusal) -> CliError {
+    use anvil_actions::submit::GateDetail;
+    let Some(gate) = refusal.gate.take() else {
+        return refusal.into();
+    };
+    let details = match *gate {
+        GateDetail::RejectedCommand(command) => json!({"rejected_command": command}),
+        GateDetail::Evidence(report) => json!(report),
+        GateDetail::Delegated(report) => json!(report),
+    };
+    CliError::GateRejected {
+        message: refusal.to_string(),
+        details,
+    }
+}
+
 pub fn handle_submit(
     args: SubmitArgs,
     global: &GlobalOpts,
@@ -1770,203 +1535,39 @@ pub fn handle_submit(
     now: Timestamp,
 ) -> Result<(String, Value), CliError> {
     let store = Store::open(&ws.state_dir)?;
-    let status = store.status()?;
     let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
-    let claim_id = resolve_claim_for_task(&store, &task, args.claim.as_deref())?;
-    let actor = resolve_actor(global.actor.as_deref(), "agent")?;
-    let runner = LocalCommandRunner;
-
-    // Anti-gaming reject collect-only pytest commands before running anything.
-    for cmd in &args.cmds {
-        if is_collect_only_test_command(cmd) {
-            return Err(CliError::GateRejected {
-                message: format!(
-                    "rejected collect-only test command '{cmd}'; real test execution is required"
-                ),
-                details: json!({ "rejected_command": cmd }),
-            });
-        }
-    }
-
-    let timeout_secs = args
-        .timeout_secs
-        .unwrap_or(ws.config.max_command_timeout_secs)
-        .max(1);
-    let mut attempt_inputs = Vec::with_capacity(args.cmds.len());
-    let mut command_proofs = Vec::with_capacity(args.cmds.len());
-    for (idx, cmd) in args.cmds.iter().enumerate() {
-        let exec = runner.run(&CommandSpec {
-            command: cmd.clone(),
-            cwd: ws.working_dir.clone(),
-            timeout: Duration::from_secs(timeout_secs),
-            max_output_bytes: task.verification_contract.max_output_bytes.max(1024),
-        })?;
-        let seed = format!(
-            "{task_id}:{claim_id}:{idx}:{cmd}:{}:{}",
-            now.to_rfc3339_z(),
-            exec.duration_ms
-        );
-        let short = sha256_hex(seed.as_bytes());
-        let suffix = short.get(..12).unwrap_or("000000000000");
-        let proof_id = ProofId::new(format!("PRF-cmd-{suffix}"))?;
-        let attempt_id = ProofId::new(format!("PRF-att-{suffix}"))?;
-        let stdout_sha256 = sha256_hex(&exec.stdout);
-        let stderr_sha256 = sha256_hex(&exec.stderr);
-
-        // Collect every passing and failing attempt with exact duration_ms (`R007`) for atomic batch persistence.
-        attempt_inputs.push(RecordEvidenceAttemptInput {
-            attempt_id,
-            task_id: task_id.clone(),
-            claim_id: claim_id.clone(),
-            actor: actor.clone(),
-            command: cmd.clone(),
-            exit_code: exec.exit_code,
-            passed: exec.exit_code == 0,
-            duration_ms: exec.duration_ms,
-            stdout_sha256: stdout_sha256.clone(),
-            stderr_sha256: stderr_sha256.clone(),
-            working_dir_rel: None,
-            now,
-        });
-
-        command_proofs.push(CommandProof {
-            id: proof_id,
-            command: cmd.clone(),
-            exit_code: exec.exit_code,
-            stdout_sha256,
-            stderr_sha256,
-            duration_ms: exec.duration_ms,
-            recorded_at: now,
-            working_dir_rel: None,
-        });
-    }
-
-    let mut diff_proofs = Vec::new();
-    let mut normalized_files = Vec::new();
-    if !args.diff_files.is_empty() {
-        for f in &args.diff_files {
-            normalized_files.push(normalize_conflict_path(f)?);
-        }
-        let digest = sha256_hex(normalized_files.join("\n").as_bytes());
-        let diff_seed = format!("{task_id}:{claim_id}:diff:{}:{digest}", now.to_rfc3339_z());
-        let diff_hash = sha256_hex(diff_seed.as_bytes());
-        let diff_suffix = diff_hash.get(..12).unwrap_or("000000000000");
-        let (base_commit, head_commit) = GitRepo::discover(&ws.working_dir)
-            .ok()
-            .and_then(|repo| {
-                let head = repo.rev_parse_commit("HEAD").ok()?;
-                let base = repo
-                    .rev_parse_commit("main")
-                    .or_else(|_| repo.rev_parse_commit("master"))
-                    .ok()
-                    .filter(|default_sha| default_sha != &head)
-                    .and_then(|default_sha| {
-                        repo.merge_base(&default_sha, &head)
-                            .ok()
-                            .or(Some(default_sha))
-                    })
-                    .or_else(|| repo.rev_parse_commit("HEAD~1").ok());
-                Some((base, Some(head)))
-            })
-            .unwrap_or((None, None));
-        diff_proofs.push(DiffProof {
-            id: ProofId::new(format!("PRF-diff-{diff_suffix}"))?,
-            base_commit,
-            head_commit,
-            files_changed: normalized_files.clone(),
-            diff_sha256: digest,
-            recorded_at: now,
-        });
-    }
-
-    let bundle = EvidenceBundle {
-        command_proofs,
-        diff_proofs,
-        assertion_proofs: Vec::new(),
-    };
-    let digest = bundle.digest()?;
-    let category: EvidenceCategory = args.category.into();
-
     let parsed_prd = try_load_parsed_prd(ws, &task.prd_id);
-    let contract = build_task_evidence_contract(
-        &task,
-        parsed_prd.as_ref(),
-        status.policy.strict_evidence_gate,
-    );
-
-    // Non-completion evidence categories (`diagnostic`, `blocked`, `advisory`) NEVER satisfy
-    // completion claims or transition the task to `needs_review` (`R006`, voice-incident rule).
-    // Persist all captured command attempts atomically in one batch before rejecting.
-    if !matches!(
-        category,
-        EvidenceCategory::Completion | EvidenceCategory::PromotionQuality
-    ) {
-        let _ = store.record_evidence_attempts_batch(attempt_inputs)?;
-        let gate_preview = preview_evidence_gate(
-            &contract,
-            Some(&EvidenceGateSubmission {
-                evidence_id: format!("NONCOMPLETION-{claim_id}"),
-                claim_id: claim_id.clone(),
-                submitted_by: actor,
-                category,
-                bundle,
-                verified_proof: None,
-                commands_run: args.cmds,
-                files_changed: normalized_files,
-                pr_url: None,
-                output_excerpt: None,
-                known_limitations: None,
-            }),
-            None,
-            &ws.checkout_root,
-        )?;
-        return Err(CliError::GateRejected {
-            message: format!(
-                "evidence category '{category:?}' cannot satisfy completion claims or submit {task_id} to needs_review; command attempts were recorded losslessly"
-            ),
-            details: serde_json::to_value(gate_preview)?,
-        });
-    }
-
-    let ev = store.submit_evidence_with_attempts(
-        &task_id,
-        &claim_id,
-        attempt_inputs,
-        bundle.clone(),
-        actor.clone(),
-        now,
-    )?;
-
-    let gate_preview = preview_evidence_gate(
-        &contract,
-        Some(&EvidenceGateSubmission {
-            evidence_id: ev.id.to_string(),
-            claim_id: claim_id.clone(),
-            submitted_by: actor,
-            category,
-            bundle,
-            verified_proof: None,
-            commands_run: args.cmds,
-            files_changed: normalized_files,
-            pr_url: None,
-            output_excerpt: None,
-            known_limitations: None,
-        }),
-        None,
-        &ws.checkout_root,
-    )?;
-
-    let text = format!("Submitted evidence for {task_id}/{claim_id} (digest={digest})");
+    let session_id = crate::workspace::detect_session_id();
+    let submission = anvil_actions::submit::Submission {
+        task_id: &task_id,
+        claim: args.claim.as_deref(),
+        actor: resolve_actor(global.actor.as_deref(), "agent")?,
+        session_id: session_id.as_deref(),
+        commands: args.cmds,
+        diff_files: args.diff_files,
+        category: args.category.into(),
+        timeout_secs: args
+            .timeout_secs
+            .unwrap_or(ws.config.max_command_timeout_secs),
+        working_dir: &ws.working_dir,
+        checkout_root: &ws.checkout_root,
+        parsed_prd: parsed_prd.as_ref(),
+    };
+    let submitted = anvil_actions::submit::submit(&store, submission, now).map_err(action_error)?;
     Ok((
-        text,
+        format!(
+            "Submitted evidence for {task_id}/{} (digest={})",
+            submitted.claim_id, submitted.evidence_digest
+        ),
         json!({
-            "event_id": ev.id,
+            "event_id": submitted.event_id,
             "task_id": task_id,
-            "claim_id": claim_id,
-            "evidence_digest": digest,
+            "claim_id": submitted.claim_id,
+            "commit_sha": submitted.commit_sha,
+            "evidence_digest": submitted.evidence_digest,
             "status": TaskStatus::NeedsReview,
-            "evidence_gate_preview": gate_preview,
+            "evidence_gate_preview": submitted.gate_preview,
         }),
     ))
 }
@@ -2072,7 +1673,6 @@ pub fn handle_apply(
     }
 
     let store = Store::open(&ws.state_dir)?;
-    let status = store.status()?;
     let reviewer = resolve_actor(
         args.reviewer.as_deref().or(global.actor.as_deref()),
         "human:reviewer",
@@ -2124,7 +1724,6 @@ pub fn handle_apply(
         let raw_tid = &args.task_ids[0];
         let res = apply_single_task(
             &store,
-            &status,
             ws,
             global,
             raw_tid,
@@ -2153,7 +1752,6 @@ pub fn handle_apply(
     for raw_tid in &args.task_ids {
         match apply_single_task(
             &store,
-            &status,
             ws,
             global,
             raw_tid,
@@ -2212,7 +1810,6 @@ pub fn handle_apply(
 #[allow(clippy::too_many_arguments)]
 fn apply_single_task(
     store: &Store,
-    status: &anvil_store::ProjectStatus,
     ws: &ResolvedWorkspace,
     global: &GlobalOpts,
     raw_task_id: &str,
@@ -2232,169 +1829,39 @@ fn apply_single_task(
     let task_id = resolve_task_id(store, raw_task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
     let claim_id = resolve_claim_for_task(store, &task, explicit_claim)?;
-    let claim = store.get_claim(&claim_id)?;
-
-    let evidence = store.get_evidence_bundle(&task_id, &claim_id)?;
-    let evidence_digest = evidence.digest()?;
-    let latest_vp = store.get_latest_verified_proof(&task_id, &claim_id)?;
-
-    // Enforce the exact same shared evidence gate predicate as `evidence-preflight` on approval!
-    if decision == AcceptanceDecision::Approved {
-        let parsed_prd = try_load_parsed_prd(ws, &task.prd_id);
-        let contract = build_task_evidence_contract(
-            &task,
-            parsed_prd.as_ref(),
-            status.policy.strict_evidence_gate,
-        );
-        let cmds: Vec<String> = evidence
-            .command_proofs
-            .iter()
-            .map(|p| p.command.clone())
-            .collect();
-        let files: Vec<String> = evidence
-            .diff_proofs
-            .iter()
-            .flat_map(|d| d.files_changed.clone())
-            .collect();
-        let gate_report = enforce_evidence_gate(
-            &contract,
-            Some(&EvidenceGateSubmission {
-                evidence_id: format!("APPLY-{claim_id}"),
-                claim_id: claim_id.clone(),
-                submitted_by: claim.holder.clone(),
-                category: EvidenceCategory::Completion,
-                bundle: evidence.clone(),
-                verified_proof: latest_vp.clone(),
-                commands_run: cmds,
-                files_changed: files,
-                pr_url: None,
-                output_excerpt: None,
-                known_limitations: None,
-            }),
-            None,
-            &ws.checkout_root,
-        )?;
-        if !gate_report.passed {
-            return Err(CliError::GateRejected {
-                message: format!(
-                    "evidence gate blocked approval of {task_id}: {}",
-                    gate_report.blocking_reasons.join("; ")
-                ),
-                details: serde_json::to_value(gate_report)?,
-            });
-        }
-    }
-
-    let authority = match decision {
-        AcceptanceDecision::Rejected => None,
-        AcceptanceDecision::Approved => match (delegated_policy_id, all_receipts) {
-            (Some(policy_id), Some(receipts)) => {
-                // On single-task apply, pass EVERY receipt verbatim so mismatched task receipts
-                // fail loudly; on multi-task batch apply, partition by target task_id cleanly.
-                let task_receipts: Vec<ReviewerReceipt> = if is_batch {
-                    receipts
-                        .iter()
-                        .filter(|r| r.receipt.task_id == task_id)
-                        .cloned()
-                        .collect()
-                } else {
-                    receipts.to_vec()
-                };
-                let gate = evaluate_delegated_review_receipts(
-                    &status.policy.delegated_approval,
-                    &DelegatedReviewGateInput {
-                        policy_id: policy_id.to_owned(),
-                        task_id: task_id.clone(),
-                        claim_id: claim_id.clone(),
-                        author: claim.holder.clone(),
-                        evidence_digest: evidence_digest.clone(),
-                        required_angles: Vec::new(),
-                        receipts: task_receipts.clone(),
-                    },
-                );
-                if !gate.passed {
-                    return Err(CliError::GateRejected {
-                        message: format!(
-                            "delegated review receipt gate rejected {task_id}/{claim_id} ({} violation(s))",
-                            gate.violations.len()
-                        ),
-                        details: serde_json::to_value(gate)?,
-                    });
-                }
-                Some(ApprovalAuthority::DelegatedReview {
-                    policy_id: policy_id.to_owned(),
-                    receipts: task_receipts.into_iter().map(|r| r.receipt).collect(),
-                })
-            }
-            _ => Some(ApprovalAuthority::human_confirmed(reviewer.clone())),
-        },
-    };
-
-    let proof_id = ProofId::new(format!(
-        "PRF-acc-{}",
-        sha256_hex(format!("{task_id}:{claim_id}:{}", now.to_rfc3339_z()).as_bytes())
-            .get(..12)
-            .unwrap_or("000000000000")
-    ))?;
-
-    let mut acceptance = AcceptanceProof {
-        id: proof_id,
-        project_id: status.project_id.clone(),
-        prd_id: task.prd_id,
+    let parsed_prd = try_load_parsed_prd(ws, &task.prd_id);
+    validate_proofs_dir_under(&ws.state_dir)?;
+    let request = anvil_actions::apply::Review {
         task_id: task_id.clone(),
         claim_id: claim_id.clone(),
+        reviewer,
         decision,
-        reviewer_id: reviewer.clone(),
-        accepted_at: now,
-        evidence_digest,
-        verified_proof_id: latest_vp.map(|vp| vp.id),
-        rationale,
-        algorithm: String::new(),
-        public_key: String::new(),
-        signer_id: String::new(),
-        signature: String::new(),
-    };
-    sign_acceptance_proof(signer, &mut acceptance)?;
-
-    let _ = validate_proofs_dir_under(&ws.state_dir)?;
-    let review_ev = store.apply_review(
-        acceptance.clone(),
+        signer,
         reviewer_trust,
         verifier_trust,
-        authority.as_ref(),
-        reviewer.clone(),
-        now,
-    )?;
-    let proof_path =
-        export_proof_to_state_dir(&ws.state_dir, &task_id, &review_ev.id, &acceptance)?;
-
-    let mut final_status = match decision {
-        AcceptanceDecision::Approved => TaskStatus::Accepted,
-        AcceptanceDecision::Rejected => TaskStatus::Rejected,
+        rationale,
+        no_complete,
+        delegated_policy_id,
+        receipts: all_receipts,
+        is_batch,
+        checkout_root: &ws.checkout_root,
+        parsed_prd: parsed_prd.as_ref(),
     };
-    let mut completion_event_id = None;
-
-    if decision == AcceptanceDecision::Approved && !no_complete {
-        let complete_ev = store.complete_task(
-            &task_id,
-            &claim_id,
-            reviewer_trust,
-            verifier_trust,
-            reviewer.clone(),
-            now,
-        )?;
-        completion_event_id = Some(complete_ev.id);
-        final_status = TaskStatus::Done;
-    }
-
+    let applied = anvil_actions::apply::apply(store, request, now).map_err(action_error)?;
+    let proof_path = export_proof_to_state_dir(
+        &ws.state_dir,
+        &task_id,
+        &applied.review_event_id,
+        &applied.acceptance,
+    )?;
     Ok(json!({
         "task_id": task_id,
         "claim_id": claim_id,
-        "review_event_id": review_ev.id,
-        "completion_event_id": completion_event_id,
-        "acceptance_proof_id": acceptance.id,
+        "review_event_id": applied.review_event_id,
+        "completion_event_id": applied.completion_event_id,
+        "acceptance_proof_id": applied.acceptance.id,
         "proof_path": proof_path.display().to_string(),
-        "task_status": final_status,
+        "task_status": applied.status,
     }))
 }
 

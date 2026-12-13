@@ -79,9 +79,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil-actions"
+version = "0.1.0"
+dependencies = [
+ "anvil-core",
+ "anvil-git",
+ "anvil-store",
+ "tempfile",
+]
+
+[[package]]
 name = "anvil-cli"
 version = "0.1.0"
 dependencies = [
+ "anvil-actions",
  "anvil-core",
  "anvil-git",
  "anvil-mcp",

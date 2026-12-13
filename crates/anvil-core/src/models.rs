@@ -794,7 +794,7 @@ pub enum EventPayload {
     ClaimReaped(ClaimReapedData),
     /// Lossless evidence capture attempt recorded (passing or failing, exact duration, zero cap).
     EvidenceAttemptRecorded(EvidenceAttemptRecordedData),
-    /// Task completion evidence submitted (`in_progress -> needs_review`).
+    /// Task completion evidence submitted (`claimed | in_progress -> needs_review`).
     EvidenceSubmitted(EvidenceSubmittedData),
     /// Independent `anvil-rs verify` countersigned proof recorded.
     VerificationRecorded(VerificationRecordedData),
@@ -1177,6 +1177,9 @@ pub struct EvidenceSubmittedData {
     pub task_id: TaskId,
     /// Active claim ID.
     pub claim_id: ClaimId,
+    /// Commit checked by the submitting actor, absent for a checkout without a commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
     /// Submitted evidence bundle.
     pub evidence: EvidenceBundle,
 }

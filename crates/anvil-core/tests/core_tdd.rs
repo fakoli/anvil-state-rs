@@ -12,23 +12,16 @@ use anvil_core::{
     DiffProof, Event, EventId, EventPayload, EvidenceBundle, EvidenceGatePolicy,
     LocalCommandRunner, MAX_COMMAND_BYTES, MAX_COMMAND_TIMEOUT_SECS, MAX_VERIFICATION_COMMANDS,
     MIN_DELEGATED_REVIEW_RECEIPTS, PRIVATE_KEY_FILENAME, PrdApprovalLineage, PrdCreatedData,
-    PrdEntity, PrdId, PrdStatus, ProjectId, ProofId, PureTransitionContext, ReviewerReceiptRef,
-    SignerKey, TaskClosure, TaskCompletionInput, TaskEntity, TaskId, TaskReviewInput, TaskStatus,
-    TaskTransitionContext, Timestamp, TransitionError, TrustList, VERIFICATION_FAILED_EVENT_ACTION,
-    VerificationContract, VerificationFailureReport, VerificationOutcome, VerificationRequest,
-    VerifyError, canonical_json_bytes, canonical_json_bytes_with_limits, domain_separated_sha256,
-    fingerprint, load_or_create_signer, normalize_conflict_path, revise_prd, sha256_hex,
-    sign_acceptance_proof, transition_prd, transition_task_accepted_to_done,
-    transition_task_apply_review, transition_task_drafted_to_reviewed,
-    transition_task_in_progress_to_needs_review, transition_task_invalidate_accepted,
-    transition_task_proposed_to_drafted, transition_task_ready_to_claimed,
-    transition_task_record_progress, transition_task_rejected_to_drafted,
-    transition_task_reviewed_to_ready, transition_task_to_blocked, transition_task_to_closed,
-    transition_task_unblock, validate_evidence_submission, validate_invalidate_accepted,
-    validate_prd_transition, validate_task_claim, validate_task_closure, validate_task_completion,
-    validate_task_progress, validate_task_review, validate_task_status_transition,
-    verify_acceptance, verify_bytes, verify_task_commands, verify_task_commands_outcome,
-    verify_verified_proof,
+    PrdEntity, PrdId, PrdStatus, ProjectId, ProofId, ReviewerReceiptRef, SignerKey, TaskClosure,
+    TaskCompletionInput, TaskId, TaskReviewInput, TaskStatus, TaskTransitionContext, Timestamp,
+    TransitionError, TrustList, VERIFICATION_FAILED_EVENT_ACTION, VerificationContract,
+    VerificationFailureReport, VerificationOutcome, VerificationRequest, VerifyError,
+    canonical_json_bytes, canonical_json_bytes_with_limits, domain_separated_sha256, fingerprint,
+    load_or_create_signer, normalize_conflict_path, revise_prd, sha256_hex, sign_acceptance_proof,
+    validate_evidence_submission, validate_invalidate_accepted, validate_prd_transition,
+    validate_task_claim, validate_task_closure, validate_task_completion, validate_task_progress,
+    validate_task_review, validate_task_status_transition, verify_acceptance, verify_bytes,
+    verify_task_commands, verify_task_commands_outcome, verify_verified_proof,
 };
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
@@ -966,8 +959,8 @@ fn make_prd_entity(t0: Timestamp) -> PrdEntity {
     }
 }
 
-fn make_task_entity(t0: Timestamp) -> TaskEntity {
-    TaskEntity {
+fn review_context() -> TaskTransitionContext {
+    TaskTransitionContext {
         project_id: ProjectId::new("anvil-state-rs").unwrap(),
         task_id: TaskId::new("T002").unwrap(),
         prd_id: PrdId::new("PRD-001").unwrap(),
@@ -986,11 +979,8 @@ fn make_task_entity(t0: Timestamp) -> TaskEntity {
         },
         active_claim_id: None,
         active_claim_holder: None,
-        accepted_proof_id: None,
-        status_reason: None,
-        closure: None,
-        created_at: t0,
-        updated_at: t0,
+        prd_lineage: make_lineage(PrdStatus::Approved),
+        unmet_dependencies: Vec::new(),
     }
 }
 
@@ -1025,7 +1015,7 @@ fn make_evidence_for_cmd(cmd: &str, ts: Timestamp) -> EvidenceBundle {
 }
 
 fn make_verified_proof_for_task(
-    task: &TaskEntity,
+    task: &TaskTransitionContext,
     claim_id: &ClaimId,
     verifier: &ActorId,
     evidence: &EvidenceBundle,
@@ -1066,7 +1056,7 @@ fn make_verified_proof_for_task(
 
 #[allow(clippy::too_many_arguments)]
 fn make_signed_acceptance(
-    task: &TaskEntity,
+    task: &TaskTransitionContext,
     claim_id: &ClaimId,
     decision: AcceptanceDecision,
     reviewer: &ActorId,
@@ -1100,7 +1090,7 @@ fn make_signed_acceptance(
 #[allow(clippy::too_many_arguments)]
 fn make_receipt(
     id: &str,
-    task: &TaskEntity,
+    task: &TaskTransitionContext,
     claim_id: &ClaimId,
     evidence_digest: &str,
     reviewer: &str,
@@ -1121,239 +1111,40 @@ fn make_receipt(
 }
 
 #[test]
-fn transitions_pure_entity_lifecycle_with_clock_is_immutable_and_deterministic() {
-    let t0 = sample_ts();
-    let t1 = t0.checked_add_secs(10).unwrap();
-    let t2 = t0.checked_add_secs(20).unwrap();
-    let t3 = t0.checked_add_secs(30).unwrap();
-    let t4 = t0.checked_add_secs(40).unwrap();
-    let t5 = t0.checked_add_secs(50).unwrap();
-    let t6 = t0.checked_add_secs(60).unwrap();
-    let t7 = t0.checked_add_secs(70).unwrap();
-    let t8 = t0.checked_add_secs(80).unwrap();
-    let t9 = t0.checked_add_secs(90).unwrap();
-    let t10 = t0.checked_add_secs(100).unwrap();
-    let t11 = t0.checked_add_secs(110).unwrap();
-
-    let lead = ActorId::new("human:lead").unwrap();
-    let worker = ActorId::new("agent:rust-builder-2").unwrap();
-    let verifier = ActorId::new("agent:verifier").unwrap();
-    let reviewer = ActorId::new("human:reviewer").unwrap();
-    let claim_id = ClaimId::new("CLM-0002").unwrap();
-
-    // Pure PRD transitions with injected clock
-    let prd0 = make_prd_entity(t0);
-    let prd_reviewed = transition_prd(&prd0, PrdStatus::Reviewed, &lead, None, t1).unwrap();
-    assert_eq!(prd0.status, PrdStatus::Draft); // input immutable
-    assert_eq!(prd_reviewed.status, PrdStatus::Reviewed);
-    assert_eq!(prd_reviewed.updated_at, t1);
-    assert_eq!(prd_reviewed.last_reviewed_by, Some(lead.clone()));
-    assert_eq!(prd_reviewed.last_reviewed_at, Some(t1));
-
-    // PRD approval requires explicit confirmed human authority matching actor
+fn transitions_submission_before_progress_requires_the_same_evidence_and_holder() {
+    let mut claimed = make_context(TaskStatus::Claimed, PrdStatus::Approved);
+    let id = ClaimId::new("CLM-0002").unwrap();
+    let author = ActorId::new("author").unwrap();
+    claimed.active_claim_id = Some(id.clone());
+    claimed.active_claim_holder = Some(author.clone());
+    let policy = EvidenceGatePolicy::default();
+    let evidence = make_passing_evidence();
+    validate_evidence_submission(&claimed, &id, &author, &evidence, policy).unwrap();
     assert!(matches!(
-        transition_prd(&prd_reviewed, PrdStatus::Approved, &lead, None, t2),
-        Err(TransitionError::HumanApprovalRequired { .. })
+        validate_evidence_submission(&claimed, &id, &author, &EvidenceBundle::default(), policy),
+        Err(TransitionError::EvidenceGateFailed { .. })
     ));
-    let unconfirmed = ApprovalAuthority::human_unconfirmed(lead.clone());
-    assert!(matches!(
-        transition_prd(
-            &prd_reviewed,
-            PrdStatus::Approved,
-            &lead,
-            Some(&unconfirmed),
-            t2
-        ),
-        Err(TransitionError::HumanApprovalRequired { .. })
-    ));
-    let other_human = ApprovalAuthority::human_confirmed(reviewer.clone());
-    assert!(matches!(
-        transition_prd(
-            &prd_reviewed,
-            PrdStatus::Approved,
-            &lead,
-            Some(&other_human),
-            t2
-        ),
-        Err(TransitionError::HumanApprovalRequired { .. })
-    ));
-    let delegated = ApprovalAuthority::DelegatedReview {
-        policy_id: "wave-1".to_owned(),
-        receipts: Vec::new(),
-    };
-    assert!(matches!(
-        transition_prd(
-            &prd_reviewed,
-            PrdStatus::Approved,
-            &lead,
-            Some(&delegated),
-            t2
-        ),
-        Err(TransitionError::HumanApprovalRequired { .. })
-    ));
-
-    let lead_auth = ApprovalAuthority::human_confirmed(lead.clone());
-    let prd_approved = transition_prd(
-        &prd_reviewed,
-        PrdStatus::Approved,
-        &lead,
-        Some(&lead_auth),
-        t2,
-    )
-    .unwrap();
-    assert_eq!(prd_approved.status, PrdStatus::Approved);
-    assert_eq!(prd_approved.approved_revision, Some(1));
-    assert_eq!(
-        prd_approved.approved_content_sha256.as_deref(),
-        Some(prd_approved.content_sha256.as_str())
+    assert!(
+        validate_evidence_submission(
+            &claimed,
+            &id,
+            &ActorId::new("other").unwrap(),
+            &evidence,
+            policy
+        )
+        .is_err()
     );
-    assert_eq!(
-        prd_approved.approved_material_sha256,
-        prd_approved.material_sha256
+    assert!(
+        validate_task_status_transition(&claimed, TaskStatus::NeedsReview, None, policy).is_err()
     );
-    assert_eq!(prd_approved.updated_at, t2);
-
-    // Pure Task transitions covering proposed -> drafted -> reviewed -> ready -> claimed ->
-    // in_progress -> blocked -> in_progress -> needs_review -> accepted -> done
-    let world = PureTransitionContext {
-        prd_lineage: prd_approved.approval_lineage(),
-        unmet_dependencies: Vec::new(),
-        policy: EvidenceGatePolicy::default(),
-    };
-
-    let task0 = make_task_entity(t0);
-    let task_drafted = transition_task_proposed_to_drafted(&task0, &world, t3).unwrap();
-    assert_eq!(task0.status, TaskStatus::Proposed); // input immutable
-    assert_eq!(task_drafted.status, TaskStatus::Drafted);
-    assert_eq!(task_drafted.updated_at, t3);
-
-    let task_reviewed = transition_task_drafted_to_reviewed(&task_drafted, &world, t4).unwrap();
-    assert_eq!(task_reviewed.status, TaskStatus::Reviewed);
-    assert_eq!(task_reviewed.updated_at, t4);
-
-    let task_ready = transition_task_reviewed_to_ready(&task_reviewed, &world, t5).unwrap();
-    assert_eq!(task_ready.status, TaskStatus::Ready);
-    assert_eq!(task_ready.updated_at, t5);
-
-    let task_claimed =
-        transition_task_ready_to_claimed(&task_ready, &world, claim_id.clone(), worker.clone(), t6)
-            .unwrap();
-    assert_eq!(task_claimed.status, TaskStatus::Claimed);
-    assert_eq!(task_claimed.active_claim_id, Some(claim_id.clone()));
-    assert_eq!(task_claimed.active_claim_holder, Some(worker.clone()));
-    assert_eq!(task_claimed.updated_at, t6);
-
-    let task_in_prog =
-        transition_task_record_progress(&task_claimed, &world, &claim_id, &worker, t7).unwrap();
-    assert_eq!(task_in_prog.status, TaskStatus::InProgress);
-    assert_eq!(task_in_prog.updated_at, t7);
-
-    let task_blocked =
-        transition_task_to_blocked(&task_in_prog, &world, "  waiting on upstream  ", t8).unwrap();
-    assert_eq!(task_blocked.status, TaskStatus::Blocked);
-    assert_eq!(
-        task_blocked.status_reason.as_deref(),
-        Some("waiting on upstream")
-    );
-
-    let task_unblocked =
-        transition_task_unblock(&task_blocked, &world, TaskStatus::InProgress, t9).unwrap();
-    assert_eq!(task_unblocked.status, TaskStatus::InProgress);
-    assert_eq!(task_unblocked.status_reason, None);
-
-    let evidence = make_evidence_for_cmd("cargo test -p anvil-core transitions", t9);
-    let task_needs_review = transition_task_in_progress_to_needs_review(
-        &task_unblocked,
-        &world,
-        &claim_id,
-        &worker,
-        &evidence,
-        t9,
-    )
-    .unwrap();
-    assert_eq!(task_needs_review.status, TaskStatus::NeedsReview);
-
-    let verifier_signer = SignerKey::generate().unwrap();
-    let reviewer_signer = SignerKey::generate().unwrap();
-    let verifier_trust = TrustList::from_entries([verifier_signer.public_key_hex()]);
-    let reviewer_trust = TrustList::from_entries([reviewer_signer.public_key_hex()]);
-
-    let verified_proof = make_verified_proof_for_task(
-        &task_needs_review,
-        &claim_id,
-        &verifier,
-        &evidence,
-        &verifier_signer,
-        t10,
-    );
-    let acceptance = make_signed_acceptance(
-        &task_needs_review,
-        &claim_id,
-        AcceptanceDecision::Approved,
-        &reviewer,
-        &evidence,
-        Some(verified_proof.id.clone()),
-        Some("Independently verified"),
-        &reviewer_signer,
-        t10,
-    );
-    let reviewer_auth = ApprovalAuthority::human_confirmed(reviewer);
-
-    let task_accepted = transition_task_apply_review(
-        &task_needs_review,
-        &world,
-        &TaskReviewInput {
-            claim_id: &claim_id,
-            evidence: &evidence,
-            acceptance: &acceptance,
-            reviewer_trust: &reviewer_trust,
-            verified_proof: Some(&verified_proof),
-            verifier_trust: &verifier_trust,
-            authority: Some(&reviewer_auth),
-        },
-        t10,
-    )
-    .unwrap();
-    assert_eq!(task_accepted.status, TaskStatus::Accepted);
-    assert_eq!(task_accepted.accepted_proof_id, Some(acceptance.id.clone()));
-    assert_eq!(task_accepted.updated_at, t10);
-
-    let task_done = transition_task_accepted_to_done(
-        &task_accepted,
-        &world,
-        &TaskCompletionInput {
-            claim_id: &claim_id,
-            evidence: &evidence,
-            acceptance: &acceptance,
-            reviewer_trust: &reviewer_trust,
-            verified_proof: Some(&verified_proof),
-            verifier_trust: &verifier_trust,
-        },
-        t11,
-    )
-    .unwrap();
-    assert_eq!(task_done.status, TaskStatus::Done);
-    assert_eq!(task_done.active_claim_id, None);
-    assert_eq!(task_done.active_claim_holder, None);
-    assert_eq!(task_done.accepted_proof_id, Some(acceptance.id));
-    assert_eq!(task_done.updated_at, t11);
 }
 
 #[test]
 fn transitions_owning_prd_approval_revision_and_digest_lineage_gates_ready_and_claim() {
     let t0 = sample_ts();
-    let t1 = t0.checked_add_secs(10).unwrap();
-    let t2 = t0.checked_add_secs(20).unwrap();
     let t3 = t0.checked_add_secs(30).unwrap();
-    let t4 = t0.checked_add_secs(40).unwrap();
     let t5 = t0.checked_add_secs(50).unwrap();
-
-    let lead = ActorId::new("human:lead").unwrap();
-    let lead_auth = ApprovalAuthority::human_confirmed(lead.clone());
-    let worker = ActorId::new("agent:builder").unwrap();
-    let claim_id = ClaimId::new("CLM-0009").unwrap();
-
-    let mut ready_task = make_task_entity(t0);
+    let mut ready_task = review_context();
     ready_task.status = TaskStatus::Ready;
 
     // 1. Non-approved PRD statuses all fail closed on claim
@@ -1363,28 +1154,20 @@ fn transitions_owning_prd_approval_revision_and_digest_lineage_gates_ready_and_c
         PrdStatus::Superseded,
         PrdStatus::Archived,
     ] {
-        let world = PureTransitionContext {
-            prd_lineage: make_lineage(non_approved),
-            unmet_dependencies: Vec::new(),
-            policy: EvidenceGatePolicy::default(),
-        };
+        ready_task.prd_lineage = make_lineage(non_approved);
         assert!(matches!(
-            transition_task_ready_to_claimed(
-                &ready_task,
-                &world,
-                claim_id.clone(),
-                worker.clone(),
-                t1
-            ),
+            validate_task_claim(&ready_task),
             Err(TransitionError::OwningPrdNotApproved { .. })
         ));
     }
 
-    // 2. Approved PRD at revision 1 allows claim
-    let prd_rev1 = make_prd_entity(t0);
-    let prd_rev1 = transition_prd(&prd_rev1, PrdStatus::Reviewed, &lead, None, t1).unwrap();
-    let prd_rev1 =
-        transition_prd(&prd_rev1, PrdStatus::Approved, &lead, Some(&lead_auth), t2).unwrap();
+    let mut prd_rev1 = make_prd_entity(t0);
+    prd_rev1.status = PrdStatus::Approved;
+    prd_rev1.approved_revision = Some(prd_rev1.revision);
+    prd_rev1.approved_content_sha256 = Some(prd_rev1.content_sha256.clone());
+    prd_rev1.approved_material_sha256 = prd_rev1.material_sha256.clone();
+    ready_task.prd_lineage = prd_rev1.approval_lineage();
+    validate_task_claim(&ready_task).unwrap();
 
     // 3. Stale revision / mismatched source digest / mismatched material digest MUST fail even if status == Approved!
     let mut stale_rev = prd_rev1.approval_lineage();
@@ -1393,19 +1176,9 @@ fn transitions_owning_prd_approval_revision_and_digest_lineage_gates_ready_and_c
         stale_rev.validate_approved(&prd_rev1.prd_id),
         Err(TransitionError::OwningPrdLineageMismatch { .. })
     ));
-    let stale_world = PureTransitionContext {
-        prd_lineage: stale_rev,
-        unmet_dependencies: Vec::new(),
-        policy: EvidenceGatePolicy::default(),
-    };
+    ready_task.prd_lineage = stale_rev;
     assert!(matches!(
-        transition_task_ready_to_claimed(
-            &ready_task,
-            &stale_world,
-            claim_id.clone(),
-            worker.clone(),
-            t3
-        ),
+        validate_task_claim(&ready_task),
         Err(TransitionError::OwningPrdLineageMismatch { .. })
     ));
 
@@ -1479,30 +1252,16 @@ fn transitions_owning_prd_approval_revision_and_digest_lineage_gates_ready_and_c
         Err(TransitionError::OwningPrdNotApproved { .. })
     ));
 
-    let prd_rev2_reviewed =
-        transition_prd(&prd_rev2_draft, PrdStatus::Reviewed, &lead, None, t4).unwrap();
-    let prd_rev2_approved = transition_prd(
-        &prd_rev2_reviewed,
-        PrdStatus::Approved,
-        &lead,
-        Some(&lead_auth),
-        t5,
-    )
-    .unwrap();
-    assert_eq!(prd_rev2_approved.approved_revision, Some(2));
+    let mut prd_rev2_approved = prd_rev2_draft;
+    prd_rev2_approved.status = PrdStatus::Approved;
+    prd_rev2_approved.approved_revision = Some(2);
+    prd_rev2_approved.approved_content_sha256 = Some(prd_rev2_approved.content_sha256.clone());
+    prd_rev2_approved.approved_material_sha256 = prd_rev2_approved.material_sha256.clone();
+    ready_task.prd_lineage = prd_rev2_approved.approval_lineage();
+    validate_task_claim(&ready_task).unwrap();
 
-    let valid_world = PureTransitionContext {
-        prd_lineage: prd_rev2_approved.approval_lineage(),
-        unmet_dependencies: Vec::new(),
-        policy: EvidenceGatePolicy::default(),
-    };
-    let claimed =
-        transition_task_ready_to_claimed(&ready_task, &valid_world, claim_id, worker, t5).unwrap();
-    assert_eq!(claimed.status, TaskStatus::Claimed);
-
-    // 5. Revising Archived/Superseded or revision u64::MAX fails cleanly without panic
-    let archived =
-        transition_prd(&prd_rev2_approved, PrdStatus::Archived, &lead, None, t5).unwrap();
+    let mut archived = prd_rev2_approved.clone();
+    archived.status = PrdStatus::Archived;
     assert!(matches!(
         revise_prd(&archived, sha256_hex(b"x"), None, t5),
         Err(TransitionError::InvalidPrdTransition { .. })
@@ -1517,7 +1276,6 @@ fn transitions_owning_prd_approval_revision_and_digest_lineage_gates_ready_and_c
 
 #[test]
 fn transitions_drafted_to_reviewed_readiness_gate_requires_criteria_and_commands() {
-    let t0 = sample_ts();
     let relaxed_policy = EvidenceGatePolicy {
         strict_evidence_gate: false,
         require_independent_verification: false,
@@ -1583,20 +1341,6 @@ fn transitions_drafted_to_reviewed_readiness_gate_requires_criteria_and_commands
         Err(TransitionError::ReadinessGateFailed { .. })
     ));
 
-    // Pure entity API also enforces drafted -> reviewed gate
-    let mut task = make_task_entity(t0);
-    task.status = TaskStatus::Drafted;
-    task.acceptance_criteria.clear();
-    let world = PureTransitionContext {
-        prd_lineage: make_lineage(PrdStatus::Approved),
-        unmet_dependencies: Vec::new(),
-        policy: EvidenceGatePolicy::default(),
-    };
-    assert!(matches!(
-        transition_task_drafted_to_reviewed(&task, &world, t0),
-        Err(TransitionError::ReadinessGateFailed { .. })
-    ));
-
     // Defense in depth: claiming a task with empty criteria also fails readiness gate
     base.status = TaskStatus::Ready;
     base.prd_lineage = make_lineage(PrdStatus::Approved);
@@ -1616,18 +1360,12 @@ fn transitions_needs_review_to_accepted_to_done_zero_bypass_and_evidence_gates()
     let reviewer = ActorId::new("human:reviewer").unwrap();
     let claim_id = ClaimId::new("CLM-0010").unwrap();
 
-    let mut task = make_task_entity(t0);
+    let mut task = review_context();
     task.status = TaskStatus::NeedsReview;
     task.active_claim_id = Some(claim_id.clone());
     task.active_claim_holder = Some(worker.clone());
 
-    let world = PureTransitionContext {
-        prd_lineage: make_lineage(PrdStatus::Approved),
-        unmet_dependencies: Vec::new(),
-        policy,
-    };
-    let ctx = task.to_transition_context(world.prd_lineage.clone(), Vec::new());
-
+    let ctx = task.clone();
     // 1. Direct status transitions CANNOT bypass needs_review -> accepted -> done
     for forbidden in [
         TaskStatus::Accepted,
@@ -1756,9 +1494,8 @@ fn transitions_needs_review_to_accepted_to_done_zero_bypass_and_evidence_gates()
     ));
 
     // 6. Accepted -> Done re-verifies full proof chain (zero backend bypass path!)
-    let accepted_task = transition_task_apply_review(
+    let accepted_task = validate_task_review(
         &task,
-        &world,
         &TaskReviewInput {
             claim_id: &claim_id,
             evidence: &good_ev,
@@ -1768,9 +1505,14 @@ fn transitions_needs_review_to_accepted_to_done_zero_bypass_and_evidence_gates()
             verifier_trust: &verifier_trust,
             authority: Some(&reviewer_auth),
         },
-        t0,
+        policy,
     )
     .unwrap();
+    assert_eq!(accepted_task, TaskStatus::Accepted);
+    let accepted_task = TaskTransitionContext {
+        status: accepted_task,
+        ..task.clone()
+    };
 
     // Reject completing with a Rejected AcceptanceProof
     let rej_acc = make_signed_acceptance(
@@ -1785,9 +1527,8 @@ fn transitions_needs_review_to_accepted_to_done_zero_bypass_and_evidence_gates()
         t0,
     );
     assert!(matches!(
-        transition_task_accepted_to_done(
+        validate_task_completion(
             &accepted_task,
-            &world,
             &TaskCompletionInput {
                 claim_id: &claim_id,
                 evidence: &good_ev,
@@ -1796,16 +1537,15 @@ fn transitions_needs_review_to_accepted_to_done_zero_bypass_and_evidence_gates()
                 verified_proof: Some(&good_vp),
                 verifier_trust: &verifier_trust,
             },
-            t0,
+            policy
         ),
         Err(TransitionError::EvidenceGateFailed { .. })
     ));
 
     // Reject completing without VerifiedProof
     assert!(matches!(
-        transition_task_accepted_to_done(
+        validate_task_completion(
             &accepted_task,
-            &world,
             &TaskCompletionInput {
                 claim_id: &claim_id,
                 evidence: &good_ev,
@@ -1814,36 +1554,15 @@ fn transitions_needs_review_to_accepted_to_done_zero_bypass_and_evidence_gates()
                 verified_proof: None,
                 verifier_trust: &verifier_trust,
             },
-            t0,
-        ),
-        Err(TransitionError::EvidenceGateFailed { .. })
-    ));
-
-    // Reject completing with mismatched recorded accepted_proof_id
-    let mut wrong_id_task = accepted_task.clone();
-    wrong_id_task.accepted_proof_id = Some(ProofId::new("PRF-other").unwrap());
-    assert!(matches!(
-        transition_task_accepted_to_done(
-            &wrong_id_task,
-            &world,
-            &TaskCompletionInput {
-                claim_id: &claim_id,
-                evidence: &good_ev,
-                acceptance: &good_acc,
-                reviewer_trust: &reviewer_trust,
-                verified_proof: Some(&good_vp),
-                verifier_trust: &verifier_trust,
-            },
-            t0,
+            policy
         ),
         Err(TransitionError::EvidenceGateFailed { .. })
     ));
 
     // Reject completing with untrusted reviewer key
     assert!(matches!(
-        transition_task_accepted_to_done(
+        validate_task_completion(
             &accepted_task,
-            &world,
             &TaskCompletionInput {
                 claim_id: &claim_id,
                 evidence: &good_ev,
@@ -1852,7 +1571,7 @@ fn transitions_needs_review_to_accepted_to_done_zero_bypass_and_evidence_gates()
                 verified_proof: Some(&good_vp),
                 verifier_trust: &verifier_trust,
             },
-            t0,
+            policy
         ),
         Err(TransitionError::ProofVerificationFailed { .. })
     ));
@@ -1866,7 +1585,7 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
     let coordinator = ActorId::new("agent:kb-prd-lead").unwrap();
     let claim_id = ClaimId::new("CLM-0011").unwrap();
 
-    let mut task = make_task_entity(t0);
+    let mut task = review_context();
     task.status = TaskStatus::NeedsReview;
     task.active_claim_id = Some(claim_id.clone());
     task.active_claim_holder = Some(worker.clone());
@@ -1928,15 +1647,10 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
     };
 
     // 1. Default policy disables delegated approval and requires explicit confirmed human approval
-    let default_world = PureTransitionContext {
-        prd_lineage: make_lineage(PrdStatus::Approved),
-        unmet_dependencies: Vec::new(),
-        policy: EvidenceGatePolicy::default(),
-    };
+    let default_policy = EvidenceGatePolicy::default();
     assert!(matches!(
-        transition_task_apply_review(
+        validate_task_review(
             &task,
-            &default_world,
             &TaskReviewInput {
                 claim_id: &claim_id,
                 evidence: &ev,
@@ -1946,15 +1660,14 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
                 verifier_trust: &verifier_trust,
                 authority: None,
             },
-            t0,
+            default_policy
         ),
         Err(TransitionError::HumanApprovalRequired { .. })
     ));
     let unconfirmed = ApprovalAuthority::human_unconfirmed(coordinator.clone());
     assert!(matches!(
-        transition_task_apply_review(
+        validate_task_review(
             &task,
-            &default_world,
             &TaskReviewInput {
                 claim_id: &claim_id,
                 evidence: &ev,
@@ -1964,14 +1677,13 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
                 verifier_trust: &verifier_trust,
                 authority: Some(&unconfirmed),
             },
-            t0,
+            default_policy
         ),
         Err(TransitionError::HumanApprovalRequired { .. })
     ));
     assert!(matches!(
-        transition_task_apply_review(
+        validate_task_review(
             &task,
-            &default_world,
             &TaskReviewInput {
                 claim_id: &claim_id,
                 evidence: &ev,
@@ -1981,7 +1693,7 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
                 verifier_trust: &verifier_trust,
                 authority: Some(&valid_delegated),
             },
-            t0,
+            default_policy
         ),
         Err(TransitionError::DelegatedApprovalDenied { .. })
     ));
@@ -1995,21 +1707,16 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
         DelegatedApprovalPolicy::enabled_with_min_reviews(2),
         Err(TransitionError::DelegatedApprovalDenied { .. })
     ));
-    let bad_floor_world = PureTransitionContext {
-        prd_lineage: make_lineage(PrdStatus::Approved),
-        unmet_dependencies: Vec::new(),
-        policy: EvidenceGatePolicy {
-            delegated_approval: DelegatedApprovalPolicy {
-                enabled: true,
-                min_independent_reviews: 2,
-            },
-            ..EvidenceGatePolicy::default()
+    let bad_floor_policy = EvidenceGatePolicy {
+        delegated_approval: DelegatedApprovalPolicy {
+            enabled: true,
+            min_independent_reviews: 2,
         },
+        ..EvidenceGatePolicy::default()
     };
     assert!(matches!(
-        transition_task_apply_review(
+        validate_task_review(
             &task,
-            &bad_floor_world,
             &TaskReviewInput {
                 claim_id: &claim_id,
                 evidence: &ev,
@@ -2019,19 +1726,15 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
                 verifier_trust: &verifier_trust,
                 authority: Some(&valid_delegated),
             },
-            t0,
+            bad_floor_policy
         ),
         Err(TransitionError::DelegatedApprovalDenied { .. })
     ));
 
     // 3. Opted-in delegated policy (N >= 3)
-    let delegated_world = PureTransitionContext {
-        prd_lineage: make_lineage(PrdStatus::Approved),
-        unmet_dependencies: Vec::new(),
-        policy: EvidenceGatePolicy {
-            delegated_approval: DelegatedApprovalPolicy::enabled_with_min_reviews(3).unwrap(),
-            ..EvidenceGatePolicy::default()
-        },
+    let delegated_policy = EvidenceGatePolicy {
+        delegated_approval: DelegatedApprovalPolicy::enabled_with_min_reviews(3).unwrap(),
+        ..EvidenceGatePolicy::default()
     };
 
     // Fewer than 3 receipts -> denied
@@ -2040,9 +1743,8 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
         receipts: vec![r1.clone(), r2.clone()],
     };
     assert!(matches!(
-        transition_task_apply_review(
+        validate_task_review(
             &task,
-            &delegated_world,
             &TaskReviewInput {
                 claim_id: &claim_id,
                 evidence: &ev,
@@ -2052,7 +1754,7 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
                 verifier_trust: &verifier_trust,
                 authority: Some(&only_two),
             },
-            t0,
+            delegated_policy
         ),
         Err(TransitionError::DelegatedApprovalDenied { .. })
     ));
@@ -2065,9 +1767,8 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
         receipts: vec![r1.clone(), r2.clone(), dup_angle_r3],
     };
     assert!(matches!(
-        transition_task_apply_review(
+        validate_task_review(
             &task,
-            &delegated_world,
             &TaskReviewInput {
                 claim_id: &claim_id,
                 evidence: &ev,
@@ -2077,7 +1778,7 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
                 verifier_trust: &verifier_trust,
                 authority: Some(&dup_angles),
             },
-            t0,
+            delegated_policy
         ),
         Err(TransitionError::DelegatedApprovalDenied { .. })
     ));
@@ -2090,9 +1791,8 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
         receipts: vec![r1.clone(), r2.clone(), dup_rev_r3],
     };
     assert!(matches!(
-        transition_task_apply_review(
+        validate_task_review(
             &task,
-            &delegated_world,
             &TaskReviewInput {
                 claim_id: &claim_id,
                 evidence: &ev,
@@ -2102,7 +1802,7 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
                 verifier_trust: &verifier_trust,
                 authority: Some(&dup_reviewers),
             },
-            t0,
+            delegated_policy
         ),
         Err(TransitionError::DelegatedApprovalDenied { .. })
     ));
@@ -2114,12 +1814,11 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
         policy_id: "wave-0".to_owned(),
         receipts: vec![r1.clone(), r2.clone(), self_r3],
     };
-    let mut relaxed_delegated_world = delegated_world.clone();
-    relaxed_delegated_world.policy.forbid_self_review = false;
+    let mut relaxed_delegated_policy = delegated_policy;
+    relaxed_delegated_policy.forbid_self_review = false;
     assert!(matches!(
-        transition_task_apply_review(
+        validate_task_review(
             &task,
-            &relaxed_delegated_world,
             &TaskReviewInput {
                 claim_id: &claim_id,
                 evidence: &ev,
@@ -2129,7 +1828,7 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
                 verifier_trust: &verifier_trust,
                 authority: Some(&self_delegated),
             },
-            t0,
+            relaxed_delegated_policy
         ),
         Err(TransitionError::SelfReviewForbidden { .. })
     ));
@@ -2142,9 +1841,8 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
         receipts: vec![r1.clone(), r2.clone(), stale_r3],
     };
     assert!(matches!(
-        transition_task_apply_review(
+        validate_task_review(
             &task,
-            &delegated_world,
             &TaskReviewInput {
                 claim_id: &claim_id,
                 evidence: &ev,
@@ -2154,7 +1852,7 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
                 verifier_trust: &verifier_trust,
                 authority: Some(&stale_receipts),
             },
-            t0,
+            delegated_policy
         ),
         Err(TransitionError::DelegatedApprovalDenied { .. })
     ));
@@ -2175,9 +1873,8 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
         receipts: vec![r1.clone(), r2.clone(), r3.clone(), r4_reject],
     };
     assert!(matches!(
-        transition_task_apply_review(
+        validate_task_review(
             &task,
-            &delegated_world,
             &TaskReviewInput {
                 claim_id: &claim_id,
                 evidence: &ev,
@@ -2187,21 +1884,18 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
                 verifier_trust: &verifier_trust,
                 authority: Some(&dissenting),
             },
-            t0,
+            delegated_policy
         ),
         Err(TransitionError::DelegatedApprovalDenied { .. })
     ));
 
     // Delegated acceptance WITHOUT VerifiedProof fails even if policy disabled strict/independent flags!
-    let mut no_strict_delegated_world = delegated_world.clone();
-    no_strict_delegated_world.policy.strict_evidence_gate = false;
-    no_strict_delegated_world
-        .policy
-        .require_independent_verification = false;
+    let mut no_strict_delegated_policy = delegated_policy;
+    no_strict_delegated_policy.strict_evidence_gate = false;
+    no_strict_delegated_policy.require_independent_verification = false;
     assert!(matches!(
-        transition_task_apply_review(
+        validate_task_review(
             &task,
-            &no_strict_delegated_world,
             &TaskReviewInput {
                 claim_id: &claim_id,
                 evidence: &ev,
@@ -2211,15 +1905,14 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
                 verifier_trust: &verifier_trust,
                 authority: Some(&valid_delegated),
             },
-            t0,
+            no_strict_delegated_policy
         ),
         Err(TransitionError::EvidenceGateFailed { .. })
     ));
 
     // Valid opted-in N >= 3 delegated review + passing VerifiedProof -> Accepted -> Done!
-    let accepted = transition_task_apply_review(
+    let accepted = validate_task_review(
         &task,
-        &delegated_world,
         &TaskReviewInput {
             claim_id: &claim_id,
             evidence: &ev,
@@ -2229,14 +1922,17 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
             verifier_trust: &verifier_trust,
             authority: Some(&valid_delegated),
         },
-        t0,
+        delegated_policy,
     )
     .unwrap();
-    assert_eq!(accepted.status, TaskStatus::Accepted);
+    assert_eq!(accepted, TaskStatus::Accepted);
+    let accepted = TaskTransitionContext {
+        status: accepted,
+        ..task.clone()
+    };
 
-    let done = transition_task_accepted_to_done(
+    validate_task_completion(
         &accepted,
-        &delegated_world,
         &TaskCompletionInput {
             claim_id: &claim_id,
             evidence: &ev,
@@ -2245,17 +1941,15 @@ fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy(
             verified_proof: Some(&vp),
             verifier_trust: &verifier_trust,
         },
-        t0,
+        delegated_policy,
     )
     .unwrap();
-    assert_eq!(done.status, TaskStatus::Done);
 }
 
 #[test]
 fn transitions_audited_non_success_closures_and_accepted_immutability_and_invalidate_reopen() {
     let t0 = sample_ts();
     let t1 = t0.checked_add_secs(15).unwrap();
-    let t2 = t0.checked_add_secs(30).unwrap();
 
     let lead = ActorId::new("human:lead").unwrap();
     let worker = ActorId::new("agent:builder").unwrap();
@@ -2263,75 +1957,39 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
     let reviewer = ActorId::new("human:reviewer").unwrap();
     let claim_id = ClaimId::new("CLM-0012").unwrap();
 
-    let world = PureTransitionContext {
-        prd_lineage: make_lineage(PrdStatus::Approved),
-        unmet_dependencies: Vec::new(),
-        policy: EvidenceGatePolicy::default(),
+    let policy = EvidenceGatePolicy::default();
+    let mut closed = review_context();
+    closed.status = TaskStatus::Ready;
+    let mut closure = TaskClosure {
+        resolution: ClosureResolution::Obsolete,
+        reason: " ".to_owned(),
+        closed_by: lead.clone(),
+        closed_at: t1,
     };
-
-    // 1. Audited non-success closures require non-empty reason and valid disposition
-    let mut ready_task = make_task_entity(t0);
-    ready_task.status = TaskStatus::Ready;
     assert!(matches!(
-        transition_task_to_closed(
-            &ready_task,
-            &world,
-            ClosureResolution::Cancelled,
-            "   ",
-            lead.clone(),
-            t1,
-        ),
+        validate_task_closure(&closed, &closure),
         Err(TransitionError::ReasonRequired { .. })
     ));
+    closure.reason = "Superseded by T001".to_owned();
+    closure.resolution = ClosureResolution::Duplicate {
+        duplicate_of: closed.task_id.clone(),
+    };
     assert!(matches!(
-        transition_task_to_closed(
-            &ready_task,
-            &world,
-            ClosureResolution::Duplicate {
-                duplicate_of: ready_task.task_id.clone(),
-            },
-            "cannot duplicate self",
-            lead.clone(),
-            t1,
-        ),
+        validate_task_closure(&closed, &closure),
         Err(TransitionError::ClosureValidationFailed { .. })
     ));
-    let closed = transition_task_to_closed(
-        &ready_task,
-        &world,
-        ClosureResolution::Duplicate {
-            duplicate_of: TaskId::new("T001").unwrap(),
-        },
-        "  Superseded by T001  ",
-        lead.clone(),
-        t1,
-    )
-    .unwrap();
-    assert_eq!(closed.status, TaskStatus::Closed);
-    assert_eq!(closed.status_reason.as_deref(), Some("Superseded by T001"));
-    assert_eq!(
-        closed.closure.as_ref().map(|c| &c.resolution),
-        Some(&ClosureResolution::Duplicate {
-            duplicate_of: TaskId::new("T001").unwrap()
-        })
-    );
-    assert_eq!(closed.updated_at, t1);
-
-    // Closed is permanently terminal
+    closure.resolution = ClosureResolution::Duplicate {
+        duplicate_of: TaskId::new("T001").unwrap(),
+    };
+    validate_task_closure(&closed, &closure).unwrap();
+    closed.status = TaskStatus::Closed;
     assert!(matches!(
-        transition_task_to_closed(
-            &closed,
-            &world,
-            ClosureResolution::Obsolete,
-            "re-close",
-            lead.clone(),
-            t2,
-        ),
+        validate_task_closure(&closed, &closure),
         Err(TransitionError::InvalidTaskTransition { .. })
     ));
 
     // 2. Non-success rejection requires explicit audited rationale
-    let mut review_task = make_task_entity(t0);
+    let mut review_task = review_context();
     review_task.status = TaskStatus::NeedsReview;
     review_task.active_claim_id = Some(claim_id.clone());
     review_task.active_claim_holder = Some(worker.clone());
@@ -2352,9 +2010,8 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
         t0,
     );
     assert!(matches!(
-        transition_task_apply_review(
+        validate_task_review(
             &review_task,
-            &world,
             &TaskReviewInput {
                 claim_id: &claim_id,
                 evidence: &ev,
@@ -2364,7 +2021,7 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
                 verifier_trust: &verifier_trust,
                 authority: None,
             },
-            t0,
+            policy
         ),
         Err(TransitionError::ReasonRequired { .. })
     ));
@@ -2390,9 +2047,8 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
         t0,
     );
     let reviewer_auth = ApprovalAuthority::human_confirmed(reviewer.clone());
-    let accepted = transition_task_apply_review(
+    let accepted = validate_task_review(
         &review_task,
-        &world,
         &TaskReviewInput {
             claim_id: &claim_id,
             evidence: &ev,
@@ -2402,31 +2058,22 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
             verifier_trust: &verifier_trust,
             authority: Some(&reviewer_auth),
         },
-        t0,
+        policy,
     )
     .unwrap();
-    let accepted_ctx = accepted.to_transition_context(world.prd_lineage.clone(), Vec::new());
-
+    assert_eq!(accepted, TaskStatus::Accepted);
+    let accepted_ctx = TaskTransitionContext {
+        status: accepted,
+        ..review_task
+    };
     for target in TaskStatus::ALL {
         assert!(matches!(
-            validate_task_status_transition(
-                &accepted_ctx,
-                target,
-                Some("try mutate"),
-                world.policy
-            ),
+            validate_task_status_transition(&accepted_ctx, target, Some("try mutate"), policy),
             Err(TransitionError::AcceptedTaskImmutable { .. })
         ));
     }
     assert!(matches!(
-        transition_task_to_closed(
-            &accepted,
-            &world,
-            ClosureResolution::WontDo,
-            "try close accepted",
-            lead.clone(),
-            t1,
-        ),
+        validate_task_closure(&accepted_ctx, &closure),
         Err(TransitionError::AcceptedTaskImmutable { .. })
     ));
     assert!(matches!(
@@ -2438,14 +2085,9 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
         Err(TransitionError::AcceptedTaskImmutable { .. })
     ));
     assert!(matches!(
-        validate_evidence_submission(&accepted_ctx, &claim_id, &worker, &ev, world.policy),
+        validate_evidence_submission(&accepted_ctx, &claim_id, &worker, &ev, policy),
         Err(TransitionError::AcceptedTaskImmutable { .. })
     ));
-    assert!(matches!(
-        transition_task_unblock(&accepted, &world, TaskStatus::Closed, t1),
-        Err(TransitionError::AcceptedTaskImmutable { .. })
-    ));
-
     // 4. Explicit invalidate-accepted reopen checks
     let lead_auth = ApprovalAuthority::human_confirmed(lead.clone());
 
@@ -2457,7 +2099,7 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
         blocked_dependents: Vec::new(),
     };
     assert!(matches!(
-        transition_task_invalidate_accepted(&closed, &world, &base_req, t1),
+        validate_invalidate_accepted(&closed, &acc.id, &base_req),
         Err(TransitionError::InvalidTaskTransition { .. })
     ));
 
@@ -2465,7 +2107,7 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
     let mut unconfirmed_req = base_req.clone();
     unconfirmed_req.authority = ApprovalAuthority::human_unconfirmed(lead.clone());
     assert!(matches!(
-        transition_task_invalidate_accepted(&accepted, &world, &unconfirmed_req, t1),
+        validate_invalidate_accepted(&accepted_ctx, &acc.id, &unconfirmed_req),
         Err(TransitionError::HumanApprovalRequired { .. })
     ));
     let mut delegated_req = base_req.clone();
@@ -2474,7 +2116,7 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
         receipts: Vec::new(),
     };
     assert!(matches!(
-        transition_task_invalidate_accepted(&accepted, &world, &delegated_req, t1),
+        validate_invalidate_accepted(&accepted_ctx, &acc.id, &delegated_req),
         Err(TransitionError::HumanApprovalRequired { .. })
     ));
 
@@ -2482,7 +2124,7 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
     let mut blank_reason_req = base_req.clone();
     blank_reason_req.reason = "  ".to_owned();
     assert!(matches!(
-        transition_task_invalidate_accepted(&accepted, &world, &blank_reason_req, t1),
+        validate_invalidate_accepted(&accepted_ctx, &acc.id, &blank_reason_req),
         Err(TransitionError::ReasonRequired { .. })
     ));
 
@@ -2490,7 +2132,7 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
     let mut wrong_proof_req = base_req.clone();
     wrong_proof_req.target_acceptance_proof_id = ProofId::new("PRF-wrong").unwrap();
     assert!(matches!(
-        transition_task_invalidate_accepted(&accepted, &world, &wrong_proof_req, t1),
+        validate_invalidate_accepted(&accepted_ctx, &acc.id, &wrong_proof_req),
         Err(TransitionError::AcceptanceInvalidationFailed { .. })
     ));
 
@@ -2498,8 +2140,7 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
     let mut dep_blocked_req = base_req.clone();
     dep_blocked_req.blocked_dependents =
         vec![TaskId::new("T005").unwrap(), TaskId::new("T003").unwrap()];
-    let err =
-        transition_task_invalidate_accepted(&accepted, &world, &dep_blocked_req, t1).unwrap_err();
+    let err = validate_invalidate_accepted(&accepted_ctx, &acc.id, &dep_blocked_req).unwrap_err();
     assert!(matches!(
         err,
         TransitionError::AcceptanceInvalidationFailed { ref reason }
@@ -2508,21 +2149,11 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
 
     // Valid explicit invalidate-accepted reopens Accepted -> Rejected -> Drafted cleanly
     assert!(validate_invalidate_accepted(&accepted_ctx, &acc.id, &base_req).is_ok());
-    let reopened = transition_task_invalidate_accepted(&accepted, &world, &base_req, t1).unwrap();
-    assert_eq!(reopened.status, TaskStatus::Rejected);
-    assert_eq!(reopened.active_claim_id, None);
-    assert_eq!(reopened.active_claim_holder, None);
-    assert_eq!(reopened.accepted_proof_id, None);
-    assert_eq!(
-        reopened.status_reason.as_deref(),
-        Some("Found critical regression post-acceptance")
-    );
-    assert_eq!(reopened.updated_at, t1);
-
-    let redrafted = transition_task_rejected_to_drafted(&reopened, &world, t2).unwrap();
-    assert_eq!(redrafted.status, TaskStatus::Drafted);
-    assert_eq!(redrafted.status_reason, None);
-    assert_eq!(redrafted.updated_at, t2);
+    let mut rejected = accepted_ctx;
+    rejected.status = TaskStatus::Rejected;
+    rejected.active_claim_id = None;
+    rejected.active_claim_holder = None;
+    validate_task_status_transition(&rejected, TaskStatus::Drafted, None, policy).unwrap();
 }
 
 #[test]
@@ -2547,7 +2178,7 @@ fn transitions_serde_roundtrip_and_deny_unknown_fields_for_all_transition_models
 
     let t0 = sample_ts();
     let prd = make_prd_entity(t0);
-    let task = make_task_entity(t0);
+    let task = review_context();
     let lineage = make_lineage(PrdStatus::Approved);
     let receipt = make_receipt(
         "PRF-r1",
@@ -2615,7 +2246,6 @@ fn transitions_serde_roundtrip_and_deny_unknown_fields_for_all_transition_models
     assert_strict_serde(&closure, "TaskClosure");
     assert_strict_serde(&inv, "AcceptedInvalidationRequest");
     assert_strict_serde(&prd, "PrdEntity");
-    assert_strict_serde(&task, "TaskEntity");
     assert_strict_serde(
         &DelegatedApprovalPolicy::default(),
         "DelegatedApprovalPolicy",

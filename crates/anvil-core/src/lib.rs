@@ -130,17 +130,10 @@ pub use signing::{
 pub use time::Timestamp;
 pub use transitions::{
     AcceptedInvalidationRequest, ApprovalAuthority, ClosureResolution, PrdApprovalLineage,
-    PrdEntity, PureTransitionContext, ReviewerReceiptRef, TaskClosure, TaskCompletionInput,
-    TaskEntity, TaskReviewInput, TaskTransitionContext, revise_prd, transition_prd,
-    transition_task_accepted_to_done, transition_task_apply_review,
-    transition_task_drafted_to_reviewed, transition_task_in_progress_to_needs_review,
-    transition_task_invalidate_accepted, transition_task_proposed_to_drafted,
-    transition_task_ready_to_claimed, transition_task_record_progress,
-    transition_task_rejected_to_drafted, transition_task_reviewed_to_ready,
-    transition_task_to_blocked, transition_task_to_closed, transition_task_unblock,
-    validate_evidence_submission, validate_invalidate_accepted, validate_prd_transition,
-    validate_task_claim, validate_task_closure, validate_task_completion, validate_task_progress,
-    validate_task_review, validate_task_status_transition,
+    PrdEntity, ReviewerReceiptRef, TaskClosure, TaskCompletionInput, TaskReviewInput,
+    TaskTransitionContext, revise_prd, validate_evidence_submission, validate_invalidate_accepted,
+    validate_prd_transition, validate_task_claim, validate_task_closure, validate_task_completion,
+    validate_task_progress, validate_task_review, validate_task_status_transition,
 };
 pub use verify::{
     CommandExecution, CommandMismatch, CommandMismatchKind, CommandRunner, CommandSpec,

@@ -1,0 +1,56 @@
+//! Ordered lifecycle shared by the client test adapters. Each adapter supplies
+//! its own transport and checks its actual responses, including remedies.
+use anvil_actions::RefusalKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Situation {
+    PlanDraft,
+    ApproveWithoutConfirmation,
+    Approve,
+    PlanOtherRevision,
+    Plan,
+    PlanAgain,
+    ClaimDirtyCheckout,
+    Claim,
+    CompetingClaim,
+    OverlappingClaim,
+    Renew,
+    RenewByOther,
+    ReleaseByOther,
+    ForceWithoutReason,
+    ForceRelease,
+    StaleRenew,
+    ReplacementClaim,
+    Release,
+    FreshClaim,
+    SubmitWithoutChecks,
+    Submit,
+}
+
+pub fn lifecycle() -> [(Situation, Option<RefusalKind>); 21] {
+    use RefusalKind::*;
+    use Situation::*;
+    [
+        (PlanDraft, Some(PrdNotApproved)),
+        (ApproveWithoutConfirmation, Some(ApprovalRequired)),
+        (Approve, None),
+        (PlanOtherRevision, Some(StaleRevision)),
+        (Plan, None),
+        (PlanAgain, None),
+        (ClaimDirtyCheckout, Some(DirtySharedTree)),
+        (Claim, None),
+        (CompetingClaim, Some(ClaimConflict)),
+        (OverlappingClaim, Some(FileConflict)),
+        (Renew, None),
+        (RenewByOther, Some(ClaimNotHolder)),
+        (ReleaseByOther, Some(ClaimNotHolder)),
+        (ForceWithoutReason, Some(ForceReasonRequired)),
+        (ForceRelease, None),
+        (StaleRenew, Some(StaleClaim)),
+        (ReplacementClaim, None),
+        (Release, None),
+        (FreshClaim, None),
+        (SubmitWithoutChecks, Some(MissingEvidence)),
+        (Submit, None),
+    ]
+}

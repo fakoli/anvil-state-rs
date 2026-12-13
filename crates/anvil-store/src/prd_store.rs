@@ -1568,7 +1568,7 @@ fn read_bounded_prd_source_file(path: &Path) -> Result<Vec<u8>, StoreError> {
     Ok(buf)
 }
 
-fn read_managed_file_sha256(managed_path: &Path) -> Result<String, StoreError> {
+pub(crate) fn read_managed_file_sha256(managed_path: &Path) -> Result<String, StoreError> {
     let (file, _) = open_regular_file(managed_path, RegularOpenMode::ReadOnly)?;
     let limit = u64::try_from(MAX_PRD_BYTES)
         .unwrap_or(u64::MAX)

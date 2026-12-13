@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use anvil_actions::RefusalKind;
 use serde_json::Value;
 
 fn anvil_bin() -> Command {
@@ -108,6 +109,24 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     let (ok, status_json) = run_json(&state_dir, &["status"]);
     assert!(ok, "status failed: {status_json}");
     assert_eq!(status_json["data"]["schema_version"], 2);
+    let reason = status_json["data"]["state_reason"].as_str().unwrap();
+    assert!(reason.contains("explicit"));
+    let human = anvil_bin()
+        .current_dir(root.path())
+        .env("HOME", root.path())
+        .env("ANVIL_RS_HOME", root.path().join("home"))
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("status")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        human.status.success()
+            && text.contains(reason)
+            && text.contains(state_dir.to_str().unwrap()),
+        "{text}"
+    );
     assert_eq!(status_json["data"]["policy"]["strict_evidence_gate"], true);
 
     // 3. PRD create -> review -> approve
@@ -867,6 +886,271 @@ fn cli_prd_qualification_and_bare_id_disambiguation_never_cross_targets_default(
     );
 }
 
+fn lease_command(repo: &Path, actor: &str, args: &[&str], expected_success: bool) -> Value {
+    let mut command = vec!["--actor", actor, "--json"];
+    command.extend_from_slice(args);
+    let (ok, response, _, stderr) =
+        run_cli_with_env(Some(repo), &[("HOME", repo.to_str().unwrap())], &command);
+    assert_eq!(ok, expected_success, "{args:?} {response} {stderr}");
+    assert_eq!(response["ok"], ok, "{args:?} {response} {stderr}");
+    response
+}
+
+fn ready_project() -> tempfile::TempDir {
+    let repo = tempfile::tempdir().unwrap();
+    fs::write(repo.path().join("prd.md"), sample_prd_markdown("Leases")).unwrap();
+    for args in [
+        &["init"][..],
+        &["prd", "parse"],
+        &["prd", "review"],
+        &["prd", "review", "--approve"],
+        &["plan"],
+        &["review", "tasks", "--ready"],
+    ] {
+        lease_command(repo.path(), "lead", args, true);
+    }
+    repo
+}
+
+fn claimed_project() -> tempfile::TempDir {
+    let repo = ready_project();
+    let claim = lease_command(
+        repo.path(),
+        "worker-a",
+        &["claim", "T001", "--claim-id", "CLM-A"],
+        true,
+    );
+    assert_eq!(claim["data"]["claim"]["holder"], "worker-a");
+    repo
+}
+
+fn assert_lease_refusal(repo: &Path, home: &Path, result: &Value, kind: RefusalKind, holder: &str) {
+    let error = &result["error"];
+    assert_eq!(error["code"], kind.code(), "{result}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .starts_with(kind.message()),
+        "{result}"
+    );
+    assert_eq!(error["holder"], holder, "{result}");
+    let next = error["next_command"].as_str().unwrap();
+    assert_eq!(Some(next), kind.next_command());
+    let mut words = next.split_whitespace();
+    assert_eq!(words.next(), Some("anvil-rs"));
+    let mut command = vec!["--json"];
+    command.extend(words);
+    let (ok, listed, _, stderr) =
+        run_cli_with_env(Some(repo), &[("HOME", home.to_str().unwrap())], &command);
+    assert!(ok, "remedy {next} failed: {listed} {stderr}");
+    assert_eq!(listed["ok"], true);
+}
+
+#[test]
+fn gap_trust_12_release_requires_ownership_or_explicit_force_and_reason() {
+    let temp = claimed_project();
+    let repo = temp.path();
+    for (args, kind) in [
+        (
+            &["release", "CLM-A", "--reason", "handoff"][..],
+            RefusalKind::ClaimNotHolder,
+        ),
+        (
+            &["release", "CLM-A", "--force"][..],
+            RefusalKind::ForceReasonRequired,
+        ),
+        (
+            &["release", "CLM-A", "--force", "--reason", "  "][..],
+            RefusalKind::ForceReasonRequired,
+        ),
+    ] {
+        let result = lease_command(repo, "operator", args, false);
+        assert_lease_refusal(repo, repo, &result, kind, "worker-a");
+    }
+    let task = lease_command(repo, "worker-a", &["show", "T001"], true);
+    assert_eq!(task["data"]["active_claim_id"], "CLM-A");
+    lease_command(repo, "worker-a", &["release", "CLM-A"], true);
+}
+
+#[test]
+fn gap_surface_12_claim_and_renew_return_the_holder_and_a_runnable_remedy() {
+    let temp = claimed_project();
+    let repo = temp.path();
+    for (args, kind) in [
+        (["claim", "T001"], RefusalKind::ClaimConflict),
+        (["renew", "CLM-A"], RefusalKind::ClaimNotHolder),
+    ] {
+        let result = lease_command(repo, "worker-b", &args, false);
+        assert_lease_refusal(repo, repo, &result, kind, "worker-a");
+    }
+}
+
+#[test]
+fn progress_only_revives_an_expired_lease_for_the_same_holder_generation_and_session() {
+    use anvil_core::{ActorId, ClaimId, TaskId, Timestamp};
+    use anvil_store::{ClaimIdentity, ClaimTaskInput, Store};
+
+    let temp = ready_project();
+    let repo = temp.path();
+    let status = lease_command(repo, "worker-a", &["status"], true);
+    let store = Store::open(status["data"]["state_dir"].as_str().unwrap()).unwrap();
+    let claim_id = ClaimId::new("CLM-OLD").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            claim_id: claim_id.clone(),
+            task_id: TaskId::new("T001").unwrap(),
+            holder: ActorId::new("worker-a").unwrap(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            identity: ClaimIdentity {
+                session_id: Some("test-worker".to_owned()),
+                ..Default::default()
+            },
+            now: Timestamp::now().checked_add_secs(-900).unwrap(),
+        })
+        .unwrap();
+    let expired = store.get_claim(&claim_id).unwrap();
+    assert!(expired.lease_expires_at < Timestamp::now());
+    let progress = |actor: &str, generation: &str, session: &str, success| {
+        lease_command(
+            repo,
+            actor,
+            &[
+                "progress",
+                "T001",
+                "--phase",
+                "build",
+                "--summary",
+                "checkpoint",
+                "--expected-generation",
+                generation,
+                "--session-id",
+                session,
+            ],
+            success,
+        )
+    };
+    progress("worker-b", "1", "test-worker", false);
+    progress("worker-a", "2", "test-worker", false);
+    progress("worker-a", "1", "wrong-worker", false);
+    assert_eq!(store.get_claim(&claim_id).unwrap(), expired);
+    progress("worker-a", "1", "test-worker", true);
+    let renewed = store.get_claim(&claim_id).unwrap();
+    assert!(renewed.lease_expires_at > Timestamp::now());
+    assert_eq!(renewed.generation, expired.generation);
+    assert_eq!(renewed.renewed_count, 1);
+}
+
+fn force_handoff(repo: &Path, claim_id: &str) -> String {
+    let release = lease_command(
+        repo,
+        "operator",
+        &[
+            "release",
+            claim_id,
+            "--force",
+            "--reason",
+            "handoff to reviewer",
+        ],
+        true,
+    );
+    release["data"]["claim"]["updated_at"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn gap_chk_23_immediate_reclaim_requires_the_latest_forced_release_id() {
+    let temp = claimed_project();
+    let repo = temp.path();
+    let released_at = force_handoff(repo, "CLM-A");
+    let claim = ["claim", "T001", "--claim-id", "CLM-NEW"];
+    let stale = lease_command(repo, "worker-a", &claim, false);
+    assert_lease_refusal(repo, repo, &stale, RefusalKind::StaleClaim, "operator");
+    let detail = stale["error"]["detail"].as_str().unwrap();
+    for required in [
+        "handoff to reviewer",
+        &released_at,
+        "--acknowledge-release CLM-A",
+    ] {
+        assert!(detail.contains(required), "{stale}");
+    }
+    let mut acknowledged = claim.to_vec();
+    acknowledged.extend(["--acknowledge-release", "CLM-A"]);
+    lease_command(repo, "worker-a", &acknowledged, true);
+    force_handoff(repo, "CLM-NEW");
+    let stale = lease_command(
+        repo,
+        "worker-a",
+        &["claim", "T001", "--acknowledge-release", "CLM-A"],
+        false,
+    );
+    assert_lease_refusal(repo, repo, &stale, RefusalKind::StaleClaim, "operator");
+    assert!(
+        stale["error"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("--acknowledge-release CLM-NEW")
+    );
+}
+
+#[test]
+fn gap_chk_23_stale_holder_receives_the_forced_handoff_record() {
+    let temp = claimed_project();
+    let repo = temp.path();
+    let released_at = force_handoff(repo, "CLM-A");
+    let progress = ["progress", "T001", "--phase", "build", "--summary", "stale"];
+    let stale = lease_command(repo, "worker-a", &progress, false);
+    assert_lease_refusal(repo, repo, &stale, RefusalKind::StaleClaim, "operator");
+    assert!(
+        stale["error"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("handoff to reviewer")
+    );
+    lease_command(
+        repo,
+        "worker-b",
+        &["claim", "T001", "--claim-id", "CLM-B"],
+        true,
+    );
+    for args in [
+        &["renew", "CLM-A"][..],
+        &["release", "CLM-A"],
+        &["claim", "T001"],
+        &["claim", "T001", "--acknowledge-release", "CLM-A"],
+        &progress,
+        &["submit", "T001", "--cmd", "mkdir stale-command-ran"],
+    ] {
+        let result = lease_command(repo, "worker-a", args, false);
+        assert_lease_refusal(repo, repo, &result, RefusalKind::StaleClaim, "worker-b");
+        let detail = result["error"]["detail"].as_str().unwrap();
+        assert!(detail.contains("handoff to reviewer"), "{result}");
+        assert!(detail.contains(&released_at), "{result}");
+    }
+    assert!(!repo.join("stale-command-ran").exists());
+    let task = lease_command(repo, "worker-b", &["show", "T001"], true);
+    assert_eq!(task["data"]["active_claim_id"], "CLM-B");
+    let (ok, _, _, stderr) = run_cli_with_env(
+        Some(repo),
+        &[("HOME", repo.to_str().unwrap())],
+        &["--actor", "worker-a", "renew", "CLM-A"],
+    );
+    assert!(!ok);
+    for required in [
+        "worker-b",
+        "handoff to reviewer",
+        &released_at,
+        "anvil-rs list",
+    ] {
+        assert!(stderr.contains(required), "{stderr}");
+    }
+    lease_command(repo, "worker-b", &["release", "CLM-B"], true);
+    lease_command(repo, "worker-a", &["claim", "T001"], true);
+}
+
 #[test]
 fn cli_captures_harness_session_and_worktree_identity_and_rich_conflict_diagnostics() {
     let temp = tempfile::tempdir().unwrap();
@@ -1008,7 +1292,13 @@ fn cli_captures_harness_session_and_worktree_identity_and_rich_conflict_diagnost
     );
     assert!(!ok_conflict);
     assert_eq!(conflict_json["ok"], false);
-    assert_eq!(conflict_json["error"]["code"], "file_conflict");
+    assert_lease_refusal(
+        &repo,
+        &fake_home,
+        &conflict_json,
+        RefusalKind::FileConflict,
+        "worker-a",
+    );
     let holder = &conflict_json["error"]["conflicts"][0];
     assert_eq!(holder["actor"], "worker-a");
     assert_eq!(holder["harness_name"], "antigravity");
@@ -1755,7 +2045,15 @@ fn cli_bulk_prd_approval_delegated_n_ge_3_policy_and_batch_closeout() {
         !ok_prev,
         "bulk approval without --confirm must fail closed (preview only)"
     );
-    assert_eq!(prev_bulk["error"]["code"], "confirmation_required");
+    let expected = RefusalKind::ApprovalRequired;
+    assert_eq!(prev_bulk["error"]["code"], expected.code());
+    assert_eq!(
+        prev_bulk["error"]["next_command"].as_str(),
+        expected.next_command()
+    );
+    let preview = prev_bulk["error"]["detail"].as_str().unwrap();
+    assert!(preview.contains("--confirm"));
+    assert!(preview.contains("PRD-wave-1") && preview.contains("PRD-wave-2"));
 
     // WITH --confirm approves both PRDs cleanly!
     let (ok_bulk, bulk_json, _, err) = run_cli_with_env(
@@ -2787,7 +3085,8 @@ fn cli_linked_worktree_artifact_assertions_and_drift_use_checkout_root() {
         .output()
         .unwrap();
 
-    let wt = temp.path().join("wt-t001");
+    // The wt-* prefix is reserved for Anvil-managed checkouts.
+    let wt = temp.path().join("harness-t001");
     assert!(
         Command::new("git")
             .args([
@@ -2898,20 +3197,8 @@ Produce worktree-local source and JSON artifact.
         assert!(ok, "setup {args:?} failed: {j} / {err}");
     }
 
-    // Create source + artifact JSON ONLY in the linked worktree `wt`, NOT in main `repo`!
-    fs::create_dir_all(wt.join("src")).unwrap();
-    fs::write(wt.join("src").join("worktree_only.rs"), "pub fn ok() {}\n").unwrap();
-    fs::create_dir_all(wt.join("artifacts")).unwrap();
-    fs::write(
-        wt.join("artifacts").join("result.json"),
-        r#"{"status":"ok"}"#,
-    )
-    .unwrap();
-    assert!(!repo.join("src").join("worktree_only.rs").exists());
-    assert!(!repo.join("artifacts").join("result.json").exists());
-
-    // Claim, progress, submit, preflight, verify, apply, and drift ALL from linked worktree `wt`!
-    let (ok, _, _, err) = run_cli_with_env(
+    // Claim the clean harness checkout before creating worktree-local files.
+    let (ok, claimed, _, err) = run_cli_with_env(
         None,
         &[("HOME", home)],
         &[
@@ -2926,7 +3213,19 @@ Produce worktree-local source and JSON artifact.
             "CLM-WT1",
         ],
     );
-    assert!(ok, "claim in wt failed: {err}");
+    assert!(ok, "claim in wt failed: {claimed} {err}");
+    assert_eq!(claimed["data"]["isolation_action"], "reuse_linked_harness");
+    fs::create_dir_all(wt.join("src")).unwrap();
+    fs::write(wt.join("src").join("worktree_only.rs"), "pub fn ok() {}\n").unwrap();
+    fs::create_dir_all(wt.join("artifacts")).unwrap();
+    fs::write(
+        wt.join("artifacts").join("result.json"),
+        r#"{"status":"ok"}"#,
+    )
+    .unwrap();
+    assert!(!repo.join("src").join("worktree_only.rs").exists());
+    assert!(!repo.join("artifacts").join("result.json").exists());
+
     let (ok, _, _, err) = run_cli_with_env(
         None,
         &[("HOME", home)],
@@ -4534,6 +4833,52 @@ fn cli_tdd_batched_plan_score_review_tasks_1000_tasks_under_1000ms_and_replay_id
 }
 
 #[test]
+fn cli_plan_requires_approved_matching_source_and_reports_the_shared_remedy() {
+    let temp = rich_prd_checkout();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    fs::write(repo.join("prd.md"), sample_prd_markdown("First")).unwrap();
+    run_rich_prd(&temp, &["--json", "prd", "parse"]);
+    let refused = |args: &[&str], expected: RefusalKind| {
+        let (ok, response, _, stderr) =
+            run_cli_with_env(Some(&repo), &[("HOME", home.to_str().unwrap())], args);
+        assert!(!ok, "{args:?} unexpectedly succeeded: {response} {stderr}");
+        assert_eq!(response["error"]["code"], expected.code());
+        let remedy = response["error"]["next_command"].as_str().unwrap();
+        assert_eq!(Some(remedy), expected.next_command());
+        let args: Vec<_> = remedy
+            .strip_prefix("anvil-rs ")
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        run_rich_prd(&temp, &args);
+        assert_eq!(
+            run_rich_prd(&temp, &["--json", "list"]).0["tasks"],
+            serde_json::json!([])
+        );
+    };
+    refused(&["--json", "plan"], RefusalKind::PrdNotApproved);
+    refused(
+        &["--json", "plan", "--file", "missing.md"],
+        RefusalKind::PrdNotApproved,
+    );
+    run_rich_prd(&temp, &["--json", "prd", "review"]);
+    refused(&["--json", "plan"], RefusalKind::PrdNotApproved);
+    let (approval, _) = run_rich_prd(&temp, &["--json", "prd", "review", "--approve"]);
+    assert_eq!(approval["status"], "approved");
+    fs::write(repo.join("other.md"), sample_prd_markdown("Changed")).unwrap();
+    refused(
+        &["--json", "plan", "--file", "other.md"],
+        RefusalKind::StaleRevision,
+    );
+    let (plan, _) = run_rich_prd(&temp, &["--json", "plan"]);
+    assert_eq!(plan["created_tasks"], serde_json::json!(["T001", "T002"]));
+    let (repeated, _) = run_rich_prd(&temp, &["--json", "plan"]);
+    assert_eq!(repeated["existing_tasks"], plan["created_tasks"]);
+    assert_eq!(repeated["created_count"], 0);
+}
+
+#[test]
 fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes() {
     let temp = tempfile::tempdir().unwrap();
     let fake_home = temp.path().join("home");
@@ -4560,8 +4905,16 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
     assert!(ok, "init failed: {init_json} / {err}");
     let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
 
-    // 1. Parse valid 2-task PRD (still unapproved), plan cleanly, then verify `review tasks --ready`
-    //    fails atomically on unapproved PRD leaving BOTH T001 and T002 in `drafted` (zero partial `reviewed`)!
+    // 1. Plan an approved PRD, then revise the source to invalidate approval. Neither
+    // task can be promoted until the new revision is reviewed and approved.
+    let approve = |prd: &str| {
+        for command in [&["prd", "review"][..], &["prd", "review", "--approve"]] {
+            let mut args = vec!["--json", "--actor", "lead", "--prd", prd];
+            args.extend_from_slice(command);
+            let (ok, response, _, err) = run_cli_with_env(Some(&repo), &[("HOME", home)], &args);
+            assert!(ok, "{args:?}: {response} / {err}");
+        }
+    };
     let ok_file = repo.join("ok.md");
     fs::write(&ok_file, sample_prd_markdown("Valid PRD")).unwrap();
     let (ok, parse_ok_json, _, err) = run_cli_with_env(
@@ -4580,12 +4933,21 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
         ],
     );
     assert!(ok, "prd parse ok failed: {parse_ok_json} / {err}");
+    approve("default");
     let (ok, plan_ok_json, _, err) = run_cli_with_env(
         None,
         &[("HOME", home)],
         &["--cwd", repo_s, "--json", "--actor", "lead", "plan"],
     );
     assert!(ok, "plan ok failed: {plan_ok_json} / {err}");
+    fs::write(&ok_file, sample_prd_markdown("Revised PRD")).unwrap();
+    let (ok, revision, _, err) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home)],
+        &["--json", "prd", "parse", "--file", "ok.md"],
+    );
+    assert!(ok, "revision failed: {revision} / {err}");
+    assert_eq!(revision["data"]["status"], "draft");
 
     let store = anvil_store::Store::open(&state_dir).unwrap();
     let (ok_rev_unapproved, rev_unapproved_json, _, _) = run_cli_with_env(
@@ -4665,6 +5027,7 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
         ],
     );
     assert!(ok_w2_parse, "wave2 parse failed: {w2_parse_json} / {err}");
+    approve("wave2");
 
     let fault_conn = anvil_store::open_connection(&store.db_path(), false).unwrap();
     fault_conn
@@ -8063,6 +8426,8 @@ fn cli_packet_context_preserves_controls_and_refuses_unverified_source_or_unsafe
         .replace("## Non-Goals\n\n- No external network calls.\n", "")
         .replace("src/core.rs", "tests/core.rs");
     let managed = parse(&lean);
+    success(&["prd", "review"]);
+    success(&["prd", "review", "--approve"]);
     success(&["plan"]);
     let packet_args = ["packet", "T001", "--write-to-packets-dir"];
     let initial = success(&packet_args);
@@ -8235,5 +8600,292 @@ fn gap_chk_12_bundle_creation_with_a_task_id_is_rejected_before_state_access() {
             "{error}"
         );
         assert!(temp.path().read_dir().unwrap().next().is_none());
+    }
+}
+
+fn claimed_submission() -> (tempfile::TempDir, std::path::PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    for args in [
+        &["init", "--name", "Submission"][..],
+        &["prd", "create", "--id", "PRD-001", "--title", "Submission"],
+        &["prd", "review", "--id", "PRD-001"],
+        &["prd", "review", "--id", "PRD-001", "--approve"],
+        &[
+            "task",
+            "create",
+            "--id",
+            "T001",
+            "--prd",
+            "PRD-001",
+            "--title",
+            "Submit work",
+            "--acceptance-criterion",
+            "The check passes",
+            "--verify-cmd",
+            "printf ok",
+        ],
+        &["task", "review", "--id", "T001"],
+        &["task", "ready", "--id", "T001"],
+    ] {
+        let (ok, data) = run_json(&state, args);
+        assert!(ok, "{args:?} {data}");
+    }
+    for args in [
+        &["init", "-b", "main"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(root.path())
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let (ok, claim) = run_json(&state, &["claim", "T001", "--actor", "author"]);
+    assert!(ok, "{claim}");
+    let path = std::path::PathBuf::from(claim["data"]["worktree_path"].as_str().unwrap());
+    (root, path)
+}
+
+#[test]
+fn gap_history_9_submit_records_claimed_checkout_commit_without_progress() {
+    let (root, worktree) = claimed_submission();
+    let state = root.path().join("state");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&worktree)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.test",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "work",
+    ]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let (ok, submitted) = run_json(
+        &state,
+        &[
+            "--cwd",
+            worktree.to_str().unwrap(),
+            "--actor",
+            "author",
+            "submit",
+            "T001",
+            "--cmd",
+            "printf ok",
+        ],
+    );
+    assert!(ok, "{submitted}");
+    assert_eq!(submitted["data"]["status"], "needs_review");
+    assert_eq!(submitted["data"]["commit_sha"], head);
+    let log = fs::read_to_string(state.join("events.jsonl")).unwrap();
+    let event: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(event["payload"]["data"]["commit_sha"], head);
+    assert!(!log.contains("claim_progress_recorded"));
+    assert!(run_json(&state, &["replay"]).0);
+}
+
+#[test]
+fn gap_chk_18_missing_evidence_keeps_the_claim() {
+    let (root, worktree) = claimed_submission();
+    let state = root.path().join("state");
+    let (ok, refused) = run_json(
+        &state,
+        &[
+            "--cwd",
+            worktree.to_str().unwrap(),
+            "--actor",
+            "author",
+            "submit",
+            "T001",
+        ],
+    );
+    assert!(!ok);
+    let expected = RefusalKind::MissingEvidence;
+    assert_eq!(refused["error"]["code"], expected.code(), "{refused}");
+    assert_eq!(refused["error"]["message"], expected.message());
+    assert_eq!(
+        refused["error"]["next_command"].as_str(),
+        expected.next_command()
+    );
+    let (ok, shown) = run_json(&state, &["show", "T001"]);
+    assert!(ok && shown["data"]["status"] == "claimed", "{shown}");
+}
+
+#[test]
+fn submit_refuses_moved_head_and_does_not_run_again_during_review() {
+    let (root, worktree) = claimed_submission();
+    let state = root.path().join("state");
+    let submit = |command: &str| {
+        run_json(
+            &state,
+            &[
+                "--cwd",
+                worktree.to_str().unwrap(),
+                "--actor",
+                "author",
+                "submit",
+                "T001",
+                "--cmd",
+                command,
+            ],
+        )
+    };
+    let (ok, changed) = submit(
+        "git -c user.name=Test -c user.email=test@example.test commit --allow-empty -m changed",
+    );
+    assert!(!ok, "{changed}");
+    assert_eq!(
+        changed["error"]["code"],
+        RefusalKind::StaleClaim.code(),
+        "{changed}"
+    );
+    let (ok, failed) = submit("false");
+    assert!(!ok, "{failed}");
+    assert_eq!(
+        failed["error"]["code"],
+        RefusalKind::GateRejected.code(),
+        "{failed}"
+    );
+    let (ok, success) = submit("printf ok");
+    assert!(ok, "{success}");
+    assert!(!submit("printf unexpected > side-effect").0);
+    assert!(!worktree.join("side-effect").exists());
+}
+
+#[path = "../../anvil-actions/tests/support/situations.rs"]
+mod situations;
+
+#[test]
+fn shared_lifecycle_returns_the_expected_code_and_runnable_remedy() {
+    use situations::Situation::*;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let checkout = temp.path().join("tool-checkout");
+    fs::create_dir(&repo).unwrap();
+    let git = |arguments: &[&str]| {
+        let result = Command::new("git")
+            .current_dir(&repo)
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    let source = sample_prd_markdown("Parity")
+        .replace("**Dependencies:** T001", "")
+        .replace("src/cli.rs", "src/core.rs");
+    fs::write(repo.join("prd.md"), source).unwrap();
+    git(&["init", "-b", "main"]);
+    git(&["add", "prd.md"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.test",
+        "commit",
+        "-m",
+        "plan",
+    ]);
+    git(&["worktree", "add", "-b", "tool", checkout.to_str().unwrap()]);
+    let run = |actor: &str, args: &[&str], success: bool| {
+        let mut command = vec!["--actor", actor, "--json"];
+        command.extend_from_slice(args);
+        let (ok, data, _, stderr) = run_cli_with_env(
+            Some(&checkout),
+            &[("HOME", temp.path().to_str().unwrap())],
+            &command,
+        );
+        assert_eq!(ok, success, "{args:?} {data} {stderr}");
+        assert_eq!(data["ok"], success, "{args:?} {data} {stderr}");
+        data
+    };
+    run("lead", &["init"], true);
+    run("lead", &["prd", "parse"], true);
+    for (situation, expected) in situations::lifecycle() {
+        let (actor, args): (&str, &[&str]) = match situation {
+            PlanDraft | Plan | PlanAgain => ("lead", &["plan"]),
+            ApproveWithoutConfirmation => {
+                run("lead", &["prd", "review"], true);
+                ("lead", &["prd", "approve-bulk", "--all-reviewed"])
+            }
+            Approve => ("lead", &["prd", "review", "--approve"]),
+            PlanOtherRevision => {
+                fs::write(checkout.join("other.md"), sample_prd_markdown("Changed")).unwrap();
+                ("lead", &["plan", "--file", "other.md"])
+            }
+            ClaimDirtyCheckout => {
+                run("lead", &["review", "tasks", "--ready"], true);
+                ("author", &["claim", "T001"])
+            }
+            Claim => {
+                fs::remove_file(checkout.join("other.md")).unwrap();
+                ("author", &["claim", "T001", "--claim-id", "CLM-A"])
+            }
+            CompetingClaim => ("other", &["claim", "T001"]),
+            OverlappingClaim => ("other", &["claim", "T002"]),
+            Renew | StaleRenew => ("author", &["renew", "CLM-A"]),
+            RenewByOther => ("other", &["renew", "CLM-A"]),
+            ReleaseByOther => ("other", &["release", "CLM-A"]),
+            ForceWithoutReason => ("other", &["release", "CLM-A", "--force"]),
+            ForceRelease => (
+                "other",
+                &["release", "CLM-A", "--force", "--reason", "handoff"],
+            ),
+            ReplacementClaim => ("other", &["claim", "T001", "--claim-id", "CLM-B"]),
+            Release => ("other", &["release", "CLM-B"]),
+            FreshClaim => ("author", &["claim", "T001"]),
+            SubmitWithoutChecks => ("author", &["submit", "T001"]),
+            Submit => ("author", &["submit", "T001", "--cmd", "printf 'core-ok'"]),
+        };
+        let response = run(actor, args, expected.is_none());
+        if let Some(kind) = expected {
+            let error = &response["error"];
+            assert_eq!(error["code"], kind.code(), "{situation:?} {response}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(kind.message()),
+                "{situation:?} {response}"
+            );
+            assert_eq!(
+                error["next_command"].as_str(),
+                kind.next_command(),
+                "{situation:?}"
+            );
+            if let Some(command) = kind.next_command() {
+                let args: Vec<_> = command
+                    .strip_prefix("anvil-rs ")
+                    .unwrap()
+                    .split_whitespace()
+                    .collect();
+                run(actor, &args, true);
+            }
+        } else if situation == Submit {
+            assert_eq!(response["data"]["status"], "needs_review");
+            assert!(response["data"]["commit_sha"].is_string());
+        }
     }
 }

@@ -1,0 +1,18 @@
+[package]
+name = "anvil-actions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared workspace actions for Anvil State RS"
+
+[dependencies]
+anvil-core.workspace = true
+anvil-git.workspace = true
+anvil-store.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

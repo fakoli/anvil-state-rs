@@ -6,27 +6,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
-    ActiveClaimRef, ApprovalAuthority, ClaimStatus, DependencyEdit, DependencyGraph,
-    GovernorConfig, MAX_PRD_BYTES, MAX_TITLE_BYTES, OfferCandidate, OfferRequest, ParsedPrd,
-    PrdDecisionError, PrdId, PrdParseError, PrdStatus, ReadinessProfile, ReadinessProfileError,
-    ReviewTierThresholds, RiskCeiling, ScoringInput, TaskId, TaskPriority, TaskStatus, TaskType,
-    Timestamp, TransitionError, VerificationContract, apply_prd_decision_resolution,
+    ActiveClaimRef, ApprovalAuthority, ClaimStatus, GovernorConfig, MAX_PRD_BYTES, MAX_TITLE_BYTES,
+    OfferCandidate, OfferRequest, ParsedPrd, PrdDecisionError, PrdId, PrdParseError, PrdStatus,
+    ReadinessProfile, ReadinessProfileError, ReviewTierThresholds, RiskCeiling, ScoringInput,
+    TaskPriority, TaskStatus, TaskType, Timestamp, TransitionError, apply_prd_decision_resolution,
     assess_behavioral_readiness_with_profile, contains_secret_literal, derive_review_tier,
     diagnose_next_offer, extract_prd_decisions_from_parsed, parse_prd, redact_text, score_task,
     sha256_hex, within_risk_ceiling,
 };
 use anvil_store::{
-    CreateTaskInput, ParsedPrdSyncMetadata, PrdSyncOutcome, Store, StoreError, TaskView,
-    TransitionTaskInput,
+    ParsedPrdSyncMetadata, PrdSyncOutcome, Store, StoreError, TaskView, TransitionTaskInput,
 };
 use clap::builder::{PossibleValue, StringValueParser, TypedValueParser};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
 use crate::workspace::{
-    CliError, GlobalOpts, ResolvedWorkspace, is_default_prd, normalize_prd_input, prd_slug,
-    read_bounded_utf8_with_limit, resolve_actor, resolve_target_prd, resolve_task_id,
-    validate_symlink_safe_out_dir, write_symlink_safe_file,
+    CliError, GlobalOpts, ResolvedWorkspace, normalize_prd_input, read_bounded_utf8_with_limit,
+    resolve_actor, resolve_target_prd, resolve_task_id, validate_symlink_safe_out_dir,
+    write_symlink_safe_file,
 };
 
 /// Keep invalid profiles in the CLI's typed error envelope, including under --json.
@@ -894,15 +892,23 @@ pub fn handle_prd(
         PrdCommand::Review { id, approve, note } => {
             let prd_id = resolve_target_prd(&store, id.as_deref().or(global.prd.as_deref()))?;
             let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
-            let (target, authority) = if approve {
-                (
-                    PrdStatus::Approved,
-                    Some(ApprovalAuthority::human_confirmed(actor.clone())),
-                )
+            let (target, ev) = if approve {
+                let inspected = store.get_prd(&prd_id)?;
+                let authority = ApprovalAuthority::human_confirmed(actor.clone());
+                let event = anvil_actions::plan::approve(
+                    &store,
+                    &inspected,
+                    note,
+                    Some(&authority),
+                    actor,
+                    now,
+                )?;
+                (PrdStatus::Approved, event)
             } else {
-                (PrdStatus::Reviewed, None)
+                let event =
+                    store.transition_prd(&prd_id, PrdStatus::Reviewed, note, None, actor, now)?;
+                (PrdStatus::Reviewed, event)
             };
-            let ev = store.transition_prd(&prd_id, target, note, authority.as_ref(), actor, now)?;
             let managed_path = ws.managed_prd_path(&prd_id);
             Ok((
                 format!("PRD {prd_id} -> {target}"),
@@ -921,13 +927,16 @@ pub fn handle_prd(
             note,
         } => {
             let actor = resolve_actor(global.actor.as_deref(), "human:approver")?;
-            let targets: Vec<PrdId> = if !prds.is_empty() {
+            // Pin each selected revision before the first write, including --all-reviewed.
+            // Keep missing explicit targets as per-PRD failures in a confirmed batch.
+            let targets = if !prds.is_empty() {
                 let mut seen = BTreeSet::new();
                 let mut out = Vec::with_capacity(prds.len());
                 for raw in prds {
                     let pid = normalize_prd_input(&raw)?;
                     if seen.insert(pid.clone()) {
-                        out.push(pid);
+                        let inspected = store.get_prd(&pid);
+                        out.push((pid, inspected));
                     }
                 }
                 out
@@ -936,7 +945,7 @@ pub fn handle_prd(
                     .list_prds()?
                     .into_iter()
                     .filter(|p| p.status == PrdStatus::Reviewed)
-                    .map(|p| p.prd_id)
+                    .map(|prd| (prd.prd_id.clone(), Ok(prd)))
                     .collect()
             } else {
                 return Err(CliError::InvalidInput(
@@ -952,33 +961,44 @@ pub fn handle_prd(
 
             if !confirm {
                 let mut preview = Vec::with_capacity(targets.len());
-                for pid in &targets {
-                    let view = store.get_prd(pid)?;
+                for (_, inspected) in targets {
+                    let view = inspected?;
                     preview.push(json!({
                         "prd_id": view.prd_id,
                         "current_status": view.status,
                         "eligible": view.status == PrdStatus::Reviewed,
                     }));
                 }
-                return Err(CliError::ConfirmationRequired(format!(
-                    "explicit human --confirm is required to bulk-approve {} PRD(s); preview: {}",
-                    targets.len(),
-                    serde_json::to_string(&preview).unwrap_or_default()
-                )));
+                let detail = format!(
+                    "Pass --confirm to approve {} PRD(s) after reviewing {}",
+                    preview.len(),
+                    serde_json::to_string(&preview)?
+                );
+                return Err(anvil_actions::Refusal::new(
+                    anvil_actions::RefusalKind::ApprovalRequired,
+                )
+                .with_detail(detail)
+                .into());
             }
 
             let authority = ApprovalAuthority::human_confirmed(actor.clone());
             let mut approved = Vec::new();
             let mut failed = Vec::new();
-            for pid in targets {
-                match store.transition_prd(
-                    &pid,
-                    PrdStatus::Approved,
-                    note.clone(),
-                    Some(&authority),
-                    actor.clone(),
-                    now,
-                ) {
+            for (pid, inspected) in targets {
+                let outcome =
+                    inspected
+                        .map_err(anvil_actions::Refusal::from)
+                        .and_then(|inspected| {
+                            anvil_actions::plan::approve(
+                                &store,
+                                &inspected,
+                                note.clone(),
+                                Some(&authority),
+                                actor.clone(),
+                                now,
+                            )
+                        });
+                match outcome {
                     Ok(ev) => approved.push(json!({
                         "prd_id": pid,
                         "event_id": ev.id,
@@ -1076,88 +1096,14 @@ pub fn handle_plan(
     let store = Store::open(&ws.state_dir)?;
     let prd_id = resolve_target_prd(&store, global.prd.as_deref())?;
     let actor = resolve_actor(global.actor.as_deref(), "cli:plan")?;
-    let source_path = resolve_prd_source_file(ws, &prd_id, args.file.as_deref())?;
-    let (_, parsed) = read_and_parse_prd_file(&source_path)?;
-
-    let qualify_ids = args.qualify || !is_default_prd(&prd_id);
-    let slug = prd_slug(&prd_id);
-    let map_id = |bare: &TaskId| -> Result<TaskId, CliError> {
-        if qualify_ids && bare.prd_prefix().is_none() {
-            Ok(TaskId::qualify(slug, bare.as_str())?)
-        } else {
-            Ok(bare.clone())
-        }
-    };
-
-    // Validate the parsed task dependency graph is acyclic before mutating the store.
-    let mut graph = DependencyGraph::default();
-    let mut edits = Vec::new();
-    for pt in &parsed.tasks {
-        let qid = map_id(&pt.id)?;
-        graph.edges.entry(qid.clone()).or_default();
-        for dep in &pt.dependencies {
-            let qdep = map_id(dep)?;
-            edits.push(DependencyEdit::Add {
-                task_id: qid.clone(),
-                depends_on: qdep,
-            });
-        }
-    }
-    let _validated_graph = anvil_core::apply_dependency_edits(&graph, &edits)?;
-
-    let existing_ids: BTreeSet<TaskId> =
-        store.list_tasks()?.into_iter().map(|t| t.task_id).collect();
-
-    let mut inputs = Vec::new();
-    let mut created = Vec::new();
-    let mut existing = Vec::new();
-
-    for pt in &parsed.tasks {
-        let task_id = map_id(&pt.id)?;
-        if existing_ids.contains(&task_id) {
-            existing.push(task_id.to_string());
-            continue;
-        }
-        let deps: Vec<TaskId> = pt
-            .dependencies
-            .iter()
-            .map(&map_id)
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let conflict_files: Vec<String> = pt
-            .likely_files
-            .iter()
-            .filter_map(|p| {
-                let trimmed = p.trim_end_matches('/');
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_owned())
-                }
-            })
-            .collect();
-
-        created.push(task_id.to_string());
-        inputs.push(CreateTaskInput {
-            task_id,
-            prd_id: prd_id.clone(),
-            title: pt.title.clone(),
-            acceptance_criteria: pt.acceptance_criteria.clone(),
-            conflict_files,
-            conflict_groups: Vec::new(),
-            depends_on: deps,
-            verification_contract: VerificationContract {
-                required_commands: pt.verification_commands.clone(),
-                require_independent_verification: true,
-                require_diff_proof: false,
-                ..VerificationContract::default()
-            },
-        });
-    }
-
-    if !inputs.is_empty() {
-        let _events = store.create_tasks_batch(inputs, actor, now)?;
-    }
+    let inspected = store.get_prd(&prd_id)?;
+    anvil_actions::plan::require_approved(&inspected)?;
+    let source_path = resolve_scoped_prd_source_file(ws, &prd_id, args.file.as_deref())?;
+    let markdown = read_bounded_utf8_with_limit(&source_path, MAX_PRD_BYTES)?;
+    let anvil_actions::plan::PlanOutcome {
+        created_tasks: created,
+        existing_tasks: existing,
+    } = anvil_actions::plan::plan(&store, &inspected, &markdown, args.qualify, actor, now)?;
 
     let managed_path = ws.managed_prd_path(&prd_id);
     let text = format!(

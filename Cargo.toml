@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/anvil-actions",
     "crates/anvil-core",
     "crates/anvil-protocol",
     "crates/anvil-store",
@@ -21,6 +22,7 @@ license = "MIT OR Apache-2.0"
 description = "Clean-slate Rust event-sourced project-state engine for Anvil State-RS"
 
 [workspace.dependencies]
+anvil-actions = { path = "crates/anvil-actions" }
 anvil-core = { path = "crates/anvil-core" }
 anvil-git = { path = "crates/anvil-git" }
 anvil-mcp = { path = "crates/anvil-mcp" }

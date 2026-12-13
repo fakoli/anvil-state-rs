@@ -1,0 +1,458 @@
+//! Shared Git isolation and lease actions. The store rechecks authority under
+//! the writer lock. Preflight here supplies diagnostics and avoids Git side effects.
+use std::path::{Path, PathBuf};
+
+use anvil_core::{
+    ActorId, AnvilConfig, ClaimGitContext, ClaimId, ClaimStatus, Event, PrdStatus, TaskId,
+    TaskStatus, Timestamp, WorktreeKind, sha256_hex,
+};
+use anvil_git::{
+    ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitError,
+    GitRepo, PreparedClaimWorktree, PriorClaimWorktree, prepare_claim_worktree,
+    rollback_created_claim_worktree,
+};
+use anvil_store::{
+    ClaimIdentity, ClaimTaskInput, ClaimView, RenewClaimInput, RenewalOutcome, Store, StoreError,
+    TaskView, validate_lease_window,
+};
+
+use crate::{Refusal, RefusalKind};
+
+#[derive(Debug)]
+pub struct ClaimRequest<'a> {
+    pub task_id: TaskId,
+    pub holder: ActorId,
+    pub claim_id: Option<ClaimId>,
+    pub acknowledge_release: Option<ClaimId>,
+    pub identity: ClaimIdentity,
+    pub ttl_secs: Option<i64>,
+    pub max_age_secs: Option<i64>,
+    pub config: &'a AnvilConfig,
+    pub now: Timestamp,
+    pub working_dir: &'a Path,
+    pub mode: ClaimIsolationMode,
+    pub worktree_path: Option<PathBuf>,
+    pub base_ref: Option<String>,
+    pub worktree_kind: Option<WorktreeKind>,
+}
+
+#[derive(Debug)]
+pub struct ClaimResult {
+    pub event: Event,
+    pub claim: ClaimView,
+    pub worktree: Option<PreparedClaimWorktree>,
+}
+
+fn invalid_input(detail: impl Into<String>) -> Refusal {
+    Refusal::new(RefusalKind::InvalidInput).with_detail(detail)
+}
+
+fn should_skip_git_for_known_store_rejection(
+    store: &Store,
+    task: &TaskView,
+    claim_id: &ClaimId,
+    now: Timestamp,
+) -> Result<bool, Refusal> {
+    match store.get_claim(claim_id) {
+        Ok(_) => return Ok(true),
+        Err(StoreError::NotFound { .. }) => {}
+        Err(err) => return Err(err.into()),
+    }
+    if !matches!(
+        task.status,
+        TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::InProgress | TaskStatus::NeedsReview
+    ) {
+        return Ok(true);
+    }
+    let conflicts = store.inspect_claim_conflicts(&task.task_id, now)?;
+    if conflicts.iter().any(|c| !c.stale_reapable) {
+        return Ok(true);
+    }
+    if store.get_prd(&task.prd_id)?.status != PrdStatus::Approved {
+        return Ok(true);
+    }
+    for dep_id in &task.depends_on {
+        match store.get_task(dep_id) {
+            Ok(dependency) if dependency.status == TaskStatus::Done => {}
+            Ok(_) | Err(StoreError::NotFound { .. }) => return Ok(true),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+fn previous_worktree(
+    claim: &ClaimView,
+    now: Timestamp,
+) -> Result<Option<PriorClaimWorktree>, Refusal> {
+    let resumable = match claim.status {
+        ClaimStatus::Released | ClaimStatus::Expired | ClaimStatus::Superseded => true,
+        ClaimStatus::Active => now >= claim.lease_expires_at || now >= claim.max_expires_at,
+        ClaimStatus::Completed => false,
+    };
+    if !resumable || claim.worktree_kind != Some(WorktreeKind::AnvilManaged) {
+        return Ok(None);
+    }
+    checkout_record(claim).map(Some)
+}
+
+pub fn checkout_record(claim: &ClaimView) -> Result<PriorClaimWorktree, Refusal> {
+    let (Some(context), Some(branch)) = (&claim.git_context, &claim.branch) else {
+        return Err(invalid_input(format!(
+            "Cannot verify ownership of the worktree for {}. Inspect the earlier branch and worktree before continuing.",
+            claim.task_id
+        )));
+    };
+    Ok(PriorClaimWorktree {
+        branch: branch.clone(),
+        worktree_root: PathBuf::from(&context.worktree_root),
+        repository_id: context.repository_id.clone(),
+    })
+}
+
+fn prepare_claim_git_isolation(
+    task: &TaskView,
+    args: &ClaimRequest<'_>,
+    mode: ClaimIsolationMode,
+    previous: Option<PriorClaimWorktree>,
+    git_config: &GitCommandConfig,
+) -> Result<Option<(GitRepo, PreparedClaimWorktree)>, Refusal> {
+    let repo = match GitRepo::discover(args.working_dir.canonicalize()?) {
+        Ok(repo) => repo,
+        Err(GitError::NotARepository { .. })
+            if mode == ClaimIsolationMode::Auto
+                && args.base_ref.is_none()
+                && previous.is_none() =>
+        {
+            if args
+                .worktree_kind
+                .is_some_and(|kind| kind != WorktreeKind::Primary)
+            {
+                return Err(invalid_input(
+                    "A linked worktree requires Git. Retry without --worktree-kind.".to_owned(),
+                ));
+            }
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let target_kind = if previous.is_none() && repo.worktree_kind() == WorktreeKind::LinkedHarness {
+        WorktreeKind::LinkedHarness
+    } else {
+        WorktreeKind::AnvilManaged
+    };
+    if let Some(explicit_kind) = args.worktree_kind
+        && explicit_kind != target_kind
+    {
+        return Err(invalid_input(format!(
+            "This claim requires a {target_kind} worktree. Retry without --worktree-kind."
+        )));
+    }
+
+    let mut request = ClaimWorktreeRequest::new(ClaimIsolationInput {
+        task_id: task.task_id.clone(),
+        task_title: task.title.clone(),
+        mode,
+        custom_worktree_path: args.worktree_path.clone(),
+    });
+    request.base_ref = args.base_ref.clone();
+    request.previous = previous;
+    request.git_config = git_config.clone();
+    let prepared = prepare_claim_worktree(&repo, &request)?;
+    Ok(Some((repo, prepared)))
+}
+
+fn claim_git_context(prepared: &PreparedClaimWorktree) -> Result<ClaimGitContext, Refusal> {
+    let worktree_root = prepared
+        .worktree_root
+        .to_str()
+        .ok_or_else(|| invalid_input("The worktree path must be valid UTF-8.".to_owned()))?;
+    Ok(ClaimGitContext {
+        worktree_root: worktree_root.to_owned(),
+        repository_id: prepared.repository_id.clone(),
+        start_sha: prepared.start_sha.clone(),
+        base_sha: prepared.base_sha.clone(),
+    })
+}
+
+pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refusal> {
+    let task_id = args.task_id.clone();
+    let holder = args.holder.clone();
+    let mode = args.mode;
+    let mut preparation = store.lock_claim_preparation(&task_id)?;
+    let now = args.now.max(Timestamp::now());
+    let task = store.get_task(&task_id)?;
+    let claim_id = match &args.claim_id {
+        Some(id) => id.clone(),
+        None => {
+            let seed = format!("{task_id}:{holder}:{}", now.to_rfc3339_z());
+            let digest = sha256_hex(seed.as_bytes());
+            let short = digest.get(..12).unwrap_or("000000000000");
+            ClaimId::new(format!("CLM-{short}"))?
+        }
+    };
+
+    let lease_ttl_secs = args
+        .ttl_secs
+        .unwrap_or_else(|| i64::try_from(args.config.default_lease_secs).unwrap_or(1800));
+    let default_max_age = i64::try_from(args.config.max_claim_age_secs)
+        .unwrap_or(7200)
+        .max(lease_ttl_secs)
+        .min(lease_ttl_secs.saturating_mul(4));
+    let max_claim_age_secs = args.max_age_secs.unwrap_or(default_max_age);
+    validate_lease_window(lease_ttl_secs, max_claim_age_secs)?;
+
+    let identity = args.identity.validate_and_normalize()?;
+    let mut input = ClaimTaskInput {
+        task_id: task_id.clone(),
+        claim_id: claim_id.clone(),
+        holder,
+        lease_ttl_secs,
+        max_claim_age_secs,
+        identity,
+        now,
+    };
+
+    let skip_git = should_skip_git_for_known_store_rejection(store, &task, &claim_id, now)?;
+    let latest = store.latest_claim_for_task(&task_id)?;
+    if let Some(prior) = &latest
+        && prior.status == ClaimStatus::Released
+        && prior.holder == args.holder
+        && let Some(handoff) =
+            handoff_refusal(store, &task_id, &args.holder, Some(&prior.claim_id))?
+    {
+        if args.acknowledge_release.as_ref() != Some(&prior.claim_id) {
+            let reason = format!(
+                "{} To claim again, include --acknowledge-release {}.",
+                handoff.detail().unwrap_or_default(),
+                prior.claim_id
+            );
+            return Err(handoff.with_detail(reason));
+        }
+        preparation.acknowledge_release(prior.claim_id.clone());
+    } else if args.acknowledge_release.is_some() && !skip_git {
+        return Err(invalid_input(
+            "No matching forced release. Retry without --acknowledge-release.",
+        ));
+    }
+    let generation = latest
+        .as_ref()
+        .map_or(0, |claim| claim.generation)
+        .checked_add(1)
+        .ok_or_else(|| invalid_input("Claim generation overflow".to_owned()))?;
+    let git_config = GitCommandConfig::default();
+    let git = if skip_git {
+        None
+    } else {
+        // Count every lease for generation checks, but resume only an actual
+        // checkout. A state-only lease can neither grant nor erase custody.
+        let checkout = match latest {
+            Some(lease) if lease.git_context.is_none() => {
+                store.latest_git_claim_for_task(&task_id)?
+            }
+            other => other,
+        };
+        let previous = checkout
+            .as_ref()
+            .map(|claim| previous_worktree(claim, now))
+            .transpose()?
+            .flatten();
+        prepare_claim_git_isolation(&task, &args, mode, previous, &git_config)?
+    };
+    let prepared = git.as_ref().map(|(_, prepared)| prepared);
+    if let Some(worktree) = prepared {
+        input.identity.worktree_kind = Some(worktree.worktree_kind);
+        // A bounded fetch may still take longer than a short requested lease.
+        input.now = now.max(Timestamp::now());
+    }
+    let acquired = if skip_git {
+        // If contention cleared after preflight, require a retry with Git preparation.
+        store
+            .reject_unprepared_claim(input, &preparation)
+            .map_err(Refusal::from)
+    } else {
+        prepared
+            .map(claim_git_context)
+            .transpose()
+            .and_then(|context| {
+                let branch = prepared.and_then(|worktree| worktree.branch.clone());
+                store
+                    .claim_prepared_task(input, branch, context, generation, &preparation)
+                    .map_err(Refusal::from)
+            })
+    };
+    let ev = match acquired {
+        Ok(ev) => ev,
+        Err(primary) => {
+            if let Some((repo, prepared)) = &git
+                && prepared.created
+            {
+                // The log is authoritative. A failed projection or interrupted
+                // append can leave a durable claim even if SQLite cannot see it.
+                let rollback_error = if matches!(
+                    std::error::Error::source(&primary)
+                        .and_then(|cause| cause.downcast_ref::<StoreError>()),
+                    Some(StoreError::Io(_) | StoreError::ProjectionFailedAfterLog { .. })
+                ) {
+                    Some(format!(
+                        "Claim persistence is uncertain. Inspect the event log and claim {claim_id} before removing {}.",
+                        prepared.worktree_root.display()
+                    ))
+                } else {
+                    rollback_created_claim_worktree(repo, prepared, &git_config)
+                        .err()
+                        .map(|err| err.to_string())
+                };
+                if let Some(rollback_error) = rollback_error {
+                    return Err(Refusal::new(RefusalKind::ClaimRollbackFailed)
+                        .with_detail(format!("{} ({primary}). {rollback_error}", primary.code())));
+                }
+            }
+            if primary.kind == RefusalKind::ClaimConflict
+                && let Some(handoff) = handoff_refusal(store, &task_id, &args.holder, None)?
+            {
+                return Err(handoff);
+            }
+            return Err(primary);
+        }
+    };
+
+    let claim = store.get_claim(&claim_id)?;
+    Ok(ClaimResult {
+        event: ev,
+        claim,
+        worktree: git.map(|(_, prepared)| prepared),
+    })
+}
+
+fn handoff_refusal(
+    store: &Store,
+    task_id: &TaskId,
+    actor: &ActorId,
+    claim_id: Option<&ClaimId>,
+) -> Result<Option<Refusal>, Refusal> {
+    let Some(handoff) = store.forced_release_for_holder(task_id, actor, claim_id)? else {
+        return Ok(None);
+    };
+    let replacement = store
+        .latest_claim_for_task(task_id)?
+        .filter(|claim| claim.status == ClaimStatus::Active);
+    let owner = replacement.map(|claim| claim.holder);
+    let current = owner.as_ref().map_or_else(
+        || "No current holder.".to_owned(),
+        |holder| format!("Current holder: {holder}."),
+    );
+    let detail = format!(
+        "{} released the claim held by {actor} at {}. Reason: {}. {current}",
+        handoff.operator, handoff.released_at, handoff.reason
+    );
+    Ok(Some(
+        Refusal::new(RefusalKind::StaleClaim)
+            .with_holder(owner.unwrap_or(handoff.operator))
+            .with_detail(detail),
+    ))
+}
+
+fn verify_holder(
+    store: &Store,
+    claim: &ClaimView,
+    actor: &ActorId,
+    explicit: bool,
+) -> Result<(), Refusal> {
+    if claim.holder != *actor || !matches!(claim.status, ClaimStatus::Active | ClaimStatus::Expired)
+    {
+        if let Some(refusal) = handoff_refusal(
+            store,
+            &claim.task_id,
+            actor,
+            explicit.then_some(&claim.claim_id),
+        )? {
+            return Err(refusal);
+        }
+        if claim.status != ClaimStatus::Active {
+            return Err(Refusal::new(RefusalKind::ClaimNotActive));
+        }
+        return Err(Refusal::new(RefusalKind::ClaimNotHolder)
+            .with_holder(claim.holder.clone())
+            .with_detail(format!(
+                "Claim {} belongs to {}.",
+                claim.claim_id, claim.holder
+            )));
+    }
+    Ok(())
+}
+
+/// Check implicit task authority before expensive command execution. An expired
+/// session-bound lease can only resume with its original identity and generation.
+pub fn check_holder_with_identity(
+    store: &Store,
+    task: &TaskView,
+    actor: &ActorId,
+    explicit_claim: Option<&str>,
+    now: Timestamp,
+    expected_generation: Option<u64>,
+    session_id: Option<&str>,
+) -> Result<ClaimId, Refusal> {
+    let explicit = explicit_claim
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ClaimId::new)
+        .transpose()?;
+    let claim = match explicit.as_ref().or(task.active_claim_id.as_ref()) {
+        Some(id) => store.get_claim(id)?,
+        None => store
+            .latest_claim_for_task(&task.task_id)?
+            .ok_or_else(|| Refusal::new(RefusalKind::ClaimNotActive))?,
+    };
+    if claim.task_id != task.task_id {
+        return Err(invalid_input("The claim belongs to a different task."));
+    }
+    verify_holder(store, &claim, actor, explicit.is_some())?;
+    if claim.status == ClaimStatus::Expired || now >= claim.lease_expires_at {
+        let ttl = store.previous_lease_seconds(&claim)?;
+        store.renew_or_resume_claim(RenewClaimInput {
+            claim_id: claim.claim_id.clone(),
+            actor: actor.clone(),
+            expected_generation,
+            session_id: session_id.map(str::to_owned),
+            lease_ttl_secs: ttl,
+            now,
+        })?;
+    }
+    Ok(claim.claim_id)
+}
+
+pub fn renew(store: &Store, input: RenewClaimInput) -> Result<RenewalOutcome, Refusal> {
+    let claim = store.get_claim(&input.claim_id)?;
+    verify_holder(store, &claim, &input.actor, true)?;
+    Ok(store.renew_or_resume_claim(input)?)
+}
+
+pub fn release(
+    store: &Store,
+    claim_id: &ClaimId,
+    reason: Option<String>,
+    actor: ActorId,
+    now: Timestamp,
+    force: bool,
+) -> Result<Event, Refusal> {
+    let claim = store.get_claim(claim_id)?;
+    if !force || claim.status != ClaimStatus::Active {
+        verify_holder(store, &claim, &actor, true)?;
+    }
+    if force {
+        let reason = reason
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| {
+                Refusal::new(RefusalKind::ForceReasonRequired).with_holder(claim.holder)
+            })?;
+        Ok(store.force_release_claim(claim_id, reason, actor, now)?)
+    } else {
+        Ok(store.release_claim(
+            claim_id,
+            reason.unwrap_or_else(|| "released by holder".into()),
+            actor,
+            now,
+        )?)
+    }
+}

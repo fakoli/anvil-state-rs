@@ -1,0 +1,344 @@
+//! Capture completion evidence for a live claim.
+
+#[derive(Debug)]
+pub enum GateDetail {
+    RejectedCommand(String),
+    Evidence(anvil_core::EvidenceGateReport),
+    Delegated(anvil_core::DelegatedReviewGateReport),
+}
+
+use crate::{Refusal, RefusalKind};
+use anvil_core::{
+    ActorId, ClaimBoundProofRequirement, ClaimId, CommandProof, CommandRunner, CommandSpec,
+    DiffProof, EventId, EvidenceBundle, EvidenceCategory, EvidenceGateReport,
+    EvidenceGateSubmission, LocalCommandRunner, ParsedPrd, ProofId, ProofKind, RequiredProofSpec,
+    TaskEvidenceContract, TaskId, TaskStatus, Timestamp, is_collect_only_test_command,
+    normalize_conflict_path, preview_evidence_gate, sha256_hex,
+};
+use anvil_git::{GitError, GitRepo};
+use anvil_store::{ClaimView, RecordEvidenceAttemptInput, Store, TaskView};
+use std::{path::Path, time::Duration};
+
+impl Refusal {
+    pub(crate) fn gate_rejected(message: impl Into<String>, detail: GateDetail) -> Self {
+        let mut error = Self::new(RefusalKind::GateRejected).with_detail(message);
+        error.gate = Some(Box::new(detail));
+        error
+    }
+}
+
+impl From<anvil_core::CanonicalJsonError> for Refusal {
+    fn from(error: anvil_core::CanonicalJsonError) -> Self {
+        Self::new(RefusalKind::CoreError).with_detail(error.to_string())
+    }
+}
+
+impl From<anvil_core::GateError> for Refusal {
+    fn from(error: anvil_core::GateError) -> Self {
+        Self::new(RefusalKind::GateRejected).with_detail(error.to_string())
+    }
+}
+
+impl From<anvil_core::VerifyError> for Refusal {
+    fn from(error: anvil_core::VerifyError) -> Self {
+        Self::new(RefusalKind::GateRejected).with_detail(error.to_string())
+    }
+}
+
+pub fn build_task_evidence_contract(
+    task: &TaskView,
+    parsed_prd: Option<&ParsedPrd>,
+    strict_evidence: bool,
+) -> TaskEvidenceContract {
+    let bare = task.task_id.bare_part();
+    let parsed_task = parsed_prd.and_then(|p| p.tasks.iter().find(|t| t.id.as_str() == bare));
+
+    let required_proofs: Vec<ClaimBoundProofRequirement> = task
+        .verification_contract
+        .required_commands
+        .iter()
+        .map(|cmd| ClaimBoundProofRequirement {
+            spec: RequiredProofSpec {
+                kind: ProofKind::Command,
+                label: format!("`{cmd}` exits 0"),
+                command: Some(cmd.clone()),
+                passing_exit_codes: vec![0],
+            },
+            claim: None,
+        })
+        .collect();
+
+    TaskEvidenceContract {
+        task_id: task.task_id.clone(),
+        title: task.title.clone(),
+        description: parsed_task
+            .map(|t| t.description.clone())
+            .unwrap_or_default(),
+        verification: task.verification_contract.clone(),
+        required_proofs,
+        required_evidence: Vec::new(),
+        claims: parsed_task.map(|t| t.claims.clone()).unwrap_or_default(),
+        artifact_assertions: parsed_task
+            .map(|t| t.artifact_assertions.clone())
+            .unwrap_or_default(),
+        strict_evidence,
+    }
+}
+
+#[derive(Debug)]
+pub struct Submission<'a> {
+    pub task_id: &'a TaskId,
+    pub claim: Option<&'a str>,
+    pub actor: ActorId,
+    pub session_id: Option<&'a str>,
+    pub commands: Vec<String>,
+    pub diff_files: Vec<String>,
+    pub category: EvidenceCategory,
+    pub timeout_secs: u64,
+    pub working_dir: &'a Path,
+    pub checkout_root: &'a Path,
+    pub parsed_prd: Option<&'a ParsedPrd>,
+}
+
+#[derive(Debug)]
+pub struct Submitted {
+    pub event_id: EventId,
+    pub claim_id: ClaimId,
+    pub commit_sha: Option<String>,
+    pub evidence_digest: String,
+    pub gate_preview: EvidenceGateReport,
+}
+
+// Inspect the actual HEAD, not a branch or tag inferred from its name. State-only
+// work has no commit. Never silently downgrade a Git-backed claim to state-only.
+fn checked_commit(claim: &ClaimView, directory: &Path) -> Result<Option<String>, Refusal> {
+    let repo = match GitRepo::discover(directory) {
+        Ok(repo) => repo,
+        Err(GitError::NotARepository { .. }) if claim.git_context.is_none() => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let head = repo.head_info()?;
+    if let Some(context) = &claim.git_context
+        && (repo.repository_id() != context.repository_id
+            || repo.worktree_root() != Path::new(&context.worktree_root)
+            || head.branch != claim.branch
+            || head.commit_sha.is_none())
+    {
+        return Err(Refusal::new(RefusalKind::StaleClaim)
+            .with_detail("Run checks in the original claimed worktree and branch."));
+    }
+    Ok(head.commit_sha)
+}
+
+pub fn submit(
+    store: &Store,
+    request: Submission<'_>,
+    now: Timestamp,
+) -> Result<Submitted, Refusal> {
+    let Submission {
+        task_id,
+        claim: explicit_claim,
+        actor,
+        session_id,
+        commands,
+        diff_files,
+        category,
+        timeout_secs,
+        working_dir,
+        checkout_root,
+        parsed_prd,
+    } = request;
+    let task = store.get_task(task_id)?;
+    let claim_id = crate::claims::check_holder_with_identity(
+        store,
+        &task,
+        &actor,
+        explicit_claim,
+        now,
+        None,
+        session_id,
+    )?;
+    // Renewal can restore a claim. Check the updated task before running
+    // arbitrary verification commands, even on a duplicate submission.
+    let task = store.get_task(task_id)?;
+    if task.active_claim_id.as_ref() != Some(&claim_id) {
+        return Err(Refusal::new(RefusalKind::StaleClaim));
+    }
+    if !matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress) {
+        return Err(Refusal::new(RefusalKind::InvalidInput)
+            .with_detail(format!("Cannot submit a task in state {}.", task.status)));
+    }
+    let claim = store.get_claim(&claim_id)?;
+    if commands.is_empty() || commands.iter().any(|cmd| cmd.trim().is_empty()) {
+        return Err(Refusal::new(RefusalKind::MissingEvidence));
+    }
+    for command in &commands {
+        if is_collect_only_test_command(command) {
+            return Err(Refusal::gate_rejected(
+                "Run the tests instead of collecting them.",
+                GateDetail::RejectedCommand(command.clone()),
+            ));
+        }
+    }
+    let normalized_files = diff_files
+        .iter()
+        .map(|file| normalize_conflict_path(file))
+        .collect::<Result<Vec<_>, _>>()?;
+    let commit_sha = checked_commit(&claim, working_dir)?;
+    let runner = LocalCommandRunner;
+    let mut attempt_inputs = Vec::with_capacity(commands.len());
+    let mut command_proofs = Vec::with_capacity(commands.len());
+    for (idx, cmd) in commands.iter().enumerate() {
+        let exec = runner.run(&CommandSpec {
+            command: cmd.clone(),
+            cwd: working_dir.to_path_buf(),
+            timeout: Duration::from_secs(timeout_secs.max(1)),
+            max_output_bytes: task.verification_contract.max_output_bytes.max(1024),
+        })?;
+        let seed = format!(
+            "{task_id}:{claim_id}:{idx}:{cmd}:{}:{}",
+            now.to_rfc3339_z(),
+            exec.duration_ms
+        );
+        let short = sha256_hex(seed.as_bytes());
+        let suffix = short.get(..12).unwrap_or("000000000000");
+        let proof_id = ProofId::new(format!("PRF-cmd-{suffix}"))?;
+        let attempt_id = ProofId::new(format!("PRF-att-{suffix}"))?;
+        let stdout_sha256 = sha256_hex(&exec.stdout);
+        let stderr_sha256 = sha256_hex(&exec.stderr);
+
+        // Collect every passing and failing attempt with exact duration_ms (`R007`) for atomic batch persistence.
+        attempt_inputs.push(RecordEvidenceAttemptInput {
+            attempt_id,
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            actor: actor.clone(),
+            command: cmd.clone(),
+            exit_code: exec.exit_code,
+            passed: exec.exit_code == 0,
+            duration_ms: exec.duration_ms,
+            stdout_sha256: stdout_sha256.clone(),
+            stderr_sha256: stderr_sha256.clone(),
+            working_dir_rel: None,
+            now,
+        });
+
+        command_proofs.push(CommandProof {
+            id: proof_id,
+            command: cmd.clone(),
+            exit_code: exec.exit_code,
+            stdout_sha256,
+            stderr_sha256,
+            duration_ms: exec.duration_ms,
+            recorded_at: now,
+            working_dir_rel: None,
+        });
+    }
+
+    // Capture the actual end of execution for the lease check under the store
+    // lock. An expired or replaced claim cannot submit with the start time.
+    let submitted_at = Timestamp::now().max(now);
+    for attempt in &mut attempt_inputs {
+        attempt.now = submitted_at;
+    }
+    match checked_commit(&claim, working_dir) {
+        Ok(current) if current == commit_sha => {}
+        other => {
+            store.record_evidence_attempts_batch(attempt_inputs)?;
+            other?;
+            return Err(Refusal::new(RefusalKind::StaleClaim)
+                .with_detail("The checked commit changed while the commands ran."));
+        }
+    }
+
+    let mut diff_proofs = Vec::new();
+    if !normalized_files.is_empty() {
+        let digest = sha256_hex(normalized_files.join("\n").as_bytes());
+        let diff_seed = format!("{task_id}:{claim_id}:diff:{}:{digest}", now.to_rfc3339_z());
+        let diff_hash = sha256_hex(diff_seed.as_bytes());
+        let diff_suffix = diff_hash.get(..12).unwrap_or("000000000000");
+
+        let base_commit = claim
+            .git_context
+            .as_ref()
+            .map(|context| context.base_sha.clone());
+        diff_proofs.push(DiffProof {
+            id: ProofId::new(format!("PRF-diff-{diff_suffix}"))?,
+            base_commit,
+            head_commit: commit_sha.clone(),
+            files_changed: normalized_files.clone(),
+            diff_sha256: digest,
+            recorded_at: now,
+        });
+    }
+
+    let bundle = EvidenceBundle {
+        command_proofs,
+        diff_proofs,
+        assertion_proofs: Vec::new(),
+    };
+    let digest = bundle.digest()?;
+
+    let contract = build_task_evidence_contract(
+        &task,
+        parsed_prd,
+        store.status()?.policy.strict_evidence_gate,
+    );
+    let completion = matches!(
+        category,
+        EvidenceCategory::Completion | EvidenceCategory::PromotionQuality
+    );
+    let event_id = if completion {
+        Some(
+            store
+                .submit_captured_evidence(
+                    task_id,
+                    &claim_id,
+                    attempt_inputs,
+                    bundle.clone(),
+                    commit_sha.clone(),
+                    actor.clone(),
+                    submitted_at,
+                )?
+                .id,
+        )
+    } else {
+        store.record_evidence_attempts_batch(attempt_inputs)?;
+        None
+    };
+    let gate_preview = preview_evidence_gate(
+        &contract,
+        Some(&EvidenceGateSubmission {
+            evidence_id: event_id
+                .as_ref()
+                .map_or_else(|| format!("NONCOMPLETION-{claim_id}"), ToString::to_string),
+            claim_id: claim_id.clone(),
+            submitted_by: actor,
+            category,
+            bundle,
+            verified_proof: None,
+            commands_run: commands,
+            files_changed: normalized_files,
+            pr_url: None,
+            output_excerpt: None,
+            known_limitations: None,
+        }),
+        None,
+        checkout_root,
+    )?;
+    let Some(event_id) = event_id else {
+        return Err(Refusal::gate_rejected(
+            format!(
+                "Evidence category '{category:?}' cannot satisfy completion claims. Command attempts were recorded."
+            ),
+            GateDetail::Evidence(gate_preview),
+        ));
+    };
+    Ok(Submitted {
+        event_id,
+        claim_id,
+        commit_sha,
+        evidence_digest: digest,
+        gate_preview,
+    })
+}
