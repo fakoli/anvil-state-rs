@@ -1226,8 +1226,8 @@ fn registered_task_branches(repo: &GitRepo) -> Result<BTreeSet<String>, GitError
         if marker != managed_marker(&task, branch) || !matches_marked_task_branch(&task, branch) {
             continue;
         }
-        // If a checkout is broken, keep its branch in the candidate set.
-        // Unverifiable custody cannot disambiguate a local default.
+        // Only verified checkouts can be excluded from default resolution.
+        // A broken checkout leaves any surviving branch in the candidate set.
         if let Ok(checkout) = GitRepo::discover(&entry.worktree_root)
             && checkout.worktree_root() == entry.worktree_root
             && checkout.git_dir() == entry.git_dir
@@ -1240,14 +1240,39 @@ fn registered_task_branches(repo: &GitRepo) -> Result<BTreeSet<String>, GitError
     Ok(branches)
 }
 
+fn legacy_branch_prefix(task: &TaskId) -> String {
+    let segment = task.as_str().to_ascii_lowercase().replace(':', "-");
+    format!("{WORKTREE_BRANCH_PREFIX}{segment}-")
+}
+
 fn matches_marked_task_branch(task: &TaskId, branch: &str) -> bool {
-    // Only accept the earlier lowercase, single-dash form alongside an
-    // exact task marker. Never infer ownership from a legacy alias.
-    let previous = task.as_str().to_ascii_lowercase().replace(':', "-");
+    // Only an exact task marker can disambiguate a legacy alias.
     matches_task_branch(task, branch)
-        || branch
-            .strip_prefix(&format!("{WORKTREE_BRANCH_PREFIX}{previous}-"))
-            .is_some_and(|slug| !slug.is_empty() && slugify_title(slug) == slug)
+        || (task.prd_prefix().is_some()
+            && branch
+                .strip_prefix(&legacy_branch_prefix(task))
+                .is_some_and(|slug| !slug.is_empty() && slugify_title(slug) == slug))
+}
+
+/// Earlier qualified branch names can also describe a different task.
+/// Require explicit selection instead of silently inspecting an unrelated HEAD.
+pub fn has_legacy_task_branch(repo: &GitRepo, task: &TaskId) -> Result<bool, GitError> {
+    if task.prd_prefix().is_none() {
+        return Ok(false);
+    }
+    let prefix = legacy_branch_prefix(task);
+    let git_error = |error: gix::Error| GitError::Gix(redact_text(&error.to_string()));
+    let references = repo.repo.references().map_err(git_error)?;
+    for branch in references.local_branches().map_err(git_error)? {
+        let branch = branch.map_err(git_error)?;
+        if let Ok(name) = std::str::from_utf8(branch.name().shorten())
+            && let Some(slug) = name.strip_prefix(&prefix)
+            && slugify_title(slug) == slug
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn local_claim_base(
@@ -1460,7 +1485,8 @@ fn managed_marker(task: &TaskId, branch: &str) -> String {
     format!("anvil-managed-worktree:v2\n{task}\n{branch}\n")
 }
 
-fn verified_managed_checkout(
+/// Verify a recorded task checkout without changing its branch or contents.
+pub fn verified_managed_checkout(
     repo: &GitRepo,
     previous: &PriorClaimWorktree,
     task: &TaskId,

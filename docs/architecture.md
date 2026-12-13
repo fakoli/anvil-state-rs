@@ -31,7 +31,7 @@ A reservation for `src` conflicts with `src/lib.rs` in either order. A reservati
 
 Claim the same eligible task again after release or expiration. After a rejection, use `anvil-rs task review T001` and then `anvil-rs task ready T001` before reclaiming. The original review remains in the event log.
 
-Every lease advances the generation. A state-only lease leaves the previous verified checkout available for recovery. A legacy branch name alone cannot authorize reuse. Anvil checks the repository, checkout registration, branch and task marker before reuse. It reports private commits and uncommitted paths. Only a clean checkout with no private commits can fast-forward to a newer default. If the checkout is missing or its identity changed, inspect `git worktree list` and restore the original worktree before retrying. Keep any existing branch and edits intact.
+Every lease advances the generation. A state-only lease leaves the previous verified checkout available for recovery. A legacy branch name alone cannot authorize reuse. Anvil checks the repository, checkout registration, branch and task marker before reuse. It reports private commits and uncommitted paths. Only a clean checkout with no private commits can fast-forward to a newer default. If the checkout is missing or its identity changed, inspect `git worktree list` and restore the original worktree before retrying. Keep any existing branch and edits intact. For an older PRD-qualified branch without a verified checkout, use `anvil-rs merge-check billing:T001 --branch agent/billing-t001-fix-payment` to identify the branch explicitly.
 
 ## Proposed closing procedure
 

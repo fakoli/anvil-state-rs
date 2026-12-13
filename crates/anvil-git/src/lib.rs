@@ -42,10 +42,11 @@ pub use worktree::{
     OrphanReconciliationReport, OrphanWorktreeStatus, PreparedClaimWorktree, PriorClaimWorktree,
     RemovalBlockReason, RemovedWorktree, WORKTREE_BRANCH_PREFIX, check_shared_tree_clean,
     classify_git_stderr_diagnostic, diagnose_git_mount, format_agent_branch_name,
-    format_worktree_dir_name, inspect_git_mount_health, inspect_orphan_worktrees,
-    matches_task_branch, merge_check, plan_claim_isolation, prepare_claim_worktree,
-    reconcile_orphan_worktrees, redact_git_diagnostic_text, remove_orphan_worktree,
-    resolve_claim_base, rollback_created_claim_worktree, slugify_title,
+    format_worktree_dir_name, has_legacy_task_branch, inspect_git_mount_health,
+    inspect_orphan_worktrees, matches_task_branch, merge_check, plan_claim_isolation,
+    prepare_claim_worktree, reconcile_orphan_worktrees, redact_git_diagnostic_text,
+    remove_orphan_worktree, resolve_claim_base, rollback_created_claim_worktree, slugify_title,
+    verified_managed_checkout,
 };
 
 /// Domain prefix for deterministic canonical Git repository identifiers.
@@ -745,7 +746,7 @@ impl GitRepo {
         })
     }
 
-    /// Enumerate all registered linked worktrees under `<git_common_dir>/worktrees/` strictly
+    /// Enumerate non-state linked worktrees under `<git_common_dir>/worktrees/` strictly
     /// read-only via `gix`, sorted deterministically by worktree name.
     pub fn list_linked_worktrees(&self) -> Result<Vec<LinkedWorktreeInfo>, GitError> {
         let proxies = self
@@ -762,13 +763,20 @@ impl GitRepo {
             let raw_base = proxy
                 .base()
                 .map_err(|err| GitError::Gix(redact_text(&err.to_string())))?;
-            reject_state_components(&raw_base)?;
+            // A stale registration may point into a reserved namespace.
+            // Never probe it or select it as a candidate for orphan cleanup.
+            if reject_state_components(&raw_base).is_err() {
+                continue;
+            }
             let exists_on_disk = raw_base.is_dir();
             let worktree_root = if exists_on_disk {
                 fs::canonicalize(&raw_base).unwrap_or(raw_base)
             } else {
                 raw_base
             };
+            if reject_state_components(&worktree_root).is_err() {
+                continue;
+            }
             let raw_git_dir = proxy.git_dir().to_path_buf();
             let git_dir = fs::canonicalize(&raw_git_dir).unwrap_or(raw_git_dir);
             let is_locked = proxy.is_locked();

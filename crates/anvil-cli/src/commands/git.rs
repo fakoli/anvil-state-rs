@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use anvil_core::{TaskId, redact_text};
 use anvil_git::{
     DEFAULT_GIT_TIMEOUT_SECS, GitError, GitRepo, MAX_GIT_OUTPUT_BYTES, MergeCheckReport,
-    MergeCheckStatus, format_agent_branch_name, format_worktree_dir_name, matches_task_branch,
-    merge_check,
+    MergeCheckStatus, format_agent_branch_name, has_legacy_task_branch, matches_task_branch,
+    merge_check, verified_managed_checkout,
 };
 use anvil_store::{Store, TaskView};
 use clap::Args;
@@ -115,7 +115,7 @@ pub fn handle_merge_check(
         }));
     }
 
-    let target = resolve_branch_target(&current_repo, &task, args.branch.as_deref())?;
+    let target = resolve_branch_target(&current_repo, &store, &task, args.branch.as_deref())?;
     let base_ref = resolve_base_ref(&target.probe_repo, args.base.as_deref())?;
 
     let report = merge_check(&target.probe_repo, &base_ref, Some(&target.head_ref))?;
@@ -157,24 +157,29 @@ pub fn handle_merge_check(
     Ok((human_text, data))
 }
 
-fn find_worktree_for_branch(repo: &GitRepo, branch_name: &str) -> Option<GitRepo> {
-    let linked = repo.list_linked_worktrees().ok()?;
-    for wt in linked {
-        if !wt.exists_on_disk {
-            continue;
-        }
-        if let Ok(wt_repo) = GitRepo::discover(&wt.worktree_root)
-            && let Ok(head) = wt_repo.head_info()
-            && head.branch.as_deref() == Some(branch_name)
+fn find_worktree_for_branch(
+    repo: &GitRepo,
+    matches: impl Fn(&str) -> bool,
+) -> Result<Option<(String, GitRepo)>, CliError> {
+    for linked in repo.list_linked_worktrees()? {
+        if linked.exists_on_disk
+            && let Ok(checkout) = GitRepo::discover(&linked.worktree_root)
+            && checkout.git_common_dir() == repo.git_common_dir()
+            && checkout.git_dir() == linked.git_dir
+            && checkout.worktree_root() == linked.worktree_root
+            && let Ok(head) = checkout.head_info()
+            && let Some(branch) = head.branch
+            && matches(&branch)
         {
-            return Some(wt_repo);
+            return Ok(Some((branch, checkout)));
         }
     }
-    None
+    Ok(None)
 }
 
 fn resolve_branch_target(
     current_repo: &GitRepo,
+    store: &Store,
     task: &TaskView,
     explicit_branch: Option<&str>,
 ) -> Result<ResolvedBranchTarget, CliError> {
@@ -183,10 +188,11 @@ fn resolve_branch_target(
         let trimmed = raw_branch.trim();
         let _ = current_repo.rev_parse_commit(trimmed)?;
         let short_branch = trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed);
-        let probe_repo = match find_worktree_for_branch(current_repo, short_branch) {
-            Some(wt_repo) => wt_repo,
-            None => reopen_repo(current_repo)?,
-        };
+        let probe_repo =
+            match find_worktree_for_branch(current_repo, |branch| branch == short_branch)? {
+                Some((_, wt_repo)) => wt_repo,
+                None => reopen_repo(current_repo)?,
+            };
         return Ok(ResolvedBranchTarget {
             head_ref: trimmed.to_owned(),
             branch_source: "explicit",
@@ -195,7 +201,6 @@ fn resolve_branch_target(
     }
 
     let expected_branch = format_agent_branch_name(&task.task_id, &task.title);
-    let expected_wt_dir = format_worktree_dir_name(&task.task_id);
 
     // 2. If the caller's active checkout is already on a matching `agent/<task>-*` branch
     //    (including linked worktrees or manual task branches), probe it directly.
@@ -210,36 +215,27 @@ fn resolve_branch_target(
         });
     }
 
-    // 3. Look up a registered linked worktree owned by this task (`wt-<task>` or checking out
-    //    `agent/<task>-*`) so running `merge-check <TASK_ID>` from `main` finds the task's branch.
-    if let Ok(linked) = current_repo.list_linked_worktrees() {
-        for wt in linked {
-            if !wt.exists_on_disk {
-                continue;
-            }
-            let dir_basename = wt
-                .worktree_root
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            let name_matches = wt.name == expected_wt_dir || dir_basename == expected_wt_dir;
-            if let Ok(wt_repo) = GitRepo::discover(&wt.worktree_root)
-                && let Ok(wt_head) = wt_repo.head_info()
-            {
-                let branch_matches = wt_head
-                    .branch
-                    .as_deref()
-                    .is_some_and(|b| matches_task_branch(&task.task_id, b));
-                if name_matches || branch_matches {
-                    let head_ref = wt_head.branch.unwrap_or_else(|| "HEAD".to_owned());
-                    return Ok(ResolvedBranchTarget {
-                        head_ref,
-                        branch_source: "task_worktree",
-                        probe_repo: wt_repo,
-                    });
-                }
-            }
-        }
+    // 3. Check the registered checkout, including a custom path or an older
+    // branch whose name alone cannot distinguish the task. A folder name
+    // alone does not identify a branch.
+    if let Some(claim) = store.latest_git_claim_for_task(&task.task_id)?
+        && let Some(record) = super::tasks::managed_checkout_record(&claim)?
+    {
+        let probe_repo = verified_managed_checkout(current_repo, &record, &task.task_id)?;
+        return Ok(ResolvedBranchTarget {
+            head_ref: record.branch,
+            branch_source: "task_worktree",
+            probe_repo,
+        });
+    }
+    if let Some((head_ref, probe_repo)) = find_worktree_for_branch(current_repo, |branch| {
+        matches_task_branch(&task.task_id, branch)
+    })? {
+        return Ok(ResolvedBranchTarget {
+            head_ref,
+            branch_source: "task_worktree",
+            probe_repo,
+        });
     }
 
     // 4. If a local branch `refs/heads/agent/<task>-<slug>` exists without a checked-out worktree,
@@ -251,6 +247,13 @@ fn resolve_branch_target(
             branch_source: "task_branch",
             probe_repo: reopen_repo(current_repo)?,
         });
+    }
+
+    if has_legacy_task_branch(current_repo, &task.task_id)? {
+        return Err(CliError::InvalidInput(format!(
+            "An earlier branch name for {} is ambiguous. Choose the task branch with --branch.",
+            task.task_id
+        )));
     }
 
     // 5. Fallback: probe the active checkout's current branch (or `HEAD` when detached).

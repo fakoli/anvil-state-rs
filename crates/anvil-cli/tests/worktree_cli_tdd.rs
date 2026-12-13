@@ -1972,3 +1972,95 @@ fn merge_check_rejects_a_longer_task_prefix_as_a_match() {
     assert_eq!(result["branch"], first["branch"]);
     assert_eq!(result["branch_source"], "task_worktree");
 }
+
+#[test]
+fn merge_check_does_not_report_main_for_an_unattached_legacy_task_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    claim_command(
+        &repo,
+        &home,
+        &["prd", "create", "--prd", "billing", "--title", "Billing"],
+    );
+    claim_command(&repo, &home, &["prd", "review", "--prd", "billing"]);
+    claim_command(
+        &repo,
+        &home,
+        &["prd", "review", "--prd", "billing", "--approve"],
+    );
+    let key = "billing:T001";
+    claim_command(
+        &repo,
+        &home,
+        &[
+            "task",
+            "create",
+            "--prd",
+            "billing",
+            "--id",
+            key,
+            "--title",
+            "Fix payment",
+            "--acceptance-criterion",
+            "Verify the correct branch",
+            "--verify-cmd",
+            "git diff --check",
+        ],
+    );
+    let old = "agent/billing-t001-fix-payment";
+    git_cmd(&repo, &["switch", "-c", old]);
+    fs::write(repo.join("README.md"), "private branch edit\n").unwrap();
+    git_cmd(&repo, &["commit", "-am", "private task edit"]);
+    let tip = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    git_cmd(&repo, &["switch", "main"]);
+    fs::write(repo.join("README.md"), "new main edit\n").unwrap();
+    git_cmd(&repo, &["commit", "-am", "conflicting main edit"]);
+    let (ok, result, _, _) = run_cli(&repo, &home, &[], &["--json", "merge-check", key]);
+    assert!(
+        !ok,
+        "ambiguous legacy branch must require --branch: {result}"
+    );
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--branch")
+    );
+    let explicit = claim_command(&repo, &home, &["merge-check", key, "--branch", old]);
+    assert_eq!(explicit["head_sha"], tip);
+    assert_eq!(explicit["has_conflicts"], true);
+    assert_eq!(explicit["clean_to_merge"], false);
+}
+
+#[test]
+fn merge_check_uses_the_recorded_custom_checkout_after_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let claim = claim_command(
+        &repo,
+        &home,
+        &["claim", "T001", "--worktree-path", "custom"],
+    );
+    let checkout = Path::new(claim["worktree_path"].as_str().unwrap());
+    fs::write(checkout.join("README.md"), "private edit\n").unwrap();
+    git_cmd(checkout, &["commit", "-am", "task work"]);
+    let tip = git_cmd(checkout, &["rev-parse", "HEAD"]);
+    release_task(&repo, &home, &claim);
+    let decoy = tmp.path().join("wt-t001");
+    git_cmd(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "other-work",
+            decoy.to_str().unwrap(),
+        ],
+    );
+    let result = claim_command(&repo, &home, &["merge-check", "T001"]);
+    assert_eq!(result["head_sha"], tip);
+    assert_eq!(result["worktree_root"], claim["worktree_path"]);
+    git_cmd(checkout, &["switch", "-c", "substituted"]);
+    let (ok, result, _, _) = run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
+    assert!(!ok, "checkout substitution must not select main: {result}");
+}

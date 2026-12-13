@@ -932,7 +932,16 @@ fn previous_worktree(
         ClaimStatus::Active => now >= claim.lease_expires_at || now >= claim.max_expires_at,
         ClaimStatus::Completed => false,
     };
-    if !resumable || claim.worktree_kind != Some(WorktreeKind::AnvilManaged) {
+    if !resumable {
+        return Ok(None);
+    }
+    managed_checkout_record(claim)
+}
+
+pub(super) fn managed_checkout_record(
+    claim: &ClaimView,
+) -> Result<Option<PriorClaimWorktree>, CliError> {
+    if claim.worktree_kind != Some(WorktreeKind::AnvilManaged) {
         return Ok(None);
     }
     let (Some(context), Some(branch)) = (&claim.git_context, &claim.branch) else {

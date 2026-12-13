@@ -2467,3 +2467,50 @@ fn claim_accepts_normal_windows_paths_but_never_creates_a_parent_in_the_reposito
     let created = prepare_claim_worktree(&repo, &request).unwrap();
     assert_eq!(created.worktree_root, outside.canonicalize().unwrap());
 }
+
+#[test]
+fn mixed_case_legacy_branch_detection_excludes_the_new_qualified_format() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("project");
+    init_repo(&checkout);
+    let id = tid("Billing:T123");
+    let branch = format_agent_branch_name(&id, "Fix payment");
+    git_fixture(&checkout, &["branch", &branch]);
+    let repo = GitRepo::discover(&checkout).unwrap();
+    assert!(!anvil_git::has_legacy_task_branch(&repo, &id).unwrap());
+    git_fixture(&checkout, &["branch", "agent/billing-t123-fix-payment"]);
+    assert!(anvil_git::has_legacy_task_branch(&repo, &id).unwrap());
+}
+
+#[test]
+fn reserved_registration_cannot_block_or_join_an_unrelated_claim() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("project");
+    init_repo(&checkout);
+    let repo = GitRepo::discover(&checkout).unwrap();
+    let registration = repo.git_common_dir().join("worktrees/stale");
+    fs::create_dir_all(&registration).unwrap();
+    for name in [".anvil", ".ANVIL-RS"] {
+        let reserved = root.path().join(name);
+        let pointer = format!("{}\n", reserved.join("stale/.git").display());
+        fs::write(registration.join("gitdir"), &pointer).unwrap();
+        assert!(repo.list_linked_worktrees().unwrap().is_empty());
+        let claim = prepare_claim_worktree(&repo, &ordinary_claim("T001")).unwrap();
+        assert_eq!(
+            prepare_claim_worktree(&repo, &prior_claim(&claim))
+                .unwrap()
+                .branch,
+            claim.branch
+        );
+        assert_eq!(
+            inspect_orphan_worktrees(&repo, &[], "main").unwrap().len(),
+            1
+        );
+        rollback_created_claim_worktree(&repo, &claim, &GitCommandConfig::default()).unwrap();
+        assert_eq!(
+            fs::read_to_string(registration.join("gitdir")).unwrap(),
+            pointer
+        );
+        assert!(!reserved.exists());
+    }
+}
