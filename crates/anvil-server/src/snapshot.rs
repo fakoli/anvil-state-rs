@@ -3,10 +3,11 @@
 //!
 //! Every read projection runs inside a single consistent `BEGIN` transaction on the bounded
 //! read-only `rusqlite` pool without acquiring `state.lock`, creating temporary databases,
-//! or spawning CLI subprocesses.
+//! or spawning CLI subprocesses. SSE uses separate nonblocking sidecar probes
+//! and read-only WAL-index headers when comparing checkpoints.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{OpenOptions, TryLockError};
+use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -53,8 +54,6 @@ use crate::settings::ensure_no_symlink_under;
 const BUNDLES_PAGE_LIMIT: usize = 50;
 const FRONTIER_FULL_HASH_MAX_BYTES: u64 = 33_554_432;
 const FRONTIER_TAIL_HASH_BYTES: usize = 65_536;
-/// Longest a frontier scan waits for an in-progress write before reporting what it sees.
-const WRITER_WAIT_MAX: Duration = Duration::from_secs(1);
 const MAX_GIT_DIFF_PATCH_BYTES: usize = 65_536;
 const GIT_DIFF_REDACT_LOOKAHEAD_BYTES: usize = 4_096;
 const MAX_GIT_DIFF_NUMSTAT_BYTES: usize = 262_144;
@@ -5383,36 +5382,84 @@ pub async fn build_bundles(
     .await
 }
 
-/// Scan `events.jsonl` across target enrolled repositories for `/api/v2/events`.
-///
-/// Repositories are scanned in turn, and each may wait up to one second for a writer.
+/// Scan enrolled repositories once, omitting samples that raced a writer.
+/// Live streams additionally retain the last good state and retry deferred scans.
 pub async fn scan_frontier(
     repositories: Vec<EnrolledRepository>,
     filter_repo_id: Option<String>,
 ) -> FrontierEventV2 {
+    scan_for_stream(repositories, filter_repo_id, &[], None)
+        .await
+        .unwrap_or_default()
+        .event()
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FrontierSample {
+    pub state: FrontierRepoStateV2,
+    revision: FrontierRevision,
+    wal_commit: Option<WalCommit>,
+}
+
+#[derive(Default)]
+pub(crate) struct FrontierScan {
+    pub samples: Vec<FrontierSample>,
+    pub deferred: HashSet<String>,
+}
+
+impl FrontierScan {
+    pub fn event(&self) -> FrontierEventV2 {
+        FrontierEventV2 {
+            api_version: API_V2_VERSION.to_owned(),
+            observed_at: Timestamp::now().to_rfc3339_z(),
+            repositories: self.samples.iter().map(|s| s.state.clone()).collect(),
+        }
+    }
+}
+
+pub(crate) async fn scan_for_stream(
+    repositories: Vec<EnrolledRepository>,
+    filter_repo_id: Option<String>,
+    previous: &[FrontierSample],
+    retry_only: Option<HashSet<String>>,
+) -> Result<FrontierScan, ApiError> {
+    let mut previous: HashMap<_, _> = previous
+        .iter()
+        .map(|sample| (sample.state.repository_id.clone(), sample.clone()))
+        .collect();
     tokio::task::spawn_blocking(move || {
-        let mut states = Vec::new();
+        let mut scan = FrontierScan::default();
         for repo in repositories {
             if filter_repo_id.as_deref().is_some_and(|id| id != repo.id) {
                 continue;
             }
-            states.push(scan_single_repo_frontier(&repo.id, &repo.state_dir));
+            let last = previous.remove(&repo.id);
+            if retry_only
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&repo.id))
+                && let Some(last) = last
+            {
+                scan.samples.push(last);
+                continue;
+            }
+            if let Some(sample) =
+                scan_single_repo_frontier(&repo.id, &repo.state_dir, last.as_ref())
+            {
+                scan.samples.push(sample);
+            } else {
+                scan.deferred.insert(repo.id);
+                scan.samples.extend(last);
+            }
         }
-        FrontierEventV2 {
-            api_version: API_V2_VERSION.to_owned(),
-            observed_at: Timestamp::now().to_rfc3339_z(),
-            repositories: states,
-        }
+        scan
     })
     .await
-    .unwrap_or_else(|_| FrontierEventV2 {
-        api_version: API_V2_VERSION.to_owned(),
-        observed_at: Timestamp::now().to_rfc3339_z(),
-        repositories: Vec::new(),
-    })
+    .map_err(|_| ApiError::busy("frontier_busy", "Unable to scan repository. Retry shortly."))
 }
 
-fn optional_regular_stat_sig(path: &Path) -> Option<(u64, u64, u64, u32)> {
+type FileStamp = (u64, u64, u64, u32);
+
+fn optional_regular_stat_sig(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
@@ -5431,77 +5478,598 @@ fn optional_regular_stat_sig(path: &Path) -> Option<(u64, u64, u64, u32)> {
 
 /// Normalize missing or 0-byte `state.db-wal` files to `None` so transient WAL files
 /// created by read-only SQLite opens never trigger spurious SSE invalidations.
-fn normalized_wal_stat_sig(path: &Path) -> Option<(u64, u64, u64, u32)> {
+fn normalized_wal_stat_sig(path: &Path) -> Option<FileStamp> {
     let sig = optional_regular_stat_sig(path)?;
     if sig.1 == 0 { None } else { Some(sig) }
 }
 
-pub(crate) fn compute_state_revision_tag(state_dir: &Path) -> Option<String> {
-    let events_sig = optional_regular_stat_sig(&state_dir.join(EVENTS_LOG_FILENAME));
-    let db_sig = optional_regular_stat_sig(&state_dir.join(STATE_DB_FILENAME));
-    if events_sig.is_none() && db_sig.is_none() {
-        return None;
-    }
-    let wal_sig = normalized_wal_stat_sig(&state_dir.join("state.db-wal"));
-    let mut hasher = Sha256::new();
-    hasher.update(b"anvil.v2.state_rev\0");
-    for part in [events_sig, db_sig, wal_sig] {
-        match part {
-            Some((ino, len, secs, nanos)) => {
-                hasher.update([1u8]);
-                hasher.update(ino.to_be_bytes());
-                hasher.update(len.to_be_bytes());
-                hasher.update(secs.to_be_bytes());
-                hasher.update(nanos.to_be_bytes());
-            }
-            None => {
-                hasher.update([0u8]);
-            }
-        }
-    }
-    let hex_digest = hex::encode(hasher.finalize());
-    Some(hex_digest.chars().take(16).collect())
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FrontierRevision {
+    events: Option<FileStamp>,
+    db: Option<FileStamp>,
+    wal: Option<FileStamp>,
 }
 
-/// Wait until no writer holds `state.lock`, or until [`WRITER_WAIT_MAX`].
-///
-/// A write syncs `events.jsonl`, commits SQLite, and checkpoints the WAL under one lock. Scanning
-/// in between reports the new event before the database has it, then reports it again afterwards.
-// Note: the probe holds a shared lock for microseconds, so it can collide with the importer's
-// `try_lock`. Switch to a check that takes no lock if that ever shows up.
-fn wait_for_writer(state_dir: &Path) {
-    if ensure_no_symlink_under(state_dir, Path::new(STATE_LOCK_FILENAME)).is_err() {
-        return;
+impl FrontierRevision {
+    fn read(state_dir: &Path) -> Self {
+        Self {
+            events: optional_regular_stat_sig(&state_dir.join(EVENTS_LOG_FILENAME)),
+            db: optional_regular_stat_sig(&state_dir.join(STATE_DB_FILENAME)),
+            wal: normalized_wal_stat_sig(&state_dir.join("state.db-wal")),
+        }
     }
+
+    fn tag(self, previous: Option<&FrontierSample>, commit: Option<&WalCommit>) -> Option<String> {
+        if let Some(last) = previous
+            && last.state.available
+            && self.events == last.revision.events
+        {
+            let old = last.revision;
+            // A fresh reader has no commit witness. A later valid one is
+            // new evidence even when a complete write and TRUNCATE fit in
+            // one timestamp tick. Losing an empty index alone is silent.
+            let same_commit = commit.map(|current| {
+                last.wal_commit
+                    .as_ref()
+                    .is_some_and(|prior| current.same_commit(prior))
+            });
+            let checkpoint = old.wal.is_some()
+                && (self.wal == old.wal || self.wal.is_none())
+                && self
+                    .db
+                    .zip(old.db)
+                    .is_some_and(|(db, prior)| db.0 == prior.0)
+                && same_commit == Some(true);
+            // RESTART can overwrite the same WAL frames within one
+            // filesystem timestamp tick. Prefer the validated frame identity.
+            if (self == old && same_commit != Some(false)) || checkpoint {
+                return last.state.state_revision_tag.clone();
+            }
+        }
+        if self.events.is_none() && self.db.is_none() {
+            return None;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"anvil.v2.state_rev\0");
+        for part in [self.events, self.db, self.wal] {
+            match part {
+                Some((ino, len, secs, nanos)) => {
+                    hasher.update([1u8]);
+                    hasher.update(ino.to_be_bytes());
+                    hasher.update(len.to_be_bytes());
+                    hasher.update(secs.to_be_bytes());
+                    hasher.update(nanos.to_be_bytes());
+                }
+                None => {
+                    hasher.update([0u8]);
+                }
+            }
+        }
+        if let Some(commit) = commit {
+            commit.header.hash_identity(&mut hasher);
+        }
+        let hex_digest = hex::encode(hasher.finalize());
+        Some(hex_digest.chars().take(16).collect())
+    }
+}
+
+// Keep the live Unix descriptor for a final sample if SQLite unlinks its
+// index. Persist only the validated commit identity across index recovery.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+struct WalCommit {
+    index: Arc<std::fs::File>,
+    header: WalIndexHeader,
+}
+
+#[cfg(unix)]
+impl WalCommit {
+    fn observe(
+        state_dir: &Path,
+        revision: FrontierRevision,
+        previous: Option<&Self>,
+    ) -> Option<Self> {
+        ensure_no_symlink_under(state_dir, Path::new("state.db-shm")).ok()?;
+        let path = state_dir.join("state.db-shm");
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let index = wal_index_file(&path, &meta, previous)?;
+                let header = read_wal_index(&index)?;
+                if !header.empty() {
+                    return Some(Self { index, header });
+                }
+                // A Workbench read can recreate an empty index after
+                // last close. Validate the previous generation below.
+                if revision.wal.is_some() {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound && revision.wal.is_none() => {}
+            _ => return None,
+        }
+
+        // SQLite unlinks the index after the last checkpoint. Its open
+        // descriptor retains the final header, including commits between
+        // polls. A later database write invalidates that witness.
+        let old = &previous?.index;
+        let meta = old.metadata().ok()?;
+        let (_, _, secs, nanos) = revision.db?;
+        if meta.nlink() != 0
+            || (meta.ctime(), meta.ctime_nsec()) < (i64::try_from(secs).ok()?, i64::from(nanos))
+        {
+            return None;
+        }
+        let header = read_wal_index(old)?;
+        (!header.empty()).then(|| Self {
+            index: Arc::clone(old),
+            header,
+        })
+    }
+
+    fn same_commit(&self, old: &Self) -> bool {
+        self.header.same_commit(&old.header)
+    }
+
+    fn retain_after_checkpoint(&self) -> bool {
+        self.header.frames == 0 && self.index.metadata().is_ok_and(|m| m.nlink() != 0)
+    }
+}
+
+#[cfg(not(unix))]
+type WalCommit = PortableWalCommit;
+
+// A Windows handle retained past SQLite's close can prevent the next
+// writer from recreating its index. Keep only a fingerprint of the expected
+// checkpoint. Never open the database this way on Unix (POSIX record locks).
+#[cfg(any(not(unix), test))]
+#[derive(Debug, Clone)]
+struct PortableWalCommit {
+    index_created: std::time::SystemTime,
+    database_created: std::time::SystemTime,
+    header: WalIndexHeader,
+    image: Option<[u8; 32]>,
+}
+
+#[cfg(any(not(unix), test))]
+impl PortableWalCommit {
+    // At most 64 MiB each of committed frames and logical page data.
+    // The page-to-frame map needs at most 512 KiB, even with 512-byte pages.
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+    fn open(state_dir: &Path, name: &str) -> Option<std::fs::File> {
+        ensure_no_symlink_under(state_dir, Path::new(name)).ok()?;
+        let path = state_dir.join(name);
+        if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = opts.open(path).ok()?;
+        file.metadata().ok()?.is_file().then_some(file)
+    }
+
+    fn observe(
+        state_dir: &Path,
+        revision: FrontierRevision,
+        previous: Option<&Self>,
+    ) -> Option<Self> {
+        ensure_no_symlink_under(state_dir, Path::new("state.db-shm")).ok()?;
+        let index_path = state_dir.join("state.db-shm");
+        let live = match std::fs::symlink_metadata(index_path) {
+            Ok(_) => {
+                let index = Self::open(state_dir, "state.db-shm")?;
+                let header = read_wal_index(&index)?;
+                Some((index, header))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            _ => return None,
+        };
+        // Last close removes the index. A subsequent read can create a
+        // fresh empty one. Neither can identify the old generation. Only a
+        // byte-for-byte checkpoint of the same database proves no change.
+        let empty = live.as_ref().is_none_or(|(_, h)| h.empty());
+        if empty && (revision.wal.is_some() || previous.is_none_or(|old| old.image.is_none())) {
+            return None;
+        }
+        let database = Self::open(state_dir, STATE_DB_FILENAME)?;
+        let meta = database.metadata().ok()?;
+        let database_created = meta.created().ok()?;
+        if empty {
+            let old = previous?;
+            let expected = old.image?;
+            if database_created != old.database_created || meta.len() > Self::MAX_BYTES {
+                return None;
+            }
+            let mut hash = Sha256::new();
+            let mut reader = database.take(meta.len());
+            let mut buffer = [0u8; 16_384];
+            while reader.limit() > 0 {
+                let count = reader.read(&mut buffer).ok()?;
+                if count == 0 {
+                    return None;
+                }
+                hash.update(&buffer[..count]);
+            }
+            return (hash.finalize()[..] == expected).then(|| old.clone());
+        }
+        let (index, header) = live?;
+        let index_created = index.metadata().ok()?.created().ok()?;
+        if let Some(old) = previous
+            && old.index_created == index_created
+            && old.database_created == database_created
+            && old.header.raw == header.raw
+        {
+            return Some(old.clone());
+        }
+        let image = Self::projected_image(state_dir, database, &header);
+        if read_wal_index(&index)?.raw != header.raw {
+            return None;
+        }
+        Some(Self {
+            index_created,
+            database_created,
+            header,
+            image,
+        })
+    }
+
+    fn same_commit(&self, old: &Self) -> bool {
+        self.database_created == old.database_created && self.header.same_commit(&old.header)
+    }
+
+    fn retain_after_checkpoint(&self) -> bool {
+        self.header.frames == 0
+    }
+
+    fn projected_image(
+        state_dir: &Path,
+        mut database: std::fs::File,
+        index: &WalIndexHeader,
+    ) -> Option<[u8; 32]> {
+        use std::io::{Seek, SeekFrom};
+        let raw = &index.raw;
+        let size = match u16::from_ne_bytes([raw[14], raw[15]]) {
+            1 => 65_536,
+            n if n >= 512 && n.is_power_of_two() => u64::from(n),
+            _ => return None,
+        };
+        let pages = u32::from_ne_bytes(raw[20..24].try_into().ok()?);
+        let stride = 24 + size;
+        let end = 32 + u64::from(index.frames) * stride;
+        if pages == 0
+            || index.frames == 0
+            || u64::from(pages) * size > Self::MAX_BYTES
+            || end > Self::MAX_BYTES
+        {
+            return None;
+        }
+        let mut wal = Self::open(state_dir, "state.db-wal")?;
+        if wal.metadata().ok()?.len() < end {
+            return None;
+        }
+        let mut header = [0; 32];
+        wal.read_exact(&mut header).ok()?;
+        let word = |bytes: &[u8]| Some(u32::from_be_bytes(bytes.try_into().ok()?));
+        let big = match word(&header[..4])? {
+            0x377f0682 => false,
+            0x377f0683 => true,
+            _ => return None,
+        };
+        if word(&header[4..8])? != 3_007_000
+            || u64::from(word(&header[8..12])?) != size
+            || raw[13] != u8::from(big)
+            || header[16..24] != raw[32..40]
+        {
+            return None;
+        }
+        let mut checksum = wal_checksum(&header[..24], big, [0, 0]);
+        if checksum != [word(&header[24..28])?, word(&header[28..32])?] {
+            return None;
+        }
+        let mut offsets = vec![0u32; pages as usize];
+        let mut page = vec![0u8; size as usize];
+        let mut frame = [0u8; 24];
+        // Only the committed prefix is part of the image. Repeated updates
+        // to a page use its last frame. Discard pages removed by a shrink.
+        for number in 0..index.frames {
+            wal.read_exact(&mut frame).ok()?;
+            let page_no = word(&frame[..4])?.checked_sub(1)?;
+            if let Some(offset) = offsets.get_mut(page_no as usize) {
+                *offset = u32::try_from(32 + u64::from(number) * stride + 24).ok()?;
+            }
+            wal.read_exact(&mut page).ok()?;
+            checksum = wal_checksum(&frame[..8], big, checksum);
+            checksum = wal_checksum(&page, big, checksum);
+            if frame[8..16] != raw[32..40]
+                || checksum != [word(&frame[16..20])?, word(&frame[20..])?]
+            {
+                return None;
+            }
+        }
+        if word(&frame[4..8])? != pages
+            || checksum[0].to_ne_bytes() != raw[24..28]
+            || checksum[1].to_ne_bytes() != raw[28..32]
+        {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        for (page_no, offset) in offsets.into_iter().enumerate() {
+            let (reader, start) = if offset == 0 {
+                (&mut database, page_no as u64 * size)
+            } else {
+                (&mut wal, u64::from(offset))
+            };
+            reader.seek(SeekFrom::Start(start)).ok()?;
+            reader.read_exact(&mut page).ok()?;
+            hash.update(&page);
+        }
+        Some(hash.finalize().into())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WalIndexHeader {
+    change: u32,
+    frames: u32,
+    raw: [u8; 48],
+}
+
+impl WalIndexHeader {
+    fn empty(&self) -> bool {
+        // Even after recovery clears iChange, a genuine TRUNCATE preserves
+        // the committed database page count. A fresh reader has no pages.
+        self.frames == 0 && self.change == 0 && self.raw[20..24] == [0; 4]
+    }
+
+    fn hash_identity(&self, hasher: &mut Sha256) {
+        // SQLite walIndexRecover resets iChange and the header checksum
+        // without changing the committed frames. Hash only the stable fields.
+        hasher.update(&self.raw[12..40]);
+    }
+
+    fn same_commit(&self, old: &Self) -> bool {
+        let prior = &old.raw;
+        let current = &self.raw;
+        // Never trust the change count alone: it can restart at zero and
+        // then reach the old value again. Compare page size, page count
+        // and the checksum of the last committed frame in both cases.
+        if (self.change != 0 && self.change != old.change)
+            || current[12..16] != prior[12..16]
+            || current[20..32] != prior[20..32]
+        {
+            return false;
+        }
+        if self.frames == old.frames && current[32..40] == prior[32..40] {
+            return true;
+        }
+        // walRestartHdr clears mxFrame and increments the first salt on
+        // each TRUNCATE, including repeated empty checkpoints. Several may
+        // occur between polls. The second salt is random, so do not compare it.
+        self.frames == 0 && current[32..36] != prior[32..36]
+    }
+}
+
+// SQLite walChecksumBytes. WAL checksums use the order in the file's
+// magic number. The shared-memory index uses native endianness.
+fn wal_checksum(bytes: &[u8], big: bool, [mut a, mut b]: [u32; 2]) -> [u32; 2] {
+    let decode = if big {
+        u32::from_be_bytes
+    } else {
+        u32::from_le_bytes
+    };
+    for pair in bytes.as_chunks::<8>().0 {
+        a = a
+            .wrapping_add(decode([pair[0], pair[1], pair[2], pair[3]]))
+            .wrapping_add(b);
+        b = b
+            .wrapping_add(decode([pair[4], pair[5], pair[6], pair[7]]))
+            .wrapping_add(a);
+    }
+    [a, b]
+}
+
+fn read_wal_index(index: &std::fs::File) -> Option<WalIndexHeader> {
+    let mut bytes = [0u8; 96];
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::read_exact_at(index, &mut bytes, 0).ok()?;
+    #[cfg(not(unix))]
+    {
+        use std::io::Seek;
+        let mut reader = index;
+        reader.rewind().ok()?;
+        reader.read_exact(&mut bytes).ok()?;
+    }
+    let (header, duplicate) = bytes.split_at(48);
+    if header != duplicate || header[..4] != 3_007_000u32.to_ne_bytes() || header[12] != 1 {
+        return None;
+    }
+    let word = |offset| {
+        u32::from_ne_bytes([
+            header[offset],
+            header[offset + 1],
+            header[offset + 2],
+            header[offset + 3],
+        ])
+    };
+    if wal_checksum(&header[..40], cfg!(target_endian = "big"), [0, 0]) != [word(40), word(44)] {
+        return None;
+    }
+    Some(WalIndexHeader {
+        change: word(8),
+        frames: word(16),
+        raw: header.try_into().ok()?,
+    })
+}
+
+#[cfg(unix)]
+fn wal_index_file(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    previous: Option<&WalCommit>,
+) -> Option<Arc<std::fs::File>> {
+    use std::fs::File;
+    use std::sync::Mutex;
+
+    // POSIX close() drops *all* this process's record locks for that inode,
+    // including SQLite's. Share one descriptor per index and never evict a
+    // linked inode. If capacity runs out, prefer an extra invalidation.
+    const MAX_INDEX_FILES: usize = 128;
+    static FILES: Mutex<Vec<Arc<File>>> = Mutex::new(Vec::new());
+    let same = |file: &Arc<File>| {
+        file.metadata()
+            .is_ok_and(|actual| actual.dev() == meta.dev() && actual.ino() == meta.ino())
+    };
+    if let Some(old) = previous
+        && same(&old.index)
+    {
+        return Some(Arc::clone(&old.index));
+    }
+    let mut files = FILES.lock().ok()?;
+    if let Some(file) = files.iter().find(|file| same(file)) {
+        return Some(Arc::clone(file));
+    }
+    files.retain(|file| {
+        Arc::strong_count(file) > 1 || !file.metadata().is_ok_and(|m| m.nlink() == 0)
+    });
+    if files.len() >= MAX_INDEX_FILES {
+        return None;
+    }
+    let file = Arc::new(
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?,
+    );
+    // Pin even if a rename raced open(). Dropping a mismatched descriptor
+    // would have the same POSIX lock hazard.
+    files.push(Arc::clone(&file));
+    same(&file).then_some(file)
+}
+
+/// A writer syncs the log before committing SQLite. Bracket the bounded hash
+/// with two *nonblocking* sidecar probes. A writer active at either end defers
+/// this sample; one that finished in between changes the revision. Never hold
+/// the lock during a large read or wait behind a writer on another repository.
+fn committed_revision(state_dir: &Path) -> std::io::Result<FrontierRevision> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let Ok(lock) = opts.open(state_dir.join(STATE_LOCK_FILENAME)) else {
-        return;
-    };
-    let started = Instant::now();
-    while matches!(lock.try_lock_shared(), Err(TryLockError::WouldBlock))
-        && started.elapsed() < WRITER_WAIT_MAX
-    {
-        std::thread::sleep(Duration::from_millis(5));
+    let lock = opts.open(state_dir.join(STATE_LOCK_FILENAME))?;
+    if !lock.metadata()?.is_file() {
+        return Err(std::io::Error::other("invalid sidecar"));
     }
+    lock.try_lock_shared()?;
+    let revision = FrontierRevision::read(state_dir);
+    // A concurrent fork can keep the open file description alive until
+    // exec. Release the lock here even if the descriptor outlives this call.
+    lock.unlock()?;
+    Ok(revision)
 }
 
-pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> FrontierRepoStateV2 {
-    let unavailable = |size_bytes: Option<u64>| FrontierRepoStateV2 {
+pub(crate) fn scan_single_repo_frontier(
+    repo_id: &str,
+    state_dir: &Path,
+    previous: Option<&FrontierSample>,
+) -> Option<FrontierSample> {
+    scan_with_probe(
+        repo_id,
+        state_dir,
+        previous,
+        #[cfg(test)]
+        |_| {},
+    )
+}
+
+#[cfg(test)]
+#[derive(PartialEq)]
+enum ScanBoundary {
+    BeforeProbe,
+    BeforeRead,
+    AfterCount,
+}
+
+fn scan_with_probe(
+    repo_id: &str,
+    state_dir: &Path,
+    previous: Option<&FrontierSample>,
+    #[cfg(test)] mut probe: impl FnMut(ScanBoundary),
+) -> Option<FrontierSample> {
+    let unavailable = || {
+        Some(FrontierSample {
+            state: unavailable_frontier(repo_id, None),
+            revision: FrontierRevision::default(),
+            wal_commit: None,
+        })
+    };
+    for name in [EVENTS_LOG_FILENAME, STATE_LOCK_FILENAME] {
+        if ensure_no_symlink_under(state_dir, Path::new(name)).is_err() {
+            return unavailable();
+        }
+    }
+    #[cfg(test)]
+    probe(ScanBoundary::BeforeProbe);
+    let before = match committed_revision(state_dir) {
+        Ok(revision) => revision,
+        Err(err) if err.kind() == ErrorKind::WouldBlock => return None,
+        Err(_) => return unavailable(),
+    };
+    #[cfg(test)]
+    probe(ScanBoundary::BeforeRead);
+    let mut state = read_frontier_log(repo_id, state_dir);
+    #[cfg(test)]
+    probe(ScanBoundary::AfterCount);
+    // TRUNCATE leaves a zero-byte WAL with a meaningful index. Compare
+    // even then, while ignoring a fresh reader's empty index or its removal.
+    let wal_commit = before.db.and_then(|_| {
+        WalCommit::observe(
+            state_dir,
+            before,
+            previous.and_then(|last| last.wal_commit.as_ref()),
+        )
+    });
+    let after = match committed_revision(state_dir) {
+        Ok(revision) => revision,
+        Err(err) if err.kind() == ErrorKind::WouldBlock => return None,
+        Err(_) => return unavailable(),
+    };
+    // A rollback can restore the log's length and mtime after the read.
+    // Never publish bytes that do not match the committed size.
+    if before != after || (state.available && state.size_bytes != after.events.map(|stamp| stamp.1))
+    {
+        return None;
+    }
+    if state.available {
+        state.state_revision_tag = after.tag(previous, wal_commit.as_ref());
+    }
+    Some(FrontierSample {
+        state,
+        revision: after,
+        wal_commit: wal_commit.filter(|c| after.wal.is_some() || c.retain_after_checkpoint()),
+    })
+}
+
+fn unavailable_frontier(repo_id: &str, size_bytes: Option<u64>) -> FrontierRepoStateV2 {
+    FrontierRepoStateV2 {
         repository_id: repo_id.to_owned(),
         available: false,
         event_count: None,
         frontier_sha256: None,
         size_bytes,
         state_revision_tag: None,
-    };
-
-    if ensure_no_symlink_under(state_dir, Path::new(EVENTS_LOG_FILENAME)).is_err() {
-        return unavailable(None);
     }
-    wait_for_writer(state_dir);
+}
+
+fn read_frontier_log(repo_id: &str, state_dir: &Path) -> FrontierRepoStateV2 {
+    let unavailable = |size| unavailable_frontier(repo_id, size);
     let events_path = state_dir.join(EVENTS_LOG_FILENAME);
 
     let mut opts = OpenOptions::new();
@@ -5543,8 +6111,10 @@ pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> Fron
             available: true,
             event_count: None,
             frontier_sha256: Some(hex::encode(hasher.finalize())),
-            size_bytes: Some(size),
-            state_revision_tag: compute_state_revision_tag(state_dir),
+            // The commit probe rejects a short tail read even if the writer
+            // has already restored the on-disk length before we check again.
+            size_bytes: Some(seek_pos + tail.len() as u64),
+            state_revision_tag: None,
         };
     }
 
@@ -5582,7 +6152,7 @@ pub(crate) fn scan_single_repo_frontier(repo_id: &str, state_dir: &Path) -> Fron
         event_count: Some(lines),
         frontier_sha256: Some(hex::encode(hasher.finalize())),
         size_bytes: Some(total_read),
-        state_revision_tag: compute_state_revision_tag(state_dir),
+        state_revision_tag: None,
     }
 }
 
@@ -6259,4 +6829,686 @@ pub async fn build_host_diagnostics(
         logs: Vec::new(),
         logs_truncated: false,
     })
+}
+
+#[cfg(test)]
+mod frontier_tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::io::Write;
+
+    // The writer acquires the exclusive sidecar at exactly the scan boundary
+    // under test and holds it through the assertion. No scheduler timing needed.
+    fn race(at: ScanBoundary, unrelated: bool) -> std::io::Result<()> {
+        let watched = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let dir = watched.path();
+        let events = b"{}\n".repeat(5);
+        for path in [dir, other.path()] {
+            File::create(path.join(STATE_LOCK_FILENAME))?;
+            fs::write(path.join(EVENTS_LOG_FILENAME), &events)?;
+        }
+        let baseline = scan_single_repo_frontier("watched", dir, None)
+            .map(|s| s.state)
+            .ok_or_else(|| std::io::Error::other("missing baseline"))?;
+        assert_eq!(baseline.event_count, Some(5));
+        assert_eq!(baseline.size_bytes, Some(events.len() as u64));
+        assert_eq!(baseline.frontier_sha256, Some(sha256_hex(&events)));
+        assert!(baseline.state_revision_tag.is_some());
+
+        let target = if unrelated { other.path() } else { dir };
+        let writer = File::open(target.join(STATE_LOCK_FILENAME))?;
+        let mut inserted = false;
+        let result = scan_with_probe("watched", dir, None, |boundary| {
+            if boundary == at {
+                assert!(writer.try_lock().is_ok());
+                assert!(
+                    OpenOptions::new()
+                        .append(true)
+                        .open(target.join(EVENTS_LOG_FILENAME))
+                        .and_then(|mut log| log.write_all(b"{}\n"))
+                        .is_ok()
+                );
+                inserted = true;
+            }
+        })
+        .map(|s| s.state);
+        assert!(inserted);
+        if unrelated {
+            assert_eq!(result, Some(baseline));
+        } else {
+            assert_eq!(
+                result, None,
+                "sampled while the writer was uncommitted, baseline {baseline:?}"
+            );
+        }
+        writer.unlock()?;
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_tail_rejects_a_write_that_finishes_between_probes() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let writer = File::create(dir.join(STATE_LOCK_FILENAME))?;
+        let log = File::create(dir.join(EVENTS_LOG_FILENAME))?;
+        log.set_len(FRONTIER_FULL_HASH_MAX_BYTES + 1)?;
+        let result = scan_with_probe("tail", dir, None, |at| {
+            if at == ScanBoundary::AfterCount {
+                assert!(writer.try_lock().is_ok());
+                assert!(log.set_len(FRONTIER_FULL_HASH_MAX_BYTES + 2).is_ok());
+                assert!(writer.unlock().is_ok());
+            }
+        });
+        assert!(result.is_none());
+        let sample = scan_single_repo_frontier("tail", dir, None)
+            .ok_or_else(|| std::io::Error::other("missing committed tail"))?;
+        let size = log.metadata()?.len();
+        let mut expected = format!("tail:{size}:").into_bytes();
+        expected.extend([0; FRONTIER_TAIL_HASH_BYTES]);
+        assert!(sample.state.available);
+        assert_eq!(sample.state.event_count, None);
+        assert_eq!(sample.state.size_bytes, Some(size));
+        assert_eq!(sample.state.frontier_sha256, Some(sha256_hex(&expected)));
+        assert!(sample.state.state_revision_tag.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_unsafe_sidecar_is_unavailable_and_never_created() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let lock = dir.join(STATE_LOCK_FILENAME);
+        fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+        let missing = scan_single_repo_frontier("missing", dir, None);
+        assert!(missing.is_some_and(|sample| !sample.state.available));
+        assert!(!lock.exists());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join(EVENTS_LOG_FILENAME), lock)?;
+            let symlink = scan_single_repo_frontier("unsafe", dir, None);
+            assert!(symlink.is_some_and(|sample| !sample.state.available));
+        }
+        Ok(())
+    }
+
+    fn copy_portable_fixture(source_dir: &Path, dir: &Path) -> std::io::Result<()> {
+        for name in [STATE_DB_FILENAME, "state.db-shm", "state.db-wal"] {
+            let source = source_dir.join(name);
+            if source.exists() {
+                fs::copy(source, dir.join(name))?;
+            } else if dir.join(name).exists() {
+                fs::remove_file(dir.join(name))?;
+            }
+        }
+        Ok(())
+    }
+
+    // Exercise the non-Unix observer on inert fixture copies, including on
+    // POSIX where using it against an active DB would disturb SQLite's locks.
+    fn portable_checkpoint(reopen: bool) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(STATE_DB_FILENAME);
+        let copy = tempfile::tempdir()?;
+        let dir = copy.path();
+        let writer = anvil_store::open_connection(&path, true)?;
+        writer.execute_batch(
+            "CREATE TABLE demo(value TEXT);
+             CREATE TABLE other(value TEXT);
+             INSERT INTO demo VALUES('alpha');
+             INSERT INTO other VALUES('first');
+             PRAGMA wal_checkpoint(TRUNCATE);
+             UPDATE demo SET value='bravo';
+             UPDATE demo SET value='gamma'",
+        )?;
+        copy_portable_fixture(temp.path(), dir)?;
+        let observed = PortableWalCommit::observe(dir, FrontierRevision::read(dir), None)
+            .ok_or("missing original commit")?;
+        drop(writer);
+        if reopen {
+            let reader = anvil_store::open_readonly_connection(&path)?;
+            let value: String = reader.query_row("SELECT value FROM demo", [], |row| row.get(0))?;
+            assert_eq!(value, "gamma");
+            copy_portable_fixture(temp.path(), dir)?;
+            assert_eq!(dir.join("state.db-wal").metadata()?.len(), 0);
+        } else {
+            copy_portable_fixture(temp.path(), dir)?;
+            assert!(!dir.join("state.db-shm").exists());
+        }
+        let scan = || PortableWalCommit::observe(dir, FrontierRevision::read(dir), Some(&observed));
+        assert!(
+            scan().is_some_and(|new| new.same_commit(&observed)),
+            "checkpoint duplicated"
+        );
+        // A new writer changes a different page with the same database
+        // length. Checking only the last WAL frame would miss this commit.
+        let another = anvil_store::open_connection(&path, false)?;
+        another.execute_batch("UPDATE other SET value='later'")?;
+        drop(another);
+        copy_portable_fixture(temp.path(), dir)?;
+        assert!(scan().is_none_or(|new| !new.same_commit(&observed)));
+        Ok(())
+    }
+
+    #[test]
+    fn portable_writer_close() -> Result<(), Box<dyn std::error::Error>> {
+        portable_checkpoint(false)
+    }
+
+    #[test]
+    fn portable_read_after_writer_close() -> Result<(), Box<dyn std::error::Error>> {
+        portable_checkpoint(true)
+    }
+
+    #[test]
+    fn portable_recreated_index_with_matching_creation_time_is_a_new_generation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(STATE_DB_FILENAME);
+        let copy = tempfile::tempdir()?;
+        let dir = copy.path();
+        let snapshot = || -> Result<PortableWalCommit, Box<dyn std::error::Error>> {
+            copy_portable_fixture(temp.path(), dir)?;
+            let mut current = PortableWalCommit::observe(dir, FrontierRevision::read(dir), None)
+                .ok_or("no sample")?;
+            // NTFS tunneling can restore creation times after delete/recreate.
+            // Model a database too large for the optional whole-image digest.
+            current.index_created = UNIX_EPOCH;
+            current.database_created = UNIX_EPOCH;
+            current.image = None;
+            Ok(current)
+        };
+        let setup = anvil_store::open_connection(&path, true)?;
+        setup.execute_batch("CREATE TABLE demo(value TEXT); INSERT INTO demo VALUES('alpha')")?;
+        drop(setup);
+        let first = anvil_store::open_connection(&path, false)?;
+        first.execute_batch("UPDATE demo SET value='bravo'")?;
+        let observed = snapshot()?;
+        assert!(snapshot()?.same_commit(&observed));
+        first.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        assert!(snapshot()?.same_commit(&observed));
+        drop(first);
+        let second = anvil_store::open_connection(&path, false)?;
+        second.execute_batch("UPDATE demo SET value='gamma'")?;
+        let changed = snapshot()?;
+        second.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let truncated = snapshot()?;
+        assert_eq!(observed.header.change, changed.header.change);
+        assert_eq!(observed.header.change, truncated.header.change);
+        assert!(truncated.same_commit(&changed));
+        assert!(!truncated.same_commit(&observed));
+        assert!(!changed.same_commit(&observed));
+        let identity = |sample: &PortableWalCommit| {
+            let mut hasher = Sha256::new();
+            sample.header.hash_identity(&mut hasher);
+            hasher.finalize()
+        };
+        assert_ne!(identity(&changed), identity(&observed));
+        assert_ne!(identity(&truncated), identity(&observed));
+        Ok(())
+    }
+
+    #[test]
+    fn portable_checkpoint_validates_wal_and_bounds() -> Result<(), Box<dyn std::error::Error>> {
+        for size in [512, 65_536] {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path();
+            let source = tempfile::tempdir()?;
+            let path = source.path().join(STATE_DB_FILENAME);
+            let writer = Connection::open(&path)?;
+            writer.execute_batch(&format!(
+                "PRAGMA page_size={size}; PRAGMA journal_mode=WAL;
+                 CREATE TABLE demo(value TEXT); INSERT INTO demo VALUES('alpha')"
+            ))?;
+            copy_portable_fixture(source.path(), dir)?;
+            drop(writer);
+            let observe = || PortableWalCommit::observe(dir, FrontierRevision::read(dir), None);
+            let original = observe().ok_or("no index")?;
+            let expected: [u8; 32] = Sha256::digest(fs::read(&path)?).into();
+            assert_eq!(original.image, Some(expected));
+            let wal = dir.join("state.db-wal");
+            let mut bytes = fs::read(&wal)?;
+            // Magic, header salt, frame salt, frame checksum, page data.
+            for offset in [0, 16, 40, 48, 56] {
+                bytes[offset] ^= 1;
+                fs::write(&wal, &bytes)?;
+                assert!(observe().and_then(|commit| commit.image).is_none());
+                bytes[offset] ^= 1;
+            }
+            fs::write(&wal, &bytes[..bytes.len() - 1])?;
+            assert!(observe().and_then(|commit| commit.image).is_none());
+            fs::write(&wal, &bytes)?;
+            let mut index =
+                read_wal_index(&File::open(dir.join("state.db-shm"))?).ok_or("index")?;
+            for offset in [14, 20, 24] {
+                // Invalid page size, excessive image size, mismatched final checksum.
+                index.raw[offset..offset + 4].fill(0xff);
+                assert!(
+                    PortableWalCommit::projected_image(
+                        dir,
+                        File::open(dir.join(STATE_DB_FILENAME))?,
+                        &index
+                    )
+                    .is_none()
+                );
+                index.raw = original.header.raw;
+            }
+            index.frames = u32::MAX;
+            assert!(
+                PortableWalCommit::projected_image(
+                    dir,
+                    File::open(dir.join(STATE_DB_FILENAME))?,
+                    &index
+                )
+                .is_none()
+            );
+            fs::write(dir.join("state.db-shm"), [0; 96])?;
+            assert!(observe().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_a_read_only_wal_does_not_repeat_a_commit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for action in ["close", "truncate", "update"] {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path();
+            File::create(dir.join(STATE_LOCK_FILENAME))?;
+            fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+            let path = dir.join(STATE_DB_FILENAME);
+            let setup = anvil_store::open_connection(&path, true)?;
+            setup
+                .execute_batch("CREATE TABLE demo(value TEXT); INSERT INTO demo VALUES('alpha')")?;
+            drop(setup);
+            let read = || -> rusqlite::Result<Connection> {
+                let reader =
+                    Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let _: i64 = reader.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+                Ok(reader)
+            };
+            let reader = read()?;
+            let baseline = scan_single_repo_frontier("db", dir, None).ok_or("initial")?;
+            let writer = anvil_store::open_connection(&path, false)?;
+            writer.execute_batch("UPDATE demo SET value='bravo'")?;
+            drop(writer);
+            let first = scan_single_repo_frontier("db", dir, Some(&baseline)).ok_or("first")?;
+            assert_ne!(first.state, baseline.state);
+            drop(reader);
+            // The read-only connection outlives the writer. SQLite leaves the
+            // committed WAL in place, but the next read rebuilds its index.
+            let copy = tempfile::tempdir()?;
+            let portable = || -> Result<PortableWalCommit, Box<dyn std::error::Error>> {
+                copy_portable_fixture(dir, copy.path())?;
+                PortableWalCommit::observe(copy.path(), FrontierRevision::read(copy.path()), None)
+                    .ok_or_else(|| "missing portable header".into())
+            };
+            let prior = portable()?;
+            assert_eq!(prior.header.change, 1);
+            let recovered = read()?;
+            let value: String =
+                recovered.query_row("SELECT value FROM demo", [], |row| row.get(0))?;
+            assert_eq!(value, "bravo");
+            drop(recovered);
+            let rebuilt = portable()?;
+            assert_eq!(rebuilt.header.change, 0);
+            let after = scan_single_repo_frontier("db", dir, Some(&first)).ok_or("recovery")?;
+            assert_eq!(first.revision, after.revision);
+            assert_eq!(after.state, first.state);
+            assert!(rebuilt.same_commit(&prior));
+            let status = anvil_store::open_connection(&path, false)?;
+            let _: i64 = status.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            assert!(!rebuilt.retain_after_checkpoint());
+            if action == "update" {
+                status.execute_batch("UPDATE demo SET value='gamma'")?;
+                let next = scan_single_repo_frontier("db", dir, Some(&first)).ok_or("next")?;
+                // Recovery reset iChange, so a real commit returns to the
+                // first value. Its frame checksum must distinguish it.
+                assert_eq!(
+                    next.wal_commit.as_ref().ok_or("new index")?.header.change,
+                    1
+                );
+                assert_ne!(next.state, first.state);
+                continue;
+            }
+            if action == "truncate" {
+                status.execute_batch(
+                    "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_checkpoint(TRUNCATE)",
+                )?;
+                let linked =
+                    scan_single_repo_frontier("db", dir, Some(&first)).ok_or("truncate")?;
+                assert_eq!(linked.state, first.state);
+                assert!(linked.wal_commit.is_some());
+            }
+            // Also cover the case where the first poll follows both index
+            // recovery and the checkpoint, including a last-close unlink.
+            drop(status);
+            assert!(!dir.join("state.db-shm").exists());
+            for previous in [&first, &after] {
+                let closed = scan_single_repo_frontier("db", dir, Some(previous)).ok_or("close")?;
+                assert_eq!(closed.state, first.state);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_truncates_report_same_size_writes_even_with_identical_stamps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        File::create(dir.join(STATE_LOCK_FILENAME))?;
+        fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+        let path = dir.join(STATE_DB_FILENAME);
+        let writer = anvil_store::open_connection(&path, true)?;
+        writer.execute_batch(
+            "CREATE TABLE demo(value TEXT); INSERT INTO demo VALUES('alpha');
+             PRAGMA wal_checkpoint(TRUNCATE)",
+        )?;
+        let modified = path.metadata()?.modified()?;
+        // On POSIX keep the descriptor until after SQLite closes, or we
+        // would release the process's locks. On Windows open only to stamp.
+        #[cfg(unix)]
+        let database = OpenOptions::new().write(true).open(&path)?;
+        let restore_stamp = || -> std::io::Result<()> {
+            #[cfg(unix)]
+            database.set_modified(modified)?;
+            #[cfg(not(unix))]
+            OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_modified(modified)?;
+            Ok(())
+        };
+        let mut previous = scan_single_repo_frontier("db", dir, None).ok_or("initial")?;
+        for value in ["bravo", "gamma"] {
+            writer.execute("UPDATE demo SET value=?1", [value])?;
+            writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+            restore_stamp()?;
+            let next = scan_single_repo_frontier("db", dir, Some(&previous)).ok_or("next")?;
+            assert_eq!(next.revision, previous.revision);
+            assert_ne!(next.state, previous.state);
+            writer.execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_checkpoint(TRUNCATE)",
+            )?;
+            let stable = scan_single_repo_frontier("db", dir, Some(&next)).ok_or("stable")?;
+            assert_eq!(stable.state, next.state);
+            previous = stable;
+        }
+        drop(writer);
+        let closed = scan_single_repo_frontier("db", dir, Some(&previous)).ok_or("close")?;
+        assert_eq!(closed.state, previous.state);
+        let reader = anvil_store::open_readonly_connection(&path)?;
+        let value: String = reader.query_row("SELECT value FROM demo", [], |row| row.get(0))?;
+        assert_eq!(value, "gamma");
+        let empty = scan_single_repo_frontier("db", dir, Some(&previous)).ok_or("empty")?;
+        assert_eq!(empty.state, previous.state);
+        let writer = anvil_store::open_connection(&path, false)?;
+        writer.execute_batch("UPDATE demo SET value='delta'; PRAGMA wal_checkpoint(TRUNCATE)")?;
+        restore_stamp()?;
+        let fresh = scan_single_repo_frontier("db", dir, Some(&empty)).ok_or("new generation")?;
+        assert_eq!(fresh.revision, empty.revision);
+        assert_ne!(fresh.state, empty.state);
+        Ok(())
+    }
+
+    #[test]
+    fn read_after_last_writer_close_does_not_repeat_a_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        File::create(dir.join(STATE_LOCK_FILENAME))?;
+        fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+        let path = dir.join(STATE_DB_FILENAME);
+        let writer = anvil_store::open_connection(&path, true)?;
+        writer.execute_batch(
+            "CREATE TABLE demo(value TEXT);
+             INSERT INTO demo VALUES('alpha');
+             PRAGMA wal_checkpoint(TRUNCATE)",
+        )?;
+        let baseline = scan_single_repo_frontier("db", dir, None).ok_or("initial")?;
+        writer.execute_batch("UPDATE demo SET value='bravo'")?;
+        let first = scan_single_repo_frontier("db", dir, Some(&baseline)).ok_or("first")?;
+        assert_ne!(first.state, baseline.state);
+        drop(writer);
+        assert!(!dir.join("state.db-shm").exists());
+        let reader = anvil_store::open_readonly_connection(&path)?;
+        let value: String = reader.query_row("SELECT value FROM demo", [], |row| row.get(0))?;
+        assert_eq!(value, "bravo");
+        assert_eq!(dir.join("state.db-wal").metadata()?.len(), 0);
+        assert!(dir.join("state.db-shm").is_file());
+        let after = scan_single_repo_frontier("db", dir, Some(&first)).ok_or("checkpoint")?;
+        assert_eq!(after.state, first.state);
+        let stable = scan_single_repo_frontier("db", dir, Some(&after)).ok_or("stable")?;
+        assert_eq!(stable.state, after.state);
+        let writer = anvil_store::open_connection(&path, false)?;
+        writer.execute_batch("UPDATE demo SET value='gamma'; PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let next = scan_single_repo_frontier("db", dir, Some(&first)).ok_or("next")?;
+        assert_ne!(next.state, first.state);
+        Ok(())
+    }
+
+    #[test]
+    fn same_size_wal_restart_with_matching_stamps_still_reports_a_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        File::create(dir.join(STATE_LOCK_FILENAME))?;
+        fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+        let writer = anvil_store::open_connection(&dir.join(STATE_DB_FILENAME), true)?;
+        writer.execute_batch(
+            "CREATE TABLE demo(value TEXT);
+             INSERT INTO demo VALUES('alpha');
+             PRAGMA wal_checkpoint(TRUNCATE);
+             UPDATE demo SET value='bravo';
+             PRAGMA wal_checkpoint(RESTART)",
+        )?;
+        let wal = OpenOptions::new()
+            .write(true)
+            .open(dir.join("state.db-wal"))?;
+        let modified = wal.metadata()?.modified()?;
+        let first = scan_single_repo_frontier("db", dir, None).ok_or("first")?;
+        writer.execute_batch("UPDATE demo SET value='gamma'")?;
+        wal.set_modified(modified)?;
+        let next = scan_single_repo_frontier("db", dir, Some(&first)).ok_or("next")?;
+        assert_eq!(first.revision, next.revision);
+        assert_ne!(first.state, next.state);
+        let stable = scan_single_repo_frontier("db", dir, Some(&next)).ok_or("stable")?;
+        assert_eq!(next.state, stable.state);
+        Ok(())
+    }
+
+    #[test]
+    fn last_writer_close_does_not_recreate_sqlite_sidecars()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("db%23#");
+        fs::create_dir(&dir)?;
+        File::create(dir.join(STATE_LOCK_FILENAME))?;
+        fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+        let db = Connection::open(dir.join(STATE_DB_FILENAME))?;
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE demo(value INTEGER);")?;
+        let before = scan_single_repo_frontier("db", &dir, None).ok_or("no sample")?;
+        assert!(before.wal_commit.is_some());
+        drop(db);
+        for name in ["state.db-wal", "state.db-shm"] {
+            assert!(!dir.join(name).exists());
+        }
+        let after = scan_single_repo_frontier("db", &dir, Some(&before)).ok_or("no sample")?;
+        assert_eq!(after.state, before.state);
+        for name in ["state.db-wal", "state.db-shm"] {
+            assert!(!dir.join(name).exists());
+        }
+        // Reuse the pre-close baseline. Another complete writer lifetime
+        // between polls must not be hidden by the first unlinked descriptor.
+        let another = Connection::open(dir.join(STATE_DB_FILENAME))?;
+        another.execute_batch("INSERT INTO demo VALUES(42)")?;
+        drop(another);
+        let changed =
+            scan_single_repo_frontier("db", &dir, Some(&before)).ok_or("missing new write")?;
+        assert_ne!(before.state, changed.state);
+        Ok(())
+    }
+
+    #[test]
+    fn a_rolled_back_append_does_not_escape_matching_stamp_probes() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let lock = File::create(dir.join(STATE_LOCK_FILENAME))?;
+        let mut log = File::create(dir.join(EVENTS_LOG_FILENAME))?;
+        log.write_all(&b"{}\n".repeat(5))?;
+        let initial = log.metadata()?;
+        let mtime = initial.modified()?;
+        let sample = scan_with_probe("rollback", dir, None, |at| match at {
+            ScanBoundary::BeforeRead => {
+                assert!(lock.try_lock().is_ok());
+                assert!(log.write_all(b"{}\n").is_ok());
+            }
+            ScanBoundary::AfterCount => {
+                assert!(log.set_len(initial.len()).is_ok());
+                assert!(log.set_modified(mtime).is_ok());
+                assert!(lock.unlock().is_ok());
+            }
+            _ => {}
+        });
+        assert!(sample.is_none(), "uncommitted append escaped: {sample:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn close_during_observation_does_not_recreate_wal() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        File::create(dir.join(STATE_LOCK_FILENAME))?;
+        fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+        let db = Connection::open(dir.join(STATE_DB_FILENAME))?;
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE demo(value INTEGER);")?;
+        let mut writer = Some(db);
+        let result = scan_with_probe("close", dir, None, |at| {
+            if at == ScanBoundary::AfterCount {
+                drop(writer.take());
+                assert!(!dir.join("state.db-wal").exists());
+            }
+        });
+        assert!(result.is_none());
+        assert!(!dir.join("state.db-wal").exists());
+        assert!(!dir.join("state.db-shm").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_of_large_database_and_coalesced_commit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        File::create(dir.join(STATE_LOCK_FILENAME))?;
+        fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+        let db = Connection::open(dir.join(STATE_DB_FILENAME))?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+            CREATE TABLE demo(value TEXT);
+            INSERT INTO demo VALUES('alpha');
+            CREATE TABLE padding(bytes BLOB);
+            INSERT INTO padding VALUES(zeroblob(33554432));
+            PRAGMA wal_checkpoint(TRUNCATE)",
+        )?;
+        assert!(dir.join(STATE_DB_FILENAME).metadata()?.len() > FRONTIER_FULL_HASH_MAX_BYTES);
+        let initial = scan_single_repo_frontier("large", dir, None).ok_or("initial")?;
+        db.execute_batch("UPDATE demo SET value='bravo'")?;
+        let first = scan_single_repo_frontier("large", dir, Some(&initial)).ok_or("first")?;
+        assert_ne!(first.state, initial.state);
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let after = scan_single_repo_frontier("large", dir, Some(&first)).ok_or("checkpoint")?;
+        assert_eq!(first.state, after.state);
+        db.execute_batch("UPDATE demo SET value='gamma'")?;
+        let second = scan_single_repo_frontier("large", dir, Some(&after)).ok_or("second")?;
+        assert_ne!(second.state, after.state);
+        db.execute_batch("UPDATE demo SET value='delta'; PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let final_sample = scan_single_repo_frontier("large", dir, Some(&second)).ok_or("third")?;
+        assert_ne!(second.state, final_sample.state);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scanning_an_external_wal_keeps_the_local_writer_exclusive()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        // Start the WAL in a separate process. The first local observer
+        // must neither initialize SQLite's SHM mode nor release a writer's
+        // process-wide POSIX locks by closing an index descriptor.
+        const HOLDER: &str = "ANVIL_RS_TEST_EXTERNAL_WAL_HOLDER";
+        if std::env::var_os(HOLDER).as_deref() == Some(std::env::current_dir()?.as_os_str()) {
+            File::create_new(STATE_DB_FILENAME)?;
+            let db = Connection::open(STATE_DB_FILENAME)?;
+            db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE demo(value INTEGER)")?;
+            db.busy_timeout(Duration::ZERO)?;
+            println!("holder ready");
+            std::io::stdout().flush()?;
+            assert!(std::io::stdin().read_line(&mut String::new())? > 0);
+            assert_eq!(
+                db.execute_batch("BEGIN IMMEDIATE")
+                    .err()
+                    .and_then(|e| e.sqlite_error_code()),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        File::create(dir.join(STATE_LOCK_FILENAME))?;
+        fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+        let mut child = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "snapshot::frontier_tests::scanning_an_external_wal_keeps_the_local_writer_exclusive",
+                "--nocapture",
+            ])
+            .env(HOLDER, dir.canonicalize()?)
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut output = BufReader::new(child.stdout.take().ok_or("no output")?);
+        let mut line = String::new();
+        while !line.contains("holder ready") {
+            assert!(output.read_line(&mut line)? > 0);
+        }
+        let sample = scan_single_repo_frontier("foreign", dir, None).ok_or("missing sample")?;
+        assert!(sample.wal_commit.is_some());
+        let db = Connection::open(dir.join(STATE_DB_FILENAME))?;
+        db.execute_batch("BEGIN IMMEDIATE; INSERT INTO demo VALUES(42)")?;
+        assert!(scan_single_repo_frontier("foreign", dir, Some(&sample)).is_some());
+        drop(sample);
+        child
+            .stdin
+            .take()
+            .ok_or("no input")?
+            .write_all(b"probe\n")?;
+        assert!(child.wait()?.success());
+        db.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    #[test]
+    fn writer_before_read() -> std::io::Result<()> {
+        race(ScanBoundary::BeforeRead, false)
+    }
+
+    #[test]
+    fn writer_after_count() -> std::io::Result<()> {
+        race(ScanBoundary::AfterCount, false)
+    }
+
+    #[test]
+    fn writer_outlasts_deadline() -> std::io::Result<()> {
+        race(ScanBoundary::BeforeProbe, false)
+    }
+
+    #[test]
+    fn unrelated_writer() -> std::io::Result<()> {
+        race(ScanBoundary::BeforeRead, true)
+    }
 }
