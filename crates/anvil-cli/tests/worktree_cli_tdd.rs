@@ -1349,15 +1349,8 @@ fn worktree_cli_tdd_merge_check_explicit_base_branch_current_task_branch_and_dir
         ],
     );
 
-    // 1. Current checkout manually switched to `agent/t001-custom` (shared-tree claim flow).
+    // 1. Without a recorded checkout, a manual task branch can be probed directly.
     git_cmd(&repo, &["checkout", "-b", "agent/t001-custom"]);
-    let (ok_claim, c_j, _, err_c) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &["--json", "--actor", "merger", "claim", "T001"],
-    );
-    assert!(ok_claim, "claim failed: {c_j} / {err_c}");
 
     let (ok_mc1, mc1_j, _, err_mc1) =
         run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
@@ -1960,6 +1953,23 @@ fn local_trunk_supports_two_claims_and_reclaim() {
     for claim in [first, second, resumed] {
         assert_eq!(claim["base_sha"], initial);
     }
+    git_cmd(&repo, &["commit", "--allow-empty", "-m", "trunk moved"]);
+    let result = claim_command(&repo, &home, &["merge-check", "T001"]);
+    assert_eq!(result["base_ref"], "trunk");
+    assert_eq!(result["behind_commits"], 1);
+    assert_eq!(result["clean_to_merge"], false);
+
+    git_cmd(&repo, &["branch", "another-possible-base"]);
+    let (ok, result, _, _) = run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
+    assert!(!ok);
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--base")
+    );
+    let selected = claim_command(&repo, &home, &["merge-check", "T001", "--base", "trunk"]);
+    assert_eq!(selected["behind_commits"], 1);
 }
 
 #[test]
@@ -2063,4 +2073,90 @@ fn merge_check_uses_the_recorded_custom_checkout_after_release() {
     git_cmd(checkout, &["switch", "-c", "substituted"]);
     let (ok, result, _, _) = run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
     assert!(!ok, "checkout substitution must not select main: {result}");
+}
+
+#[test]
+fn merge_check_prefers_the_recorded_checkout_over_a_matching_primary_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    git_cmd(&repo, &["switch", "-c", "agent/t001-custom"]);
+    let claim = claim_command(&repo, &home, &["claim", "T001"]);
+    let checkout = Path::new(claim["worktree_path"].as_str().unwrap());
+    fs::write(checkout.join("README.md"), "private edit").unwrap();
+
+    let result = claim_command(&repo, &home, &["merge-check", "T001"]);
+    assert_eq!(result["worktree_root"], claim["worktree_path"]);
+    assert_eq!(result["branch"], claim["branch"]);
+    assert_eq!(result["worktree_is_dirty"], true);
+    assert_eq!(result["clean_to_merge"], false);
+
+    let manual = claim_command(
+        &repo,
+        &home,
+        &["merge-check", "T001", "--branch", "agent/t001-custom"],
+    );
+    assert_eq!(manual["branch_source"], "explicit");
+    assert_eq!(manual["branch"], "agent/t001-custom");
+    assert_eq!(manual["worktree_is_dirty"], false);
+}
+
+#[test]
+fn merge_check_verifies_the_recorded_tool_checkout_without_an_agent_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let tool = tmp.path().join("tool");
+    git_cmd(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "tool/topic",
+            tool.to_str().unwrap(),
+        ],
+    );
+    let claim = claim_command(&tool, &home, &["claim", "T001"]);
+    git_cmd(&repo, &["tag", "tool/topic", "main"]);
+    git_cmd(&tool, &["commit", "--allow-empty", "-m", "tool work"]);
+    git_cmd(&tool, &["tag", "main", "HEAD"]);
+    fs::create_dir(tool.join(".worktrees")).unwrap();
+    fs::write(tool.join(".worktrees/uncommitted"), "private work").unwrap();
+    let result = claim_command(&repo, &home, &["merge-check", "T001"]);
+    assert_eq!(result["branch"], "tool/topic");
+    assert_eq!(
+        result["base_sha"],
+        git_cmd(&repo, &["rev-parse", "refs/heads/main"])
+    );
+    assert_eq!(result["head_sha"], git_cmd(&tool, &["rev-parse", "HEAD"]));
+    assert_eq!(result["worktree_root"], claim["worktree_path"]);
+    assert_eq!(result["worktree_is_dirty"], true);
+    assert_eq!(result["clean_to_merge"], false);
+
+    git_cmd(&tool, &["switch", "-c", "tool/other"]);
+    let (ok, result, _, _) = run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
+    assert!(
+        !ok,
+        "a different branch cannot stand in for the recorded tool checkout: {result}"
+    );
+}
+
+#[test]
+fn merge_check_requires_explicit_selection_after_removing_the_task_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let claim = claim_command(&repo, &home, &["claim", "T001"]);
+    let branch = claim["branch"].as_str().unwrap();
+    let checkout = claim["worktree_path"].as_str().unwrap();
+    release_task(&repo, &home, &claim);
+    git_cmd(&repo, &["worktree", "remove", checkout]);
+
+    let (ok, result, _, stderr) = run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
+    assert!(!ok);
+    assert!(
+        format!("{result} {stderr}").contains("--branch"),
+        "{result} / {stderr}"
+    );
+    let selected = claim_command(&repo, &home, &["merge-check", "T001", "--branch", branch]);
+    assert_eq!(selected["branch"], branch);
+    assert_eq!(selected["head_sha"], git_cmd(&repo, &["rev-parse", branch]));
 }

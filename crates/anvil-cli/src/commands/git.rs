@@ -18,7 +18,7 @@ use anvil_core::{TaskId, redact_text};
 use anvil_git::{
     DEFAULT_GIT_TIMEOUT_SECS, GitError, GitRepo, MAX_GIT_OUTPUT_BYTES, MergeCheckReport,
     MergeCheckStatus, format_agent_branch_name, has_legacy_task_branch, matches_task_branch,
-    merge_check, verified_managed_checkout,
+    merge_check, merge_check_base, verified_claim_checkout,
 };
 use anvil_store::{Store, TaskView};
 use clap::Args;
@@ -74,7 +74,7 @@ pub struct MergeCheckArgs {
     /// Task ID (bare or PRD-qualified) whose branch is probed against the integration base.
     pub task_id: String,
 
-    /// Explicit integration base Git revision (defaults to local `main`, `master`, `origin/main`, `origin/master`, or `HEAD`).
+    /// Integration revision (defaults to the local project default, then origin/main or origin/master).
     #[arg(long)]
     pub base: Option<String>,
 
@@ -116,7 +116,10 @@ pub fn handle_merge_check(
     }
 
     let target = resolve_branch_target(&current_repo, &store, &task, args.branch.as_deref())?;
-    let base_ref = resolve_base_ref(&target.probe_repo, args.base.as_deref())?;
+    let base_ref = match args.base {
+        Some(base) => base,
+        None => merge_check_base(&target.probe_repo)?,
+    };
 
     let report = merge_check(&target.probe_repo, &base_ref, Some(&target.head_ref))?;
     let conflict = probe_merge_tree_conflicts(target.probe_repo.canonical_repo_root(), &report);
@@ -186,7 +189,6 @@ fn resolve_branch_target(
     // 1. Explicit `--branch <ref>` always wins and fails closed if unresolvable.
     if let Some(raw_branch) = explicit_branch {
         let trimmed = raw_branch.trim();
-        let _ = current_repo.rev_parse_commit(trimmed)?;
         let short_branch = trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed);
         let probe_repo =
             match find_worktree_for_branch(current_repo, |branch| branch == short_branch)? {
@@ -200,10 +202,28 @@ fn resolve_branch_target(
         });
     }
 
-    let expected_branch = format_agent_branch_name(&task.task_id, &task.title);
+    // 2. A recorded checkout takes precedence over every naming convention.
+    // A tool can use any branch name, including one without an agent prefix.
+    if let Some(claim) = store.latest_git_claim_for_task(&task.task_id)? {
+        let record = super::tasks::checkout_record(&claim)?;
+        let kind = claim.worktree_kind.ok_or_else(|| {
+            CliError::InvalidInput(
+                "Missing checkout kind. Specify the branch with --branch.".to_owned(),
+            )
+        })?;
+        let probe_repo = verified_claim_checkout(current_repo, &record, &task.task_id, kind)
+            .map_err(|error| CliError::InvalidInput(format!(
+                "Cannot verify the recorded checkout for {}. Restore it or specify the branch with --branch. {error}",
+                task.task_id
+            )))?;
+        return Ok(ResolvedBranchTarget {
+            head_ref: record.branch,
+            branch_source: "task_worktree",
+            probe_repo,
+        });
+    }
 
-    // 2. If the caller's active checkout is already on a matching `agent/<task>-*` branch
-    //    (including linked worktrees or manual task branches), probe it directly.
+    // 3. Without a record, check manual task branches in the current and linked checkouts.
     let current_head = current_repo.head_info()?;
     if let Some(ref cur_branch) = current_head.branch
         && matches_task_branch(&task.task_id, cur_branch)
@@ -215,19 +235,6 @@ fn resolve_branch_target(
         });
     }
 
-    // 3. Check the registered checkout, including a custom path or an older
-    // branch whose name alone cannot distinguish the task. A folder name
-    // alone does not identify a branch.
-    if let Some(claim) = store.latest_git_claim_for_task(&task.task_id)?
-        && let Some(record) = super::tasks::managed_checkout_record(&claim)?
-    {
-        let probe_repo = verified_managed_checkout(current_repo, &record, &task.task_id)?;
-        return Ok(ResolvedBranchTarget {
-            head_ref: record.branch,
-            branch_source: "task_worktree",
-            probe_repo,
-        });
-    }
     if let Some((head_ref, probe_repo)) = find_worktree_for_branch(current_repo, |branch| {
         matches_task_branch(&task.task_id, branch)
     })? {
@@ -240,6 +247,7 @@ fn resolve_branch_target(
 
     // 4. If a local branch `refs/heads/agent/<task>-<slug>` exists without a checked-out worktree,
     //    probe it directly.
+    let expected_branch = format_agent_branch_name(&task.task_id, &task.title);
     let full_expected_ref = format!("refs/heads/{expected_branch}");
     if current_repo.rev_parse_commit(&full_expected_ref).is_ok() {
         return Ok(ResolvedBranchTarget {
@@ -267,21 +275,6 @@ fn resolve_branch_target(
 
 fn reopen_repo(repo: &GitRepo) -> Result<GitRepo, CliError> {
     Ok(GitRepo::discover(repo.worktree_root())?)
-}
-
-fn resolve_base_ref(repo: &GitRepo, explicit_base: Option<&str>) -> Result<String, CliError> {
-    if let Some(raw_base) = explicit_base {
-        let trimmed = raw_base.trim();
-        let _ = repo.rev_parse_commit(trimmed)?;
-        return Ok(trimmed.to_owned());
-    }
-
-    for candidate in ["main", "master", "origin/main", "origin/master"] {
-        if repo.rev_parse_commit(candidate).is_ok() {
-            return Ok(candidate.to_owned());
-        }
-    }
-    Ok("HEAD".to_owned())
 }
 
 fn probe_merge_tree_conflicts(repo_root: &Path, report: &MergeCheckReport) -> ConflictProbeResult {

@@ -211,7 +211,7 @@ pub struct ClaimIsolationPlan {
     pub reason: String,
 }
 
-/// Custody recorded by the last managed claim for this task.
+/// Checkout identity recorded by a previous Git claim for this task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriorClaimWorktree {
     pub branch: String,
@@ -850,9 +850,9 @@ pub struct MergeCheckReport {
     pub base_is_ancestor_of_head: bool,
     /// `true` iff `head_sha` is an ancestor of (or equal to) `base_sha`.
     pub head_is_ancestor_of_base: bool,
-    /// `true` iff the working tree has uncommitted changes outside `.worktrees/`.
+    /// Whether the checkout has uncommitted changes. Only the primary checkout ignores `.worktrees/`.
     pub worktree_is_dirty: bool,
-    /// Sorted uncommitted paths outside `.worktrees/`.
+    /// Sorted paths with uncommitted changes.
     #[serde(default)]
     pub dirty_paths: Vec<String>,
     /// High-level freshness classification.
@@ -1275,6 +1275,16 @@ pub fn has_legacy_task_branch(repo: &GitRepo, task: &TaskId) -> Result<bool, Git
     Ok(false)
 }
 
+fn local_branch_commit(repo: &GitRepo, branch: &str) -> Result<Option<String>, GitError> {
+    let Some(mut reference) = find_local_claim_branch(repo, branch)? else {
+        return Ok(None);
+    };
+    let commit = reference
+        .peel_to_commit()
+        .map_err(|error| GitError::Gix(redact_text(&error.to_string())))?;
+    Ok(Some(commit.id.to_string()))
+}
+
 fn local_claim_base(
     repo: &GitRepo,
     advertised_branch: Option<&str>,
@@ -1283,15 +1293,12 @@ fn local_claim_base(
 ) -> Result<ClaimBase, GitError> {
     // A renamed remote default may not exist locally yet.
     for branch in advertised_branch.into_iter().chain(local_branch) {
-        let Some(mut reference) = find_local_claim_branch(repo, branch)? else {
+        let Some(base_sha) = local_branch_commit(repo, branch)? else {
             continue;
         };
-        let commit = reference
-            .peel_to_commit()
-            .map_err(|error| GitError::Gix(redact_text(&error.to_string())))?;
         return Ok(ClaimBase {
             branch: branch.to_owned(),
-            base_sha: commit.id.to_string(),
+            base_sha,
             fallback_reason: Some(reason),
         });
     }
@@ -1485,16 +1492,25 @@ fn managed_marker(task: &TaskId, branch: &str) -> String {
     format!("anvil-managed-worktree:v2\n{task}\n{branch}\n")
 }
 
-/// Verify a recorded task checkout without changing its branch or contents.
-pub fn verified_managed_checkout(
+fn verified_managed_checkout(
     repo: &GitRepo,
     previous: &PriorClaimWorktree,
     task: &TaskId,
 ) -> Result<GitRepo, GitError> {
+    verified_claim_checkout(repo, previous, task, WorktreeKind::AnvilManaged)
+}
+
+/// Verify a recorded checkout for inspection. A tool checkout never
+/// establishes Anvil ownership or authorizes a managed resume.
+pub fn verified_claim_checkout(
+    repo: &GitRepo,
+    previous: &PriorClaimWorktree,
+    task: &TaskId,
+    kind: WorktreeKind,
+) -> Result<GitRepo, GitError> {
     let path = &previous.worktree_root;
     claim_path(path)?;
     if previous.repository_id != repo.repository_id()
-        || !matches_marked_task_branch(task, &previous.branch)
         || !path.is_absolute()
         || fs::canonicalize(path).as_ref().ok() != Some(path)
     {
@@ -1502,12 +1518,17 @@ pub fn verified_managed_checkout(
     }
     let linked = GitRepo::discover(path)?;
     verify_linked_checkout(repo, &linked, path)?;
-    let marker = linked.git_dir().join(ANVIL_MANAGED_WORKTREE_MARKER);
-    if linked.worktree_kind() != WorktreeKind::AnvilManaged
-        || read_small_regular_file_nofollow(&marker, 512).map_err(|_| custody_error())?
-            != managed_marker(task, &previous.branch)
-    {
+    if linked.worktree_kind() != kind {
         return Err(custody_error());
+    }
+    if kind == WorktreeKind::AnvilManaged {
+        let marker = linked.git_dir().join(ANVIL_MANAGED_WORKTREE_MARKER);
+        if !matches_marked_task_branch(task, &previous.branch)
+            || read_small_regular_file_nofollow(&marker, 512).map_err(|_| custody_error())?
+                != managed_marker(task, &previous.branch)
+        {
+            return Err(custody_error());
+        }
     }
     verified_branch_tip(&linked, &previous.branch)?;
     Ok(linked)
@@ -1923,6 +1944,35 @@ pub fn reconcile_orphan_worktrees(
     })
 }
 
+/// Resolve the same local default used when claiming offline. Never fetch
+/// during a merge check or silently compare a task checkout with itself.
+pub fn merge_check_base(repo: &GitRepo) -> Result<String, GitError> {
+    if let Some(branch) = local_default_branch(repo, &repo.repo.remote_names())? {
+        return Ok(branch);
+    }
+    for candidate in ["refs/remotes/origin/main", "refs/remotes/origin/master"] {
+        if repo.rev_parse_commit(candidate).is_ok() {
+            return Ok(candidate.to_owned());
+        }
+    }
+    Err(GitError::InvalidInput(
+        "cannot identify the integration branch. Specify the revision with --base".to_owned(),
+    ))
+}
+
+// A short task branch can share a name with a tag. For both ends of the
+// comparison prefer the branch, preserving explicit refs and revision syntax.
+fn merge_revision(repo: &GitRepo, spec: &str) -> Result<String, GitError> {
+    let spec = crate::validate_revision_spec(spec)?;
+    if spec != "HEAD"
+        && !spec.starts_with("refs/")
+        && let Some(commit) = local_branch_commit(repo, spec)?
+    {
+        return Ok(commit);
+    }
+    repo.rev_parse_commit(spec)
+}
+
 /// Non-mutating base-freshness probe (`merge-check`, `R019`).
 ///
 /// Executes 100% natively via read-only `gix` plumbing without touching `.git/index`,
@@ -1936,8 +1986,8 @@ pub fn merge_check(
     let head_spec = head_ref.unwrap_or("HEAD").trim().to_owned();
     let base_spec = base_ref.trim().to_owned();
 
-    let head_sha = repo.rev_parse_commit(&head_spec)?;
-    let base_sha = repo.rev_parse_commit(&base_spec)?;
+    let head_sha = merge_revision(repo, &head_spec)?;
+    let base_sha = merge_revision(repo, &base_spec)?;
 
     let merge_base_sha = match repo.merge_base(&head_sha, &base_sha) {
         Ok(sha) => Some(sha),
@@ -1962,7 +2012,12 @@ pub fn merge_check(
             (0, 0, false, false, MergeCheckStatus::NoCommonHistory)
         };
 
-    let wt_status = repo.status(&StatusOptions::shared_tree_default())?;
+    let options = if repo.worktree_kind() == WorktreeKind::Primary {
+        StatusOptions::shared_tree_default()
+    } else {
+        StatusOptions::default()
+    };
+    let wt_status = repo.status(&options)?;
     let worktree_is_dirty = wt_status.is_dirty;
     let dirty_paths = wt_status.all_paths();
     let fresh = base_is_ancestor_of_head && !worktree_is_dirty;

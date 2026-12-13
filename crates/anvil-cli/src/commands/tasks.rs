@@ -932,29 +932,24 @@ fn previous_worktree(
         ClaimStatus::Active => now >= claim.lease_expires_at || now >= claim.max_expires_at,
         ClaimStatus::Completed => false,
     };
-    if !resumable {
+    if !resumable || claim.worktree_kind != Some(WorktreeKind::AnvilManaged) {
         return Ok(None);
     }
-    managed_checkout_record(claim)
+    checkout_record(claim).map(Some)
 }
 
-pub(super) fn managed_checkout_record(
-    claim: &ClaimView,
-) -> Result<Option<PriorClaimWorktree>, CliError> {
-    if claim.worktree_kind != Some(WorktreeKind::AnvilManaged) {
-        return Ok(None);
-    }
+pub(super) fn checkout_record(claim: &ClaimView) -> Result<PriorClaimWorktree, CliError> {
     let (Some(context), Some(branch)) = (&claim.git_context, &claim.branch) else {
         return Err(CliError::InvalidInput(format!(
             "Cannot verify ownership of the worktree for {}. Inspect the earlier branch and worktree before continuing.",
             claim.task_id
         )));
     };
-    Ok(Some(PriorClaimWorktree {
+    Ok(PriorClaimWorktree {
         branch: branch.clone(),
         worktree_root: PathBuf::from(&context.worktree_root),
         repository_id: context.repository_id.clone(),
-    }))
+    })
 }
 
 fn prepare_claim_git_isolation(
