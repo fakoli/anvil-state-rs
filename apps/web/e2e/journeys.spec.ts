@@ -860,8 +860,10 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     // Open the repository browser modal and navigate to the ephemeral browse_root.
     await page.getByRole("button", { name: "Open repository directory" }).click();
     const pathInput = page.getByLabel("Workspace path");
-    await expect(pathInput).toBeVisible();
+    // Let the initial directory populate before Playwright selects the text to replace.
+    await expect(pathInput).toHaveValue(/\S/);
     await pathInput.fill(meta.browse_root);
+    await expect(pathInput).toHaveValue(meta.browse_root);
     await page.getByRole("button", { name: "Browse", exact: true }).click();
 
     // Locate delta-openable entry with Anvil badge and click Open.
