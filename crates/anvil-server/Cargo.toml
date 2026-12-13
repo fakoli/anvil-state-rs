@@ -21,7 +21,7 @@ http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 notify = "9.0"
-rusqlite = { workspace = true, features = ["serialize"] }
+rusqlite.workspace = true
 rust-embed = { version = "8.14", features = ["debug-embed", "deterministic-timestamps"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"

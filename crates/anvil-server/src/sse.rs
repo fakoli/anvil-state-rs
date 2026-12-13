@@ -513,7 +513,7 @@ fn reconcile_workspaces(
             last_seen.insert(repo.id.clone(), sample);
         }
     }
-    // Always notify subscribers (which deduplicate by FrontierSignature) so no mutation
+    // Always notify subscribers (which compare the last published states) so no mutation
     // occurring between `open_workspace` and watch attachment can ever be missed.
     let _ = frontier_tx.send(FrontierNotification {
         repository_id: None,
@@ -895,7 +895,7 @@ fn make_sse_stream(
                     repos,
                     state.filter_repo_id.clone(),
                     &state.last_sent,
-                    retry_only.then(|| state.deferred.clone()),
+                    retry_only.then(|| std::mem::take(&mut state.deferred)),
                 )
                 .await;
                 if let Ok(scan) = scan {
