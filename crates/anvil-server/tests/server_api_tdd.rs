@@ -6631,3 +6631,160 @@ async fn retired_score_review_and_settings_writes_are_unregistered() {
     assert!(!h.settings_path.exists());
     assert!(!h.state_dir.join("scores.json").exists());
 }
+
+#[tokio::test]
+async fn gap_new_16_plan_confirm_rejects_committed_prd_revision_after_preview() {
+    use anvil_core::ApprovalAuthority;
+    use serde_json::json;
+
+    let h = TestHarness::new();
+    let server = h.build_server(true);
+    let router = server.router();
+    let csrf = server.csrf_token().expect("csrf");
+    let store = Store::open(&h.state_dir).unwrap();
+    let authority = ApprovalAuthority::human_confirmed(h.actor.clone());
+    let base = format!("/api/v2/repositories/{}", h.repo_id);
+
+    // Create, review, and approve PRD at revision 1.
+    let created = create_prd_document(&server, &h.repo_id, "plan-cas", SAMPLE_PRD_MD).await;
+    let prd_id = PrdId::new(&created.prd_id).unwrap();
+    let live_v1 = store.get_prd(&prd_id).unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+
+    // Preview plan at revision 1.
+    let (prev_status, preview_v1): (_, PreviewResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!("{base}/plan/preview"),
+                csrf,
+                &json!({"prd_id": "plan-cas"}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(prev_status, StatusCode::OK);
+
+    // Force a committed revision 2 (different bytes) and then revision 3 (identical v1 bytes)
+    // between preview and confirm, re-approving at revision 3.
+    let v2_md = SAMPLE_PRD_MD.replace("cargo test", "cargo check");
+    let parsed_v2 = parse_prd(&v2_md).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v2_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let parsed_v1 = parse_prd(SAMPLE_PRD_MD).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            SAMPLE_PRD_MD.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v1),
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let live_v3 = store.get_prd(&prd_id).unwrap();
+    assert_eq!(live_v3.revision, 3);
+    assert_eq!(live_v3.content_sha256, live_v1.content_sha256);
+
+    let events_before_confirm = std::fs::read(store.events_log_path()).unwrap();
+
+    // Confirming the revision-1 preview MUST return 409 CONFLICT and append zero task events.
+    let stale_resp = router
+        .clone()
+        .oneshot(post_json_req(
+            &format!("{base}/plan/confirm"),
+            csrf,
+            &json!({"preview_id": preview_v1.preview_id, "confirmed": true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+    let (_, stale_err): (_, ApiV2ErrorEnvelope) = read_json(stale_resp).await;
+    assert_eq!(stale_err.error.code, "stale_revision");
+    assert_eq!(
+        std::fs::read(store.events_log_path()).unwrap(),
+        events_before_confirm,
+        "stale plan confirmation must append zero events"
+    );
+    assert!(store.list_tasks_for_prd(&prd_id).unwrap().is_empty());
+
+    // Fresh preview + confirm at revision 3 succeeds and replays tasks exactly once.
+    let (prev3_status, preview_v3): (_, PreviewResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!("{base}/plan/preview"),
+                csrf,
+                &json!({"prd_id": "plan-cas"}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(prev3_status, StatusCode::OK);
+    let (conf_status, outcome): (_, PlanOutcomeV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!("{base}/plan/confirm"),
+                csrf,
+                &json!({"preview_id": preview_v3.preview_id, "confirmed": true}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(conf_status, StatusCode::OK);
+    assert!(outcome.ok);
+    assert!(!outcome.created_tasks.is_empty());
+
+    let (replayed, _) = Store::replay_from_empty(&h.state_dir).unwrap();
+    let replayed_tasks = replayed.list_tasks_for_prd(&prd_id).unwrap();
+    assert_eq!(replayed_tasks.len(), outcome.created_tasks.len());
+}

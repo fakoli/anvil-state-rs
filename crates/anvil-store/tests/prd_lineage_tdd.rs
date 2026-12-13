@@ -2159,6 +2159,259 @@ mod backup {
         );
     }
 
+    #[test]
+    fn t108_plan_transaction_checks_expected_revision_and_sha256_under_write_lock() {
+        use anvil_core::{TaskPriority, TransitionError, VerificationContract};
+        use anvil_store::{CreateTaskInput, ExpectedPrdRevision};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("proj-plan-tx").unwrap(),
+            "Plan Tx Project".to_owned(),
+            actor("human:owner"),
+            ts("2026-12-13T10:00:00Z"),
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        let prd_id = PrdId::new("PRD-plan-tx").unwrap();
+        let src_v1 = sample_prd_markdown("Plan Tx v1", &[("R001", "Check revision under lock.")]);
+        let src_v2 = sample_prd_markdown("Plan Tx v2", &[("R001", "Intervening revision.")]);
+        let prd_file = tmp.path().join("prd.md");
+        fs::write(&prd_file, &src_v1).unwrap();
+
+        // Revision 1: sync, review, approve.
+        let parsed_v1 = parse_prd(&src_v1).unwrap();
+        store
+            .sync_prd_from_file(
+                prd_id.clone(),
+                &prd_file,
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v1),
+                actor("human:owner"),
+                ts("2026-12-13T10:01:00Z"),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor("human:owner"),
+                ts("2026-12-13T10:01:30Z"),
+            )
+            .unwrap();
+        let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Approved,
+                None,
+                Some(&authority),
+                actor("human:owner"),
+                ts("2026-12-13T10:02:00Z"),
+            )
+            .unwrap();
+        let rev1 = store.get_prd(&prd_id).unwrap();
+        assert_eq!(rev1.revision, 1);
+        let expected_v1 = ExpectedPrdRevision::from_prd(&rev1);
+
+        let make_planned = || {
+            vec![(
+                CreateTaskInput {
+                    task_id: TaskId::new("plan-tx:T001").unwrap(),
+                    prd_id: prd_id.clone(),
+                    title: "Planned task under lock".to_owned(),
+                    acceptance_criteria: vec!["Verify revision under lock".to_owned()],
+                    conflict_files: vec!["crates/anvil-store/src/store.rs".to_owned()],
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test".to_owned()],
+                        ..VerificationContract::default()
+                    },
+                },
+                TaskPriority::High,
+            )]
+        };
+
+        // Intervening writer commits revision 2 (different bytes) and approves it.
+        fs::write(&prd_file, &src_v2).unwrap();
+        let parsed_v2 = parse_prd(&src_v2).unwrap();
+        store
+            .sync_prd_from_file(
+                prd_id.clone(),
+                &prd_file,
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
+                actor("human:other"),
+                ts("2026-12-13T10:03:00Z"),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor("human:owner"),
+                ts("2026-12-13T10:03:10Z"),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Approved,
+                None,
+                Some(&authority),
+                actor("human:owner"),
+                ts("2026-12-13T10:03:20Z"),
+            )
+            .unwrap();
+
+        let events_before_v2_conflict = fs::read(store.events_log_path()).unwrap();
+        let err = store
+            .create_prioritized_plan_for_revision(
+                &rev1,
+                &expected_v1,
+                make_planned(),
+                Vec::new(),
+                actor("human:owner"),
+                ts("2026-12-13T10:03:30Z"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::Transition(TransitionError::OwningPrdLineageMismatch { .. })
+            ),
+            "expected OwningPrdLineageMismatch on stale revision, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(store.events_log_path()).unwrap(),
+            events_before_v2_conflict,
+            "stale plan commit must append zero events"
+        );
+        assert!(store.list_tasks_for_prd(&prd_id).unwrap().is_empty());
+
+        // Intervening writer reverts back to IDENTICAL v1 bytes at revision 3 and re-approves.
+        fs::write(&prd_file, &src_v1).unwrap();
+        store
+            .sync_prd_from_file(
+                prd_id.clone(),
+                &prd_file,
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v1),
+                actor("human:other"),
+                ts("2026-12-13T10:04:00Z"),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor("human:owner"),
+                ts("2026-12-13T10:04:10Z"),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Approved,
+                None,
+                Some(&authority),
+                actor("human:owner"),
+                ts("2026-12-13T10:04:20Z"),
+            )
+            .unwrap();
+        let rev3 = store.get_prd(&prd_id).unwrap();
+        assert_eq!(rev3.revision, 3);
+        assert_eq!(
+            rev3.content_sha256, rev1.content_sha256,
+            "revision 3 must have identical source bytes to revision 1"
+        );
+
+        let events_before_v3_conflict = fs::read(store.events_log_path()).unwrap();
+        // Even if caller passes the live rev3 PrdView alongside stale expected_v1 (rev 1, same bytes),
+        // the write-lock expected_revision check MUST reject and append zero task events.
+        let err_same_bytes = store
+            .create_prioritized_plan_for_revision(
+                &rev3,
+                &expected_v1,
+                make_planned(),
+                Vec::new(),
+                actor("human:owner"),
+                ts("2026-12-13T10:04:30Z"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_same_bytes,
+                StoreError::Transition(TransitionError::OwningPrdLineageMismatch { .. })
+            ),
+            "identical bytes at newer revision must still fail closed, got {err_same_bytes:?}"
+        );
+        assert_eq!(
+            fs::read(store.events_log_path()).unwrap(),
+            events_before_v3_conflict,
+            "identical-bytes revision conflict must append zero events"
+        );
+        assert!(store.list_tasks_for_prd(&prd_id).unwrap().is_empty());
+
+        // Mismatched expected_source_sha256 at matching revision 3 must also fail closed.
+        let wrong_sha = ExpectedPrdRevision {
+            expected_revision: rev3.revision,
+            expected_source_sha256: "0".repeat(64),
+        };
+        let err_wrong_sha = store
+            .create_prioritized_plan_for_revision(
+                &rev3,
+                &wrong_sha,
+                make_planned(),
+                Vec::new(),
+                actor("human:owner"),
+                ts("2026-12-13T10:04:40Z"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_wrong_sha,
+                StoreError::Transition(TransitionError::OwningPrdLineageMismatch { .. })
+            ),
+            "wrong source sha256 must fail closed, got {err_wrong_sha:?}"
+        );
+        assert_eq!(
+            fs::read(store.events_log_path()).unwrap(),
+            events_before_v3_conflict
+        );
+
+        // When both expected_revision and expected_source_sha256 match under lock,
+        // tasks are committed and visible exactly once after replay.
+        let expected_v3 = ExpectedPrdRevision::from_prd(&rev3);
+        let events = store
+            .create_prioritized_plan_for_revision(
+                &rev3,
+                &expected_v3,
+                make_planned(),
+                Vec::new(),
+                actor("human:owner"),
+                ts("2026-12-13T10:05:00Z"),
+            )
+            .unwrap();
+        assert!(!events.is_empty());
+        let before_replay = store.list_tasks_for_prd(&prd_id).unwrap();
+        assert_eq!(before_replay.len(), 1);
+        assert_eq!(before_replay[0].task_id.as_str(), "plan-tx:T001");
+
+        let (replayed_store, replay_report) = Store::replay_from_empty(&state_dir).unwrap();
+        assert!(replay_report.events_replayed > 0);
+        let after_replay = replayed_store.list_tasks_for_prd(&prd_id).unwrap();
+        assert_eq!(after_replay.len(), 1);
+        assert_eq!(after_replay[0].task_id.as_str(), "plan-tx:T001");
+    }
+
     fn copy_backup_dir(src: &Path, dst: &Path) {
         fs::create_dir_all(dst).unwrap();
         for name in [
