@@ -31,6 +31,7 @@ RUN set -eux; \
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY skills/anvil/SKILL.md ./skills/anvil/SKILL.md
 COPY apps/web/dist ./apps/web/dist
 
 RUN set -eux; \
