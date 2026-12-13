@@ -145,6 +145,7 @@ dependencies = [
 name = "anvil-mcp"
 version = "0.1.0"
 dependencies = [
+ "anvil-actions",
  "anvil-core",
  "anvil-store",
  "libc",

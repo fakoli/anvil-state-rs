@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
-    AnvilConfig, ConfigError, ConfigLayer, ConfigLoadOptions, PrdId, StateLayout, YamlLimits,
-    redact_text,
+    AnvilConfig, ConfigError, ConfigLayer, ConfigLoadOptions, PrdId, StateLayout, TaskId,
+    YamlLimits, redact_text,
 };
 use anvil_store::{
     ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, MANAGED_PRDS_DIRNAME, StoreError,
@@ -138,6 +138,68 @@ pub fn prd_slug(prd_id: &PrdId) -> &str {
 #[must_use]
 pub fn is_default_prd(prd_id: &PrdId) -> bool {
     prd_id.as_str() == "PRD-default"
+}
+
+/// Normalize a user-supplied `--prd` argument into a validated [`PrdId`].
+///
+/// Accepts `PRD-feature-x`, `feature-x` (`-> PRD-feature-x`), or `default`/`prd` (`-> PRD-default`).
+pub fn normalize_prd_input(raw: &str) -> Result<PrdId, Refusal> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Refusal::new(RefusalKind::InvalidInput).with_detail("PRD id cannot be empty"));
+    }
+    if trimmed.eq_ignore_ascii_case("default") || trimmed.eq_ignore_ascii_case("prd") {
+        return Ok(PrdId::new("PRD-default")?);
+    }
+    if trimmed.starts_with("PRD-") {
+        return Ok(PrdId::new(trimmed)?);
+    }
+    Ok(PrdId::new(format!("PRD-{trimmed}"))?)
+}
+
+/// Use the same lookup order for live commands and read-only views. An exact
+/// stored ID and owning PRD take priority over aliases for the whole lifecycle.
+/// Return None only for an unscoped bare ID, which needs an ambiguity scan.
+pub fn resolve_scoped_task(
+    parsed: &TaskId,
+    explicit_prd: Option<&str>,
+    owner: impl Fn(&TaskId) -> Result<Option<PrdId>, StoreError>,
+) -> Result<Option<TaskId>, Refusal> {
+    let scope = explicit_prd.map(str::trim).filter(|s| !s.is_empty());
+    let prefix = parsed.prd_prefix();
+    let Some(raw_target) = scope.or(prefix) else {
+        return Ok(None);
+    };
+    let exact = owner(parsed)?;
+    if scope.is_none() && exact.is_some() {
+        return Ok(Some(parsed.clone()));
+    }
+    let target = normalize_prd_input(raw_target)?;
+    if exact.as_ref() == Some(&target) {
+        return Ok(Some(parsed.clone()));
+    }
+    if let Some(raw) = prefix {
+        if raw != raw_target && normalize_prd_input(raw)? != target {
+            return Err(Refusal::new(RefusalKind::InvalidInput)
+                .with_detail(format!("Task '{parsed}' conflicts with PRD '{target}'.")));
+        }
+        if let Some(actual) = exact {
+            return Err(Refusal::new(RefusalKind::NotFound)
+                .with_detail(format!("Task '{parsed}' belongs to PRD '{actual}'.")));
+        }
+    }
+    let bare = parsed.bare_part();
+    for candidate in [
+        TaskId::qualify(prd_slug(&target), bare)?,
+        TaskId::qualify(target.as_str(), bare)?,
+        TaskId::new(bare)?,
+    ] {
+        if candidate != *parsed && owner(&candidate)?.as_ref() == Some(&target) {
+            return Ok(Some(candidate));
+        }
+    }
+    Err(Refusal::new(RefusalKind::NotFound)
+        .with_detail(format!("Task '{parsed}' not found in PRD '{target}'.")))
 }
 
 fn env_layout_override() -> Result<Option<StateLayout>, Refusal> {

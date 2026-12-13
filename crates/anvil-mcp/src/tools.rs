@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use anvil_actions::workspace::{is_default_prd, prd_slug, resolve_scoped_task};
 use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
     AcceptanceDecision, AcceptanceProof, ActiveClaimRef, ActorId, AnvilConfig, ApprovalAuthority,
@@ -61,6 +62,9 @@ static TEMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// structured [`CallToolResult`].
 #[derive(Debug, Error)]
 pub enum ToolError {
+    #[error(transparent)]
+    Action(#[from] anvil_actions::Refusal),
+
     #[error(transparent)]
     Core(#[from] anvil_core::CoreError),
 
@@ -143,6 +147,7 @@ impl ToolError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Action(error) => error.code(),
             Self::InvalidStateRoot(_) => "invalid_state_root",
             Self::AmbiguousTaskId { .. } => "ambiguous_task_id",
             Self::AmbiguousPrd { .. } => "ambiguous_prd",
@@ -188,6 +193,11 @@ impl ToolError {
             Value::String(redact_text(&self.to_string())),
         );
         match self {
+            Self::Action(error) => {
+                if let Some(detail) = error.detail() {
+                    obj.insert("detail".to_owned(), json!(detail));
+                }
+            }
             Self::AmbiguousTaskId {
                 bare_id,
                 candidates,
@@ -1746,28 +1756,7 @@ fn write_symlink_safe_file(path: &Path, contents: &str) -> Result<(), ToolError>
 }
 
 fn normalize_prd_input(raw: &str) -> Result<PrdId, ToolError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ToolError::InvalidInput("PRD id cannot be empty".to_owned()));
-    }
-    if trimmed.eq_ignore_ascii_case("default") || trimmed.eq_ignore_ascii_case("prd") {
-        return Ok(PrdId::new("PRD-default")?);
-    }
-    if trimmed.starts_with("PRD-") {
-        return Ok(PrdId::new(trimmed)?);
-    }
-    Ok(PrdId::new(format!("PRD-{trimmed}"))?)
-}
-
-fn prd_slug(prd_id: &PrdId) -> &str {
-    prd_id
-        .as_str()
-        .strip_prefix("PRD-")
-        .unwrap_or(prd_id.as_str())
-}
-
-fn is_default_prd(prd_id: &PrdId) -> bool {
-    prd_id.as_str() == "PRD-default"
+    Ok(anvil_actions::workspace::normalize_prd_input(raw)?)
 }
 
 fn resolve_target_prd(store: &Store, explicit_prd: Option<&str>) -> Result<PrdId, ToolError> {
@@ -1821,90 +1810,15 @@ fn resolve_task_id<S: TaskLookup>(
     raw_task_id: &str,
     explicit_prd: Option<&str>,
 ) -> Result<TaskId, ToolError> {
-    let trimmed = raw_task_id.trim();
-    let parsed = TaskId::new(trimmed)?;
-    let prd_filter = match explicit_prd.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw_prd) => Some(normalize_prd_input(raw_prd)?),
-        None => None,
-    };
-
-    // Case 1: Explicitly qualified task ID (`feature-x:T001` or `PRD-feature-x:T001`).
-    if let Some(prefix) = parsed.prd_prefix() {
-        let bare = parsed.bare_part();
-        let target_prd_from_prefix = normalize_prd_input(prefix)?;
-        if let Some(ref explicit) = prd_filter
-            && *explicit != target_prd_from_prefix
-        {
-            return Err(ToolError::InvalidInput(format!(
-                "task ID '{parsed}' targets PRD '{target_prd_from_prefix}', conflicting with prd '{explicit}'"
-            )));
-        }
-
-        if let Ok(task) = store.get_task(&parsed) {
-            if let Some(ref explicit) = prd_filter
-                && task.prd_id != *explicit
-            {
-                return Err(ToolError::NotFound(format!(
-                    "task '{parsed}' belongs to PRD '{}', not '{explicit}'",
-                    task.prd_id
-                )));
-            }
-            return Ok(task.task_id);
-        }
-
-        let slug = prd_slug(&target_prd_from_prefix);
-        let alt_slug = TaskId::qualify(slug, bare)?;
-        if alt_slug != parsed
-            && let Ok(task) = store.get_task(&alt_slug)
-            && task.prd_id == target_prd_from_prefix
-        {
-            return Ok(task.task_id);
-        }
-        let alt_full = TaskId::qualify(target_prd_from_prefix.as_str(), bare)?;
-        if alt_full != parsed
-            && let Ok(task) = store.get_task(&alt_full)
-            && task.prd_id == target_prd_from_prefix
-        {
-            return Ok(task.task_id);
-        }
-        let bare_tid = TaskId::new(bare)?;
-        if let Ok(task) = store.get_task(&bare_tid)
-            && task.prd_id == target_prd_from_prefix
-        {
-            return Ok(task.task_id);
-        }
-
-        return Err(ToolError::NotFound(format!(
-            "task '{parsed}' not found in PRD '{target_prd_from_prefix}'"
-        )));
+    let parsed = TaskId::new(raw_task_id.trim())?;
+    if let Some(id) = resolve_scoped_task(&parsed, explicit_prd, |id| match store.get_task(id) {
+        Ok(task) => Ok(Some(task.prd_id)),
+        Err(StoreError::NotFound { .. }) => Ok(None),
+        Err(error) => Err(error),
+    })? {
+        return Ok(id);
     }
 
-    // Case 2: Bare task ID (`T001`) WITH explicit `prd`. Never fall back to `default`.
-    if let Some(target_prd) = prd_filter {
-        let slug = prd_slug(&target_prd);
-        let slug_qualified = TaskId::qualify(slug, parsed.as_str())?;
-        if let Ok(task) = store.get_task(&slug_qualified)
-            && task.prd_id == target_prd
-        {
-            return Ok(task.task_id);
-        }
-        let full_qualified = TaskId::qualify(target_prd.as_str(), parsed.as_str())?;
-        if let Ok(task) = store.get_task(&full_qualified)
-            && task.prd_id == target_prd
-        {
-            return Ok(task.task_id);
-        }
-        if let Ok(task) = store.get_task(&parsed)
-            && task.prd_id == target_prd
-        {
-            return Ok(task.task_id);
-        }
-        return Err(ToolError::NotFound(format!(
-            "task '{parsed}' not found in PRD '{target_prd}'"
-        )));
-    }
-
-    // Case 3: Bare task ID WITHOUT explicit `prd`. Resolve uniquely or error with candidates.
     let all_tasks = store.list_tasks()?;
     let matches: Vec<TaskId> = all_tasks
         .into_iter()

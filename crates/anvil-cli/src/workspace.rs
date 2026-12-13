@@ -613,24 +613,11 @@ pub fn read_bounded_json_file(path: &Path) -> Result<String, CliError> {
     read_bounded_utf8_with_limit(path, MAX_LOCAL_JSON_FILE_BYTES)
 }
 
-/// Normalize a user-supplied `--prd` argument into a validated [`PrdId`].
-///
-/// Accepts `PRD-feature-x`, `feature-x` (`-> PRD-feature-x`), or `default`/`prd` (`-> PRD-default`).
-pub fn normalize_prd_input(raw: &str) -> Result<PrdId, CliError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(CliError::InvalidInput("PRD id cannot be empty".to_owned()));
-    }
-    if trimmed.eq_ignore_ascii_case("default") || trimmed.eq_ignore_ascii_case("prd") {
-        return Ok(PrdId::new("PRD-default")?);
-    }
-    if trimmed.starts_with("PRD-") {
-        return Ok(PrdId::new(trimmed)?);
-    }
-    Ok(PrdId::new(format!("PRD-{trimmed}"))?)
-}
+pub(crate) use anvil_actions::workspace::{is_default_prd, prd_slug, resolve_scoped_task};
 
-pub(crate) use anvil_actions::workspace::{is_default_prd, prd_slug};
+pub fn normalize_prd_input(raw: &str) -> Result<PrdId, CliError> {
+    Ok(anvil_actions::workspace::normalize_prd_input(raw)?)
+}
 
 /// Resolve the target [`PrdId`] for commands that operate on a PRD partition.
 pub fn resolve_target_prd(store: &Store, explicit_prd: Option<&str>) -> Result<PrdId, CliError> {
@@ -654,66 +641,6 @@ pub fn resolve_target_prd(store: &Store, explicit_prd: Option<&str>) -> Result<P
     })
 }
 
-/// Use the same lookup order for live commands and read-only views. An exact
-/// stored ID and owning PRD take priority over aliases for the whole lifecycle.
-/// Return None only for an unscoped bare ID, which needs an ambiguity scan.
-fn resolve_scoped_task(
-    parsed: &TaskId,
-    explicit_prd: Option<&str>,
-    owner: impl Fn(&TaskId) -> Result<Option<PrdId>, CliError>,
-) -> Result<Option<TaskId>, CliError> {
-    let scope = explicit_prd
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(normalize_prd_input)
-        .transpose()?;
-    let prefix = parsed.prd_prefix();
-    if scope.is_none() && prefix.is_none() {
-        return Ok(None);
-    }
-    let exact = owner(parsed)?;
-    if let Some(prd) = &exact
-        && scope.as_ref().is_none_or(|requested| requested == prd)
-    {
-        return Ok(Some(parsed.clone()));
-    }
-    let target = match prefix {
-        Some(raw) => {
-            let prd = normalize_prd_input(raw)?;
-            if let Some(requested) = scope
-                && requested != prd
-            {
-                return Err(CliError::InvalidInput(format!(
-                    "task ID '{parsed}' targets PRD '{prd}', conflicting with --prd '{requested}'"
-                )));
-            }
-            if let Some(actual) = exact {
-                return Err(CliError::NotFound(format!(
-                    "task '{parsed}' belongs to PRD '{actual}', not '{prd}'"
-                )));
-            }
-            prd
-        }
-        None => match scope {
-            Some(requested) => requested,
-            None => return Ok(None),
-        },
-    };
-    let bare = parsed.bare_part();
-    for candidate in [
-        TaskId::qualify(prd_slug(&target), bare)?,
-        TaskId::qualify(target.as_str(), bare)?,
-        TaskId::new(bare)?,
-    ] {
-        if candidate != *parsed && owner(&candidate)?.as_ref() == Some(&target) {
-            return Ok(Some(candidate));
-        }
-    }
-    Err(CliError::NotFound(format!(
-        "task '{parsed}' not found in PRD '{target}'"
-    )))
-}
-
 /// Resolve a task within its requested PRD, or require a unique bare match.
 pub fn resolve_task_id(
     store: &Store,
@@ -724,7 +651,7 @@ pub fn resolve_task_id(
     if let Some(id) = resolve_scoped_task(&parsed, explicit_prd, |id| match store.get_task(id) {
         Ok(task) => Ok(Some(task.prd_id)),
         Err(StoreError::NotFound { .. }) => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error),
     })? {
         return Ok(id);
     }
