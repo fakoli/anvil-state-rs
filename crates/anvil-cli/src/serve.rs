@@ -445,7 +445,7 @@ fn validate_target_and_nearest_ancestor(
     let nearest_existing = loop {
         match fs::symlink_metadata(cursor) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                if !anvil_store::is_directory_ancestor(cursor, &meta) {
                     let target_class = if meta.file_type().is_symlink() {
                         "symlink"
                     } else {
@@ -492,9 +492,9 @@ fn validate_target_and_nearest_ancestor(
     let mut ancestor_cursor = nearest_existing.parent();
     while let Some(ancestor) = ancestor_cursor {
         let is_root = ancestor.parent().is_none();
-        if !is_root && !anvil_store::is_system_directory_alias(ancestor) {
+        if !is_root {
             let meta = fs::symlink_metadata(ancestor)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if !anvil_store::is_directory_ancestor(ancestor, &meta) {
                 let target_class = if meta.file_type().is_symlink() {
                     "symlink"
                 } else {

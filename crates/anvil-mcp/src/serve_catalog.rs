@@ -692,7 +692,7 @@ fn ensure_parent_dirs_no_symlink(path: &Path) -> Result<(PathBuf, String), Serve
     let existing_root = loop {
         match fs::symlink_metadata(cursor) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                if !anvil_store::is_directory_ancestor(cursor, &meta) {
                     return Err(ServeCatalogError::InvalidInput(format!(
                         "refusing symlink or non-directory catalog ancestor: {}",
                         cursor.display()

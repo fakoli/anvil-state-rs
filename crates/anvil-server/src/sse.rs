@@ -594,23 +594,17 @@ fn refresh_catalog_watch(
     let Some(parent) = cat_path.parent() else {
         return;
     };
+    let valid_parent = anvil_store::is_system_directory_alias(parent)
+        || (ensure_no_symlink_target(parent).is_ok()
+            && std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.is_dir()));
     if let Some(existing) = watched_catalog_parent.as_ref() {
-        let invalid = ensure_no_symlink_target(parent).is_err()
-            || std::fs::symlink_metadata(&existing.raw_dir)
-                .map_or(true, |m| m.file_type().is_symlink() || !m.is_dir());
-        if invalid {
+        if !valid_parent || existing.raw_dir != parent {
             let _ = w.unwatch(&existing.raw_dir);
             *watched_catalog_parent = None;
         }
         return;
     }
-    if ensure_no_symlink_target(parent).is_err() {
-        return;
-    }
-    let Ok(meta) = std::fs::symlink_metadata(parent) else {
-        return;
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if !valid_parent {
         return;
     }
     let canonical = std::fs::canonicalize(parent).ok();

@@ -269,10 +269,18 @@ pub fn path_has_legacy_dot_anvil_component(path: &Path) -> bool {
 pub fn is_system_directory_alias(path: &Path) -> bool {
     cfg!(target_os = "macos")
         && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+        && path.is_dir()
         && fs::canonicalize(path).is_ok_and(|target| {
             path.file_name()
                 .is_some_and(|name| target == Path::new("/private").join(name))
         })
+}
+
+/// Accept only real directories or verified system aliases as *ancestors*.
+/// The state or configuration target itself must never be a symlink.
+#[must_use]
+pub fn is_directory_ancestor(path: &Path, metadata: &fs::Metadata) -> bool {
+    metadata.is_dir() || (metadata.is_symlink() && is_system_directory_alias(path))
 }
 
 fn reject_legacy_root(path: &Path) -> Result<(), StoreError> {
@@ -355,7 +363,7 @@ fn validate_directory_target_no_symlinks(path: &Path, label: &str) -> Result<(),
             while let Some(ancestor) = cursor {
                 match fs::symlink_metadata(ancestor) {
                     Ok(meta) => {
-                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                        if !is_directory_ancestor(ancestor, &meta) {
                             return Err(invalid_path_input(format!(
                                 "refusing symlink or non-directory ancestor for {label}: {}",
                                 ancestor.display()
@@ -380,9 +388,9 @@ fn validate_directory_target_no_symlinks(path: &Path, label: &str) -> Result<(),
         // (skipping direct children of `/` such as macOS `/tmp` -> `/private/tmp` and `/var`).
         let mut parent_cursor = existing.parent();
         while let Some(ancestor) = parent_cursor {
-            if !is_filesystem_root(ancestor) && !is_system_directory_alias(ancestor) {
+            if !is_filesystem_root(ancestor) {
                 let meta = fs::symlink_metadata(ancestor)?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                if !is_directory_ancestor(ancestor, &meta) {
                     return Err(invalid_path_input(format!(
                         "refusing symlink or non-directory ancestor for {label}: {}",
                         ancestor.display()

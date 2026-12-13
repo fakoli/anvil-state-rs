@@ -468,7 +468,7 @@ fn ensure_parent_dirs_no_symlink(path: &Path) -> Result<(PathBuf, String), ApiEr
     let existing_root = loop {
         match fs::symlink_metadata(cursor) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                if !anvil_store::is_directory_ancestor(cursor, &meta) {
                     return Err(ApiError::bad_request(
                         "symlink_refused",
                         "Refusing symlink or non-directory catalog ancestor.",
@@ -820,8 +820,10 @@ impl WorkspaceRegistry {
             let parent = repo.state_dir.parent().ok_or_else(|| {
                 ServerError::InvalidConfig("config state_dir must have a parent".to_owned())
             })?;
-            validate_workspace_path(parent, "config state_dir parent")
-                .map_err(|e| ServerError::InvalidConfig(e.message))?;
+            if !anvil_store::is_system_directory_alias(parent) {
+                validate_workspace_path(parent, "config state_dir parent")
+                    .map_err(|e| ServerError::InvalidConfig(e.message))?;
+            }
         }
         let (catalog_entries, last_sig) = if let Some(ref path) = catalog_path {
             let loaded =

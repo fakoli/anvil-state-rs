@@ -5259,3 +5259,43 @@ fn state_access_checks_ancestors_again_after_registration() {
     std::os::unix::fs::symlink(&legacy, &repo).unwrap();
     assert!(ensure_no_symlink_under(&state, Path::new("events.jsonl")).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn native_state_and_catalog_accept_system_alias_ancestors_only() {
+    use anvil_mcp::serve_catalog;
+    use anvil_server::workspaces;
+
+    // Keep /tmp literal. On macOS its canonical path is /private/tmp.
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+    let path = catalog.path();
+    let state = path.with_extension("state");
+    assert!(!state.exists());
+    assert_eq!(
+        anvil_store::resolve_rust_home_dir(Some(&state), None).unwrap(),
+        state
+    );
+    let repo =
+        anvil_server::EnrolledRepository::new("sample", temp.path().to_path_buf(), state, "sample");
+    workspaces::WorkspaceRegistry::new(vec![repo], None, None).unwrap();
+    serve_catalog::save_serve_catalog(path, &Default::default()).unwrap();
+    workspaces::save_serve_catalog(path, &Default::default()).unwrap();
+    let (ok, _, stdout, stderr) = run_cli(
+        temp.path(),
+        temp.path(),
+        &[],
+        &["--json", "web", "--config", path.to_str().unwrap(), "list"],
+    );
+    assert!(ok, "{stdout} {stderr}");
+
+    let link = temp.path().join("tmp");
+    std::os::unix::fs::symlink("/tmp", &link).unwrap();
+    let redirected = link.join(path.file_name().unwrap());
+    assert!(anvil_store::resolve_rust_home_dir(Some(&link.join("state")), None).is_err());
+    assert!(serve_catalog::save_serve_catalog(&redirected, &Default::default()).is_err());
+    assert!(workspaces::save_serve_catalog(&redirected, &Default::default()).is_err());
+    if fs::symlink_metadata("/tmp").unwrap().is_symlink() {
+        assert!(anvil_store::resolve_rust_home_dir(Some(Path::new("/tmp")), None).is_err());
+    }
+}
