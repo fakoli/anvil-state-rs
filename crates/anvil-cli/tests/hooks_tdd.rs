@@ -1352,6 +1352,53 @@ fn hooks_skip_renewal_when_checkout_preparation_is_busy() {
 }
 
 #[test]
+fn hooks_ignore_a_displaced_session_on_an_implicit_sessionless_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/core.rs"), "pub fn edited() {}").unwrap();
+    let home = temp.path().to_str().unwrap();
+    let store = Store::open(init_project_with_ready_task(home, &repo, "Hook handoff")).unwrap();
+    for args in [
+        &[
+            "claim",
+            "T001",
+            "--claim-id",
+            "CLM-A",
+            "--session-id",
+            "original",
+        ][..],
+        &["release", "CLM-A", "--force", "--reason", "handoff"],
+        &["claim", "T001", "--acknowledge-release", "CLM-A"],
+        &[
+            "progress",
+            "T001",
+            "--phase",
+            "edit",
+            "--summary",
+            "editing",
+            "--file",
+            "src/core.rs",
+        ],
+    ] {
+        let (code, _, out, err) = run_cli_with_env_and_stdin(
+            Some(&repo),
+            &[("HOME", home), ("ANVIL_ACTOR", "worker")],
+            args,
+            None,
+        );
+        assert_eq!(code, Some(0), "{args:?}: {out} / {err}");
+    }
+    let before = store.canonical_snapshot().unwrap();
+    for hook in ["heartbeat", "post-bash", "post-edit"] {
+        invoke_lease_hook(&temp, hook, "worker", "original", "");
+        assert_eq!(store.canonical_snapshot().unwrap(), before, "{hook}");
+    }
+    invoke_lease_hook(&temp, "post-edit", "worker", "unrelated", "");
+    assert_ne!(store.canonical_snapshot().unwrap(), before);
+}
+
+#[test]
 fn hooks_sessionless_claim_accepts_harness_session_and_post_bash_coalesces_heartbeat() {
     let temp = tempfile::tempdir().unwrap();
     let fake_home = temp.path().join("home");

@@ -1299,7 +1299,10 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
 
 // Reaping returns the task to ready, but resuming the same lease must not
 // reopen an existing submission. Look only at this claim's projected history.
-fn resumed_task_status(conn: &Connection, claim: &ClaimView) -> Result<TaskStatus, StoreError> {
+pub(crate) fn resumed_task_status(
+    conn: &Connection,
+    claim: &ClaimView,
+) -> Result<TaskStatus, StoreError> {
     let ids = params![claim.task_id.as_str(), claim.claim_id.as_str()];
     let submitted: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM task_evidence WHERE task_id=?1 AND claim_id=?2)",

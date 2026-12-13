@@ -339,3 +339,84 @@ fn hook_renewal_does_not_wait_for_its_parent_checkout() {
     assert_eq!(store.get_claim(&request.claim_id).unwrap().renewed_count, 0);
     assert!(try_renew_from_hook(&store, request).unwrap().is_renewed());
 }
+
+#[test]
+fn duplicate_work_cannot_restore_a_submitted_lease() {
+    for reaped in [false, true] {
+        let start = Timestamp::now().checked_add_secs(-900).unwrap();
+        let (dir, store, task, id) = claimed_task(start);
+        let evidence = anvil_core::EvidenceBundle {
+            command_proofs: vec![anvil_core::CommandProof {
+                id: anvil_core::ProofId::new("PRF-first").unwrap(),
+                command: "printf ok".into(),
+                exit_code: 0,
+                stdout_sha256: anvil_core::sha256_hex(b"ok"),
+                stderr_sha256: anvil_core::sha256_hex(b""),
+                duration_ms: 1,
+                recorded_at: start,
+                working_dir_rel: None,
+            }],
+            ..Default::default()
+        };
+        store
+            .submit_evidence(&task, &id, evidence, actor(), start)
+            .unwrap();
+        let now = Timestamp::now();
+        if reaped {
+            store.reap_stale_claims(actor(), now).unwrap();
+        }
+        let before = store.canonical_snapshot().unwrap();
+        let duplicate = submit(
+            &store,
+            Submission {
+                task_id: &task,
+                claim: None,
+                actor: actor(),
+                session_id: None,
+                commands: vec!["printf ok".into()],
+                diff_files: vec![],
+                category: EvidenceCategory::Completion,
+                timeout_secs: 5,
+                working_dir: dir.path(),
+                checkout_root: dir.path(),
+                parsed_prd: None,
+            },
+            now,
+        );
+        assert!(duplicate.is_err());
+        assert_eq!(store.canonical_snapshot().unwrap(), before);
+        let current = store.get_task(&task).unwrap();
+        assert!(
+            anvil_actions::claims::check_holder_with_identity(
+                &store,
+                &current,
+                &actor(),
+                None,
+                now,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(store.canonical_snapshot().unwrap(), before);
+        assert!(
+            anvil_actions::claims::renew(
+                &store,
+                anvil_store::RenewClaimInput {
+                    claim_id: id,
+                    actor: actor(),
+                    expected_generation: Some(1),
+                    session_id: None,
+                    lease_ttl_secs: 60,
+                    now,
+                }
+            )
+            .unwrap()
+            .is_renewed()
+        );
+        assert_eq!(
+            store.get_task(&task).unwrap().status,
+            TaskStatus::NeedsReview
+        );
+    }
+}

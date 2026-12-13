@@ -771,6 +771,9 @@ fn matching_hook_claims(
         .filter(|c| match (c.session_id.as_deref(), session_id) {
             (Some(claim_sess), Some(hook_sess)) => claim_sess == hook_sess,
             (Some(_), None) => false,
+            (None, Some(session)) if explicit.is_none() && c.generation > 1 => {
+                matches!(ro.session_was_displaced(c, session), Ok(false))
+            }
             (None, _) => true,
         })
         .collect();

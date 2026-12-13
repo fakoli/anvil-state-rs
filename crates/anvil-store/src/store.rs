@@ -265,6 +265,13 @@ impl ClaimPreparation {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenewalPolicy {
+    ActiveOnly,
+    Explicit,
+    Working,
+}
+
 enum PreparationLock {
     Wait,
     Try,
@@ -1436,6 +1443,7 @@ impl Store {
                         &tx,
                         &input.task_id,
                         &input.holder,
+                        identity.session_id.as_deref(),
                         preparation.acknowledged_release.as_ref(),
                     )?;
                 }
@@ -1676,7 +1684,7 @@ impl Store {
     /// - Returns [`RenewalOutcome::Renewed`] and consumes the authorizing progress/attestation
     ///   sequence once when qualifying progress exists.
     pub fn renew_claim(&self, input: RenewClaimInput) -> Result<RenewalOutcome, StoreError> {
-        self.renew_with_policy(input, false)
+        self.renew_with_policy(input, RenewalPolicy::ActiveOnly)
     }
 
     /// Permit a returning holder to resume an expired lease, within its original
@@ -1685,7 +1693,12 @@ impl Store {
         &self,
         input: RenewClaimInput,
     ) -> Result<RenewalOutcome, StoreError> {
-        self.renew_live_claim(input, PreparationLock::Wait)
+        self.renew_live_claim(input, PreparationLock::Wait, RenewalPolicy::Explicit)
+    }
+
+    /// Implicit recovery for progress and submission must never reopen review.
+    pub fn resume_for_work(&self, input: RenewClaimInput) -> Result<RenewalOutcome, StoreError> {
+        self.renew_live_claim(input, PreparationLock::Wait, RenewalPolicy::Working)
     }
 
     /// A Git hook may run inside checkout preparation. Waiting on that lock
@@ -1694,25 +1707,26 @@ impl Store {
         &self,
         input: RenewClaimInput,
     ) -> Result<RenewalOutcome, StoreError> {
-        self.renew_live_claim(input, PreparationLock::Try)
+        self.renew_live_claim(input, PreparationLock::Try, RenewalPolicy::Working)
     }
 
     fn renew_live_claim(
         &self,
         input: RenewClaimInput,
         mode: PreparationLock,
+        policy: RenewalPolicy,
     ) -> Result<RenewalOutcome, StoreError> {
         // A competing claim must not refresh this checkout while we revive
         // its prior lease. Take the same lock order as claim preparation.
         let observed = self.get_claim(&input.claim_id)?;
         let _preparation = self.acquire_claim_preparation(&observed.task_id, mode)?;
-        self.renew_with_policy(input, true)
+        self.renew_with_policy(input, policy)
     }
 
     fn renew_with_policy(
         &self,
         input: RenewClaimInput,
-        allow_resume: bool,
+        policy: RenewalPolicy,
     ) -> Result<RenewalOutcome, StoreError> {
         let actor_ref = input.actor.clone();
         let target_id = input.claim_id.as_str().to_owned();
@@ -1724,11 +1738,11 @@ impl Store {
             now,
             |lock, conn| {
                 let mut input = input;
-                if allow_resume {
+                if policy != RenewalPolicy::ActiveOnly {
                     // A live caller can wait for both the checkout and writer locks.
                     input.now = input.now.max(Timestamp::now());
                 }
-                self.renew_claim_locked(lock, conn, input, allow_resume)
+                self.renew_claim_locked(lock, conn, input, policy)
             },
         )
     }
@@ -1738,7 +1752,7 @@ impl Store {
         lock: &SidecarLockGuard,
         conn: &mut Connection,
         input: RenewClaimInput,
-        allow_resume: bool,
+        policy: RenewalPolicy,
     ) -> Result<RenewalOutcome, StoreError> {
         if input.lease_ttl_secs <= 0 {
             return Err(StoreError::InvalidLease(
@@ -1747,7 +1761,7 @@ impl Store {
         }
 
         let claim = projection::load_claim(conn, &input.claim_id)?;
-        let resuming = allow_resume && input.now >= claim.lease_expires_at;
+        let resuming = policy != RenewalPolicy::ActiveOnly && input.now >= claim.lease_expires_at;
         if claim.status != ClaimStatus::Active
             && !(resuming && claim.status == ClaimStatus::Expired)
         {
@@ -1791,7 +1805,7 @@ impl Store {
             input.expected_generation,
             input.session_id.as_deref(),
         )?;
-        if !allow_resume && input.now >= claim.lease_expires_at {
+        if policy == RenewalPolicy::ActiveOnly && input.now >= claim.lease_expires_at {
             return Err(StoreError::ClaimExpired {
                 claim_id: claim.claim_id.to_string(),
                 expired_at: claim.lease_expires_at.to_rfc3339_z(),
@@ -1803,29 +1817,20 @@ impl Store {
                 max_expires_at: claim.max_expires_at.to_rfc3339_z(),
             });
         }
-        if claim.status == ClaimStatus::Expired {
-            claims::check_resume_eligibility(conn, &claim, &task)?;
-            // Only clear stale blockers of this lease. A checkout can overlap
-            // even when neither task names any conflicting files or groups.
-            let conflicts = claims::inspect_task_conflicts(conn, &task.task_id, input.now)?;
-            for other in projection::find_stale_active_claims(conn, input.now)? {
-                let checkout_conflict = claim
-                    .git_context
-                    .as_ref()
-                    .zip(other.git_context.as_ref())
-                    .is_some_and(|(git, active)| {
-                        projection::checkout_overlaps(
-                            git,
-                            claim.branch.as_deref(),
-                            active,
-                            other.branch.as_deref(),
-                        )
-                    });
-                if checkout_conflict || conflicts.iter().any(|c| c.claim_id == other.claim_id) {
-                    self.reap_claim_locked(lock, conn, &input.actor, input.now, other)?;
-                }
+        if policy == RenewalPolicy::Working {
+            let status = if claim.status == ClaimStatus::Expired {
+                projection::resumed_task_status(conn, &claim)?
+            } else {
+                task.status
+            };
+            if !matches!(status, TaskStatus::Claimed | TaskStatus::InProgress) {
+                return Err(StoreError::Transition(
+                    TransitionError::InvalidTaskTransition {
+                        from: status.to_string(),
+                        to: TaskStatus::InProgress.to_string(),
+                    },
+                ));
             }
-            claims::check_resume_reservations(conn, &claim, &task, input.now)?;
         }
         if !resuming && claim.last_progress_seq <= claim.last_renewed_progress_seq {
             let reason = format!(
@@ -1862,19 +1867,89 @@ impl Store {
         let progress_seq = claim.last_progress_seq;
         let next_renewed_count = claim.renewed_count.saturating_add(1);
 
-        let payload = EventPayload::ClaimRenewed(ClaimRenewedData {
+        let mut batch = if claim.status == ClaimStatus::Expired {
+            Self::plan_resume(conn, &claim, &task, &input)?
+        } else {
+            Vec::new()
+        };
+        batch.push(EventPayload::ClaimRenewed(ClaimRenewedData {
             claim_id: claim.claim_id,
             task_id: claim.task_id,
             new_lease_expires_at,
             progress_seq,
-        });
-        let event = self.append_and_project_locked(lock, conn, input.actor, input.now, payload)?;
+        }));
+        let event = self
+            .append_and_project_batch_locked(lock, conn, input.actor, input.now, batch)?
+            .pop()
+            .ok_or(StoreError::ClaimPreparationChanged)?;
         Ok(RenewalOutcome::Renewed {
             event: Box::new(event),
             new_lease_expires_at,
             progress_seq,
             renewed_count: next_renewed_count,
         })
+    }
+
+    /// Simulate expiring just the blocking reservations. The projection sees
+    /// the same events as replay, but no change survives a remaining conflict.
+    fn plan_resume(
+        conn: &mut Connection,
+        claim: &ClaimView,
+        task: &TaskView,
+        input: &RenewClaimInput,
+    ) -> Result<Vec<EventPayload>, StoreError> {
+        claims::check_resume_eligibility(conn, claim, task)?;
+        let mut blockers = std::collections::HashSet::new();
+        claims::visit_claim_conflicts(
+            conn,
+            task,
+            &claim.conflict_files,
+            &claim.conflict_groups,
+            input.now,
+            |other| {
+                if other.stale_reapable {
+                    blockers.insert(other.claim_id);
+                }
+                Ok(())
+            },
+        )?;
+        let mut batch = Vec::new();
+        for other in projection::find_stale_active_claims(conn, input.now)? {
+            let checkout_conflict = claim
+                .git_context
+                .as_ref()
+                .zip(other.git_context.as_ref())
+                .is_some_and(|(git, active)| {
+                    projection::checkout_overlaps(
+                        git,
+                        claim.branch.as_deref(),
+                        active,
+                        other.branch.as_deref(),
+                    )
+                });
+            if checkout_conflict || blockers.contains(&other.claim_id) {
+                batch.push(Self::reap_payload(input.now, other));
+            }
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (mut seq, mut previous) = projection::load_head(&tx)?;
+        for payload in &batch {
+            seq = seq
+                .checked_add(1)
+                .ok_or(StoreError::ClaimPreparationChanged)?;
+            let event = Event::new(
+                seq,
+                previous,
+                input.now,
+                input.actor.clone(),
+                payload.clone(),
+            )?;
+            projection::apply_event_to_tx(&tx, &event)?;
+            previous = Some(event.id);
+        }
+        claims::check_resume_reservations(&tx, claim, task, input.now)?;
+        tx.rollback()?;
+        Ok(batch)
     }
 
     /// Let the holder voluntarily release an active claim and free its conflict locks.
@@ -2004,18 +2079,19 @@ impl Store {
 
         stale
             .into_iter()
-            .map(|claim| self.reap_claim_locked(lock, conn, actor, now, claim))
+            .map(|claim| {
+                self.append_and_project_locked(
+                    lock,
+                    conn,
+                    actor.clone(),
+                    now,
+                    Self::reap_payload(now, claim),
+                )
+            })
             .collect()
     }
 
-    fn reap_claim_locked(
-        &self,
-        lock: &SidecarLockGuard,
-        conn: &mut Connection,
-        actor: &ActorId,
-        now: Timestamp,
-        claim: ClaimView,
-    ) -> Result<Event, StoreError> {
+    fn reap_payload(now: Timestamp, claim: ClaimView) -> EventPayload {
         let reason = if now >= claim.max_expires_at {
             format!(
                 "hard max-claim-age cutoff reached ({})",
@@ -2024,12 +2100,11 @@ impl Store {
         } else {
             format!("lease expired ({})", claim.lease_expires_at.to_rfc3339_z())
         };
-        let payload = EventPayload::ClaimReaped(ClaimReapedData {
+        EventPayload::ClaimReaped(ClaimReapedData {
             claim_id: claim.claim_id,
             task_id: claim.task_id,
             reason,
-        });
-        self.append_and_project_locked(lock, conn, actor.clone(), now, payload)
+        })
     }
 
     /// Submit completion evidence (`claimed | in_progress -> needs_review`) under the strict evidence gate.

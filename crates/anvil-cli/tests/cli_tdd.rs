@@ -1260,6 +1260,99 @@ fn force_handoff(repo: &Path, claim_id: &str) -> String {
 }
 
 #[test]
+fn handoff_survives_an_intervening_holder_and_a_session_change() {
+    for (replacement, session) in [
+        ("worker-b", Some("replacement")),
+        ("worker-a", Some("replacement")),
+        ("worker-a", None),
+    ] {
+        let temp = ready_project();
+        let repo = temp.path();
+        lease_command(
+            repo,
+            "worker-a",
+            &[
+                "claim",
+                "T001",
+                "--claim-id",
+                "CLM-A",
+                "--session-id",
+                "original",
+            ],
+            true,
+        );
+        let at = force_handoff(repo, "CLM-A");
+        let mut args = vec!["claim", "T001", "--claim-id", "CLM-B"];
+        if let Some(session) = session {
+            args.extend(["--session-id", session]);
+        }
+        if replacement == "worker-a" {
+            args.extend(["--acknowledge-release", "CLM-A"]);
+        }
+        lease_command(repo, replacement, &args, true);
+        if replacement == "worker-b" {
+            lease_command(
+                repo,
+                replacement,
+                &["release", "CLM-B", "--session-id", "replacement"],
+                true,
+            );
+        }
+        for args in [
+            &["claim", "T001", "--session-id", "original"][..],
+            &[
+                "progress",
+                "T001",
+                "--session-id",
+                "original",
+                "--phase",
+                "build",
+                "--summary",
+                "checking",
+            ],
+            &[
+                "submit",
+                "T001",
+                "--session-id",
+                "original",
+                "--cmd",
+                "mkdir stale-command-ran",
+            ],
+        ] {
+            let stale = lease_command(repo, "worker-a", args, false);
+            assert_eq!(stale["error"]["code"], "stale_claim", "{stale}");
+            let detail = stale["error"]["detail"].as_str().unwrap();
+            assert!(
+                detail.contains("handoff to reviewer") && detail.contains(&at),
+                "{stale}"
+            );
+            assert!(!detail.contains("original") && !detail.contains("replacement"));
+            assert_eq!(
+                detail.contains("--acknowledge-release CLM-A"),
+                replacement == "worker-b" && args[0] == "claim"
+            );
+        }
+        assert!(!repo.join("stale-command-ran").exists());
+        if session.is_none() {
+            let progress = [
+                "progress",
+                "T001",
+                "--phase",
+                "build",
+                "--summary",
+                "checking",
+            ];
+            for identity in [
+                &["--session-id", "unrelated"][..],
+                &["--session-id", "original", "--claim", "CLM-B"],
+            ] {
+                lease_command(repo, "worker-a", &[&progress[..], identity].concat(), true);
+            }
+        }
+    }
+}
+
+#[test]
 fn gap_chk_23_immediate_reclaim_requires_the_latest_forced_release_id() {
     let temp = claimed_project();
     let repo = temp.path();
@@ -1346,7 +1439,12 @@ fn gap_chk_23_stale_holder_receives_the_forced_handoff_record() {
         assert!(stderr.contains(required), "{stderr}");
     }
     lease_command(repo, "worker-b", &["release", "CLM-B"], true);
-    lease_command(repo, "worker-a", &["claim", "T001"], true);
+    lease_command(
+        repo,
+        "worker-a",
+        &["claim", "T001", "--acknowledge-release", "CLM-A"],
+        true,
+    );
 }
 
 #[test]
@@ -9144,7 +9242,10 @@ fn shared_lifecycle_returns_the_expected_code_and_runnable_remedy() {
             ),
             ReplacementClaim => ("other", &["claim", "T001", "--claim-id", "CLM-B"]),
             Release => ("other", &["release", "CLM-B"]),
-            FreshClaim => ("author", &["claim", "T001"]),
+            FreshClaim => (
+                "author",
+                &["claim", "T001", "--acknowledge-release", "CLM-A"],
+            ),
             SubmitWithoutChecks => ("author", &["submit", "T001"]),
             Submit => ("author", &["submit", "T001", "--cmd", "printf 'core-ok'"]),
         };

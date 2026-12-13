@@ -16,9 +16,16 @@ use anvil_store::{ClaimIdentity, ClaimTaskInput, RenewClaimInput, Store};
 use project::{SOURCE, actor, fixture, reviewed};
 
 fn prepare_tasks(store: &Store, second_path: &str) -> Vec<TaskId> {
-    let source = format!(
-        "{SOURCE}\n### T002: Check overlapping code\n**Feature:** F001\n**Priority:** high\n**Likely files:** {second_path}\n**Acceptance criteria:**\n- Check the same code.\n**Verification:**\n- `cargo test`\n### T003: Independent work\n**Feature:** F001\n**Priority:** high\n**Likely files:** tests/other.rs\n**Acceptance criteria:**\n- Check other code.\n**Verification:**\n- `cargo test`\n"
-    );
+    let mut source = SOURCE.to_owned();
+    for (id, path) in [
+        ("T002", second_path),
+        ("T003", "tests/other.rs"),
+        ("T004", "src/other.rs"),
+    ] {
+        source.push_str(&format!(
+            "\n### {id}: Check {path}\n**Feature:** F001\n**Priority:** high\n**Likely files:** {path}\n**Acceptance criteria:**\n- Check the code.\n**Verification:**\n- `cargo test`\n"
+        ));
+    }
     let draft = reviewed(store, &source);
     let now = Timestamp::now();
     let authority = ApprovalAuthority::human_confirmed(actor());
@@ -224,6 +231,7 @@ fn check_blocker(second_path: &str, branch: Option<&str>) {
     let first = acquire(0, "first", 0);
     let blocker = acquire(1, "blocker", 61);
     let unrelated = acquire(2, "independent", 61);
+    let live = branch.is_none().then(|| acquire(3, "live", 90));
     assert_eq!(
         store.get_claim(&first.claim_id).unwrap().status,
         ClaimStatus::Expired
@@ -241,6 +249,7 @@ fn check_blocker(second_path: &str, branch: Option<&str>) {
             },
         )
     };
+    let original_events = std::fs::read(store.events_log_path()).unwrap();
     let before = store.canonical_snapshot().unwrap();
     let refused = resume(120).unwrap_err();
     if branch.is_some() {
@@ -252,7 +261,39 @@ fn check_blocker(second_path: &str, branch: Option<&str>) {
         assert_eq!(refused.kind, RefusalKind::FileConflict);
     }
     assert_eq!(store.canonical_snapshot().unwrap(), before);
-    assert!(resume(122).unwrap().is_renewed());
+    assert_eq!(
+        std::fs::read(store.events_log_path()).unwrap(),
+        original_events
+    );
+    let overflow = RenewClaimInput {
+        claim_id: first.claim_id.clone(),
+        actor: first.holder.clone(),
+        expected_generation: Some(first.generation),
+        session_id: None,
+        lease_ttl_secs: i64::MAX,
+        now: start.checked_add_secs(122).unwrap(),
+    };
+    assert!(renew(&store, overflow).is_err());
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+    assert_eq!(
+        std::fs::read(store.events_log_path()).unwrap(),
+        original_events
+    );
+    if let Some(live) = live {
+        assert_eq!(resume(122).unwrap_err().kind, RefusalKind::FileConflict);
+        assert_eq!(store.canonical_snapshot().unwrap(), before);
+        assert_eq!(
+            std::fs::read(store.events_log_path()).unwrap(),
+            original_events
+        );
+        assert!(resume(151).unwrap().is_renewed());
+        assert_eq!(
+            store.get_claim(&live.claim_id).unwrap().status,
+            ClaimStatus::Expired
+        );
+    } else {
+        assert!(resume(122).unwrap().is_renewed());
+    }
     assert_eq!(store.get_claim(&unrelated.claim_id).unwrap(), unrelated);
     assert_eq!(
         store.get_claim(&blocker.claim_id).unwrap().status,

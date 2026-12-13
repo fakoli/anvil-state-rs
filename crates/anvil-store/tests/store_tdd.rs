@@ -2349,13 +2349,23 @@ fn forced_release_and_lease_recovery_preserve_authority_and_replay() {
         .reap_stale_claims(lead.clone(), after_reaping)
         .unwrap();
     let third = ClaimId::new("CLM-THIRD").unwrap();
+    let returning = ClaimTaskInput {
+        claim_id: third.clone(),
+        now: after_reaping,
+        ..first.clone()
+    };
+    let before = store.canonical_snapshot().unwrap();
+    assert!(matches!(
+        store.claim_task(returning.clone()),
+        Err(StoreError::ClaimPreparationChanged)
+    ));
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+    let mut guard = store.lock_claim_preparation(&task_id).unwrap();
+    guard.acknowledge_release(id.clone());
     store
-        .claim_task(ClaimTaskInput {
-            claim_id: third.clone(),
-            now: after_reaping,
-            ..first.clone()
-        })
+        .claim_prepared_task(returning, None, None, 3, &guard)
         .unwrap();
+    drop(guard);
     store
         .release_claim(&third, "done", first.holder, after_reaping)
         .unwrap();

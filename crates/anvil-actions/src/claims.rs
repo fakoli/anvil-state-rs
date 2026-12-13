@@ -13,7 +13,7 @@ use anvil_git::{
 };
 use anvil_store::{
     ClaimIdentity, ClaimTaskInput, ClaimView, RenewClaimInput, RenewalOutcome, Store, StoreError,
-    TaskView, validate_lease_window, verify_claim_discriminator,
+    TaskView, claims::ForcedRelease, validate_lease_window, verify_claim_discriminator,
 };
 
 use crate::{Refusal, RefusalKind};
@@ -216,24 +216,20 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
 
     let skip_git = should_skip_git_for_known_store_rejection(store, &task, &claim_id, now)?;
     let latest = store.latest_claim_for_task(&task_id)?;
-    if let Some(prior) = &latest
-        && prior.status == ClaimStatus::Released
-        && prior.holder == args.holder
-        && let Some(handoff) =
-            handoff_refusal(store, &task_id, &args.holder, Some(&prior.claim_id))?
+    if !skip_git
+        && latest.is_some()
+        && let Some(handoff) = store.forced_release_for_holder(
+            &task_id,
+            &args.holder,
+            None,
+            input.identity.session_id.as_deref(),
+        )?
     {
-        if args.acknowledge_release.as_ref() != Some(&prior.claim_id) {
-            let reason = format!(
-                "{} To claim again, include --acknowledge-release {}.",
-                handoff.detail().unwrap_or_default(),
-                prior.claim_id
-            );
-            return Err(handoff.with_detail(reason));
+        if args.acknowledge_release.as_ref() != Some(&handoff.claim_id) {
+            return Err(stale_handoff(&args.holder, handoff, None, true));
         }
-        preparation.acknowledge_release(prior.claim_id.clone());
+        preparation.acknowledge_release(handoff.claim_id);
     } else if args.acknowledge_release.is_some() && !skip_git {
-        // A known rejection skips checkout preparation and always refuses the
-        // request. In that case report the current holder and handoff instead.
         return Err(invalid_input(
             "No matching forced release. Retry without --acknowledge-release.",
         ));
@@ -310,9 +306,21 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
                 }
             }
             if primary.kind == RefusalKind::ClaimConflict
-                && let Some(handoff) = handoff_refusal(store, &task_id, &args.holder, None)?
+                && let Some(replacement) = store.latest_claim_for_task(&task_id)?
+                && replacement.status == ClaimStatus::Active
+                && let Some(handoff) = store.forced_release_for_holder(
+                    &task_id,
+                    &args.holder,
+                    None,
+                    args.identity.session_id.as_deref(),
+                )?
             {
-                return Err(handoff);
+                return Err(stale_handoff(
+                    &args.holder,
+                    handoff,
+                    Some(replacement.holder),
+                    false,
+                ));
             }
             return Err(primary);
         }
@@ -332,26 +340,43 @@ pub(crate) fn handoff_refusal(
     actor: &ActorId,
     claim_id: Option<&ClaimId>,
 ) -> Result<Option<Refusal>, Refusal> {
-    let Some(handoff) = store.forced_release_for_holder(task_id, actor, claim_id)? else {
+    let Some(handoff) = store.forced_release_for_holder(task_id, actor, claim_id, None)? else {
         return Ok(None);
     };
     let replacement = store
         .latest_claim_for_task(task_id)?
         .filter(|claim| claim.status == ClaimStatus::Active);
-    let owner = replacement.map(|claim| claim.holder);
+    Ok(Some(stale_handoff(
+        actor,
+        handoff,
+        replacement.map(|claim| claim.holder),
+        false,
+    )))
+}
+
+fn stale_handoff(
+    actor: &ActorId,
+    handoff: ForcedRelease,
+    owner: Option<ActorId>,
+    can_reclaim: bool,
+) -> Refusal {
     let current = owner.as_ref().map_or_else(
         || "No current holder.".to_owned(),
         |holder| format!("Current holder: {holder}."),
     );
-    let detail = format!(
+    let mut detail = format!(
         "{} released the claim held by {actor} at {}. Reason: {}. {current}",
         handoff.operator, handoff.released_at, handoff.reason
     );
-    Ok(Some(
-        Refusal::new(RefusalKind::StaleClaim)
-            .with_holder(owner.unwrap_or(handoff.operator))
-            .with_detail(detail),
-    ))
+    if can_reclaim {
+        detail.push_str(&format!(
+            " To claim again, include --acknowledge-release {}.",
+            handoff.claim_id
+        ));
+    }
+    Refusal::new(RefusalKind::StaleClaim)
+        .with_holder(owner.unwrap_or(handoff.operator))
+        .with_detail(detail)
 }
 
 /// A forced release can win the writer lock after a successful preflight.
@@ -444,6 +469,18 @@ pub(crate) fn resolve_holder(
     if claim.task_id != task.task_id {
         return Err(invalid_input("The claim belongs to a different task."));
     }
+    // A displaced session must not inherit a newer implicit lease just because
+    // the holder matches, even if the replacement has no session binding.
+    if explicit.is_none()
+        && claim.generation > 1
+        && session_id.is_some()
+        && session_id != claim.session_id.as_deref()
+        && let Some(handoff) =
+            store.forced_release_for_holder(&task.task_id, actor, None, session_id)?
+    {
+        let owner = (claim.status == ClaimStatus::Active).then_some(claim.holder);
+        return Err(stale_handoff(actor, handoff, owner, false));
+    }
     verify_holder(store, &claim, actor, explicit.is_some())?;
     let session_id = effective_session(&claim, session_id);
     verify_claim_discriminator(&claim, expected_generation, session_id)?;
@@ -460,7 +497,7 @@ pub(crate) fn resume_if_elapsed(
     if claim.status == ClaimStatus::Expired || now >= claim.lease_expires_at {
         let ttl = store.previous_lease_seconds(claim)?;
         store
-            .renew_or_resume_live_claim(RenewClaimInput {
+            .resume_for_work(RenewClaimInput {
                 claim_id: claim.claim_id.clone(),
                 actor: claim.holder.clone(),
                 expected_generation: Some(claim.generation),

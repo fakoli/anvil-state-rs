@@ -438,7 +438,7 @@ fn build_holder_diagnostics(
 
 /// Visit conflicts in priority order. Inspection gathers every holder, while a claim
 /// stops at the first refusal inside its write transaction.
-fn visit_claim_conflicts(
+pub(crate) fn visit_claim_conflicts(
     conn: &Connection,
     task: &TaskView,
     normalized_files: &[String],
@@ -718,22 +718,41 @@ pub(crate) fn check_resume_reservations(
 /// The actor on the event is the operator, distinct from the holder in the claim.
 #[derive(Debug)]
 pub struct ForcedRelease {
+    pub claim_id: ClaimId,
     pub operator: ActorId,
     pub released_at: Timestamp,
     pub reason: String,
 }
 
+impl crate::ReadOnlyStore {
+    /// Hooks must distinguish displaced sessions before matching a sessionless lease.
+    pub fn session_was_displaced(
+        &self,
+        claim: &ClaimView,
+        session_id: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(load_forced_release(
+            &self.conn,
+            &claim.task_id,
+            &claim.holder,
+            None,
+            Some(session_id),
+        )?
+        .is_some())
+    }
+}
+
 impl crate::Store {
-    /// On a refusal, look up the last lease this actor held for the task. A later
-    /// voluntary release must not be mistaken for an earlier forced handoff.
+    /// Look up an explicit lease or the latest leases for this holder and session.
     pub fn forced_release_for_holder(
         &self,
         task_id: &TaskId,
         actor: &ActorId,
         claim_id: Option<&ClaimId>,
+        session_id: Option<&str>,
     ) -> Result<Option<ForcedRelease>, StoreError> {
         let conn = crate::store::open_store_db(&self.db_path(), false)?;
-        load_forced_release(&conn, task_id, actor, claim_id)
+        load_forced_release(&conn, task_id, actor, claim_id, session_id)
     }
 
     /// Return the previous lease duration, independent of progress or reaping
@@ -761,50 +780,52 @@ pub(crate) fn verify_handoff(
     conn: &Connection,
     task_id: &TaskId,
     actor: &ActorId,
+    session_id: Option<&str>,
     acknowledged: Option<&ClaimId>,
 ) -> Result<(), StoreError> {
-    let previous = projection::latest_claim_for_task(conn, task_id, false)?;
-    let required = if let Some(claim) = previous.as_ref()
-        && claim.status == ClaimStatus::Released
-        && claim.holder == *actor
-        && load_forced_release(conn, task_id, actor, Some(&claim.claim_id))?.is_some()
-    {
-        Some(&claim.claim_id)
-    } else {
-        None
-    };
-    if required != acknowledged {
+    let required = load_forced_release(conn, task_id, actor, None, session_id)?;
+    if required.as_ref().map(|release| &release.claim_id) != acknowledged {
         return Err(StoreError::ClaimPreparationChanged);
     }
     Ok(())
 }
 
+// Select the latest generation *before* filtering for forced release. A voluntary
+// release clears that identity's history, while another holder cannot erase it.
 fn load_forced_release(
     conn: &Connection,
     task_id: &TaskId,
     actor: &ActorId,
     claim_id: Option<&ClaimId>,
+    session_id: Option<&str>,
 ) -> Result<Option<ForcedRelease>, StoreError> {
-    let row: Option<(String, String, String)> = conn
+    let row: Option<(String, String, String, String)> = conn
         .query_row(
-            "SELECT actor, timestamp, json_extract(payload_json, '$.data.reason')
+            "WITH held AS (
+                SELECT claim_id, generation, session_id FROM claims
+                WHERE task_id=?1 AND holder=?2 AND (?3 IS NULL OR claim_id=?3)
+             )
+             SELECT json_extract(payload_json, '$.data.claim_id'), actor, timestamp,
+                    json_extract(payload_json, '$.data.reason')
              FROM events_index
              WHERE action='claim_released'
              AND (actor<>?2 OR json_extract(payload_json, '$.data.forced')=1)
-             AND json_extract(payload_json, '$.data.claim_id')=(
-                SELECT claim_id FROM claims WHERE task_id=?1 AND holder=?2
-                AND (?3 IS NULL OR claim_id=?3) ORDER BY generation DESC LIMIT 1)
+             AND json_extract(payload_json, '$.data.claim_id') IN (
+                (SELECT claim_id FROM held ORDER BY generation DESC LIMIT 1),
+                (SELECT claim_id FROM held WHERE session_id=?4 ORDER BY generation DESC LIMIT 1))
              ORDER BY seq DESC LIMIT 1",
             params![
                 task_id.as_str(),
                 actor.as_str(),
-                claim_id.map(ClaimId::as_str)
+                claim_id.map(ClaimId::as_str),
+                session_id.map(str::trim),
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    row.map(|(operator, released_at, reason)| {
+    row.map(|(claim_id, operator, released_at, reason)| {
         Ok(ForcedRelease {
+            claim_id: ClaimId::new(claim_id)?,
             operator: ActorId::new(operator)?,
             released_at: Timestamp::parse_rfc3339_z(&released_at)?,
             reason,
