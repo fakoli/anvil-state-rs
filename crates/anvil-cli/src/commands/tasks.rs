@@ -567,7 +567,9 @@ pub fn handle_task(
                 .into_iter()
                 .map(|raw| {
                     let parsed = TaskId::new(raw)?;
-                    if is_default_prd(&prd_id) {
+                    // An explicit dependency can belong to another owner,
+                    // including small:T001 beside a user's PRD-small:T001.
+                    if parsed.prd_prefix().is_some() || is_default_prd(&prd_id) {
                         Ok(parsed)
                     } else {
                         qualify_id(parsed)

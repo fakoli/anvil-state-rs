@@ -9680,11 +9680,13 @@ fn unplanned_work_and_a_prd_named_small_keep_their_own_approval_rules() {
         "Related work",
         "--depends-on",
         "T001",
+        "--depends-on",
+        "small:T001",
     ]);
     assert_eq!(followup["task_id"], "PRD-small:T099");
     assert_eq!(
         run(&["show", "T099", "--prd", "small"])["depends_on"],
-        serde_json::json!(["PRD-small:T001"])
+        serde_json::json!(["PRD-small:T001", "small:T001"])
     );
     fs::write(
         repo.join("prd.md"),

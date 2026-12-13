@@ -488,15 +488,31 @@ fn contains_runner_phrase(lower_cmd: &str, phrase: &str) -> bool {
 fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
     while let Some(arg) = args.next() {
         match (program, arg) {
-            (_, "help" | "version" | "-V") | ("npm" | "yarn" | "pnpm", "-v") => return false,
+            (_, "help" | "version") => return false,
             ("git", "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace")
             | ("cargo", "--color" | "--config" | "-Z" | "-C")
             | ("npm" | "pnpm" | "yarn", "--prefix" | "--dir" | "--cwd" | "-C" | "--workspace") => {
                 args.next();
             }
-            ("cargo", flag) if flag.starts_with('+') => {}
-            (_, flag) if flag.starts_with('-') => {}
-            _ => return true,
+            // Only skip known global options. Unknown flags may exit successfully
+            // before dispatch (git -v diff, cargo -vV test).
+            ("cargo", flag)
+                if flag.starts_with('+')
+                    || flag.starts_with("--color=")
+                    || flag.starts_with("--config=") => {}
+            ("cargo", "--verbose" | "--quiet" | "--frozen" | "--locked" | "--offline" | "-q") => {}
+            ("cargo", flag)
+                if flag
+                    .strip_prefix('-')
+                    .is_some_and(|short| !short.is_empty() && short.bytes().all(|b| b == b'v')) => {
+            }
+            ("git", "--no-pager" | "-P" | "--no-optional-locks" | "--no-replace-objects") => {}
+            ("git", flag) if flag.starts_with("--git-dir=") || flag.starts_with("--work-tree=") => {
+            }
+            ("npm" | "pnpm" | "yarn", "--silent" | "-s" | "--offline") => {}
+            ("npm" | "pnpm" | "yarn", flag)
+                if flag.starts_with("--prefix=") || flag.starts_with("--dir=") => {}
+            _ => return !arg.is_empty() && !arg.starts_with('-'),
         }
     }
     false

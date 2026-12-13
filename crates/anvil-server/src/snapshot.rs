@@ -172,6 +172,14 @@ pub fn compute_snapshot_digest_in_conn(
     conn: &Connection,
     forbidden: &[&Path],
 ) -> Result<String, ApiError> {
+    snapshot_digest_with_revision(conn, forbidden, task_revision_sql(conn))
+}
+
+pub(crate) fn snapshot_digest_with_revision(
+    conn: &Connection,
+    forbidden: &[&Path],
+    revision: &'static str,
+) -> Result<String, ApiError> {
     let frontier: Option<(i64, String)> = conn
         .query_row(
             "SELECT seq, event_id FROM events_index ORDER BY seq DESC LIMIT 1",
@@ -210,7 +218,6 @@ pub fn compute_snapshot_digest_in_conn(
         snap_hasher.update(eid.as_bytes());
     }
 
-    let revision = task_revision_sql(conn);
     let mut stmt = conn
         .prepare_cached(&format!(
             "SELECT task_id, prd_id, title, status, updated_at, active_claim_id, {revision}

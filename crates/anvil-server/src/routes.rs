@@ -59,9 +59,9 @@ use crate::settings::{
 use crate::snapshot::{
     build_conflicts, build_host_diagnostics, build_inbox, build_merge_check, build_prd_document,
     build_repository_snapshot_json_bytes_with_source, build_task_inspection,
-    compute_selection_digest, compute_snapshot_digest_in_conn, compute_task_version,
-    extract_prd_decisions, normalize_prd_id, read_managed_prd_markdown, read_task_revision,
-    resolve_stored_task_id_in_conn, starter_prd_markdown, task_id_matches, task_revision_sql,
+    compute_selection_digest, compute_task_version, extract_prd_decisions, normalize_prd_id,
+    read_managed_prd_markdown, read_task_revision, resolve_stored_task_id_in_conn,
+    snapshot_digest_with_revision, starter_prd_markdown, task_id_matches, task_revision_sql,
     unplanned_owner, validate_entity_id, validate_job_id, validate_repo_id, validate_sha256_hex,
     validate_task_id_param,
 };
@@ -917,8 +917,9 @@ async fn preview_task_action(
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
             let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
+            let revision_sql = task_revision_sql(conn);
             if let Some(ref expected_sd) = req_sd {
-                let live_sd = compute_snapshot_digest_in_conn(conn, &forbidden)?;
+                let live_sd = snapshot_digest_with_revision(conn, &forbidden, revision_sql)?;
                 if &live_sd != expected_sd {
                     return Err(ApiError::conflict(
                         "stale_state",
@@ -932,7 +933,6 @@ async fn preview_task_action(
                     "Task does not exist in this campaign.",
                 ));
             };
-            let revision_sql = task_revision_sql(conn);
             let (stored_prd, title, status, updated_at, active_claim, revision, no_files): (
                 String,
                 String,
