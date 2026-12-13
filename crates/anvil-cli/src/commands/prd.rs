@@ -532,20 +532,23 @@ pub fn handle_prd(
                 text.push_str("\nReadiness and open decisions unavailable. Rich context unavailable because the managed source is missing, unreadable, out of date or requires redaction.");
                 (None, None, None)
             };
-            Ok((
-                redact_text(&text),
-                anvil_core::redact_json_value(&json!({
-                    "prd_id": lineage.prd_id,
-                    "revision": lineage.current.revision,
-                    "source_sha256": lineage.current.source_sha256,
-                    "rich_context": context,
-                    "readiness": readiness,
-                    "open_decisions": open_decisions,
-                    "managed_prd_path": managed_path.display().to_string(),
-                    "is_approval_current": approval_current,
-                    "lineage": lineage,
-                })),
-            ))
+            let display_text = if contains_secret_literal(&text) {
+                redact_text(&text)
+            } else {
+                text
+            };
+            let display_json = redact_secret_literals_in_json(json!({
+                "prd_id": lineage.prd_id,
+                "revision": lineage.current.revision,
+                "source_sha256": lineage.current.source_sha256,
+                "rich_context": context,
+                "readiness": readiness,
+                "open_decisions": open_decisions,
+                "managed_prd_path": managed_path.display().to_string(),
+                "is_approval_current": approval_current,
+                "lineage": lineage,
+            }));
+            Ok((display_text, display_json))
         }
         PrdCommand::List => {
             let store = super::open_lookup(ws)?;
@@ -667,4 +670,38 @@ pub fn handle_plan(
             "existing_tasks": existing,
         }),
     ))
+}
+
+/// Scrub only strings that contain disallowed D001 secret literals so permitted PRD prose,
+/// `-env` uppercase flags, numeric token limits, and user-only SSH/HTTPS URLs survive readback
+/// verbatim while actual secrets remain redacted.
+fn redact_secret_literals_in_json(value: Value) -> Value {
+    match value {
+        Value::String(s) => {
+            if contains_secret_literal(&s) {
+                Value::String(redact_text(&s))
+            } else {
+                Value::String(s)
+            }
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(redact_secret_literals_in_json)
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    let key = if contains_secret_literal(&k) {
+                        redact_text(&k)
+                    } else {
+                        k
+                    };
+                    (key, redact_secret_literals_in_json(v))
+                })
+                .collect(),
+        ),
+        other => other,
+    }
 }

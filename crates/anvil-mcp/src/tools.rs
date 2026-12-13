@@ -16,8 +16,8 @@ use anvil_core::{
     AcceptanceDecision, ActorId, CanonicalLimits, ClaimId, EvidenceCategory, MAX_PRD_BYTES,
     PacketClaimRef, PacketDependencyRef, PacketError, ParsedPrd, PrdId, ProofKind,
     RequiredProofSpec, ReviewerReceipt, TaskId, TaskStatus, TaskType, Timestamp, TrustList,
-    WorkPacketInput, WorktreeKind, canonical_json_bytes_with_limits, parse_prd, redact_json_value,
-    redact_text, render_work_packet,
+    WorkPacketInput, WorktreeKind, canonical_json_bytes_with_limits, contains_secret_literal,
+    parse_prd, redact_json_value, redact_text, render_work_packet,
 };
 use anvil_store::is_initialized_state_dir;
 use anvil_store::{
@@ -244,8 +244,32 @@ fn conflicts_to_json(conflicts: &[ConflictHolderDiagnostics]) -> Value {
     }
 }
 
+fn redact_secret_literals_in_json(value: Value) -> Value {
+    match value {
+        Value::String(s) => {
+            if contains_secret_literal(&s) {
+                Value::String(redact_text(&s))
+            } else {
+                Value::String(s)
+            }
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(redact_secret_literals_in_json)
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, redact_secret_literals_in_json(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 pub(crate) fn ok_result(command: &str, data: &Value) -> CallToolResult {
-    CallToolResult::structured(redact_json_value(&json!({
+    CallToolResult::structured(redact_secret_literals_in_json(json!({
         "ok": true,
         "command": command,
         "data": data,

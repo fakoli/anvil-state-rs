@@ -1453,8 +1453,9 @@ fn hooks_stop_gate_redacts_output_and_ignores_unreadable_state() {
 
     let state_dir = init_project_with_ready_task(home, &repo, "Sec Gate");
 
-    // Add a task whose declared verification command embeds a token so missing-command diagnostics
-    // prove `GateDecision` / `stop-gate` redact secrets on both stdout JSON and stderr.
+    // Seed a legacy pre-D001 task whose declared verification command embeds a token so
+    // missing-command diagnostics prove `GateDecision` / `stop-gate` still redact legacy
+    // secrets on both stdout JSON and stderr even though new writes reject secret literals.
     let secret = "ghp_0123456789abcdef0123456789abcdef0123";
     let secret_cmd = format!("pytest -q --token {secret}");
     use anvil_core::{PrdId, TaskStatus, VerificationContract};
@@ -1472,7 +1473,7 @@ fn hooks_stop_gate_redacts_output_and_ignores_unreadable_state() {
                 conflict_groups: vec![],
                 depends_on: vec![],
                 verification_contract: VerificationContract {
-                    required_commands: vec![secret_cmd],
+                    required_commands: vec!["pytest -q".into()],
                     require_independent_verification: true,
                     ..VerificationContract::default()
                 },
@@ -1486,6 +1487,19 @@ fn hooks_stop_gate_redacts_output_and_ignores_unreadable_state() {
             .transition_task(&task, status, None, lead.clone(), Timestamp::now())
             .unwrap();
     }
+    let legacy_contract = serde_json::to_string(&VerificationContract {
+        required_commands: vec![secret_cmd],
+        require_independent_verification: true,
+        ..VerificationContract::default()
+    })
+    .unwrap();
+    let conn = anvil_store::open_connection(&store.db_path(), false).unwrap();
+    conn.execute(
+        "UPDATE tasks SET verification_contract_json = ?1 WHERE task_id = ?2",
+        [legacy_contract.as_str(), task.as_str()],
+    )
+    .unwrap();
+    drop(conn);
     drop(store);
     let (code, _, _, _) = run_cli_with_env_and_stdin(
         None,

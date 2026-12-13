@@ -8,8 +8,7 @@ use std::path::{Component, Path};
 
 use anvil_core::{
     AnvilConfig, DEFAULT_LEASE_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS, MAX_CONFIG_BYTES,
-    canonical_json_bytes, contains_secret_literal, parse_bounded_yaml_default, redact_text,
-    sha256_hex,
+    canonical_json_bytes, contains_secret_literal, parse_bounded_yaml_default, sha256_hex,
 };
 use anvil_protocol::v2::{API_V2_VERSION, GlobalSettingsResponseV2};
 use serde::{Deserialize, Serialize};
@@ -258,7 +257,7 @@ fn is_bidi_control(c: char) -> bool {
     )
 }
 
-/// Reject secret literals, AWS key IDs, PEM markers, and any control/bidi characters on single-line fields.
+/// Reject secret literals, PEM markers, and any control/bidi characters on single-line fields.
 pub fn reject_secret_or_control(value: &str, field: &str) -> Result<(), ApiError> {
     if value.chars().any(|c| c.is_control() || is_bidi_control(c)) {
         return Err(ApiError::bad_request(
@@ -266,11 +265,7 @@ pub fn reject_secret_or_control(value: &str, field: &str) -> Result<(), ApiError
             format!("{field} cannot contain control characters."),
         ));
     }
-    if contains_secret_literal(value)
-        || redact_text(value) != value
-        || value.contains("PRIVATE KEY-----")
-        || contains_aws_key_id(value)
-    {
+    if contains_secret_literal(value) || value.contains("PRIVATE KEY-----") {
         return Err(ApiError::bad_request(
             "secret_literal_forbidden",
             format!("{field} cannot contain a secret or credential value."),
@@ -279,7 +274,7 @@ pub fn reject_secret_or_control(value: &str, field: &str) -> Result<(), ApiError
     Ok(())
 }
 
-/// Reject secret literals, AWS key IDs, PEM markers, bidi overrides, and non-whitespace control
+/// Reject secret literals, PEM markers, bidi overrides, and non-whitespace control
 /// characters on multi-line fields (`description`, `note`), permitting `\n`, `\r`, and `\t`.
 pub fn reject_secret_or_control_multiline(value: &str, field: &str) -> Result<(), ApiError> {
     if value
@@ -291,35 +286,13 @@ pub fn reject_secret_or_control_multiline(value: &str, field: &str) -> Result<()
             format!("{field} cannot contain control characters."),
         ));
     }
-    if contains_secret_literal(value)
-        || redact_text(value) != value
-        || value.contains("PRIVATE KEY-----")
-        || contains_aws_key_id(value)
-    {
+    if contains_secret_literal(value) || value.contains("PRIVATE KEY-----") {
         return Err(ApiError::bad_request(
             "secret_literal_forbidden",
             format!("{field} cannot contain a secret or credential value."),
         ));
     }
     Ok(())
-}
-
-fn contains_aws_key_id(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() < 20 {
-        return false;
-    }
-    for i in 0..=bytes.len() - 20 {
-        let prefix = &bytes[i..i + 4];
-        if (prefix == b"AKIA" || prefix == b"ASIA" || prefix == b"AROA" || prefix == b"AIDA")
-            && bytes[i + 4..i + 20]
-                .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]

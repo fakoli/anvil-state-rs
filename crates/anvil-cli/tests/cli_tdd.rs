@@ -7974,3 +7974,170 @@ fn next_reference_reclaims_the_offered_task_across_prds() {
         );
     }
 }
+
+#[test]
+fn t103_cli_prd_plan_show_and_task_writes_preserve_d001_prose_and_reject_secrets() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let home_s = home.to_str().unwrap();
+
+    let (ok_init, init_j, _, err_init) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s)],
+        &["--json", "init", "--name", "D001 CLI Repo"],
+    );
+    assert!(ok_init, "init failed: {init_j} / {err_init}");
+    let state_dir = std::path::PathBuf::from(init_j["data"]["state_dir"].as_str().unwrap());
+
+    let prd_md = "\
+# D001 CLI PRD
+
+## Summary
+Auth policy: reject unauthenticated requests and enforce Token limit: 4096.
+
+## Goals
+- Preserve allowed D001 prose, flags, and SSH URLs across plan and readback.
+
+## Requirements
+- R001: Pass `--token-env ANTHROPIC_API_KEY` and clone `ssh://git@example.test/org/repo.git`.
+
+## Architecture & Technical Constraints
+- Auth policy: reject unauthenticated requests; Token limit: 4096; password: hashed before storage.
+
+## Features
+
+### F001: D001 Persistence
+**Requirements:** R001
+
+## Tasks
+
+### T001: Auth policy: enforce --token-env ANTHROPIC_API_KEY
+
+**Feature:** F001
+**Priority:** high
+**Type:** feature
+**Likely files:** src/auth.rs
+
+Token limit: 4096; password: hashed before storage; clone ssh://git@example.test/org/repo.git.
+
+**Acceptance criteria:**
+
+- When max_tokens=4096, return structured response without mutating state.
+
+**Verification:**
+
+- `printf 'ok'`
+";
+    let prd_file = repo.join("prd.md");
+    fs::write(&prd_file, prd_md).unwrap();
+
+    let (ok_p, j_p, _, e_p) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "lead")],
+        &[
+            "--json",
+            "prd",
+            "parse",
+            "--file",
+            prd_file.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_p, "prd parse failed: {j_p} / {e_p}");
+    let (ok_r, j_r, _, e_r) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "lead")],
+        &["--json", "prd", "approve"],
+    );
+    assert!(ok_r, "prd approve failed: {j_r} / {e_r}");
+    let (ok_pl, j_pl, _, e_pl) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "lead")],
+        &["--json", "plan"],
+    );
+    assert!(ok_pl, "plan failed: {j_pl} / {e_pl}");
+
+    // Readback via `prd show` and `show T001` preserves allowed D001 text verbatim.
+    let (ok_ps, j_ps, _, e_ps) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s)],
+        &["--json", "prd", "show", "--prd", "default"],
+    );
+    assert!(ok_ps, "prd show failed: {j_ps} / {e_ps}");
+    let ps_str = j_ps.to_string();
+    assert!(ps_str.contains("Token limit: 4096"), "{ps_str}");
+    assert!(ps_str.contains("--token-env ANTHROPIC_API_KEY"), "{ps_str}");
+    assert!(
+        ps_str.contains("ssh://git@example.test/org/repo.git"),
+        "{ps_str}"
+    );
+
+    let created_tasks = j_pl["data"]["created_tasks"].as_array().unwrap();
+    assert!(!created_tasks.is_empty(), "plan must create T001: {j_pl}");
+    let created_id = created_tasks[0].as_str().unwrap();
+
+    let (ok_ts, j_ts, _, e_ts) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s)],
+        &["--json", "show", created_id],
+    );
+    assert!(ok_ts, "show {created_id} failed: {j_ts} / {e_ts}");
+    assert_eq!(
+        j_ts["data"]["title"],
+        "Auth policy: enforce --token-env ANTHROPIC_API_KEY"
+    );
+    let store = anvil_store::Store::open(&state_dir).unwrap();
+    let stored_task = store
+        .get_task(&anvil_core::TaskId::new(created_id).unwrap())
+        .unwrap();
+    assert_eq!(
+        stored_task.title,
+        "Auth policy: enforce --token-env ANTHROPIC_API_KEY"
+    );
+    assert_eq!(
+        stored_task.acceptance_criteria,
+        vec!["When max_tokens=4096, return structured response without mutating state.".to_owned()]
+    );
+
+    // Allowed D001 prose/flags/URLs persist verbatim on `add` as well.
+    let allowed_add_title =
+        "Token limit: 4096; --token-env ANTHROPIC_API_KEY; ssh://git@example.test/org/repo.git";
+    let (ok_add, j_add, _, e_add) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "lead")],
+        &["--json", "add", allowed_add_title, "--check", "cargo test"],
+    );
+    assert!(ok_add, "allowed D001 add failed: {j_add} / {e_add}");
+    let added_id = j_add["data"]["task_id"].as_str().unwrap();
+    let added_task = store
+        .get_task(&anvil_core::TaskId::new(added_id).unwrap())
+        .unwrap();
+    assert_eq!(added_task.title, allowed_add_title);
+
+    // Disallowed literals fail closed on `add` without echoing the secret or appending events.
+    let events_before = fs::read(state_dir.join("events.jsonl")).unwrap();
+    for secret in [
+        "token=12345678",
+        "Basic dXNlcjpwYXNz",
+        "[REDACTED]ghp_0123456789abcdef0123456789abcdef0123",
+    ] {
+        let bad_title = format!("Leaked {secret}");
+        let (ok_bad, j_bad, out_bad, err_bad) = run_cli_with_env(
+            Some(&repo),
+            &[("HOME", home_s), ("ANVIL_ACTOR", "lead")],
+            &["--json", "add", &bad_title, "--check", "cargo test"],
+        );
+        assert!(!ok_bad, "secret `{secret}` must fail closed: {j_bad}");
+        assert!(
+            !out_bad.contains(secret) && !err_bad.contains(secret),
+            "CLI error must never echo `{secret}`: stdout={out_bad} stderr={err_bad}"
+        );
+    }
+    assert_eq!(
+        fs::read(state_dir.join("events.jsonl")).unwrap(),
+        events_before,
+        "rejected CLI task writes must append zero events"
+    );
+}

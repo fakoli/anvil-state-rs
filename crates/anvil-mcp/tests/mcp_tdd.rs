@@ -3780,3 +3780,74 @@ async fn add_task_does_not_grant_approval_to_a_managed_prd_named_small() {
     assert_eq!(acquired["unplanned"], true);
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn t103_mcp_task_writes_preserve_d001_prose_and_reject_secret_literals() {
+    let scratch = tempfile::tempdir().unwrap();
+    let repo = scratch.path().join("repo");
+    let home = scratch.path().join("home");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let state_dir = init_fixture(&repo, &home);
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_owned(), home.display().to_string());
+    env.insert("ANVIL_ACTOR".to_owned(), "mcp-d001".to_owned());
+
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo),
+            ..Default::default()
+        },
+        env,
+    )
+    .await;
+
+    // 1. Allowed D001 prose/flags/URLs persist verbatim and read back unchanged.
+    let allowed_title = "Auth policy: enforce --token-env ANTHROPIC_API_KEY (Token limit: 4096; ssh://git@example.test/org/repo.git)";
+    let added = client
+        .call_ok(
+            "add_task",
+            json!({
+                "title": allowed_title,
+                "check": "cargo test"
+            }),
+        )
+        .await;
+    let task_id = added["task_id"].as_str().unwrap();
+    let fetched = client
+        .call_ok("get_task", json!({ "task_id": task_id }))
+        .await;
+    assert_eq!(fetched["task"]["title"], allowed_title);
+
+    // 2. Disallowed literals fail closed without echoing the secret or appending events.
+    let events_before = fs::read(state_dir.join("events.jsonl")).unwrap();
+    for secret in [
+        "token=12345678",
+        "access_token=12345678",
+        "Basic dXNlcjpwYXNz",
+        "[REDACTED]ghp_0123456789abcdef0123456789abcdef0123",
+    ] {
+        let err = client
+            .call_tool_err(
+                "add_task",
+                json!({
+                    "title": format!("Leaked {secret}"),
+                    "check": "cargo test"
+                }),
+            )
+            .await;
+        let err_str = err.to_string();
+        assert!(
+            !err_str.contains(secret),
+            "MCP error must never echo secret `{secret}`: {err_str}"
+        );
+    }
+    assert_eq!(
+        fs::read(state_dir.join("events.jsonl")).unwrap(),
+        events_before,
+        "rejected MCP task writes must append zero events"
+    );
+
+    client.shutdown().await;
+}

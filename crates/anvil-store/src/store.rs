@@ -847,17 +847,9 @@ impl Store {
                     id: input.task_id.to_string(),
                 });
             }
-            if !description.is_empty() {
-                validate_multiline_task_text(
-                    &input.task_id,
-                    "description",
-                    &description,
-                    MAX_TASK_DESCRIPTION_BYTES,
-                )?;
-            }
-
             let conflict_files = projection::normalize_unique_paths(&input.conflict_files)?;
             let conflict_groups = claims::normalize_unique_conflict_groups(&input.conflict_groups)?;
+            validate_task_creation_inputs(&input, &description)?;
             let payload = EventPayload::TaskCreated(TaskCreatedData {
                 origin: Some(anvil_core::TaskOrigin::Manual),
                 task_id: input.task_id,
@@ -1423,11 +1415,11 @@ impl Store {
                                 id: input.task_id.to_string(),
                             });
                         }
-
                         let conflict_files =
                             projection::normalize_unique_paths(&input.conflict_files)?;
                         let conflict_groups =
                             claims::normalize_unique_conflict_groups(&input.conflict_groups)?;
+                        validate_task_creation_inputs(&input, "")?;
 
                         task_cache.insert(
                             input.task_id.clone(),
@@ -1468,6 +1460,14 @@ impl Store {
                         }));
                     }
                     BatchMutation::TransitionTask(input) => {
+                        if let Some(ref reason) = input.reason
+                            && contains_secret_literal(reason)
+                        {
+                            return Err(StoreError::InvalidTaskRevision {
+                                task_id: input.task_id.to_string(),
+                                reason: "reason cannot contain secret literals".to_owned(),
+                            });
+                        }
                         let active_policy = match policy {
                             Some(p) => p,
                             None => {
@@ -1681,6 +1681,14 @@ impl Store {
             now,
             |lock, conn| {
                 let policy = projection::load_policy(conn)?;
+                if let Some(ref r) = reason
+                    && contains_secret_literal(r)
+                {
+                    return Err(StoreError::InvalidTaskRevision {
+                        task_id: task_id.to_string(),
+                        reason: "reason cannot contain secret literals".to_owned(),
+                    });
+                }
                 let ctx = projection::load_task_transition_context(conn, task_id)?;
                 validate_task_status_transition(&ctx, to, reason.as_deref(), policy)?;
                 if let Some(ref resolution) = closure_resolution {
@@ -3728,6 +3736,51 @@ fn validate_multiline_task_text(
             task_id: task_id.to_string(),
             reason: format!("{field} cannot contain secret literals"),
         });
+    }
+    Ok(())
+}
+
+fn validate_task_creation_inputs(
+    input: &CreateTaskInput,
+    description: &str,
+) -> Result<(), StoreError> {
+    if contains_secret_literal(&input.title) {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: input.task_id.to_string(),
+            reason: "title cannot contain secret literals".to_owned(),
+        });
+    }
+    if !description.is_empty() {
+        validate_multiline_task_text(
+            &input.task_id,
+            "description",
+            description,
+            MAX_TASK_DESCRIPTION_BYTES,
+        )?;
+    }
+    for criterion in &input.acceptance_criteria {
+        if contains_secret_literal(criterion) {
+            return Err(StoreError::InvalidTaskRevision {
+                task_id: input.task_id.to_string(),
+                reason: "acceptance_criteria cannot contain secret literals".to_owned(),
+            });
+        }
+    }
+    for cmd in &input.verification_contract.required_commands {
+        if contains_secret_literal(cmd) {
+            return Err(StoreError::InvalidTaskRevision {
+                task_id: input.task_id.to_string(),
+                reason: "verification_commands cannot contain secret literals".to_owned(),
+            });
+        }
+    }
+    for path in &input.conflict_files {
+        if contains_secret_literal(path) {
+            return Err(StoreError::InvalidTaskRevision {
+                task_id: input.task_id.to_string(),
+                reason: "likely_files cannot contain secret literals".to_owned(),
+            });
+        }
     }
     Ok(())
 }

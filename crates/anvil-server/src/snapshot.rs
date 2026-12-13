@@ -20,8 +20,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use anvil_core::{
     ClosureResolution, MAX_PRD_BYTES, ParsedPrd, PrdDecisionError, PrdId, ReadinessProfile, TaskId,
     TaskPriority, TaskStatus, Timestamp, VerificationContract,
-    assess_behavioral_readiness_with_profile, extract_prd_decisions_from_parsed, parse_prd,
-    redact_text, sha256_hex,
+    assess_behavioral_readiness_with_profile, contains_secret_literal,
+    extract_prd_decisions_from_parsed, parse_prd, redact_text, sha256_hex,
 };
 use anvil_git::{
     GitMountDiagnostic, GitRepo, classify_git_stderr_diagnostic, inspect_git_mount_health,
@@ -435,7 +435,11 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
 }
 
 fn scrub_untruncated(raw: &str, forbidden_paths: &[&Path]) -> String {
-    let mut cleaned = redact_text(raw);
+    let mut cleaned = if contains_secret_literal(raw) || raw.contains("PRIVATE KEY-----") {
+        redact_text(raw)
+    } else {
+        raw.to_owned()
+    };
     for path in forbidden_paths {
         let text = path.to_string_lossy();
         if !text.is_empty() {
