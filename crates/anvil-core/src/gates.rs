@@ -545,6 +545,7 @@ fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a st
             // exit code. Flags after the path separator are file names.
             ("git", "diff" | "diff-index" | "diff-files" | "diff-tree") => {
                 let mut checks = false;
+                let mut first_operand = None;
                 for flag in args.take_while(|arg| *arg != "--") {
                     match flag {
                         "--check" | "--exit-code" | "--quiet" => checks = true,
@@ -553,7 +554,10 @@ fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a st
                         // Unsupported options can consume the apparent check
                         // as a value, for example `-G --exit-code`.
                         option if option.starts_with('-') => return false,
-                        _ => {}
+                        operand if first_operand == Some(operand) => return false,
+                        operand => {
+                            first_operand.get_or_insert(operand);
+                        }
                     }
                 }
                 return checks;
@@ -608,15 +612,22 @@ fn check_input(name: &str) -> bool {
 /// The runner closes stdin. A filter needs a file operand, not just
 /// options or the value of an option like `head -n 5`.
 fn has_filter_input<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
+    // Some tools accept abbreviated information flags even after a path.
+    let mut has_file = false;
     while let Some(arg) = args.next() {
-        if matches!(program, "head" | "tail") && matches!(arg, "-n" | "--lines" | "-c" | "--bytes")
-        {
-            args.next();
-        } else if check_input(arg) {
-            return true;
+        match (program, arg) {
+            ("head" | "tail", "-n" | "--lines" | "-c" | "--bytes") => {
+                if !args.next().is_some_and(|n| n.parse::<usize>().is_ok()) {
+                    return false;
+                }
+            }
+            ("wc", "-l" | "-w" | "-c" | "-m") => {}
+            ("sha256sum" | "sha1sum" | "md5sum", "-c" | "--check") => {}
+            (_, file) if check_input(file) => has_file = true,
+            _ => return false,
         }
     }
-    false
+    has_file
 }
 
 // Make accepts options and variable assignments even after a target.
@@ -698,7 +709,7 @@ fn runner_check<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> O
                         | "-j"
                 )
         }),
-        "mvn" | "gradle" | "gradlew" => {
+        "mvn" | "mvnw" | "gradle" | "gradlew" => {
             matches!(args.next(), Some("test" | "check" | "verify" | "build"))
                 && args.next().is_none()
         }
@@ -714,6 +725,17 @@ fn runner_check<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> O
         "playwright" => args.next() == Some("test") && args.next().is_none(),
         _ => return None,
     })
+}
+
+// Classify the underlying program even when a platform shim or interpreter
+// launches it. Leave the original command untouched for evidence matching.
+fn check_program(path: &str) -> &str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = match name.rsplit_once('.') {
+        Some((stem, "exe" | "bat" | "cmd" | "ps1" | "sh" | "py" | "mjs" | "cjs" | "js")) => stem,
+        _ => name,
+    };
+    stem.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
 }
 
 /// Accept direct checks and success chains. The runner sees only the shell's
@@ -747,9 +769,7 @@ pub fn is_effective_small_check(check: &str) -> bool {
             return false;
         }
         let word = word.to_ascii_lowercase();
-        let exe = word.rsplit(['/', '\\']).next().unwrap_or_default();
-        let exe = exe.strip_suffix(".exe").unwrap_or(exe);
-        let program = exe.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        let program = check_program(&word);
         if tokens.clone().any(|arg| {
             matches!(
                 arg,
@@ -787,7 +807,12 @@ pub fn is_effective_small_check(check: &str) -> bool {
                     first => first,
                 };
                 target.is_some_and(|name| {
+                    let script = name.to_ascii_lowercase();
+                    let target = check_program(&script);
                     check_input(name)
+                        && !matches!(target, "true" | "echo" | "printf")
+                        && runner_check(target, tokens.clone())
+                            .unwrap_or_else(|| tokens.next().is_none())
                         && match program {
                             "cmd" => name.ends_with(".cmd") || name.ends_with(".bat"),
                             "powershell" | "pwsh" => name.ends_with(".ps1"),
@@ -826,6 +851,7 @@ pub fn is_effective_small_check(check: &str) -> bool {
                 matches!(tokens.next(), Some("test" | "build" | "check")) && tokens.next().is_none()
             }
             "diff" | "cmp" | "grep" | "egrep" | "fgrep" | "rg" => {
+                let mut first = None;
                 let mut operands = 0;
                 for arg in tokens {
                     if matches!(arg, "-q" | "-i" | "-F" | "-E" | "-r" | "-u" | "-s" | "--") {
@@ -834,19 +860,24 @@ pub fn is_effective_small_check(check: &str) -> bool {
                     if !check_input(arg) {
                         return false;
                     }
+                    if matches!(program, "diff" | "cmp") && first == Some(Path::new(arg)) {
+                        return false;
+                    }
+                    first.get_or_insert(Path::new(arg));
                     operands += 1;
                 }
                 operands >= 2
             }
             // A project may also supply a custom executable or script.
-            _ => runner_check(program, tokens).unwrap_or_else(|| {
-                check_input(&word)
+            _ => runner_check(program, tokens.clone()).unwrap_or_else(|| {
+                tokens.next().is_none()
+                    && check_input(&word)
                     && (word.starts_with("./")
                         || word.starts_with("scripts/")
-                        || exe.ends_with(".sh")
-                        || exe.ends_with(".py")
-                        || exe.ends_with(".bat")
-                        || exe.ends_with(".cmd"))
+                        || word.ends_with(".sh")
+                        || word.ends_with(".py")
+                        || word.ends_with(".bat")
+                        || word.ends_with(".cmd"))
             }),
         }
     })

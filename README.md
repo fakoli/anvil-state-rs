@@ -20,7 +20,7 @@ In an initialized project, run `anvil-rs add "Fix the parser" --check "cargo tes
 
 Use a direct check such as `cargo test`, `npm test`, `pytest` or `test -f output`. For a single commit, `git diff --check HEAD~1 HEAD` checks that commit for whitespace errors. Join checks with `&&`.
 
-Direct checks support a limited set of commands and options. Examples include `make test`, `ruff check .` and `ctest --output-on-failure`. Anvil rejects common no-ops, inline environment assignments, shell expansions, pipelines and fallbacks. For a custom tool or unsupported options, use a project script such as `./scripts/check` that exits nonzero on failure. The reviewer still needs to check what the script verifies.
+Direct checks support a limited set of commands and options. Examples include `make test`, `ruff check .` and `ctest --output-on-failure`. Anvil rejects common no-ops, inline environment assignments, shell expansions, pipelines and fallbacks. For a custom tool or unsupported options, put the command and its arguments in a project script such as `./scripts/check`. Invoke the script without arguments and have it exit nonzero on failure. The reviewer still needs to check what the script verifies.
 
 Anvil marks these tasks as unplanned. Omit `--claim` to leave the task ready. If another worker holds the file, the refusal includes the new task ID so you can claim it later. Ordinary PRD tasks still need approval.
 
