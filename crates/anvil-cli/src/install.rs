@@ -1,15 +1,12 @@
 //! Crash-safe multi-harness installer (`anvil-rs install`) and paste-ready MCP config
 //! generator (`anvil-rs mcp-config`) for Pi, Claude Code, Codex, and Antigravity
-//! (`R021`, `F006`, `OQ002`, `T015.3`).
+//! (`R021`, `F006`, `T015.3`).
 //!
 //! Safety & contract invariants:
 //! - Every generated MCP config and native delegation command emits the canonical **absolute**
 //!   path to `anvil-rs` (resolved from `std::env::current_exe()` or validated `--binary`),
 //!   preventing non-login daemon `ENOENT` failures.
-//! - Applies `OQ002` tool-surface defaults: deferred-loading harnesses (`claude-code`,
-//!   `antigravity`) configure full `27`-tool MCP mode (`--planning` + `ANVIL_MCP_PLANNING=1`);
-//!   non-deferred harnesses (`codex`, `pi`) default to lean `16`-tool execution mode unless
-//!   `--planning` is passed (and any target can force `16` via `--no-planning`).
+//! - Every target receives the same tools and identifies its harness when launching MCP.
 //! - Delegates natively to externally owned configs (`codex mcp add/remove`, `pi install/remove -l`,
 //!   `agy plugin install/uninstall`, opt-in `claude mcp add/remove`) without hand-editing
 //!   externally owned files such as `~/.codex/config.toml` or `.pi/settings.json`.
@@ -35,7 +32,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anvil_core::{Timestamp, contains_secret_literal, redact_json_value, redact_text};
-use anvil_mcp::{EXECUTION_TOOL_COUNT, HarnessKind, PLANNING_ENV_VAR, TOTAL_TOOL_COUNT};
+use anvil_mcp::{HarnessKind, TOTAL_TOOL_COUNT};
 use clap::Args;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -76,27 +73,18 @@ static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const ANVIL_INSTRUCTION_BODY: &str = "\
 ## Anvil State (`anvil-rs`)
 
-Use `anvil-rs` (or the configured `anvil` MCP server) as the source of truth for
-PRDs, task leases, verification evidence, and review gates:
+Use `anvil-rs` or the `anvil` MCP server to track PRDs, task leases, evidence, and review decisions.
 
-- **Core loop:** `anvil-rs next` -> `anvil-rs claim <TASK>` -> `anvil-rs packet <TASK>` -> `anvil-rs progress <TASK> <phase>` -> `anvil-rs submit <TASK> --commands ... --files-changed ...` -> `anvil-rs verify <TASK>` -> `anvil-rs apply <TASK>`.
-- **Status is downstream of proof:** never bypass verification commands, proof checks, or human/delegated acceptance gates.
-- **MCP tool surfaces (`OQ002`):** deferred-loading harnesses (`claude-code`, `antigravity`) expose all `27` tools (`--planning` / `ANVIL_MCP_PLANNING=1`); non-deferred harnesses (`codex`, `pi`) default to the lean `16`-tool execution surface and can opt into planning tools with `--planning`.
-- **Safe coordination:** check `anvil-rs status --json`, respect exclusive file/conflict-group leases, and use `--worktree` isolation when multiple tasks run concurrently.";
+- Check `anvil-rs status --json` and respect exclusive file and conflict locks.
+- Use `anvil-rs claim <TASK>`, then `anvil-rs packet <TASK>`. Use `--worktree` for concurrent tasks.
+- Submit evidence with `anvil-rs submit <TASK> --cmd ... --diff-file ...`. Follow the required verification and review gates before applying a decision.
+- Every MCP client can use `status`, `list_tasks`, `get_task`, `claim`, `get_packet`, `submit`, `apply`, `release`, `parse_prd` and `show_prd`.";
 
 /// CLI arguments for `anvil-rs mcp-config <target>`.
 #[derive(Debug, Clone, Args)]
 pub struct McpConfigArgs {
     /// First-class target harness (`pi`, `claude-code`, `codex`, `antigravity`; aliases: `claude`, `agy`, `pi-coding-agent`).
     pub target: String,
-
-    /// Force full 27-tool MCP surface (`--planning` + `ANVIL_MCP_PLANNING=1`) regardless of harness default.
-    #[arg(long, conflicts_with = "no_planning")]
-    pub planning: bool,
-
-    /// Force lean 16-tool execution-only MCP surface (`--no-planning`) regardless of harness default.
-    #[arg(long, conflicts_with = "planning")]
-    pub no_planning: bool,
 
     /// Explicit absolute path to the `anvil-rs` executable (defaults to canonicalized current binary).
     #[arg(long)]
@@ -117,19 +105,11 @@ pub struct InstallArgs {
     #[arg(long, conflicts_with = "write")]
     pub rollback: bool,
 
-    /// Force full 27-tool MCP surface (`--planning` + `ANVIL_MCP_PLANNING=1`) regardless of harness default.
-    #[arg(long, conflicts_with = "no_planning")]
-    pub planning: bool,
-
-    /// Force lean 16-tool execution-only MCP surface (`--no-planning`) regardless of harness default.
-    #[arg(long, conflicts_with = "planning")]
-    pub no_planning: bool,
-
     /// Explicit absolute path to the `anvil-rs` executable (defaults to canonicalized current binary).
     #[arg(long)]
     pub binary: Option<PathBuf>,
 
-    /// Pin `ANVIL_ROOT` to the resolved project root inside the emitted MCP server environment.
+    /// Pass the resolved project root to the MCP server as `--cwd`.
     #[arg(long)]
     pub pin_root: bool,
 
@@ -207,22 +187,6 @@ impl InstallTarget {
     }
 
     #[must_use]
-    pub fn harness_kind(self) -> HarnessKind {
-        match self {
-            Self::Pi => HarnessKind::Pi,
-            Self::ClaudeCode => HarnessKind::ClaudeCode,
-            Self::Codex => HarnessKind::Codex,
-            Self::Antigravity => HarnessKind::Antigravity,
-        }
-    }
-
-    /// Whether this harness supports native deferred MCP tool loading (`OQ002`).
-    #[must_use]
-    pub fn supports_deferred_tool_loading(self) -> bool {
-        self.harness_kind().supports_deferred_tool_loading()
-    }
-
-    #[must_use]
     pub const fn mcp_format(self) -> &'static str {
         match self {
             Self::Codex => "toml",
@@ -277,11 +241,6 @@ struct McpServerSpec {
     target: InstallTarget,
     binary_path: PathBuf,
     args: Vec<String>,
-    env: BTreeMap<String, String>,
-    deferred_loading: bool,
-    planning_enabled: bool,
-    tool_count: usize,
-    tool_surface: &'static str,
 }
 
 impl McpServerSpec {
@@ -298,13 +257,6 @@ impl McpServerSpec {
             "args".to_owned(),
             Value::Array(self.args.iter().cloned().map(Value::String).collect()),
         );
-        if !self.env.is_empty() {
-            let mut env_obj = Map::new();
-            for (k, v) in &self.env {
-                env_obj.insert(k.clone(), Value::String(v.clone()));
-            }
-            obj.insert("env".to_owned(), Value::Object(env_obj));
-        }
         Value::Object(obj)
     }
 
@@ -456,7 +408,7 @@ impl NativePlan {
     }
 }
 
-/// Read-only, project-free `anvil-rs mcp-config <target>` handler (`R021`, `OQ002`).
+/// Read-only, project-free `anvil-rs mcp-config <target>` handler (`R021`).
 pub fn handle_mcp_config(
     args: McpConfigArgs,
     global: &GlobalOpts,
@@ -467,13 +419,7 @@ pub fn handle_mcp_config(
         Some(dir) => Some(resolve_pinned_root(dir)?),
         None => None,
     };
-    let planning_override = resolve_planning_override(args.planning, args.no_planning);
-    let spec = build_mcp_server_spec(
-        target,
-        binary_path,
-        planning_override,
-        pinned_root.as_deref(),
-    );
+    let spec = build_mcp_server_spec(target, binary_path, pinned_root.as_deref())?;
     let config_text = spec.render_config_text()?;
 
     let data = redact_json_value(&json!({
@@ -482,10 +428,7 @@ pub fn handle_mcp_config(
         "format": target.mcp_format(),
         "target_file": target.mcp_target_hint(),
         "binary_path": spec.binary_path.display().to_string(),
-        "deferred_loading": spec.deferred_loading,
-        "planning_enabled": spec.planning_enabled,
-        "tool_surface": spec.tool_surface,
-        "tool_count": spec.tool_count,
+        "tool_count": TOTAL_TOOL_COUNT,
         "server_id": ANVIL_MCP_SERVER_ID,
         "server_spec": spec.to_json_entry(),
         "config_text": config_text,
@@ -499,10 +442,8 @@ pub fn handle_mcp_config(
         None
     } else {
         Some(format!(
-            "# paste into {} ({}, {} tools)",
+            "# paste into {} ({TOTAL_TOOL_COUNT} tools)",
             target.mcp_target_hint(),
-            spec.tool_surface,
-            spec.tool_count
         ))
     };
 
@@ -516,7 +457,7 @@ pub fn handle_mcp_config(
     })
 }
 
-/// Crash-safe multi-harness `anvil-rs install <target> [--write|--rollback]` handler (`R021`, `OQ002`).
+/// Crash-safe multi-harness `anvil-rs install <target> [--write|--rollback]` handler (`R021`).
 pub fn handle_install(
     args: InstallArgs,
     global: &GlobalOpts,
@@ -533,13 +474,12 @@ pub fn handle_install(
     }
 
     let binary_path = resolve_anvil_binary_path(args.binary.as_deref())?;
-    let planning_override = resolve_planning_override(args.planning, args.no_planning);
     let pinned_root = if args.pin_root {
         Some(project_root.as_path())
     } else {
         None
     };
-    let spec = build_mcp_server_spec(target, binary_path, planning_override, pinned_root);
+    let spec = build_mcp_server_spec(target, binary_path, pinned_root)?;
     let native_plan = build_native_plan(target, &args, &spec, &project_root)?;
 
     let (mcp_write, instr_write, native_results) = if args.write {
@@ -610,11 +550,9 @@ pub fn handle_install(
     let mut lines = Vec::new();
     let mode_tag = if args.write { "applied" } else { "dry-run" };
     lines.push(format!(
-        "anvil-rs install {} ({mode_tag}): binary={}, surface={} ({} tools)",
+        "anvil-rs install {} ({mode_tag}): binary={} ({TOTAL_TOOL_COUNT} tools)",
         target.as_str(),
         spec.binary_path.display(),
-        spec.tool_surface,
-        spec.tool_count
     ));
     if let Some(ref w) = mcp_write {
         lines.push(format!(
@@ -670,10 +608,7 @@ pub fn handle_install(
         "rollback": false,
         "project_root": project_root.display().to_string(),
         "binary_path": spec.binary_path.display().to_string(),
-        "deferred_loading": spec.deferred_loading,
-        "planning_enabled": spec.planning_enabled,
-        "tool_surface": spec.tool_surface,
-        "tool_count": spec.tool_count,
+        "tool_count": TOTAL_TOOL_COUNT,
         "server_spec": spec.to_json_entry(),
         "mcp": mcp_summary,
         "instruction": instr_summary,
@@ -702,58 +637,28 @@ fn validate_target_specific_flags(
     Ok(())
 }
 
-fn resolve_planning_override(planning: bool, no_planning: bool) -> Option<bool> {
-    if planning {
-        Some(true)
-    } else if no_planning {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 fn build_mcp_server_spec(
     target: InstallTarget,
     binary_path: PathBuf,
-    planning_override: Option<bool>,
     pinned_root: Option<&Path>,
-) -> McpServerSpec {
-    let deferred_loading = target.supports_deferred_tool_loading();
-    let planning_enabled = planning_override.unwrap_or(deferred_loading);
-    let (tool_surface, tool_count) = if planning_enabled {
-        ("full_with_planning", TOTAL_TOOL_COUNT)
-    } else {
-        ("execution_only", EXECUTION_TOOL_COUNT)
-    };
-
+) -> Result<McpServerSpec, CliError> {
     let mut args = vec![
         "mcp".to_owned(),
         "--harness".to_owned(),
         target.as_str().to_owned(),
     ];
-    let mut env = BTreeMap::new();
-
-    if planning_enabled {
-        args.push("--planning".to_owned());
-        env.insert(PLANNING_ENV_VAR.to_owned(), "1".to_owned());
-    } else if planning_override == Some(false) {
-        args.push("--no-planning".to_owned());
-    }
-
     if let Some(root) = pinned_root {
-        env.insert(ANVIL_ROOT_ENV.to_owned(), root.display().to_string());
+        let path = root.to_str().ok_or_else(|| {
+            CliError::InvalidInput("MCP config requires a UTF-8 project root".to_owned())
+        })?;
+        args.extend(["--cwd".to_owned(), path.to_owned()]);
     }
 
-    McpServerSpec {
+    Ok(McpServerSpec {
         target,
         binary_path,
         args,
-        env,
-        deferred_loading,
-        planning_enabled,
-        tool_count,
-        tool_surface,
-    }
+    })
 }
 
 fn build_native_plan(
@@ -771,10 +676,6 @@ fn build_native_plan(
                 "add".to_owned(),
                 ANVIL_MCP_SERVER_ID.to_owned(),
             ];
-            for (k, v) in &spec.env {
-                argv.push("--env".to_owned());
-                argv.push(format!("{k}={v}"));
-            }
             argv.push("--".to_owned());
             argv.push(spec.binary_path.display().to_string());
             argv.extend(spec.args.iter().cloned());
@@ -793,10 +694,6 @@ fn build_native_plan(
                 "--transport".to_owned(),
                 "stdio".to_owned(),
             ];
-            for (k, v) in &spec.env {
-                argv.push("--env".to_owned());
-                argv.push(format!("{k}={v}"));
-            }
             argv.push(ANVIL_MCP_SERVER_ID.to_owned());
             argv.push("--".to_owned());
             argv.push(spec.binary_path.display().to_string());
@@ -2134,22 +2031,9 @@ fn rollback_json_config_file(
 fn render_toml_config(top_key: &str, spec: &McpServerSpec) -> Result<String, CliError> {
     let cmd_escaped = serde_json::to_string(&spec.binary_path.display().to_string())?;
     let args_escaped = serde_json::to_string(&spec.args)?;
-    let mut lines = vec![
-        format!("[{top_key}.{ANVIL_MCP_SERVER_ID}]"),
-        format!("command = {cmd_escaped}"),
-        format!("args = {args_escaped}"),
-    ];
-    if !spec.env.is_empty() {
-        lines.push(String::new());
-        lines.push(format!("[{top_key}.{ANVIL_MCP_SERVER_ID}.env]"));
-        for (k, v) in &spec.env {
-            let v_escaped = serde_json::to_string(v)?;
-            lines.push(format!("{k} = {v_escaped}"));
-        }
-    }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    Ok(out)
+    Ok(format!(
+        "[{top_key}.{ANVIL_MCP_SERVER_ID}]\ncommand = {cmd_escaped}\nargs = {args_escaped}\n"
+    ))
 }
 
 // ---------------------------------------------------------------------------

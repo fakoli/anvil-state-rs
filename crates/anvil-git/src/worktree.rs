@@ -1465,13 +1465,28 @@ fn verify_linked_checkout(repo: &GitRepo, linked: &GitRepo, path: &Path) -> Resu
     if linked.worktree_root() != path
         || linked.git_common_dir() != repo.git_common_dir()
         || !linked.identity().is_linked_worktree
-        || !repo.list_linked_worktrees()?.iter().any(|item| {
-            item.worktree_root == path
-                && item.git_dir == linked.git_dir()
-                && item.exists_on_disk
-                && !item.is_locked
-                && !item.is_prunable
-        })
+    {
+        return Err(custody_error());
+    }
+    // Registration is keyed by the private Git directory, which can differ
+    // from the checkout name. Check this single entry again after a fetch.
+    let id = linked
+        .git_dir()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(custody_error)?;
+    let registration = repo
+        .repo
+        .worktree_proxy_by_id(id)
+        .map_err(|_| custody_error())?
+        .ok_or_else(custody_error)?;
+    let registered_path = registration.base().map_err(|_| custody_error())?;
+    reject_state_components(&registered_path)?;
+    if registration.is_locked()
+        || registration.is_prunable()
+        || fs::canonicalize(registration.git_dir())? != linked.git_dir()
+        || fs::canonicalize(&registered_path)? != path
+        || !path.is_dir()
     {
         return Err(custody_error());
     }

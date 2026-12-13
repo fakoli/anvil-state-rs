@@ -26,6 +26,9 @@ fn run_cli(home: &Path, cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -
         .env("PATH", "")
         .env_remove("ANVIL_ROOT")
         .env_remove("ANVIL_RS_STATE_DIR")
+        .env_remove("ANVIL_RS_HOME")
+        .env_remove("ANVIL_STATE_LAYOUT")
+        .env_remove("ANVIL_PRD")
         .env_remove("ANVIL_MCP_PLANNING")
         .env_remove("ANVIL_HARNESS")
         .env_remove("ANVIL_PI_PACKAGE")
@@ -88,9 +91,9 @@ fn run_json_err(home: &Path, cwd: &Path, args: &[&str], extra_env: &[(&str, &str
     parsed["error"].clone()
 }
 
-/// Spawn the exact `(command, args, env)` emitted by `mcp-config` with an EMPTY `PATH`
-/// (proving non-login daemon `ENOENT`-immunity!) and count live MCP `tools/list` entries.
-fn query_live_mcp_tool_count(home: &Path, cwd: &Path, server_spec: &Value) -> usize {
+/// Spawn the exact command and arguments emitted by `mcp-config` with an EMPTY `PATH`
+/// (proving non-login daemon `ENOENT`-immunity!) and check the live tool list and project.
+fn check_live_mcp_config(home: &Path, cwd: &Path, server_spec: &Value, expected_state_dir: &str) {
     let command = server_spec["command"]
         .as_str()
         .expect("server_spec.command must be string");
@@ -111,12 +114,6 @@ fn query_live_mcp_tool_count(home: &Path, cwd: &Path, server_spec: &Value) -> us
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(env_obj) = server_spec.get("env").and_then(Value::as_object) {
-        for (k, v) in env_obj {
-            cmd.env(k, v.as_str().expect("env value must be string"));
-        }
-    }
-
     let mut child = cmd
         .spawn()
         .expect("emitted absolute anvil-rs binary must spawn even with PATH=''");
@@ -162,16 +159,29 @@ fn query_live_mcp_tool_count(home: &Path, cwd: &Path, server_spec: &Value) -> us
     let tools = list_resp["result"]["tools"]
         .as_array()
         .unwrap_or_else(|| panic!("expected tools array in {list_resp}"));
-    let count = tools.len();
+    assert_eq!(tools.len(), 10);
+    let status_req = json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "status", "arguments": {}}
+    });
+    writeln!(stdin, "{status_req}").unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let status_resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(status_resp["result"]["isError"], false, "{status_resp}");
+    assert_eq!(
+        status_resp["result"]["structuredContent"]["data"]["state_dir"],
+        expected_state_dir
+    );
 
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success(), "mcp stdio process exited {status}");
-    count
 }
 
 #[test]
-fn install_mcp_config_emits_absolute_binary_and_exact_tool_surfaces_across_all_4_targets() {
+fn install_mcp_config_emits_absolute_binary_and_one_tool_set_for_all_targets() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let proj = tmp.path().join("project");
@@ -179,28 +189,22 @@ fn install_mcp_config_emits_absolute_binary_and_exact_tool_surfaces_across_all_4
     fs::create_dir_all(&proj).unwrap();
     let expected_bin = bin_path().display().to_string();
 
-    // 1. Default surfaces for all 4 first-class targets (`OQ002` + `R021`)
     let cases = [
-        ("claude-code", "json", ".mcp.json", true, 27u64),
-        (
-            "antigravity",
-            "json",
-            "~/.gemini/config/mcp_config.json",
-            true,
-            27u64,
-        ),
-        ("codex", "toml", "~/.codex/config.toml", false, 16u64),
-        ("pi", "json", ".pi/mcp.json", false, 16u64),
+        ("claude-code", "json", ".mcp.json"),
+        ("antigravity", "json", "~/.gemini/config/mcp_config.json"),
+        ("codex", "toml", "~/.codex/config.toml"),
+        ("pi", "json", ".pi/mcp.json"),
     ];
 
-    for (target, fmt, hint, deferred, expected_tools) in cases {
+    for (target, fmt, hint) in cases {
         let data = run_json_ok(&home, &proj, &["mcp-config", target], &[]);
         assert_eq!(data["target"], target);
         assert_eq!(data["format"], fmt);
         assert_eq!(data["target_file"], hint);
-        assert_eq!(data["deferred_loading"], deferred);
-        assert_eq!(data["planning_enabled"], deferred);
-        assert_eq!(data["tool_count"], expected_tools);
+        for removed in ["planning_enabled", "deferred_loading", "tool_surface"] {
+            assert!(data.get(removed).is_none());
+        }
+        assert_eq!(data["tool_count"], 10);
         assert_eq!(data["binary_path"], expected_bin);
         assert!(
             Path::new(data["binary_path"].as_str().unwrap()).is_absolute(),
@@ -208,23 +212,8 @@ fn install_mcp_config_emits_absolute_binary_and_exact_tool_surfaces_across_all_4
         );
         let spec = &data["server_spec"];
         assert_eq!(spec["command"], expected_bin);
-        let args: Vec<&str> = spec["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert_eq!(args[0], "mcp");
-        assert_eq!(args[1], "--harness");
-        assert_eq!(args[2], target);
-
-        if deferred {
-            assert!(args.contains(&"--planning"));
-            assert_eq!(spec["env"]["ANVIL_MCP_PLANNING"], "1");
-        } else {
-            assert!(!args.contains(&"--planning"));
-            assert!(spec.get("env").is_none());
-        }
+        assert_eq!(spec["args"], json!(["mcp", "--harness", target]));
+        assert!(spec.get("env").is_none());
 
         // Plain stdout mode must emit paste-clean JSON/TOML without header noise on stdout
         let plain = run_cli(&home, &proj, &["mcp-config", target], &[]);
@@ -253,42 +242,13 @@ fn install_mcp_config_emits_absolute_binary_and_exact_tool_surfaces_across_all_4
         assert_eq!(data["target"], canonical);
     }
 
-    // 3. Explicit `--planning` and `--no-planning` overrides + global `--root` pinning
-    let codex_full = run_json_ok(
-        &home,
-        &proj,
-        &[
-            "mcp-config",
-            "codex",
-            "--planning",
-            "--root",
-            proj.to_str().unwrap(),
-        ],
-        &[],
-    );
-    assert_eq!(codex_full["tool_count"], 27);
-    assert_eq!(codex_full["planning_enabled"], true);
-    let codex_toml = codex_full["config_text"].as_str().unwrap();
-    assert!(codex_toml.contains("[mcp_servers.anvil.env]"));
-    assert!(codex_toml.contains("ANVIL_MCP_PLANNING = \"1\""));
-    assert!(codex_toml.contains("ANVIL_ROOT = "));
-
-    let claude_lean = run_json_ok(
-        &home,
-        &proj,
-        &["mcp-config", "claude-code", "--no-planning"],
-        &[],
-    );
-    assert_eq!(claude_lean["tool_count"], 16);
-    assert_eq!(claude_lean["planning_enabled"], false);
-    assert!(
-        claude_lean["server_spec"]["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v == "--no-planning")
-    );
-    assert!(claude_lean["server_spec"].get("env").is_none());
+    for command in ["install", "mcp-config"] {
+        for flag in ["--planning", "--no-planning"] {
+            let output = run_cli(&home, &proj, &[command, "codex", flag], &[]);
+            assert!(!output.status.success(), "{command} {flag}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains(flag));
+        }
+    }
 
     // 4. Fail-closed validation: unknown target, relative `--binary`, directory `--binary`, secret `--binary`
     let _ = run_json_err(&home, &proj, &["mcp-config", "unknown-harness"], &[]);
@@ -336,22 +296,32 @@ fn install_generated_configs_launch_live_stdio_mcp_with_expected_tools() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&proj).unwrap();
 
-    let live_matrix: [(&[&str], usize); 6] = [
-        (&["mcp-config", "claude-code"], 27),
-        (&["mcp-config", "antigravity"], 27),
-        (&["mcp-config", "codex"], 16),
-        (&["mcp-config", "pi"], 16),
-        (&["mcp-config", "codex", "--planning"], 27),
-        (&["mcp-config", "claude-code", "--no-planning"], 16),
-    ];
-
-    for (args, expected_count) in live_matrix {
-        let data = run_json_ok(&home, &proj, args, &[]);
-        let live_count = query_live_mcp_tool_count(&home, &proj, &data["server_spec"]);
-        assert_eq!(
-            live_count, expected_count,
-            "live MCP stdio tool count mismatch for {args:?}"
+    let project = run_json_ok(&home, &proj, &["init", "--name", "Pinned"], &[]);
+    let expected = project["state_dir"]
+        .as_str()
+        .expect("initialized state directory");
+    for target in ["claude-code", "antigravity", "codex", "pi"] {
+        let data = run_json_ok(
+            &home,
+            &proj,
+            &["mcp-config", target, "--root", proj.to_str().unwrap()],
+            &[],
         );
+        let spec = &data["server_spec"];
+        assert_eq!(
+            spec["args"],
+            json!([
+                "mcp",
+                "--harness",
+                target,
+                "--cwd",
+                fs::canonicalize(&proj).unwrap()
+            ])
+        );
+        assert!(spec.get("env").is_none());
+        assert!(data["config_text"].as_str().unwrap().contains("--cwd"));
+        // The MCP server launches outside the pinned project.
+        check_live_mcp_config(&home, tmp.path(), spec, expected);
     }
 }
 
@@ -390,7 +360,7 @@ fn install_dry_run_default_direct_json_merge_and_surgical_rollback_preserve_user
 
     let applied = run_json_ok(&home, &proj, &["install", "claude-code", "--write"], &[]);
     assert_eq!(applied["write"], true);
-    assert_eq!(applied["tool_count"], 27);
+    assert_eq!(applied["tool_count"], 10);
     assert_eq!(applied["mcp"]["action"], "merged");
     assert_eq!(applied["instruction"]["action"], "wrote");
     assert!(proj.join(".mcp.json.anvil-bak").is_file());
@@ -403,10 +373,7 @@ fn install_dry_run_default_direct_json_merge_and_surgical_rollback_preserve_user
     );
     assert_eq!(merged["mcpServers"]["anvil"]["command"], expected_bin);
     assert_eq!(merged["mcpServers"]["anvil"]["type"], "stdio");
-    assert_eq!(
-        merged["mcpServers"]["anvil"]["env"]["ANVIL_MCP_PLANNING"],
-        "1"
-    );
+    assert!(merged["mcpServers"]["anvil"].get("env").is_none());
 
     // Re-running `--write` is idempotent and keeps the pristine first-touch backup
     let bak_before = fs::read(proj.join(".mcp.json.anvil-bak")).unwrap();
@@ -460,39 +427,38 @@ fn install_dry_run_default_direct_json_merge_and_surgical_rollback_preserve_user
         &["install", "antigravity", "--write", "--no-instructions"],
         &[],
     );
-    assert_eq!(agy_write["tool_count"], 27);
+    assert_eq!(agy_write["tool_count"], 10);
     let agy_merged: Value =
         serde_json::from_str(&fs::read_to_string(&agy_cfg_path).unwrap()).unwrap();
     assert_eq!(agy_merged["mcpServers"]["anvil"]["command"], expected_bin);
-    assert_eq!(
-        agy_merged["mcpServers"]["anvil"]["env"]["ANVIL_MCP_PLANNING"],
-        "1"
-    );
+    assert!(agy_merged["mcpServers"]["anvil"].get("env").is_none());
     assert_eq!(agy_merged["mcpServers"]["local"]["command"], "/bin/true");
 
     let _ = run_json_ok(&home, &proj, &["install", "antigravity", "--rollback"], &[]);
     assert_eq!(fs::read_to_string(&agy_cfg_path).unwrap(), agy_orig);
     assert!(!agy_cfg_dir.join("mcp_config.json.anvil-bak").exists());
 
-    // 4. Standalone Pi project `.pi/mcp.json` (lean 16-tool default + `--pin-root`) creates and deletes cleanly
+    // 4. Standalone Pi project `.pi/mcp.json` (`--pin-root`) creates and deletes cleanly
     let pi_write = run_json_ok(
         &home,
         &proj,
         &["install", "pi", "--pin-root", "--write"],
         &[],
     );
-    assert_eq!(pi_write["tool_count"], 16);
+    assert_eq!(pi_write["tool_count"], 10);
     let pi_mcp = proj.join(".pi/mcp.json");
     let pi_doc: Value = serde_json::from_str(&fs::read_to_string(&pi_mcp).unwrap()).unwrap();
     assert_eq!(pi_doc["mcpServers"]["anvil"]["command"], expected_bin);
-    assert!(
-        pi_doc["mcpServers"]["anvil"]["env"]
-            .get("ANVIL_MCP_PLANNING")
-            .is_none()
-    );
+    assert!(pi_doc["mcpServers"]["anvil"].get("env").is_none());
     assert_eq!(
-        pi_doc["mcpServers"]["anvil"]["env"]["ANVIL_ROOT"],
-        fs::canonicalize(&proj).unwrap().display().to_string()
+        pi_doc["mcpServers"]["anvil"]["args"],
+        json!([
+            "mcp",
+            "--harness",
+            "pi",
+            "--cwd",
+            fs::canonicalize(&proj).unwrap()
+        ])
     );
     let _ = run_json_ok(&home, &proj, &["install", "pi", "--rollback"], &[]);
     assert!(!pi_mcp.exists());
@@ -723,7 +689,7 @@ fn install_native_delegation_never_hand_edits_externally_owned_configs_and_refco
         &[("PATH", &custom_path)],
     );
     assert_eq!(codex_a["mcp"]["action"], "delegated");
-    assert_eq!(codex_a["tool_count"], 16);
+    assert_eq!(codex_a["tool_count"], 10);
     assert_eq!(codex_a["native"][0]["ran"], true);
     assert_eq!(codex_a["native"][0]["ok"], true);
     assert!(
@@ -891,7 +857,12 @@ fn install_native_delegation_never_hand_edits_externally_owned_configs_and_refco
     assert!(log_text.contains("codex|") && log_text.contains("mcp remove anvil"));
     assert!(log_text.contains("agy|") && log_text.contains("plugin install"));
     assert!(log_text.contains("agy|") && log_text.contains("plugin uninstall anvil"));
-    assert!(log_text.contains("claude|") && log_text.contains("ANVIL_MCP_PLANNING=1"));
+    assert!(
+        log_text.contains("claude|")
+            && log_text.contains(&format!("{expected_bin} mcp --harness claude-code"))
+    );
+    assert!(!log_text.contains("ANVIL_MCP_PLANNING"));
+    assert!(!log_text.contains("--planning"));
     assert!(log_text.contains("claude|") && log_text.contains("mcp remove --scope project anvil"));
 }
 
@@ -1489,7 +1460,7 @@ fn install_concurrent_writes_serialize_cleanly_under_install_lock() {
     for handle in handles {
         let res = handle.join().unwrap();
         assert_eq!(res["write"], true);
-        assert_eq!(res["tool_count"], 27);
+        assert_eq!(res["tool_count"], 10);
     }
 
     // Verify manifest recorded all 4 installs & all 4 refs on shared `~/.gemini/config/mcp_config.json`

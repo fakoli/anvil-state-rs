@@ -178,9 +178,9 @@ pub enum Commands {
     Describe(DescribeArgs),
     /// Strictly read-only one-shot health diagnosis (`state_db`, `config`, `claims`, `head_parity`, `replay`, `reconciliation`, `--preflight`).
     Doctor(DoctorArgs),
-    /// Serve the built-in MCP JSON-RPC 2.0 server over stdio (16 tools by default, 27 with planning).
+    /// Serve the built-in MCP JSON-RPC 2.0 server over stdio with one tool set for every harness.
     Mcp(McpArgs),
-    /// Print paste-ready MCP config with absolute binary path and optional planning tools (`pi`, `claude-code`, `codex`, `antigravity`).
+    /// Print paste-ready MCP config with the absolute binary path (`pi`, `claude-code`, `codex`, `antigravity`).
     McpConfig(McpConfigArgs),
     /// Crash-safe multi-harness installer & rollback (`pi`, `claude-code`, `codex`, `antigravity`; dry-run unless `--write`).
     Install(InstallArgs),

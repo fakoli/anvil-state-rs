@@ -1,35 +1,17 @@
-//! Built-in `rmcp 3.12` stdio MCP server, dynamic `27`-vs-`16` [`ToolRouter`]
-//! surface gating (`R018`, `OQ002`), and 1:1 CLI-parity handlers (`T014.2`).
-//!
-//! # Tool Surface Gating (`OQ002`)
-//!
-//! - **Execution surface (`16` tools):** always registered (steady-state
-//!   claim/packet/progress/submit/status/conflicts/deps).
-//! - **Planning surface (`11` tools):** dynamically merged into the server's
-//!   [`ToolRouter`] (yielding all `27` tools) when any of the following apply
-//!   in strict precedence order:
-//!   1. Explicit CLI flag `--planning` (`planning_override = Some(true)`) enables
-//!      all `27` tools; explicit `--no-planning` (`planning_override = Some(false)`)
-//!      forces the lean `16`-tool execution surface.
-//!   2. Environment variable `ANVIL_MCP_PLANNING`: truthy (`1`/`true`/`yes`/`on`)
-//!      enables all `27` tools; falsy (`0`/`false`/`no`/`off`) or unrecognized
-//!      non-empty values fail closed to `16` tools.
-//!   3. Explicit `deferred_loading_override` (`Some(true)` -> `27`, `Some(false)` -> `16`).
-//!   4. Detected harness supports native deferred tool loading (`claude-code`,
-//!      `antigravity`) -> `27` tools; non-deferred or unknown harnesses (`codex`,
-//!      `pi`, unset) default to the lean `16`-tool execution surface.
+//! Built-in stdio MCP server. All clients use one tool router.
 
 pub mod serve_catalog;
 pub mod tools;
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anvil_core::{
-    ParsedPrd, PrdParseError, Timestamp, contains_secret_literal, parse_prd, redact_json_value,
-    redact_text, sha256_hex,
+    ParsedPrd, PrdParseError, Timestamp, contains_secret_literal, parse_prd, redact_text,
+    sha256_hex,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -38,30 +20,17 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::IntoTransport;
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use thiserror::Error;
 
 use crate::tools::{
-    ApplyReviewDecisionParams, AssessPrdParams, CheckConflictsParams, ClaimTaskParams,
-    DescribeSurfaceParams, EditDependenciesParams, GenerateWorkPacketParams, GetNextTaskParams,
-    GetTaskParams, InitProjectParams, ListTasksParams, PlanTasksParams, PrdFileParams,
-    ProjectScopeParams, ReleaseTaskParams, RenewClaimParams, ReviewPrdParams, ReviewTasksParams,
-    ScoreTasksParams, SubmitCompletionEvidenceParams, SubmitProgressParams, TaskReadParams,
-    ToolError, UpdateTaskStatusParams, err_result, finish_result,
+    ApplyReviewDecisionParams, ClaimTaskParams, GenerateWorkPacketParams, GetTaskParams,
+    ListTasksParams, PrdFileParams, ProjectScopeParams, ReleaseTaskParams,
+    SubmitCompletionEvidenceParams, ToolError, err_result, finish_result,
 };
 
-/// Number of always-on execution MCP tools.
-pub const EXECUTION_TOOL_COUNT: usize = 16;
-
-/// Number of planning MCP tools gated behind deferred-loading or `--planning`.
-pub const PLANNING_TOOL_COUNT: usize = 11;
-
-/// Total number of MCP tools across execution and planning surfaces (`16 + 11 = 27`).
-pub const TOTAL_TOOL_COUNT: usize = EXECUTION_TOOL_COUNT + PLANNING_TOOL_COUNT;
-
-/// Environment variable that explicitly enables (`1`/`true`/`yes`/`on`) or disables
-/// (`0`/`false`/`no`/`off`) the `11`-tool planning surface.
-pub const PLANNING_ENV_VAR: &str = "ANVIL_MCP_PLANNING";
+/// Number of tools advertised to every client.
+pub const TOTAL_TOOL_COUNT: usize = 10;
 
 /// Environment variable that explicitly names the active agent harness (`OQ001`).
 pub const HARNESS_ENV_VAR: &str = "ANVIL_HARNESS";
@@ -71,7 +40,6 @@ pub const MAX_HARNESS_NAME_BYTES: usize = 64;
 const MAX_PARSED_PRD_CACHE_ENTRIES: usize = 16;
 
 const SNAPSHOT_ENV_KEYS: &[&str] = &[
-    PLANNING_ENV_VAR,
     HARNESS_ENV_VAR,
     "ANVIL_ACTOR",
     "ANVIL_GATE_ACTOR",
@@ -101,41 +69,6 @@ const SNAPSHOT_ENV_KEYS: &[&str] = &[
     "TMP",
 ];
 
-/// Sorted manifest of the `16` steady-state execution MCP tools.
-pub const EXECUTION_TOOL_NAMES: [&str; EXECUTION_TOOL_COUNT] = [
-    "check_conflicts",
-    "claim_task",
-    "generate_work_packet",
-    "get_attempt_view",
-    "get_dependency_graph",
-    "get_next_task",
-    "get_project_status",
-    "get_project_summary",
-    "get_task",
-    "list_tasks",
-    "read_evidence_preflight",
-    "release_task",
-    "renew_claim",
-    "submit_completion_evidence",
-    "submit_progress",
-    "update_task_status",
-];
-
-/// Sorted manifest of the `11` one-shot planning MCP tools.
-pub const PLANNING_TOOL_NAMES: [&str; PLANNING_TOOL_COUNT] = [
-    "apply_review_decision",
-    "assess_prd",
-    "describe_surface",
-    "edit_dependencies",
-    "find_decisions",
-    "init_project",
-    "parse_prd",
-    "plan_tasks",
-    "review_prd",
-    "review_tasks",
-    "score_tasks",
-];
-
 /// Errors returned while serving the MCP transport.
 #[derive(Debug, Error)]
 pub enum McpServerError {
@@ -148,56 +81,19 @@ pub enum McpServerError {
     Join(String),
 }
 
-/// Logical tool-surface partition for an MCP tool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolSurface {
-    /// Always-on execution loop tool (`16` tools).
-    Execution,
-    /// Planning/bootstrap tool (`11` tools).
-    Planning,
-}
-
-/// Active MCP tool surface exposed on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolSurfaceMode {
-    /// Lean `16`-tool execution surface only.
-    ExecutionOnly,
-    /// Full `27`-tool surface (execution + planning).
-    FullWithPlanning,
-}
-
-impl ToolSurfaceMode {
-    /// Returns `true` when the `11` planning tools are exposed.
-    #[must_use]
-    pub const fn planning_enabled(self) -> bool {
-        matches!(self, Self::FullWithPlanning)
-    }
-
-    /// Expected count of visible tools for this mode (`16` or `27`).
-    #[must_use]
-    pub const fn expected_tool_count(self) -> usize {
-        match self {
-            Self::ExecutionOnly => EXECUTION_TOOL_COUNT,
-            Self::FullWithPlanning => TOTAL_TOOL_COUNT,
-        }
-    }
-}
-
-/// Recognized coding-agent harness identities for deferred-loading detection (`OQ002`).
+/// Coding-agent identities recorded with claims.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HarnessKind {
-    /// Claude Code (supports native deferred tool loading).
+    /// Claude Code.
     ClaudeCode,
-    /// Google Antigravity / `agy` (supports native deferred tool loading).
+    /// Google Antigravity / `agy`.
     Antigravity,
-    /// OpenAI Codex CLI (non-deferred; defaults to lean `16`-tool surface).
+    /// OpenAI Codex CLI.
     Codex,
-    /// Pi coding agent (non-deferred; defaults to lean `16`-tool surface).
+    /// Pi coding agent.
     Pi,
-    /// Any other harness identity (fail-closed non-deferred default).
+    /// Any other harness identity.
     Other(String),
 }
 
@@ -238,12 +134,6 @@ impl HarnessKind {
             Self::Other(name) => name.as_str(),
         }
     }
-
-    /// Returns `true` when this harness supports native deferred tool loading (`OQ002`).
-    #[must_use]
-    pub const fn supports_deferred_tool_loading(&self) -> bool {
-        matches!(self, Self::ClaudeCode | Self::Antigravity)
-    }
 }
 
 impl fmt::Display for HarnessKind {
@@ -252,121 +142,36 @@ impl fmt::Display for HarnessKind {
     }
 }
 
-/// Reason the active [`ToolSurfaceMode`] was selected.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SurfaceActivationReason {
-    /// Enabled explicitly via `--planning` CLI flag.
-    CliPlanningFlag,
-    /// Disabled explicitly via `--no-planning` CLI flag.
-    CliExecutionOnlyFlag,
-    /// Enabled via truthy `ANVIL_MCP_PLANNING` environment variable.
-    PlanningEnvEnabled,
-    /// Disabled (or failed closed) via falsy/invalid `ANVIL_MCP_PLANNING` value.
-    PlanningEnvDisabled,
-    /// Enabled explicitly via `--deferred-loading` capability flag.
-    DeferredLoadingFlag,
-    /// Enabled automatically because the detected harness supports native deferred loading.
-    DeferredLoadingHarness,
-    /// Default lean `16`-tool execution surface on non-deferred or unknown harnesses.
-    LeanDefault,
-}
-
-/// Resolved MCP tool-surface decision produced during server initialization.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SurfaceResolution {
-    /// Active surface mode (`ExecutionOnly` = 16 tools, `FullWithPlanning` = 27 tools).
-    pub mode: ToolSurfaceMode,
-    /// Audit reason explaining why `mode` was chosen.
-    pub reason: SurfaceActivationReason,
-    /// Detected or explicitly configured harness identity, if any.
-    pub detected_harness: Option<HarnessKind>,
-    /// Whether deferred tool loading was treated as supported.
-    pub deferred_loading_supported: bool,
-}
-
-impl SurfaceResolution {
-    /// Returns `true` when all `27` tools (including `11` planning tools) are enabled.
-    #[must_use]
-    pub const fn planning_enabled(&self) -> bool {
-        self.mode.planning_enabled()
-    }
-
-    /// Expected number of visible tools in the router (`16` or `27`).
-    #[must_use]
-    pub const fn expected_tool_count(&self) -> usize {
-        self.mode.expected_tool_count()
-    }
-}
-
-/// Configuration for [`AnvilMcpServer`] initialization and surface gating.
+/// Defaults for MCP requests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpServerConfig {
-    /// Explicit CLI flag override (`Some(true)` = `--planning`, `Some(false)` = `--no-planning`).
-    pub planning_override: Option<bool>,
     /// Explicit harness identifier override (e.g., `--harness claude-code`).
     pub harness_override: Option<String>,
-    /// Explicit deferred-loading capability override (`--deferred-loading` / `--no-deferred-loading`).
-    pub deferred_loading_override: Option<bool>,
     /// Optional repository/project root override.
     pub project_root: Option<PathBuf>,
     /// Optional default actor override.
     pub actor: Option<String>,
 }
 
+/// Capture only workspace and identity inputs. Preserve native path bytes
+/// and keep environment values out of debug output.
 #[derive(Clone)]
-pub(crate) enum EnvLookup {
-    Process,
-    Snapshot(BTreeMap<String, String>),
-}
+pub(crate) struct EnvLookup(Arc<BTreeMap<&'static str, OsString>>);
 
 impl EnvLookup {
-    fn from_fn<F>(env_get: &F) -> Self
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        let mut map = BTreeMap::new();
-        for key in SNAPSHOT_ENV_KEYS {
-            if let Some(val) = env_get(key) {
-                map.insert((*key).to_owned(), val);
-            }
-        }
-        Self::Snapshot(map)
+    pub(crate) fn get_os(&self, key: &str) -> Option<OsString> {
+        self.0.get(key).cloned()
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<String> {
-        match self {
-            Self::Process => std::env::var(key).ok(),
-            Self::Snapshot(map) => map.get(key).cloned(),
-        }
+        self.get_os(key)?.into_string().ok()
     }
 }
 
 impl fmt::Debug for EnvLookup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Process => f.write_str("EnvLookup::Process"),
-            Self::Snapshot(map) => f
-                .debug_struct("EnvLookup::Snapshot")
-                .field("keys", &map.keys().collect::<Vec<_>>())
-                .finish(),
-        }
+        f.debug_set().entries(self.0.keys()).finish()
     }
-}
-
-/// Parse an optional environment value as a truthy/falsy boolean toggle.
-///
-/// - `None` / empty / whitespace-only -> `None` (unset)
-/// - `"1" | "true" | "yes" | "on"` (ASCII case-insensitive) -> `Some(true)`
-/// - `"0" | "false" | "no" | "off"` or any other non-empty value -> `Some(false)` (fail-closed)
-#[must_use]
-pub fn parse_planning_env(raw: Option<&str>) -> Option<bool> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    Some(matches!(lower.as_str(), "1" | "true" | "yes" | "on"))
 }
 
 fn env_truthy<F>(env_get: &F, key: &str) -> bool
@@ -386,7 +191,7 @@ where
     env_get(key).is_some_and(|v| !v.trim().is_empty())
 }
 
-/// Detect the active harness from an environment lookup function (`OQ001` / `OQ002`).
+/// Detect the active harness from an environment lookup function.
 ///
 /// Taking a lookup closure avoids mutating process-global environment variables
 /// in tests (preserving `unsafe_code = "forbid"` under Rust 2024).
@@ -428,185 +233,50 @@ where
     None
 }
 
-/// Resolve the active [`SurfaceResolution`] from explicit [`McpServerConfig`]
-/// overrides and an environment lookup function (`OQ002`).
-#[must_use]
-pub fn resolve_surface_with_env<F>(config: &McpServerConfig, env_get: F) -> SurfaceResolution
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let detected_harness = match config
-        .harness_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(explicit) => HarnessKind::from_name(explicit),
-        None => detect_harness_from_env(&env_get),
-    };
-
-    let harness_deferred = detected_harness
-        .as_ref()
-        .is_some_and(HarnessKind::supports_deferred_tool_loading);
-    let deferred_loading_supported = config.deferred_loading_override.unwrap_or(harness_deferred);
-
-    if let Some(planning) = config.planning_override {
-        return SurfaceResolution {
-            mode: if planning {
-                ToolSurfaceMode::FullWithPlanning
-            } else {
-                ToolSurfaceMode::ExecutionOnly
-            },
-            reason: if planning {
-                SurfaceActivationReason::CliPlanningFlag
-            } else {
-                SurfaceActivationReason::CliExecutionOnlyFlag
-            },
-            detected_harness,
-            deferred_loading_supported,
-        };
-    }
-
-    let env_raw = env_get(PLANNING_ENV_VAR);
-    if let Some(env_planning) = parse_planning_env(env_raw.as_deref()) {
-        return SurfaceResolution {
-            mode: if env_planning {
-                ToolSurfaceMode::FullWithPlanning
-            } else {
-                ToolSurfaceMode::ExecutionOnly
-            },
-            reason: if env_planning {
-                SurfaceActivationReason::PlanningEnvEnabled
-            } else {
-                SurfaceActivationReason::PlanningEnvDisabled
-            },
-            detected_harness,
-            deferred_loading_supported,
-        };
-    }
-
-    if let Some(explicit_deferred) = config.deferred_loading_override {
-        return SurfaceResolution {
-            mode: if explicit_deferred {
-                ToolSurfaceMode::FullWithPlanning
-            } else {
-                ToolSurfaceMode::ExecutionOnly
-            },
-            reason: if explicit_deferred {
-                SurfaceActivationReason::DeferredLoadingFlag
-            } else {
-                SurfaceActivationReason::LeanDefault
-            },
-            detected_harness,
-            deferred_loading_supported,
-        };
-    }
-
-    if harness_deferred {
-        return SurfaceResolution {
-            mode: ToolSurfaceMode::FullWithPlanning,
-            reason: SurfaceActivationReason::DeferredLoadingHarness,
-            detected_harness,
-            deferred_loading_supported: true,
-        };
-    }
-
-    SurfaceResolution {
-        mode: ToolSurfaceMode::ExecutionOnly,
-        reason: SurfaceActivationReason::LeanDefault,
-        detected_harness,
-        deferred_loading_supported: false,
-    }
-}
-
-/// Resolve the active [`SurfaceResolution`] using the current process environment.
-#[must_use]
-pub fn resolve_surface(config: &McpServerConfig) -> SurfaceResolution {
-    resolve_surface_with_env(config, |key| std::env::var(key).ok())
-}
-
-/// Classify a known Anvil MCP tool name into [`ToolSurface::Execution`] or
-/// [`ToolSurface::Planning`].
-#[must_use]
-pub fn classify_tool(name: &str) -> Option<ToolSurface> {
-    if EXECUTION_TOOL_NAMES.binary_search(&name).is_ok() {
-        Some(ToolSurface::Execution)
-    } else if PLANNING_TOOL_NAMES.binary_search(&name).is_ok() {
-        Some(ToolSurface::Planning)
-    } else {
-        None
-    }
-}
-
 /// Built-in Anvil State-RS MCP server backed by `rmcp 3.12` [`ToolRouter`].
 #[derive(Debug, Clone)]
 pub struct AnvilMcpServer {
     tool_router: ToolRouter<Self>,
     config: McpServerConfig,
-    resolution: SurfaceResolution,
     env: EnvLookup,
     prd_parse_cache: Arc<Mutex<BTreeMap<String, ParsedPrd>>>,
 }
 
 impl AnvilMcpServer {
-    /// Construct a new MCP server using the current process environment to
-    /// resolve deferred-loading vs. lean `16`-tool `ToolRouter` gating.
+    /// Construct a server using the current process environment.
     #[must_use]
     pub fn new(config: McpServerConfig) -> Self {
-        let resolution = resolve_surface(&config);
-        let tool_router = Self::build_tool_router(resolution.mode);
-        Self {
-            tool_router,
-            config,
-            resolution,
-            env: EnvLookup::Process,
-            prd_parse_cache: Arc::new(Mutex::new(BTreeMap::new())),
-        }
+        Self::new_with_os_env(config, |key| std::env::var_os(key))
     }
 
-    /// Construct a new MCP server with an injected environment lookup closure
-    /// for deterministic, race-free testing.
+    /// Construct a server with an isolated UTF-8 environment.
     #[must_use]
-    pub fn new_with_env<F>(config: McpServerConfig, env_get: F) -> Self
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        let env = EnvLookup::from_fn(&env_get);
-        let resolution = resolve_surface_with_env(&config, &env_get);
-        let tool_router = Self::build_tool_router(resolution.mode);
-        Self {
-            tool_router,
-            config,
-            resolution,
-            env,
-            prd_parse_cache: Arc::new(Mutex::new(BTreeMap::new())),
-        }
+    pub fn new_with_env(config: McpServerConfig, env_get: impl Fn(&str) -> Option<String>) -> Self {
+        Self::new_with_os_env(config, |key| env_get(key).map(OsString::from))
     }
 
-    /// Build the dynamic [`ToolRouter`] for a resolved [`ToolSurfaceMode`].
-    ///
-    /// - [`ToolSurfaceMode::ExecutionOnly`] registers the `16` execution tools.
-    /// - [`ToolSurfaceMode::FullWithPlanning`] merges the `11` planning tools
-    ///   onto the execution router (`27` tools total).
+    /// Capture process paths without converting non-UTF-8 values to lossy strings.
     #[must_use]
-    pub fn build_tool_router(mode: ToolSurfaceMode) -> ToolRouter<Self> {
-        let mut router = Self::execution_tool_router();
-        if mode.planning_enabled() {
-            router.merge(Self::planning_tool_router());
+    pub fn new_with_os_env(
+        config: McpServerConfig,
+        env_get: impl Fn(&str) -> Option<OsString>,
+    ) -> Self {
+        let snapshot = SNAPSHOT_ENV_KEYS
+            .iter()
+            .filter_map(|&key| env_get(key).map(|value| (key, value)))
+            .collect();
+        Self {
+            tool_router: Self::build_tool_router(),
+            config,
+            env: EnvLookup(Arc::new(snapshot)),
+            prd_parse_cache: Arc::new(Mutex::new(BTreeMap::new())),
         }
-        router
     }
 
     /// Return the server configuration.
     #[must_use]
     pub fn config(&self) -> &McpServerConfig {
         &self.config
-    }
-
-    /// Return the resolved tool-surface gating decision.
-    #[must_use]
-    pub fn surface_resolution(&self) -> &SurfaceResolution {
-        &self.resolution
     }
 
     pub(crate) fn env_lookup(&self) -> &EnvLookup {
@@ -709,58 +379,18 @@ impl AnvilMcpServer {
                 ))
             })?
     }
-
-    fn describe_surface_payload(&self) -> Value {
-        redact_json_value(&json!({
-            "ok": true,
-            "command": "describe_surface",
-            "data": {
-                "server": "anvil-mcp",
-                "version": env!("CARGO_PKG_VERSION"),
-                "mode": self.resolution.mode,
-                "reason": self.resolution.reason,
-                "detected_harness": self.resolution.detected_harness.as_ref().map(HarnessKind::as_str),
-                "deferred_loading_supported": self.resolution.deferred_loading_supported,
-                "planning_enabled": self.resolution.planning_enabled(),
-                "execution_tool_count": EXECUTION_TOOL_COUNT,
-                "planning_tool_count": PLANNING_TOOL_COUNT,
-                "total_tool_count": TOTAL_TOOL_COUNT,
-                "visible_tool_count": self.visible_tools().len(),
-                "execution_tools": EXECUTION_TOOL_NAMES,
-                "planning_tools": PLANNING_TOOL_NAMES,
-            }
-        }))
-    }
 }
 
-#[tool_router(router = execution_tool_router)]
+#[tool_router(router = build_tool_router)]
 impl AnvilMcpServer {
     #[tool(
-        name = "get_project_status",
+        name = "status",
         description = "Read high-level Anvil project status, task counts, and active claims.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn get_project_status(
-        &self,
-        Parameters(params): Parameters<ProjectScopeParams>,
-    ) -> CallToolResult {
-        self.run_blocking("get_project_status", move |server, _| {
+    async fn status(&self, Parameters(params): Parameters<ProjectScopeParams>) -> CallToolResult {
+        self.run_blocking("status", move |server, _| {
             tools::handle_get_project_status(&server, params)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "get_project_summary",
-        description = "Read a per-PRD project status rollup and readiness summary.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn get_project_summary(
-        &self,
-        Parameters(params): Parameters<ProjectScopeParams>,
-    ) -> CallToolResult {
-        self.run_blocking("get_project_summary", move |server, _| {
-            tools::handle_get_project_summary(&server, params)
         })
         .await
     }
@@ -790,80 +420,27 @@ impl AnvilMcpServer {
     }
 
     #[tool(
-        name = "get_next_task",
-        description = "Select the next ready task respecting dependencies, risk ceiling, and conflict groups.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn get_next_task(
-        &self,
-        Parameters(params): Parameters<GetNextTaskParams>,
-    ) -> CallToolResult {
-        self.run_blocking("get_next_task", move |server, now| {
-            tools::handle_get_next_task(&server, params, now)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "claim_task",
-        description = "Acquire an exclusive lease for a ready task while capturing harness/session/worktree metadata.",
+        name = "claim",
+        description = "Claim a ready task and record the harness, session and worktree.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
             open_world_hint = false
         )
     )]
-    async fn claim_task(&self, Parameters(params): Parameters<ClaimTaskParams>) -> CallToolResult {
-        self.run_blocking("claim_task", move |server, now| {
+    async fn claim(&self, Parameters(params): Parameters<ClaimTaskParams>) -> CallToolResult {
+        self.run_blocking("claim", move |server, now| {
             tools::handle_claim_task(&server, params, now)
         })
         .await
     }
 
     #[tool(
-        name = "release_task",
-        description = "Release an active task claim lease and free its conflict locks.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
+        name = "get_packet",
+        description = "Return a work packet. Use the renew parameter to extend the named claim.",
+        annotations(read_only_hint = false, open_world_hint = false)
     )]
-    async fn release_task(
-        &self,
-        Parameters(params): Parameters<ReleaseTaskParams>,
-    ) -> CallToolResult {
-        self.run_blocking("release_task", move |server, now| {
-            tools::handle_release_task(&server, params, now)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "renew_claim",
-        description = "Renew an active task claim lease when file progress or attestation is present.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn renew_claim(
-        &self,
-        Parameters(params): Parameters<RenewClaimParams>,
-    ) -> CallToolResult {
-        self.run_blocking("renew_claim", move |server, now| {
-            tools::handle_renew_claim(&server, params, now)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "generate_work_packet",
-        description = "Render the self-contained work packet for a claimed or ready task.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn generate_work_packet(
+    async fn get_packet(
         &self,
         Parameters(params): Parameters<GenerateWorkPacketParams>,
         context: RequestContext<RoleServer>,
@@ -872,144 +449,59 @@ impl AnvilMcpServer {
             tools::handle_generate_work_packet(&server, params, context.id)
         })
         .await
-        .unwrap_or_else(|error| err_result("generate_work_packet", error))
+        .unwrap_or_else(|error| err_result("get_packet", error))
     }
 
     #[tool(
-        name = "get_attempt_view",
-        description = "Read lossless claim and evidence attempt history for a task.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn get_attempt_view(
-        &self,
-        Parameters(params): Parameters<TaskReadParams>,
-    ) -> CallToolResult {
-        self.run_blocking("get_attempt_view", move |server, now| {
-            tools::handle_get_attempt_view(&server, params, now)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "read_evidence_preflight",
-        description = "Run read-only advisory evidence-gate preflight checks for a task.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn read_evidence_preflight(
-        &self,
-        Parameters(params): Parameters<TaskReadParams>,
-    ) -> CallToolResult {
-        self.run_blocking("read_evidence_preflight", move |server, now| {
-            tools::handle_read_evidence_preflight(&server, params, now)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "submit_progress",
-        description = "Record a structured progress checkpoint or generation-bound attestation against an active claim.",
+        name = "submit",
+        description = "Run verification commands and submit evidence for the claimed task at the current commit.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
             open_world_hint = false
         )
     )]
-    async fn submit_progress(
-        &self,
-        Parameters(params): Parameters<SubmitProgressParams>,
-    ) -> CallToolResult {
-        self.run_blocking("submit_progress", move |server, now| {
-            tools::handle_submit_progress(&server, params, now)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "submit_completion_evidence",
-        description = "Execute verification commands, persist lossless attempts, and submit completion evidence with structured advisory gate diagnostics.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn submit_completion_evidence(
+    async fn submit(
         &self,
         Parameters(params): Parameters<SubmitCompletionEvidenceParams>,
     ) -> CallToolResult {
-        self.run_blocking("submit_completion_evidence", move |server, now| {
+        self.run_blocking("submit", move |server, now| {
             tools::handle_submit_completion_evidence(&server, params, now)
         })
         .await
     }
 
     #[tool(
-        name = "update_task_status",
-        description = "Transition a task's status through validated state-machine rules.",
+        name = "apply",
+        description = "Apply an acceptance or rejection verdict with strict evidence-gate enforcement.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
             open_world_hint = false
         )
     )]
-    async fn update_task_status(
+    async fn apply(
         &self,
-        Parameters(params): Parameters<UpdateTaskStatusParams>,
+        Parameters(params): Parameters<ApplyReviewDecisionParams>,
     ) -> CallToolResult {
-        self.run_blocking("update_task_status", move |server, now| {
-            tools::handle_update_task_status(&server, params, now)
+        self.run_blocking("apply", move |server, now| {
+            tools::handle_apply_review_decision(&server, params, now)
         })
         .await
     }
 
     #[tool(
-        name = "check_conflicts",
-        description = "Inspect active file locks, conflict groups, and sibling claim overlap.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn check_conflicts(
-        &self,
-        Parameters(params): Parameters<CheckConflictsParams>,
-    ) -> CallToolResult {
-        self.run_blocking("check_conflicts", move |server, now| {
-            tools::handle_check_conflicts(&server, params, now)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "get_dependency_graph",
-        description = "Inspect the task dependency DAG and blocked/ready frontier.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn get_dependency_graph(
-        &self,
-        Parameters(params): Parameters<ProjectScopeParams>,
-    ) -> CallToolResult {
-        self.run_blocking("get_dependency_graph", move |server, _| {
-            tools::handle_get_dependency_graph(&server, params)
-        })
-        .await
-    }
-}
-
-#[tool_router(router = planning_tool_router)]
-impl AnvilMcpServer {
-    #[tool(
-        name = "init_project",
-        description = "Initialize Anvil State project storage and resolve canonical managed PRD path.",
+        name = "release",
+        description = "Release a claim and its locks. Forced release requires a reason.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             open_world_hint = false
         )
     )]
-    async fn init_project(
-        &self,
-        Parameters(params): Parameters<InitProjectParams>,
-    ) -> CallToolResult {
-        self.run_blocking("init_project", move |server, now| {
-            tools::handle_init_project(&server, params, now)
+    async fn release(&self, Parameters(params): Parameters<ReleaseTaskParams>) -> CallToolResult {
+        self.run_blocking("release", move |server, now| {
+            tools::handle_release_task(&server, params, now)
         })
         .await
     }
@@ -1031,162 +523,44 @@ impl AnvilMcpServer {
     }
 
     #[tool(
-        name = "assess_prd",
-        description = "Assess PRD readiness offline (lean, standard or rich). Return advisory findings, the source digest and displayable rich context.",
+        name = "show_prd",
+        description = "Show the selected managed PRD.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn assess_prd(&self, Parameters(params): Parameters<AssessPrdParams>) -> CallToolResult {
-        self.run_blocking("assess_prd", move |server, _| {
-            tools::handle_assess_prd(&server, params)
+    async fn show_prd(&self, Parameters(params): Parameters<ProjectScopeParams>) -> CallToolResult {
+        self.run_blocking("show_prd", move |server, _| {
+            tools::handle_show_prd(&server, params)
         })
         .await
-    }
-
-    #[tool(
-        name = "review_prd",
-        description = "Advance a PRD through draft -> reviewed -> approved with explicit authority.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn review_prd(&self, Parameters(params): Parameters<ReviewPrdParams>) -> CallToolResult {
-        self.run_blocking("review_prd", move |server, now| {
-            tools::handle_review_prd(&server, params, now)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "plan_tasks",
-        description = "Generate or update structured tasks and conflict files from a parsed PRD.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn plan_tasks(&self, Parameters(params): Parameters<PlanTasksParams>) -> CallToolResult {
-        self.run_blocking("plan_tasks", move |server, now| {
-            tools::handle_plan_tasks(&server, params, now)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "score_tasks",
-        description = "Compute deterministic six-dimension risk and complexity scores for tasks.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn score_tasks(
-        &self,
-        Parameters(params): Parameters<ScoreTasksParams>,
-    ) -> CallToolResult {
-        self.run_blocking("score_tasks", move |server, _| {
-            tools::handle_score_tasks(&server, params)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "review_tasks",
-        description = "Review drafted tasks and promote qualified tasks to ready status.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn review_tasks(
-        &self,
-        Parameters(params): Parameters<ReviewTasksParams>,
-    ) -> CallToolResult {
-        self.run_blocking("review_tasks", move |server, now| {
-            tools::handle_review_tasks(&server, params, now)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "apply_review_decision",
-        description = "Apply an acceptance or rejection verdict with strict evidence-gate enforcement.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn apply_review_decision(
-        &self,
-        Parameters(params): Parameters<ApplyReviewDecisionParams>,
-    ) -> CallToolResult {
-        self.run_blocking("apply_review_decision", move |server, now| {
-            tools::handle_apply_review_decision(&server, params, now)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "edit_dependencies",
-        description = "Validate and apply acyclic task dependency edge edits against the live graph.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn edit_dependencies(
-        &self,
-        Parameters(params): Parameters<EditDependenciesParams>,
-    ) -> CallToolResult {
-        self.run_blocking("edit_dependencies", move |server, _| {
-            tools::handle_edit_dependencies(&server, params)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "find_decisions",
-        description = "Extract unresolved open questions, decision markers, and assumptions from a PRD.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn find_decisions(
-        &self,
-        Parameters(params): Parameters<PrdFileParams>,
-    ) -> CallToolResult {
-        self.run_blocking("find_decisions", move |server, _| {
-            tools::handle_find_decisions(&server, params)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "describe_surface",
-        description = "Describe the active Anvil MCP tool surface, gating mode, and tool manifests.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn describe_surface(
-        &self,
-        Parameters(_params): Parameters<DescribeSurfaceParams>,
-    ) -> CallToolResult {
-        CallToolResult::structured(self.describe_surface_payload())
     }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for AnvilMcpServer {
     fn get_info(&self) -> ServerConfig {
-        let instructions = match self.resolution.mode {
-            ToolSurfaceMode::ExecutionOnly => {
-                format!(
-                    "Anvil State-RS MCP server running in lean execution mode ({EXECUTION_TOOL_COUNT} tools). Pass --planning or set ANVIL_MCP_PLANNING=1 to expose all {TOTAL_TOOL_COUNT} tools."
-                )
-            }
-            ToolSurfaceMode::FullWithPlanning => {
-                format!(
-                    "Anvil State-RS MCP server running with full execution + planning surface ({TOTAL_TOOL_COUNT} tools)."
-                )
-            }
-        };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("anvil-mcp", env!("CARGO_PKG_VERSION")))
-            .with_instructions(instructions)
+            .with_instructions(
+                "Use status to inspect the workspace and list_tasks to find available work.",
+            )
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{AnvilMcpServer, McpServerConfig};
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn environment_snapshot_keeps_native_path_bytes_without_logging_values() {
+        let path = OsString::from_vec(b"/tmp/fixture-\xff".to_vec());
+        let server = AnvilMcpServer::new_with_os_env(McpServerConfig::default(), |key| {
+            (key == "ANVIL_RS_STATE_DIR").then(|| path.clone())
+        });
+        let env = server.env_lookup();
+        assert_eq!(env.get_os("ANVIL_RS_STATE_DIR"), Some(path));
+        assert!(env.get_os("HOME").is_none());
+        assert!(!format!("{env:?}").contains("fixture"));
     }
 }

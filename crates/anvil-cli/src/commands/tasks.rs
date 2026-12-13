@@ -1554,7 +1554,7 @@ fn action_error(refusal: anvil_actions::Refusal) -> CliError {
     };
     let details = match gate {
         GateDetail::RejectedCommand(command) => json!({"rejected_command": command}),
-        GateDetail::Evidence(report) => json!(report),
+        GateDetail::Evidence(report) | GateDetail::Submission { report, .. } => json!(report),
         GateDetail::Delegated(report) => json!(report),
     };
     CliError::GateRejected {

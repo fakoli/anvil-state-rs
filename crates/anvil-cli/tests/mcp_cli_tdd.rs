@@ -1,14 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! End-to-end stdio integration & latency TDD suite for `anvil-rs mcp` (`T014.3`, `R018`, `OQ002`).
-//!
-//! Spawns the real native `anvil-rs` single binary over stdin/stdout pipes to verify:
-//! - Zero Python dependency (works with empty/python-free `PATH`),
-//! - `OQ002` dynamic 16-vs-27 tool surface gating (`--planning`, `--no-planning`,
-//!   `ANVIL_MCP_PLANNING`, `--harness`, `--deferred-loading`, `--no-deferred-loading`),
-//! - Global CLI flag propagation (`--cwd`, `--state-dir`, `--prd`, `--actor`, `--session-tag`),
-//! - Strict stdout purity (zero non-JSON-RPC bytes on stdout, fail-closed redacted stderr),
-//! - Warm stdio round-trip latency `<20 ms` p95 across `status`, `claim`, `progress`, and `submit`.
+//! Exercise the native `anvil-rs mcp` process over real JSON-RPC pipes.
+//! The CLI initializes and plans each workspace. All clients see the same tools.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -25,33 +18,17 @@ use tempfile::TempDir;
 /// benchmark never competes with concurrent multi-process spawns on 2-core CI VMs.
 static STDIO_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-const SCRUBBED_HARNESS_ENV: &[&str] = &[
-    "ANVIL_MCP_PLANNING",
-    "ANVIL_HARNESS",
-    "ANVIL_ACTOR",
-    "ANVIL_GATE_ACTOR",
-    "ANVIL_PRD",
-    "ANVIL_ROOT",
-    "ANVIL_HOME",
-    "ANVIL_RS_HOME",
-    "ANVIL_RS_STATE_DIR",
-    "ANVIL_STATE_LAYOUT",
-    "ANVIL_SESSION_ID",
-    "ANVIL_SESSION_TAG",
-    "CLAUDE_CODE",
-    "CLAUDECODE",
-    "CLAUDE_CODE_SESSION_ID",
-    "ANTIGRAVITY",
-    "ANTIGRAVITY_SESSION_ID",
-    "AGY",
-    "AGY_SESSION_ID",
-    "CODEX_CLI",
-    "CODEX_SESSION_ID",
-    "PI_CODING_AGENT",
-    "PI_SESSION_ID",
-    "PYTHONHOME",
-    "PYTHONPATH",
-];
+// Keep Git configuration, user state and harness discovery inside the fixture.
+fn isolated_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear().env("GIT_CONFIG_NOSYSTEM", "1");
+    for key in ["PATH", "SYSTEMROOT", "TMPDIR", "TMP", "TEMP"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+}
 
 fn anvil_bin() -> &'static str {
     env!("CARGO_BIN_EXE_anvil-rs")
@@ -61,7 +38,7 @@ fn build_batch_prd(task_count: usize) -> String {
     let mut prd = String::from(
         "# PRD: Stdio Latency Benchmark\n\n\
          ## Summary\n\n\
-         Verify warm stdio round-trip latency across status, claim, progress, and submit.\n\n\
+         Verify warm stdio round-trip latency across status, claim, task lookup, and submit.\n\n\
          ## Goals\n\n\
          - Maintain sub-20ms p95 warm MCP stdio round-trips.\n\n\
          ## Non-Goals\n\n\
@@ -73,7 +50,7 @@ fn build_batch_prd(task_count: usize) -> String {
          ## Requirements\n\n\
          - R001: Warm stdio handlers stay under 20ms p95.\n\n\
          ## Acceptance Criteria\n\n\
-         - All benchmark tasks transition cleanly through claim, progress, and submit.\n\n\
+         - All benchmark tasks transition cleanly through claim, task lookup, and submit.\n\n\
          ## Features\n\n\
          ### F001: Native Stdio MCP\n\n\
          Core execution handlers over stdio.\n\n\
@@ -107,14 +84,11 @@ struct StdioMcpProcess {
 
 impl StdioMcpProcess {
     fn spawn(args: &[&str], env_overrides: &[(&str, &str)], clear_path: bool) -> Self {
-        let mut cmd = Command::new(anvil_bin());
+        let mut cmd = isolated_command(anvil_bin());
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for var in SCRUBBED_HARNESS_ENV {
-            cmd.env_remove(var);
-        }
         if clear_path {
             cmd.env("PATH", "");
         }
@@ -263,16 +237,13 @@ fn make_temp_workspace() -> (TempDir, PathBuf, PathBuf) {
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&home).expect("create fake home");
-    fs::create_dir_all(repo.join(".git")).expect("create .git dir");
+    init_git_repo(&repo, &home);
     (tmp, home, repo)
 }
 
 fn run_cli(args: &[&str], home: &Path) -> std::process::Output {
-    let mut cmd = Command::new(anvil_bin());
+    let mut cmd = isolated_command(anvil_bin());
     cmd.args(args);
-    for var in SCRUBBED_HARNESS_ENV {
-        cmd.env_remove(var);
-    }
     cmd.env("HOME", home);
     cmd.output().expect("run anvil-rs cli")
 }
@@ -290,278 +261,207 @@ fn run_cli_ok(args: &[&str], home: &Path) -> Value {
 }
 
 #[test]
-fn mcp_stdio_launches_without_python_and_enforces_surface_gating() {
+fn mcp_stdio_launches_without_python_and_exposes_one_tool_set() {
     let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (_tmp, home, _repo) = make_temp_workspace();
-    let home_str = home.display().to_string();
+    let (_tmp, home, repo) = make_temp_workspace();
+    let cwd = repo.to_str().unwrap();
+    let home_env = [("HOME", home.to_str().unwrap())];
+    let legacy_env = [home_env[0], ("ANVIL_MCP_PLANNING", "1")];
+    for (args, env) in [
+        (&["--cwd", cwd, "mcp"][..], &home_env[..]),
+        (
+            &["--cwd", cwd, "mcp", "--harness", "claude-code"],
+            &home_env,
+        ),
+        (&["--cwd", cwd, "mcp", "--harness", "codex"], &legacy_env),
+    ] {
+        let mut server = StdioMcpProcess::spawn(args, env, true);
+        let tools = server.list_tools();
+        let mut names: Vec<_> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "apply",
+                "claim",
+                "get_packet",
+                "get_task",
+                "list_tasks",
+                "parse_prd",
+                "release",
+                "show_prd",
+                "status",
+                "submit",
+            ]
+        );
+        let description_chars: usize = tools
+            .iter()
+            .map(|tool| tool["description"].as_str().unwrap().chars().count())
+            .sum();
+        assert!(
+            description_chars <= 10_000,
+            "{description_chars} description characters"
+        );
 
-    // 1. Default lean surface with empty `PATH` (zero Python dependency).
-    let mut lean = StdioMcpProcess::spawn(&["mcp"], &[("HOME", &home_str)], true);
-    let lean_tools = lean.list_tools();
-    assert_eq!(
-        lean_tools.len(),
-        16,
-        "default lean mode must expose 16 tools"
-    );
-    assert!(lean_tools.iter().any(|t| t["name"] == "get_project_status"));
-    assert!(!lean_tools.iter().any(|t| t["name"] == "init_project"));
-    assert!(!lean_tools.iter().any(|t| t["name"] == "describe_surface"));
+        for name in [
+            "apply_review_decision",
+            "assess_prd",
+            "check_conflicts",
+            "claim_task",
+            "describe_surface",
+            "edit_dependencies",
+            "find_decisions",
+            "generate_work_packet",
+            "get_attempt_view",
+            "get_dependency_graph",
+            "get_next_task",
+            "get_project_status",
+            "get_project_summary",
+            "init_project",
+            "plan_tasks",
+            "read_evidence_preflight",
+            "release_task",
+            "renew_claim",
+            "review_prd",
+            "review_tasks",
+            "score_tasks",
+            "submit_completion_evidence",
+            "submit_progress",
+            "update_task_status",
+        ] {
+            let (response, _) = server.call_raw_timed(name, json!({}));
+            assert_eq!(response["error"]["code"], -32602, "{name}: {response}");
+            assert_eq!(
+                response["error"]["message"], "tool not found",
+                "{name}: {response}"
+            );
+        }
+        assert_eq!(server.shutdown_cleanly(), (String::new(), String::new()));
+    }
 
-    let (blocked_resp, _) = lean.call_raw_timed("describe_surface", json!({}));
-    assert!(
-        blocked_resp.get("error").is_some() || blocked_resp["result"]["isError"] == true,
-        "planning tool must be blocked in lean mode: {blocked_resp}"
-    );
-    let (trailing, stderr) = lean.shutdown_cleanly();
-    assert!(
-        trailing.is_empty(),
-        "unexpected trailing stdout: {trailing:?}"
-    );
-    assert!(
-        stderr.is_empty(),
-        "unexpected stderr on clean EOF: {stderr:?}"
-    );
-
-    // 2. Explicit `--planning` flag -> 27 tools.
-    let mut full = StdioMcpProcess::spawn(&["mcp", "--planning"], &[("HOME", &home_str)], true);
-    assert_eq!(full.list_tools().len(), 27);
-    let (desc, _) = full.call_ok_timed("describe_surface", json!({}));
-    assert_eq!(desc["mode"], "full_with_planning");
-    assert_eq!(desc["reason"], "cli_planning_flag");
-    assert_eq!(desc["visible_tool_count"], 27);
-    let (trailing, stderr) = full.shutdown_cleanly();
-    assert!(trailing.is_empty());
-    assert!(stderr.is_empty());
-
-    // 3. `ANVIL_MCP_PLANNING=1` env var -> 27 tools.
-    let mut env_full = StdioMcpProcess::spawn(
-        &["mcp"],
-        &[("HOME", &home_str), ("ANVIL_MCP_PLANNING", "1")],
-        true,
-    );
-    assert_eq!(env_full.list_tools().len(), 27);
-    let (desc, _) = env_full.call_ok_timed("describe_surface", json!({}));
-    assert_eq!(desc["reason"], "planning_env_enabled");
-    let _ = env_full.shutdown_cleanly();
-
-    // 4. `--harness claude-code` (deferred-loading harness) -> 27 tools automatically.
-    let mut claude = StdioMcpProcess::spawn(
-        &["mcp", "--harness", "claude-code"],
-        &[("HOME", &home_str)],
-        true,
-    );
-    assert_eq!(claude.list_tools().len(), 27);
-    let (desc, _) = claude.call_ok_timed("describe_surface", json!({}));
-    assert_eq!(desc["reason"], "deferred_loading_harness");
-    assert_eq!(desc["detected_harness"], "claude-code");
-    assert_eq!(desc["deferred_loading_supported"], true);
-    let _ = claude.shutdown_cleanly();
-
-    // 5. `--harness claude-code --no-deferred-loading` -> 16 tools.
-    let mut no_defer = StdioMcpProcess::spawn(
-        &["mcp", "--harness", "claude-code", "--no-deferred-loading"],
-        &[("HOME", &home_str)],
-        true,
-    );
-    assert_eq!(no_defer.list_tools().len(), 16);
-    let _ = no_defer.shutdown_cleanly();
-
-    // 6. `--harness codex --deferred-loading` -> 27 tools.
-    let mut force_defer = StdioMcpProcess::spawn(
-        &["mcp", "--harness", "codex", "--deferred-loading"],
-        &[("HOME", &home_str)],
-        true,
-    );
-    assert_eq!(force_defer.list_tools().len(), 27);
-    let (desc, _) = force_defer.call_ok_timed("describe_surface", json!({}));
-    assert_eq!(desc["reason"], "deferred_loading_flag");
-    let _ = force_defer.shutdown_cleanly();
-
-    // 7. `--harness claude-code --no-planning` -> 16 tools (`--no-planning` overrides everything).
-    let mut no_plan = StdioMcpProcess::spawn(
-        &["mcp", "--harness", "claude-code", "--no-planning"],
-        &[("HOME", &home_str), ("ANVIL_MCP_PLANNING", "1")],
-        true,
-    );
-    assert_eq!(no_plan.list_tools().len(), 16);
-    let _ = no_plan.shutdown_cleanly();
-
-    // 8. `anvil-rs describe` auto-publishes the `mcp` command and its `OQ002` flags.
-    let describe_out = run_cli_ok(&["describe"], &home);
-    let cmds = describe_out["data"]["commands"]
+    let manifest = run_cli_ok(&["describe"], &home);
+    let mcp = manifest["data"]["commands"]
         .as_array()
-        .expect("describe commands");
-    let mcp_cmd = cmds
+        .unwrap()
         .iter()
-        .find(|c| c["path"] == "mcp")
-        .expect("describe must expose `mcp` subcommand");
-    let flags: Vec<&str> = mcp_cmd["flags"]
+        .find(|command| command["path"] == "mcp")
+        .unwrap();
+    let flags: Vec<_> = mcp["flags"]
         .as_array()
-        .expect("mcp flags")
+        .unwrap()
         .iter()
-        .filter_map(|f| f["long"].as_str())
+        .filter_map(|flag| flag["long"].as_str())
         .collect();
-    for expected in [
+    assert!(flags.contains(&"harness"));
+    for retired in [
         "planning",
         "no-planning",
-        "harness",
         "deferred-loading",
         "no-deferred-loading",
     ] {
+        assert!(!flags.contains(&retired), "{flags:?}");
+        let flag = format!("--{retired}");
+        let output = run_cli(&["mcp", &flag], &home);
+        assert!(!output.status.success(), "{flag}");
+        assert!(output.stdout.is_empty(), "{flag}");
         assert!(
-            flags.contains(&expected),
-            "`describe` missing `mcp --{expected}`; flags={flags:?}"
+            String::from_utf8_lossy(&output.stderr).contains(&flag),
+            "{output:?}"
         );
     }
 }
 
 #[test]
-fn mcp_stdio_assessment_matches_cli_profiles_sources_and_errors() {
+fn mcp_stdio_shows_only_verified_prd_context_like_the_cli() {
     let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_tmp, home, repo) = make_temp_workspace();
     let cwd = repo.to_str().unwrap();
-    let mut server = StdioMcpProcess::spawn(
-        &["--cwd", cwd, "mcp", "--planning"],
-        &[("HOME", home.to_str().unwrap())],
-        false,
-    );
     let cli = |args: &[&str]| {
         run_cli_ok(&[&["--cwd", cwd, "--json"][..], args].concat(), &home)["data"].clone()
     };
-    let manifest = cli(&["describe"]);
-    let tools = server.list_tools();
-    let assess = tools
-        .iter()
-        .find(|tool| tool["name"] == "assess_prd")
-        .unwrap();
-    let profile = &assess["inputSchema"]["properties"]["profile"];
-    for path in ["prd assess", "prd template"] {
-        let command = manifest["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["path"] == path)
-            .unwrap();
-        let flag = command["flags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["long"] == "profile")
-            .unwrap();
-        assert_eq!(flag["possible_values"], profile["enum"]);
-    }
-
-    let lean = "# Project: Draft\n## Summary\nSave work.\n## Goals\n- Keep changes.\n## Requirements\n- R001: Preserve drafts.\n";
-    let rich = format!(
-        "{lean}\n## Target Users & Journeys\nOperators review saved drafts.\n\n## Architecture & Technical Constraints\n### Layout\n**Requirements:** R001\n\n```text\nsrc/\n    editor.rs\n```\n[Map](docs/map.svg)\n"
-    );
-    fs::write(repo.join("prd.md"), lean).unwrap();
-    fs::write(repo.join("release.md"), &rich).unwrap();
-    let draft = cli(&["prd", "assess", "--file", "prd.md"]);
-    let (mcp_draft, _) = server.call_ok_timed("assess_prd", json!({"file":"prd.md"}));
-    assert_eq!(draft["report"], mcp_draft["report"]);
-    assert_eq!(draft["source_sha256"], mcp_draft["source_sha256"]);
-    assert!(!home.join(".anvil-rs").exists());
-    assert!(!repo.join(".anvil-rs").exists());
-
-    let (init, _) = server.call_ok_timed("init_project", json!({"name":"Readiness"}));
+    let init = cli(&["init"]);
     let state = Path::new(init["state_dir"].as_str().unwrap());
-    let (parsed, _) = server.call_ok_timed("parse_prd", json!({"id":"v4", "file":"release.md"}));
-    let shown = cli(&["prd", "show", "--id", "v4"]);
-    assert_eq!(
-        shown["rich_context"],
-        json!(anvil_core::parse_prd(&rich).unwrap().rich_context)
+    let mut server = StdioMcpProcess::spawn(
+        &["--cwd", cwd, "mcp"],
+        &[("HOME", home.to_str().unwrap())],
+        false,
     );
+    let rich = concat!(
+        "# Project: Draft\n## Summary\nSave work.\n## Goals\n- Keep changes.\n",
+        "## Requirements\n- R001: Preserve drafts.\n\n",
+        "## Target Users & Journeys\nOperators review saved drafts.\n\n",
+        "## Architecture & Technical Constraints\n### Layout\n**Requirements:** R001\n\n",
+        "```text\nsrc/\n    editor.rs\n```\n[Map](docs/map.svg)\n",
+    );
+    fs::write(repo.join("release.md"), rich).unwrap();
+    let (parsed, _) = server.call_ok_timed("parse_prd", json!({"id":"v4", "file":"release.md"}));
     let managed = Path::new(parsed["managed_prd_path"].as_str().unwrap());
+    assert_eq!(fs::read_to_string(managed).unwrap(), rich);
     let snapshot = || ["events.jsonl", "state.db"].map(|name| fs::read(state.join(name)).unwrap());
     let before = snapshot();
 
-    for (file, source) in [(None, rich.as_str()), (Some("prd.md"), lean)] {
-        for selected in [None, Some("lean"), Some("standard"), Some("rich")] {
-            let mut args = vec!["prd", "assess"];
-            let mut params = json!({});
-            if let Some(path) = file {
-                args.extend(["--id", "default", "--file", path]);
-                params = json!({"id":"default", "file":path});
-            }
-            if let Some(name) = selected {
-                args.extend(["--profile", name]);
-                params["profile"] = json!(name);
-            }
-            let expected = cli(&args);
-            let (actual, _) = server.call_ok_timed("assess_prd", params);
-            for key in [
-                "report",
-                "prd_id",
-                "source_path",
-                "source_sha256",
-                "advisory_only",
-            ] {
-                assert_eq!(actual[key], expected[key], "{key} {args:?}");
-            }
-            assert_eq!(actual["report"]["profile"], selected.unwrap_or("standard"));
-            assert_eq!(
-                actual["source_sha256"],
-                anvil_core::sha256_hex(source.as_bytes())
-            );
-            if file.is_none() {
-                assert_eq!(actual["prd_id"], "PRD-v4");
-                assert_eq!(actual["rich_context"], shown["rich_context"]);
-            } else {
-                assert_eq!(actual["rich_context"], json!({"sections":[]}));
-            }
+    let mut check_display = |context: Value| {
+        let expected = cli(&["prd", "show", "--id", "v4"]);
+        let (shown, _) = server.call_ok_timed("show_prd", json!({"prd":"v4"}));
+        for (field, value) in expected.as_object().unwrap() {
+            assert_eq!(shown.get(field), Some(value), "{field}");
         }
-    }
-
-    assert_eq!(fs::read_to_string(managed).unwrap(), rich);
+        assert_eq!(shown["title"], expected["lineage"]["title"]);
+        assert_eq!(shown["status"], expected["lineage"]["status"]);
+        assert_eq!(
+            shown["source_sha256"],
+            anvil_core::sha256_hex(rich.as_bytes())
+        );
+        assert_eq!(shown["rich_context"], context);
+    };
+    check_display(json!(anvil_core::parse_prd(rich).unwrap().rich_context));
+    fs::write(managed, "stale").unwrap();
+    check_display(Value::Null);
     fs::remove_file(managed).unwrap();
+    check_display(Value::Null);
+
     fs::write(
         repo.join("invalid.md"),
         format!("{rich}\n## Target Users & Journeys\nDuplicate.\n"),
     )
     .unwrap();
-    for (flag, value, code) in [
-        ("profile", "release", "invalid_input"),
-        ("prd", "", "invalid_input"),
-        ("prd", "  ", "invalid_input"),
-        ("id", "", "invalid_input"),
-        ("id", "  ", "invalid_input"),
-        ("id", "v4", "not_found"),
-        ("prd", "v4", "not_found"),
-        ("file", "absent.md", "io_error"),
-        ("file", "invalid.md", "prd_parse_failed"),
+    for (file, code) in [
+        ("absent.md", "io_error"),
+        ("invalid.md", "prd_parse_failed"),
     ] {
         let out = run_cli(
             &[
-                "--cwd",
-                cwd,
-                "--json",
-                "prd",
-                "assess",
-                &format!("--{flag}"),
-                value,
+                "--cwd", cwd, "--json", "prd", "parse", "--id", "v4", "--file", file,
             ],
             &home,
         );
         assert!(!out.status.success());
         let expected: Value = serde_json::from_slice(&out.stdout).unwrap();
-        let (response, _) = server.call_raw_timed("assess_prd", json!({(flag):value}));
+        let (response, _) = server.call_raw_timed("parse_prd", json!({"id":"v4", "file":file}));
         let error = &response["result"]["structuredContent"]["error"];
         assert_eq!(error["code"], code, "{response}");
-        assert_eq!(*error, expected["error"]);
+        assert_eq!(error["code"], expected["error"]["code"]);
     }
-    let (fallback, _) = server.call_ok_timed("assess_prd", json!({}));
-    assert_eq!(fallback["prd_id"], "PRD-default");
-    assert_eq!(
-        fallback["source_sha256"],
-        anvil_core::sha256_hex(lean.as_bytes())
-    );
-    let (explicit, _) = server.call_ok_timed("assess_prd", json!({"id":"v4", "file":"release.md"}));
-    assert_eq!(explicit["source_sha256"], shown["source_sha256"]);
-    assert_eq!(explicit["rich_context"], shown["rich_context"]);
     assert_eq!(server.shutdown_cleanly(), (String::new(), String::new()));
     assert_eq!(snapshot(), before);
     assert!(!managed.exists());
+}
+
+fn approve_and_plan(global: &[&str], home: &Path) {
+    for step in [
+        &["prd", "review"][..],
+        &["prd", "review", "--approve"],
+        &["plan"],
+        &["review", "tasks", "--ready"],
+    ] {
+        run_cli_ok(
+            &[global, &["--json", "--actor", "human:lead"], step].concat(),
+            home,
+        );
+    }
 }
 
 #[test]
@@ -576,65 +476,69 @@ fn mcp_stdio_honors_global_cli_flags_and_fails_closed_without_polluting_stdout()
     let prd_path = repo.join("prd.md");
     fs::write(&prd_path, build_batch_prd(1)).expect("write prd");
 
-    // 1. Propagate `--cwd`, `--state-dir`, `--prd`, `--actor`, `--session-tag`, `--harness` into MCP calls.
+    let global: &[&str] = &[
+        "--cwd",
+        &repo_str,
+        "--state-dir",
+        &custom_state_str,
+        "--prd",
+        "feature-x",
+    ];
+    run_cli_ok(&[global, &["--json", "init"]].concat(), &home);
     let mut proc = StdioMcpProcess::spawn(
         &[
-            "--cwd",
-            &repo_str,
-            "--state-dir",
-            &custom_state_str,
-            "--prd",
-            "feature-x",
-            "--actor",
-            "cli-mcp-actor",
-            "--session-tag",
-            "loop-cli",
-            "mcp",
-            "--planning",
-            "--harness",
-            "agy",
-        ],
+            global,
+            &[
+                "--actor",
+                "cli-mcp-actor",
+                "--session-tag",
+                "loop-cli",
+                "mcp",
+                "--harness",
+                "agy",
+            ],
+        ]
+        .concat(),
         &[("HOME", &home_str)],
         false,
     );
-
-    let (init_data, _) = proc.call_ok_timed("init_project", json!({ "name": "Global Flags Demo" }));
-    assert_eq!(init_data["state_dir"], custom_state_str);
-
-    let (parsed, _) = proc.call_ok_timed(
-        "parse_prd",
-        json!({ "file": prd_path.display().to_string() }),
-    );
+    let (parsed, _) = proc.call_ok_timed("parse_prd", json!({ "file": prd_path }));
     assert_eq!(parsed["prd_id"], "PRD-feature-x");
+    approve_and_plan(global, &home);
 
-    proc.call_ok_timed("review_prd", json!({}));
-    proc.call_ok_timed(
-        "review_prd",
-        json!({ "approve": true, "actor": "human:lead" }),
-    );
-    proc.call_ok_timed("plan_tasks", json!({}));
-    proc.call_ok_timed("review_tasks", json!({ "ready": true }));
+    let (list, _) = proc.call_ok_timed("list_tasks", json!({}));
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["tasks"][0]["task_id"], "feature-x:T001");
+    let (claimed, _) = proc.call_ok_timed("claim", json!({ "task_id": "T001" }));
+    let claim = &claimed["claim"];
+    assert_eq!(claim["task_id"], "feature-x:T001");
+    assert_eq!(claim["holder"], "cli-mcp-actor");
+    assert_eq!(claim["harness_name"], "antigravity");
+    assert_eq!(claim["session_tag"], "loop-cli");
 
-    let (claimed, _) = proc.call_ok_timed("claim_task", json!({ "task_id": "T001" }));
-    assert_eq!(claimed["claim"]["task_id"], "feature-x:T001");
-    assert_eq!(claimed["claim"]["holder"], "cli-mcp-actor");
-    assert_eq!(claimed["claim"]["harness_name"], "antigravity");
-    assert_eq!(claimed["claim"]["session_tag"], "loop-cli");
-
-    let (status, _) = proc.call_ok_timed("get_project_status", json!({}));
+    let (status, _) = proc.call_ok_timed("status", json!({}));
     assert_eq!(status["state_dir"], custom_state_str);
     assert_eq!(status["active_claims_count"], 1);
-    let (trailing, stderr) = proc.shutdown_cleanly();
-    assert!(trailing.is_empty());
-    assert!(stderr.is_empty());
+    let (packet, _) = proc.call_ok_timed(
+        "get_packet",
+        json!({"task_id": "T001", "write_to_packets_dir": true}),
+    );
+    assert_eq!(packet["task_id"], "feature-x:T001");
+    let written = Path::new(packet["written_path"].as_str().unwrap());
+    assert!(written.starts_with(custom_state.join("packets")));
+    assert_eq!(fs::read_to_string(written).unwrap(), packet["markdown"]);
 
-    // 2. Invalid `--cwd` with `--json` MUST emit ZERO bytes on stdout and redacted error on stderr.
+    proc.call_ok_timed("release", json!({"claim_id":claim["claim_id"]}));
+    let (after, _) = proc.call_ok_timed("status", json!({}));
+    assert_eq!(after["active_claims_count"], 0);
+    let (applied, _) = proc.call_ok_timed("apply", json!({"task_id":"T001", "supersede":true}));
+    assert_eq!(applied["closed"].as_array().unwrap().len(), 1);
+    assert_eq!(proc.shutdown_cleanly(), (String::new(), String::new()));
+
+    // Invalid `--cwd` with `--json` MUST emit ZERO bytes on stdout and redacted error on stderr.
     let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
     let bad_cwd = format!("/nonexistent/{secret}/repo");
-    let out_bad_cwd = Command::new(anvil_bin())
-        .args(["--json", "--cwd", &bad_cwd, "mcp"])
-        .output()
-        .expect("run bad cwd mcp");
+    let out_bad_cwd = run_cli(&["--json", "--cwd", &bad_cwd, "mcp"], &home);
     assert!(!out_bad_cwd.status.success());
     assert!(
         out_bad_cwd.stdout.is_empty(),
@@ -648,11 +552,8 @@ fn mcp_stdio_honors_global_cli_flags_and_fails_closed_without_polluting_stdout()
         "missing redaction: {stderr_cwd}"
     );
 
-    // 3. Invalid secret-like `--harness` fails closed on stderr with zero stdout bytes.
-    let out_bad_harness = Command::new(anvil_bin())
-        .args(["--json", "mcp", "--harness", secret])
-        .output()
-        .expect("run bad harness mcp");
+    // Invalid secret-like `--harness` fails closed on stderr with zero stdout bytes.
+    let out_bad_harness = run_cli(&["--json", "mcp", "--harness", secret], &home);
     assert!(!out_bad_harness.status.success());
     assert!(out_bad_harness.stdout.is_empty());
     let stderr_harness = String::from_utf8_lossy(&out_bad_harness.stderr);
@@ -660,21 +561,65 @@ fn mcp_stdio_honors_global_cli_flags_and_fails_closed_without_polluting_stdout()
         !stderr_harness.contains(secret),
         "secret leaked in --harness error: {stderr_harness}"
     );
+}
 
-    // 4. Conflicting flags `--planning --no-planning` rejected by clap cleanly.
-    let out_conflict = Command::new(anvil_bin())
-        .args(["mcp", "--planning", "--no-planning"])
-        .output()
-        .expect("run conflicting flags");
-    assert!(!out_conflict.status.success());
-    assert!(out_conflict.stdout.is_empty());
+#[test]
+fn mcp_stdio_rejects_unknown_fields_before_mutating_state_or_running_commands() {
+    let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, home, repo) = make_temp_workspace();
+    let cwd = repo.to_str().unwrap();
+    fs::write(repo.join("prd.md"), build_batch_prd(2)).unwrap();
+    let init = run_cli_ok(&["--cwd", cwd, "--json", "init"], &home);
+    let state = Path::new(init["data"]["state_dir"].as_str().unwrap());
+    run_cli_ok(&["--cwd", cwd, "--json", "prd", "parse"], &home);
+    approve_and_plan(&["--cwd", cwd], &home);
+    let mut server = StdioMcpProcess::spawn(
+        &["--cwd", cwd, "--actor", "worker", "mcp"],
+        &[("HOME", home.to_str().unwrap())],
+        false,
+    );
+    let (claimed, _) = server.call_ok_timed("claim", json!({"task_id":"T001"}));
+    let claim_id = &claimed["claim"]["claim_id"];
+    let checkout = Path::new(claimed["worktree_path"].as_str().unwrap());
+    let before = hash_tree(state);
+    for (name, mut args) in [
+        ("status", json!({})),
+        ("show_prd", json!({})),
+        ("list_tasks", json!({})),
+        ("get_task", json!({"task_id":"T001"})),
+        ("claim", json!({"task_id":"T002"})),
+        (
+            "get_packet",
+            json!({"task_id":"T001", "write_to_packets_dir":true}),
+        ),
+        ("parse_prd", json!({"id":"another","file":"prd.md"})),
+        (
+            "submit",
+            json!({"task_id":"T001","claim":claim_id,"cwd":checkout,"commands":["touch unexpected"]}),
+        ),
+        ("release", json!({"claim_id":claim_id})),
+        ("apply", json!({"task_id":"T002","supersede":true})),
+    ] {
+        args["unexpected"] = json!(true);
+        let (response, _) = server.call_raw_timed(name, args);
+        assert_eq!(response["result"]["isError"], true, "{name}: {response}");
+        assert!(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unknown field"),
+            "{name}: {response}"
+        );
+        assert_eq!(hash_tree(state), before, "{name} changed state");
+    }
+    assert!(!checkout.join("unexpected").exists());
+    assert_eq!(server.shutdown_cleanly(), (String::new(), String::new()));
 }
 
 #[test]
 fn mcp_submits_the_exact_task_recovered_by_the_cli() {
     let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_tmp, home, repo) = make_temp_workspace();
-    fs::remove_dir(repo.join(".git")).unwrap();
     fs::write(repo.join("prd.md"), build_batch_prd(1)).unwrap();
     let cwd = repo.to_str().unwrap();
     let cli = |actor, args: &[&str]| {
@@ -682,16 +627,9 @@ fn mcp_submits_the_exact_task_recovered_by_the_cli() {
         command.extend_from_slice(args);
         run_cli_ok(&command, &home)
     };
-    for args in [
-        &["init"][..],
-        &["prd", "parse"],
-        &["prd", "review"],
-        &["prd", "review", "--approve"],
-        &["plan"],
-        &["review", "tasks", "--ready"],
-    ] {
-        cli("human:lead", args);
-    }
+    let init = cli("human:lead", &["init"]);
+    cli("human:lead", &["prd", "parse"]);
+    approve_and_plan(&["--cwd", cwd], &home);
     cli("worker", &["claim", "T001", "--claim-id", "CLM-FIRST"]);
     cli(
         "human:lead",
@@ -711,6 +649,15 @@ fn mcp_submits_the_exact_task_recovered_by_the_cli() {
         ],
     );
     let claim = &recovered["data"]["claim"]["claim_id"];
+    let checkout = Path::new(recovered["data"]["worktree_path"].as_str().unwrap());
+    git(
+        checkout,
+        &home,
+        &["commit", "--allow-empty", "-m", "recovered work"],
+    );
+    let head = git(checkout, &home, &["rev-parse", "HEAD"]);
+    assert_ne!(head, git(&repo, &home, &["rev-parse", "HEAD"]));
+
     let mut client = StdioMcpProcess::spawn(
         &["--cwd", cwd, "--actor", "worker", "mcp"],
         &[("HOME", home.to_str().unwrap())],
@@ -718,17 +665,20 @@ fn mcp_submits_the_exact_task_recovered_by_the_cli() {
     );
     let (task, _) = client.call_ok_timed("get_task", json!({"task_id":"T001","prd":"PRD-default"}));
     assert_eq!(task["active_claim"]["claim_id"], *claim);
-    client.call_ok_timed(
-        "submit_progress",
-        json!({"task_id":"T001","prd":"PRD-default","claim":claim,
-        "phase":"build","summary":"checked identity","files":["src/bench_001.rs"]}),
-    );
     let (submitted, _) = client.call_ok_timed(
-        "submit_completion_evidence",
-        json!({"task_id":"T001","prd":"PRD-default","claim":claim,"commands":[":"]}),
+        "submit",
+        json!({"task_id":"T001","prd":"PRD-default","claim":claim,"commands":[":"],"cwd":checkout}),
     );
     assert_eq!(submitted["status"], "needs_review");
-    client.shutdown_cleanly();
+    assert_eq!(submitted["claim_id"], *claim);
+    assert_eq!(submitted["commit_sha"], head);
+    assert_eq!(client.shutdown_cleanly(), (String::new(), String::new()));
+    let state = Path::new(init["data"]["state_dir"].as_str().unwrap());
+    let events = fs::read_to_string(state.join("events.jsonl")).unwrap();
+    let event: Value = serde_json::from_str(events.lines().last().unwrap()).unwrap();
+    assert_eq!(event["payload"]["data"]["commit_sha"], head);
+    assert_eq!(event["id"], submitted["event_id"]);
+    assert!(!events.contains("claim_progress_recorded"));
     let sibling = cli("worker", &["show", "default:T001"]);
     assert_eq!(sibling["data"], before["data"]);
 }
@@ -749,200 +699,86 @@ fn mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95() {
     let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     const WARMUP_ROUNDS: usize = 1;
     const TOTAL_TASKS: usize = WARMUP_ROUNDS + MEASURED_ROUNDS;
-    let (_tmp, home, repo) = make_temp_workspace();
-    let home_str = home.display().to_string();
-    let repo_str = repo.display().to_string();
+    let (tmp, home, repo) = make_temp_workspace();
+    fs::write(repo.join("prd.md"), build_batch_prd(TOTAL_TASKS)).expect("write batch prd");
+    git(&repo, &home, &["add", "prd.md"]);
+    git(&repo, &home, &["commit", "-q", "-m", "benchmark"]);
+    let head = git(&repo, &home, &["rev-parse", "HEAD"]);
 
-    let prd_path = repo.join("prd.md");
-    fs::write(&prd_path, build_batch_prd(TOTAL_TASKS)).expect("write batch prd");
-
-    // Prepare project using the same single native `anvil-rs` CLI binary (zero version skew).
-    run_cli_ok(
-        &[
-            "--cwd",
-            &repo_str,
-            "--json",
-            "init",
-            "--name",
-            "Latency Demo",
-        ],
-        &home,
-    );
-    run_cli_ok(
-        &[
-            "--cwd",
-            &repo_str,
-            "--json",
-            "prd",
-            "parse",
-            "--file",
-            &prd_path.display().to_string(),
-        ],
-        &home,
-    );
-    run_cli_ok(&["--cwd", &repo_str, "--json", "prd", "review"], &home);
-    run_cli_ok(
-        &[
-            "--cwd",
-            &repo_str,
-            "--actor",
-            "human:lead",
-            "--json",
-            "prd",
-            "review",
-            "--approve",
-        ],
-        &home,
-    );
-    run_cli_ok(&["--cwd", &repo_str, "--json", "plan"], &home);
-    run_cli_ok(
-        &["--cwd", &repo_str, "--json", "review", "tasks", "--ready"],
-        &home,
-    );
-
-    // Launch a single persistent lean-mode `anvil-rs mcp` stdio server.
+    let cwd = repo.to_str().unwrap();
+    run_cli_ok(&["--cwd", cwd, "--json", "init"], &home);
+    run_cli_ok(&["--cwd", cwd, "--json", "prd", "parse"], &home);
+    approve_and_plan(&["--cwd", cwd], &home);
     let mut proc = StdioMcpProcess::spawn(
-        &["--cwd", &repo_str, "--actor", "bench-agent", "mcp"],
-        &[("HOME", &home_str)],
+        &["--cwd", cwd, "--actor", "bench-agent", "mcp"],
+        &[("HOME", home.to_str().unwrap())],
         false,
     );
 
-    // Warm up one complete round across all 4 handlers (status, claim, progress, submit)
-    // so SQLite WAL pages, tokio blocking worker pool, PRD cache, and `/bin/sh` are hot.
-    let (warm_status, _) = proc.call_ok_timed("get_project_status", json!({}));
-    assert_eq!(warm_status["task_total"], TOTAL_TASKS);
-    proc.call_ok_timed("claim_task", json!({ "task_id": "T001" }));
-    proc.call_ok_timed(
-        "submit_progress",
-        json!({
-            "task_id": "T001",
-            "phase": "implement",
-            "summary": "warm-up checkpoint",
-            "files": ["src/bench_001.rs"]
-        }),
-    );
-    proc.call_ok_timed(
-        "submit_completion_evidence",
-        json!({
-            "task_id": "T001",
-            "commands": [":"],
-            "files_changed": ["src/bench_001.rs"]
-        }),
-    );
-
-    let mut status_samples = Vec::with_capacity(MEASURED_ROUNDS);
-    let mut claim_samples = Vec::with_capacity(MEASURED_ROUNDS);
-    let mut progress_samples = Vec::with_capacity(MEASURED_ROUNDS);
-    let mut submit_samples = Vec::with_capacity(MEASURED_ROUNDS);
-    let mut all_samples = Vec::with_capacity(MEASURED_ROUNDS * 4);
-
-    for idx in (WARMUP_ROUNDS + 1)..=TOTAL_TASKS {
+    let mut samples = ["status", "claim", "get_task", "submit"]
+        .map(|name| (name, Vec::with_capacity(MEASURED_ROUNDS)));
+    let mut all_samples = Vec::with_capacity(MEASURED_ROUNDS * samples.len());
+    for idx in 1..=TOTAL_TASKS {
         let task_id = format!("T{idx:03}");
-        let file_path = format!("src/bench_{idx:03}.rs");
-
-        let (st, dt_status) = proc.call_ok_timed("get_project_status", json!({}));
-        assert_eq!(st["task_total"], TOTAL_TASKS);
-        status_samples.push(dt_status);
-        all_samples.push(dt_status);
-
-        let (cl, dt_claim) = proc.call_ok_timed("claim_task", json!({ "task_id": task_id }));
-        let claim_id = cl["claim"]["claim_id"].as_str().expect("claim_id");
-        assert!(!claim_id.is_empty());
-        claim_samples.push(dt_claim);
-        all_samples.push(dt_claim);
-
-        let (pr, dt_progress) = proc.call_ok_timed(
-            "submit_progress",
-            json!({
-                "task_id": task_id,
-                "phase": "implement",
-                "summary": "warm latency checkpoint",
-                "files": [file_path]
-            }),
+        // Pending reviews retain their checkouts. Each claim validates its
+        // own linked worktree, prepared before timing the stdio round trip.
+        let checkout = tmp.path().join(format!("checkout-{idx}"));
+        add_linked_checkout(&repo, &home, &checkout);
+        let (status, status_time) = proc.call_ok_timed("status", json!({}));
+        assert_eq!(status["task_total"], TOTAL_TASKS);
+        let (claimed, claim_time) =
+            proc.call_ok_timed("claim", json!({"task_id":task_id,"cwd":checkout}));
+        let claim_id = claimed["claim"]["claim_id"].as_str().unwrap();
+        assert_eq!(
+            Path::new(claimed["worktree_path"].as_str().unwrap()),
+            checkout.canonicalize().unwrap()
         );
-        assert_eq!(pr["attested"], false);
-        progress_samples.push(dt_progress);
-        all_samples.push(dt_progress);
-
-        let (sub, dt_submit) = proc.call_ok_timed(
-            "submit_completion_evidence",
+        let (task, task_time) = proc.call_ok_timed("get_task", json!({"task_id":task_id}));
+        assert_eq!(task["active_claim"]["claim_id"], claim_id);
+        let (submitted, submit_time) = proc.call_ok_timed(
+            "submit",
             json!({
                 "task_id": task_id,
+                "cwd": checkout,
                 "commands": [":"],
-                "files_changed": [file_path]
+                "files_changed": [format!("src/bench_{idx:03}.rs")]
             }),
         );
-        assert_eq!(sub["status"], "needs_review");
-        assert_eq!(sub["advisory_only"], true);
-        assert!(sub["evidence_gate"].is_object());
-        submit_samples.push(dt_submit);
-        all_samples.push(dt_submit);
+        assert_eq!(submitted["status"], "needs_review");
+        assert_eq!(submitted["commit_sha"], head);
+        assert_eq!(submitted["advisory_only"], true);
+        assert!(submitted["evidence_gate_preview"].is_object());
+        assert_eq!(
+            submitted["evidence_gate"],
+            submitted["evidence_gate_preview"]
+        );
+        if idx > WARMUP_ROUNDS {
+            let durations = [status_time, claim_time, task_time, submit_time];
+            for ((_, timings), duration) in samples.iter_mut().zip(durations) {
+                timings.push(duration);
+            }
+            all_samples.extend(durations);
+        }
     }
+    assert_eq!(proc.shutdown_cleanly(), (String::new(), String::new()));
 
-    let (trailing, stderr) = proc.shutdown_cleanly();
-    assert!(trailing.is_empty());
-    assert!(stderr.is_empty());
-
-    let p50_status = percentile_ms(&status_samples, 0.50);
-    let p95_status = percentile_ms(&status_samples, 0.95);
-    let p50_claim = percentile_ms(&claim_samples, 0.50);
-    let p95_claim = percentile_ms(&claim_samples, 0.95);
-    let p50_progress = percentile_ms(&progress_samples, 0.50);
-    let p95_progress = percentile_ms(&progress_samples, 0.95);
-    let p50_submit = percentile_ms(&submit_samples, 0.50);
-    let p95_submit = percentile_ms(&submit_samples, 0.95);
     let p95_all = percentile_ms(&all_samples, 0.95);
-
-    eprintln!(
-        "warm stdio (ms): all_p95={p95_all:.2} status={p50_status:.2}/{p95_status:.2} claim={p50_claim:.2}/{p95_claim:.2} progress={p50_progress:.2}/{p95_progress:.2} submit={p50_submit:.2}/{p95_submit:.2}"
-    );
-
-    // Combined p95 across all warm calls (`status`, `claim`, `progress`, `submit`)
-    // MUST stay strictly `<20 ms` in BOTH debug and release builds.
+    eprintln!("warm stdio (ms): all_p95={p95_all:.2}");
+    for (name, timings) in samples {
+        let median = percentile_ms(&timings, 0.50);
+        let p95 = percentile_ms(&timings, 0.95);
+        eprintln!("{name} median={median:.2} ms p95={p95:.2} ms");
+        assert!(median < 20.0, "{name} median ({median:.2} ms) >= 20 ms");
+        #[cfg(not(debug_assertions))]
+        assert!(p95 < 20.0, "{name} release p95 ({p95:.2} ms) >= 20 ms");
+    }
     assert!(
         p95_all < 20.0,
-        "combined warm stdio round-trip p95 ({p95_all:.2} ms) exceeded 20 ms budget \
-         (status={p50_status:.2}/{p95_status:.2}, claim={p50_claim:.2}/{p95_claim:.2}, \
-          progress={p50_progress:.2}/{p95_progress:.2}, submit={p50_submit:.2}/{p95_submit:.2})"
+        "combined warm stdio round-trip p95 ({p95_all:.2} ms) exceeded 20 ms budget"
     );
-    assert!(
-        p50_status < 20.0,
-        "status median ({p50_status:.2} ms) >= 20 ms"
-    );
-    assert!(
-        p50_claim < 20.0,
-        "claim median ({p50_claim:.2} ms) >= 20 ms"
-    );
-    assert!(
-        p50_progress < 20.0,
-        "progress median ({p50_progress:.2} ms) >= 20 ms"
-    );
-    assert!(
-        p50_submit < 20.0,
-        "submit median ({p50_submit:.2} ms) >= 20 ms"
-    );
-    #[cfg(not(debug_assertions))]
-    {
-        assert!(
-            p95_status < 20.0,
-            "status release p95 ({p95_status:.2} ms) >= 20 ms"
-        );
-        assert!(
-            p95_claim < 20.0,
-            "claim release p95 ({p95_claim:.2} ms) >= 20 ms"
-        );
-        assert!(
-            p95_progress < 20.0,
-            "progress release p95 ({p95_progress:.2} ms) >= 20 ms"
-        );
-        assert!(
-            p95_submit < 20.0,
-            "submit release p95 ({p95_submit:.2} ms) >= 20 ms"
-        );
-    }
 
     // Cross-check state via regular CLI subcommand on the exact same binary (zero version skew).
-    let cli_status = run_cli_ok(&["--cwd", &repo_str, "--json", "status"], &home);
+    let cli_status = run_cli_ok(&["--cwd", cwd, "--json", "status"], &home);
     assert_eq!(
         cli_status["data"]["task_counts_by_status"]["needs_review"],
         TOTAL_TASKS
@@ -1017,11 +853,8 @@ fn seed_legacy_dot_anvil(dir: &Path, tag: &str) {
 }
 
 fn run_cli_with_env_ok(args: &[&str], extra_env: &[(&str, &str)]) -> Value {
-    let mut cmd = Command::new(anvil_bin());
+    let mut cmd = isolated_command(anvil_bin());
     cmd.args(args);
-    for key in SCRUBBED_HARNESS_ENV {
-        cmd.env_remove(key);
-    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -1037,35 +870,37 @@ fn run_cli_with_env_ok(args: &[&str], extra_env: &[(&str, &str)]) -> Value {
     serde_json::from_slice(&out.stdout).expect("parse cli json")
 }
 
-fn init_git_repo_and_worktree(repo: &Path, wt: &Path) {
+fn git(repo: &Path, home: &Path, args: &[&str]) -> String {
+    let out = isolated_command("git")
+        .current_dir(repo)
+        .env("HOME", home)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "git {args:?} failed: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn init_git_repo(repo: &Path, home: &Path) {
     fs::create_dir_all(repo).expect("create repo");
-    let run = |args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(repo)
-            .args(args)
-            .output()
-            .expect("run git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run(&["init", "-q"]);
-    run(&["config", "user.name", "Anvil Parity Test"]);
-    run(&["config", "user.email", "anvil-parity@example.test"]);
+    git(repo, home, &["init", "-q", "-b", "main"]);
+    git(repo, home, &["config", "user.name", "Anvil Parity Test"]);
+    git(
+        repo,
+        home,
+        &["config", "user.email", "anvil-parity@example.test"],
+    );
     fs::write(repo.join("README.md"), "parity\n").expect("write README");
-    run(&["add", "README.md"]);
-    run(&["commit", "-q", "-m", "init"]);
-    run(&[
-        "worktree",
-        "add",
-        "-q",
-        "-b",
-        "feat/parity-wt",
-        &wt.display().to_string(),
-    ]);
+    git(repo, home, &["add", "README.md"]);
+    git(repo, home, &["commit", "-q", "-m", "init"]);
+}
+
+fn add_linked_checkout(repo: &Path, home: &Path, checkout: &Path) {
+    git(
+        repo,
+        home,
+        &["worktree", "add", "-q", checkout.to_str().unwrap()],
+    );
 }
 
 #[test]
@@ -1079,8 +914,10 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
     let repo_local = tmp.path().join("repo-local");
     let wt_local = tmp.path().join("wt-local");
     fs::create_dir_all(&home).expect("create home");
-    init_git_repo_and_worktree(&repo_home, &wt_home);
-    init_git_repo_and_worktree(&repo_local, &wt_local);
+    for (repo, checkout) in [(&repo_home, &wt_home), (&repo_local, &wt_local)] {
+        init_git_repo(repo, &home);
+        add_linked_checkout(repo, &home, checkout);
+    }
 
     // Pre-populate legacy `.anvil` in home & both repos (including `state_layout: local` trap).
     let legacy_home_dir = home.join(".anvil");
@@ -1103,23 +940,27 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
     let repo_local_str = repo_local.display().to_string();
     let wt_local_str = wt_local.display().to_string();
 
-    // 1. Default Home layout with inherited `ANVIL_ROOT` & `ANVIL_HOME` -> MCP init, CLI status,
+    // 1. Default Home layout with inherited `ANVIL_ROOT` & `ANVIL_HOME` -> CLI init, CLI status,
     //    MCP status (primary + linked worktree) all return identical Rust identity & paths.
     let home_env = [
         ("HOME", home_str.as_str()),
         ("ANVIL_ROOT", legacy_repo_home_str.as_str()),
         ("ANVIL_HOME", legacy_home_str.as_str()),
     ];
-    let mut mcp_home = StdioMcpProcess::spawn(
-        &["--cwd", &repo_home_str, "mcp", "--planning"],
+    run_cli_with_env_ok(
+        &[
+            "--cwd",
+            &repo_home_str,
+            "--json",
+            "init",
+            "--name",
+            "Parity Home",
+        ],
         &home_env,
-        false,
     );
-    let (mcp_init_home, _) =
-        mcp_home.call_ok_timed("init_project", json!({ "name": "Parity Home" }));
-    let (mcp_status_home, _) = mcp_home.call_ok_timed("get_project_status", json!({}));
-    let (mcp_status_wt, _) =
-        mcp_home.call_ok_timed("get_project_status", json!({ "cwd": wt_home_str }));
+    let mut mcp_home = StdioMcpProcess::spawn(&["--cwd", &repo_home_str, "mcp"], &home_env, false);
+    let (mcp_status_home, _) = mcp_home.call_ok_timed("status", json!({}));
+    let (mcp_status_wt, _) = mcp_home.call_ok_timed("status", json!({ "cwd": wt_home_str }));
     let (trailing, stderr) = mcp_home.shutdown_cleanly();
     assert!(trailing.is_empty());
     assert!(stderr.is_empty());
@@ -1138,10 +979,6 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
         "prd_path",
     ] {
         assert_eq!(
-            mcp_init_home[field], cli_status_home["data"][field],
-            "default home init_project vs CLI status mismatch on `{field}`"
-        );
-        assert_eq!(
             mcp_status_home[field], cli_status_home["data"][field],
             "default home MCP status vs CLI status mismatch on `{field}`"
         );
@@ -1155,7 +992,7 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
         );
     }
     assert!(
-        Path::new(mcp_init_home["state_dir"].as_str().expect("state_dir"))
+        Path::new(mcp_status_home["state_dir"].as_str().expect("state_dir"))
             .starts_with(home.join(".anvil-rs").join("workspaces"))
     );
 
@@ -1177,14 +1014,20 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
         ],
         &rs_home_env,
     );
-    let mut mcp_rs = StdioMcpProcess::spawn(
-        &["--cwd", &repo_home_str, "mcp", "--planning"],
-        &rs_home_env,
-        false,
+    let mut mcp_rs = StdioMcpProcess::spawn(&["--cwd", &repo_home_str, "mcp"], &rs_home_env, false);
+    let (mcp_status_rs, _) = mcp_rs.call_ok_timed("status", json!({}));
+    // A direct state override affects one request, even from a linked checkout.
+    let (direct, _) = mcp_rs.call_ok_timed(
+        "status",
+        json!({
+            "cwd": wt_home_str,
+            "state_dir": mcp_status_home["state_dir"]
+        }),
     );
-    let (mcp_status_rs, _) = mcp_rs.call_ok_timed("get_project_status", json!({}));
-    let (mcp_status_rs_wt, _) =
-        mcp_rs.call_ok_timed("get_project_status", json!({ "cwd": wt_home_str }));
+    assert_eq!(direct["state_dir"], mcp_status_home["state_dir"]);
+    assert_eq!(direct["name"], "Parity Home");
+    let (mcp_status_rs_wt, _) = mcp_rs.call_ok_timed("status", json!({ "cwd": wt_home_str }));
+    assert_eq!(mcp_status_rs_wt["name"], "Parity RS Home");
     let (trailing_rs, stderr_rs) = mcp_rs.shutdown_cleanly();
     assert!(trailing_rs.is_empty());
     assert!(stderr_rs.is_empty());
@@ -1211,18 +1054,25 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
             .starts_with(custom_rs_home.join("workspaces"))
     );
 
-    // 3. Explicit local `<repo>/.anvil-rs` layout: MCP init, CLI status, worktree parity.
-    let mut mcp_local = StdioMcpProcess::spawn(
-        &["--cwd", &repo_local_str, "mcp", "--planning"],
+    // 3. Explicit local `<repo>/.anvil-rs` layout: CLI init, CLI status, worktree parity.
+    run_cli_with_env_ok(
+        &[
+            "--cwd",
+            &repo_local_str,
+            "--json",
+            "init",
+            "--name",
+            "Parity Local",
+            "--layout",
+            "local",
+        ],
         &home_env,
-        false,
     );
-    let (mcp_init_local, _) = mcp_local.call_ok_timed(
-        "init_project",
-        json!({ "name": "Parity Local", "layout": "local" }),
-    );
+    let mut mcp_local =
+        StdioMcpProcess::spawn(&["--cwd", &repo_local_str, "mcp"], &home_env, false);
+    let (mcp_status_local, _) = mcp_local.call_ok_timed("status", json!({}));
     let (mcp_status_local_wt, _) =
-        mcp_local.call_ok_timed("get_project_status", json!({ "cwd": wt_local_str }));
+        mcp_local.call_ok_timed("status", json!({ "cwd": wt_local_str }));
     let (trailing_l, stderr_l) = mcp_local.shutdown_cleanly();
     assert!(trailing_l.is_empty());
     assert!(stderr_l.is_empty());
@@ -1240,7 +1090,7 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
         "managed_prds_dir",
         "prd_path",
     ] {
-        assert_eq!(mcp_init_local[field], cli_status_local["data"][field]);
+        assert_eq!(mcp_status_local[field], cli_status_local["data"][field]);
         assert_eq!(
             mcp_status_local_wt[field],
             cli_status_local_wt["data"][field]
@@ -1251,7 +1101,8 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
         );
     }
     assert!(
-        Path::new(mcp_init_local["state_dir"].as_str().expect("state_dir")).ends_with(".anvil-rs")
+        Path::new(mcp_status_local["state_dir"].as_str().expect("state_dir"))
+            .ends_with(".anvil-rs")
     );
 
     // 4. Unsupported legacy overrides fail closed (startup CLI flags/env AND per-call MCP `state_dir`).
@@ -1270,11 +1121,8 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
             ],
         ),
     ] {
-        let mut cmd = Command::new(anvil_bin());
+        let mut cmd = isolated_command(anvil_bin());
         cmd.args(&extra_args);
-        for key in SCRUBBED_HARNESS_ENV {
-            cmd.env_remove(key);
-        }
         for (k, v) in &extra_env {
             cmd.env(k, v);
         }
@@ -1316,16 +1164,9 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
         bad_targets.push(sym_ancestor.join("child").display().to_string());
     }
 
-    let mut mcp_err = StdioMcpProcess::spawn(
-        &["--cwd", &repo_home_str, "mcp", "--planning"],
-        &home_env,
-        false,
-    );
+    let mut mcp_err = StdioMcpProcess::spawn(&["--cwd", &repo_home_str, "mcp"], &home_env, false);
     for bad_target in &bad_targets {
-        let (resp, _) = mcp_err.call_raw_timed(
-            "init_project",
-            json!({ "name": "Should Fail", "state_dir": bad_target }),
-        );
+        let (resp, _) = mcp_err.call_raw_timed("parse_prd", json!({ "state_dir": bad_target }));
         assert_eq!(
             resp["result"]["isError"], true,
             "expected MCP tool error for state_dir={bad_target:?}, got {resp}"

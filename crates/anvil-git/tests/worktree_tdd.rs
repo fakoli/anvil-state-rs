@@ -2514,3 +2514,27 @@ fn reserved_registration_cannot_block_or_join_an_unrelated_claim() {
         assert!(!reserved.exists());
     }
 }
+
+#[test]
+fn linked_claim_checks_its_own_registration_without_opening_unrelated_checkouts() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("checkout");
+    let head = init_repo(&checkout);
+    git_fixture(&checkout, &["worktree", "add", "-b", "harness", "../tool"]);
+    let linked = root.path().join("tool");
+    let repo = GitRepo::discover(&linked).unwrap();
+    let sibling = repo.git_common_dir().join("worktrees/unrelated");
+    fs::create_dir(&sibling).unwrap();
+    fs::write(sibling.join("gitdir"), "").unwrap();
+    let claim = || prepare_claim_worktree(&repo, &ordinary_claim("T001"));
+    assert_eq!(claim().unwrap().start_sha, head);
+    fs::write(repo.git_dir().join("locked"), "reserved").unwrap();
+    assert!(claim().is_err());
+    fs::remove_file(repo.git_dir().join("locked")).unwrap();
+    fs::write(
+        repo.git_dir().join("gitdir"),
+        checkout.join(".git").to_str().unwrap(),
+    )
+    .unwrap();
+    assert!(claim().is_err());
+}

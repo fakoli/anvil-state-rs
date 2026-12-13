@@ -1,4 +1,4 @@
-//! Native built-in MCP stdio subcommand (`anvil-rs mcp`, `R018`, `OQ002`, `T014.3`).
+//! Native MCP stdio subcommand.
 //!
 //! Lazily builds a single-threaded Tokio runtime only when `anvil-rs mcp` is
 //! invoked so CLI and hook subcommands incur zero async runtime startup cost,
@@ -15,28 +15,12 @@ use serde_json::Value;
 use crate::commands::CommandOutput;
 use crate::workspace::GlobalOpts;
 
-/// CLI flags for `anvil-rs mcp` (`OQ002` dynamic 16-vs-27 tool surface gating).
+/// Options for the stdio MCP server.
 #[derive(Debug, Clone, Default, Args)]
 pub struct McpArgs {
-    /// Expose all 27 tools (16 execution + 11 planning tools) regardless of harness or env.
-    #[arg(long, conflicts_with = "no_planning")]
-    pub planning: bool,
-
-    /// Force the lean 16-tool execution-only surface regardless of harness or `ANVIL_MCP_PLANNING`.
-    #[arg(long, conflicts_with = "planning")]
-    pub no_planning: bool,
-
     /// Explicit harness identity override (`claude-code`, `antigravity`, `codex`, `pi`, etc.).
     #[arg(long)]
     pub harness: Option<String>,
-
-    /// Explicitly declare that the connected MCP client supports native deferred tool loading (`OQ002`).
-    #[arg(long, conflicts_with = "no_deferred_loading")]
-    pub deferred_loading: bool,
-
-    /// Explicitly declare that the connected MCP client does not support deferred tool loading (`OQ002`).
-    #[arg(long, conflicts_with = "deferred_loading")]
-    pub no_deferred_loading: bool,
 }
 
 fn mcp_stderr_error(message: &str) -> CommandOutput {
@@ -85,22 +69,6 @@ fn resolve_abs_dir(raw: &Path) -> Result<PathBuf, String> {
 /// then serve MCP JSON-RPC 2.0 over stdin/stdout until client EOF.
 #[must_use]
 pub fn handle_mcp(args: McpArgs, global: &GlobalOpts) -> CommandOutput {
-    let planning_override = if args.planning {
-        Some(true)
-    } else if args.no_planning {
-        Some(false)
-    } else {
-        None
-    };
-
-    let deferred_loading_override = if args.deferred_loading {
-        Some(true)
-    } else if args.no_deferred_loading {
-        Some(false)
-    } else {
-        None
-    };
-
     let harness_override = match args.harness.as_deref().map(str::trim) {
         Some(raw) => match HarnessKind::from_name(raw) {
             Some(kind) => Some(kind.as_str().to_owned()),
@@ -140,7 +108,7 @@ pub fn handle_mcp(args: McpArgs, global: &GlobalOpts) -> CommandOutput {
                 raw.to_path_buf()
             };
             match validate_direct_rust_state_dir(&candidate) {
-                Ok(validated) => Some(validated.display().to_string()),
+                Ok(validated) => Some(validated.into_os_string()),
                 Err(err) => return mcp_stderr_error(&err.to_string()),
             }
         }
@@ -160,9 +128,7 @@ pub fn handle_mcp(args: McpArgs, global: &GlobalOpts) -> CommandOutput {
         .map(ToOwned::to_owned);
 
     let config = McpServerConfig {
-        planning_override,
         harness_override,
-        deferred_loading_override,
         project_root,
         actor: global
             .actor
@@ -172,11 +138,13 @@ pub fn handle_mcp(args: McpArgs, global: &GlobalOpts) -> CommandOutput {
             .map(ToOwned::to_owned),
     };
 
-    let server = AnvilMcpServer::new_with_env(config, |key| match key {
+    let server = AnvilMcpServer::new_with_os_env(config, |key| match key {
         "ANVIL_RS_STATE_DIR" if state_dir_override.is_some() => state_dir_override.clone(),
-        "ANVIL_PRD" if prd_override.is_some() => prd_override.clone(),
-        "ANVIL_SESSION_TAG" if session_tag_override.is_some() => session_tag_override.clone(),
-        _ => std::env::var(key).ok(),
+        "ANVIL_PRD" if prd_override.is_some() => prd_override.clone().map(Into::into),
+        "ANVIL_SESSION_TAG" if session_tag_override.is_some() => {
+            session_tag_override.clone().map(Into::into)
+        }
+        _ => std::env::var_os(key),
     });
 
     let rt = match tokio::runtime::Builder::new_current_thread()
