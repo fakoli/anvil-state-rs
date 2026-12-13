@@ -19,7 +19,7 @@ use thiserror::Error;
 
 use crate::canonical::sha256_hex;
 use crate::ids::{TaskId, normalize_conflict_path};
-use crate::redact::{contains_secret_literal, redact_text};
+use crate::redact::contains_secret_literal;
 
 /// Maximum accepted PRD markdown size in bytes (`4 MiB`).
 pub const MAX_PRD_BYTES: usize = 4 * 1024 * 1024;
@@ -1299,6 +1299,9 @@ fn is_safe_rich_asset(destination: &str) -> bool {
         || destination.contains('\\')
     {
         return false;
+    }
+    if let Some(fragment) = destination.strip_prefix('#') {
+        return !fragment.is_empty();
     }
     let location = destination.split(['?', '#']).next().unwrap_or_default();
     let (path, remote) = if let Some((scheme, rest)) = location.split_once("://") {
@@ -3878,7 +3881,6 @@ fn validate_decision_input(value: &str, field: &'static str) -> Result<(), PrdDe
         return Err(PrdDecisionError::UnsafeControlChar { field });
     }
     if contains_secret_literal(value)
-        || redact_text(value) != value
         || value.contains("PRIVATE KEY-----")
         || contains_aws_key_id(value)
     {

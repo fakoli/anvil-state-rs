@@ -719,6 +719,71 @@ fn label_value(line: &str) -> Option<&str> {
 
 const UNFINISHED: &[&str] = &["todo", "tbd", "tbc", "fixme", "placeholder"];
 
+const INLINE_EDITORIAL_NOTES: &[&str] = &[
+    "rare",
+    "optional",
+    "default",
+    "legacy",
+    "beta",
+    "experimental",
+    "internal",
+    "deprecated",
+    "advisory",
+    "note",
+    "info",
+    "strict",
+    "read-only",
+    "readonly",
+];
+
+fn contains_bracketed_placeholder(value: &str) -> bool {
+    let trimmed = value.trim();
+
+    let mut prev_char: Option<char> = None;
+    for (idx, ch) in value.char_indices() {
+        if ch == '<' {
+            // Preserve identifier-preceded generic/type brackets (`Result<Draft, Error>`,
+            // `Vec::<TaskId>`), while rejecting standalone bracketed prompts (`<name>`,
+            // `<describe failure mode>`).
+            let preceded_by_ident =
+                prev_char.is_some_and(|p| p.is_alphanumeric() || matches!(p, '_' | ':'));
+            if !preceded_by_ident
+                && let Some(rest) = value.get(idx + 1..)
+                && rest.starts_with(char::is_alphabetic)
+            {
+                return true;
+            }
+        } else if ch == '['
+            && let Some(rest) = value.get(idx + 1..)
+            && rest.starts_with(char::is_alphabetic)
+        {
+            // Preserve short inline editorial notes (for example `[rare]`, `[optional]`)
+            // inside completed prose, while continuing to filter out template slots
+            // (`[TBD]`, `[placeholder]`, `[role]`, `[condition]`, `[fill in]`, `[describe ...]`).
+            let Some((inner_raw, _after)) = rest.split_once(']') else {
+                return true;
+            };
+            let inner = inner_raw.trim();
+            let lower = inner.to_ascii_lowercase();
+            let is_entire_value = trimmed.starts_with('[')
+                && trimmed.ends_with(']')
+                && trimmed
+                    .get(1..trimmed.len().saturating_sub(1))
+                    .is_some_and(|body| body.trim() == inner);
+            let is_editorial_note = !is_entire_value
+                && (INLINE_EDITORIAL_NOTES.contains(&lower.as_str())
+                    || (lower.starts_with('v')
+                        && lower.len() >= 2
+                        && lower[1..].bytes().all(|b| b.is_ascii_digit() || b == b'.')));
+            if !is_editorial_note {
+                return true;
+            }
+        }
+        prev_char = Some(ch);
+    }
+    false
+}
+
 fn append_decision(decisions: &mut String, line: &str) {
     let value = label_value(line).unwrap_or(line);
     let prompt = ["describe ", "specify ", "enter ", "define ", "fill in "];
@@ -727,10 +792,7 @@ fn append_decision(decisions: &mut String, line: &str) {
         || contains_any_word(line, UNFINISHED)
         || prompt.iter().any(|prefix| value.starts_with(prefix))
         || value.contains("{{")
-        || value
-            .split(['[', '<'])
-            .skip(1)
-            .any(|rest| rest.starts_with(char::is_alphabetic))
+        || contains_bracketed_placeholder(value)
     {
         return;
     }

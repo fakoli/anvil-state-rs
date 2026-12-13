@@ -4164,4 +4164,174 @@ mod packet_context {
         );
         assert_eq!(packet.json.omitted_optional_items, 1);
     }
+
+    #[test]
+    fn t102_packets_preserve_allowed_prose_flags_and_reject_disallowed_secrets_without_echo() {
+        let allowed_guidance = [
+            "Auth policy: reject unauthenticated requests",
+            "Token limit: 4096",
+            "password: hashed before storage",
+            "Run with `--token-env ANTHROPIC_API_KEY` and `--api-key-env=ANVIL_SERVER_TOKEN`",
+            "max_tokens: 4096 and max_tokens=4096",
+            "Clone from ssh://git@example.test/org/repo.git",
+        ];
+        let mut source = format!("{LEAN}\n## Architecture & Technical Constraints\n");
+        for line in allowed_guidance {
+            source.push_str("- ");
+            source.push_str(line);
+            source.push('\n');
+        }
+        source.push_str(
+            "\n## Problem Statement\n- Token limit: 4096 with `--token-env ANTHROPIC_API_KEY`\n",
+        );
+
+        let prd = parse_prd(&source).unwrap();
+        assert!(
+            prd.rich_context.for_display().is_some(),
+            "allowed prose/flags must remain displayable verbatim"
+        );
+        let packet = render_work_packet_with_prd(&input(PacketVariant::Full), &prd).unwrap();
+        for line in allowed_guidance {
+            assert!(
+                packet.markdown.contains(line),
+                "mandatory packet markdown must preserve allowed line `{line}` verbatim"
+            );
+        }
+        assert!(
+            packet
+                .json
+                .optional_context
+                .contains("Token limit: 4096 with `--token-env ANTHROPIC_API_KEY`"),
+            "optional packet context must preserve allowed guidance verbatim: {}",
+            packet.json.optional_context
+        );
+
+        let disallowed_secrets = [
+            "ghp_0123456789abcdef0123456789abcdef0123",
+            "AROAIOSFODNN7EXAMPLE",
+            "AIDAIOSFODNN7EXAMPLE",
+            "https://alice:hunter2@example.test/repo.git",
+            "Basic dXNlcjpwYXNz",
+            "[REDACTED]ghp_0123456789abcdef0123456789abcdef0123",
+            "api_key=real_secret_value_123",
+        ];
+        for secret in disallowed_secrets {
+            let bad_prd = parse_prd(&format!(
+                "{LEAN}\n## Architecture & Technical Constraints\n- Bad value {secret}\n"
+            ))
+            .unwrap();
+            assert!(
+                bad_prd.rich_context.for_display().is_none(),
+                "disallowed secret `{secret}` must block verbatim rich_context display"
+            );
+            let err = render_work_packet_with_prd(&input(PacketVariant::Lightweight), &bad_prd)
+                .unwrap_err();
+            assert_eq!(err, PacketError::UnsafeMandatoryContext);
+            assert!(
+                !err.to_string().contains(secret),
+                "packet error must never echo secret `{secret}`: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn gap_new_13_readiness_preserves_completed_prose_with_type_brackets_and_inline_notes() {
+        use anvil_core::{ReadinessProfile, assess_behavioral_readiness_with_profile};
+
+        let completed_prd = "\
+# Generic & Editorial Readiness Fixture
+
+## Summary
+Preserve Rust generic types and inline editorial notes in readiness checks for operators.
+
+## Target Users & User Journeys
+- Operators inspecting `Result<Draft, Error>` diagnostics and `[rare]` fallback recovery paths.
+
+## Goals
+- Deliver verified parsing within 20ms p95.
+
+## Requirements
+- R001: Return `Result<Draft, Error>` when validation fails on empty input or missing bounds.
+
+## Acceptance Criteria
+- When parsing succeeds, return the parsed draft.
+
+## Features
+
+### F001: Typed Parser
+**Requirements:** R001
+
+#### T001: Validate typed drafts
+- **Description:** Return `Result<Draft, Error>` and handle fallback path `[rare]` cleanly.
+- **Acceptance Criteria:**
+  - Given an empty input or missing field, when parsing runs, then return `Result<Draft, Error>` with error code `invalid_input` and fallback `[rare]` triggers once.
+- **Verification:** `cargo test`
+- **Files:** `crates/anvil-core/src/readiness.rs`
+
+## Success Metrics & KPIs
+- Latency: p95 stays below 20ms across 100 runs.
+
+## Architecture & Technical Constraints
+- Return type: `Result<Draft, Error>` with `Vec::<TaskId>` ordering preserved.
+
+## Edge Cases & Failure Modes
+- Empty payload [rare] returns `Result<Draft, Error>` without panicking or mutating state.
+
+## Rollout, Observability & Rollback
+- Rollout: enable via feature flag after unit tests pass.
+- Rollback: disable flag to revert to previous parser behavior immediately.
+";
+        let parsed = parse_prd(completed_prd).unwrap();
+        let report = assess_behavioral_readiness_with_profile(&parsed, ReadinessProfile::Rich);
+        let ids: Vec<&str> = report.findings.iter().map(|f| f.id.as_str()).collect();
+        for forbidden in ["BR-001", "BR-AC-BOUNDARY", "BR-RICH-EDGE"] {
+            assert!(
+                !ids.contains(&forbidden),
+                "completed prose with generics/inline notes must not trigger {forbidden}: {ids:?}"
+            );
+        }
+
+        // Standalone bracketed prompts must still filter out and trigger readiness findings.
+        let placeholder_prd = "\
+# Placeholder Readiness Fixture
+
+## Summary
+Placeholder prompt check.
+
+## Goals
+- Verify placeholder filtering.
+
+## Requirements
+- R001: Handle <name>.
+
+## Acceptance Criteria
+- When parsing succeeds, return the parsed draft.
+
+## Features
+
+### F001: Placeholder Feature
+**Requirements:** R001
+
+#### T001: Placeholder Task
+- **Description:** Implement <name>.
+- **Acceptance Criteria:**
+  - Return [TBD].
+- **Verification:** `cargo test`
+- **Files:** `crates/anvil-core/src/readiness.rs`
+
+## Edge Cases & Failure Modes
+- <describe failure mode>
+- [placeholder]
+";
+        let parsed_ph = parse_prd(placeholder_prd).unwrap();
+        let report_ph =
+            assess_behavioral_readiness_with_profile(&parsed_ph, ReadinessProfile::Rich);
+        let ph_ids: Vec<&str> = report_ph.findings.iter().map(|f| f.id.as_str()).collect();
+        for expected in ["BR-001", "BR-AC-BOUNDARY", "BR-RICH-EDGE"] {
+            assert!(
+                ph_ids.contains(&expected),
+                "standalone bracketed prompts must still trigger {expected}: {ph_ids:?}"
+            );
+        }
+    }
 }

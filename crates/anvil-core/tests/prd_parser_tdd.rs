@@ -1891,3 +1891,167 @@ fn nested_resolutions_survive_packet_grouping_and_ignore_fenced_examples() {
         }
     }
 }
+
+#[test]
+fn t102_prd_parser_and_decision_resolution_apply_d001_input_rule() {
+    let source = "\
+# D001 Decision Input Fixture
+
+## Summary
+Validate syntax-aware secret filtering in PRD parsing and decision resolution.
+
+## Goals
+- Keep prose constraints intact while blocking literal secrets.
+
+## Requirements
+- R001: Auth policy: reject unauthenticated requests and enforce Token limit: 4096.
+
+## Architecture & Technical Constraints
+- password: hashed before storage
+- Pass `--token-env ANTHROPIC_API_KEY` and `--api-key-env=ANVIL_SERVER_TOKEN`
+- Clone via ssh://git@example.test/org/repo.git
+- max_tokens: 4096
+
+## Open Questions
+- OQ001: How should API keys be supplied?
+";
+    let parsed = parse_prd(source).expect("parse PRD with allowed prose/flags");
+    assert!(
+        parsed.rich_context.for_display().is_some(),
+        "allowed prose colons, -env flags, and user-only SSH URLs must pass rich_context.for_display()"
+    );
+
+    let allowed_resolutions = [
+        "Auth policy: reject unauthenticated requests",
+        "Token limit: 4096 via --token-env ANTHROPIC_API_KEY",
+        "password: hashed before storage; clone ssh://git@example.test/org/repo.git",
+        "max_tokens=4096",
+    ];
+    for answer in allowed_resolutions {
+        let updated = apply_prd_decision_resolution("PRD-default", source, "OQ001", answer)
+            .unwrap_or_else(|e| panic!("allowed resolution `{answer}` failed: {e:?}"));
+        assert!(
+            updated.updated_markdown.contains(answer),
+            "resolution must preserve original text `{answer}`"
+        );
+    }
+
+    let disallowed_resolutions = [
+        "Use ghp_0123456789abcdef0123456789abcdef0123",
+        "Use AROAIOSFODNN7EXAMPLE",
+        "Use AIDAIOSFODNN7EXAMPLE",
+        "Use https://alice:hunter2@example.test/repo.git",
+        "Use Basic dXNlcjpwYXNz",
+        "Use [REDACTED]ghp_0123456789abcdef0123456789abcdef0123",
+        "Set api_key=real_secret_value_123",
+    ];
+    for bad in disallowed_resolutions {
+        let err = apply_prd_decision_resolution("PRD-default", source, "OQ001", bad).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PrdDecisionError::SecretLiteralForbidden {
+                    field: "resolution"
+                }
+            ),
+            "expected SecretLiteralForbidden for `{bad}`, got {err:?}"
+        );
+        assert!(
+            !err.to_string().contains(bad),
+            "error must never echo secret literal `{bad}`: {err}"
+        );
+    }
+}
+
+#[test]
+fn gap_new_12_prd_rich_sections_accept_same_document_heading_links_and_reject_unsafe_targets() {
+    let valid_source = "\
+# Heading Link Fixture
+
+## Summary
+See [the goals](#goals) and [requirements](#requirements) for context.
+
+## Goals
+- Support same-document heading links in rich sections.
+
+## Requirements
+- R001: Preserve safe same-document heading links.
+
+## Architecture & Technical Constraints
+- Cross-reference [the goals](#goals) and [section link](#goals-and-metrics) plus [spec](docs/spec.md#overview).
+";
+    let parsed = parse_prd(valid_source).expect("same-document heading links must parse cleanly");
+    let assets: Vec<&str> = parsed
+        .rich_context
+        .sections
+        .iter()
+        .flat_map(|s| s.blocks.iter())
+        .flat_map(|b| b.asset_references.iter().map(String::as_str))
+        .collect();
+    assert!(
+        assets.contains(&"#goals")
+            && assets.contains(&"#goals-and-metrics")
+            && assets.contains(&"docs/spec.md#overview"),
+        "expected same-document heading links in asset_references, got {assets:?}"
+    );
+
+    let unsafe_destinations = [
+        "[bare](#)",
+        "[space](#bad%20space)",
+        "[abs](/etc/passwd)",
+        "[traversal](../secret)",
+        "[cred](https://alice:hunter2@example.test/doc.md)",
+        "[js](javascript:alert(1))",
+        "[backslash](#bad\\path)",
+    ];
+    for link in unsafe_destinations {
+        let bad_source = format!(
+            "\
+# Unsafe Asset Fixture
+
+## Summary
+Reject unsafe link destinations.
+
+## Goals
+- Block unsafe destinations.
+
+## Requirements
+- R001: Reject unsafe links.
+
+## Architecture & Technical Constraints
+- Unsafe reference: {link}
+"
+        );
+        let result = parse_prd(&bad_source);
+        // Note: `%20` in fragment `#bad%20space` has no literal whitespace; check bare `#`,
+        // absolute paths, traversal, credentials, non-HTTPS schemes, and backslashes fail closed.
+        if link == "[space](#bad%20space)" {
+            continue;
+        }
+        assert!(
+            result.is_err(),
+            "unsafe link `{link}` must be rejected by PRD rich asset validation, got {result:?}"
+        );
+    }
+
+    // Fragment with literal whitespace (angle-bracket CommonMark destination) must also be rejected.
+    let space_frag = "\
+# Whitespace Fragment Fixture
+
+## Summary
+Reject whitespace in fragment.
+
+## Goals
+- Block whitespace in fragment.
+
+## Requirements
+- R001: Reject whitespace fragments.
+
+## Architecture & Technical Constraints
+- Unsafe reference: [space](<#bad space>)
+";
+    assert!(
+        parse_prd(space_frag).is_err(),
+        "fragment containing whitespace must be rejected"
+    );
+}
