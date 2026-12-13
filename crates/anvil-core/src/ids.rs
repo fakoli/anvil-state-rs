@@ -120,6 +120,9 @@ define_validated_id! {
 }
 
 impl TaskId {
+    /// Public task ID prefix for the built-in unplanned list.
+    pub const SMALL_LIST: &'static str = "small";
+
     /// Return the optional PRD partition prefix before `':'` (for example, `"feature-x"` for
     /// `"feature-x:T001"`), or `None` for bare task IDs like `"T001"`.
     #[must_use]

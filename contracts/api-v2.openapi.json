@@ -2116,6 +2116,10 @@
             "title": "Title",
             "type": "string"
           },
+          "unplanned": {
+            "title": "Unplanned",
+            "type": "boolean"
+          },
           "updated_at": {
             "title": "Updated At",
             "type": "string"
@@ -2133,7 +2137,8 @@
           "updated_at",
           "revision",
           "has_evidence",
-          "actions"
+          "actions",
+          "unplanned"
         ],
         "title": "InboxTaskItemV2",
         "type": "object"
@@ -3629,7 +3634,37 @@
           "snapshot": {
             "additionalProperties": true,
             "title": "Snapshot",
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "payload": {
+                "additionalProperties": true,
+                "type": "object",
+                "properties": {
+                  "tasks": {
+                    "type": "array",
+                    "items": {
+                      "additionalProperties": true,
+                      "type": "object",
+                      "properties": {
+                        "unplanned": {
+                          "title": "Unplanned",
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "unplanned"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "tasks"
+                ]
+              }
+            },
+            "required": [
+              "payload"
+            ]
           },
           "task_editability": {
             "additionalProperties": {
@@ -3648,7 +3683,15 @@
           "workflow": {
             "additionalProperties": true,
             "title": "Workflow",
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "enabled"
+            ]
           }
         },
         "required": [
@@ -4794,7 +4837,16 @@
           "task": {
             "additionalProperties": true,
             "title": "Task",
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "unplanned": {
+                "title": "Unplanned",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unplanned"
+            ]
           },
           "task_id": {
             "maxLength": 128,

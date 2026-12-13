@@ -84,11 +84,21 @@ describe("LeftPane, PRD selector, and StagesView", () => {
               prds: [
                 { ref: { prd_id: "default" }, title: "Main Spec", status: "approved" },
                 { ref: { prd_id: "ui" }, title: "UI Spec", status: "reviewed" },
+                { ref: { prd_id: "small" }, title: "Small project", status: "approved" },
               ],
               features: [],
               tasks: [
                 {
+                  ref: { prd_id: "anvil-small-list-1", task_id: "T001" },
+                  unplanned: true,
+                  local_id: "T001",
+                  prd_ref: { prd_id: "anvil-small-list-1" },
+                  title: "One-off change",
+                  status: "ready",
+                },
+                {
                   ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
                   local_id: "T001",
                   prd_ref: { prd_id: "default" },
                   title: "API v2 read projections",
@@ -99,6 +109,7 @@ describe("LeftPane, PRD selector, and StagesView", () => {
                 },
                 {
                   ref: { prd_id: "default", task_id: "T002" },
+                  unplanned: false,
                   local_id: "T002",
                   prd_ref: { prd_id: "default" },
                   title: "Archive cleanup",
@@ -109,6 +120,7 @@ describe("LeftPane, PRD selector, and StagesView", () => {
                 },
                 {
                   ref: { prd_id: "ui", task_id: "U001" },
+                  unplanned: false,
                   local_id: "U001",
                   prd_ref: { prd_id: "ui" },
                   title: "UI left rail",
@@ -134,7 +146,7 @@ describe("LeftPane, PRD selector, and StagesView", () => {
           stored_task_id: "T001",
           revision: 2,
           editable: true,
-          task: { id: "T001", title: "API v2 read projections", status: "needs_review", description: "Backend read endpoints" },
+          task: { unplanned: false, id: "T001", title: "API v2 read projections", status: "needs_review", description: "Backend read endpoints" },
           actions: [],
           execution: {},
           evidence: null,
@@ -169,6 +181,7 @@ describe("LeftPane, PRD selector, and StagesView", () => {
       expect(screen.getByText("API v2 read projections")).toBeTruthy();
     });
 
+    expect(screen.getByRole("button", { name: "Plan" })).toBeTruthy();
     // Done band is collapsed by default; expand it cleanly
     expect(screen.queryByText("Archive cleanup")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /Done & Closed/i }));
@@ -193,6 +206,7 @@ describe("LeftPane, PRD selector, and StagesView", () => {
     expect(filter.value).toBe("");
     expect(screen.queryByText("Backend read endpoints")).toBeNull();
     expect(screen.getByText("UI left rail")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Plan" })).toBeNull();
 
     // Open PRD editor preview
     fireEvent.click(screen.getByRole("button", { name: "Edit PRD" }));
@@ -200,6 +214,16 @@ describe("LeftPane, PRD selector, and StagesView", () => {
       expect(screen.getByText(/# UI Spec/)).toBeTruthy();
     });
 
+    // A user PRD named small remains editable even when the built-in list has tasks.
+    const selector = screen.getByLabelText("Active PRD");
+    fireEvent.change(selector, { target: { value: "small" } });
+    expect(screen.getByRole("button", { name: "Plan" })).toBeTruthy();
+    expect(screen.queryByText("One-off change")).toBeNull();
+    fireEvent.change(selector, { target: { value: "anvil-small-list-1" } });
+    expect(screen.getByText("One-off change")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Edit PRD" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Plan" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Promote Ready" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Bundles" })).toBeNull();
     const requests = fetchMock.mock.calls.map(([input]) => new URL(String(input), window.location.href));
     expect(requests.some(({ pathname }) => pathname.split("/").includes("bundles"))).toBe(false);

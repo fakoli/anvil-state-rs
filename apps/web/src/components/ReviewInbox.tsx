@@ -78,7 +78,7 @@ export function ReviewInbox({
               >
                 <span className="inbox-item-top">
                   <span className="task-id-pill">
-                    {task.repository_label} / {task.prd_id}:{task.task_id}
+                    {task.repository_label} / {task.unplanned ? "Unplanned" : task.prd_id}:{task.task_id}
                   </span>
                   <span className={`priority-pill is-${task.priority}`}>{task.priority}</span>
                 </span>

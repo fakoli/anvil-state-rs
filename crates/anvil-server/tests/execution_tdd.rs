@@ -1595,6 +1595,31 @@ fi
     // Confirm T003 stripped unsafe `../escape` & `/etc/passwd`, filtered bidi/control criteria,
     // and persisted ZERO LLM-proposed shell `verification_commands` (`rm -rf /` never stored!).
     let store = Store::open(&h.state_dir).expect("open store");
+    let markdown_task = store.get_task(&TaskId::new("T001").unwrap()).unwrap();
+    assert_eq!(
+        markdown_task.verification_contract.required_commands,
+        ["cargo test --locked -p anvil-server --test execution_tdd"]
+    );
+    let events = std::fs::read_to_string(store.events_log_path()).unwrap();
+    let origins: Vec<_> = events
+        .lines()
+        .filter_map(|line| {
+            let event: anvil_core::Event = serde_json::from_str(line).unwrap();
+            if let anvil_core::EventPayload::TaskCreated(task) = event.payload
+                && task.prd_id.as_str() == "PRD-default"
+            {
+                return Some((task.task_id.to_string(), task.origin));
+            }
+            None
+        })
+        .collect();
+    assert_eq!(
+        origins,
+        [
+            ("T001".into(), Some(anvil_core::TaskOrigin::Planned)),
+            ("T003".into(), Some(anvil_core::TaskOrigin::Manual)),
+        ]
+    );
     let t3 = store
         .get_task(&TaskId::new("T003").expect("T003"))
         .expect("get T003");

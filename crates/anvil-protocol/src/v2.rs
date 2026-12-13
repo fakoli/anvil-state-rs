@@ -486,6 +486,7 @@ pub struct InboxTaskItemV2 {
     pub updated_at: String,
     pub revision: u64,
     pub has_evidence: bool,
+    pub unplanned: bool,
     pub actions: Vec<Map<String, Value>>,
 }
 

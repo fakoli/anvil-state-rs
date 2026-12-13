@@ -14,10 +14,17 @@ The [architecture guide](docs/architecture.md) explains how claims, approvals an
 - `crates/anvil-store`: Event-sourced persistence — log-first append to `events.jsonl` with log/DB head integrity checks, dedicated sidecar `state.lock` (`std::fs::File::lock`), bundled `rusqlite` WAL projection with `BEGIN IMMEDIATE` and `foreign_keys = ON`, cross-PRD file conflict-group guards, progress-gated claim renewals with hard max-age cutoffs, stale claim reaping, and deterministic `replay_from_empty()`.
 - `crates/anvil-cli`: Thin `clap` binary (`anvil-rs`) with sub-2ms cold start covering `init`, `status`, `prd`, `task`, `claim`, `progress`, `renew`, `reap`, `submit`, `verify`, `apply`, `replay`, `keygen`, and `hook`.
 
+## Small tasks
+
+In an initialized project, run `anvil-rs add "Fix the parser" --check "cargo test" --file src/parser.rs --claim`. Commit the fix in the returned checkout, then run `anvil-rs submit small:T001 --cmd "cargo test"` there, using the ID Anvil gave you.
+
+Anvil marks these tasks as unplanned. Omit `--claim` to leave the task ready. If another worker holds the file, the refusal includes the new task ID so you can claim it later. Ordinary PRD tasks still need approval.
+
 ## MCP clients
 
 Run `anvil-rs mcp` over stdio. Every harness gets the same tools.
 
+- Use `add_task` for a small task with a required check and an optional immediate claim.
 - Inspect work with `status`, `list_tasks`, `get_task` and `get_packet`.
 - Use `claim`, `submit`, `apply` and `release` to deliver a task. Run checks from the checkout returned by `claim`. Submission records its Git commit and needs no progress call.
 - Use `parse_prd` and `show_prd` to register and inspect a PRD. Approve and plan through the CLI.

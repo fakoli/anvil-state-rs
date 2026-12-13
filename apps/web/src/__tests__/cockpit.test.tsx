@@ -83,6 +83,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
                   local_id: "T001",
                   prd_ref: { prd_id: "default" },
                   title: "Verify review cockpit",
@@ -118,6 +119,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
           editable: false,
           editability_reason: "Pending review",
           task: {
+            unplanned: false,
             id: "T001",
             title: "Verify review cockpit",
             status: "needs_review",
@@ -314,6 +316,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T002" },
+                  unplanned: false,
                   local_id: "T002",
                   prd_ref: { prd_id: "default" },
                   title: "Invalidated task",
@@ -340,6 +343,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
           revision: 1,
           editable: false,
           task: {
+            unplanned: false,
             id: "T002",
             title: "Invalidated task",
             status: "needs_review",
@@ -458,6 +462,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T010" },
+                  unplanned: false,
                   local_id: "T010",
                   prd_ref: { prd_id: "default" },
                   title: "Claimed UI Task",
@@ -495,6 +500,7 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
           revision: 1,
           editable: true,
           task: {
+            unplanned: false,
             id: "T010",
             title: "Claimed UI Task",
             status: "claimed",

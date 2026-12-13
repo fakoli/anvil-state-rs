@@ -151,8 +151,10 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     expect(screen.getByText(/Describe rollback/)).toBeTruthy();
     expect(screen.getByText(/How will operators roll back/)).toBeTruthy();
 
+    expect(screen.getByRole("button", { name: "Mark Reviewed" })).toBeTruthy();
     const draft = markdown + "Another line.\n";
     fireEvent.change(screen.getByLabelText("PRD markdown document"), { target: { value: draft } });
+    expect(screen.queryByRole("button", { name: "Mark Reviewed" })).toBeNull();
     expect(screen.queryByText(/Describe rollback/)).toBeNull();
     expect(container.querySelector("details")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Save New Version (v4)" }));
@@ -236,6 +238,7 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
                   local_id: "T001",
                   prd_ref: { prd_id: "default" },
                   title: taskTitle,
@@ -262,6 +265,7 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
           revision: taskRevision,
           editable: true,
           task: {
+            unplanned: false,
             id: "T001",
             title: taskTitle,
             status: "ready",
@@ -309,6 +313,7 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
           revision: taskRevision,
           editable: true,
           task: {
+            unplanned: false,
             id: "T001",
             title: taskTitle,
             status: "ready",
@@ -637,7 +642,7 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
         return jsonResponse({
           api_version: "2.0",
           observed_at: "2026-12-09T07:00:00Z",
-          machine: { machine_id: "m1", label: "M1" },
+          machine: { id: "m1", label: "M1" },
           csrf_token: "csrf-prd-canonical",
           workflow: { enabled: true, actor: "e2e-operator" },
           repositories: [
@@ -645,6 +650,7 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
               id: REPO_ID,
               label: "Alpha",
               project_id: "alpha",
+              expected_schema_version: 2,
               writable: true,
               native_writer: true,
             },
@@ -697,6 +703,8 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
           api_version: "2.0",
           repository_id: REPO_ID,
           prd_id: "PRD-default",
+          is_default: true,
+          counts_by_kind: {},
           title: "Alpha Spec",
           status: "approved",
           revision: prdRevision,
@@ -725,6 +733,8 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
           api_version: "2.0",
           repository_id: REPO_ID,
           prd_id: "PRD-default",
+          is_default: true,
+          counts_by_kind: {},
           title: "Alpha Spec",
           status: "draft",
           revision: prdRevision,

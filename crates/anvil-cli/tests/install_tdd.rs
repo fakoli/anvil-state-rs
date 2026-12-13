@@ -159,7 +159,8 @@ fn check_live_mcp_config(home: &Path, cwd: &Path, server_spec: &Value, expected_
     let tools = list_resp["result"]["tools"]
         .as_array()
         .unwrap_or_else(|| panic!("expected tools array in {list_resp}"));
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
+    assert!(tools.iter().any(|tool| tool["name"] == "add_task"));
     let status_req = json!({
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
         "params": {"name": "status", "arguments": {}}
@@ -204,7 +205,7 @@ fn install_mcp_config_emits_absolute_binary_and_one_tool_set_for_all_targets() {
         for removed in ["planning_enabled", "deferred_loading", "tool_surface"] {
             assert!(data.get(removed).is_none());
         }
-        assert_eq!(data["tool_count"], 10);
+        assert_eq!(data["tool_count"], 11);
         assert_eq!(data["binary_path"], expected_bin);
         assert!(
             Path::new(data["binary_path"].as_str().unwrap()).is_absolute(),
@@ -411,7 +412,7 @@ fn install_dry_run_default_direct_json_merge_and_surgical_rollback_preserve_user
 
     let applied = run_json_ok(&home, &proj, &["install", "claude-code", "--write"], &[]);
     assert_eq!(applied["write"], true);
-    assert_eq!(applied["tool_count"], 10);
+    assert_eq!(applied["tool_count"], 11);
     assert_eq!(applied["mcp"]["action"], "merged");
     assert_eq!(applied["instruction"]["action"], "wrote");
     assert!(proj.join(".mcp.json.anvil-bak").is_file());
@@ -478,7 +479,7 @@ fn install_dry_run_default_direct_json_merge_and_surgical_rollback_preserve_user
         &["install", "antigravity", "--write", "--no-instructions"],
         &[],
     );
-    assert_eq!(agy_write["tool_count"], 10);
+    assert_eq!(agy_write["tool_count"], 11);
     let agy_merged: Value =
         serde_json::from_str(&fs::read_to_string(&agy_cfg_path).unwrap()).unwrap();
     assert_eq!(agy_merged["mcpServers"]["anvil"]["command"], expected_bin);
@@ -496,7 +497,7 @@ fn install_dry_run_default_direct_json_merge_and_surgical_rollback_preserve_user
         &["install", "pi", "--pin-root", "--write"],
         &[],
     );
-    assert_eq!(pi_write["tool_count"], 10);
+    assert_eq!(pi_write["tool_count"], 11);
     let pi_mcp = proj.join(".pi/mcp.json");
     let pi_doc: Value = serde_json::from_str(&fs::read_to_string(&pi_mcp).unwrap()).unwrap();
     assert_eq!(pi_doc["mcpServers"]["anvil"]["command"], expected_bin);
@@ -740,7 +741,7 @@ fn install_native_delegation_never_hand_edits_externally_owned_configs_and_refco
         &[("PATH", &custom_path)],
     );
     assert_eq!(codex_a["mcp"]["action"], "delegated");
-    assert_eq!(codex_a["tool_count"], 10);
+    assert_eq!(codex_a["tool_count"], 11);
     assert_eq!(codex_a["native"][0]["ran"], true);
     assert_eq!(codex_a["native"][0]["ok"], true);
     assert!(
@@ -1511,7 +1512,7 @@ fn install_concurrent_writes_serialize_cleanly_under_install_lock() {
     for handle in handles {
         let res = handle.join().unwrap();
         assert_eq!(res["write"], true);
-        assert_eq!(res["tool_count"], 10);
+        assert_eq!(res["tool_count"], 11);
     }
 
     // Verify manifest recorded all 4 installs & all 4 refs on shared `~/.gemini/config/mcp_config.json`

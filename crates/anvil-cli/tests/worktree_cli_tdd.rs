@@ -2250,3 +2250,45 @@ fn merge_check_keeps_inferred_branch_names_distinct_from_explicit_refs() {
     assert_eq!(selected["base_sha"], main);
     assert_eq!(selected["head_sha"], tip);
 }
+
+#[test]
+fn gap_mkt_a_4_add_and_claim_need_no_prd_or_intermediate_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    init_git_repo(&repo);
+    claim_command(&repo, &home, &["init"]);
+    let check = "git ls-files --error-unmatch src/alpha.rs";
+    let added = claim_command(
+        &repo,
+        &home,
+        &[
+            "add",
+            "Correct alpha",
+            "--file",
+            "src/alpha.rs",
+            "--check",
+            check,
+            "--claim",
+        ],
+    );
+    assert_eq!(added["unplanned"], true);
+    let task_id = added["task_id"].as_str().unwrap();
+    assert_eq!(added["claim"]["task_id"], task_id);
+    let checkout = Path::new(added["worktree_path"].as_str().unwrap());
+    assert_ne!(checkout, repo);
+    fs::write(
+        checkout.join("src/alpha.rs"),
+        "pub fn alpha() -> u32 { 9 }\n",
+    )
+    .unwrap();
+    git_cmd(checkout, &["commit", "-am", "Correct alpha"]);
+    let submitted = claim_command(checkout, &home, &["submit", task_id, "--cmd", check]);
+    assert_eq!(submitted["status"], "needs_review");
+    assert_eq!(
+        submitted["commit_sha"],
+        git_cmd(checkout, &["rev-parse", "HEAD"])
+    );
+    assert!(git_cmd(&repo, &["status", "--porcelain"]).is_empty());
+}

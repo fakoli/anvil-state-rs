@@ -105,7 +105,7 @@ export function LeftPane({
               ) : (
                 prds.map((prd) => (
                   <option key={prd.prd_id} value={prd.prd_id}>
-                    {prd.title} ({prd.prd_id})
+                    {prd.unplanned ? prd.title : `${prd.title} (${prd.prd_id})`}
                   </option>
                 ))
               )}
@@ -124,7 +124,7 @@ export function LeftPane({
                 + New PRD
               </button>
             )}
-            {activePrd && (
+            {activePrd && !activePrd.unplanned && (
               <button
                 type="button"
                 className="btn-secondary"
@@ -133,7 +133,7 @@ export function LeftPane({
                 Edit PRD
               </button>
             )}
-            {parsedSnapshot?.workflowEnabled && activePrd && onRequestPlan && (
+            {parsedSnapshot?.workflowEnabled && activePrd?.status === "approved" && onRequestPlan && (
               <button
                 type="button"
                 className="btn-secondary"
@@ -142,12 +142,12 @@ export function LeftPane({
                 Plan
               </button>
             )}
-            {parsedSnapshot?.workflowEnabled && onOpenScoreModal && (
+            {parsedSnapshot?.workflowEnabled && !activePrd?.unplanned && onOpenScoreModal && (
               <button type="button" className="btn-secondary" onClick={onOpenScoreModal}>
                 Score
               </button>
             )}
-            {parsedSnapshot?.workflowEnabled && activePrd && onRequestPromoteReady && (
+            {parsedSnapshot?.workflowEnabled && activePrd?.status === "approved" && onRequestPromoteReady && (
               <button
                 type="button"
                 className="btn-secondary"

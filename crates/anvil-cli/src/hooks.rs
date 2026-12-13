@@ -198,9 +198,10 @@ pub fn handle_gate_check(
 
 fn handle_smoke(global: &GlobalOpts) -> CommandOutput {
     let start = Instant::now();
-    let initialized = resolve_workspace(global, None)
-        .map(|ws| ws.state_dir.join(STATE_DB_FILENAME).is_file())
-        .unwrap_or(false);
+    let workspace = resolve_workspace(global, None).ok();
+    let initialized = workspace
+        .as_ref()
+        .is_some_and(|ws| ws.state_dir.join(STATE_DB_FILENAME).is_file());
     let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
     let text = format!("hook:smoke ok ({elapsed_us}us)");
     CommandOutput::ok(
@@ -208,6 +209,7 @@ fn handle_smoke(global: &GlobalOpts) -> CommandOutput {
         json!({
             "hook": "smoke",
             "state_initialized": initialized,
+            "state_dir": workspace.as_ref().map(|ws| ws.state_dir.display().to_string()),
             "elapsed_us": elapsed_us,
         }),
     )

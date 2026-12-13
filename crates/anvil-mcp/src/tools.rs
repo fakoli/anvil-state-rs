@@ -8,6 +8,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use anvil_actions::add::{AddClaim, AddRequest, add};
 use anvil_actions::claims;
 use anvil_actions::workspace::{ResolvedWorkspace, is_default_prd, resolve_scoped_task};
 use anvil_core::packets::render_work_packet_with_prd;
@@ -142,6 +143,9 @@ impl ToolError {
             Self::Action(error) => {
                 if let Some(command) = error.next_command() {
                     obj.insert("next_command".into(), json!(command));
+                }
+                if let Some(task_id) = error.created_task_id() {
+                    obj.insert("created_task_id".into(), json!(task_id));
                 }
                 if let Some(holder) = error.holder() {
                     obj.insert("holder".into(), json!(holder));
@@ -411,6 +415,30 @@ pub struct GetTaskParams {
     /// Opt into verbose/unbounded JSON output (CLI: `--full`).
     #[serde(default)]
     pub full: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+pub struct AddTaskParams {
+    /// A short description of the change.
+    pub title: String,
+    /// Verification command, such as cargo test.
+    pub check: String,
+    /// Repository-relative files or folders to reserve when claimed.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Claim immediately after creation.
+    #[serde(default)]
+    pub claim: bool,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub state_dir: Option<String>,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub session_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -1188,9 +1216,12 @@ fn resolve_task_id<S: TaskLookup>(
 fn load_managed_prd_if_present(
     server: &AnvilMcpServer,
     ws: &ResolvedWorkspace,
-    prd_id: &PrdId,
+    task: &TaskView,
 ) -> Result<Option<ParsedPrd>, ToolError> {
-    let path = ws.managed_prd_path(prd_id);
+    if task.unplanned {
+        return Ok(None);
+    }
+    let path = ws.managed_prd_path(&task.prd_id);
     match fs::symlink_metadata(&path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
@@ -1458,6 +1489,7 @@ pub(crate) fn handle_get_project_status(
         "last_event_id": status.last_event_id,
         "policy": status.policy,
         "task_total": tasks.len(),
+        "unplanned_count": tasks.iter().filter(|task| task.unplanned).count(),
         "task_counts": count_tasks_by_status(&tasks),
         "active_claims_count": active_claims.len(),
         "active_claims": if scope.full { json!(active_claims) } else { json!(active_claims.iter().map(|c| json!({
@@ -1524,6 +1556,7 @@ pub(crate) fn handle_list_tasks(
             .map(|t| {
                 json!({
                     "task_id": t.task_id,
+                    "unplanned": t.unplanned,
                     "prd_id": t.prd_id,
                     "title": t.title,
                     "status": t.status,
@@ -1563,7 +1596,7 @@ pub(crate) fn handle_get_task(
         .as_ref()
         .map(|claim_id| store.get_claim(claim_id))
         .transpose()?;
-    let parsed_prd = load_managed_prd_if_present(server, &ws, &task.prd_id)?;
+    let parsed_prd = load_managed_prd_if_present(server, &ws, &task)?;
     let scores = score_store_task(&task, parsed_prd.as_ref());
     let review_tier = derive_review_tier(
         &scores,
@@ -1584,6 +1617,52 @@ pub(crate) fn handle_get_task(
         "evidence_attempt_count": attempts.len(),
         "evidence_attempts": if scope.full { json!(attempts) } else { json!(attempts.iter().rev().take(5).collect::<Vec<_>>()) },
     }))
+}
+
+pub(crate) fn handle_add_task(
+    server: &AnvilMcpServer,
+    params: AddTaskParams,
+    now: Timestamp,
+) -> Result<Value, ToolError> {
+    if effective_prd(None, server.env_lookup()).is_some() {
+        return Err(ToolError::InvalidInput(
+            "Unset ANVIL_PRD to add unplanned work to the small list.".into(),
+        ));
+    }
+    let scope = ScopeArgs {
+        cwd: params.cwd.as_deref(),
+        state_dir: params.state_dir.as_deref(),
+        actor: params.actor.as_deref(),
+        session_tag: params.session_tag.as_deref(),
+        ..ScopeArgs::default()
+    };
+    let ws = resolve_workspace(server, &scope)?;
+    let claim = if params.claim {
+        Some(AddClaim {
+            identity: build_claim_identity(server, None, None, scope.session_tag, None)?,
+            config: &ws.config,
+            working_dir: &ws.working_dir,
+        })
+    } else {
+        None
+    };
+    let result = add(
+        &Store::open(&ws.state_dir)?,
+        AddRequest {
+            title: params.title,
+            check: params.check,
+            files: params.files,
+            actor: resolve_actor(server, scope.actor, "agent")?,
+            now,
+            claim,
+        },
+    )?;
+    let mut data = result
+        .claim
+        .map_or_else(|| json!({"status":"ready"}), claim_output);
+    data["task_id"] = json!(result.task_id);
+    data["unplanned"] = json!(result.unplanned);
+    Ok(data)
 }
 
 pub(crate) fn handle_claim_task(
@@ -1632,9 +1711,15 @@ pub(crate) fn handle_claim_task(
             worktree_kind,
         },
     )?;
+    Ok(claim_output(result))
+}
+
+fn claim_output(result: claims::ClaimResult) -> Value {
     let worktree = result.worktree.as_ref();
-    Ok(json!({
+    let dirty_paths = worktree.map_or(&[][..], |tree| tree.dirty_paths.as_slice());
+    json!({
         "event_id": result.event.id,
+        "unplanned": result.unplanned,
         "overlap_warning": result.claim.overlap_warning(),
         "branch": result.claim.branch,
         "worktree_path": worktree.map(|w|w.worktree_root.display().to_string()),
@@ -1642,9 +1727,10 @@ pub(crate) fn handle_claim_task(
         "start_sha": worktree.map(|w|&w.start_sha),
         "fallback_reason": worktree.and_then(|w|w.fallback_reason),
         "commits_ahead": worktree.map(|w|w.commits_ahead),
-        "dirty_file_count": worktree.map_or(0, |w|w.dirty_paths.len()),
+        "dirty_file_count": dirty_paths.len(),
+        "dirty_paths": dirty_paths,
         "claim": mcp_claim(result.claim),
-    }))
+    })
 }
 
 pub(crate) fn handle_release_task(
@@ -1813,13 +1899,18 @@ fn deliver_packet(
             "managed PRD is missing, invalid or stale. Restore the source or parse it again".into(),
         )
     };
-    if fs::symlink_metadata(&ws.managed_prds_dir).is_ok_and(|meta| !meta.is_dir()) {
+    if !task.unplanned
+        && fs::symlink_metadata(&ws.managed_prds_dir).is_ok_and(|meta| !meta.is_dir())
+    {
         return Err(invalid_source().into());
     }
     let parsed_prd =
-        load_managed_prd_if_present(server, ws, &task.prd_id).map_err(|_| invalid_source())?;
-    let lineage = store.get_prd_lineage(&task.prd_id)?;
-    if !lineage.matches_managed_source(parsed_prd.as_ref()) {
+        load_managed_prd_if_present(server, ws, &task).map_err(|_| invalid_source())?;
+    if !task.unplanned
+        && !store
+            .get_prd_lineage(&task.prd_id)?
+            .matches_managed_source(parsed_prd.as_ref())
+    {
         return Err(invalid_source().into());
     }
     let parsed_task = parsed_prd.as_ref().and_then(|p| {
@@ -1881,6 +1972,7 @@ fn deliver_packet(
 
     let scores = score_store_task(&task, parsed_prd.as_ref());
     let input = WorkPacketInput {
+        unplanned: task.unplanned,
         task_id: task.task_id.clone(),
         prd_id: task.prd_id.clone(),
         title: task.title.clone(),
@@ -1927,6 +2019,7 @@ fn deliver_packet(
     });
     let data = json!({
         "task_id": packet.task_id,
+        "unplanned": task.unplanned,
         "renewal": renewal,
         "variant": packet.variant,
         "review_tier": packet.review_tier,
@@ -1996,7 +2089,7 @@ pub(crate) fn handle_submit_completion_evidence(
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
     let task = store.get_task(&task_id)?;
-    let parsed_prd = load_managed_prd_if_present(server, &ws, &task.prd_id)?;
+    let parsed_prd = load_managed_prd_if_present(server, &ws, &task)?;
     let session = params
         .session_id
         .or_else(|| detect_session_id_from_env(server.env_lookup()));
@@ -2024,6 +2117,7 @@ pub(crate) fn handle_submit_completion_evidence(
     Ok(json!({
         "event_id": submitted.event_id,
         "task_id": task_id,
+        "unplanned": task.unplanned,
         "claim_id": submitted.claim_id,
         "commit_sha": submitted.commit_sha,
         "evidence_digest": submitted.evidence_digest,
@@ -2357,7 +2451,7 @@ fn apply_single_task(
     let claim_id = anvil_actions::apply::resolve_review_claim(&task, explicit_claim)?;
 
     let parsed = if decision == AcceptanceDecision::Approved {
-        load_managed_prd_if_present(server, ws, &task.prd_id)?
+        load_managed_prd_if_present(server, ws, &task)?
     } else {
         None
     };
@@ -2402,6 +2496,7 @@ fn apply_single_task(
     })?;
     Ok(json!({
         "task_id": task_id,
+        "unplanned": task.unplanned,
         "claim_id": claim_id,
         "decision": decision,
         "task_status": result.status,

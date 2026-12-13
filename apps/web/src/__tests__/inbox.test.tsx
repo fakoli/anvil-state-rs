@@ -78,6 +78,7 @@ describe("ReviewInbox cross-repo navigation", () => {
               priority: "high",
               revision: 3,
               updated_at: "2026-12-07T15:00:00Z",
+              unplanned: false,
               has_evidence: true,
               actions: [],
             },
@@ -153,6 +154,7 @@ describe("ReviewInbox cross-repo navigation", () => {
               tasks: [
                 {
                   ref: { prd_id: "mobile", task_id: "T010" },
+                  unplanned: false,
                   local_id: "T010",
                   prd_ref: { prd_id: "mobile" },
                   title: "Verify menu bar notification",
@@ -180,6 +182,7 @@ describe("ReviewInbox cross-repo navigation", () => {
           editable: false,
           editability_reason: "Pending human review",
           task: {
+            unplanned: false,
             id: "mobile:T010",
             title: "Verify menu bar notification",
             status: "needs_review",

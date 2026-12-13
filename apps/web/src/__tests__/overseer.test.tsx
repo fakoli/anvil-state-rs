@@ -50,6 +50,7 @@ describe("Overseer controls: Score, Plan, Promote Ready, and Create PRD", () => 
     let tasks = [
       {
         ref: { prd_id: "default", task_id: "T001" },
+        unplanned: false,
         local_id: "T001",
         prd_ref: { prd_id: "default" },
         title: "Drafted task",
@@ -60,6 +61,7 @@ describe("Overseer controls: Score, Plan, Promote Ready, and Create PRD", () => 
       },
       {
         ref: { prd_id: "default", task_id: "T002" },
+        unplanned: false,
         local_id: "T002",
         prd_ref: { prd_id: "default" },
         title: "Ready task",

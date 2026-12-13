@@ -400,6 +400,8 @@ pub struct TaskCompletionInput<'a> {
 /// Read-only snapshot of a task's domain attributes needed by the pure state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskTransitionContext {
+    /// Set only for tasks projected from the built-in list's creation events.
+    pub unplanned: bool,
     /// Owning project identifier.
     pub project_id: ProjectId,
     /// Task identifier.
@@ -910,6 +912,9 @@ fn validate_digest_token(
 }
 
 fn require_approved_prd(ctx: &TaskTransitionContext) -> Result<(), TransitionError> {
+    if ctx.unplanned && ctx.task_id.prd_prefix() == Some(TaskId::SMALL_LIST) {
+        return Ok(());
+    }
     ctx.prd_lineage.validate_approved(&ctx.prd_id)
 }
 

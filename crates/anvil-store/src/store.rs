@@ -598,7 +598,7 @@ impl Store {
         parsed: Option<&anvil_core::ParsedPrd>,
     ) -> Result<PrdView, StoreError> {
         let conn = open_store_db(&self.db_path(), false)?;
-        let prd = projection::load_prd(&conn, &task.prd_id)?;
+        let prd = projection::load_task_owner(&conn, &task.prd_id)?;
         let stale = |reason: &str| TransitionError::OwningPrdLineageMismatch {
             prd_id: task.prd_id.to_string(),
             reason: reason.to_owned(),
@@ -658,7 +658,7 @@ impl Store {
         prd_id: &PrdId,
         inspected: &PrdView,
     ) -> Result<(), StoreError> {
-        let current = projection::load_prd(conn, prd_id)?;
+        let current = projection::load_task_owner(conn, prd_id)?;
         self.check_inspected_prd(lock, inspected, &current)?;
         if current.material_sha256.is_some() {
             current.validate_approval()?;
@@ -687,6 +687,82 @@ impl Store {
             reason: "PRD state or source changed since inspection".to_owned(),
         }
         .into())
+    }
+
+    /// Atomically allocate and publish a ready task. Its origin is part of the
+    /// single durable event so replay never needs to infer approval or readiness.
+    pub fn add_small_task(
+        &self,
+        title: &str,
+        check: &str,
+        files: &[String],
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<TaskId, StoreError> {
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(
+            &actor_ref,
+            "task_created",
+            TaskId::SMALL_LIST,
+            now,
+            |lock, conn| {
+                let prd_id = small_task_owner(conn)?;
+                // Tasks are never deleted. Older user PRDs can already own IDs
+                // under the small: prefix; skip such rows without changing them.
+                let mut ordinal: i64 = conn.query_row(
+                    "SELECT COUNT(*) + 1 FROM tasks WHERE prd_id = ?1",
+                    params![prd_id.as_str()],
+                    |row| row.get(0),
+                )?;
+                let task_id = loop {
+                    let candidate = TaskId::qualify(TaskId::SMALL_LIST, &format!("T{ordinal:03}"))?;
+                    if !task_exists_in_db(conn, &candidate)? {
+                        break candidate;
+                    }
+                    ordinal += 1;
+                };
+                let title =
+                    validate_single_line_task_text(&task_id, "title", title, MAX_TITLE_BYTES)?;
+                let check =
+                    validate_single_line_task_text(&task_id, "check", check, MAX_COMMAND_BYTES)?;
+                if !anvil_core::gates::is_effective_small_check(&check) {
+                    return Err(StoreError::InvalidTaskRevision {
+                        task_id: task_id.to_string(),
+                        reason: "Supply a check that can fail, such as cargo test.".into(),
+                    });
+                }
+                if files.len() > MAX_TASK_CONFLICT_FILES
+                    || files.iter().any(|file| contains_secret_literal(file))
+                {
+                    return Err(StoreError::InvalidTaskRevision {
+                        task_id: task_id.to_string(),
+                        reason: "Too many file paths or a path contains a secret literal.".into(),
+                    });
+                }
+                let files = files
+                    .iter()
+                    .map(|path| path.trim_end_matches('/').to_owned())
+                    .collect::<Vec<_>>();
+                let payload = EventPayload::TaskCreated(TaskCreatedData {
+                    origin: Some(anvil_core::TaskOrigin::Unplanned),
+                    task_id: task_id.clone(),
+                    prd_id,
+                    acceptance_criteria: vec![title.clone()],
+                    title,
+                    description: String::new(),
+                    priority: None,
+                    conflict_files: projection::normalize_unique_paths(&files)?,
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract {
+                        required_commands: vec![check],
+                        ..VerificationContract::default()
+                    },
+                });
+                self.append_and_project_locked(lock, conn, actor, now, payload)?;
+                Ok(task_id)
+            },
+        )
     }
 
     /// Create a new task in `drafted` state under an owning PRD.
@@ -909,6 +985,12 @@ impl Store {
                     }
                     let mut clean = Vec::with_capacity(cmds.len());
                     for cmd in cmds {
+                        if task.unplanned && !anvil_core::gates::is_effective_small_check(&cmd) {
+                            return Err(StoreError::InvalidTaskRevision {
+                                task_id: task.task_id.to_string(),
+                                reason: "Unplanned tasks require a check that can fail.".into(),
+                            });
+                        }
                         clean.push(validate_single_line_task_text(
                             &task.task_id,
                             "verification_commands item",
@@ -1150,10 +1232,13 @@ impl Store {
             let mut project_id: Option<ProjectId> = None;
             let mut payloads = Vec::with_capacity(mutations.len());
 
+            let small_owner = projection::small_list_owner(conn)?;
             for (index, mutation) in mutations.into_iter().enumerate() {
                 match mutation {
                     BatchMutation::CreateTask(input) => {
-                        if !prd_cache.contains_key(&input.prd_id) {
+                        if small_owner.as_ref() == Some(&input.prd_id)
+                            || !prd_cache.contains_key(&input.prd_id)
+                        {
                             let prd = projection::load_prd(conn, &input.prd_id)?;
                             let lineage = prd_approval_lineage_from_view(&prd);
                             prd_cache.insert(input.prd_id.clone(), (prd, lineage));
@@ -1175,6 +1260,7 @@ impl Store {
                         task_cache.insert(
                             input.task_id.clone(),
                             SimulatedBatchTask {
+                                unplanned: false,
                                 prd_id: input.prd_id.clone(),
                                 title: input.title.clone(),
                                 status: TaskStatus::Drafted,
@@ -1234,6 +1320,7 @@ impl Store {
                             task_cache.insert(
                                 input.task_id.clone(),
                                 SimulatedBatchTask {
+                                    unplanned: task.unplanned,
                                     prd_id: task.prd_id,
                                     title: task.title,
                                     status: task.status,
@@ -1254,7 +1341,7 @@ impl Store {
                                 })?;
 
                         if !prd_cache.contains_key(&sim.prd_id) {
-                            let prd = projection::load_prd(conn, &sim.prd_id)?;
+                            let prd = projection::load_task_owner(conn, &sim.prd_id)?;
                             let lineage = prd_approval_lineage_from_view(&prd);
                             prd_cache.insert(sim.prd_id.clone(), (prd, lineage));
                         }
@@ -1267,6 +1354,7 @@ impl Store {
                             })?;
 
                         let ctx = TaskTransitionContext {
+                            unplanned: sim.unplanned,
                             project_id: active_project_id,
                             task_id: input.task_id.clone(),
                             prd_id: sim.prd_id.clone(),
@@ -4042,6 +4130,7 @@ pub(crate) fn remove_wal_sidecars(db_path: &Path) -> Result<(), StoreError> {
 }
 
 struct SimulatedBatchTask {
+    unplanned: bool,
     prd_id: PrdId,
     title: String,
     status: TaskStatus,
@@ -4049,6 +4138,25 @@ struct SimulatedBatchTask {
     verification_contract: VerificationContract,
     active_claim_id: Option<ClaimId>,
     active_claim_holder: Option<ActorId>,
+}
+
+// Only the first unplanned event establishes the owner. Never adopt a PRD
+// that a user happened to give the same name, even on an older workspace.
+fn small_task_owner(conn: &Connection) -> Result<PrdId, StoreError> {
+    if let Some(owner) = projection::small_list_owner(conn)? {
+        return Ok(owner);
+    }
+    let mut suffix = 1_u64;
+    loop {
+        let candidate = PrdId::new(format!("PRD-anvil-small-list-{suffix}"))?;
+        if !conn
+            .prepare_cached("SELECT 1 FROM prds WHERE prd_id = ?1")?
+            .exists([candidate.as_str()])?
+        {
+            return Ok(candidate);
+        }
+        suffix += 1;
+    }
 }
 
 fn task_exists_in_db(conn: &Connection, task_id: &TaskId) -> Result<bool, StoreError> {

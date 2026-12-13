@@ -1,0 +1,274 @@
+#![allow(clippy::unwrap_used)]
+
+#[path = "support/project.rs"]
+mod project;
+
+use std::collections::BTreeSet;
+
+use anvil_actions::{
+    RefusalKind,
+    add::{AddClaim, AddRequest, add},
+};
+use anvil_core::{
+    ActorId, AnvilConfig, PrdId, TaskId, TaskStatus, Timestamp, VerificationContract,
+};
+use anvil_store::{ClaimIdentity, CreateTaskInput, Store};
+use project::{SOURCE, actor, fixture, reviewed};
+
+fn request(check: &str) -> AddRequest<'static> {
+    AddRequest {
+        title: "Repair parser".into(),
+        check: check.into(),
+        files: vec![],
+        actor: actor(),
+        now: Timestamp::now(),
+        claim: None,
+    }
+}
+
+#[test]
+fn ready_without_prd_or_approval_and_replay_preserves_the_contract() {
+    let (dir, store) = fixture();
+    let mut input = request("cargo test");
+    input.files = vec!["src/lib.rs".into(), "src/lib.rs".into()];
+    let result = add(&store, input).unwrap();
+    assert!(result.unplanned && result.claim.is_none());
+    assert_eq!(result.task_id.as_str(), "small:T001");
+    let task = store.get_task(&result.task_id).unwrap();
+    assert!(task.unplanned);
+    assert_eq!(task.status, TaskStatus::Ready);
+    assert_eq!(task.conflict_files, ["src/lib.rs"]);
+    assert_eq!(task.verification_contract.required_commands, ["cargo test"]);
+    assert!(task.verification_contract.require_independent_verification);
+    assert!(store.list_prds().unwrap().is_empty());
+    assert!(store.get_prd(&task.prd_id).is_err());
+    assert_eq!(store.status().unwrap().prd_count, 0);
+    let source = store.inspect_evidence_source(&task, None).unwrap();
+    assert!(source.approved_revision.is_none());
+    let before = store.canonical_snapshot().unwrap();
+    let (replayed, _) = Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(replayed.canonical_snapshot().unwrap(), before);
+    assert_eq!(
+        add(&replayed, request("test -f src/lib.rs"))
+            .unwrap()
+            .task_id
+            .as_str(),
+        "small:T002"
+    );
+}
+
+#[test]
+fn ineffective_checks_and_invalid_input_leave_no_task_or_list() {
+    let (_dir, store) = fixture();
+    assert!(anvil_core::gates::is_effective_small_check(
+        "test -f output && echo done"
+    ));
+    let before = store.canonical_snapshot().unwrap();
+    for check in [
+        "",
+        "  ",
+        "true",
+        "/bin/true",
+        "echo OK",
+        "echo cargo test",
+        "printf ok",
+        ":",
+        "exit 0",
+        "test -f missing &",
+        "false || exit 00",
+        "true # placeholder",
+        "false || :",
+        "test -f missing || exit 000",
+        "env true",
+        "FOO=bar command /bin/true >/dev/null",
+        "echo>/dev/null",
+        "e'c'ho ok",
+        "sh -c 'true'",
+        "pytest --co",
+        "cargo test || true",
+        "cargo test; echo done",
+        "test -f file || exit 0",
+    ] {
+        let refusal = add(&store, request(check)).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::InvalidInput, "{check}");
+        assert!(refusal.created_task_id().is_none());
+    }
+    let mut input = request("cargo test");
+    input.title = " ".into();
+    assert!(add(&store, input).is_err());
+    let mut input = request("cargo test");
+    input.files = vec!["../outside".into()];
+    assert!(add(&store, input).is_err());
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+}
+
+#[test]
+fn refused_overlap_reports_both_paths_holder_and_durable_new_id() {
+    let (dir, store) = fixture();
+    let config = AnvilConfig::default();
+    let claimed = |who: &str, file: &str| AddRequest {
+        files: vec![file.into()],
+        actor: ActorId::new(who).unwrap(),
+        claim: Some(AddClaim {
+            identity: ClaimIdentity::default(),
+            config: &config,
+            working_dir: dir.path(),
+        }),
+        ..request("cargo test")
+    };
+    let first = add(&store, claimed("first", "src/"))
+        .unwrap()
+        .claim
+        .unwrap();
+    let refusal = add(&store, claimed("second", "src/lib.rs")).unwrap_err();
+    assert_eq!(refusal.kind, RefusalKind::FileConflict);
+    assert_eq!(refusal.holder(), Some(&first.claim.holder));
+    let task_id = refusal.created_task_id().unwrap();
+    assert_eq!(task_id.as_str(), "small:T002");
+    let detail = refusal.detail().unwrap();
+    assert!(
+        detail.contains(task_id.as_str())
+            && detail.contains("src/lib.rs")
+            && detail.contains("\"src\"")
+    );
+    let (replayed, _) = Store::replay_from_empty(dir.path()).unwrap();
+    let task = replayed.get_task(task_id).unwrap();
+    assert!(task.unplanned && task.active_claim_id.is_none());
+    assert_eq!(task.status, TaskStatus::Ready);
+    assert_eq!(
+        replayed.get_claim(&first.claim.claim_id).unwrap(),
+        first.claim
+    );
+}
+
+#[test]
+fn existing_small_named_prd_and_task_never_gain_approval_or_get_overwritten() {
+    let (_dir, store) = fixture();
+    let now = Timestamp::now();
+    let prd_id = PrdId::new("PRD-small").unwrap();
+    let old_id = TaskId::new("small:T001").unwrap();
+    store
+        .create_prd(
+            prd_id.clone(),
+            "small",
+            anvil_core::sha256_hex(b"small"),
+            actor(),
+            now,
+        )
+        .unwrap();
+    let mut input = CreateTaskInput {
+        task_id: old_id.clone(),
+        prd_id: prd_id.clone(),
+        title: "Planned task".into(),
+        acceptance_criteria: vec!["A test passes".into()],
+        conflict_files: vec![],
+        conflict_groups: vec![],
+        depends_on: vec![],
+        verification_contract: VerificationContract {
+            required_commands: vec!["cargo test".into()],
+            ..Default::default()
+        },
+    };
+    store.create_task(input.clone(), actor(), now).unwrap();
+    store
+        .transition_task(&old_id, TaskStatus::Reviewed, None, actor(), now)
+        .unwrap();
+    let before = store.get_prd(&prd_id).unwrap();
+    let result = add(&store, request("cargo test")).unwrap();
+    assert_eq!(result.task_id.as_str(), "small:T002");
+    assert_eq!(store.list_prds().unwrap(), [before]);
+    assert!(!store.get_task(&old_id).unwrap().unplanned);
+    assert!(
+        store
+            .transition_task(&old_id, TaskStatus::Ready, None, actor(), now)
+            .is_err()
+    );
+    input.task_id = TaskId::new("small:T003").unwrap();
+    input.prd_id = store.get_task(&result.task_id).unwrap().prd_id;
+    assert!(store.create_task(input, actor(), now).is_err());
+    assert_eq!(store.status().unwrap().task_count, 2);
+}
+
+#[test]
+fn concurrent_allocations_are_unique_and_replay_with_managed_work() {
+    let (dir, store) = fixture();
+    let existing = reviewed(&store, SOURCE);
+    let barrier = std::sync::Barrier::new(4);
+    let ids = std::thread::scope(|scope| {
+        let workers = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    add(&store, request("cargo test")).unwrap().task_id
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<BTreeSet<_>>()
+    });
+    assert_eq!(ids.len(), 4);
+    let (replayed, _) = Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(replayed.list_prds().unwrap(), [existing]);
+    assert_eq!(replayed.status().unwrap().task_count, ids.len());
+    assert!(
+        ids.iter()
+            .all(|id| replayed.get_task(id).unwrap().status == TaskStatus::Ready)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_submit_requires_the_exact_passing_check_after_replay() {
+    use anvil_actions::submit::{Submission, submit};
+
+    let (dir, store) = fixture();
+    let config = AnvilConfig::default();
+    let check = "test -f output";
+    let task_id = add(
+        &store,
+        AddRequest {
+            claim: Some(AddClaim {
+                identity: ClaimIdentity::default(),
+                config: &config,
+                working_dir: dir.path(),
+            }),
+            ..request(check)
+        },
+    )
+    .unwrap()
+    .task_id;
+    let (store, _) = Store::replay_from_empty(dir.path()).unwrap();
+    let run = |command: &str| {
+        submit(
+            &store,
+            Submission {
+                task_id: &task_id,
+                claim: None,
+                actor: actor(),
+                session_id: None,
+                commands: vec![command.into()],
+                diff_files: vec![],
+                category: anvil_core::EvidenceCategory::Completion,
+                timeout_secs: 5,
+                working_dir: dir.path(),
+                checkout_root: dir.path(),
+                parsed_prd: None,
+            },
+            Timestamp::now(),
+        )
+    };
+    assert_eq!(run("true").unwrap_err().kind, RefusalKind::GateRejected);
+    assert_eq!(run(check).unwrap_err().kind, RefusalKind::GateRejected);
+    assert_eq!(
+        store.get_task(&task_id).unwrap().status,
+        TaskStatus::Claimed
+    );
+    std::fs::write(dir.path().join("output"), "done").unwrap();
+    run(check).unwrap();
+    assert_eq!(
+        store.get_task(&task_id).unwrap().status,
+        TaskStatus::NeedsReview
+    );
+}

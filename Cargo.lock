@@ -171,6 +171,7 @@ dependencies = [
 name = "anvil-server"
 version = "0.1.0"
 dependencies = [
+ "anvil-actions",
  "anvil-core",
  "anvil-git",
  "anvil-protocol",

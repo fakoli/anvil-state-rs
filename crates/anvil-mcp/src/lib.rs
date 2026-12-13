@@ -24,13 +24,13 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::tools::{
-    ApplyReviewDecisionParams, ClaimTaskParams, GenerateWorkPacketParams, GetTaskParams,
-    ListTasksParams, PrdFileParams, ProjectScopeParams, ReleaseTaskParams,
+    AddTaskParams, ApplyReviewDecisionParams, ClaimTaskParams, GenerateWorkPacketParams,
+    GetTaskParams, ListTasksParams, PrdFileParams, ProjectScopeParams, ReleaseTaskParams,
     SubmitCompletionEvidenceParams, ToolError, err_result, finish_result,
 };
 
 /// Number of tools advertised to every client.
-pub const TOTAL_TOOL_COUNT: usize = 10;
+pub const TOTAL_TOOL_COUNT: usize = 11;
 
 /// Environment variable that explicitly names the active agent harness (`OQ001`).
 pub const HARNESS_ENV_VAR: &str = "ANVIL_HARNESS";
@@ -415,6 +415,22 @@ impl AnvilMcpServer {
     async fn get_task(&self, Parameters(params): Parameters<GetTaskParams>) -> CallToolResult {
         self.run_blocking("get_task", move |server, _| {
             tools::handle_get_task(&server, params)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "add_task",
+        description = "Add an unplanned small task with a check that can fail. Optionally claim it. A refused claim leaves the task ready.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn add_task(&self, Parameters(params): Parameters<AddTaskParams>) -> CallToolResult {
+        self.run_blocking("add_task", move |server, now| {
+            tools::handle_add_task(&server, params, now)
         })
         .await
     }

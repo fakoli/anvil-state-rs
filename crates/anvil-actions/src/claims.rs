@@ -38,6 +38,7 @@ pub struct ClaimRequest<'a> {
 
 #[derive(Debug)]
 pub struct ClaimResult {
+    pub unplanned: bool,
     pub event: Event,
     pub claim: ClaimView,
     pub worktree: Option<PreparedClaimWorktree>,
@@ -63,7 +64,7 @@ fn should_skip_git_for_known_store_rejection(
     ) {
         return Ok(true);
     }
-    if store.get_prd(&task.prd_id)?.status != PrdStatus::Approved {
+    if !task.unplanned && store.get_prd(&task.prd_id)?.status != PrdStatus::Approved {
         return Ok(true);
     }
     for dep_id in &task.depends_on {
@@ -325,6 +326,7 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
 
     let claim = store.get_claim(&claim_id)?;
     Ok(ClaimResult {
+        unplanned: task.unplanned,
         event: ev,
         claim,
         worktree: git.map(|(_, prepared)| prepared),

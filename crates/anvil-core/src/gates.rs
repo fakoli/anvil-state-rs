@@ -483,6 +483,53 @@ fn contains_runner_phrase(lower_cmd: &str, phrase: &str) -> bool {
     false
 }
 
+/// Reject obvious no-ops and explicit failure masking without executing a
+/// command during task creation. Submission still requires its exact exit code.
+#[must_use]
+pub fn is_effective_small_check(check: &str) -> bool {
+    if check.trim_end().ends_with('&') || is_collect_only_test_command(check) {
+        return false;
+    }
+    let normalized = check.to_ascii_lowercase().replace(['\'', '"', '\\'], "");
+    // Inspect executables after common wrappers, options and assignments.
+    // Reject failure masking. A success message after && preserves failure.
+    let mut found = false;
+    let mut after_success = false;
+    for command in normalized.split_inclusive([';', '|', '&']) {
+        let require_prior_success = after_success;
+        after_success = command == "&" && found;
+        let command = command.trim_end_matches([';', '|', '&']);
+        let mut tokens = command.split_whitespace();
+        let executable = tokens.find_map(|token| {
+            let word = token.split(['<', '>']).next()?.trim_matches(['(', ')']);
+            if word.contains('=') || word.starts_with('-') {
+                return None;
+            }
+            let name = word.rsplit('/').next()?;
+            (!matches!(
+                name,
+                "command" | "env" | "exec" | "sh" | "bash" | "dash" | "zsh"
+            ))
+            .then_some(name)
+        });
+        match executable {
+            None => continue,
+            Some("echo" | "printf") if require_prior_success => continue,
+            Some("" | ":" | "true" | "echo" | "printf" | "return") => return false,
+            Some("exit")
+                if tokens
+                    .next()
+                    .is_none_or(|code| code.trim_start_matches('+').bytes().all(|c| c == b'0')) =>
+            {
+                return false;
+            }
+            Some(word) if word.starts_with('#') => return false,
+            Some(_) => found = true,
+        }
+    }
+    found
+}
+
 /// True iff `cmd` invokes a recognized test runner AND is NOT a collect-only invocation.
 #[must_use]
 pub fn is_valid_test_command(cmd: &str) -> bool {

@@ -537,6 +537,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "updated_at": "2026-12-07T15:00:00Z",
         "revision": 3,
         "has_evidence": true,
+        "unplanned": false,
         "actions": [{ "kind": "approve" }]
     });
     let inbox_decision = json!({
@@ -1148,7 +1149,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "observed_at": "2026-12-07T15:00:00Z",
             "machine": machine,
             "repository": repo_summary.clone(),
-            "snapshot": { "tasks": [] },
+            "snapshot": { "payload": { "tasks": [{ "unplanned": true }] } },
             "task_revisions": { "T017.1": 3 },
             "task_editability": { "T017.1": task_editability },
             "claim_telemetry": { "T017.1": claim_telemetry },
@@ -1326,7 +1327,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "revision": 3,
             "editable": true,
             "editability_reason": null,
-            "task": { "id": "T017.1", "status": "in_progress" },
+            "task": { "id": "T017.1", "status": "in_progress", "unplanned": false },
             "actions": [{ "kind": "approve" }],
             "execution": { "supported": true },
             "evidence": { "commands_run": ["cargo test -p anvil-protocol"] },

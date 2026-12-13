@@ -82,6 +82,7 @@ describe("Keyboard shortcuts (j/k navigation and Cmd+K command palette)", () => 
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
                   local_id: "T001",
                   prd_ref: { prd_id: "default" },
                   title: "Alpha task",
@@ -92,6 +93,7 @@ describe("Keyboard shortcuts (j/k navigation and Cmd+K command palette)", () => 
                 },
                 {
                   ref: { prd_id: "default", task_id: "T002" },
+                  unplanned: false,
                   local_id: "T002",
                   prd_ref: { prd_id: "default" },
                   title: "Beta target task",
@@ -118,6 +120,7 @@ describe("Keyboard shortcuts (j/k navigation and Cmd+K command palette)", () => 
           revision: 1,
           editable: true,
           task: {
+            unplanned: false,
             id: "T001",
             title: "Alpha task",
             status: "ready",
@@ -144,6 +147,7 @@ describe("Keyboard shortcuts (j/k navigation and Cmd+K command palette)", () => 
           revision: 1,
           editable: true,
           task: {
+            unplanned: false,
             id: "T002",
             title: "Beta target task",
             status: "ready",

@@ -2262,18 +2262,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         category: "Lens",
         onSelect: () => setActiveLens("events"),
       },
-      {
-        id: "action-create-prd",
-        label: "Create New Named PRD",
-        category: "Overseer",
-        onSelect: () => setCreatePrdModalOpen(true),
-      },
-      {
-        id: "action-score-tasks",
-        label: "Score Tasks & Inspect Expansion Queue",
-        category: "Overseer",
-        onSelect: () => setScoreModalOpen(true),
-      },
       ...(catalog?.workflow.enabled
         ? [
             {
@@ -2309,6 +2297,22 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         onSelect: toggleTheme,
       },
     ];
+    if (parsedSnapshot?.workflowEnabled) {
+      items.push({
+        id: "action-create-prd",
+        label: "Create New Named PRD",
+        category: "Overseer",
+        onSelect: () => setCreatePrdModalOpen(true),
+      });
+      if (!parsedSnapshot.prds.some((prd) => prd.unplanned && prd.prd_id === selectedPrdId)) {
+        items.push({
+          id: "action-score-tasks",
+          label: "Score Tasks & Inspect Expansion Queue",
+          category: "Overseer",
+          onSelect: () => setScoreModalOpen(true),
+        });
+      }
+    }
     for (const host of hostStore.hosts) {
       if (host.id !== activeHost.id) {
         items.push({
@@ -2328,6 +2332,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       });
     }
     for (const prd of parsedSnapshot?.prds ?? []) {
+      if (prd.unplanned) continue;
       items.push({
         id: `prd-${prd.prd_id}`,
         label: `Edit PRD: ${prd.title} (${prd.prd_id})`,
@@ -2361,6 +2366,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     handleSelectHost,
     repositories,
     parsedSnapshot,
+    selectedPrdId,
     handleSelectRepository,
     handleSelectPrd,
     handleOpenPrdEditor,

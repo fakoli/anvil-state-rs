@@ -25,11 +25,11 @@ use crate::commands::prd::{
     handle_prd, handle_review, handle_score,
 };
 use crate::commands::tasks::{
-    ApplyArgs, ClaimArgs, ConflictsArgs, GraphArgs, ListArgs, PacketArgs, PreflightArgs,
+    AddArgs, ApplyArgs, ClaimArgs, ConflictsArgs, GraphArgs, ListArgs, PacketArgs, PreflightArgs,
     ProgressArgs, ReapArgs, ReleaseArgs, RenewArgs, ShowArgs, SubmitArgs, TaskArgs, VerifyArgs,
-    handle_apply, handle_claim, handle_conflicts, handle_evidence_preflight, handle_graph,
-    handle_list, handle_packet, handle_progress, handle_reap, handle_release, handle_renew,
-    handle_show, handle_submit, handle_task, handle_verify,
+    handle_add, handle_apply, handle_claim, handle_conflicts, handle_evidence_preflight,
+    handle_graph, handle_list, handle_packet, handle_progress, handle_reap, handle_release,
+    handle_renew, handle_show, handle_submit, handle_task, handle_verify,
 };
 use crate::describe::{DescribeArgs, handle_describe};
 use crate::doctor::{DoctorArgs, handle_doctor};
@@ -138,6 +138,8 @@ pub enum Commands {
     Conflicts(ConflictsArgs),
     /// Task namespace (`anvil-rs task <verb>` aliases for all task lifecycle commands).
     Task(TaskArgs),
+    /// Add an unplanned small task with a required check, optionally claiming it now.
+    Add(AddArgs),
     /// Atomically claim a ready task lease with cross-PRD locks and harness/session identity capture.
     Claim(ClaimArgs),
     /// Record progress or generation-bound attestation on an active claim (`claimed -> in_progress`).
@@ -305,6 +307,7 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
         Commands::Graph(_) => "graph",
         Commands::Conflicts(_) => "conflicts",
         Commands::Task(_) => "task",
+        Commands::Add(_) => "add",
         Commands::Claim(_) => "claim",
         Commands::Progress(_) => "progress",
         Commands::Renew(_) => "renew",
@@ -455,6 +458,7 @@ pub fn dispatch(
                 Commands::Show(args) => handle_show(args, global, &ws)?,
                 Commands::List(args) => handle_list(args, global, &ws)?,
                 Commands::Task(args) => handle_task(args, global, &ws, now)?,
+                Commands::Add(args) => handle_add(args, global, &ws, now)?,
                 Commands::Claim(args) => handle_claim(args, global, &ws, now)?,
                 Commands::Progress(args) => handle_progress(args, global, &ws, now)?,
                 Commands::Renew(args) => handle_renew(args, global, &ws, now)?,
@@ -565,6 +569,7 @@ fn handle_status(global: &GlobalOpts, ws: &ResolvedWorkspace) -> Result<(String,
         store.list_tasks()?
     };
 
+    let unplanned = tasks.iter().filter(|task| task.unplanned).count();
     let status_counts = count_tasks_by_status(&tasks);
     let prd_entries: Vec<Value> = prds
         .iter()
@@ -581,7 +586,7 @@ fn handle_status(global: &GlobalOpts, ws: &ResolvedWorkspace) -> Result<(String,
 
     let default_prd_path = ws.default_prd_path();
     let text = format!(
-        "{} ({}) | schema v{} | events={} | prds={} | tasks={} | active_claims={} | locks={}\nState folder {} ({})",
+        "{} ({}) | schema v{} | events={} | prds={} | tasks={} | unplanned={unplanned} | active_claims={} | locks={}\nState folder {} ({})",
         status.name,
         status.project_id,
         status.schema_version,
@@ -602,6 +607,7 @@ fn handle_status(global: &GlobalOpts, ws: &ResolvedWorkspace) -> Result<(String,
         "last_event_id": status.last_event_id,
         "prd_count": status.prd_count,
         "task_count": status.task_count,
+        "unplanned_count": unplanned,
         "active_claim_count": status.active_claim_count,
         "conflict_lock_count": status.conflict_lock_count,
         "policy": status.policy,

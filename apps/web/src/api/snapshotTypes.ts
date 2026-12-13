@@ -1,6 +1,10 @@
-import type { TaskActionPreviewRequestV2 } from "./schema.generated";
+import { TASK_ACTIONS, type TaskActionPreviewRequestV2 } from "./schema.generated";
 
 export type TaskActionId = TaskActionPreviewRequestV2["action"];
+
+export function isTaskAction(value: unknown): value is TaskActionId {
+  return TASK_ACTIONS.some((id) => id === value);
+}
 
 export type KanbanColumnId =
   | "backlog"
@@ -11,6 +15,7 @@ export type KanbanColumnId =
   | "closed";
 
 export interface PrdEntry {
+  unplanned?: boolean;
   prd_id: string;
   title: string;
   status: string;
@@ -159,6 +164,7 @@ export function parseSnapshotData(
     });
   }
 
+  const unplannedLists = new Set<string>();
   const rawTasks = Array.isArray(payloadObj.tasks) ? payloadObj.tasks : [];
   const tasks: TaskEntry[] = [];
   for (const item of rawTasks) {
@@ -169,11 +175,12 @@ export function parseSnapshotData(
     const ref = asRecord(rec.ref);
     const prdRef = asRecord(rec.prd_ref);
     const featureRef = asRecord(rec.feature_ref);
-    const prdId = asString(prdRef?.prd_id, asString(ref?.prd_id, "default"));
+    const prdId = asString(prdRef?.prd_id, asString(ref?.prd_id, asString(rec.prd_id, "default")));
     const taskId = asString(rec.local_id, asString(ref?.task_id, asString(rec.id)));
     if (!taskId) {
       continue;
     }
+    if (rec.unplanned === true) unplannedLists.add(prdId);
     const deps: TaskDepRef[] = [];
     if (Array.isArray(rec.dependency_refs)) {
       for (const depRaw of rec.dependency_refs) {
@@ -207,6 +214,11 @@ export function parseSnapshotData(
     });
   }
 
+  // The small list owns tasks but has no editable PRD document.
+  for (const prdId of unplannedLists) {
+    prds.push({ prd_id: prdId, title: "Small tasks", status: "unplanned", unplanned: true });
+  }
+
   const workflowEnabled = workflowObj.enabled === true;
   const rawVersions = asRecord(workflowObj.versions) ?? {};
   const versions: Record<string, string> = {};
@@ -228,9 +240,9 @@ export function parseSnapshotData(
       if (!a) {
         continue;
       }
-      const id = asString(a.id) as TaskActionId;
+      const id = a.id;
       const column = asString(a.column) as KanbanColumnId;
-      if (id && column) {
+      if (isTaskAction(id) && column) {
         parsedActions.push({
           id,
           label: asString(a.label, id),

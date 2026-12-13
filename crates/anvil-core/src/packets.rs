@@ -120,6 +120,8 @@ pub struct PacketClaimRef {
 /// Complete pure input for [`render_work_packet`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkPacketInput {
+    /// Added to the built-in small list without a PRD.
+    pub unplanned: bool,
     /// Task ID.
     pub task_id: TaskId,
     /// Owning PRD ID.
@@ -170,6 +172,9 @@ pub struct WorkPacketInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkPacketJson {
+    /// Added to the built-in small list without a PRD.
+    #[serde(default)]
+    pub unplanned: bool,
     /// Task ID.
     pub task_id: TaskId,
     /// Owning PRD ID.
@@ -804,8 +809,9 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
 
     let mut lines = Vec::new();
     lines.push(format!(
-        "# {} — {}",
+        "# {}{} — {}",
         input.task_id,
+        if input.unplanned { " [unplanned]" } else { "" },
         sanitize_single_line(&input.title)
     ));
     lines.push(String::new());
@@ -1084,6 +1090,7 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
             .sum::<usize>();
     let optional_context_bytes = optional_context.len();
     let json = WorkPacketJson {
+        unplanned: input.unplanned,
         task_id: input.task_id.clone(),
         prd_id: input.prd_id.clone(),
         title: input.title.clone(),

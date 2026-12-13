@@ -23,6 +23,18 @@ use crate::snapshot::{
     PrdRevisionView, PrdView, ProgressView, ProjectStatus, TaskView,
 };
 
+// A task-created event owns this partition. No PRD or approval event is
+// generated for it. The marker, never a user-selected name, identifies it.
+const SMALL_OWNER_QUERY: &str = "SELECT value FROM meta WHERE key = 'small_list_owner'";
+
+/// Return the built-in list owner projected from unplanned tasks, if any.
+pub fn small_list_owner(conn: &Connection) -> Result<Option<PrdId>, StoreError> {
+    let owner: Option<String> = conn
+        .query_row(SMALL_OWNER_QUERY, [], |row| row.get(0))
+        .optional()?;
+    Ok(owner.map(PrdId::new).transpose()?)
+}
+
 const PRD_SELECT_COLUMNS: &str = "prd_id, title, status, content_sha256, revision, material_sha256, \
      approved_revision, approved_content_sha256, approved_material_sha256, \
      content_event_id, approved_content_event_id, created_at, updated_at";
@@ -53,7 +65,7 @@ fn task_select_columns(conn: &Connection) -> Result<String, StoreError> {
         "task_id, prd_id, title, {desc_expr}, {prio_expr}, {rev_expr}, status, \
          acceptance_criteria_json, verification_contract_json, depends_on_json, \
          conflict_files_json, conflict_groups_json, active_claim_id, block_reason, \
-         {closure_expr}, created_at, updated_at"
+         {closure_expr}, created_at, updated_at, prd_id IN ({SMALL_OWNER_QUERY})"
     ))
 }
 
@@ -424,6 +436,33 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             expect_one_row(rows, event.seq, "prd_status_changed")?;
         }
         EventPayload::TaskCreated(data) => {
+            let unplanned = data.origin == Some(anvil_core::TaskOrigin::Unplanned);
+            let owner = small_list_owner(tx)?;
+            if unplanned {
+                if data.task_id.prd_prefix() != Some(TaskId::SMALL_LIST)
+                    || owner.as_ref().is_some_and(|id| id != &data.prd_id)
+                    || data.title.trim().is_empty()
+                    || !matches!(data.verification_contract.required_commands.as_slice(), [check]
+                        if !check.trim().is_empty())
+                {
+                    return Err(projection_invariant(event.seq, "invalid unplanned task"));
+                }
+                if owner.is_none() {
+                    // Keep the v2 task/claim foreign keys. The synthetic parent
+                    // has no revision history, managed source, or approval.
+                    tx.execute(
+                        "INSERT INTO prds (prd_id, title, status, content_sha256, created_at, updated_at)
+                         VALUES (?1, ?2, 'draft', ?3, ?4, ?4)",
+                        params![data.prd_id.as_str(), TaskId::SMALL_LIST, anvil_core::sha256_hex(b""), &ts_str],
+                    )?;
+                    upsert_meta(tx, "small_list_owner", data.prd_id.as_str())?;
+                }
+            } else if owner.as_ref() == Some(&data.prd_id) {
+                return Err(projection_invariant(
+                    event.seq,
+                    "ordinary task in unplanned list",
+                ));
+            }
             let criteria_json = canonical_json_string(&data.acceptance_criteria)?;
             let contract_json = canonical_json_string(&data.verification_contract)?;
             let depends_json = canonical_json_string(&data.depends_on)?;
@@ -443,7 +482,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &data.title,
                     &data.description,
                     priority,
-                    TaskStatus::Drafted.to_string(),
+                    if unplanned { TaskStatus::Ready } else { TaskStatus::Drafted }.to_string(),
                     &criteria_json,
                     &contract_json,
                     &depends_json,
@@ -1508,7 +1547,11 @@ pub(crate) fn load_status(conn: &Connection) -> Result<ProjectStatus, StoreError
         .unwrap_or_default();
     let policy = load_policy(conn)?;
     let (last_event_seq, last_event_id) = load_head(conn)?;
-    let prd_count = query_count(conn, "SELECT COUNT(*) FROM prds", "prds.count")?;
+    let prd_count = query_count(
+        conn,
+        &format!("SELECT COUNT(*) FROM prds WHERE prd_id NOT IN ({SMALL_OWNER_QUERY})"),
+        "prds.count",
+    )?;
     let task_count = query_count(conn, "SELECT COUNT(*) FROM tasks", "tasks.count")?;
     let active_claim_count = query_count(
         conn,
@@ -1606,6 +1649,18 @@ fn decode_prd_row(row: RawPrdRow) -> Result<PrdView, StoreError> {
 }
 
 pub(crate) fn load_prd(conn: &Connection, prd_id: &PrdId) -> Result<PrdView, StoreError> {
+    if small_list_owner(conn)?.as_ref() == Some(prd_id) {
+        // A distinct kind prevents sync_prd_bytes from treating the owner as
+        // an available PRD ID and appending a conflicting PRD creation event.
+        return Err(StoreError::NotFound {
+            kind: "PRD (reserved list)",
+            id: prd_id.to_string(),
+        });
+    }
+    load_task_owner(conn, prd_id)
+}
+
+pub(crate) fn load_task_owner(conn: &Connection, prd_id: &PrdId) -> Result<PrdView, StoreError> {
     let sql = format!("SELECT {PRD_SELECT_COLUMNS} FROM prds WHERE prd_id = ?1");
     let row = conn
         .query_row(&sql, params![prd_id.as_str()], read_raw_prd_row)
@@ -1618,7 +1673,9 @@ pub(crate) fn load_prd(conn: &Connection, prd_id: &PrdId) -> Result<PrdView, Sto
 }
 
 pub(crate) fn list_prds(conn: &Connection) -> Result<Vec<PrdView>, StoreError> {
-    let sql = format!("SELECT {PRD_SELECT_COLUMNS} FROM prds ORDER BY prd_id ASC");
+    let sql = format!(
+        "SELECT {PRD_SELECT_COLUMNS} FROM prds WHERE prd_id NOT IN ({SMALL_OWNER_QUERY}) ORDER BY prd_id ASC"
+    );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], read_raw_prd_row)?;
     let mut out = Vec::new();
@@ -1811,6 +1868,7 @@ fn decode_prd_requirement_row(
 }
 
 struct RawTaskRow {
+    unplanned: bool,
     task_id: String,
     prd_id: String,
     title: String,
@@ -1832,6 +1890,7 @@ struct RawTaskRow {
 
 fn read_raw_task_row(r: &Row<'_>) -> rusqlite::Result<RawTaskRow> {
     Ok(RawTaskRow {
+        unplanned: r.get(17)?,
         task_id: r.get(0)?,
         prd_id: r.get(1)?,
         title: r.get(2)?,
@@ -1919,6 +1978,7 @@ fn decode_task_row(row: RawTaskRow) -> Result<TaskView, StoreError> {
         None => None,
     };
     Ok(TaskView {
+        unplanned: row.unplanned,
         task_id: TaskId::new(row.task_id)?,
         prd_id: PrdId::new(row.prd_id)?,
         title: row.title,
@@ -2402,7 +2462,7 @@ pub(crate) fn load_task_transition_context(
         })?;
     let project_id = ProjectId::new(project_id_raw)?;
     let task = load_task(conn, task_id)?;
-    let prd = load_prd(conn, &task.prd_id)?;
+    let prd = load_task_owner(conn, &task.prd_id)?;
     let active_claim_holder = match &task.active_claim_id {
         Some(claim_id) => Some(load_claim(conn, claim_id)?.holder),
         None => None,
@@ -2441,6 +2501,7 @@ pub(crate) fn load_task_transition_context(
     };
 
     Ok(TaskTransitionContext {
+        unplanned: task.unplanned,
         project_id,
         task_id: task.task_id,
         prd_id: task.prd_id,

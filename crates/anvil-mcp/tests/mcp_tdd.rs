@@ -597,7 +597,7 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
     let mut client = LiveMcpClient::spawn(cfg, env).await;
 
     let tools = client.list_tools().await;
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
 
     let schemas_by_name: BTreeMap<String, Value> = tools
         .into_iter()
@@ -614,6 +614,19 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
             &["status", "open", "limit", "cwd", "state_dir", "prd", "full"],
         ),
         ("get_task", &["task_id", "cwd", "state_dir", "prd", "full"]),
+        (
+            "add_task",
+            &[
+                "title",
+                "check",
+                "files",
+                "claim",
+                "cwd",
+                "state_dir",
+                "actor",
+                "session_tag",
+            ],
+        ),
         (
             "claim",
             &[
@@ -3656,4 +3669,121 @@ fn replay_of_pre_origin_plans_does_not_drop_missing_artifact_checks() {
         ),
         "{result:?}"
     );
+}
+
+#[tokio::test]
+async fn gap_surface_6_add_task_exposes_checked_unplanned_work_in_every_task_view() {
+    let (_tmp, home, repo, env) = make_repo_and_home();
+    let state = init_fixture(&repo, &home);
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo),
+            ..Default::default()
+        },
+        env,
+    )
+    .await;
+    let tools = client.list_tools().await;
+    assert!(
+        tools.iter().any(|tool| tool["name"] == "add_task"),
+        "missing add_task"
+    );
+    assert_eq!(tools.len(), 11);
+    for invalid in [
+        json!({"title":"No check"}),
+        json!({"title":"Duplicate","check":"cargo test","task_id":"T001"}),
+        json!({"title":"Scoped","check":"cargo test","prd":"small"}),
+        json!({"title":"Bad claim","check":"cargo test","claim":"true"}),
+        json!({"title":"Bad paths","check":"cargo test","files":"src"}),
+    ] {
+        let response = client.call_raw("add_task", invalid).await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+    }
+    assert_eq!(Store::open(&state).unwrap().status().unwrap().task_count, 0);
+    let check = "test -d .";
+    let added = client
+        .call_ok(
+            "add_task",
+            json!({"title":"Check root","check":check,"claim":true,"actor":"builder"}),
+        )
+        .await;
+    let id = &added["task_id"];
+    assert_eq!(id, "small:T001");
+    assert_eq!(added["unplanned"], true);
+    assert_eq!(added["claim"]["task_id"], *id);
+    assert_eq!(added["claim"]["holder"], "builder");
+    assert!(added["overlap_warning"].is_string());
+    assert!(added["claim"].get("git_context").is_none());
+    let status = client.call_ok("status", json!({})).await;
+    assert_eq!(status["unplanned_count"], 1);
+    assert_eq!(status["prds"], json!([]));
+    for full in [false, true] {
+        let list = client.call_ok("list_tasks", json!({"full":full})).await;
+        assert_eq!(list["tasks"][0]["unplanned"], true);
+        let shown = client
+            .call_ok("get_task", json!({"task_id":id,"full":full}))
+            .await;
+        assert_eq!(shown["task"]["unplanned"], true);
+    }
+    let packet = client.call_ok("get_packet", json!({"task_id":id})).await;
+    assert_eq!(packet["unplanned"], true);
+    assert_eq!(packet["packet"]["unplanned"], true);
+    assert!(packet["markdown"].as_str().unwrap().contains("[unplanned]"));
+    assert!(packet["markdown"].as_str().unwrap().contains(check));
+    #[cfg(unix)]
+    {
+        let submitted = client
+            .call_ok(
+                "submit",
+                json!({"task_id":id, "commands":[check],"actor":"builder"}),
+            )
+            .await;
+        assert_eq!(submitted["status"], "needs_review");
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn add_task_does_not_grant_approval_to_a_managed_prd_named_small() {
+    let (_tmp, home, repo, env) = make_repo_and_home();
+    let state = init_fixture(&repo, &home);
+    let source = repo.join("prd.md");
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo),
+            ..Default::default()
+        },
+        env,
+    )
+    .await;
+    let added = client
+        .call_ok(
+            "add_task",
+            json!({"title":"Small change","check":"cargo test"}),
+        )
+        .await;
+    fs::write(&source, SAMPLE_PRD_SIMPLE).unwrap();
+    let parse = json!({"id":"small","file":source});
+    client.call_ok("parse_prd", parse.clone()).await;
+    prepare_tasks(&state, false);
+    fs::write(
+        &source,
+        SAMPLE_PRD_SIMPLE.replace("Failing and passing evidence", "New contract"),
+    )
+    .unwrap();
+    client.call_ok("parse_prd", parse).await;
+    let refused = client
+        .call_tool_err("claim", json!({"task_id":"T001","prd":"small"}))
+        .await;
+    assert_eq!(refused["code"], "prd_not_approved", "{refused}");
+    let planned = client
+        .call_ok("get_task", json!({"task_id":"T001","prd":"small"}))
+        .await;
+    assert_eq!(planned["task"]["task_id"], "PRD-small:T001");
+    let acquired = client
+        .call_ok("claim", json!({"task_id":added["task_id"]}))
+        .await;
+    assert_eq!(acquired["claim"]["task_id"], "small:T001");
+    assert_eq!(acquired["unplanned"], true);
+    client.shutdown().await;
 }

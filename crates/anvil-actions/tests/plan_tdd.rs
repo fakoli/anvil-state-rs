@@ -122,3 +122,107 @@ fn changed_managed_markdown_cannot_be_approved_or_planned() {
     assert_refusal(result.unwrap_err(), RefusalKind::StaleRevision);
     assert!(store.list_tasks().unwrap().is_empty());
 }
+
+#[test]
+fn approved_user_prd_small_keeps_its_own_ids_and_dependencies() {
+    use anvil_actions::add::{AddRequest, add};
+    use anvil_core::{PrdId, PrdStatus, TaskId, parse_prd};
+    use anvil_store::{CreateTaskInput, ParsedPrdSyncMetadata};
+
+    let source = format!(
+        "{SOURCE}
+### T002: Check dependency
+**Feature:** F001
+**Priority:** high
+**Dependencies:** T001
+**Acceptance criteria:**
+- Depends on the planned task.
+**Verification:**
+- `cargo test`
+"
+    );
+    for has_earlier_plan in [false, true] {
+        let (_dir, store) = fixture();
+        let prd_id = PrdId::new("PRD-small").unwrap();
+        let now = Timestamp::now();
+        store
+            .sync_prd_bytes(
+                prd_id.clone(),
+                source.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&source).unwrap()),
+                actor(),
+                now,
+            )
+            .unwrap();
+        if has_earlier_plan {
+            store
+                .create_task(
+                    CreateTaskInput {
+                        task_id: TaskId::new("small:T001").unwrap(),
+                        prd_id: prd_id.clone(),
+                        title: "Already planned".into(),
+                        acceptance_criteria: vec!["Preserve identity".into()],
+                        conflict_files: vec![],
+                        conflict_groups: vec![],
+                        depends_on: vec![],
+                        verification_contract: Default::default(),
+                    },
+                    actor(),
+                    now,
+                )
+                .unwrap();
+        }
+        let unplanned = add(
+            &store,
+            AddRequest {
+                title: "Check".into(),
+                check: "cargo test".into(),
+                files: vec![],
+                actor: actor(),
+                now,
+                claim: None,
+            },
+        )
+        .unwrap()
+        .task_id;
+        assert!(store.get_task(&unplanned).unwrap().unplanned);
+        let draft = store.get_prd(&prd_id).unwrap();
+        assert_refusal(
+            plan(&store, &draft, &source, false, actor(), now).unwrap_err(),
+            RefusalKind::PrdNotApproved,
+        );
+        store
+            .transition_prd(&prd_id, PrdStatus::Reviewed, None, None, actor(), now)
+            .unwrap();
+        approve(
+            &store,
+            &store.get_prd(&prd_id).unwrap(),
+            None,
+            Some(&ApprovalAuthority::human_confirmed(actor())),
+            actor(),
+            now,
+        )
+        .unwrap();
+        let approved = store.get_prd(&prd_id).unwrap();
+        let outcome = plan(&store, &approved, &source, false, actor(), now).unwrap();
+        let dependency = TaskId::new(if has_earlier_plan {
+            "small:T001"
+        } else {
+            "PRD-small:T001"
+        })
+        .unwrap();
+        assert_ne!(dependency, unplanned);
+        assert_eq!(outcome.existing_tasks.len(), usize::from(has_earlier_plan));
+        let dependent = store
+            .get_task(&TaskId::new("PRD-small:T002").unwrap())
+            .unwrap();
+        assert_eq!(dependent.depends_on, [dependency]);
+        assert!(!dependent.unplanned);
+        assert!(
+            plan(&store, &approved, &source, false, actor(), now)
+                .unwrap()
+                .created_tasks
+                .is_empty()
+        );
+    }
+}

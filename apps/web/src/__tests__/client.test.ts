@@ -10,7 +10,50 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
+const observedAt = "2026-12-07T00:00:00Z";
+const preview = { preview_id: "p".repeat(43), title: "Preview", details: [] };
+const documentResponse = {
+  repository_id: REPO_ID, prd_id: "default", title: "Example", status: "approved", revision: 1,
+  is_default: true, content_available: true, decisions: [], counts_by_kind: {},
+};
+
+function mockJsonResponses(...payloads: unknown[]) {
+  const fetchMock = vi.fn<typeof fetch>();
+  for (const payload of payloads) fetchMock.mockResolvedValueOnce(jsonResponse(payload));
+  return fetchMock;
+}
+
 describe("AnvilApiClient", () => {
+  it("rejects missing fields before exposing a catalog, task, preview, or successful write", async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({
+        machine: { id: "local", label: "dev" },
+        repositories: [], workflow: {}, csrf_token: "invalid-catalog",
+      }))
+      .mockResolvedValueOnce(jsonResponse({
+        observed_at: "2026-12-07T15:00:00Z", machine: { id: "local", label: "dev" },
+        repository: { id: REPO_ID, label: "Demo", project_id: "demo",
+          expected_schema_version: 2, writable: true, native_writer: true },
+        snapshot: { payload: { tasks: [{ local_id: "T001", title: "Missing origin" }] } },
+        task_revisions: {}, task_editability: {}, workflow: { enabled: true },
+      }))
+      .mockResolvedValueOnce(jsonResponse({ title: "Claim", details: [] }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true, action: "claim" }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true, tasks: 1, features: 1, prd_id: "default" }));
+    const client = new AnvilApiClient({ fetchImpl: fetchMock });
+    const invalid = { status: 502, code: "invalid_response" };
+    await expect(client.getCatalog()).rejects.toMatchObject(invalid);
+    expect(client.getCsrfToken()).toBeNull();
+    await expect(client.getRepositorySnapshot(REPO_ID)).rejects.toMatchObject(invalid);
+    client.setCsrfToken("csrf");
+    await expect(client.previewTaskAction(REPO_ID, "default", "T001", {
+      action: "claim", task_version: "a".repeat(64),
+    })).rejects.toMatchObject(invalid);
+    const confirm = { preview_id: "p".repeat(43), confirmed: true } as const;
+    await expect(client.confirmTaskAction(REPO_ID, "default", "T001", confirm)).rejects.toMatchObject(invalid);
+    await expect(client.confirmPlan(REPO_ID, confirm)).rejects.toMatchObject(invalid);
+  });
+
   it("captures CSRF token from getCatalog and injects X-Anvil-CSRF on POST", async () => {
     const fetchMock = vi
       .fn<typeof fetch>()
@@ -143,7 +186,31 @@ describe("AnvilApiClient", () => {
   });
 
   it("validates getEventsUrl and covers all remaining API v2 endpoints cleanly", async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({ ok: true }));
+    const inspection = {
+      repository_id: REPO_ID, prd_id: "default", task_id: "T001", stored_task_id: "T001",
+      revision: 1, editable: true, task: { unplanned: false }, actions: [], execution: {},
+      attempt_view: {}, evidence_preflight: {}, reviews: [], git_diff: { available: false },
+    };
+    const settings = { exists: true, writable: true, config_digest: "a".repeat(64) };
+    const fetchMock = mockJsonResponses(
+      {
+        observed_at: observedAt, machine: { id: "local", label: "dev" },
+        repository: { id: REPO_ID, label: "Demo", project_id: "demo",
+          expected_schema_version: 2, writable: true, native_writer: true },
+        snapshot: { payload: { tasks: [] } }, task_revisions: {}, task_editability: {},
+        workflow: { enabled: true },
+      },
+      inspection, documentResponse, inspection, documentResponse, { ok: true },
+      preview, documentResponse, preview,
+      { ...preview, operation: "run", inspection_id: "i1" },
+      { ...preview, operation: "metadata", inspection_id: "i2" },
+      { operation: "metadata", inspection_id: "i2", state: "capabilities_ready", continuation: { reason: "done" } },
+      settings,
+      { active_provider: "agy", llm_allow_api: false, harnesses: [] },
+      { ...preview, expires_at: observedAt, actor: "dev", summary: "Update", diff_keys: [],
+        expected_config_digest: settings.config_digest },
+      { updated_keys: [], settings },
+    );
     const client = new AnvilApiClient({
       baseUrl: "http://127.0.0.1:8780",
       fetchImpl: fetchMock,
@@ -230,7 +297,15 @@ describe("AnvilApiClient", () => {
   });
 
   it("supports conflicts, merge-check, and claim renew preview/confirm with identifier validation", async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({ ok: true }));
+    const conflicts = { repository_id: REPO_ID, project_id: "demo", conflict_groups: [], count: 0 };
+    const fetchMock = mockJsonResponses(
+      conflicts, conflicts,
+      { repository_id: REPO_ID, prd_id: "default", task_id: "T001", stored_task_id: "T001",
+        available: true, ok: true },
+      preview,
+      { ok: true, claim_id: "C123", renewed: false, progress_source: "none",
+        lease_expires_at: observedAt, last_heartbeat_at: observedAt, renewal_count: 0 },
+    );
     const client = new AnvilApiClient({
       baseUrl: "http://127.0.0.1:8780",
       fetchImpl: fetchMock,
@@ -276,7 +351,12 @@ describe("AnvilApiClient", () => {
   });
 
   it("supports overseer score, plan, review-tasks, and PRD create endpoints", async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({ ok: true }));
+    const job = { job_id: "job123", repository_id: REPO_ID, state: "queued", queued_at: observedAt };
+    const fetchMock = mockJsonResponses(
+      preview, documentResponse, preview, job, { repository_id: REPO_ID }, job,
+      preview, { ok: true, prd_id: "default", tasks: 1, features: 1, conflict_groups: 0 },
+      preview, { ok: true },
+    );
     const client = new AnvilApiClient({
       baseUrl: "http://127.0.0.1:8780",
       fetchImpl: fetchMock,

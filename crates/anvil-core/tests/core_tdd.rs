@@ -41,6 +41,7 @@ fn make_lineage(prd_status: PrdStatus) -> PrdApprovalLineage {
 
 fn make_context(status: TaskStatus, prd_status: PrdStatus) -> TaskTransitionContext {
     TaskTransitionContext {
+        unplanned: false,
         project_id: ProjectId::new("anvil-state-rs").unwrap(),
         task_id: TaskId::new("T001").unwrap(),
         prd_id: PrdId::new("PRD-001").unwrap(),
@@ -961,6 +962,7 @@ fn make_prd_entity(t0: Timestamp) -> PrdEntity {
 
 fn review_context() -> TaskTransitionContext {
     TaskTransitionContext {
+        unplanned: false,
         project_id: ProjectId::new("anvil-state-rs").unwrap(),
         task_id: TaskId::new("T002").unwrap(),
         prd_id: PrdId::new("PRD-001").unwrap(),
@@ -3913,6 +3915,7 @@ mod packet_context {
     fn input(variant: PacketVariant) -> WorkPacketInput {
         let task = make_context(TaskStatus::Ready, PrdStatus::Approved);
         WorkPacketInput {
+            unplanned: false,
             task_id: task.task_id,
             prd_id: task.prd_id,
             title: task.title,

@@ -86,6 +86,7 @@ describe("ColumnsView drag-and-drop & Preview -> Confirm flow", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
                   local_id: "T001",
                   prd_ref: { prd_id: "default" },
                   title: "Kanban draggable card",
@@ -106,6 +107,12 @@ describe("ColumnsView drag-and-drop & Preview -> Confirm flow", () => {
               "default:T001":
                 taskStatus === "drafted"
                   ? [
+                      {
+                        id: "submit",
+                        label: "Submit evidence",
+                        column: "needs_review",
+                        requires_reason: false,
+                      },
                       {
                         id: "ready",
                         label: "Make ready",
@@ -157,6 +164,7 @@ describe("ColumnsView drag-and-drop & Preview -> Confirm flow", () => {
     const reviewCol = screen.getByLabelText("Needs Review column");
 
     expect(backlogCol.contains(card)).toBe(true);
+    expect(screen.queryByRole("option", { name: "Submit evidence" })).toBeNull();
 
     // Dropping onto an illegal column (Needs Review) must refuse without previewing
     const dtIllegal = { setData: vi.fn(), getData: () => "default:T001", dropEffect: "move" };
@@ -252,6 +260,7 @@ describe("ColumnsView drag-and-drop & Preview -> Confirm flow", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
                   local_id: "T001",
                   prd_ref: { prd_id: "default" },
                   title: "Task needing close",
@@ -439,6 +448,7 @@ describe("ColumnsView drag-and-drop & Preview -> Confirm flow", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
                   local_id: "T001",
                   prd_ref: { prd_id: "default" },
                   title: "Read-only card",

@@ -141,6 +141,10 @@ function buildIsolatedEnv(fakeHome, actor) {
     if (
       key.startsWith("ANVIL_") ||
       key.startsWith("GIT_") ||
+      // The fixture's operator owns the lease independently of the host harness.
+      ["CLAUDE_CODE", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID",
+       "CODEX_CLI", "ANTIGRAVITY_SESSION_ID", "AGY_SESSION_ID", "PI_SESSION_ID",
+       "PI_CODING_AGENT"].includes(key) ||
       key === "HOME" ||
       key === "USERPROFILE" ||
       key === "XDG_CONFIG_HOME" ||

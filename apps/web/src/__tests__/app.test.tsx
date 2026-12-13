@@ -103,6 +103,7 @@ describe("App shell", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
                   local_id: "T001",
                   prd_ref: { prd_id: "default" },
                   title: `Task at ${observedAt}`,
@@ -269,6 +270,7 @@ describe("App shell", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "TB1" },
+                  unplanned: false,
                   local_id: "TB1",
                   prd_ref: { prd_id: "default" },
                   title: "Beta task marker",
@@ -301,6 +303,13 @@ describe("App shell", () => {
     await waitFor(() => {
       expect(screen.getByText("Beta task marker")).toBeTruthy();
     });
+    expect(screen.queryByRole("button", { name: "Plan" })).toBeNull();
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const palette = await screen.findByLabelText("Search commands, PRDs, and tasks");
+    expect(screen.queryByText("Create New Named PRD")).toBeNull();
+    expect(screen.queryByText("Score Tasks & Inspect Expansion Queue")).toBeNull();
+    fireEvent.keyDown(palette, { key: "Escape" });
+
     // Inbox error banner must remain visible even after snapshot succeeds
     expect(screen.getByRole("alert").textContent).toContain("Inbox snapshot temporarily busy.");
 
@@ -332,6 +341,7 @@ describe("App shell", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "TA1" },
+                  unplanned: false,
                   local_id: "TA1",
                   prd_ref: { prd_id: "default" },
                   title: "Stale alpha marker",
@@ -411,6 +421,7 @@ describe("App shell", () => {
               tasks: [
                 {
                   ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
                   local_id: "T001",
                   prd_ref: { prd_id: "default" },
                   title: "First task",
@@ -421,6 +432,7 @@ describe("App shell", () => {
                 },
                 {
                   ref: { prd_id: "default", task_id: "T002" },
+                  unplanned: false,
                   local_id: "T002",
                   prd_ref: { prd_id: "default" },
                   title: "Second task",
@@ -431,6 +443,7 @@ describe("App shell", () => {
                 },
                 {
                   ref: { prd_id: "default", task_id: "T003" },
+                  unplanned: false,
                   local_id: "T003",
                   prd_ref: { prd_id: "default" },
                   title: "Failing task",
@@ -461,7 +474,7 @@ describe("App shell", () => {
           stored_task_id: "T002",
           revision: 1,
           editable: true,
-          task: { id: "T002", title: "Second task", status: "ready", description: "Detail T002" },
+          task: { unplanned: false, id: "T002", title: "Second task", status: "ready", description: "Detail T002" },
           actions: [],
           execution: {},
           evidence: null,
@@ -501,7 +514,7 @@ describe("App shell", () => {
           stored_task_id: "T001",
           revision: 1,
           editable: true,
-          task: { id: "T001", title: "First task", status: "ready", description: "Stale T001" },
+          task: { unplanned: false, id: "T001", title: "First task", status: "ready", description: "Stale T001" },
           actions: [],
           execution: {},
           evidence: null,
@@ -571,6 +584,7 @@ describe("App shell", () => {
           tasks: [
             {
               ref: { prd_id: "default", task_id: taskId },
+              unplanned: false,
               local_id: taskId,
               prd_ref: { prd_id: "default" },
               title: taskTitle,

@@ -1,6 +1,6 @@
 use std::fmt;
 
-use anvil_core::{ActorId, CoreError, TransitionError};
+use anvil_core::{ActorId, CoreError, TaskId, TransitionError};
 use anvil_git::GitError;
 use anvil_store::StoreError;
 
@@ -194,6 +194,7 @@ pub struct Refusal {
     pub(crate) gate: Option<Box<crate::submit::GateDetail>>,
     detail: Option<String>,
     holder: Option<ActorId>,
+    created_task_id: Option<TaskId>,
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
@@ -204,6 +205,7 @@ impl Refusal {
             gate: None,
             detail: None,
             holder: None,
+            created_task_id: None,
             source: None,
         }
     }
@@ -214,6 +216,16 @@ impl Refusal {
     pub fn with_holder(mut self, holder: ActorId) -> Self {
         self.holder = Some(holder);
         self
+    }
+    pub(crate) fn with_created_task(mut self, task_id: TaskId) -> Self {
+        let detail = self.detail().unwrap_or_default();
+        self.detail = Some(format!("Created unplanned task {task_id}. {detail}"));
+        self.created_task_id = Some(task_id);
+        self
+    }
+    /// A successful add persists even if its optional claim was refused.
+    pub fn created_task_id(&self) -> Option<&TaskId> {
+        self.created_task_id.as_ref()
     }
     pub fn holder(&self) -> Option<&ActorId> {
         self.holder.as_ref()

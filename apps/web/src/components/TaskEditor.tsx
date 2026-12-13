@@ -7,6 +7,7 @@ import type {
   TaskInspectionResponseV2,
   TaskReviseRequestV2,
 } from "../api/schema.generated";
+import { isTaskAction } from "../api/snapshotTypes";
 import { buildTaskDraftKey, useLocalDraft } from "../hooks/useLocalDraft";
 import { AgenticStrip } from "./AgenticStrip";
 import { ClaimTelemetryStrip } from "./ClaimTelemetryStrip";
@@ -279,15 +280,15 @@ export function TaskEditor({
     return fromInspection;
   }, [inspection.claim_telemetry, snapshotClaimTelemetry]);
 
-  const canReleaseClaim =
-    workflowEnabled && inspection.actions.some((action) => asString(action.id) === "release");
+  const actions = workflowEnabled ? inspection.actions.filter((action) => isTaskAction(action.id)) : [];
+  const canReleaseClaim = actions.some((action) => action.id === "release");
 
   return (
     <div className="right-editor-shell">
       <div className="right-editor-header">
         <div className="right-preview-header">
           <span className="task-id-pill">
-            {inspection.prd_id}:{inspection.task_id}
+            {inspection.task.unplanned ? "Unplanned" : inspection.prd_id}:{inspection.task_id}
           </span>
           <span className="prd-status-pill">{asString(inspection.task.status, "unknown")}</span>
           <span className="rev-pill">v{inspection.revision}</span>
@@ -538,7 +539,7 @@ export function TaskEditor({
             evidencePreflight={inspection.evidence_preflight}
             gitDiff={inspection.git_diff}
             workflowEnabled={workflowEnabled}
-            actions={inspection.actions}
+            actions={actions}
             onRequestAction={onRequestAction}
             onCheckMerge={onCheckMerge}
             onRenewClaim={
@@ -583,11 +584,11 @@ export function TaskEditor({
               </div>
             </section>
 
-            {workflowEnabled && inspection.actions.length > 0 && (
+            {actions.length > 0 && (
               <section className="cockpit-section" aria-label="Workflow Transitions">
                 <h3 className="inbox-section-title">Available Workflow Transitions</h3>
                 <div className="cockpit-action-row">
-                  {inspection.actions.map((action) => {
+                  {actions.map((action) => {
                     const id = asString(action.id);
                     const label = asString(action.label, id);
                     return (
