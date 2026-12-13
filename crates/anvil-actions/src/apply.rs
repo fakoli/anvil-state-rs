@@ -257,6 +257,29 @@ pub fn apply<Export>(
     })
 }
 
+/// Requeue rejected work without changing the evidence or restoring its lease.
+pub fn reopen(
+    store: &Store,
+    task_id: &TaskId,
+    actor: ActorId,
+    reason: &str,
+    now: Timestamp,
+) -> Result<(), Refusal> {
+    if reason.trim().is_empty() {
+        return Err(Refusal::new(RefusalKind::InvalidInput)
+            .with_detail("Reopening a rejected task requires a reason."));
+    }
+    let task = store.get_task(task_id)?;
+    if task.status != TaskStatus::Rejected {
+        return Err(Refusal::new(RefusalKind::InvalidInput).with_detail(format!(
+            "Only rejected tasks can be reopened. {task_id} is {}.",
+            task.status
+        )));
+    }
+    store.reopen_rejected_task(&task, reason, actor, now)?;
+    Ok(())
+}
+
 /// A non-success closeout resolves every target before the store validates and
 /// appends the transitions as one batch. Clients render their own lookup errors.
 pub fn close_tasks<E>(

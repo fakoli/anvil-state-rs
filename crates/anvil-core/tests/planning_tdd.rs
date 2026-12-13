@@ -3,21 +3,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anvil_core::{
-    ActiveClaimRef, ActorId, ArtifactAssertion, ArtifactFormat, AssertionValue,
-    AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptViewInput, CapturedCommandProof, ClaimId,
-    ClaimStatus, CommandProof, DependencyEdit, DependencyError, DependencyGraph, DriftClaimRef,
-    DriftInputs, DriftKind, DriftTaskRef, EventId, EvidencePreflightInput,
-    EvidenceSubmissionRecord, GovernorConfig, OfferCandidate, OfferRequest, PacketClaimRef,
-    PacketDecisionRef, PacketDependencyRef, PacketVariant, ParsedAssumption, ParsedFeature, PrdId,
-    Predicate, PredicateOp, PreflightProblem, ProofId, ProofKind, RejectionCategory,
-    RejectionDerivationInput, RejectionProcessPredicate, RejectionQualityFindingCode,
-    RejectionReasonCode, RequiredProofSpec, ReviewDecisionRecord, ReviewOutcome, ReviewTier,
-    ReviewTierThresholds, RiskCeiling, ScoringInput, TaskClaimKind, TaskClaimSpec, TaskId,
-    TaskPriority, TaskScore, TaskStatus, TaskType, Timestamp, VerificationContract, WithholdReason,
-    WorkPacketInput, apply_dependency_edits, canonical_json_bytes, derive_review_tier,
-    derive_task_rejection_provenance, detect_cycle, diagnose_local_drift, diagnose_next_offer,
-    is_lightweight, project_evidence_preflight, relevant_assumptions, render_attempt_view,
-    render_work_packet, require_complete_score, score_task, within_risk_ceiling,
+    ActorId, ArtifactAssertion, ArtifactFormat, AssertionValue, AttemptClaimSnapshot,
+    AttemptEvidenceSnapshot, AttemptViewInput, CapturedCommandProof, ClaimId, ClaimStatus,
+    CommandProof, DependencyEdit, DependencyError, DependencyGraph, DriftClaimRef, DriftInputs,
+    DriftKind, DriftTaskRef, EvidencePreflightInput, PacketClaimRef, PacketDecisionRef,
+    PacketDependencyRef, PacketVariant, ParsedAssumption, ParsedFeature, PrdId, Predicate,
+    PredicateOp, PreflightProblem, ProofId, ProofKind, RejectionCategory, RejectionDerivationInput,
+    RejectionProcessPredicate, RejectionQualityFindingCode, RejectionReasonCode, RequiredProofSpec,
+    TaskClaimKind, TaskClaimSpec, TaskId, TaskPriority, TaskStatus, TaskType, Timestamp,
+    VerificationContract, WorkPacketInput, apply_dependency_edits, canonical_json_bytes,
+    derive_task_rejection_provenance, detect_cycle, diagnose_local_drift,
+    project_evidence_preflight, relevant_assumptions, render_attempt_view, render_work_packet,
 };
 use proptest::prelude::*;
 
@@ -37,10 +33,6 @@ fn cid(s: &str) -> ClaimId {
     ClaimId::new(format!("CLM-{s}")).unwrap()
 }
 
-fn eid(n: u32) -> EventId {
-    EventId::new(format!("E-{n:012x}")).unwrap()
-}
-
 fn pid(s: &str) -> PrdId {
     PrdId::new(format!("PRD-{s}")).unwrap()
 }
@@ -51,106 +43,6 @@ fn prfid(s: &str) -> ProofId {
 
 fn hex64(ch: char) -> String {
     std::iter::repeat_n(ch, 64).collect()
-}
-
-#[test]
-fn planning_scoring_computes_all_six_dims_clamped_and_unconfirmed_by_default() {
-    let small = ScoringInput {
-        title: "Add helper".to_owned(),
-        description: "Add a small formatting helper.".to_owned(),
-        likely_files: vec!["docs/notes.md".to_owned()],
-        dependencies: vec![],
-        conflict_groups: vec![],
-        acceptance_criteria: vec!["Helper formats values deterministically.".to_owned()],
-    };
-    let small_score = score_task(&small);
-    let complete = require_complete_score(&small_score).unwrap();
-    assert_eq!(complete.complexity, 2);
-    assert_eq!(complete.parallelizability, 4);
-    assert_eq!(complete.context_load, 2);
-    assert_eq!(complete.blast_radius, 2);
-    assert_eq!(complete.review_risk, 2);
-    assert_eq!(complete.agent_suitability, 4);
-    assert!(!small_score.blast_radius_confirmed);
-    assert!(!small_score.review_risk_confirmed);
-    assert!(!small_score.explanation.is_empty());
-
-    // Heuristic low scores MUST NOT pass a risk ceiling until confirmed (frontier-only default)
-    let low_ceiling = RiskCeiling {
-        max_blast: Some(2),
-        max_review_risk: Some(2),
-    };
-    assert!(!within_risk_ceiling(&small_score, &low_ceiling));
-    assert!(within_risk_ceiling(&small_score, &RiskCeiling::default()));
-
-    // Review tier: unconfirmed fast-lane stays Standard (never Light)
-    let thresholds = ReviewTierThresholds::default();
-    assert!(is_lightweight(&small_score, &thresholds));
-    assert_eq!(
-        derive_review_tier(&small_score, &thresholds),
-        ReviewTier::Standard
-    );
-
-    // Once explicitly confirmed, both risk ceiling and Light review tier unlock
-    let mut confirmed_small = small_score.clone();
-    confirmed_small.blast_radius_confirmed = true;
-    confirmed_small.review_risk_confirmed = true;
-    assert!(within_risk_ceiling(&confirmed_small, &low_ceiling));
-    assert_eq!(
-        derive_review_tier(&confirmed_small, &thresholds),
-        ReviewTier::Light
-    );
-
-    // Unscored task fails safe to Max review tier and fails risk ceiling
-    let unscored = TaskScore::default();
-    assert!(require_complete_score(&unscored).is_err());
-    assert_eq!(derive_review_tier(&unscored, &thresholds), ReviewTier::Max);
-    assert!(!within_risk_ceiling(&unscored, &low_ceiling));
-
-    // High-risk security/schema/public-API refactor task
-    let high_risk = ScoringInput {
-        title: "Migrate auth schema".to_owned(),
-        description: format!(
-            "Refactor and migrate core architecture. {}",
-            "word ".repeat(205)
-        ),
-        likely_files: vec![
-            "crates/anvil-store/src/schema.rs".to_owned(),
-            "crates/anvil-cli/src/main.rs".to_owned(),
-            "crates/anvil-core/src/lib.rs".to_owned(),
-            "crates/anvil-core/src/config.rs".to_owned(),
-            "crates/anvil-core/tests/t.rs".to_owned(),
-        ],
-        dependencies: vec![tid("T001"), tid("T002"), tid("T003")],
-        conflict_groups: vec!["cg-1".to_owned(), "cg-2".to_owned()],
-        acceptance_criteria: vec![
-            "Authentication and permission checks reject invalid tokens.".to_owned(),
-        ],
-    };
-    let hr_score = score_task(&high_risk);
-    let hr_complete = require_complete_score(&hr_score).unwrap();
-    assert_eq!(hr_complete.complexity, 5);
-    assert_eq!(hr_complete.parallelizability, 1);
-    assert_eq!(hr_complete.context_load, 4);
-    assert_eq!(hr_complete.blast_radius, 5);
-    assert_eq!(hr_complete.review_risk, 5);
-    assert_eq!(hr_complete.agent_suitability, 1);
-    assert_eq!(derive_review_tier(&hr_score, &thresholds), ReviewTier::Max);
-
-    // Zero-file task gets context_load = 5 (agent must discover)
-    let discovery = ScoringInput {
-        title: "Investigate bug".to_owned(),
-        description: "Find root cause.".to_owned(),
-        ..ScoringInput::default()
-    };
-    assert_eq!(score_task(&discovery).context_load, Some(5));
-
-    // Out-of-range score rejected by require_complete_score
-    let mut bad = small_score.clone();
-    bad.complexity = Some(6);
-    assert!(require_complete_score(&bad).is_err());
-
-    assert!(canonical_json_bytes(&confirmed_small).is_ok());
 }
 
 #[test]
@@ -359,350 +251,6 @@ fn planning_rejection_provenance_derives_quality_evidence_resubmission_and_proce
     assert!(canonical_json_bytes(&proc_stale).is_ok());
 }
 
-fn confirmed_score(complexity: u8, blast: u8, risk: u8) -> TaskScore {
-    TaskScore {
-        complexity: Some(complexity),
-        parallelizability: Some(4),
-        context_load: Some(2),
-        blast_radius: Some(blast),
-        review_risk: Some(risk),
-        agent_suitability: Some(6 - complexity),
-        explanation: "confirmed".to_owned(),
-        blast_radius_confirmed: true,
-        review_risk_confirmed: true,
-    }
-}
-
-#[test]
-fn planning_governor_and_risk_ceiling_gate_pull_offers_with_explicit_withhold_reasons() {
-    let now = ts("2026-12-08T12:00:00Z");
-    let t_done = OfferCandidate {
-        id: tid("T001"),
-        prd_id: pid("default"),
-        status: TaskStatus::Done,
-        priority: TaskPriority::High,
-        task_type: TaskType::Feature,
-        scores: confirmed_score(2, 2, 2),
-        dependencies: vec![],
-        conflict_groups: vec![],
-        created_at: ts("2026-12-01T00:00:00Z"),
-    };
-    let t_shared_active = OfferCandidate {
-        id: tid("T002"),
-        prd_id: pid("v0-2"),
-        status: TaskStatus::Claimed,
-        priority: TaskPriority::High,
-        task_type: TaskType::Feature,
-        scores: confirmed_score(2, 2, 2),
-        dependencies: vec![],
-        conflict_groups: vec!["cg-shared".to_owned()],
-        created_at: ts("2026-12-01T01:00:00Z"),
-    };
-    let t_conflict_blocked = OfferCandidate {
-        id: tid("T003"),
-        prd_id: pid("default"),
-        status: TaskStatus::Ready,
-        priority: TaskPriority::Critical,
-        task_type: TaskType::Feature,
-        scores: confirmed_score(1, 1, 1),
-        dependencies: vec![tid("T001")],
-        conflict_groups: vec!["cg-shared".to_owned()],
-        created_at: ts("2026-12-01T02:00:00Z"),
-    };
-    let t_unconfirmed = OfferCandidate {
-        id: tid("T004"),
-        prd_id: pid("default"),
-        status: TaskStatus::Ready,
-        priority: TaskPriority::High,
-        task_type: TaskType::Feature,
-        scores: TaskScore {
-            blast_radius_confirmed: false,
-            review_risk_confirmed: false,
-            ..confirmed_score(1, 1, 1)
-        },
-        dependencies: vec![tid("T001")],
-        conflict_groups: vec![],
-        created_at: ts("2026-12-01T03:00:00Z"),
-    };
-    let t_confirmed_ok = OfferCandidate {
-        id: tid("T005"),
-        prd_id: pid("default"),
-        status: TaskStatus::Ready,
-        priority: TaskPriority::Medium,
-        task_type: TaskType::Feature,
-        scores: confirmed_score(2, 2, 2),
-        dependencies: vec![tid("T001")],
-        conflict_groups: vec![],
-        created_at: ts("2026-12-01T04:00:00Z"),
-    };
-
-    let active_claims = vec![ActiveClaimRef {
-        claim_id: cid("C200"),
-        task_id: tid("T002"),
-        claimed_by: aid("peer-agent"),
-        lease_expires_at: ts("2026-12-08T16:00:00Z"),
-    }];
-    let all_tasks = vec![
-        t_done.clone(),
-        t_shared_active.clone(),
-        t_conflict_blocked.clone(),
-        t_unconfirmed.clone(),
-        t_confirmed_ok.clone(),
-    ];
-
-    // 1. Cross-PRD conflict skips T003; risk ceiling skips unconfirmed T004; selects confirmed T005!
-    let req_ceiling = OfferRequest {
-        actor: aid("local-runner"),
-        as_of: now,
-        prd_id: Some(pid("default")),
-        task_type: None,
-        risk_ceiling: RiskCeiling {
-            max_blast: Some(2),
-            max_review_risk: Some(2),
-        },
-        governor: Some(GovernorConfig::default()),
-    };
-    let diag = diagnose_next_offer(&req_ceiling, &all_tasks, &active_claims, &[], &[]).unwrap();
-    assert_eq!(diag.task_id, Some(tid("T005")));
-    assert_eq!(diag.withheld_reason, None);
-    assert!(canonical_json_bytes(&diag).is_ok());
-
-    for (reserved, candidate, expected) in [
-        ("file:src", "file:src/lib.rs", None),
-        ("file:src/lib.rs", "file:src", None),
-        ("file:src", "file:src2/lib.rs", Some(tid("T003"))),
-        ("file:src/lib.rs", "file:src/main.rs", Some(tid("T003"))),
-        ("build", "build-assets", Some(tid("T003"))),
-    ] {
-        let mut active = t_shared_active.clone();
-        active.conflict_groups = vec![reserved.to_owned()];
-        let mut ready = t_conflict_blocked.clone();
-        ready.conflict_groups = vec![candidate.to_owned()];
-        let result = diagnose_next_offer(
-            &req_ceiling,
-            &[t_done.clone(), active, ready],
-            &active_claims,
-            &[],
-            &[],
-        )
-        .unwrap();
-        assert_eq!(result.task_id, expected, "{reserved} vs {candidate}");
-    }
-
-    // 2. If only unconfirmed T004 is structurally eligible under risk ceiling -> WithholdReason::RiskCeiling
-    let only_unconfirmed = vec![t_done.clone(), t_unconfirmed.clone()];
-    let diag_risk = diagnose_next_offer(&req_ceiling, &only_unconfirmed, &[], &[], &[]).unwrap();
-    assert_eq!(diag_risk.task_id, None);
-    assert_eq!(diag_risk.withheld_reason, Some(WithholdReason::RiskCeiling));
-
-    // 3. ReviewQueueSaturated when needs_review depth >= cap
-    let mut needs_review_task = t_confirmed_ok.clone();
-    needs_review_task.id = tid("T090");
-    needs_review_task.status = TaskStatus::NeedsReview;
-    let sat_req = OfferRequest {
-        governor: Some(GovernorConfig {
-            needs_review_cap: 1,
-            ..GovernorConfig::default()
-        }),
-        ..req_ceiling.clone()
-    };
-    let diag_sat = diagnose_next_offer(
-        &sat_req,
-        &[t_done.clone(), t_confirmed_ok.clone(), needs_review_task],
-        &[],
-        &[],
-        &[],
-    )
-    .unwrap();
-    assert_eq!(diag_sat.task_id, None);
-    assert_eq!(
-        diag_sat.withheld_reason,
-        Some(WithholdReason::ReviewQueueSaturated)
-    );
-    assert!(diag_sat.governor.as_ref().unwrap().offer_throttled);
-
-    // 4. ActorBelowFloor: 3 accepted + 1 quality reject = 75% (< 80% floor) -> ActorBelowFloor;
-    //    evidence_resubmission & process rejections MUST NOT count against runner accept rate!
-    let ev_resub_prov = derive_task_rejection_provenance(&RejectionDerivationInput {
-        claim_id: cid("C300"),
-        review_attempt_id: "EV-300".to_owned(),
-        supporting_evidence_digest: hex64('1'),
-        reason_code: RejectionReasonCode::EvidenceIncomplete,
-        quality_findings: vec![],
-        evidence_gate_passed: false,
-        claim_is_stale: false,
-        claim_is_force_released: false,
-    })
-    .unwrap();
-    let proc_prov = derive_task_rejection_provenance(&RejectionDerivationInput {
-        claim_id: cid("C301"),
-        review_attempt_id: "EV-301".to_owned(),
-        supporting_evidence_digest: hex64('2'),
-        reason_code: RejectionReasonCode::ClaimStale,
-        quality_findings: vec![],
-        evidence_gate_passed: true,
-        claim_is_stale: true,
-        claim_is_force_released: false,
-    })
-    .unwrap();
-
-    // Submissions for rework attribution: runner A submits at 09:00 (rejected at 09:30),
-    // runner B submits at 10:00 (accepted at 10:30).
-    let submissions = vec![
-        EvidenceSubmissionRecord {
-            task_id: tid("T010"),
-            evidence_id: "E1".to_owned(),
-            submitted_by: aid("runner-a"),
-            submitted_at: ts("2026-12-08T09:00:00Z"),
-        },
-        EvidenceSubmissionRecord {
-            task_id: tid("T010"),
-            evidence_id: "E2".to_owned(),
-            submitted_by: aid("runner-b"),
-            submitted_at: ts("2026-12-08T10:00:00Z"),
-        },
-    ];
-    let decisions = vec![
-        ReviewDecisionRecord {
-            task_id: tid("T010"),
-            outcome: ReviewOutcome::Rejected,
-            decided_at: ts("2026-12-08T09:30:00Z"),
-            event_id: eid(1),
-            work_actor: None,
-            rejection: None, // legacy uncategorized rejection counts as quality
-        },
-        ReviewDecisionRecord {
-            task_id: tid("T010"),
-            outcome: ReviewOutcome::Accepted,
-            decided_at: ts("2026-12-08T10:30:00Z"),
-            event_id: eid(2),
-            work_actor: None,
-            rejection: None,
-        },
-        // Non-counting rejections on runner-b MUST NOT lower runner-b's 100% rate
-        ReviewDecisionRecord {
-            task_id: tid("T011"),
-            outcome: ReviewOutcome::Rejected,
-            decided_at: ts("2026-12-08T11:00:00Z"),
-            event_id: eid(3),
-            work_actor: Some(aid("runner-b")),
-            rejection: Some(ev_resub_prov.clone()),
-        },
-        ReviewDecisionRecord {
-            task_id: tid("T012"),
-            outcome: ReviewOutcome::Rejected,
-            decided_at: ts("2026-12-08T11:05:00Z"),
-            event_id: eid(4),
-            work_actor: Some(aid("runner-b")),
-            rejection: Some(proc_prov),
-        },
-    ];
-
-    let req_a = OfferRequest {
-        actor: aid("runner-a"),
-        ..req_ceiling.clone()
-    };
-    let diag_a = diagnose_next_offer(
-        &req_a,
-        &[t_done.clone(), t_confirmed_ok.clone()],
-        &[],
-        &decisions,
-        &submissions,
-    )
-    .unwrap();
-    assert_eq!(diag_a.task_id, None);
-    assert_eq!(
-        diag_a.withheld_reason,
-        Some(WithholdReason::ActorBelowFloor)
-    );
-    assert_eq!(diag_a.governor.as_ref().unwrap().numerator, 0);
-    assert_eq!(diag_a.governor.as_ref().unwrap().denominator, 1);
-
-    let req_b = OfferRequest {
-        actor: aid("runner-b"),
-        ..req_ceiling.clone()
-    };
-    let diag_b = diagnose_next_offer(
-        &req_b,
-        &[t_done.clone(), t_confirmed_ok.clone()],
-        &[],
-        &decisions,
-        &submissions,
-    )
-    .unwrap();
-    assert_eq!(diag_b.task_id, Some(tid("T005")));
-    assert_eq!(diag_b.governor.as_ref().unwrap().numerator, 1);
-    assert_eq!(diag_b.governor.as_ref().unwrap().denominator, 1);
-    assert_eq!(diag_b.governor.as_ref().unwrap().rate_bps, Some(10_000));
-
-    // 5. Task escalation: 3 quality rejections on T005 escalates floor to 95% ->
-    //    blocks new runner (0 history) with TaskAcceptRateFloor + governor_task_id = Some(T005),
-    //    allows proven 100% runner-b!
-    let escalated_decisions = vec![
-        ReviewDecisionRecord {
-            task_id: tid("T005"),
-            outcome: ReviewOutcome::Rejected,
-            decided_at: ts("2026-12-08T08:00:00Z"),
-            event_id: eid(10),
-            work_actor: Some(aid("other-runner")),
-            rejection: None,
-        },
-        ReviewDecisionRecord {
-            task_id: tid("T005"),
-            outcome: ReviewOutcome::Rejected,
-            decided_at: ts("2026-12-08T09:00:00Z"),
-            event_id: eid(11),
-            work_actor: Some(aid("other-runner")),
-            rejection: None,
-        },
-        ReviewDecisionRecord {
-            task_id: tid("T005"),
-            outcome: ReviewOutcome::Rejected,
-            decided_at: ts("2026-12-08T10:00:00Z"),
-            event_id: eid(12),
-            work_actor: Some(aid("other-runner")),
-            rejection: None,
-        },
-        ReviewDecisionRecord {
-            task_id: tid("T010"),
-            outcome: ReviewOutcome::Accepted,
-            decided_at: ts("2026-12-08T10:30:00Z"),
-            event_id: eid(13),
-            work_actor: Some(aid("runner-b")),
-            rejection: None,
-        },
-    ];
-    let req_new = OfferRequest {
-        actor: aid("brand-new-runner"),
-        ..req_ceiling.clone()
-    };
-    let diag_esc = diagnose_next_offer(
-        &req_new,
-        &[t_done.clone(), t_confirmed_ok.clone()],
-        &[],
-        &escalated_decisions,
-        &[],
-    )
-    .unwrap();
-    assert_eq!(diag_esc.task_id, None);
-    assert_eq!(
-        diag_esc.withheld_reason,
-        Some(WithholdReason::TaskAcceptRateFloor)
-    );
-    assert_eq!(diag_esc.governor_task_id, Some(tid("T005")));
-    assert_eq!(diag_esc.governor.as_ref().unwrap().floor_bps, 9_500);
-
-    let diag_proven = diagnose_next_offer(
-        &req_b,
-        &[t_done, t_confirmed_ok],
-        &[],
-        &escalated_decisions,
-        &[],
-    )
-    .unwrap();
-    assert_eq!(diag_proven.task_id, Some(tid("T005")));
-}
-
 #[test]
 fn planning_three_source_drift_detects_all_five_local_kinds_read_only() {
     let now = ts("2026-12-08T12:00:00Z");
@@ -794,7 +342,7 @@ fn planning_compact_work_packet_preserves_verification_proofs_and_scoped_assumpt
     let feature = ParsedFeature {
         id: "F004".to_owned(),
         title: "Offline Planning & Packets".to_owned(),
-        description: "Deterministic scoring and packets.".to_owned(),
+        description: "Deterministic packets.".to_owned(),
         requirements: vec!["R010".to_owned(), "R011".to_owned()],
         line: 40,
     };
@@ -808,7 +356,7 @@ fn planning_compact_work_packet_preserves_verification_proofs_and_scoped_assumpt
         },
         ParsedAssumption {
             id: "A002".to_owned(),
-            statement: "Scoring matches R010 rules.".to_owned(),
+            statement: "Packet formatting follows R010.".to_owned(),
             rationale: "Avoids heuristic drift.".to_owned(),
             requirements: vec!["R010".to_owned()],
             line: 24,
@@ -835,7 +383,7 @@ fn planning_compact_work_packet_preserves_verification_proofs_and_scoped_assumpt
         priority: TaskPriority::High,
         task_type: TaskType::Feature,
         description: "Render deterministic compact and full packets.".to_owned(),
-        scores: confirmed_score(2, 2, 2), // lightweight + Light review tier!
+        variant: PacketVariant::Lightweight,
         feature: Some(feature),
         acceptance_criteria: vec!["Compact packets preserve every constraint.".to_owned()],
         likely_files: vec!["crates/anvil-core/src/packets.rs".to_owned()],
@@ -910,15 +458,24 @@ fn planning_compact_work_packet_preserves_verification_proofs_and_scoped_assumpt
             claimed_by: aid("rust-builder"),
             generation: 1,
             lease_expires_at: ts("2026-12-08T17:33:25Z"),
-            branch: Some("agent/t010-scoring".to_owned()),
+            branch: Some("agent/t010-packets".to_owned()),
             worktree_path: Some("/workspace/wt-t010".to_owned()),
         }),
-        thresholds: ReviewTierThresholds::default(),
     };
 
     let compact = render_work_packet(&input);
     assert_eq!(compact.variant, PacketVariant::Lightweight);
-    assert_eq!(compact.review_tier, ReviewTier::Light);
+    let packet = serde_json::to_value(&compact).unwrap();
+    for key in [
+        "scores",
+        "review_tier",
+        "review_tier_guidance",
+        "risk_ceiling",
+        "governor",
+    ] {
+        assert!(packet.get(key).is_none(), "{key}");
+        assert!(packet["json"].get(key).is_none(), "{key}");
+    }
     // Compact packet MUST retain every critical constraint, command, proof, evidence item, claim, assertion, and scoped A###
     assert!(
         compact
@@ -955,24 +512,23 @@ fn planning_compact_work_packet_preserves_verification_proofs_and_scoped_assumpt
     assert!(compact.markdown.contains("A001"));
     assert!(compact.markdown.contains("A002"));
     assert!(!compact.markdown.contains("A003"));
-    // Ceremonial lifecycle walkthrough omitted in Lightweight variant
-    assert!(
-        !compact
-            .markdown
-            .contains("claimed → in_progress → needs_review")
-    );
+
     assert!(canonical_json_bytes(&compact).is_ok());
 
-    // High-blast task switches to Full variant with full update-protocol walkthrough
     let mut full_input = input;
-    full_input.scores = confirmed_score(3, 5, 4);
+    full_input.variant = PacketVariant::Full;
     let full = render_work_packet(&full_input);
     assert_eq!(full.variant, PacketVariant::Full);
-    assert_eq!(full.review_tier, ReviewTier::Max);
-    assert!(
-        full.markdown
-            .contains("claimed → in_progress → needs_review")
+    for packet in [&compact, &full] {
+        assert!(packet.markdown.contains("anvil-rs submit T010 --prd PRD-default --claim CLM-C32260B7F --actor rust-builder --cmd"));
+        assert!(packet.markdown.contains("--session-id"));
+    }
+    assert_eq!(full.json.required_proofs, compact.json.required_proofs);
+    assert_eq!(
+        full.json.dependencies_completed,
+        compact.json.dependencies_completed
     );
+    assert_eq!(full.json.dependencies_open, compact.json.dependencies_open);
     assert!(canonical_json_bytes(&full).is_ok());
 }
 
@@ -1184,8 +740,7 @@ fn planning_attempt_view_and_evidence_preflight_enforce_boundaries_and_canonical
 }
 
 #[test]
-fn planning_edge_cases_deep_dag_window_expiry_equal_escalation_floor_and_accepted_rejection() {
-    // 1. Deep 400-node DAG cycle detection runs linearly without stack overflow
+fn planning_deep_dag_cycle_detection_is_stack_safe() {
     let mut edges = BTreeMap::new();
     for i in 1..=400 {
         let mut deps = BTreeSet::new();
@@ -1205,114 +760,11 @@ fn planning_edge_cases_deep_dag_window_expiry_equal_escalation_floor_and_accepte
     )
     .unwrap_err();
     assert!(matches!(cyc_err, DependencyError::CycleDetected { .. }));
+}
 
-    // 2. Escalated task still blocks brand-new runner even when base floor_bps == escalation_floor_bps
+#[test]
+fn planning_drift_matches_files_under_declared_directories() {
     let now = ts("2026-12-08T12:00:00Z");
-    let task = OfferCandidate {
-        id: tid("T005"),
-        prd_id: pid("default"),
-        status: TaskStatus::Ready,
-        priority: TaskPriority::High,
-        task_type: TaskType::Feature,
-        scores: confirmed_score(2, 2, 2),
-        dependencies: vec![],
-        conflict_groups: vec![],
-        created_at: ts("2026-12-01T00:00:00Z"),
-    };
-    let three_recent_rejects = vec![
-        ReviewDecisionRecord {
-            task_id: tid("T005"),
-            outcome: ReviewOutcome::Rejected,
-            decided_at: ts("2026-12-08T08:00:00Z"),
-            event_id: eid(100),
-            work_actor: Some(aid("other")),
-            rejection: None,
-        },
-        ReviewDecisionRecord {
-            task_id: tid("T005"),
-            outcome: ReviewOutcome::Rejected,
-            decided_at: ts("2026-12-08T09:00:00Z"),
-            event_id: eid(101),
-            work_actor: Some(aid("other")),
-            rejection: None,
-        },
-        ReviewDecisionRecord {
-            task_id: tid("T005"),
-            outcome: ReviewOutcome::Rejected,
-            decided_at: ts("2026-12-08T10:00:00Z"),
-            event_id: eid(102),
-            work_actor: Some(aid("other")),
-            rejection: None,
-        },
-    ];
-    let equal_floor_req = OfferRequest {
-        actor: aid("new-runner"),
-        as_of: now,
-        prd_id: None,
-        task_type: None,
-        risk_ceiling: RiskCeiling::default(),
-        governor: Some(GovernorConfig {
-            floor_bps: 9_500,
-            escalation_floor_bps: 9_500,
-            ..GovernorConfig::default()
-        }),
-    };
-    let diag = diagnose_next_offer(
-        &equal_floor_req,
-        std::slice::from_ref(&task),
-        &[],
-        &three_recent_rejects,
-        &[],
-    )
-    .unwrap();
-    assert_eq!(diag.task_id, None);
-    assert_eq!(
-        diag.withheld_reason,
-        Some(WithholdReason::TaskAcceptRateFloor)
-    );
-
-    // 3. Old rejections outside rolling window expire and no longer block or escalate
-    let expired_rejects = vec![ReviewDecisionRecord {
-        task_id: tid("T005"),
-        outcome: ReviewOutcome::Rejected,
-        decided_at: ts("2026-11-01T00:00:00Z"), // > 7 days before 2026-12-08
-        event_id: eid(103),
-        work_actor: Some(aid("new-runner")),
-        rejection: None,
-    }];
-    let diag_expired = diagnose_next_offer(
-        &equal_floor_req,
-        std::slice::from_ref(&task),
-        &[],
-        &expired_rejects,
-        &[],
-    )
-    .unwrap();
-    assert_eq!(diag_expired.task_id, Some(tid("T005")));
-
-    // 4. Contradictory Accepted decision with rejection provenance fails loudly
-    let prov = derive_task_rejection_provenance(&RejectionDerivationInput {
-        claim_id: cid("C900"),
-        review_attempt_id: "EV-900".to_owned(),
-        supporting_evidence_digest: hex64('7'),
-        reason_code: RejectionReasonCode::UnspecifiedQuality,
-        quality_findings: vec![],
-        evidence_gate_passed: true,
-        claim_is_stale: false,
-        claim_is_force_released: false,
-    })
-    .unwrap();
-    let bad_decision = vec![ReviewDecisionRecord {
-        task_id: tid("T005"),
-        outcome: ReviewOutcome::Accepted,
-        decided_at: ts("2026-12-08T10:00:00Z"),
-        event_id: eid(104),
-        work_actor: Some(aid("new-runner")),
-        rejection: Some(prov),
-    }];
-    assert!(diagnose_next_offer(&equal_floor_req, &[task], &[], &bad_decision, &[]).is_err());
-
-    // 5. Directory likely_files (`crates/anvil-core/src/`) match files underneath in drift report
     let dir_drift = diagnose_local_drift(&DriftInputs {
         as_of: now,
         tasks: vec![DriftTaskRef {
@@ -1324,48 +776,12 @@ fn planning_edge_cases_deep_dag_window_expiry_equal_escalation_floor_and_accepte
         agent_branches: vec![],
         git_worktrees: vec![],
         packet_task_ids: vec![],
-        existing_files: BTreeSet::from(["crates/anvil-core/src/scoring.rs".to_owned()]),
+        existing_files: BTreeSet::from(["crates/anvil-core/src/dependencies.rs".to_owned()]),
     });
     assert_eq!(dir_drift.summary.total, 0);
 }
 
 proptest! {
-    #[test]
-    fn planning_proptest_score_task_always_clamps_1_to_5_and_unconfirmed(
-        file_count in 0usize..15,
-        dep_count in 0usize..6,
-        group_count in 0usize..4,
-        word_count in 0usize..240,
-    ) {
-        let likely_files: Vec<String> = (0..file_count)
-            .map(|i| format!("crates/mod_{}/src/file_{i}.rs", i % 3))
-            .collect();
-        let dependencies: Vec<TaskId> = (1..=dep_count)
-            .map(|i| TaskId::new(format!("T{i:03}")).unwrap())
-            .collect();
-        let conflict_groups: Vec<String> = (0..group_count)
-            .map(|i| format!("cg-{i}"))
-            .collect();
-        let input = ScoringInput {
-            title: "Task".to_owned(),
-            description: "tok ".repeat(word_count),
-            likely_files,
-            dependencies,
-            conflict_groups,
-            acceptance_criteria: vec!["Works.".to_owned()],
-        };
-        let scored = score_task(&input);
-        let complete = require_complete_score(&scored).unwrap();
-        prop_assert!((1..=5).contains(&complete.complexity));
-        prop_assert!((1..=5).contains(&complete.parallelizability));
-        prop_assert!((1..=5).contains(&complete.context_load));
-        prop_assert!((1..=5).contains(&complete.blast_radius));
-        prop_assert!((1..=5).contains(&complete.review_risk));
-        prop_assert!((1..=5).contains(&complete.agent_suitability));
-        prop_assert!(!scored.blast_radius_confirmed);
-        prop_assert!(!scored.review_risk_confirmed);
-    }
-
     #[test]
     fn planning_proptest_dependency_edits_never_leave_cyclic_graph_or_mutate_on_error(
         raw_edges in prop::collection::vec((1usize..=6, 1usize..=6), 0..12),

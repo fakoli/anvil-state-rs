@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::canonical::{canonical_json_bytes, domain_separated_sha256};
-use crate::governor::TaskRejectionProvenance;
 use crate::ids::{ActorId, ClaimId, PrdId, ProofId, TaskId};
 use crate::models::{ClaimStatus, CommandProof, ProofKind, TaskStatus, VerificationContract};
 use crate::prd_parser::{
@@ -16,9 +15,7 @@ use crate::prd_parser::{
     TaskPriority, TaskType,
 };
 use crate::redact::{REDACTED, contains_secret_literal, redact_text};
-use crate::scoring::{
-    ReviewTier, ReviewTierThresholds, TaskScore, derive_review_tier, is_lightweight,
-};
+use crate::rejection::TaskRejectionProvenance;
 use crate::time::Timestamp;
 
 /// Schema identifier for read-only `--attempt` projections.
@@ -120,6 +117,8 @@ pub struct PacketClaimRef {
 /// Complete pure input for [`render_work_packet`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkPacketInput {
+    /// Select how much optional context to include.
+    pub variant: PacketVariant,
     /// Added to the built-in small list without a PRD.
     pub unplanned: bool,
     /// Task ID.
@@ -136,8 +135,6 @@ pub struct WorkPacketInput {
     pub task_type: TaskType,
     /// Goal / description prose.
     pub description: String,
-    /// Six-dimension scores + confirmation flags.
-    pub scores: TaskScore,
     /// Owning feature (used for requirement-scoped assumption filtering).
     pub feature: Option<ParsedFeature>,
     /// Acceptance criteria bullets.
@@ -164,8 +161,6 @@ pub struct WorkPacketInput {
     pub artifact_assertions: Vec<ArtifactAssertion>,
     /// Active claim metadata if claimed.
     pub active_claim: Option<PacketClaimRef>,
-    /// Thresholds for lightweight packet & review-tier derivation.
-    pub thresholds: ReviewTierThresholds,
 }
 
 /// Structured, canonical-JSON-safe representation of a rendered work packet.
@@ -189,12 +184,6 @@ pub struct WorkPacketJson {
     pub task_type: TaskType,
     /// Rendered packet variant.
     pub variant: PacketVariant,
-    /// Derived review tier.
-    pub review_tier: ReviewTier,
-    /// Reviewer guidance matching `review_tier`.
-    pub review_tier_guidance: String,
-    /// Six-dimension scores.
-    pub scores: TaskScore,
     /// Goal description.
     pub description: String,
     /// Acceptance criteria.
@@ -249,8 +238,6 @@ pub struct WorkPacket {
     pub task_id: TaskId,
     /// Variant (`lightweight` or `full`).
     pub variant: PacketVariant,
-    /// Derived review tier.
-    pub review_tier: ReviewTier,
     /// Rendered Markdown packet.
     pub markdown: String,
     /// Structured JSON mirror.
@@ -472,6 +459,17 @@ fn sanitize_single_line(text: &str) -> String {
         .collect()
 }
 
+/// Keep terminal previews distinct from the literal commands used for proof matching.
+#[must_use]
+pub fn display_verification_command(command: &str) -> String {
+    let preview = sanitize_single_line(&redact_text(command));
+    if preview == command {
+        preview
+    } else {
+        format!("[display only, see --json for exact checks] {preview}")
+    }
+}
+
 fn sanitize_multiline(text: &str) -> String {
     text.chars()
         .map(|c| {
@@ -484,13 +482,6 @@ fn sanitize_multiline(text: &str) -> String {
             }
         })
         .collect()
-}
-
-fn score_str(value: Option<u8>) -> String {
-    match value {
-        Some(v) => format!("{v}/5"),
-        None => "unscored".to_owned(),
-    }
 }
 
 const fn priority_str(priority: TaskPriority) -> &'static str {
@@ -787,14 +778,8 @@ pub fn render_work_packet(input: &WorkPacketInput) -> WorkPacket {
 fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> WorkPacket {
     let validated = context.is_some();
     let context = context.unwrap_or_else(|| PacketContext::from_input(input));
-    let lightweight = is_lightweight(&input.scores, &input.thresholds);
-    let variant = if lightweight {
-        PacketVariant::Lightweight
-    } else {
-        PacketVariant::Full
-    };
+    let variant = input.variant;
     let (optional_context, omitted_optional_items) = optional_excerpt(&context.optional, variant);
-    let review_tier = derive_review_tier(&input.scores, &input.thresholds);
     let assumptions = relevant_assumptions(&input.prd_assumptions, input.feature.as_ref());
 
     let mut deps_completed = Vec::new();
@@ -826,19 +811,6 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
     lines.push(format!("**Status:** {}", task_status_str(input.status)));
     lines.push(format!("**Priority:** {}", priority_str(input.priority)));
     lines.push(format!("**Type:** {}", task_type_str(input.task_type)));
-    lines.push(format!(
-        "**Agent suitability:** {}",
-        score_str(input.scores.agent_suitability)
-    ));
-    lines.push(format!(
-        "**Complexity:** {}",
-        score_str(input.scores.complexity)
-    ));
-    lines.push(format!(
-        "**Review tier:** {} — {}",
-        review_tier.as_str(),
-        review_tier.guidance()
-    ));
     lines.push(String::new());
 
     lines.push("## Goal".to_owned());
@@ -955,7 +927,7 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
     if !input.verification.required_commands.is_empty() {
         lines.push("Commands:".to_owned());
         for cmd in &input.verification.required_commands {
-            lines.push(format!("- `{}`", sanitize_single_line(cmd)));
+            lines.push(format!("- `{}`", display_verification_command(cmd)));
         }
         lines.push(String::new());
     }
@@ -983,7 +955,11 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
             lines.push(format!(
                 "- [{}] {}",
                 req.kind,
-                sanitize_single_line(&req.label)
+                if req.command.is_some() {
+                    display_verification_command(&req.label)
+                } else {
+                    sanitize_single_line(&req.label)
+                }
             ));
         }
         lines.push(String::new());
@@ -1052,33 +1028,24 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
 
     lines.push("## Update protocol".to_owned());
     lines.push(String::new());
-    let actor_suffix = input
+
+    if input.active_claim.is_some() {
+        lines.push("- Submit from the claimed checkout and session. If you claimed with `--session-id`, repeat the same `--session-id` value on submit, even when a session is detected.".to_owned());
+    }
+    let lease = input
         .active_claim
         .as_ref()
-        .map(|c| format!(" --actor {}", c.claimed_by))
+        .map(|claim| format!(" --claim {} --actor {}", claim.claim_id, claim.claimed_by))
         .unwrap_or_default();
-    if lightweight {
-        lines.push(format!(
-            "- On completion, submit evidence via `anvil submit {} --commands ... --files-changed ...{actor_suffix}`",
-            input.task_id
-        ));
-    } else {
-        if let Some(ref claim) = input.active_claim {
-            lines.push(format!(
-                "- If the claim nears expiry, renew via `anvil renew {} --actor {}`",
-                claim.claim_id, claim.claimed_by
-            ));
-        }
-        lines.push(format!(
-            "- On completion, submit evidence via `anvil submit {} --commands ... --files-changed ...{actor_suffix}`",
-            input.task_id
-        ));
+    lines.push(format!(
+        "- Run `anvil-rs submit {} --prd {}{lease} --cmd '<check>'` with one `--cmd` for each required check.",
+        input.task_id, input.prd_id
+    ));
+    if variant == PacketVariant::Full {
         lines.push(
-            "- Status will transition `claimed → in_progress → needs_review → accepted → done`"
-                .to_owned(),
+            "- An independent reviewer verifies the submission before acceptance.".to_owned(),
         );
     }
-
     let markdown = format!("{}\n", lines.join("\n").trim_end());
 
     let constraints = context.constraints;
@@ -1098,9 +1065,6 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
         priority: input.priority,
         task_type: input.task_type,
         variant,
-        review_tier,
-        review_tier_guidance: review_tier.guidance().to_owned(),
-        scores: input.scores.clone(),
         description: input.description.clone(),
         acceptance_criteria: input.acceptance_criteria.clone(),
         likely_files: input.likely_files.clone(),
@@ -1125,7 +1089,6 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
     WorkPacket {
         task_id: input.task_id.clone(),
         variant,
-        review_tier,
         markdown,
         json,
     }

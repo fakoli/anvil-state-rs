@@ -151,10 +151,14 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     expect(screen.getByText(/Describe rollback/)).toBeTruthy();
     expect(screen.getByText(/How will operators roll back/)).toBeTruthy();
 
-    expect(screen.getByRole("button", { name: "Mark Reviewed" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Mark Reviewed" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Approve PRD" }));
+    expect(props.onRequestPrdAction).toHaveBeenCalledWith({
+      action: "approve", expected_revision: 3, expected_status: "draft",
+    });
     const draft = markdown + "Another line.\n";
     fireEvent.change(screen.getByLabelText("PRD markdown document"), { target: { value: draft } });
-    expect(screen.queryByRole("button", { name: "Mark Reviewed" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve PRD" })).toBeNull();
     expect(screen.queryByText(/Describe rollback/)).toBeNull();
     expect(container.querySelector("details")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Save New Version (v4)" }));

@@ -440,16 +440,16 @@ pub fn validate_prd_transition(
 ) -> Result<(), TransitionError> {
     let allowed = matches!(
         (from, to),
-        (PrdStatus::Draft, PrdStatus::Reviewed | PrdStatus::Archived)
-            | (
-                PrdStatus::Reviewed,
-                PrdStatus::Draft | PrdStatus::Approved | PrdStatus::Archived
-            )
-            | (
-                PrdStatus::Approved,
-                PrdStatus::Superseded | PrdStatus::Archived
-            )
-            | (PrdStatus::Superseded, PrdStatus::Archived)
+        (
+            PrdStatus::Draft,
+            PrdStatus::Reviewed | PrdStatus::Approved | PrdStatus::Archived
+        ) | (
+            PrdStatus::Reviewed,
+            PrdStatus::Draft | PrdStatus::Approved | PrdStatus::Archived
+        ) | (
+            PrdStatus::Approved,
+            PrdStatus::Superseded | PrdStatus::Archived
+        ) | (PrdStatus::Superseded, PrdStatus::Archived)
     );
     if !allowed {
         return Err(TransitionError::InvalidPrdTransition {

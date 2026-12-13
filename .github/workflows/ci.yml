@@ -113,7 +113,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --workspace --locked -- \
-            --skip cli_tdd_batched_plan_score_review_tasks_1000_tasks_under_1000ms_and_replay_identical \
+            --skip cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
             --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
             --skip server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
             --skip store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
@@ -141,8 +141,8 @@ jobs:
             --test cli_tdd --test mcp_cli_tdd --test serve_cli_tdd \
             --test server_tdd --test snapshot_perf_tdd --test store_tdd -- \
             --exact --test-threads=1 --nocapture \
-            cli_tdd_v02_parity_describe_cold_start_and_all_eight_capabilities_end_to_end \
-            cli_tdd_batched_plan_score_review_tasks_1000_tasks_under_1000ms_and_replay_identical \
+            cli_tdd_retained_commands_cold_start_and_end_to_end \
+            cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
             mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
             serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path \
             server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \

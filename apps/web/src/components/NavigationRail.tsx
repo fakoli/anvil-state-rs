@@ -268,7 +268,7 @@ export function NavigationRail({
             aria-label="Open global settings"
           >
             <span>Settings</span>
-            <span>Harnesses</span>
+            <span>Read-only</span>
           </button>
         )}
 

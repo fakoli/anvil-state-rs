@@ -21,6 +21,8 @@ A [PRD](prd-template.md) defines the user outcome and the checks that make it ob
 
 ### How the CLI isolates a claim
 
+Use `anvil-rs next` to preview eligible work or `anvil-rs claim` to take it. For an explicit claim, use the offered reference and include `--prd` when shown. JSON returns the reference in `offered_task_id`, the required scope in `required_prd` and the stored identifier in `task.task_id`. Selection checks local conditions. Acquisition rechecks the task and checkout and resolves the remote base.
+
 Run `anvil-rs claim T001` in the project and work in the checkout it reports. In a Git repository, the first claim and later claims each get a branch. The default destination is a sibling directory named `<project>.anvil-rs-worktrees`. A relative `--worktree-path` resolves under that sibling directory. Choose a destination outside any Git checkout, Git metadata and Anvil state directories. New PRD-qualified branches separate the task from its title with two dashes so a task-like title cannot collide with a PRD name. An existing clean tool checkout keeps its branch. If that checkout has edits, save them before retrying or claim from the main checkout. In a project without Git, omit `--shared-tree` and `--worktree` to claim without a checkout.
 
 The [Git resolver](../crates/anvil-git/src/worktree.rs) fetches the remote default branch with a ten-second budget. If the server is unavailable, the CLI reports why it used the local default. A claim records both the default tip and the actual starting commit. Worktree preparation hashes the task ID into a bounded set of locks. Other tasks can proceed during fetch unless they share the same lock. The [store](../crates/anvil-store/src/store.rs) checks eligibility, ownership and the next claim generation again under its writer lock.
@@ -29,13 +31,15 @@ A reservation for `src` conflicts with `src/lib.rs` in either order. A reservati
 
 ### Resume interrupted work
 
-Claim the same eligible task again after release or expiration. After a rejection, use `anvil-rs task review T001` and then `anvil-rs task ready T001` before reclaiming. The original review remains in the event log.
+Claim the same eligible task again after release or expiration. To return a rejected task to the ready queue, run `anvil-rs apply T001 --reopen --rationale "Add the missing test"` with the task ID and reason. The original review remains in the event log.
 
 Every lease advances the generation. A state-only lease leaves the previous verified checkout available for recovery. A legacy branch name alone cannot authorize reuse. Anvil checks the repository, checkout registration, branch and task marker before reuse. It reports private commits and uncommitted paths. Only a clean checkout with no private commits can fast-forward to a newer default. If the checkout is missing or its identity changed, inspect `git worktree list` and restore the original worktree before retrying. Keep any existing branch and edits intact.
 
-Unless you supply `--branch`, `merge-check` checks the recorded task checkout first, including a tool's own branch. It uses branch names to find manual work only when the task has no recorded checkout. If the checkout is gone, restore it or select the surviving branch explicitly. For an older PRD-qualified branch without a verified checkout, use `anvil-rs merge-check billing:T001 --branch agent/billing-t001-fix-payment` to identify the branch explicitly.
+Use **Merge Check** in the Workbench review cockpit to compare the task branch with the base and active siblings. Before merging, check the pull request’s base and head against the task branch and the intended integration branch. Recheck required reviews and CI after any new commit. If the recorded checkout is missing, restore it before resuming the claim.
 
-Merge checks use the local default branch without fetching. If the default is ambiguous and no conventional remote base is available, specify the integration branch with `--base`. A short branch name takes precedence over a tag of the same name. Use `refs/tags/<name>` to inspect a tag explicitly.
+For an existing draft with its checks in place and its PRD approved, choose **Make ready** in a writable Workbench (`anvil-rs web --allow-writes --actor <name>`). Planning creates new tasks and leaves existing ones alone.
+
+Run `anvil-rs hook stop-gate --actor <holder>` for an explicit claim holder. The hook reads the current directory and optional session identifier (`session_id` or `conversationId`) from JSON on standard input. Missing verification evidence blocks the stop with exit code 2. This hook allows the session to continue on read failure. Use the submission and verification results for the delivery decision.
 
 ## Proposed closing procedure
 

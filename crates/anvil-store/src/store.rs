@@ -194,9 +194,13 @@ enum BatchKind<'a> {
     Manual,
     Plan {
         inspected: &'a PrdView,
-        planned_count: usize,
+        priorities: &'a [TaskPriority],
     },
     Transitions,
+    Reopen {
+        task: &'a TaskView,
+        inspected: Option<&'a PrdView>,
+    },
 }
 
 /// Input parameters for claiming a task lease.
@@ -1176,8 +1180,26 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
+        let planned = planned
+            .into_iter()
+            .map(|task| (task, TaskPriority::default()))
+            .collect();
+        self.create_prioritized_plan(inspected, planned, extras, actor, now)
+    }
+
+    /// Validate and promote Markdown tasks in the same batch as creation.
+    /// Advisory extras have no approved checks and remain manual drafts.
+    pub fn create_prioritized_plan(
+        &self,
+        inspected: &PrdView,
+        planned: Vec<(CreateTaskInput, TaskPriority)>,
+        extras: Vec<CreateTaskInput>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
         if planned
             .iter()
+            .map(|(task, _)| task)
             .chain(&extras)
             .any(|task| task.prd_id != inspected.prd_id)
         {
@@ -1187,15 +1209,28 @@ impl Store {
             }
             .into());
         }
+        // Keep TaskCreated replaying to Drafted for historical plans. The
+        // ordinary transitions validate the contract before any event is written.
+        let mut priorities = Vec::with_capacity(planned.len());
+        let mut mutations = Vec::with_capacity(planned.len() * 3 + extras.len());
+        let mut promotions = Vec::with_capacity(planned.len() * 2);
+        for (task, priority) in planned {
+            priorities.push(priority);
+            for to in [TaskStatus::Reviewed, TaskStatus::Ready] {
+                promotions.push(BatchMutation::TransitionTask(TransitionTaskInput {
+                    task_id: task.task_id.clone(),
+                    to,
+                    reason: None,
+                }));
+            }
+            mutations.push(BatchMutation::CreateTask(task));
+        }
+        mutations.extend(extras.into_iter().map(BatchMutation::CreateTask));
+        mutations.extend(promotions);
         let kind = BatchKind::Plan {
             inspected,
-            planned_count: planned.len(),
+            priorities: &priorities,
         };
-        let mutations = planned
-            .into_iter()
-            .chain(extras)
-            .map(BatchMutation::CreateTask)
-            .collect();
         self.run_batch_mutations(mutations, actor, now, kind)
     }
 
@@ -1219,6 +1254,60 @@ impl Store {
         self.run_batch_mutations(mutations, actor, now, BatchKind::Transitions)
     }
 
+    /// Only the inspected rejection can be returned to the ready queue.
+    /// Validate the whole transition chain before recording any of it.
+    pub fn reopen_rejected_task(
+        &self,
+        task: &TaskView,
+        reason: &str,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(TransitionError::ReasonRequired {
+                target: TaskStatus::Ready.to_string(),
+            }
+            .into());
+        }
+        validate_multiline_task_text(
+            &task.task_id,
+            "reason",
+            reason,
+            MAX_TASK_REVISION_NOTE_BYTES,
+        )?;
+        if task.status != TaskStatus::Rejected {
+            return Err(TransitionError::InvalidTaskTransition {
+                from: task.status.to_string(),
+                to: TaskStatus::Ready.to_string(),
+            }
+            .into());
+        }
+        let inspected = (!task.unplanned)
+            .then(|| self.get_prd(&task.prd_id))
+            .transpose()?;
+        let mutations = [TaskStatus::Drafted, TaskStatus::Reviewed, TaskStatus::Ready]
+            .into_iter()
+            .map(|to| {
+                BatchMutation::TransitionTask(TransitionTaskInput {
+                    task_id: task.task_id.clone(),
+                    to,
+                    reason: (to == TaskStatus::Drafted).then(|| reason.to_owned()),
+                })
+            })
+            .collect();
+        self.run_batch_mutations(
+            mutations,
+            actor,
+            now,
+            BatchKind::Reopen {
+                task,
+                inspected: inspected.as_ref(),
+            },
+        )?;
+        Ok(())
+    }
+
     fn run_batch_mutations(
         &self,
         mutations: Vec<BatchMutation>,
@@ -1227,19 +1316,20 @@ impl Store {
         kind: BatchKind<'_>,
     ) -> Result<Vec<Event>, StoreError> {
         use anvil_core::TaskOrigin;
-        let (audit_action, inspected_plan) = match kind {
+        let (audit_action, inspected_prd) = match kind {
             BatchKind::Mixed => ("events_batch", None),
             BatchKind::Manual => ("task_created_batch", None),
             BatchKind::Plan { inspected, .. } => ("task_created_batch", Some(inspected)),
             BatchKind::Transitions => ("task_status_changed_batch", None),
+            BatchKind::Reopen { inspected, .. } => ("task_status_changed_batch", inspected),
         };
-        if mutations.is_empty() && inspected_plan.is_none() {
+        if mutations.is_empty() && inspected_prd.is_none() {
             return Ok(Vec::new());
         }
         let actor_ref = actor.clone();
         self.run_locked_mutation(&actor_ref, audit_action, "*", now, |lock, conn| {
             let mut prd_cache: HashMap<PrdId, (PrdView, PrdApprovalLineage)> = HashMap::new();
-            if let Some(inspected) = inspected_plan {
+            if let Some(inspected) = inspected_prd {
                 let prd = projection::load_prd(conn, &inspected.prd_id)?;
                 self.check_inspected_prd(lock, inspected, &prd)?;
                 let lineage = prd_approval_lineage_from_view(&prd);
@@ -1293,21 +1383,23 @@ impl Store {
                             },
                         );
 
-                        payloads.push(EventPayload::TaskCreated(TaskCreatedData {
-                            origin: match kind {
-                                BatchKind::Plan { planned_count, .. } if index < planned_count => {
-                                    Some(TaskOrigin::Planned)
-                                }
-                                BatchKind::Manual | BatchKind::Plan { .. } => {
-                                    Some(TaskOrigin::Manual)
-                                }
-                                BatchKind::Mixed | BatchKind::Transitions => None,
+                        let (origin, priority) = match kind {
+                            BatchKind::Plan { priorities, .. } => match priorities.get(index) {
+                                Some(priority) => (Some(TaskOrigin::Planned), Some(*priority)),
+                                None => (Some(TaskOrigin::Manual), None),
                             },
+                            BatchKind::Manual => (Some(TaskOrigin::Manual), None),
+                            BatchKind::Mixed
+                            | BatchKind::Transitions
+                            | BatchKind::Reopen { .. } => (None, None),
+                        };
+                        payloads.push(EventPayload::TaskCreated(TaskCreatedData {
+                            origin,
                             task_id: input.task_id,
                             prd_id: input.prd_id,
                             title: input.title,
                             description: String::new(),
-                            priority: None,
+                            priority,
                             acceptance_criteria: input.acceptance_criteria,
                             conflict_files,
                             conflict_groups,
@@ -1335,6 +1427,16 @@ impl Store {
 
                         if !task_cache.contains_key(&input.task_id) {
                             let task = projection::load_task(conn, &input.task_id)?;
+                            if let BatchKind::Reopen { task: expected, .. } = kind
+                                && expected != &task
+                            {
+                                return Err(StoreError::TaskRevisionConflict {
+                                    task_id: task.task_id.to_string(),
+                                    expected_revision: expected.revision,
+                                    actual_revision: task.revision,
+                                    reason: "task changed since rejection was inspected".to_owned(),
+                                });
+                            }
                             let active_claim_holder = match &task.active_claim_id {
                                 Some(cid) => Some(projection::load_claim(conn, cid)?.holder),
                                 None => None,
@@ -2229,7 +2331,8 @@ impl Store {
                 .zip(other.git_context.as_ref())
                 .is_some_and(|(git, active)| {
                     projection::checkout_overlaps(
-                        git,
+                        &git.repository_id,
+                        git.worktree_root.as_ref(),
                         claim.branch.as_deref(),
                         active,
                         other.branch.as_deref(),
@@ -4128,6 +4231,15 @@ impl ReadOnlyStore {
             .collect();
         active.sort_by(|a, b| a.task_id.cmp(&b.task_id).then(a.claim_id.cmp(&b.claim_id)));
         Ok(active)
+    }
+
+    /// Most recent checkout recorded during Git preparation. State-only leases
+    /// can carry a worktree kind as a hint but have no checkout to hand off.
+    pub fn latest_git_claim_for_task(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<ClaimView>, StoreError> {
+        projection::latest_claim_for_task(&self.conn, task_id, true)
     }
 
     /// List active claims that still hold their reservations at the given time.

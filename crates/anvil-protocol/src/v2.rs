@@ -29,10 +29,10 @@ pub const API_V2_ACCEPTANCE_NOT_GRANTED: &str = "not_granted";
 pub const API_V2_REPOSITORY_CLOSED_ACTION: &str = "closed";
 
 /// Frozen count of API v2 DTO structs in `contracts/api-v2.openapi.json`.
-pub const API_V2_DTO_COUNT: usize = 84;
+pub const API_V2_DTO_COUNT: usize = 71;
 
 /// Frozen count of API v2 HTTP/SSE endpoint paths in `contracts/api-v2.openapi.json`.
-pub const API_V2_ENDPOINT_COUNT: usize = 39;
+pub const API_V2_ENDPOINT_COUNT: usize = 31;
 
 /// Maximum permitted claim renewal lease duration in minutes (`(0, 1440]`).
 pub const MAX_CLAIM_RENEW_LEASE_MINUTES: f64 = 1440.0;
@@ -105,19 +105,6 @@ pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "RepositoryOpenResponseV2",
     "RepositorySnapshotResponseV2",
     "RepositorySummaryV2",
-    "ReviewTaskBlockedItemV2",
-    "ReviewTasksConfirmRequestV2",
-    "ReviewTasksOutcomeV2",
-    "ReviewTasksPreviewRequestV2",
-    "ScoreConfirmRequestV2",
-    "ScoreExpansionCandidateV2",
-    "ScoreJobListResponseV2",
-    "ScoreJobStatusV2",
-    "ScorePreviewRequestV2",
-    "SettingsConfirmRequestV2",
-    "SettingsPreviewResponseV2",
-    "SettingsUpdateOutcomeV2",
-    "SettingsUpdatePreviewRequestV2",
     "TaskActionPreviewRequestV2",
     "TaskEditabilityV2",
     "TaskInspectionResponseV2",
@@ -155,14 +142,6 @@ fn default_continuation_state() -> ContinuationState {
 
 fn default_dispatch_state() -> DispatchState {
     DispatchState::Unknown
-}
-
-fn default_expand_threshold() -> u64 {
-    4
-}
-
-fn default_reasoning_effort() -> LlmReasoningEffortV2 {
-    LlmReasoningEffortV2::Medium
 }
 
 fn deserialize_const_str<'de, D>(
@@ -1035,34 +1014,12 @@ pub enum LlmProviderNameV2 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LlmTierNameV2 {
-    Opus,
-    Sonnet,
-    Haiku,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum LlmReasoningEffortV2 {
     Low,
     Medium,
     High,
     Xhigh,
     Max,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClearableSettingFieldV2 {
-    LlmProvider,
-    LlmModel,
-    LlmTier,
-    ScoreCeiling,
-    DefaultActor,
-    BedrockRegion,
-    BedrockProfile,
-    CustomBaseUrl,
-    CustomApiKeyEnv,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1074,107 +1031,11 @@ pub struct GlobalSettingsResponseV2 {
     )]
     pub api_version: String,
     pub exists: bool,
+    #[serde(deserialize_with = "deserialize_false_const")]
     pub writable: bool,
-    #[serde(default)]
-    pub llm_provider: Option<LlmProviderNameV2>,
-    #[serde(default)]
-    pub llm_allow_api: bool,
-    #[serde(default)]
-    pub llm_model: Option<String>,
-    #[serde(default)]
-    pub llm_tier: Option<LlmTierNameV2>,
-    #[serde(default = "default_reasoning_effort")]
-    pub llm_reasoning_effort: LlmReasoningEffortV2,
-    #[serde(default = "default_true")]
-    pub auto_expand: bool,
-    #[serde(default = "default_expand_threshold")]
-    pub auto_expand_threshold: u64,
-    #[serde(default)]
-    pub score_ceiling: Option<u64>,
-    #[serde(default)]
-    pub default_actor: Option<String>,
-    #[serde(default)]
-    pub bedrock_region: Option<String>,
-    #[serde(default)]
-    pub bedrock_profile: Option<String>,
-    #[serde(default)]
-    pub custom_base_url: Option<String>,
-    #[serde(default)]
-    pub custom_api_key_env: Option<String>,
+    pub default_lease_secs: u64,
+    pub max_command_timeout_secs: u64,
     pub config_digest: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SettingsUpdatePreviewRequestV2 {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub llm_provider: Option<LlmProviderNameV2>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub llm_allow_api: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub llm_model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub llm_tier: Option<LlmTierNameV2>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub llm_reasoning_effort: Option<LlmReasoningEffortV2>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_expand: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_expand_threshold: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub score_ceiling: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_actor: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bedrock_region: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bedrock_profile: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub custom_base_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub custom_api_key_env: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub clear_fields: Vec<ClearableSettingFieldV2>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expected_config_digest: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SettingsPreviewResponseV2 {
-    #[serde(
-        default = "default_api_version",
-        deserialize_with = "deserialize_api_version"
-    )]
-    pub api_version: String,
-    pub preview_id: String,
-    pub expires_at: String,
-    pub actor: String,
-    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
-    pub requires_confirmation: bool,
-    pub summary: String,
-    pub diff_keys: Vec<String>,
-    pub expected_config_digest: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SettingsConfirmRequestV2 {
-    pub preview_id: String,
-    #[serde(deserialize_with = "deserialize_true_const")]
-    pub confirmed: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SettingsUpdateOutcomeV2 {
-    #[serde(
-        default = "default_api_version",
-        deserialize_with = "deserialize_api_version"
-    )]
-    pub api_version: String,
-    pub updated_keys: Vec<String>,
-    pub settings: GlobalSettingsResponseV2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1429,113 +1290,6 @@ pub struct PrdCreateConfirmRequestV2 {
     pub confirmed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScorePreviewRequestV2 {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prd_id: Option<String>,
-    #[serde(default)]
-    pub all_prds: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
-    #[serde(default)]
-    pub rescore: bool,
-    #[serde(default)]
-    pub use_llm: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<LlmProviderNameV2>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<LlmReasoningEffortV2>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScoreConfirmRequestV2 {
-    pub preview_id: String,
-    #[serde(deserialize_with = "deserialize_true_const")]
-    pub confirmed: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScoreExpansionCandidateV2 {
-    pub task_id: String,
-    pub title: String,
-    pub complexity: u64,
-    pub suggested_subtasks: u64,
-    pub depth: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScoreJobStateV2 {
-    Queued,
-    Running,
-    Succeeded,
-    Failed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScoreJobStatusV2 {
-    #[serde(
-        default = "default_api_version",
-        deserialize_with = "deserialize_api_version"
-    )]
-    pub api_version: String,
-    pub job_id: String,
-    pub repository_id: String,
-    pub state: ScoreJobStateV2,
-    #[serde(default)]
-    pub prd_id: Option<String>,
-    #[serde(default)]
-    pub all_prds: bool,
-    #[serde(default)]
-    pub task_id: Option<String>,
-    #[serde(default)]
-    pub rescore: bool,
-    #[serde(default)]
-    pub use_llm: bool,
-    #[serde(default)]
-    pub provider: Option<LlmProviderNameV2>,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub reasoning_effort: Option<LlmReasoningEffortV2>,
-    pub queued_at: String,
-    #[serde(default)]
-    pub started_at: Option<String>,
-    #[serde(default)]
-    pub finished_at: Option<String>,
-    #[serde(default)]
-    pub scored_count: u64,
-    #[serde(default)]
-    pub scored_task_ids: Vec<String>,
-    #[serde(default)]
-    pub provider_used: Option<String>,
-    #[serde(default)]
-    pub expansion_queue: Vec<ScoreExpansionCandidateV2>,
-    #[serde(default)]
-    pub error_code: Option<String>,
-    #[serde(default)]
-    pub error_message: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScoreJobListResponseV2 {
-    #[serde(
-        default = "default_api_version",
-        deserialize_with = "deserialize_api_version"
-    )]
-    pub api_version: String,
-    pub repository_id: String,
-    #[serde(default)]
-    pub jobs: Vec<ScoreJobStatusV2>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanPreviewRequestV2 {
@@ -1592,7 +1346,7 @@ pub struct PlanOutcomeV2 {
     pub features: u64,
     pub tasks: u64,
     #[serde(default)]
-    pub promoted_to_drafted: Vec<String>,
+    pub created_tasks: Vec<String>,
     pub conflict_groups: u64,
     #[serde(default)]
     pub pruned_task_ids: Vec<String>,
@@ -1606,51 +1360,6 @@ pub struct PlanOutcomeV2 {
     pub llm_generated: u64,
     #[serde(default)]
     pub llm_provider_used: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReviewTasksPreviewRequestV2 {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prd_id: Option<String>,
-    #[serde(default)]
-    pub all_prds: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task_ids: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReviewTasksConfirmRequestV2 {
-    pub preview_id: String,
-    #[serde(deserialize_with = "deserialize_true_const")]
-    pub confirmed: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReviewTaskBlockedItemV2 {
-    pub task_id: String,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReviewTasksOutcomeV2 {
-    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
-    pub ok: bool,
-    #[serde(default)]
-    pub prd_id: Option<String>,
-    #[serde(default)]
-    pub all_prds: bool,
-    #[serde(default)]
-    pub promoted_to_reviewed: Vec<String>,
-    #[serde(default)]
-    pub promoted_to_ready: Vec<String>,
-    #[serde(default)]
-    pub blocked: Vec<ReviewTaskBlockedItemV2>,
-    #[serde(default)]
-    pub prd_status_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1677,7 +1386,6 @@ pub struct HostWritePolicyV2 {
 pub enum HostLogSourceV2 {
     Controller,
     Frontier,
-    ScoreJob,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

@@ -25,6 +25,7 @@ fn run_cli_with_env_and_stdin(
     }
     for key in [
         "ANVIL_ROOT",
+        "ANVIL_RS_HOME",
         "ANVIL_RS_STATE_DIR",
         "ANVIL_STATE_LAYOUT",
         "ANVIL_PRD",
@@ -75,7 +76,7 @@ fn sample_prd_markdown(title: &str) -> String {
 
 ## Summary
 
-Clean-slate sample PRD for T013 hook, gate-check, describe, and doctor TDD tests.
+Clean-slate sample PRD for T013 hook, stop-gate, and doctor TDD tests.
 
 ## Goals
 
@@ -95,7 +96,7 @@ Clean-slate sample PRD for T013 hook, gate-check, describe, and doctor TDD tests
 
 ## Requirements
 
-- R001: Implement coalesced native hooks, read-only gate-check, describe, and doctor.
+- R001: Implement coalesced native hooks, read-only stop-gate, and doctor.
 
 ## Acceptance Criteria
 
@@ -146,10 +147,8 @@ fn init_project_with_ready_task(home: &str, repo: &Path, name: &str) -> String {
     fs::write(repo.join("prd.md"), sample_prd_markdown(name)).unwrap();
     for step in [
         &["prd", "parse"][..],
-        &["prd", "review"][..],
-        &["prd", "review", "--approve"][..],
+        &["prd", "approve"][..],
         &["plan"][..],
-        &["review", "tasks", "--ready"][..],
     ] {
         let mut full = vec!["--cwd", repo_s, "--json", "--actor", "lead"];
         full.extend_from_slice(step);
@@ -248,6 +247,59 @@ fn hooks_uninitialized_directory_exits_zero_with_zero_bytes_stdout_and_stderr() 
             "hook {sub} in uninitialized dir must emit 0 stderr bytes, got: {stderr:?}"
         );
     }
+}
+
+#[test]
+fn hooks_report_retired_global_settings_only_for_initialized_targets() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let tracked = temp.path().join("tracked");
+    let unrelated = temp.path().join("unrelated");
+    for dir in [&home, &tracked, &unrelated] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let envs = [("HOME", home.to_str().unwrap())];
+    let (code, _, stdout, stderr) =
+        run_cli_with_env_and_stdin(Some(&tracked), &envs, &["init"], None);
+    assert_eq!(code, Some(0), "{stdout} / {stderr}");
+    fs::write(
+        home.join(".anvil-rs/config.yaml"),
+        "# fixture\nreview_tier_max_min: 3\n",
+    )
+    .unwrap();
+
+    // The tool target controls diagnostics even if the process starts in the other directory.
+    let payload = json!({"cwd": unrelated}).to_string();
+    for hook in [
+        "session-start",
+        "pre-edit",
+        "post-edit",
+        "post-bash",
+        "heartbeat",
+        "stop-gate",
+    ] {
+        let (code, _, stdout, stderr) =
+            run_cli_with_env_and_stdin(Some(&tracked), &envs, &["hook", hook], Some(&payload));
+        assert_eq!(code, Some(0), "{hook}: {stdout} / {stderr}");
+        assert!(
+            stdout.is_empty() && stderr.is_empty(),
+            "{hook}: {stdout} / {stderr}"
+        );
+    }
+
+    let (code, response, _, _) = run_cli_with_env_and_stdin(
+        Some(&unrelated),
+        &envs,
+        &["--json", "hook", "session-start"],
+        Some(&json!({"cwd": tracked}).to_string()),
+    );
+    assert_ne!(code, Some(0));
+    assert_eq!(response["error"]["code"], "config_error", "{response}");
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("review_tier_max_min") && message.contains("line 2"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -684,7 +736,7 @@ fn hooks_post_bash_shares_verification_matcher_rejects_gaming_and_redacts_secret
 }
 
 #[test]
-fn hooks_gate_check_and_stop_gate_are_strictly_readonly_and_enforce_shared_evidence_gate() {
+fn hooks_stop_gate_is_strictly_readonly_and_enforces_shared_evidence_gate() {
     let temp = tempfile::tempdir().unwrap();
     let fake_home = temp.path().join("home");
     let uninit = temp.path().join("uninit");
@@ -696,16 +748,6 @@ fn hooks_gate_check_and_stop_gate_are_strictly_readonly_and_enforce_shared_evide
     let repo_s = repo.to_str().unwrap();
 
     // 1. Uninitialized dir -> default-OPEN (exit 0)!
-    let (code, j, _, _) = run_cli_with_env_and_stdin(
-        Some(&uninit),
-        &[("HOME", home)],
-        &["gate-check", "--json", "--actor", "worker-1"],
-        None,
-    );
-    assert_eq!(code, Some(0));
-    assert_eq!(j["data"]["block"], false);
-    assert_eq!(j["data"]["action"], "continue");
-
     let (code, _, out, err) = run_cli_with_env_and_stdin(
         Some(&uninit),
         &[("HOME", home)],
@@ -716,41 +758,16 @@ fn hooks_gate_check_and_stop_gate_are_strictly_readonly_and_enforce_shared_evide
     assert!(out.is_empty());
     assert!(err.is_empty());
 
-    // 2. Invalid explicit --cwd -> exit 1 (`invalid_state_root`), while inherited ANVIL_ROOT is ignored!
-    let (code, bad_j, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            "/nonexistent/anvil/path/xyz",
-            "gate-check",
-            "--json",
-            "--actor",
-            "worker-1",
-        ],
-        None,
-    );
-    assert_eq!(code, Some(1));
-    assert_eq!(bad_j["ok"], false);
-    assert_eq!(bad_j["error"]["code"], "invalid_state_root");
-
     // 3. Initialized repo with NO active claim -> exit 0 (`continue`).
     let state_dir = init_project_with_ready_task(home, &repo, "Gate Repo");
-    let (code, j, _, _) = run_cli_with_env_and_stdin(
-        None,
+    let (code, _, output, err) = run_cli_with_env_and_stdin(
+        Some(&repo),
         &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "worker-1",
-            "gate-check",
-        ],
+        &["hook", "stop-gate", "--actor", "worker-1"],
         None,
     );
     assert_eq!(code, Some(0));
-    assert_eq!(j["data"]["block"], false);
+    assert!(output.is_empty() && err.is_empty());
 
     // 4. Claim T001 as worker-1 WITHOUT submitting evidence -> MUST BLOCK (exit 2) strictly read-only!
     let (code, _, _, _) = run_cli_with_env_and_stdin(
@@ -781,50 +798,6 @@ fn hooks_gate_check_and_stop_gate_are_strictly_readonly_and_enforce_shared_evide
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
     }
-
-    let (code, block_json, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "worker-1",
-            "gate-check",
-        ],
-        None,
-    );
-    assert_eq!(
-        code,
-        Some(2),
-        "incomplete active claim MUST exit 2: {block_json}"
-    );
-    assert_eq!(block_json["ok"], true);
-    assert_eq!(block_json["command"], "gate-check");
-    assert_eq!(block_json["data"]["block"], true);
-    assert_eq!(block_json["data"]["action"], "revise");
-    assert_eq!(block_json["data"]["task"], "T001");
-    assert_eq!(block_json["data"]["claim"], "CLM-GC1");
-    assert_eq!(block_json["data"]["evidence_gate"]["passed"], false);
-
-    // Quiet mode exits 2 with 0 bytes stdout/stderr!
-    let (code, _, q_out, q_err) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--actor",
-            "worker-1",
-            "gate-check",
-            "--quiet",
-        ],
-        None,
-    );
-    assert_eq!(code, Some(2));
-    assert!(q_out.is_empty());
-    assert!(q_err.is_empty());
 
     // Opt-in `hook stop-gate` blocks with exit 2 + JSON stdout + stderr reason!
     let (code, sg_json, _, sg_err) = run_cli_with_env_and_stdin(
@@ -862,28 +835,7 @@ fn hooks_gate_check_and_stop_gate_are_strictly_readonly_and_enforce_shared_evide
         }
     }
 
-    // 5. Complete progress + submit + independent verify -> `gate-check` & `stop-gate` exit 0!
-    let (code, pj, pout, perr) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "worker-1",
-            "progress",
-            "T001",
-            "--phase",
-            "impl",
-            "--summary",
-            "done",
-            "--file",
-            "src/core.rs",
-        ],
-        None,
-    );
-    assert_eq!(code, Some(0), "progress failed: {pj} / {pout} / {perr}");
+    // After independent verification the stop hook allows completion.
     let (code, _, _, _) = run_cli_with_env_and_stdin(
         None,
         &[("HOME", home)],
@@ -936,27 +888,6 @@ fn hooks_gate_check_and_stop_gate_are_strictly_readonly_and_enforce_shared_evide
     );
     assert_eq!(code, Some(0), "verify failed: {out} / {err}");
 
-    let (code, pass_json, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "worker-1",
-            "gate-check",
-        ],
-        None,
-    );
-    assert_eq!(
-        code,
-        Some(0),
-        "verified active claim must pass gate-check: {pass_json}"
-    );
-    assert_eq!(pass_json["data"]["block"], false);
-    assert_eq!(pass_json["data"]["action"], "continue");
-
     let (code, _, sg_ok_out, sg_ok_err) = run_cli_with_env_and_stdin(
         None,
         &[("HOME", home)],
@@ -966,90 +897,6 @@ fn hooks_gate_check_and_stop_gate_are_strictly_readonly_and_enforce_shared_evide
     assert_eq!(code, Some(0));
     assert!(sg_ok_out.is_empty());
     assert!(sg_ok_err.is_empty());
-}
-
-#[test]
-fn hooks_describe_introspects_live_clap_surface_offline_without_home() {
-    let temp = tempfile::tempdir().unwrap();
-
-    // Run `describe` with HOME and USERPROFILE completely removed in an uninitialized directory!
-    let out = anvil_bin()
-        .current_dir(temp.path())
-        .env_remove("HOME")
-        .env_remove("USERPROFILE")
-        .env_remove("ANVIL_ROOT")
-        .args(["describe", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "describe failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["command"], "describe");
-    assert_eq!(parsed["data"]["engine"], "anvil-rs");
-    assert_eq!(parsed["data"]["schema_version"], 2);
-    assert!(
-        parsed["data"]["api_version"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-    );
-
-    let global_flags: Vec<&str> = parsed["data"]["global_flags"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|f| f["long"].as_str())
-        .collect();
-    for expected in ["cwd", "json", "prd", "actor", "state-dir", "full"] {
-        assert!(
-            global_flags.contains(&expected),
-            "describe missing global flag --{expected}: {global_flags:?}"
-        );
-    }
-
-    let commands: Vec<&str> = parsed["data"]["commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|c| c["path"].as_str())
-        .collect();
-    for expected in [
-        "init",
-        "status",
-        "prd parse",
-        "plan",
-        "claim",
-        "submit",
-        "verify",
-        "apply",
-        "gate-check",
-        "describe",
-        "doctor",
-        "hook session-start",
-        "hook post-edit",
-        "hook post-bash",
-        "hook stop-gate",
-    ] {
-        assert!(
-            commands.contains(&expected),
-            "describe missing live clap command '{expected}': {commands:?}"
-        );
-    }
-
-    // Human mode succeeds offline too.
-    let human_out = anvil_bin()
-        .current_dir(temp.path())
-        .env_remove("HOME")
-        .env_remove("USERPROFILE")
-        .args(["describe", "--human"])
-        .output()
-        .unwrap();
-    assert!(human_out.status.success());
-    let human_text = String::from_utf8_lossy(&human_out.stdout);
-    assert!(human_text.contains("anvil-rs"));
 }
 
 #[test]
@@ -1147,6 +994,8 @@ fn hooks_doctor_runs_readonly_probes_detects_stale_claims_replay_tamper_and_pref
         Some(1),
         "expired claim must fail doctor gate: {stale_doc}"
     );
+    assert!(!stale_doc.to_string().contains("anvil-rs reap"));
+    assert!(stale_doc.to_string().contains("anvil-rs claim"));
     assert_eq!(stale_doc["data"]["healthy"], false);
     assert_eq!(stale_doc["data"]["worst_severity"], "error");
     assert!(
@@ -1187,6 +1036,22 @@ fn hooks_doctor_runs_readonly_probes_detects_stale_claims_replay_tamper_and_pref
     );
 }
 
+fn seed_file_progress(store: &Store, claim: &ClaimView, now: Timestamp) {
+    store
+        .record_progress(RecordProgressInput {
+            task_id: claim.task_id.clone(),
+            claim_id: claim.claim_id.clone(),
+            actor: claim.holder.clone(),
+            phase: "edit".into(),
+            summary: "edited core".into(),
+            files_touched: vec!["src/core.rs".into()],
+            expected_generation: Some(claim.generation),
+            session_id: claim.session_id.clone(),
+            now,
+        })
+        .unwrap();
+}
+
 fn expired_hook_lease(
     age_secs: i64,
     observed_progress: bool,
@@ -1213,19 +1078,11 @@ fn expired_hook_lease(
     };
     store.claim_task(input.clone()).unwrap();
     if observed_progress {
-        store
-            .record_progress(RecordProgressInput {
-                task_id: input.task_id,
-                claim_id: input.claim_id.clone(),
-                actor: input.holder,
-                phase: "edit".to_owned(),
-                summary: "edited core".to_owned(),
-                files_touched: vec!["src/core.rs".to_owned()],
-                expected_generation: Some(1),
-                session_id: input.identity.session_id,
-                now: claimed_at.checked_add_secs(10).unwrap(),
-            })
-            .unwrap();
+        seed_file_progress(
+            &store,
+            &store.get_claim(&input.claim_id).unwrap(),
+            claimed_at.checked_add_secs(10).unwrap(),
+        );
     }
     let claim = store.get_claim(&input.claim_id).unwrap();
     assert!(claim.lease_expires_at < Timestamp::now());
@@ -1370,16 +1227,6 @@ fn hooks_ignore_a_displaced_session_on_an_implicit_sessionless_replacement() {
         ][..],
         &["release", "CLM-A", "--force", "--reason", "handoff"],
         &["claim", "T001", "--acknowledge-release", "CLM-A"],
-        &[
-            "progress",
-            "T001",
-            "--phase",
-            "edit",
-            "--summary",
-            "editing",
-            "--file",
-            "src/core.rs",
-        ],
     ] {
         let (code, _, out, err) = run_cli_with_env_and_stdin(
             Some(&repo),
@@ -1389,6 +1236,11 @@ fn hooks_ignore_a_displaced_session_on_an_implicit_sessionless_replacement() {
         );
         assert_eq!(code, Some(0), "{args:?}: {out} / {err}");
     }
+    let replacement = store
+        .latest_claim_for_task(&TaskId::new("T001").unwrap())
+        .unwrap()
+        .unwrap();
+    seed_file_progress(&store, &replacement, Timestamp::now());
     let before = store.canonical_snapshot().unwrap();
     for hook in ["heartbeat", "post-bash", "post-edit"] {
         invoke_lease_hook(&temp, hook, "worker", "original", "");
@@ -1410,7 +1262,7 @@ fn hooks_sessionless_claim_accepts_harness_session_and_post_bash_coalesces_heart
 
     let home = fake_home.to_str().unwrap();
     let repo_s = repo.to_str().unwrap();
-    let _ = init_project_with_ready_task(home, &repo, "Sessionless Claim");
+    let state = init_project_with_ready_task(home, &repo, "Sessionless Claim");
 
     // Claim WITHOUT ANVIL_SESSION_ID (`claim.session_id == None`).
     let (code, _, out, err) = run_cli_with_env_and_stdin(
@@ -1461,27 +1313,9 @@ fn hooks_sessionless_claim_accepts_harness_session_and_post_bash_coalesces_heart
 
     // Record fresh file progress (unconsumed), then invoke `hook post-bash` -> MUST capture
     // evidence attempt AND coalesce lease renewal (`renewed_count == 2`) in ONE call!
-    let (code, _, out, err) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "builder-s",
-            "progress",
-            "T001",
-            "--phase",
-            "test",
-            "--summary",
-            "updated core",
-            "--file",
-            "src/core.rs",
-        ],
-        None,
-    );
-    assert_eq!(code, Some(0), "progress failed: {out} / {err}");
+    let store = Store::open(state).unwrap();
+    let claim = store.get_claim(&ClaimId::new("CLM-SL1").unwrap()).unwrap();
+    seed_file_progress(&store, &claim, Timestamp::now());
 
     let bash_payload = json!({
         "cwd": repo_s,
@@ -1521,7 +1355,7 @@ fn hooks_sessionless_claim_accepts_harness_session_and_post_bash_coalesces_heart
 }
 
 #[test]
-fn hooks_gate_check_honors_prd_filter_and_doctor_reports_unsafe_config_without_aborting() {
+fn hooks_stop_gate_honors_prd_filter_and_doctor_reports_unsafe_config_without_aborting() {
     let temp = tempfile::tempdir().unwrap();
     let fake_home = temp.path().join("home");
     let repo = temp.path().join("repo-prd-doc");
@@ -1531,25 +1365,14 @@ fn hooks_gate_check_honors_prd_filter_and_doctor_reports_unsafe_config_without_a
     let repo_s = repo.to_str().unwrap();
 
     let state_dir = init_project_with_ready_task(home, &repo, "Multi PRD Gate");
+    fs::write(repo.join("other.md"), sample_prd_markdown("Other")).unwrap();
     let (code, _, out, err) = run_cli_with_env_and_stdin(
-        None,
+        Some(&repo),
         &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "prd",
-            "create",
-            "--id",
-            "other",
-            "--title",
-            "Other PRD",
-        ],
+        &["prd", "parse", "--id", "other", "--file", "other.md"],
         None,
     );
-    assert_eq!(code, Some(0), "prd create failed: {out} / {err}");
+    assert_eq!(code, Some(0), "{out} / {err}");
 
     let (code, _, _, _) = run_cli_with_env_and_stdin(
         None,
@@ -1569,43 +1392,21 @@ fn hooks_gate_check_honors_prd_filter_and_doctor_reports_unsafe_config_without_a
     );
     assert_eq!(code, Some(0));
 
-    // `--prd other` has no active claims -> continue (exit 0)!
-    let (code, other_j, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--prd",
-            "other",
-            "--actor",
-            "worker-1",
-            "gate-check",
-        ],
-        None,
-    );
-    assert_eq!(code, Some(0), "other PRD has no active claim: {other_j}");
-    assert_eq!(other_j["data"]["block"], false);
-
-    // `--prd default` has unverified active claim -> block (exit 2)!
-    let (code, def_j, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--prd",
-            "default",
-            "--actor",
-            "worker-1",
-            "gate-check",
-        ],
-        None,
-    );
-    assert_eq!(code, Some(2), "default PRD must block: {def_j}");
-    assert_eq!(def_j["data"]["block"], true);
+    // An incomplete claim blocks only its own PRD.
+    for (prd, expected) in [("other", 0), ("default", 2)] {
+        let (code, decision, stdout, stderr) = run_cli_with_env_and_stdin(
+            Some(&repo),
+            &[("HOME", home)],
+            &["hook", "stop-gate", "--actor", "worker-1", "--prd", prd],
+            None,
+        );
+        assert_eq!(code, Some(expected), "{prd}: {stdout} {stderr}");
+        if expected == 2 {
+            assert_eq!(decision["decision"], "block");
+        } else {
+            assert!(stdout.is_empty() && stderr.is_empty());
+        }
+    }
 
     // Place a non-regular directory at `<state_dir>/config.yaml`: `doctor` MUST classify `config`
     // as a security ERROR (exit 1) AND still complete all remaining probes cleanly!
@@ -1641,7 +1442,7 @@ fn hooks_gate_check_honors_prd_filter_and_doctor_reports_unsafe_config_without_a
 }
 
 #[test]
-fn hooks_gate_check_fails_closed_on_invalid_prd_symlink_db_and_redacts_output() {
+fn hooks_stop_gate_redacts_output_and_ignores_unreadable_state() {
     let temp = tempfile::tempdir().unwrap();
     let fake_home = temp.path().join("home");
     let repo = temp.path().join("repo-sec-gate");
@@ -1656,38 +1457,36 @@ fn hooks_gate_check_fails_closed_on_invalid_prd_symlink_db_and_redacts_output() 
     // prove `GateDecision` / `stop-gate` redact secrets on both stdout JSON and stderr.
     let secret = "ghp_0123456789abcdef0123456789abcdef0123";
     let secret_cmd = format!("pytest -q --token {secret}");
-    let (code, _, out, err) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "task",
-            "create",
-            "--id",
-            "T002",
-            "--title",
-            "Secret Command Task",
-            "--acceptance-criterion",
-            "Redacted gate",
-            "--verify-cmd",
-            &secret_cmd,
-        ],
-        None,
-    );
-    assert_eq!(code, Some(0), "task create failed: {out} / {err}");
-    let (code, _, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--json", "--actor", "lead", "review", "task", "T002", "--ready",
-        ],
-        None,
-    );
-    assert_eq!(code, Some(0));
+    use anvil_core::{PrdId, TaskStatus, VerificationContract};
+    let store = Store::open(&state_dir).unwrap();
+    let task = TaskId::new("T002").unwrap();
+    let lead = ActorId::new("lead").unwrap();
+    store
+        .create_task(
+            anvil_store::CreateTaskInput {
+                task_id: task.clone(),
+                prd_id: PrdId::new("PRD-default").unwrap(),
+                title: "Missing check".into(),
+                acceptance_criteria: vec!["Passes".into()],
+                conflict_files: vec![],
+                conflict_groups: vec![],
+                depends_on: vec![],
+                verification_contract: VerificationContract {
+                    required_commands: vec![secret_cmd],
+                    require_independent_verification: true,
+                    ..VerificationContract::default()
+                },
+            },
+            lead.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(&task, status, None, lead.clone(), Timestamp::now())
+            .unwrap();
+    }
+    drop(store);
     let (code, _, _, _) = run_cli_with_env_and_stdin(
         None,
         &[("HOME", home)],
@@ -1706,51 +1505,7 @@ fn hooks_gate_check_fails_closed_on_invalid_prd_symlink_db_and_redacts_output() 
     );
     assert_eq!(code, Some(0));
 
-    // 1. Invalid `--prd` MUST fail with exit 1 (NEVER fail open as exit 0 / passed: true)!
-    let (code, bad_prd_j, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--prd",
-            "../evil",
-            "--actor",
-            "worker-sec",
-            "gate-check",
-        ],
-        None,
-    );
-    assert_eq!(
-        code,
-        Some(1),
-        "invalid --prd on gate-check must fail with exit 1: {bad_prd_j}"
-    );
-    assert_eq!(bad_prd_j["ok"], false);
-
-    // 2. Blocking `gate-check` and `hook stop-gate` MUST redact secrets in stdout JSON and stderr!
-    let (code, gc_j, gc_out, gc_err) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "worker-sec",
-            "gate-check",
-        ],
-        None,
-    );
-    assert_eq!(code, Some(2));
-    assert_eq!(gc_j["data"]["block"], true);
-    assert!(
-        !gc_out.contains(secret) && !gc_err.contains(secret),
-        "gate-check leaked raw secret!\nstdout: {gc_out}\nstderr: {gc_err}"
-    );
-    assert!(gc_out.contains("[REDACTED]"));
-
+    // Hook output must redact the declared command on both channels.
     let (code, _, sg_out, sg_err) = run_cli_with_env_and_stdin(
         None,
         &[("HOME", home)],
@@ -1792,7 +1547,7 @@ fn hooks_gate_check_fails_closed_on_invalid_prd_symlink_db_and_redacts_output() 
     );
     fs::remove_file(&cfg_path).unwrap();
 
-    // 4. Symlinked `state.db` -> `gate-check` fails closed (exit 1), while `hook stop-gate` stays default-open (exit 0)!
+    // A symlinked or corrupt database must not block a harness session.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -1800,26 +1555,6 @@ fn hooks_gate_check_fails_closed_on_invalid_prd_symlink_db_and_redacts_output() 
         let moved_db = temp.path().join("moved_state.db");
         fs::rename(&db_path, &moved_db).unwrap();
         symlink(&moved_db, &db_path).unwrap();
-
-        let (code, sym_gc, _, _) = run_cli_with_env_and_stdin(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "--actor",
-                "worker-sec",
-                "gate-check",
-            ],
-            None,
-        );
-        assert_eq!(
-            code,
-            Some(1),
-            "gate-check must fail closed on symlinked state.db: {sym_gc}"
-        );
-        assert_eq!(sym_gc["ok"], false);
 
         let (code, _, sg_out, sg_err) = run_cli_with_env_and_stdin(
             None,
@@ -1831,29 +1566,9 @@ fn hooks_gate_check_fails_closed_on_invalid_prd_symlink_db_and_redacts_output() 
         assert!(sg_out.is_empty());
         assert!(sg_err.is_empty());
 
-        // Restore real file and corrupt `state.db` -> `gate-check` fails closed (exit 1), `stop-gate` stays default-open (exit 0)!
+        // Corrupt the database after removing the symlink.
         fs::remove_file(&db_path).unwrap();
         fs::write(&db_path, b"corrupt-sqlite-bytes").unwrap();
-        let (code, corrupt_gc, _, _) = run_cli_with_env_and_stdin(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "--actor",
-                "worker-sec",
-                "gate-check",
-            ],
-            None,
-        );
-        assert_eq!(
-            code,
-            Some(1),
-            "gate-check must fail closed on corrupt state.db: {corrupt_gc}"
-        );
-        assert_eq!(corrupt_gc["ok"], false);
-
         let (code, _, sg_c_out, sg_c_err) = run_cli_with_env_and_stdin(
             None,
             &[("HOME", home)],

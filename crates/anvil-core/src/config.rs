@@ -16,8 +16,8 @@
 //!   `!include`, etc.).
 //! - Strict layered precedence: `CLI > project > global > default`.
 //! - Fail-closed refusal of git-tracked / repository-controlled config files
-//!   attempting to redirect secret/key/credential paths, authorize remote API
-//!   access, inject `worktree_setup_commands`, or weaken evidence gates.
+//!   attempting to redirect key or trust paths, inject `worktree_setup_commands`,
+//!   or weaken evidence gates.
 
 use std::env;
 use std::fs;
@@ -57,7 +57,7 @@ pub const MAX_YAML_SCALAR_BYTES: usize = 128 * 1024;
 pub const DEFAULT_LEASE_SECS: u64 = 14_400;
 
 /// Default hard upper claim age in seconds (`24` hours).
-pub const DEFAULT_MAX_CLAIM_AGE_SECS: u64 = 86_400;
+pub const DEFAULT_MAX_CLAIM_AGE_SECS: i64 = 86_400;
 
 /// Default heartbeat interval in seconds (`5` minutes).
 pub const DEFAULT_HEARTBEAT_SECS: u64 = 300;
@@ -70,21 +70,6 @@ pub const DEFAULT_MAX_COMMAND_TIMEOUT_SECS: u64 = 60;
 
 /// Default maximum output bytes captured per verification command stream (`1 MiB`).
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1_048_576;
-
-/// Default complexity threshold at/above which tasks expand into subtasks.
-pub const DEFAULT_AUTO_EXPAND_THRESHOLD: u8 = 4;
-
-/// Default fast-lane complexity score ceiling (`1..=5`).
-pub const DEFAULT_FAST_LANE_COMPLEXITY_MAX: u8 = 2;
-
-/// Default fast-lane blast radius score ceiling (`1..=5`).
-pub const DEFAULT_FAST_LANE_BLAST_RADIUS_MAX: u8 = 2;
-
-/// Default score floor forcing the `max` review tier (`1..=5`).
-pub const DEFAULT_REVIEW_TIER_MAX_MIN: u8 = 4;
-
-/// Default confirmed risk ceiling eligible for the `light` review tier (`1..=5`).
-pub const DEFAULT_REVIEW_TIER_LIGHT_RISK_MAX: u8 = 2;
 
 const MAX_SYMLINK_HOPS: usize = 40;
 const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -155,34 +140,6 @@ pub enum StateLayout {
     Home,
     /// Explicit in-repository `<repo>/.anvil-rs/` layout.
     Local,
-}
-
-/// Git worktree isolation policy for task claims.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorktreeIsolation {
-    /// Automatically isolate in a worktree when another active claim exists.
-    #[default]
-    Auto,
-    /// Warn when sharing a working tree with another active claim.
-    Advisory,
-    /// Require worktree isolation for write-capable claims by default.
-    Require,
-    /// Only create worktrees when `--worktree` is explicitly requested.
-    Off,
-}
-
-/// Pre-merge freshness gate mode on task acceptance.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MergeCheckMode {
-    /// No freshness check at apply time.
-    Off,
-    /// Report base staleness alongside evidence gate without blocking.
-    #[default]
-    Advisory,
-    /// Refuse approval when the task branch is verifiably behind or conflicted.
-    Strict,
 }
 
 /// Partial overlay for [`DelegatedApprovalPolicy`] enabling field-level merges.
@@ -314,52 +271,17 @@ pub struct ConfigLayer {
     /// Default claim lease duration in seconds.
     #[serde(default)]
     pub default_lease_secs: Option<u64>,
-    /// Hard upper claim age cutoff in seconds.
-    #[serde(default)]
-    pub max_claim_age_secs: Option<u64>,
-    /// Default heartbeat interval in seconds.
-    #[serde(default)]
-    pub default_heartbeat_secs: Option<u64>,
-    /// Pre-expiry lease warning threshold in seconds (`0` disables warnings).
-    #[serde(default)]
-    pub lease_warning_secs: Option<u64>,
-    /// Git worktree isolation policy.
-    #[serde(default)]
-    pub worktree_isolation: Option<WorktreeIsolation>,
-    /// Pre-merge freshness check mode.
-    #[serde(default)]
-    pub merge_check: Option<MergeCheckMode>,
-
     /// Evidence gate policy overrides (strict ON by default).
     #[serde(default)]
     pub evidence_gate: Option<EvidenceGatePolicyLayer>,
     /// Wall-clock verification command timeout in seconds.
     #[serde(default)]
     pub max_command_timeout_secs: Option<u64>,
-    /// Maximum verification stdout/stderr capture bytes per stream.
-    #[serde(default)]
-    pub max_output_bytes: Option<usize>,
     /// Whether hooks capture command verification evidence automatically.
     #[serde(default)]
     pub capture_evidence: Option<bool>,
 
-    /// Complexity threshold (`1..=5`) for subtask expansion.
-    #[serde(default)]
-    pub auto_expand_threshold: Option<u8>,
-    /// Fast-lane complexity score ceiling (`1..=5`).
-    #[serde(default)]
-    pub fast_lane_complexity_max: Option<u8>,
-    /// Fast-lane blast radius score ceiling (`1..=5`).
-    #[serde(default)]
-    pub fast_lane_blast_radius_max: Option<u8>,
-    /// Score threshold (`1..=5`) forcing `max` review tier.
-    #[serde(default)]
-    pub review_tier_max_min: Option<u8>,
-    /// Maximum confirmed risk score (`1..=5`) eligible for `light` review tier.
-    #[serde(default)]
-    pub review_tier_light_risk_max: Option<u8>,
-
-    // --- Operator-only security, credential, key-storage, and execution paths ---
+    // --- Operator-only key storage and execution paths ---
     // Refused when present in any git-tracked / repository-controlled config file.
     /// Operator-only override for Ed25519 signing keys directory.
     #[serde(default)]
@@ -367,24 +289,6 @@ pub struct ConfigLayer {
     /// Operator-only override for fail-closed Ed25519 trust list path.
     #[serde(default)]
     pub trust_list_path: Option<PathBuf>,
-    /// Operator-only override for credentials store file path.
-    #[serde(default)]
-    pub credentials_path: Option<PathBuf>,
-    /// Operator-only override for secrets storage directory.
-    #[serde(default)]
-    pub secrets_dir: Option<PathBuf>,
-    /// Operator-only override for API key file path.
-    #[serde(default)]
-    pub api_key_file: Option<PathBuf>,
-    /// Operator-only name of the environment variable holding an API key.
-    #[serde(default)]
-    pub api_key_env: Option<String>,
-    /// Operator-only permission to invoke optional remote LLM APIs (`false` by default).
-    #[serde(default)]
-    pub llm_allow_api: Option<bool>,
-    /// Operator-only custom LLM API endpoint base URL.
-    #[serde(default)]
-    pub llm_base_url: Option<String>,
     /// Operator-only commands executed on freshly created worktrees.
     #[serde(default)]
     pub worktree_setup_commands: Option<Vec<String>>,
@@ -401,24 +305,6 @@ impl ConfigLayer {
         }
         if self.trust_list_path.is_some() {
             keys.push("trust_list_path".to_owned());
-        }
-        if self.credentials_path.is_some() {
-            keys.push("credentials_path".to_owned());
-        }
-        if self.secrets_dir.is_some() {
-            keys.push("secrets_dir".to_owned());
-        }
-        if self.api_key_file.is_some() {
-            keys.push("api_key_file".to_owned());
-        }
-        if self.api_key_env.is_some() {
-            keys.push("api_key_env".to_owned());
-        }
-        if self.llm_allow_api == Some(true) {
-            keys.push("llm_allow_api".to_owned());
-        }
-        if self.llm_base_url.is_some() {
-            keys.push("llm_base_url".to_owned());
         }
         if self.worktree_setup_commands.is_some() {
             keys.push("worktree_setup_commands".to_owned());
@@ -468,56 +354,16 @@ impl ConfigLayer {
                 .or_else(|| self.project_name.clone()),
             state_layout: higher.state_layout.or(self.state_layout),
             default_lease_secs: higher.default_lease_secs.or(self.default_lease_secs),
-            max_claim_age_secs: higher.max_claim_age_secs.or(self.max_claim_age_secs),
-            default_heartbeat_secs: higher
-                .default_heartbeat_secs
-                .or(self.default_heartbeat_secs),
-            lease_warning_secs: higher.lease_warning_secs.or(self.lease_warning_secs),
-            worktree_isolation: higher.worktree_isolation.or(self.worktree_isolation),
-            merge_check: higher.merge_check.or(self.merge_check),
             evidence_gate,
             max_command_timeout_secs: higher
                 .max_command_timeout_secs
                 .or(self.max_command_timeout_secs),
-            max_output_bytes: higher.max_output_bytes.or(self.max_output_bytes),
             capture_evidence: higher.capture_evidence.or(self.capture_evidence),
-            auto_expand_threshold: higher.auto_expand_threshold.or(self.auto_expand_threshold),
-            fast_lane_complexity_max: higher
-                .fast_lane_complexity_max
-                .or(self.fast_lane_complexity_max),
-            fast_lane_blast_radius_max: higher
-                .fast_lane_blast_radius_max
-                .or(self.fast_lane_blast_radius_max),
-            review_tier_max_min: higher.review_tier_max_min.or(self.review_tier_max_min),
-            review_tier_light_risk_max: higher
-                .review_tier_light_risk_max
-                .or(self.review_tier_light_risk_max),
             keys_dir: higher.keys_dir.clone().or_else(|| self.keys_dir.clone()),
             trust_list_path: higher
                 .trust_list_path
                 .clone()
                 .or_else(|| self.trust_list_path.clone()),
-            credentials_path: higher
-                .credentials_path
-                .clone()
-                .or_else(|| self.credentials_path.clone()),
-            secrets_dir: higher
-                .secrets_dir
-                .clone()
-                .or_else(|| self.secrets_dir.clone()),
-            api_key_file: higher
-                .api_key_file
-                .clone()
-                .or_else(|| self.api_key_file.clone()),
-            api_key_env: higher
-                .api_key_env
-                .clone()
-                .or_else(|| self.api_key_env.clone()),
-            llm_allow_api: higher.llm_allow_api.or(self.llm_allow_api),
-            llm_base_url: higher
-                .llm_base_url
-                .clone()
-                .or_else(|| self.llm_base_url.clone()),
             worktree_setup_commands: higher
                 .worktree_setup_commands
                 .clone()
@@ -538,53 +384,17 @@ pub struct AnvilConfig {
 
     /// Default claim lease duration in seconds.
     pub default_lease_secs: u64,
-    /// Hard upper claim age cutoff in seconds.
-    pub max_claim_age_secs: u64,
-    /// Default heartbeat interval in seconds.
-    pub default_heartbeat_secs: u64,
-    /// Pre-expiry lease warning threshold in seconds.
-    pub lease_warning_secs: u64,
-    /// Git worktree isolation policy.
-    pub worktree_isolation: WorktreeIsolation,
-    /// Pre-merge freshness check mode.
-    pub merge_check: MergeCheckMode,
-
     /// Evidence gate policy (strict ON by default).
     pub evidence_gate: EvidenceGatePolicy,
     /// Verification command timeout in seconds.
     pub max_command_timeout_secs: u64,
-    /// Maximum captured bytes per verification stream.
-    pub max_output_bytes: usize,
     /// Whether hooks automatically capture command evidence.
     pub capture_evidence: bool,
-
-    /// Complexity threshold (`1..=5`) for subtask expansion.
-    pub auto_expand_threshold: u8,
-    /// Fast-lane complexity score ceiling (`1..=5`).
-    pub fast_lane_complexity_max: u8,
-    /// Fast-lane blast radius score ceiling (`1..=5`).
-    pub fast_lane_blast_radius_max: u8,
-    /// Score floor (`1..=5`) forcing `max` review tier.
-    pub review_tier_max_min: u8,
-    /// Confirmed risk ceiling (`1..=5`) eligible for `light` review tier.
-    pub review_tier_light_risk_max: u8,
 
     /// Operator-only signing keys directory override.
     pub keys_dir: Option<PathBuf>,
     /// Operator-only Ed25519 trust list path override.
     pub trust_list_path: Option<PathBuf>,
-    /// Operator-only credentials store path override.
-    pub credentials_path: Option<PathBuf>,
-    /// Operator-only secrets storage directory override.
-    pub secrets_dir: Option<PathBuf>,
-    /// Operator-only API key file path override.
-    pub api_key_file: Option<PathBuf>,
-    /// Operator-only API key environment variable name.
-    pub api_key_env: Option<String>,
-    /// Operator-only permission to invoke remote LLM APIs (`false` by default).
-    pub llm_allow_api: bool,
-    /// Operator-only custom LLM API endpoint base URL.
-    pub llm_base_url: Option<String>,
     /// Operator-only worktree bootstrap commands.
     pub worktree_setup_commands: Vec<String>,
 }
@@ -596,35 +406,18 @@ impl Default for AnvilConfig {
             project_name: None,
             state_layout: StateLayout::Home,
             default_lease_secs: DEFAULT_LEASE_SECS,
-            max_claim_age_secs: DEFAULT_MAX_CLAIM_AGE_SECS,
-            default_heartbeat_secs: DEFAULT_HEARTBEAT_SECS,
-            lease_warning_secs: DEFAULT_LEASE_WARNING_SECS,
-            worktree_isolation: WorktreeIsolation::Auto,
-            merge_check: MergeCheckMode::Advisory,
             evidence_gate: EvidenceGatePolicy::default(),
             max_command_timeout_secs: DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
-            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             capture_evidence: true,
-            auto_expand_threshold: DEFAULT_AUTO_EXPAND_THRESHOLD,
-            fast_lane_complexity_max: DEFAULT_FAST_LANE_COMPLEXITY_MAX,
-            fast_lane_blast_radius_max: DEFAULT_FAST_LANE_BLAST_RADIUS_MAX,
-            review_tier_max_min: DEFAULT_REVIEW_TIER_MAX_MIN,
-            review_tier_light_risk_max: DEFAULT_REVIEW_TIER_LIGHT_RISK_MAX,
             keys_dir: None,
             trust_list_path: None,
-            credentials_path: None,
-            secrets_dir: None,
-            api_key_file: None,
-            api_key_env: None,
-            llm_allow_api: false,
-            llm_base_url: None,
             worktree_setup_commands: Vec::new(),
         }
     }
 }
 
 impl AnvilConfig {
-    /// Validate all domain bounds, path hygiene, env-var naming, and secret-literal guards.
+    /// Validate all domain bounds, path hygiene, and secret-literal guards.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if let Some(name) = &self.project_name {
             let trimmed = name.trim();
@@ -654,48 +447,12 @@ impl AnvilConfig {
                 reason: "must be between 60 and 86400 seconds".to_owned(),
             });
         }
-        if self.max_claim_age_secs < self.default_lease_secs || self.max_claim_age_secs > 604_800 {
-            return Err(ConfigError::InvalidValue {
-                field: "max_claim_age_secs",
-                reason: "must be >= default_lease_secs and <= 604800 seconds".to_owned(),
-            });
-        }
-        if !(10..=3_600).contains(&self.default_heartbeat_secs) {
-            return Err(ConfigError::InvalidValue {
-                field: "default_heartbeat_secs",
-                reason: "must be between 10 and 3600 seconds".to_owned(),
-            });
-        }
-        if self.lease_warning_secs > self.default_lease_secs {
-            return Err(ConfigError::InvalidValue {
-                field: "lease_warning_secs",
-                reason: "must be <= default_lease_secs".to_owned(),
-            });
-        }
         if !(1..=3_600).contains(&self.max_command_timeout_secs) {
             return Err(ConfigError::InvalidValue {
                 field: "max_command_timeout_secs",
                 reason: "must be between 1 and 3600 seconds".to_owned(),
             });
         }
-        if !(1_024..=16_777_216).contains(&self.max_output_bytes) {
-            return Err(ConfigError::InvalidValue {
-                field: "max_output_bytes",
-                reason: "must be between 1024 and 16777216 bytes".to_owned(),
-            });
-        }
-
-        validate_score_range("auto_expand_threshold", self.auto_expand_threshold)?;
-        validate_score_range("fast_lane_complexity_max", self.fast_lane_complexity_max)?;
-        validate_score_range(
-            "fast_lane_blast_radius_max",
-            self.fast_lane_blast_radius_max,
-        )?;
-        validate_score_range("review_tier_max_min", self.review_tier_max_min)?;
-        validate_score_range(
-            "review_tier_light_risk_max",
-            self.review_tier_light_risk_max,
-        )?;
         if !(MIN_DELEGATED_REVIEW_RECEIPTS..=10).contains(
             &self
                 .evidence_gate
@@ -710,16 +467,6 @@ impl AnvilConfig {
 
         validate_optional_path("keys_dir", self.keys_dir.as_deref())?;
         validate_optional_path("trust_list_path", self.trust_list_path.as_deref())?;
-        validate_optional_path("credentials_path", self.credentials_path.as_deref())?;
-        validate_optional_path("secrets_dir", self.secrets_dir.as_deref())?;
-        validate_optional_path("api_key_file", self.api_key_file.as_deref())?;
-
-        if let Some(env_name) = &self.api_key_env {
-            validate_env_var_name("api_key_env", env_name)?;
-        }
-        if let Some(base_url) = &self.llm_base_url {
-            validate_base_url("llm_base_url", base_url)?;
-        }
         for cmd in &self.worktree_setup_commands {
             if cmd.trim().is_empty() || cmd.contains('\0') {
                 return Err(ConfigError::InvalidValue {
@@ -737,16 +484,6 @@ impl AnvilConfig {
 
         Ok(())
     }
-}
-
-fn validate_score_range(field: &'static str, val: u8) -> Result<(), ConfigError> {
-    if !(1..=5).contains(&val) {
-        return Err(ConfigError::InvalidValue {
-            field,
-            reason: format!("must be in 1..=5, got {val}"),
-        });
-    }
-    Ok(())
 }
 
 fn validate_optional_path(field: &'static str, path: Option<&Path>) -> Result<(), ConfigError> {
@@ -770,68 +507,6 @@ fn validate_optional_path(field: &'static str, path: Option<&Path>) -> Result<()
         return Err(ConfigError::InvalidValue {
             field,
             reason: "path must not contain embedded secret literals".to_owned(),
-        });
-    }
-    Ok(())
-}
-
-fn validate_env_var_name(field: &'static str, name: &str) -> Result<(), ConfigError> {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 128 {
-        return Err(ConfigError::InvalidValue {
-            field,
-            reason: "environment variable name must be 1..=128 ASCII characters".to_owned(),
-        });
-    }
-    let valid_first = bytes[0].is_ascii_uppercase() || bytes[0] == b'_';
-    let valid_rest = bytes
-        .iter()
-        .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-    if !valid_first || !valid_rest {
-        return Err(ConfigError::InvalidValue {
-            field,
-            reason:
-                "must be an uppercase POSIX env var name (^[A-Z_][A-Z0-9_]*$), not a secret literal"
-                    .to_owned(),
-        });
-    }
-    Ok(())
-}
-
-fn validate_base_url(field: &'static str, url: &str) -> Result<(), ConfigError> {
-    if url.is_empty() || url.len() > 2048 {
-        return Err(ConfigError::InvalidValue {
-            field,
-            reason: "URL must be 1..=2048 characters".to_owned(),
-        });
-    }
-    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(ConfigError::InvalidValue {
-            field,
-            reason: "URL must not contain whitespace or control characters".to_owned(),
-        });
-    }
-    let after_scheme = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .ok_or_else(|| ConfigError::InvalidValue {
-            field,
-            reason: "URL must start with http:// or https://".to_owned(),
-        })?;
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    if authority.is_empty() {
-        return Err(ConfigError::InvalidValue {
-            field,
-            reason: "URL must include a non-empty host".to_owned(),
-        });
-    }
-    if authority.contains('@') || contains_secret_literal(url) {
-        return Err(ConfigError::InvalidValue {
-            field,
-            reason: "URL must not embed credentials or secret literals".to_owned(),
         });
     }
     Ok(())
@@ -1313,19 +988,6 @@ pub fn merge_config_layers(
         default_lease_secs: merged
             .default_lease_secs
             .unwrap_or(defaults.default_lease_secs),
-        max_claim_age_secs: merged
-            .max_claim_age_secs
-            .unwrap_or(defaults.max_claim_age_secs),
-        default_heartbeat_secs: merged
-            .default_heartbeat_secs
-            .unwrap_or(defaults.default_heartbeat_secs),
-        lease_warning_secs: merged
-            .lease_warning_secs
-            .unwrap_or(defaults.lease_warning_secs),
-        worktree_isolation: merged
-            .worktree_isolation
-            .unwrap_or(defaults.worktree_isolation),
-        merge_check: merged.merge_check.unwrap_or(defaults.merge_check),
         evidence_gate: merged
             .evidence_gate
             .map(EvidenceGatePolicyLayer::resolve)
@@ -1333,31 +995,9 @@ pub fn merge_config_layers(
         max_command_timeout_secs: merged
             .max_command_timeout_secs
             .unwrap_or(defaults.max_command_timeout_secs),
-        max_output_bytes: merged.max_output_bytes.unwrap_or(defaults.max_output_bytes),
         capture_evidence: merged.capture_evidence.unwrap_or(defaults.capture_evidence),
-        auto_expand_threshold: merged
-            .auto_expand_threshold
-            .unwrap_or(defaults.auto_expand_threshold),
-        fast_lane_complexity_max: merged
-            .fast_lane_complexity_max
-            .unwrap_or(defaults.fast_lane_complexity_max),
-        fast_lane_blast_radius_max: merged
-            .fast_lane_blast_radius_max
-            .unwrap_or(defaults.fast_lane_blast_radius_max),
-        review_tier_max_min: merged
-            .review_tier_max_min
-            .unwrap_or(defaults.review_tier_max_min),
-        review_tier_light_risk_max: merged
-            .review_tier_light_risk_max
-            .unwrap_or(defaults.review_tier_light_risk_max),
         keys_dir: merged.keys_dir,
         trust_list_path: merged.trust_list_path,
-        credentials_path: merged.credentials_path,
-        secrets_dir: merged.secrets_dir,
-        api_key_file: merged.api_key_file,
-        api_key_env: merged.api_key_env,
-        llm_allow_api: merged.llm_allow_api.unwrap_or(defaults.llm_allow_api),
-        llm_base_url: merged.llm_base_url,
         worktree_setup_commands: merged
             .worktree_setup_commands
             .unwrap_or(defaults.worktree_setup_commands),

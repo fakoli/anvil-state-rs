@@ -260,28 +260,13 @@ fn bootstrap_demo_repo(repo: &Path, home: &Path) {
     let prd_path = init_j["data"]["prd_path"].as_str().expect("prd_path");
     fs::write(
         prd_path,
-        "# PRD: Serve Demo\n\n## Summary\nServe demo project.\n\n## Goals\n- Serve API v2.\n\n## Requirements\n- R001: Loopback HTTP/SSE server.\n",
+        "# PRD: Serve Demo\n\n## Summary\nServe demo project.\n\n## Goals\n- Serve API v2.\n\n## Requirements\n- R001: Loopback HTTP/SSE server.\n\n## Features\n\n### F001: Web\n\nServe requests.\n\n**Requirements:** R001\n\n## Tasks\n\n### T001: Initial Server Task\n\n**Feature:** F001\n\nImplement the server.\n\n**Acceptance criteria:**\n\n- Serves snapshot\n\n**Verification:**\n\n- `cargo test`\n",
     )
     .unwrap();
     for args in [
         &["--json", "prd", "parse"][..],
-        &["--json", "prd", "review"][..],
-        &["--json", "prd", "review", "--approve"][..],
-        &[
-            "--json",
-            "task",
-            "create",
-            "--id",
-            "T001",
-            "--title",
-            "Initial Server Task",
-            "--acceptance-criterion",
-            "Serves snapshot",
-            "--verify-cmd",
-            "echo ok",
-        ][..],
-        &["--json", "task", "review", "--id", "T001"][..],
-        &["--json", "task", "ready", "--id", "T001"][..],
+        &["--json", "prd", "approve"][..],
+        &["--json", "plan"][..],
     ] {
         let (ok, j, _, err) = run_cli(repo, home, &[], args);
         assert!(ok, "bootstrap {:?} failed: {j} / {err}", args);
@@ -398,16 +383,10 @@ fn serve_cli_tdd_loopback_server_catalog_snapshot_embedded_ui_sse_and_graceful_s
             "--json",
             "--actor",
             "sse-tester",
-            "task",
-            "create",
-            "--id",
-            "T002",
-            "--title",
-            "Trigger Live Frontier SSE",
-            "--acceptance-criterion",
-            "Emits SSE frontier update",
-            "--verify-cmd",
-            "echo ok",
+            "add",
+            "Trigger live SSE",
+            "--check",
+            "cargo test",
         ],
     );
     assert!(ok_mut, "CLI mutation failed: {mut_j} / {err_mut}");
@@ -454,32 +433,20 @@ fn serve_cli_tdd_web_alias_and_catalog_enroll_list_unenroll_lifecycle() {
     let cfg_s = catalog_path.to_str().unwrap();
     let repo_s = repo.to_str().unwrap();
 
-    // 1. Both `serve --help` and `web --help` succeed, and `describe --json` exposes them.
-    let (ok_s, _, _, err_s) = run_cli(&neutral_cwd, &home, &[], &["serve", "--help"]);
+    // The alias and canonical command expose the same catalog operations.
+    let (ok_s, _, serve_help, err_s) = run_cli(&neutral_cwd, &home, &[], &["serve", "--help"]);
     assert!(ok_s, "serve --help failed: {err_s}");
-    let (ok_w, _, _, err_w) = run_cli(&neutral_cwd, &home, &[], &["web", "--help"]);
+    let (ok_w, _, web_help, err_w) = run_cli(&neutral_cwd, &home, &[], &["web", "--help"]);
     assert!(ok_w, "web --help failed: {err_w}");
 
-    let (ok_d, desc_j, _, _) = run_cli(&neutral_cwd, &home, &[], &["describe", "--json"]);
-    assert!(ok_d);
-    let cmds = desc_j["data"]["commands"].as_array().unwrap();
-    let serve_entry = cmds
-        .iter()
-        .find(|c| c["path"].as_str() == Some("serve"))
-        .expect("describe must expose `serve`");
-    assert!(
-        serve_entry["aliases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a.as_str() == Some("web")),
-        "serve must advertise visible alias `web`: {serve_entry}"
-    );
-    for sub in ["serve enroll", "serve list", "serve unenroll"] {
-        assert!(
-            cmds.iter().any(|c| c["path"].as_str() == Some(sub)),
-            "describe must expose `{sub}`"
-        );
+    for help in [serve_help, web_help] {
+        for sub in ["enroll", "list", "unenroll"] {
+            assert!(
+                help.lines()
+                    .any(|line| line.split_whitespace().next() == Some(sub)),
+                "{help}"
+            );
+        }
     }
 
     // 2. Enrolling an uninitialized directory or secret-bearing label fails closed!
@@ -1594,8 +1561,7 @@ fn serve_cli_tdd_web_host_add_list_remove_strict_validation_and_caps() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&neutral_cwd).unwrap();
 
-    // 1. `describe --json` exposes `serve host-add`, `serve host-list`, `serve host-remove`, `serve config`,
-    //    and `web --help` advertises default port `8780`.
+    // Check the actual web help for host commands and the default port.
     let (ok_help, _, help_out, err_help) = run_cli(&neutral_cwd, &home, &[], &["web", "--help"]);
     assert!(ok_help, "web --help failed: {err_help}");
     assert!(
@@ -1607,18 +1573,12 @@ fn serve_cli_tdd_web_host_add_list_remove_strict_validation_and_caps() {
         "web --help must not carry stale port 8741: {help_out}"
     );
 
-    let (ok_d, desc_j, _, _) = run_cli(&neutral_cwd, &home, &[], &["describe", "--json"]);
-    assert!(ok_d);
-    let cmds = desc_j["data"]["commands"].as_array().unwrap();
-    for sub in [
-        "serve host-add",
-        "serve host-list",
-        "serve host-remove",
-        "serve config",
-    ] {
+    for sub in ["host-add", "host-list", "host-remove", "config"] {
         assert!(
-            cmds.iter().any(|c| c["path"].as_str() == Some(sub)),
-            "describe must expose `{sub}`"
+            help_out
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(sub)),
+            "{help_out}"
         );
     }
 
@@ -2258,16 +2218,10 @@ fn serve_cli_tdd_live_two_instance_gateway_proxy_json_csrf_write_and_sse() {
             "--json",
             "--actor",
             "remote-sse-tester",
-            "task",
-            "create",
-            "--id",
-            "T002",
-            "--title",
-            "Remote Frontier SSE Trigger",
-            "--acceptance-criterion",
-            "Propagates over gateway SSE proxy",
-            "--verify-cmd",
-            "echo ok",
+            "add",
+            "Trigger live SSE",
+            "--check",
+            "cargo test",
         ],
     );
     assert!(ok_mut, "remote CLI mutation failed: {mut_j} / {err_mut}");
@@ -2409,33 +2363,43 @@ fn serve_cli_tdd_t009_deploy_templates_and_web_setup_docs_hygiene_and_cli_parity
     }
 
     // 3. Verify every documented `anvil-rs web` / `serve` CLI flag in `docs/web-setup.md`
-    //    exists in live `anvil-rs describe --json` output.
+    //    exists in the live help output.
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let work = tmp.path().join("work");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&work).unwrap();
 
-    let (ok_desc, desc_j, _, err_desc) = run_cli(&work, &home, &[], &["describe", "--json"]);
-    assert!(ok_desc, "describe --json failed: {desc_j} / {err_desc}");
-
-    let mut known_flags: BTreeSet<String> = BTreeSet::new();
-    if let Some(globals) = desc_j["data"]["global_flags"].as_array() {
-        for flag in globals {
-            if let Some(long) = flag["long"].as_str() {
-                known_flags.insert(format!("--{long}"));
-            }
-        }
-    }
-    for cmd in desc_j["data"]["commands"].as_array().unwrap() {
-        if cmd["path"].as_str().is_some_and(|p| {
-            p == "serve" || p.starts_with("serve ") || p == "init" || p == "doctor"
-        }) && let Some(flags) = cmd["flags"].as_array()
+    let mut known_flags = BTreeSet::new();
+    for command in [
+        "web",
+        "web healthcheck",
+        "web enroll",
+        "web list",
+        "web unenroll",
+        "web host-add",
+        "web host-list",
+        "web host-remove",
+        "web config",
+        "init",
+        "doctor",
+        "status",
+    ] {
+        let mut args: Vec<_> = command.split_whitespace().collect();
+        args.push("--help");
+        let (ok, _, help, err) = run_cli(&work, &home, &[], &args);
+        assert!(ok, "{command}: {err}");
+        for option in help
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with('-'))
         {
-            for flag in flags {
-                if let Some(long) = flag["long"].as_str() {
-                    known_flags.insert(format!("--{long}"));
-                }
+            for flag in option
+                .split_whitespace()
+                .take(2)
+                .filter(|word| word.starts_with("--"))
+            {
+                known_flags.insert(flag.trim_end_matches(',').to_owned());
             }
         }
     }
@@ -2487,7 +2451,7 @@ fn serve_cli_tdd_t009_deploy_templates_and_web_setup_docs_hygiene_and_cli_parity
                 {
                     assert!(
                         known_flags.contains(raw_tok),
-                        "docs/web-setup.md line {} references undocumented CLI flag {raw_tok:?} not present in `anvil-rs describe --json` (known: {known_flags:?})",
+                        "docs/web-setup.md line {} references undocumented CLI flag {raw_tok:?} not present in `anvil-rs --help` (known: {known_flags:?})",
                         lineno + 1
                     );
                 }
@@ -2930,79 +2894,34 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
         before_j["default_actor"].is_null(),
         "must not fall back to legacy default_actor: {before_j}"
     );
+    assert!(before_j.get("auto_expand").is_none());
+    assert_eq!(before_j["writable"], false);
     assert_eq!(
-        before_j["auto_expand"], true,
-        "must use clean default auto_expand=true"
+        before_j["default_lease_secs"],
+        anvil_core::DEFAULT_LEASE_SECS
     );
-
-    // Fetch CSRF token from `/api/v2/catalog`, then save Web settings via preview + confirm.
     let cat_resp = http_get(port, "/api/v2/catalog");
-    assert_eq!(cat_resp.status, 200);
     let cat_j: Value = serde_json::from_slice(&cat_resp.body).unwrap();
     let csrf = cat_j["csrf_token"].as_str().expect("csrf_token");
-
-    let preview_body = serde_json::json!({
-        "llm_provider": "agent-sdk",
-        "default_actor": "web-operator",
-        "auto_expand": false
-    })
-    .to_string();
-    let prev_resp = http_post_json(port, "/api/v2/settings/preview", csrf, &preview_body);
-    assert_eq!(
-        prev_resp.status,
-        200,
-        "POST /api/v2/settings/preview failed: {} {}",
-        prev_resp.headers,
-        String::from_utf8_lossy(&prev_resp.body)
-    );
-    let prev_j: Value = serde_json::from_slice(&prev_resp.body).unwrap();
-    let preview_id = prev_j["preview_id"].as_str().expect("preview_id");
-
-    let confirm_body = serde_json::json!({
-        "preview_id": preview_id,
-        "confirmed": true
-    })
-    .to_string();
-    let conf_resp = http_post_json(port, "/api/v2/settings/confirm", csrf, &confirm_body);
-    assert_eq!(
-        conf_resp.status,
-        200,
-        "POST /api/v2/settings/confirm failed: {} {}",
-        conf_resp.headers,
-        String::from_utf8_lossy(&conf_resp.body)
-    );
-    let conf_j: Value = serde_json::from_slice(&conf_resp.body).unwrap();
-    assert_eq!(conf_j["settings"]["exists"], true);
-    assert_eq!(conf_j["settings"]["llm_provider"], "agent-sdk");
-    assert_eq!(conf_j["settings"]["default_actor"], "web-operator");
-
-    let _ = server.terminate_gracefully();
-
-    // Verify ONLY `web-settings.yaml` was created (`0600`), while CLI `config.yaml` and legacy
-    // `~/.anvil/config.yaml` are byte-for-byte unchanged!
-    assert!(
-        expected_web_settings.is_file(),
-        "web-settings.yaml must be persisted under ANVIL_RS_HOME"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&expected_web_settings)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600, "web-settings.yaml must be owner-private 0600");
+    for path in ["/api/v2/settings/preview", "/api/v2/settings/confirm"] {
+        assert_eq!(http_post_json(port, path, csrf, "{}").status, 404);
     }
+    assert!(!expected_web_settings.exists());
+    fs::write(
+        &expected_web_settings,
+        b"default_lease_secs: 9000\nmax_command_timeout_secs: 30\n",
+    )
+    .unwrap();
+    let _ = server.terminate_gracefully();
     assert_eq!(
         sha256_hex(&fs::read(&cli_cfg_path).unwrap()),
         cli_cfg_hash_before,
-        "saving Web settings must not modify CLI $ANVIL_RS_HOME/config.yaml"
+        "Reading Web settings must not modify CLI $ANVIL_RS_HOME/config.yaml"
     );
     assert_eq!(
         sha256_hex(&fs::read(&legacy_cfg_path).unwrap()),
         legacy_cfg_hash_before,
-        "saving Web settings must not modify legacy ~/.anvil/config.yaml"
+        "Reading Web settings must not modify legacy ~/.anvil/config.yaml"
     );
 
     // CLI `status` and `doctor` continue working cleanly with separate `config.yaml`.
@@ -3047,8 +2966,9 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
     assert_eq!(get_after.status, 200);
     let after_j: Value = serde_json::from_slice(&get_after.body).unwrap();
     assert_eq!(after_j["exists"], true);
-    assert_eq!(after_j["llm_provider"], "agent-sdk");
-    assert_eq!(after_j["default_actor"], "web-operator");
+    assert_eq!(after_j["default_lease_secs"], 9000);
+    assert_eq!(after_j["max_command_timeout_secs"], 30);
+    assert_eq!(after_j["writable"], false);
     let _ = server2.terminate_gracefully();
 
     // --- AC3: Fail closed BEFORE mutation with bounded JSON error naming rejected target class ---
@@ -4079,23 +3999,26 @@ fn serve_cli_tdd_v04_t009_container_bearer_auth_file_env_zero_leak_and_writes() 
     );
 
     // AC3: Unauthenticated write -> 401 + zero mutation; authenticated preview+confirm -> 200.
-    let settings_path = rust_home.join("web-settings.yaml");
-    let preview_body = r#"{"default_actor":"cli-authed-op","auto_expand":false}"#;
+    let repo_id = ready["data"]["repositories"][0]["id"]
+        .as_str()
+        .expect("enrolled repository");
+    let create_path = format!("/api/v2/repositories/{repo_id}/prds/create");
+    let preview_body = r#"{"prd_id":"auth-v2","title":"Authenticated write","summary":"Save the approved change."}"#;
     let unauth_prev = http_request_custom(
         bound_port,
         "POST",
-        "/api/v2/settings/preview",
+        &format!("{create_path}/preview"),
         "127.0.0.1:18780",
         &[("Origin", "http://127.0.0.1:18780"), ("X-Anvil-CSRF", csrf)],
         Some(preview_body),
     );
     assert_eq!(unauth_prev.status, 401);
-    assert!(!settings_path.exists());
+    assert!(!rust_home.join("web-settings.yaml").exists());
 
     let ok_prev = http_request_custom(
         bound_port,
         "POST",
-        "/api/v2/settings/preview",
+        &format!("{create_path}/preview"),
         "127.0.0.1:18780",
         &[
             ("Origin", "http://127.0.0.1:18780"),
@@ -4115,7 +4038,7 @@ fn serve_cli_tdd_v04_t009_container_bearer_auth_file_env_zero_leak_and_writes() 
     let ok_conf = http_request_custom(
         bound_port,
         "POST",
-        "/api/v2/settings/confirm",
+        &format!("{create_path}/confirm"),
         "127.0.0.1:18780",
         &[
             ("Origin", "http://127.0.0.1:18780"),
@@ -4125,7 +4048,8 @@ fn serve_cli_tdd_v04_t009_container_bearer_auth_file_env_zero_leak_and_writes() 
         Some(&confirm_body),
     );
     assert_eq!(ok_conf.status, 200);
-    assert!(settings_path.is_file());
+    let created: Value = serde_json::from_slice(&ok_conf.body).unwrap();
+    assert_eq!(created["prd_id"], "PRD-auth-v2");
 
     // Capture stderr after graceful shutdown and assert 0 literal bearer token strings.
     let stderr_handle = server.child.stderr.take().expect("stderr");
@@ -4400,18 +4324,22 @@ fn serve_cli_tdd_v04_t010_tailscale_serve_cli_startup_guards_trusted_ingress_and
     let cat_j: Value = serde_json::from_slice(&ok_cat.body).unwrap();
     let csrf = cat_j["csrf_token"].as_str().expect("csrf");
 
-    let settings_path = rust_home.join("web-settings.yaml");
+    let repo_id = ready["data"]["repositories"][0]["id"]
+        .as_str()
+        .expect("enrolled repository");
+    let create_path = format!("/api/v2/repositories/{repo_id}/prds/create");
+    let preview_body = r#"{"prd_id":"auth-v2","title":"Authenticated write","summary":"Save the approved change."}"#;
     let prev = http_request_custom(
         port,
         "POST",
-        "/api/v2/settings/preview",
+        &format!("{create_path}/preview"),
         "anvil.example.ts.net",
         &[
             ("Origin", "https://anvil.example.ts.net"),
             ("Tailscale-User-Login", "alice@example.test"),
             ("X-Anvil-CSRF", csrf),
         ],
-        Some(r#"{"default_actor":"ts-cli-op","auto_expand":false}"#),
+        Some(preview_body),
     );
     assert_eq!(prev.status, 200);
     let prev_j: Value = serde_json::from_slice(&prev.body).unwrap();
@@ -4424,7 +4352,7 @@ fn serve_cli_tdd_v04_t010_tailscale_serve_cli_startup_guards_trusted_ingress_and
     let conf = http_request_custom(
         port,
         "POST",
-        "/api/v2/settings/confirm",
+        &format!("{create_path}/confirm"),
         "anvil.example.ts.net",
         &[
             ("Origin", "https://anvil.example.ts.net"),
@@ -4434,7 +4362,8 @@ fn serve_cli_tdd_v04_t010_tailscale_serve_cli_startup_guards_trusted_ingress_and
         Some(&conf_body),
     );
     assert_eq!(conf.status, 200);
-    assert!(settings_path.is_file());
+    let created: Value = serde_json::from_slice(&conf.body).unwrap();
+    assert_eq!(created["prd_id"], "PRD-auth-v2");
     assert!(server.terminate_gracefully().success());
 
     // 3. Live TCP peer exclusion: configure trusted proxy IP as `192.0.2.10` so connections from
@@ -5298,4 +5227,51 @@ fn native_state_and_catalog_accept_system_alias_ancestors_only() {
     if fs::symlink_metadata("/tmp").unwrap().is_symlink() {
         assert!(anvil_store::resolve_rust_home_dir(Some(Path::new("/tmp")), None).is_err());
     }
+}
+
+#[test]
+fn implicit_web_workspace_reports_retired_settings_before_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    let (ok, init, _, _) = run_cli(repo, repo, &[], &["--json", "init"]);
+    assert!(ok, "{init}");
+    let state = Path::new(init["data"]["state_dir"].as_str().unwrap());
+    fs::write(
+        state.join("config.yaml"),
+        "# fixture\ndefault_lease_secs: 900\nreview_tier_max_min: 3\n",
+    )
+    .unwrap();
+    let mut cmd = Command::new(anvil_bin());
+    for key in HARNESS_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    let mut server = ServerGuard {
+        child: cmd
+            .current_dir(repo)
+            .env("HOME", repo)
+            .args(["--json", "web", "--port", "0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < until,
+            "web ignored invalid project configuration"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!status.success());
+    let response: Value = serde_json::from_reader(server.child.stdout.take().unwrap()).unwrap();
+    assert_eq!(response["error"]["code"], "config_error", "{response}");
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("review_tier_max_min") && message.contains("line 3"),
+        "{response}"
+    );
 }

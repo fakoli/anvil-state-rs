@@ -1,6 +1,6 @@
 # Anvil State-RS Web Workbench Setup
 
-Run the embedded **Anvil Web Workbench** directly from the single `anvil-rs` binary using `anvil-rs web` (alias of `anvil-rs serve`). The server binds strictly to IPv4 loopback `127.0.0.1:8780` by default (non-loopback binding requires explicit `--allow-non-loopback` and `--browse-root`), runs read-only unless `--allow-writes --actor <name>` is passed, and persists enrolled workspaces, port overrides, HTTPS reverse-proxy origins, and remote gateway hosts in an isolated owner-private (`0600`) catalog at `$ANVIL_RS_HOME/serve-catalog.json` (default `~/.anvil-rs/serve-catalog.json`). Web UI settings are stored separately in `$ANVIL_RS_HOME/web-settings.yaml` so they never collide with CLI `$ANVIL_RS_HOME/config.yaml`.
+Run the embedded **Anvil Web Workbench** directly from the single `anvil-rs` binary using `anvil-rs web` (alias `anvil-rs serve`). The server binds strictly to IPv4 loopback `127.0.0.1:8780` by default (non-loopback binding requires explicit `--allow-non-loopback` and `--browse-root`), runs read-only unless `--allow-writes --actor <name>` is passed, and persists enrolled workspaces, port overrides, HTTPS reverse-proxy origins, and remote gateway hosts in an isolated owner-private (`0600`) catalog at `$ANVIL_RS_HOME/serve-catalog.json` (default `~/.anvil-rs/serve-catalog.json`). Web UI settings are stored separately in `$ANVIL_RS_HOME/web-settings.yaml` so they never collide with CLI `$ANVIL_RS_HOME/config.yaml`.
 
 ## Quick Start
 
@@ -15,7 +15,7 @@ cargo build --release -p anvil-cli
 anvil-rs web --host 127.0.0.1 --port 8780
 ```
 
-Open `http://127.0.0.1:8780/` in your browser. To enable confirmed browser writes (task revisions, Kanban transitions, score/plan actions, and workspace open/close), pass both `--allow-writes` and an explicit `--actor`:
+Open `http://127.0.0.1:8780/` in your browser. To enable confirmed browser writes (task revisions, Kanban transitions, planning, and workspace open/close), pass both `--allow-writes` and an explicit `--actor`:
 
 ```bash
 anvil-rs web --host 127.0.0.1 --port 8780 --allow-writes --actor operator
@@ -240,7 +240,7 @@ anvil-rs web healthcheck --json
 # Minimal path-free health endpoint (HTTP 200)
 curl -fsS http://127.0.0.1:8780/api/v2/healthz
 
-# Local controller identity, bounded path-redacted activity tail, and score/harness status
+# Local controller identity, bounded path-redacted activity tail, and harness status
 curl -fsS http://127.0.0.1:8780/api/v2/host
 
 # Enrolled workspaces (source, removable, writable status)
@@ -257,7 +257,7 @@ If startup fails before binding, check `anvil-rs --json web config` and `anvil-r
 
 ## CLI Reference Summary
 
-Run `anvil-rs web --help` for server options or `anvil-rs describe --json` for the full command schema.
+Run `anvil-rs web --help` for server options or `anvil-rs --help` for the full command list.
 
 | Command | Role |
 | --- | --- |

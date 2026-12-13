@@ -54,3 +54,25 @@ pub fn lifecycle() -> [(Situation, Option<RefusalKind>); 21] {
         (Submit, None),
     ]
 }
+
+/// Each adapter runs the same ordered cases for the operations it exposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Client {
+    Cli,
+    Mcp,
+    Workbench,
+}
+
+pub fn for_client(client: Client) -> impl Iterator<Item = (Situation, Option<RefusalKind>)> {
+    use Situation::*;
+    lifecycle().into_iter().filter(move |(case, _)| match case {
+        PlanDraft | Approve | PlanOtherRevision | Plan | PlanAgain => client != Client::Mcp,
+        ApproveWithoutConfirmation => client == Client::Workbench,
+        Renew | RenewByOther | StaleRenew => client != Client::Cli,
+        ForceWithoutReason | ForceRelease | SubmitWithoutChecks | Submit => {
+            client != Client::Workbench
+        }
+        ClaimDirtyCheckout | Claim | CompetingClaim | OverlappingClaim | ReleaseByOther
+        | ReplacementClaim | Release | FreshClaim => true,
+    })
+}

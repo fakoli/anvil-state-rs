@@ -91,7 +91,7 @@ fn run_json_err(home: &Path, cwd: &Path, args: &[&str], extra_env: &[(&str, &str
     parsed["error"].clone()
 }
 
-/// Spawn the exact command and arguments emitted by `mcp-config` with an EMPTY `PATH`
+/// Spawn the exact command and arguments emitted by `install` with an EMPTY `PATH`
 /// (proving non-login daemon `ENOENT`-immunity!) and check the live tool list and project.
 fn check_live_mcp_config(home: &Path, cwd: &Path, server_spec: &Value, expected_state_dir: &str) {
     let command = server_spec["command"]
@@ -190,18 +190,10 @@ fn install_mcp_config_emits_absolute_binary_and_one_tool_set_for_all_targets() {
     fs::create_dir_all(&proj).unwrap();
     let expected_bin = bin_path().display().to_string();
 
-    let cases = [
-        ("claude-code", "json", ".mcp.json"),
-        ("antigravity", "json", "~/.gemini/config/mcp_config.json"),
-        ("codex", "toml", "~/.codex/config.toml"),
-        ("pi", "json", ".pi/mcp.json"),
-    ];
-
-    for (target, fmt, hint) in cases {
-        let data = run_json_ok(&home, &proj, &["mcp-config", target], &[]);
+    for target in ["claude-code", "antigravity", "codex", "pi"] {
+        let data = run_json_ok(&home, &proj, &["install", target], &[]);
         assert_eq!(data["target"], target);
-        assert_eq!(data["format"], fmt);
-        assert_eq!(data["target_file"], hint);
+        assert_eq!(data["write"], false);
         for removed in ["planning_enabled", "deferred_loading", "tool_surface"] {
             assert!(data.get(removed).is_none());
         }
@@ -215,21 +207,6 @@ fn install_mcp_config_emits_absolute_binary_and_one_tool_set_for_all_targets() {
         assert_eq!(spec["command"], expected_bin);
         assert_eq!(spec["args"], json!(["mcp", "--harness", target]));
         assert!(spec.get("env").is_none());
-
-        // Plain stdout mode must emit paste-clean JSON/TOML without header noise on stdout
-        let plain = run_cli(&home, &proj, &["mcp-config", target], &[]);
-        assert!(plain.status.success());
-        let stdout_text = String::from_utf8(plain.stdout).unwrap();
-        let stderr_text = String::from_utf8(plain.stderr).unwrap();
-        assert!(stderr_text.contains(hint));
-        assert!(stdout_text.contains(&expected_bin));
-        if fmt == "json" {
-            let parsed: Value = serde_json::from_str(&stdout_text).unwrap();
-            assert_eq!(parsed["mcpServers"]["anvil"]["command"], expected_bin);
-        } else {
-            assert!(stdout_text.contains("[mcp_servers.anvil]"));
-            assert!(stdout_text.contains("command = "));
-        }
     }
 
     // 2. Aliases map to canonical first-class targets
@@ -239,54 +216,42 @@ fn install_mcp_config_emits_absolute_binary_and_one_tool_set_for_all_targets() {
         ("agy", "antigravity"),
         ("pi-coding-agent", "pi"),
     ] {
-        let data = run_json_ok(&home, &proj, &["mcp-config", alias], &[]);
+        let data = run_json_ok(&home, &proj, &["install", alias], &[]);
         assert_eq!(data["target"], canonical);
     }
 
-    for command in ["install", "mcp-config"] {
-        for flag in ["--planning", "--no-planning"] {
-            let output = run_cli(&home, &proj, &[command, "codex", flag], &[]);
-            assert!(!output.status.success(), "{command} {flag}");
-            assert!(String::from_utf8_lossy(&output.stderr).contains(flag));
-        }
+    let command = "install";
+    for flag in ["--planning", "--no-planning"] {
+        let output = run_cli(&home, &proj, &[command, "codex", flag], &[]);
+        assert!(!output.status.success(), "{command} {flag}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(flag));
     }
 
     // 4. Fail-closed validation: unknown target, relative `--binary`, directory `--binary`, secret `--binary`
-    let _ = run_json_err(&home, &proj, &["mcp-config", "unknown-harness"], &[]);
+    let _ = run_json_err(&home, &proj, &["install", "unknown-harness"], &[]);
     let _ = run_json_err(
         &home,
         &proj,
-        &["mcp-config", "codex", "--binary", "anvil-rs"],
+        &["install", "codex", "--binary", "anvil-rs"],
         &[],
     );
     let _ = run_json_err(
         &home,
         &proj,
-        &["mcp-config", "codex", "--binary", proj.to_str().unwrap()],
+        &["install", "codex", "--binary", proj.to_str().unwrap()],
         &[],
     );
     let _ = run_json_err(
         &home,
         &proj,
         &[
-            "mcp-config",
+            "install",
             "codex",
             "--binary",
             "/tmp/sk-ant-api03-secretvalue1234567890",
         ],
         &[],
     );
-
-    // 5. `anvil-rs describe` automatically surfaces both `install` and `mcp-config`
-    let desc = run_json_ok(&home, &proj, &["describe"], &[]);
-    let paths: Vec<&str> = desc["commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["path"].as_str().unwrap())
-        .collect();
-    assert!(paths.contains(&"install"));
-    assert!(paths.contains(&"mcp-config"));
 }
 
 #[test]
@@ -326,7 +291,7 @@ fn mcp_pins_require_existing_directories() {
 
     for invalid in ["missing", "file"] {
         for args in [
-            &["mcp-config", "pi", "--cwd", invalid][..],
+            &["install", "pi", "--pin-root", "--cwd", invalid][..],
             &["install", "pi", "--pin-root", "--write", "--cwd", invalid][..],
         ] {
             let error = run_json_err(&home, tmp.path(), args, &[]);
@@ -356,7 +321,13 @@ fn install_generated_configs_launch_live_stdio_mcp_with_expected_tools() {
         let data = run_json_ok(
             &home,
             &proj,
-            &["mcp-config", target, "--root", proj.to_str().unwrap()],
+            &[
+                "install",
+                target,
+                "--pin-root",
+                "--cwd",
+                proj.to_str().unwrap(),
+            ],
             &[],
         );
         let spec = &data["server_spec"];
@@ -371,7 +342,7 @@ fn install_generated_configs_launch_live_stdio_mcp_with_expected_tools() {
             ])
         );
         assert!(spec.get("env").is_none());
-        assert!(data["config_text"].as_str().unwrap().contains("--cwd"));
+
         // The MCP server launches outside the pinned project.
         check_live_mcp_config(&home, tmp.path(), spec, expected);
     }
@@ -1262,13 +1233,13 @@ fn install_rollback_skips_unmergeable_table_and_rejects_tampered_manifest_and_ed
     fs::remove_file(proj.join(".mcp.json.anvil-bak")).unwrap();
     fs::remove_file(&mcp_path).unwrap();
 
-    // 2. Non-regular `--binary` (`/dev/null`) & dangling-symlink `--root` MUST fail closed!
+    // 2. Non-regular `--binary` (`/dev/null`) & dangling-symlink `--cwd` MUST fail closed!
     #[cfg(unix)]
     {
         let _ = run_json_err(
             &home,
             &proj,
-            &["mcp-config", "codex", "--binary", "/dev/null"],
+            &["install", "codex", "--binary", "/dev/null"],
             &[],
         );
         let dangling_root = tmp.path().join("dangling-root");
@@ -1277,9 +1248,10 @@ fn install_rollback_skips_unmergeable_table_and_rejects_tampered_manifest_and_ed
             &home,
             &proj,
             &[
-                "mcp-config",
+                "install",
                 "codex",
-                "--root",
+                "--pin-root",
+                "--cwd",
                 dangling_root.to_str().unwrap(),
             ],
             &[],

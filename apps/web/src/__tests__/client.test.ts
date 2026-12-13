@@ -61,7 +61,6 @@ describe("AnvilApiClient", () => {
       { ok: false, claim_id: "C1", renewed: true, progress_source: "explicit",
         lease_expires_at: observedAt, last_heartbeat_at: observedAt, renewal_count: 1 },
       { ok: false, prd_id: "default", tasks: 1, features: 1, conflict_groups: 0 },
-      { ok: false, promoted_to_ready: ["T001"], blocked: [] },
       { action: "claim", claim_id: "C1" },
     );
     const client = new AnvilApiClient({ fetchImpl: fetchMock, csrfToken: "csrf" });
@@ -76,7 +75,6 @@ describe("AnvilApiClient", () => {
     await expect(claim()).rejects.toMatchObject(invalid);
     await expect(client.confirmClaimRenew(REPO_ID, "default", "T001", confirm)).rejects.toMatchObject(invalid);
     await expect(client.confirmPlan(REPO_ID, confirm)).rejects.toMatchObject(invalid);
-    await expect(client.confirmReviewTasks(REPO_ID, confirm)).rejects.toMatchObject(invalid);
     await expect(claim()).resolves.toMatchObject({ action: "claim", claim_id: "C1" });
   });
 
@@ -217,7 +215,7 @@ describe("AnvilApiClient", () => {
       revision: 1, editable: true, task: { unplanned: false }, actions: [], execution: {},
       attempt_view: {}, evidence_preflight: {}, reviews: [], git_diff: { available: false },
     };
-    const settings = { exists: true, writable: true, config_digest: "a".repeat(64) };
+    const settings = { exists: true, writable: false, default_lease_secs: 3600, max_command_timeout_secs: 120, config_digest: "a".repeat(64) };
     const fetchMock = mockJsonResponses(
       {
         observed_at: observedAt, machine: { id: "local", label: "dev" },
@@ -233,9 +231,6 @@ describe("AnvilApiClient", () => {
       { operation: "metadata", inspection_id: "i2", state: "capabilities_ready", continuation: { reason: "done" } },
       settings,
       { active_provider: "agy", llm_allow_api: false, harnesses: [] },
-      { ...preview, expires_at: observedAt, actor: "dev", summary: "Update", diff_keys: [],
-        expected_config_digest: settings.config_digest },
-      { updated_keys: [], settings },
     );
     const client = new AnvilApiClient({
       baseUrl: "http://127.0.0.1:8780",
@@ -263,7 +258,7 @@ describe("AnvilApiClient", () => {
       preview_id: "p".repeat(43),
       confirmed: true,
     });
-    await client.previewPrdAction(REPO_ID, "default", { action: "review", expected_revision: 1 });
+    await client.previewPrdAction(REPO_ID, "default", { action: "approve", expected_revision: 1 });
     await client.confirmPrdAction(REPO_ID, "default", {
       preview_id: "p".repeat(43),
       confirmed: true,
@@ -282,17 +277,9 @@ describe("AnvilApiClient", () => {
     });
     await client.getSettings();
     await client.getHarnesses();
-    await client.previewSettingsUpdate({ llm_provider: "agy" });
-    await client.confirmSettingsUpdate({
-      preview_id: "s".repeat(43),
-      confirmed: true,
-    });
-
-    expect(fetchMock).toHaveBeenCalledTimes(16);
+    expect(fetchMock).toHaveBeenCalledTimes(14);
     expect(fetchMock.mock.calls[12]?.[0]).toBe("http://127.0.0.1:8780/api/v2/settings");
     expect(fetchMock.mock.calls[13]?.[0]).toBe("http://127.0.0.1:8780/api/v2/harnesses");
-    expect(fetchMock.mock.calls[14]?.[0]).toBe("http://127.0.0.1:8780/api/v2/settings/preview");
-    expect(fetchMock.mock.calls[15]?.[0]).toBe("http://127.0.0.1:8780/api/v2/settings/confirm");
     expect(fetchMock.mock.calls[1]?.[0]).toBe(
       `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/tasks/default/T001/inspection`,
     );
@@ -398,12 +385,10 @@ describe("AnvilApiClient", () => {
     });
   });
 
-  it("supports overseer score, plan, review-tasks, and PRD create endpoints", async () => {
-    const job = { job_id: "job123", repository_id: REPO_ID, state: "queued", queued_at: observedAt };
+  it("supports plan and PRD create endpoints", async () => {
     const fetchMock = mockJsonResponses(
-      preview, documentResponse, preview, job, { repository_id: REPO_ID }, job,
+      preview, documentResponse,
       preview, { ok: true, prd_id: "default", tasks: 1, features: 1, conflict_groups: 0 },
-      preview, { ok: true },
     );
     const client = new AnvilApiClient({
       baseUrl: "http://127.0.0.1:8780",
@@ -413,35 +398,19 @@ describe("AnvilApiClient", () => {
 
     await client.previewPrdCreate(REPO_ID, { prd_id: "campaign-x", title: "Campaign X" });
     await client.confirmPrdCreate(REPO_ID, { preview_id: "p".repeat(43), confirmed: true });
-    await client.previewScore(REPO_ID, { prd_id: "default", use_llm: false });
-    await client.confirmScore(REPO_ID, { preview_id: "s".repeat(43), confirmed: true });
-    await client.listScoreJobs(REPO_ID);
-    await client.getScoreJob(REPO_ID, "job123");
     await client.previewPlan(REPO_ID, { prd_id: "default", use_llm: false });
     await client.confirmPlan(REPO_ID, { preview_id: "l".repeat(43), confirmed: true });
-    await client.previewReviewTasks(REPO_ID, { prd_id: "default" });
-    await client.confirmReviewTasks(REPO_ID, { preview_id: "r".repeat(43), confirmed: true });
-
-    expect(fetchMock).toHaveBeenCalledTimes(10);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/prds/create/preview`,
     );
     expect(fetchMock.mock.calls[3]?.[0]).toBe(
-      `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/score/confirm`,
-    );
-    expect(fetchMock.mock.calls[5]?.[0]).toBe(
-      `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/score/jobs/job123`,
-    );
-    expect(fetchMock.mock.calls[9]?.[0]).toBe(
-      `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/review-tasks/confirm`,
+      `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/plan/confirm`,
     );
 
     await expect(
       client.previewPrdCreate(REPO_ID, { prd_id: "create", title: "Bad" }),
     ).rejects.toMatchObject({ code: "invalid_identifier" });
-    await expect(client.getScoreJob(REPO_ID, "bad..job")).rejects.toMatchObject({
-      code: "invalid_identifier",
-    });
   });
 
   it("calls getHostDiagnostics on /api/v2/host", async () => {

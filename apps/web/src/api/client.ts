@@ -36,17 +36,6 @@ import type {
   RepositoryOpenRequestV2,
   RepositoryOpenResponseV2,
   RepositorySnapshotResponseV2,
-  ReviewTasksConfirmRequestV2,
-  ReviewTasksOutcomeV2,
-  ReviewTasksPreviewRequestV2,
-  ScoreConfirmRequestV2,
-  ScoreJobListResponseV2,
-  ScoreJobStatusV2,
-  ScorePreviewRequestV2,
-  SettingsConfirmRequestV2,
-  SettingsPreviewResponseV2,
-  SettingsUpdateOutcomeV2,
-  SettingsUpdatePreviewRequestV2,
   TaskActionPreviewRequestV2,
   TaskInspectionResponseV2,
   TaskReviseRequestV2,
@@ -92,13 +81,6 @@ export function assertValidPrdOrTaskId(value: string, field: "prd_id" | "task_id
     throw new ApiV2ClientError(400, "invalid_identifier", `Invalid ${field} identifier.`);
   }
   return value;
-}
-
-function assertValidJobId(jobId: string): string {
-  if (!SAFE_PRD_TASK_ID_RE.test(jobId) || jobId.includes("..")) {
-    throw new ApiV2ClientError(400, "invalid_identifier", "Invalid job_id identifier.");
-  }
-  return encodeURIComponent(jobId);
 }
 
 function defaultErrorMessageForStatus(status: number): string {
@@ -649,72 +631,6 @@ export class AnvilApiClient {
     );
   }
 
-  async previewScore(
-    repositoryId: string,
-    body: ScorePreviewRequestV2,
-    options?: RequestOptions,
-  ): Promise<PreviewResponseV2> {
-    const repo = assertValidRepoId(repositoryId);
-    if (body.prd_id !== undefined && body.prd_id !== null) {
-      assertValidPrdOrTaskId(body.prd_id, "prd_id");
-    }
-    if (body.task_id !== undefined && body.task_id !== null) {
-      assertValidPrdOrTaskId(body.task_id, "task_id");
-    }
-    return this.requestJson(
-      "PreviewResponseV2",
-      "POST",
-      `/api/v2/repositories/${repo}/score/preview`,
-      body,
-      options,
-    );
-  }
-
-  async confirmScore(
-    repositoryId: string,
-    body: ScoreConfirmRequestV2,
-    options?: RequestOptions,
-  ): Promise<ScoreJobStatusV2> {
-    const repo = assertValidRepoId(repositoryId);
-    return this.requestJson(
-      "ScoreJobStatusV2",
-      "POST",
-      `/api/v2/repositories/${repo}/score/confirm`,
-      body,
-      options,
-    );
-  }
-
-  async listScoreJobs(
-    repositoryId: string,
-    options?: RequestOptions,
-  ): Promise<ScoreJobListResponseV2> {
-    const repo = assertValidRepoId(repositoryId);
-    return this.requestJson(
-      "ScoreJobListResponseV2",
-      "GET",
-      `/api/v2/repositories/${repo}/score/jobs`,
-      undefined,
-      options,
-    );
-  }
-
-  async getScoreJob(
-    repositoryId: string,
-    jobId: string,
-    options?: RequestOptions,
-  ): Promise<ScoreJobStatusV2> {
-    const repo = assertValidRepoId(repositoryId);
-    const job = assertValidJobId(jobId);
-    return this.requestJson(
-      "ScoreJobStatusV2",
-      "GET",
-      `/api/v2/repositories/${repo}/score/jobs/${job}`,
-      undefined,
-      options,
-    );
-  }
-
   async previewPlan(
     repositoryId: string,
     body: PlanPreviewRequestV2 = {},
@@ -743,44 +659,6 @@ export class AnvilApiClient {
       "PlanOutcomeV2",
       "POST",
       `/api/v2/repositories/${repo}/plan/confirm`,
-      body,
-      options,
-    );
-  }
-
-  async previewReviewTasks(
-    repositoryId: string,
-    body: ReviewTasksPreviewRequestV2 = {},
-    options?: RequestOptions,
-  ): Promise<PreviewResponseV2> {
-    const repo = assertValidRepoId(repositoryId);
-    if (body.prd_id !== undefined && body.prd_id !== null) {
-      assertValidPrdOrTaskId(body.prd_id, "prd_id");
-    }
-    if (Array.isArray(body.task_ids)) {
-      for (const tid of body.task_ids) {
-        assertValidPrdOrTaskId(tid, "task_id");
-      }
-    }
-    return this.requestJson(
-      "PreviewResponseV2",
-      "POST",
-      `/api/v2/repositories/${repo}/review-tasks/preview`,
-      body,
-      options,
-    );
-  }
-
-  async confirmReviewTasks(
-    repositoryId: string,
-    body: ReviewTasksConfirmRequestV2,
-    options?: RequestOptions,
-  ): Promise<ReviewTasksOutcomeV2> {
-    const repo = assertValidRepoId(repositoryId);
-    return this.requestJson(
-      "ReviewTasksOutcomeV2",
-      "POST",
-      `/api/v2/repositories/${repo}/review-tasks/confirm`,
       body,
       options,
     );
@@ -895,32 +773,6 @@ export class AnvilApiClient {
 
   async getHarnesses(options?: RequestOptions): Promise<HarnessesResponseV2> {
     return this.requestJson("HarnessesResponseV2", "GET", "/api/v2/harnesses", undefined, options);
-  }
-
-  async previewSettingsUpdate(
-    body: SettingsUpdatePreviewRequestV2,
-    options?: RequestOptions,
-  ): Promise<SettingsPreviewResponseV2> {
-    return this.requestJson(
-      "SettingsPreviewResponseV2",
-      "POST",
-      "/api/v2/settings/preview",
-      body,
-      options,
-    );
-  }
-
-  async confirmSettingsUpdate(
-    body: SettingsConfirmRequestV2,
-    options?: RequestOptions,
-  ): Promise<SettingsUpdateOutcomeV2> {
-    return this.requestJson(
-      "SettingsUpdateOutcomeV2",
-      "POST",
-      "/api/v2/settings/confirm",
-      body,
-      options,
-    );
   }
 
   private async requestJson<K extends keyof JsonResponses>(

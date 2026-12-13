@@ -1,67 +1,51 @@
 //! In-process single-writer `tokio::sync::mpsc` actor for Anvil API v2 (`R022`, `T017.2`).
 //!
 //! All state mutations execute sequentially on one dedicated OS thread directly against
-//! [`anvil_store::Store`] and symlink-safe settings files — zero Tokio worker blocking,
+//! [`anvil_store::Store`] — zero Tokio worker blocking,
 //! zero CLI subprocess spawning, live optimistic CAS verification inside the serialized
 //! writer, and immediate SSE frontier broadcast upon every committed mutation.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 pub use anvil_actions::plan::ExtraTask as LlmProposedPlanTask;
 use anvil_actions::{Refusal, RefusalKind, apply, claims, plan};
 use anvil_core::{
     AcceptanceDecision, ActorId, ApprovalAuthority, ClaimId, ClosureResolution, ConfigError,
-    ConfigLayer, EventPayload, PrdId, PrdStatus, ScoringInput, TaskId, TaskStatus, Timestamp,
-    TrustList, YamlLimits, load_or_create_signer, normalize_conflict_path, parse_prd, score_task,
+    ConfigLayer, EventPayload, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp, TrustList,
+    YamlLimits, load_or_create_signer, normalize_conflict_path, parse_prd,
 };
 use anvil_protocol::v2::{
-    API_V2_VERSION, ActionOutcomeV2, ClaimRenewOutcomeV2, CloseResolution,
-    ConfirmTaskActionOutcomeV2, ExecutionOperation, HostLogLevelV2, HostLogSourceV2,
-    LlmProviderNameV2, LlmReasoningEffortV2, PlanOutcomeV2, PrdActionKind, PrdDocumentResponseV2,
-    ReviewTaskBlockedItemV2, ReviewTasksOutcomeV2, ScoreExpansionCandidateV2, ScoreJobStateV2,
-    ScoreJobStatusV2, SettingsUpdateOutcomeV2, SettingsUpdatePreviewRequestV2, TaskActionKind,
-    TaskLockActionKind, TaskLockOutcomeV2, TaskReviseRequestV2,
+    ActionOutcomeV2, ClaimRenewOutcomeV2, CloseResolution, ConfirmTaskActionOutcomeV2,
+    ExecutionOperation, HostLogLevelV2, HostLogSourceV2, LlmProviderNameV2, LlmReasoningEffortV2,
+    PlanOutcomeV2, PrdActionKind, PrdDocumentResponseV2, TaskActionKind, TaskLockActionKind,
+    TaskLockOutcomeV2, TaskReviseRequestV2,
 };
 use anvil_store::{
     ClaimIdentity, ParsedPrdSyncMetadata, PrdView, RecordProgressInput, RenewClaimInput,
     ReviseTaskInput, Store, StoreError, TaskView, open_readonly_connection,
 };
 use axum::http::StatusCode;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::error::{ApiError, ServerError, map_store_error, sanitize_message};
-use crate::execution::{
-    DEFAULT_EXECUTION_TIMEOUT_SECS, ExecutionRequest, LocalExecutionRunner, LocalHarnessCli,
-    probe_harness_capabilities,
-};
-use crate::security::{HostLogRing, ScoreJobRegistry, generate_hex_token};
+use crate::execution::LocalHarnessCli;
+use crate::security::{HostLogRing, probe_local_cli_binaries};
 use crate::settings::{
-    ensure_no_symlink_target, ensure_no_symlink_under, load_global_settings,
-    reject_secret_or_control, save_global_settings, validate_and_apply_settings_patch,
+    ensure_no_symlink_target, ensure_no_symlink_under, reject_secret_or_control,
 };
 use crate::snapshot::{
-    apply_prd_decision_resolution, compute_selection_digest, compute_task_version,
-    normalize_prd_id, project_prd_document, read_managed_prd_markdown,
-    resolve_stored_task_id_in_conn, snapshot_stamp, task_id_matches, task_revision_sql,
+    apply_prd_decision_resolution, compute_task_version, normalize_prd_id, project_prd_document,
+    read_managed_prd_markdown, resolve_stored_task_id_in_conn, snapshot_stamp, task_revision_sql,
     validate_task_id_param,
 };
 use crate::{EnrolledRepository, FrontierNotification};
 
 const WRITER_CHANNEL_CAPACITY: usize = 256;
-const SCORES_METADATA_FILENAME: &str = "scores.json";
-const SCORES_METADATA_SCHEMA_VERSION: u32 = 1;
-const MAX_SCORES_METADATA_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LLM_PLAN_TASKS: usize = 64;
 const MAX_LLM_PLAN_PRD_EXCERPT_BYTES: usize = 64 * 1024;
 
@@ -76,67 +60,6 @@ pub struct PreparedExecutionContext {
     pub conflict_files: Vec<String>,
     pub depends_on: Vec<String>,
     pub required_commands: Vec<String>,
-}
-
-/// Prepared background scoring plan returned synchronously after CAS verification and queueing.
-#[derive(Debug)]
-pub struct QueuedScoreJobPlan {
-    /// Initial `queued` job status already inserted into [`ScoreJobRegistry`].
-    pub job: ScoreJobStatusV2,
-    /// Snapshot of scoped tasks to score on the bounded background worker.
-    pub tasks: Vec<TaskView>,
-}
-
-/// Persisted deterministic score metadata entry written atomically into `<state_dir>/scores.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PersistedTaskScoreEntry {
-    pub task_id: String,
-    pub prd_id: String,
-    pub job_id: String,
-    pub scored_at: String,
-    pub provider_used: String,
-    pub complexity: Option<u8>,
-    pub parallelizability: Option<u8>,
-    pub context_load: Option<u8>,
-    pub blast_radius: Option<u8>,
-    pub review_risk: Option<u8>,
-    pub agent_suitability: Option<u8>,
-    pub explanation: String,
-    pub blast_radius_confirmed: bool,
-    pub review_risk_confirmed: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PersistedScoresFile {
-    schema_version: u32,
-    updated_at: String,
-    last_job_id: String,
-    tasks: BTreeMap<String, PersistedTaskScoreEntry>,
-}
-
-struct TempScoreFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempScoreFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempScoreFileGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
 }
 
 /// Serialized write commands executed strictly in order by the single-writer actor thread.
@@ -213,48 +136,11 @@ pub enum WriteCommand {
         llm_warnings: Vec<String>,
         reply: oneshot::Sender<Result<PlanOutcomeV2, ApiError>>,
     },
-    ConfirmReviewTasks {
-        repo: EnrolledRepository,
-        actor: ActorId,
-        prd_id: Option<String>,
-        all_prds: bool,
-        task_ids: Vec<String>,
-        expected_selection_digest: String,
-        reply: oneshot::Sender<Result<ReviewTasksOutcomeV2, ApiError>>,
-    },
-    ConfirmScoreTasks {
-        repo: EnrolledRepository,
-        prd_id: Option<String>,
-        all_prds: bool,
-        task_id: Option<String>,
-        rescore: bool,
-        use_llm: bool,
-        provider: Option<LlmProviderNameV2>,
-        model: Option<String>,
-        reasoning_effort: Option<LlmReasoningEffortV2>,
-        expected_scope_digest: String,
-        reply: oneshot::Sender<Result<QueuedScoreJobPlan, ApiError>>,
-    },
-    PersistScoreMetadata {
-        repo: EnrolledRepository,
-        job_id: String,
-        scored_at: String,
-        rescore: bool,
-        entries: Vec<PersistedTaskScoreEntry>,
-        reply: oneshot::Sender<Result<(), ApiError>>,
-    },
     ConfirmExecutionRun {
         repo: EnrolledRepository,
         stored_task_id: String,
         expected_task_version: String,
         reply: oneshot::Sender<Result<PreparedExecutionContext, ApiError>>,
-    },
-    ConfirmSettingsUpdate {
-        settings_path: PathBuf,
-        actor: ActorId,
-        request: SettingsUpdatePreviewRequestV2,
-        expected_config_digest: String,
-        reply: oneshot::Sender<Result<SettingsUpdateOutcomeV2, ApiError>>,
     },
 }
 
@@ -275,14 +161,13 @@ impl WriteActorHandle {
     pub fn spawn(
         frontier_tx: broadcast::Sender<FrontierNotification>,
         host_logs: Arc<HostLogRing>,
-        score_jobs: Arc<ScoreJobRegistry>,
     ) -> Result<Self, ServerError> {
         let (tx, mut rx) = mpsc::channel::<WriteCommand>(WRITER_CHANNEL_CAPACITY);
         thread::Builder::new()
             .name("anvil-server-writer".to_owned())
             .spawn(move || {
                 while let Some(cmd) = rx.blocking_recv() {
-                    handle_command(cmd, &frontier_tx, &host_logs, &score_jobs);
+                    handle_command(cmd, &frontier_tx, &host_logs);
                 }
             })
             .map_err(|e| {
@@ -352,7 +237,6 @@ fn handle_command(
     cmd: WriteCommand,
     frontier_tx: &broadcast::Sender<FrontierNotification>,
     host_logs: &HostLogRing,
-    score_jobs: &ScoreJobRegistry,
 ) {
     match cmd {
         WriteCommand::ConfirmTaskAction {
@@ -592,90 +476,6 @@ fn handle_command(
             }
             let _ = reply.send(res);
         }
-        WriteCommand::ConfirmReviewTasks {
-            repo,
-            actor,
-            prd_id,
-            all_prds,
-            task_ids,
-            expected_selection_digest,
-            reply,
-        } => {
-            let res = exec_confirm_review_tasks(
-                &repo,
-                actor.clone(),
-                prd_id,
-                all_prds,
-                &task_ids,
-                &expected_selection_digest,
-            );
-            if res.is_ok() {
-                host_logs.record(
-                    HostLogSourceV2::Controller,
-                    HostLogLevelV2::Info,
-                    "review_tasks.confirm",
-                    Some(repo.id.clone()),
-                    Some(repo.label.clone()),
-                    Some(actor.to_string()),
-                    None,
-                    "Bulk task review completed.",
-                );
-                emit_frontier(frontier_tx, Some(&repo.id), "review_tasks");
-            }
-            let _ = reply.send(res);
-        }
-        WriteCommand::ConfirmScoreTasks {
-            repo,
-            prd_id,
-            all_prds,
-            task_id,
-            rescore,
-            use_llm,
-            provider,
-            model,
-            reasoning_effort,
-            expected_scope_digest,
-            reply,
-        } => {
-            let res = exec_confirm_score_tasks(
-                &repo,
-                prd_id,
-                all_prds,
-                task_id,
-                rescore,
-                use_llm,
-                provider,
-                model,
-                reasoning_effort,
-                &expected_scope_digest,
-                score_jobs,
-            );
-            if let Ok(ref plan) = res {
-                host_logs.record(
-                    HostLogSourceV2::ScoreJob,
-                    HostLogLevelV2::Info,
-                    "score.queued",
-                    Some(repo.id.clone()),
-                    Some(repo.label.clone()),
-                    None,
-                    Some(plan.job.job_id.clone()),
-                    "Background scoring job queued.",
-                );
-                emit_frontier(frontier_tx, Some(&repo.id), "score_job");
-            }
-            let _ = reply.send(res);
-        }
-        WriteCommand::PersistScoreMetadata {
-            repo,
-            job_id,
-            scored_at,
-            rescore,
-            entries,
-            reply,
-        } => {
-            let res = exec_persist_score_metadata(&repo, &job_id, &scored_at, rescore, entries);
-            let _ = reply.send(res);
-        }
         WriteCommand::ConfirmExecutionRun {
             repo,
             stored_task_id,
@@ -684,29 +484,6 @@ fn handle_command(
         } => {
             let res =
                 exec_prepare_execution_context(&repo, &stored_task_id, &expected_task_version);
-            let _ = reply.send(res);
-        }
-        WriteCommand::ConfirmSettingsUpdate {
-            settings_path,
-            actor,
-            request,
-            expected_config_digest,
-            reply,
-        } => {
-            let res =
-                exec_confirm_settings_update(&settings_path, &request, &expected_config_digest);
-            if res.is_ok() {
-                host_logs.record(
-                    HostLogSourceV2::Controller,
-                    HostLogLevelV2::Info,
-                    "settings.confirm",
-                    None,
-                    None,
-                    Some(actor.to_string()),
-                    Some("global-settings".to_owned()),
-                    "Global settings updated atomically.",
-                );
-            }
             let _ = reply.send(res);
         }
     }
@@ -1612,7 +1389,7 @@ fn exec_confirm_plan_prd(
         prd_id: pid.to_string(),
         features: u64::try_from(result.feature_count).unwrap_or(u64::MAX),
         tasks: u64::try_from(total_tasks).unwrap_or(u64::MAX),
-        promoted_to_drafted: created_tasks.into_iter().map(|id| id.to_string()).collect(),
+        created_tasks: created_tasks.into_iter().map(|id| id.to_string()).collect(),
         conflict_groups: 0,
         pruned_task_ids: Vec::new(),
         pruned_feature_ids: Vec::new(),
@@ -1621,674 +1398,6 @@ fn exec_confirm_plan_prd(
         llm_generated: u64::try_from(result.added_extras).unwrap_or(u64::MAX),
         llm_provider_used,
     })
-}
-
-fn exec_confirm_review_tasks(
-    repo: &EnrolledRepository,
-    actor: ActorId,
-    prd_id: Option<String>,
-    all_prds: bool,
-    selected_task_ids: &[String],
-    expected_selection_digest: &str,
-) -> Result<ReviewTasksOutcomeV2, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
-
-    let mut items = Vec::new();
-    let mut targets = Vec::new();
-    for t_str in selected_task_ids {
-        let tid = TaskId::new(t_str.clone())
-            .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
-        let task = store
-            .get_task(&tid)
-            .map_err(|e| map_store_error(&e, &forbidden))?;
-        items.push((
-            task.task_id.to_string(),
-            task.status.to_string(),
-            task.updated_at.to_rfc3339_z(),
-        ));
-        targets.push(task);
-    }
-    items.sort();
-    let live_digest = compute_selection_digest(b"anvil.v2.review_tasks\0", &items);
-    if live_digest != expected_selection_digest {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "Selected task states changed since preview. Preview again.",
-        ));
-    }
-
-    let now = Timestamp::now();
-    let mut promoted_to_reviewed = Vec::new();
-    let mut promoted_to_ready = Vec::new();
-    let mut blocked = Vec::new();
-    let mut prd_status_hint = None;
-
-    for task in targets {
-        let mut status = task.status;
-        if status == TaskStatus::Drafted {
-            match store.transition_task(
-                &task.task_id,
-                TaskStatus::Reviewed,
-                None,
-                actor.clone(),
-                now,
-            ) {
-                Ok(_) => {
-                    promoted_to_reviewed.push(task.task_id.to_string());
-                    status = TaskStatus::Reviewed;
-                }
-                Err(err) => {
-                    blocked.push(ReviewTaskBlockedItemV2 {
-                        task_id: task.task_id.to_string(),
-                        reason: sanitize_message(&err.to_string(), &forbidden),
-                    });
-                    continue;
-                }
-            }
-        }
-        if status == TaskStatus::Reviewed {
-            match store.transition_task(&task.task_id, TaskStatus::Ready, None, actor.clone(), now)
-            {
-                Ok(_) => {
-                    promoted_to_ready.push(task.task_id.to_string());
-                }
-                Err(err) => {
-                    if matches!(err, StoreError::Transition(_)) && prd_status_hint.is_none() {
-                        prd_status_hint = Some(
-                            "Ensure owning PRD is approved before promoting tasks to ready."
-                                .to_owned(),
-                        );
-                    }
-                    blocked.push(ReviewTaskBlockedItemV2 {
-                        task_id: task.task_id.to_string(),
-                        reason: sanitize_message(&err.to_string(), &forbidden),
-                    });
-                }
-            }
-        }
-    }
-
-    Ok(ReviewTasksOutcomeV2 {
-        ok: true,
-        prd_id,
-        all_prds,
-        promoted_to_reviewed,
-        promoted_to_ready,
-        blocked,
-        prd_status_hint,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn exec_confirm_score_tasks(
-    repo: &EnrolledRepository,
-    prd_id: Option<String>,
-    all_prds: bool,
-    task_id: Option<String>,
-    rescore: bool,
-    use_llm: bool,
-    provider: Option<LlmProviderNameV2>,
-    model: Option<String>,
-    reasoning_effort: Option<LlmReasoningEffortV2>,
-    expected_scope_digest: &str,
-    score_jobs: &ScoreJobRegistry,
-) -> Result<QueuedScoreJobPlan, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
-    let all_tasks = store
-        .list_tasks()
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-
-    let canon_prd_filter = match prd_id.as_deref() {
-        Some(p) => Some(normalize_prd_id(p)?.to_string()),
-        None => None,
-    };
-    let filtered: Vec<TaskView> = all_tasks
-        .into_iter()
-        .filter(|t| {
-            if !all_prds
-                && let Some(ref pid) = canon_prd_filter
-                && t.prd_id.as_str() != pid.as_str()
-                && prd_id.as_deref() != Some(t.prd_id.as_str())
-            {
-                return false;
-            }
-            if let Some(ref tid) = task_id {
-                return task_id_matches(t.task_id.as_str(), t.prd_id.as_str(), tid.as_str());
-            }
-            true
-        })
-        .collect();
-
-    let mut digest_items: Vec<_> = filtered
-        .iter()
-        .map(|t| {
-            (
-                t.task_id.to_string(),
-                t.status.to_string(),
-                t.updated_at.to_rfc3339_z(),
-            )
-        })
-        .collect();
-    digest_items.sort();
-    let live_digest = compute_selection_digest(b"anvil.v2.score_scope\0", &digest_items);
-    if live_digest != expected_scope_digest {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "Target task scope changed since score preview. Preview again.",
-        ));
-    }
-
-    let job_id = generate_hex_token(16)
-        .map_err(|e| ApiError::bad_gateway("csprng_failed", e.to_string(), &forbidden))?;
-    let queued_at = Timestamp::now().to_rfc3339_z();
-
-    let queued_job = ScoreJobStatusV2 {
-        api_version: API_V2_VERSION.to_owned(),
-        job_id,
-        repository_id: repo.id.clone(),
-        state: ScoreJobStateV2::Queued,
-        prd_id,
-        all_prds,
-        task_id,
-        rescore,
-        use_llm,
-        provider,
-        model,
-        reasoning_effort,
-        queued_at,
-        started_at: None,
-        finished_at: None,
-        scored_count: 0,
-        scored_task_ids: Vec::new(),
-        provider_used: None,
-        expansion_queue: Vec::new(),
-        error_code: None,
-        error_message: None,
-    };
-    let enqueued = score_jobs.try_enqueue(queued_job)?;
-    Ok(QueuedScoreJobPlan {
-        job: enqueued,
-        tasks: filtered,
-    })
-}
-
-fn read_existing_scores_file(
-    state_dir: &Path,
-    forbidden: &[&Path],
-) -> Result<Option<PersistedScoresFile>, ApiError> {
-    ensure_no_symlink_under(state_dir, Path::new(SCORES_METADATA_FILENAME))?;
-    let target = state_dir.join(SCORES_METADATA_FILENAME);
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut file = match opts.open(&target) {
-        Ok(f) => f,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(ApiError::bad_gateway(
-                "scores_read_failed",
-                err.to_string(),
-                forbidden,
-            ));
-        }
-    };
-    let meta = file
-        .metadata()
-        .map_err(|e| ApiError::bad_gateway("scores_read_failed", e.to_string(), forbidden))?;
-    if !meta.is_file() {
-        return Err(ApiError::bad_request(
-            "symlink_refused",
-            "Persisted score metadata path is not a regular file.",
-        ));
-    }
-    if meta.len() > u64::try_from(MAX_SCORES_METADATA_BYTES).unwrap_or(u64::MAX) {
-        return Err(ApiError::bad_gateway(
-            "scores_file_too_large",
-            "Persisted score metadata exceeds maximum size limit.",
-            forbidden,
-        ));
-    }
-
-    let mut buf = Vec::new();
-    let cap = u64::try_from(MAX_SCORES_METADATA_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-    std::io::Read::by_ref(&mut file)
-        .take(cap)
-        .read_to_end(&mut buf)
-        .map_err(|e| ApiError::bad_gateway("scores_read_failed", e.to_string(), forbidden))?;
-    if buf.len() > MAX_SCORES_METADATA_BYTES {
-        return Err(ApiError::bad_gateway(
-            "scores_file_too_large",
-            "Persisted score metadata exceeds maximum size limit.",
-            forbidden,
-        ));
-    }
-    let parsed: PersistedScoresFile = serde_json::from_slice(&buf).map_err(|e| {
-        ApiError::bad_gateway(
-            "scores_corrupt",
-            format!("Invalid persisted score metadata JSON: {e}"),
-            forbidden,
-        )
-    })?;
-    Ok(Some(parsed))
-}
-
-fn exec_persist_score_metadata(
-    repo: &EnrolledRepository,
-    job_id: &str,
-    scored_at: &str,
-    rescore: bool,
-    entries: Vec<PersistedTaskScoreEntry>,
-) -> Result<(), ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    ensure_no_symlink_under(&repo.state_dir, Path::new(SCORES_METADATA_FILENAME))?;
-
-    let mut doc = read_existing_scores_file(&repo.state_dir, &forbidden)?.unwrap_or_else(|| {
-        PersistedScoresFile {
-            schema_version: SCORES_METADATA_SCHEMA_VERSION,
-            updated_at: scored_at.to_owned(),
-            last_job_id: job_id.to_owned(),
-            tasks: BTreeMap::new(),
-        }
-    });
-    doc.schema_version = SCORES_METADATA_SCHEMA_VERSION;
-    doc.updated_at = scored_at.to_owned();
-    doc.last_job_id = job_id.to_owned();
-    for entry in entries {
-        if rescore || !doc.tasks.contains_key(&entry.task_id) {
-            doc.tasks.insert(entry.task_id.clone(), entry);
-        }
-    }
-
-    let encoded = serde_json::to_vec_pretty(&doc)
-        .map_err(|e| ApiError::bad_gateway("scores_encode_failed", e.to_string(), &forbidden))?;
-    if encoded.len() > MAX_SCORES_METADATA_BYTES {
-        return Err(ApiError::bad_gateway(
-            "scores_file_too_large",
-            "Persisted score metadata exceeds maximum size limit.",
-            &forbidden,
-        ));
-    }
-
-    let suffix = generate_hex_token(8)
-        .map_err(|e| ApiError::bad_gateway("csprng_failed", e.to_string(), &forbidden))?;
-    let tmp_name = format!(".{SCORES_METADATA_FILENAME}.{suffix}.tmp");
-    let tmp_path = repo.state_dir.join(&tmp_name);
-    let mut guard = TempScoreFileGuard::new(tmp_path.clone());
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let mut tmp_file = opts
-        .open(&tmp_path)
-        .map_err(|e| ApiError::bad_gateway("scores_write_failed", e.to_string(), &forbidden))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp_file
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| ApiError::bad_gateway("scores_write_failed", e.to_string(), &forbidden))?;
-    }
-    tmp_file
-        .write_all(&encoded)
-        .and_then(|()| tmp_file.sync_all())
-        .map_err(|e| ApiError::bad_gateway("scores_write_failed", e.to_string(), &forbidden))?;
-    drop(tmp_file);
-
-    ensure_no_symlink_under(&repo.state_dir, Path::new(SCORES_METADATA_FILENAME))?;
-    let target = repo.state_dir.join(SCORES_METADATA_FILENAME);
-    fs::rename(&tmp_path, &target)
-        .map_err(|e| ApiError::bad_gateway("scores_write_failed", e.to_string(), &forbidden))?;
-    guard.disarm();
-    if let Ok(dir) = fs::File::open(&repo.state_dir) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
-}
-
-struct ComputedScoreBatch {
-    scored_at: String,
-    provider_used: String,
-    scored_task_ids: Vec<String>,
-    expansion_queue: Vec<ScoreExpansionCandidateV2>,
-    entries: Vec<PersistedTaskScoreEntry>,
-}
-
-fn compute_score_batch_blocking(
-    repo: &EnrolledRepository,
-    job_id: &str,
-    tasks: &[TaskView],
-) -> Result<ComputedScoreBatch, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let scored_at = Timestamp::now().to_rfc3339_z();
-    let provider_used = "heuristic-deterministic".to_owned();
-
-    let mut prd_descriptions: HashMap<String, HashMap<String, String>> = HashMap::new();
-    for task in tasks {
-        let pid_str = task.prd_id.as_str();
-        if !task.unplanned && !prd_descriptions.contains_key(pid_str) {
-            let mut map = HashMap::new();
-            if let Ok(Some(md)) = read_managed_prd_markdown(&repo.state_dir, pid_str)
-                && let Ok(parsed) = parse_prd(&md)
-            {
-                for pt in parsed.tasks {
-                    map.insert(pt.id.as_str().to_owned(), pt.description);
-                }
-            }
-            prd_descriptions.insert(pid_str.to_owned(), map);
-        }
-    }
-
-    let mut scored_task_ids = Vec::with_capacity(tasks.len());
-    let mut expansion_queue = Vec::new();
-    let mut entries = Vec::with_capacity(tasks.len());
-    for task in tasks {
-        let bare_id = task.task_id.bare_part();
-        let description = prd_descriptions
-            .get(task.prd_id.as_str())
-            .and_then(|m| m.get(bare_id))
-            .cloned()
-            .unwrap_or_default();
-        let s = score_task(&ScoringInput {
-            title: task.title.clone(),
-            description,
-            likely_files: task.conflict_files.clone(),
-            dependencies: task.depends_on.clone(),
-            conflict_groups: task.conflict_groups.clone(),
-            acceptance_criteria: task.acceptance_criteria.clone(),
-        });
-        let tid_str = task.task_id.to_string();
-        scored_task_ids.push(tid_str.clone());
-        if let Some(c) = s.complexity
-            && c >= 4
-        {
-            expansion_queue.push(ScoreExpansionCandidateV2 {
-                task_id: tid_str.clone(),
-                title: task.title.clone(),
-                complexity: u64::from(c),
-                suggested_subtasks: 2,
-                depth: 1,
-            });
-        }
-        entries.push(PersistedTaskScoreEntry {
-            task_id: tid_str,
-            prd_id: task.prd_id.to_string(),
-            job_id: job_id.to_owned(),
-            scored_at: scored_at.clone(),
-            provider_used: provider_used.clone(),
-            complexity: s.complexity,
-            parallelizability: s.parallelizability,
-            context_load: s.context_load,
-            blast_radius: s.blast_radius,
-            review_risk: s.review_risk,
-            agent_suitability: s.agent_suitability,
-            explanation: sanitize_message(&s.explanation, &forbidden),
-            blast_radius_confirmed: s.blast_radius_confirmed,
-            review_risk_confirmed: s.review_risk_confirmed,
-        });
-    }
-
-    Ok(ComputedScoreBatch {
-        scored_at,
-        provider_used,
-        scored_task_ids,
-        expansion_queue,
-        entries,
-    })
-}
-
-/// Execute a queued scoring job asynchronously under the bounded concurrency semaphore,
-/// optionally refining scores via the bounded local harness CLI runner when `use_llm == true`,
-/// persist score metadata through the single-writer actor, update [`ScoreJobRegistry`],
-/// and broadcast live `event: score_job` SSE notifications (`T005.2`, `T011.2`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_background_score_job(
-    repo: EnrolledRepository,
-    plan: QueuedScoreJobPlan,
-    writer: WriteActorHandle,
-    score_jobs: Arc<ScoreJobRegistry>,
-    host_logs: Arc<HostLogRing>,
-    execution_runner: Arc<LocalExecutionRunner>,
-    execution_path_override: Option<OsString>,
-    resolved_harness: Option<LocalHarnessCli>,
-    settings_path: PathBuf,
-    actor: Option<String>,
-    frontier_tx: broadcast::Sender<FrontierNotification>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let QueuedScoreJobPlan { mut job, tasks } = plan;
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-
-    let fail_job = |job: &mut ScoreJobStatusV2, code: &str, message: &str| {
-        job.state = ScoreJobStateV2::Failed;
-        job.finished_at = Some(Timestamp::now().to_rfc3339_z());
-        job.error_code = Some(code.chars().take(128).collect());
-        job.error_message = Some(sanitize_message(message, &forbidden));
-        score_jobs.upsert(job.clone());
-        host_logs.record_with_forbidden_paths(
-            HostLogSourceV2::ScoreJob,
-            HostLogLevelV2::Error,
-            "score.failed",
-            Some(repo.id.clone()),
-            Some(repo.label.clone()),
-            actor.clone(),
-            Some(job.job_id.clone()),
-            job.error_message
-                .as_deref()
-                .unwrap_or("Background scoring job failed."),
-            &forbidden,
-        );
-        emit_frontier(&frontier_tx, Some(&repo.id), "score_job");
-    };
-
-    let slots = score_jobs.concurrency_semaphore();
-    let permit = loop {
-        if *shutdown_rx.borrow() {
-            fail_job(
-                &mut job,
-                "server_shutdown",
-                "Server stopped before scoring started.",
-            );
-            return;
-        }
-        tokio::select! {
-            biased;
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    fail_job(
-                        &mut job,
-                        "server_shutdown",
-                        "Server stopped before scoring started.",
-                    );
-                    return;
-                }
-            }
-            res = Arc::clone(&slots).acquire_owned() => match res {
-                Ok(p) => break p,
-                Err(_) => {
-                    fail_job(
-                        &mut job,
-                        "server_shutdown",
-                        "Score worker pool is closed.",
-                    );
-                    return;
-                }
-            }
-        }
-    };
-
-    if *shutdown_rx.borrow() {
-        drop(permit);
-        fail_job(
-            &mut job,
-            "server_shutdown",
-            "Server stopped before scoring started.",
-        );
-        return;
-    }
-
-    job.state = ScoreJobStateV2::Running;
-    job.started_at = Some(Timestamp::now().to_rfc3339_z());
-    score_jobs.upsert(job.clone());
-    emit_frontier(&frontier_tx, Some(&repo.id), "score_job");
-
-    let repo_for_score = repo.clone();
-    let job_id_for_score = job.job_id.clone();
-    let tasks_for_score = tasks.clone();
-    let computed = tokio::task::spawn_blocking(move || {
-        compute_score_batch_blocking(&repo_for_score, &job_id_for_score, &tasks_for_score)
-    })
-    .await;
-
-    let mut batch = match computed {
-        Ok(Ok(b)) => b,
-        Ok(Err(err)) => {
-            drop(permit);
-            fail_job(&mut job, &err.code, &err.message);
-            return;
-        }
-        Err(join_err) => {
-            drop(permit);
-            fail_job(
-                &mut job,
-                "score_failed",
-                &format!("Background scoring worker aborted: {join_err}"),
-            );
-            return;
-        }
-    };
-
-    if job.use_llm {
-        let harness = if let Some(pinned) = resolved_harness {
-            pinned
-        } else {
-            let settings_for_load = settings_path.clone();
-            let eff_path_for_resolve = execution_path_override
-                .clone()
-                .or_else(|| std::env::var_os("PATH"));
-            let job_provider = job.provider;
-            match tokio::task::spawn_blocking(move || {
-                let settings_provider = load_global_settings(&settings_for_load)
-                    .ok()
-                    .and_then(|(s, _)| s.llm_provider);
-                resolve_llm_provider_to_cli(
-                    job_provider,
-                    settings_provider,
-                    eff_path_for_resolve.as_deref(),
-                )
-            })
-            .await
-            {
-                Ok(Ok(h)) => h,
-                Ok(Err(err)) => {
-                    drop(permit);
-                    fail_job(&mut job, &err.code, &err.message);
-                    return;
-                }
-                Err(join_err) => {
-                    drop(permit);
-                    fail_job(
-                        &mut job,
-                        "score_failed",
-                        &format!("Background provider probe worker aborted: {join_err}"),
-                    );
-                    return;
-                }
-            }
-        };
-
-        let prompt = build_score_llm_prompt(&tasks, &batch.entries);
-        let mut exec_req = ExecutionRequest::new(harness, prompt);
-        exec_req.model = job.model.clone();
-        exec_req.thinking = map_reasoning_effort_to_thinking(job.reasoning_effort);
-        exec_req.cwd = Some(repo.repo_root.clone());
-        exec_req.repository_id = Some(repo.id.clone());
-        exec_req.repository_label = Some(repo.label.clone());
-        exec_req.actor = actor.clone();
-        exec_req.task_id = Some(job.job_id.clone());
-        exec_req.timeout = Duration::from_secs(DEFAULT_EXECUTION_TIMEOUT_SECS);
-        exec_req.path_override = execution_path_override;
-        exec_req.forbidden_paths = vec![repo.repo_root.clone(), repo.state_dir.clone()];
-
-        match execution_runner.run(exec_req, shutdown_rx.clone()).await {
-            Ok(run_res) => {
-                let provider_tag = format!("local-cli:{}", harness.binary_name());
-                apply_llm_score_overrides(
-                    &mut batch,
-                    &tasks,
-                    &run_res.stdout,
-                    &provider_tag,
-                    &forbidden,
-                );
-            }
-            Err(exec_err) => {
-                drop(permit);
-                let api_err = exec_err.to_api_error();
-                fail_job(&mut job, &api_err.code, &api_err.message);
-                return;
-            }
-        }
-    }
-
-    if *shutdown_rx.borrow() {
-        drop(permit);
-        fail_job(
-            &mut job,
-            "server_shutdown",
-            "Server stopped before scoring persisted.",
-        );
-        return;
-    }
-
-    let persist_repo = repo.clone();
-    let persist_job_id = job.job_id.clone();
-    let persist_scored_at = batch.scored_at.clone();
-    let rescore = job.rescore;
-    let persist_entries = batch.entries;
-    if let Err(err) = writer
-        .execute(|reply| WriteCommand::PersistScoreMetadata {
-            repo: persist_repo,
-            job_id: persist_job_id,
-            scored_at: persist_scored_at,
-            rescore,
-            entries: persist_entries,
-            reply,
-        })
-        .await
-    {
-        drop(permit);
-        fail_job(&mut job, &err.code, &err.message);
-        return;
-    }
-
-    job.state = ScoreJobStateV2::Succeeded;
-    job.finished_at = Some(Timestamp::now().to_rfc3339_z());
-    job.scored_count = u64::try_from(batch.scored_task_ids.len()).unwrap_or(u64::MAX);
-    job.scored_task_ids = batch.scored_task_ids;
-    let provider_label = batch.provider_used.clone();
-    job.provider_used = Some(batch.provider_used);
-    job.expansion_queue = batch.expansion_queue;
-    score_jobs.upsert(job.clone());
-    host_logs.record_with_forbidden_paths(
-        HostLogSourceV2::ScoreJob,
-        HostLogLevelV2::Info,
-        "score.succeeded",
-        Some(repo.id.clone()),
-        Some(repo.label.clone()),
-        actor,
-        Some(job.job_id.clone()),
-        &format!(
-            "Scoring job completed via {} ({} task(s)).",
-            provider_label, job.scored_count
-        ),
-        &forbidden,
-    );
-    emit_frontier(&frontier_tx, Some(&repo.id), "score_job");
-    drop(permit);
 }
 
 fn exec_prepare_execution_context(
@@ -2321,14 +1430,13 @@ fn exec_prepare_execution_context(
     })
 }
 
-/// Resolve an API v2 [`LlmProviderNameV2`] (or settings fallback / first available local CLI)
+/// Resolve an API v2 [`LlmProviderNameV2`] (or the first available local CLI)
 /// strictly to an allowlisted [`LocalHarnessCli`] (`claude`, `codex`, `agy`, `pi`).
 ///
 /// Rejects direct API providers (`openai`, `anthropic`, `bedrock`, `custom`) fail-closed (`400`)
 /// so `anvil-server` never invokes non-allowlisted backends or depends on `reqwest`/`oauth2`.
 pub(crate) fn resolve_llm_provider_to_cli(
     explicit: Option<LlmProviderNameV2>,
-    settings_provider: Option<LlmProviderNameV2>,
     path_var: Option<&OsStr>,
 ) -> Result<LocalHarnessCli, ApiError> {
     let map_provider = |p: LlmProviderNameV2| -> Result<Option<LocalHarnessCli>, ApiError> {
@@ -2347,33 +1455,24 @@ pub(crate) fn resolve_llm_provider_to_cli(
         }
     };
 
-    if let Some(p) = explicit {
-        if let Some(cli) = map_provider(p)? {
-            return Ok(cli);
-        }
-    } else if let Some(sp) = settings_provider
-        && let Ok(Some(cli)) = map_provider(sp)
+    if let Some(p) = explicit
+        && let Some(cli) = map_provider(p)?
     {
         return Ok(cli);
     }
 
-    let caps = probe_harness_capabilities(path_var);
-    if let Some(first) = caps.into_iter().find(|c| c.available) {
-        return Ok(first.harness);
-    }
-    Ok(LocalHarnessCli::Claude)
+    Ok(probe_local_cli_binaries(path_var).automatic_harness())
 }
 
 /// Resolve an optional free-form execution provider string strictly against the closed local CLI allowlist.
 pub(crate) fn resolve_execution_provider_to_cli(
     explicit: Option<&str>,
-    settings_provider: Option<LlmProviderNameV2>,
     path_var: Option<&OsStr>,
 ) -> Result<LocalHarnessCli, ApiError> {
     if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return LocalHarnessCli::parse(raw).map_err(|e| e.to_api_error());
     }
-    resolve_llm_provider_to_cli(None, settings_provider, path_var)
+    resolve_llm_provider_to_cli(None, path_var)
 }
 
 /// Map API v2 reasoning effort enum to a validated `LocalHarnessCli` thinking token.
@@ -2469,26 +1568,6 @@ pub(crate) fn build_plan_llm_prompt(
     prompt
 }
 
-fn build_score_llm_prompt(tasks: &[TaskView], baseline: &[PersistedTaskScoreEntry]) -> String {
-    let mut prompt = String::from(
-        "Anvil bounded read-only task scoring pass.\n\
-         Return a JSON object `{\"scores\":[{\"task_id\":\"...\",\"complexity\":1..5,\"parallelizability\":1..5,\"context_load\":1..5,\"blast_radius\":1..5,\"review_risk\":1..5,\"agent_suitability\":1..5,\"explanation\":\"...\"}]}`.\n\
-         Only score task_ids listed below.\n\nScoped tasks:\n",
-    );
-    for (task, base) in tasks.iter().zip(baseline.iter()).take(128) {
-        let title: String = task.title.chars().take(160).collect();
-        prompt.push_str(&format!(
-            "- {} | title={} | files={} | deps={} | baseline_complexity={:?}\n",
-            task.task_id,
-            title,
-            task.conflict_files.len(),
-            task.depends_on.len(),
-            base.complexity
-        ));
-    }
-    prompt
-}
-
 /// Extract a JSON object from raw or markdown-fenced CLI output without backtracking.
 pub(crate) fn extract_json_object_from_output(raw: &str) -> Option<Value> {
     let trimmed = raw.trim();
@@ -2524,104 +1603,6 @@ pub(crate) fn extract_json_object_from_output(raw: &str) -> Option<Value> {
         }
     }
     None
-}
-
-fn clamp_score_dim(val: Option<&Value>) -> Option<u8> {
-    let n = val?.as_u64()?;
-    let clamped = n.clamp(1, 5);
-    u8::try_from(clamped).ok()
-}
-
-fn apply_llm_score_overrides(
-    batch: &mut ComputedScoreBatch,
-    tasks: &[TaskView],
-    raw_stdout: &str,
-    provider_tag: &str,
-    forbidden: &[&Path],
-) {
-    batch.provider_used = provider_tag.to_owned();
-    for entry in &mut batch.entries {
-        entry.provider_used = provider_tag.to_owned();
-    }
-
-    if let Some(root) = extract_json_object_from_output(raw_stdout)
-        && let Some(items) = root.get("scores").and_then(Value::as_array)
-    {
-        let mut by_tid: HashMap<String, &Value> = HashMap::new();
-        for item in items.iter().take(256) {
-            if let Some(tid) = item.get("task_id").and_then(Value::as_str) {
-                by_tid.insert(tid.trim().to_owned(), item);
-            }
-        }
-        // Only allow bare-suffix fallback when the bare suffix uniquely identifies a single
-        // entry in `batch.entries`, preventing cross-PRD contamination on `all_prds: true` runs.
-        let mut bare_counts: HashMap<String, usize> = HashMap::with_capacity(batch.entries.len());
-        for entry in &batch.entries {
-            let bare = entry
-                .task_id
-                .split_once(':')
-                .map_or(entry.task_id.as_str(), |(_, b)| b);
-            *bare_counts.entry(bare.to_owned()).or_insert(0) += 1;
-        }
-        for entry in &mut batch.entries {
-            let matched = by_tid.get(&entry.task_id).or_else(|| {
-                let (_, bare) = entry.task_id.split_once(':')?;
-                if bare_counts.get(bare).copied().unwrap_or(0) == 1 {
-                    by_tid.get(bare)
-                } else {
-                    None
-                }
-            });
-            if let Some(item) = matched {
-                if let Some(v) = clamp_score_dim(item.get("complexity")) {
-                    entry.complexity = Some(v);
-                }
-                if let Some(v) = clamp_score_dim(item.get("parallelizability")) {
-                    entry.parallelizability = Some(v);
-                }
-                if let Some(v) = clamp_score_dim(item.get("context_load")) {
-                    entry.context_load = Some(v);
-                }
-                if let Some(v) = clamp_score_dim(item.get("blast_radius")) {
-                    entry.blast_radius = Some(v);
-                }
-                if let Some(v) = clamp_score_dim(item.get("review_risk")) {
-                    entry.review_risk = Some(v);
-                }
-                if let Some(v) = clamp_score_dim(item.get("agent_suitability")) {
-                    entry.agent_suitability = Some(v);
-                }
-                if let Some(exp) = item.get("explanation").and_then(Value::as_str)
-                    && !exp.trim().is_empty()
-                {
-                    entry.explanation = sanitize_message(exp.trim(), forbidden);
-                }
-            }
-        }
-    }
-
-    let titles: HashMap<String, &str> = tasks
-        .iter()
-        .map(|t| (t.task_id.to_string(), t.title.as_str()))
-        .collect();
-    batch.expansion_queue.clear();
-    for entry in &batch.entries {
-        if let Some(c) = entry.complexity
-            && c >= 4
-        {
-            batch.expansion_queue.push(ScoreExpansionCandidateV2 {
-                task_id: entry.task_id.clone(),
-                title: titles
-                    .get(&entry.task_id)
-                    .copied()
-                    .unwrap_or_default()
-                    .to_owned(),
-                complexity: u64::from(c),
-                suggested_subtasks: 2,
-                depth: 1,
-            });
-        }
-    }
 }
 
 fn sanitize_proposed_rel_path(raw: &str) -> Option<String> {
@@ -2788,151 +1769,4 @@ pub(crate) fn parse_llm_proposed_plan_tasks(
     }
 
     (proposed, warnings)
-}
-
-fn exec_confirm_settings_update(
-    settings_path: &std::path::Path,
-    request: &SettingsUpdatePreviewRequestV2,
-    expected_config_digest: &str,
-) -> Result<SettingsUpdateOutcomeV2, ApiError> {
-    let (current, exists) = load_global_settings(settings_path)?;
-    let live_digest = current.config_digest(exists)?;
-    if live_digest != expected_config_digest {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "Global settings changed since preview. Preview again.",
-        ));
-    }
-    let (next, updated_keys) = validate_and_apply_settings_patch(&current, request)?;
-    save_global_settings(settings_path, &next)?;
-    let settings = next.to_response(true, true)?;
-    Ok(SettingsUpdateOutcomeV2 {
-        api_version: API_V2_VERSION.to_owned(),
-        updated_keys,
-        settings,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unplanned_scoring_ignores_markdown_named_after_the_synthetic_owner()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let repo = EnrolledRepository::new(
-            "Scoring",
-            dir.path().to_owned(),
-            dir.path().join(".anvil-rs"),
-            "scoring",
-        );
-        let actor = ActorId::new("operator")?;
-        let now = Timestamp::now();
-        let store = Store::init(
-            &repo.state_dir,
-            anvil_core::ProjectId::new("scoring")?,
-            "Scoring",
-            actor.clone(),
-            now,
-            anvil_core::EvidenceGatePolicy::default(),
-        )?;
-        let id = store.add_small_task("Standalone", "cargo test", &[], actor, now)?;
-        let task = store.get_task(&id)?;
-        let score = || {
-            compute_score_batch_blocking(&repo, "score", std::slice::from_ref(&task))
-                .map(|batch| batch.entries[0].complexity)
-                .map_err(|error| format!("{error:?}"))
-        };
-        let before = score()?;
-        std::fs::create_dir_all(repo.state_dir.join("prds"))?;
-        let markdown = "# Project: Unrelated
-
-## Summary
-Example.
-
-## Goals
-- Check scoring.
-
-## Requirements
-- R001: Score the correct task.
-
-## Features
-### F001: Scoring
-**Requirements:** R001
-
-## Tasks
-### T001: Different task
-**Feature:** F001
-
-Refactor the architecture.
-";
-        assert_eq!(parse_prd(markdown)?.tasks.len(), 1);
-        std::fs::write(store.managed_prd_path(&task.prd_id), markdown)?;
-        assert_eq!(score()?, before);
-        Ok(())
-    }
-
-    fn mk_entry(task_id: &str, prd_id: &str, complexity: u8) -> PersistedTaskScoreEntry {
-        PersistedTaskScoreEntry {
-            task_id: task_id.to_owned(),
-            prd_id: prd_id.to_owned(),
-            job_id: "job-1".to_owned(),
-            scored_at: "2026-12-09T00:00:00Z".to_owned(),
-            provider_used: "heuristic-deterministic".to_owned(),
-            complexity: Some(complexity),
-            parallelizability: Some(3),
-            context_load: Some(2),
-            blast_radius: Some(2),
-            review_risk: Some(2),
-            agent_suitability: Some(4),
-            explanation: "baseline".to_owned(),
-            blast_radius_confirmed: false,
-            review_risk_confirmed: false,
-        }
-    }
-
-    #[test]
-    fn apply_llm_score_overrides_prevents_cross_prd_bare_id_contamination() {
-        let mut batch = ComputedScoreBatch {
-            scored_at: "2026-12-09T00:00:00Z".to_owned(),
-            provider_used: "heuristic-deterministic".to_owned(),
-            scored_task_ids: vec![
-                "T001".to_owned(),
-                "auth:T001".to_owned(),
-                "billing:T002".to_owned(),
-                "auth:T003".to_owned(),
-                "billing:T003".to_owned(),
-            ],
-            expansion_queue: Vec::new(),
-            entries: vec![
-                mk_entry("T001", "PRD-default", 2),
-                mk_entry("auth:T001", "PRD-auth", 2),
-                mk_entry("billing:T002", "PRD-billing", 2),
-                mk_entry("auth:T003", "PRD-auth", 2),
-                mk_entry("billing:T003", "PRD-billing", 2),
-            ],
-        };
-
-        // Bare "T001" collides with `T001` + `auth:T001` -> only exact match `T001` updates.
-        // Bare "T002" uniquely identifies `billing:T002` -> allowed via unique bare fallback.
-        // Bare "T003" collides with `auth:T003` + `billing:T003` -> neither updates.
-        let stdout = r#"{"scores":[
-            {"task_id":"T001","complexity":5,"explanation":"default-only"},
-            {"task_id":"T002","complexity":4,"explanation":"unique-billing-t2"},
-            {"task_id":"T003","complexity":5,"explanation":"ambiguous-t3"}
-        ]}"#;
-        apply_llm_score_overrides(&mut batch, &[], stdout, "local-cli:claude", &[]);
-
-        assert_eq!(batch.entries[0].complexity, Some(5));
-        assert_eq!(batch.entries[0].explanation, "default-only");
-        assert_eq!(batch.entries[1].complexity, Some(2));
-        assert_eq!(batch.entries[1].explanation, "baseline");
-        assert_eq!(batch.entries[2].complexity, Some(4));
-        assert_eq!(batch.entries[2].explanation, "unique-billing-t2");
-        assert_eq!(batch.entries[3].complexity, Some(2));
-        assert_eq!(batch.entries[3].explanation, "baseline");
-        assert_eq!(batch.entries[4].complexity, Some(2));
-        assert_eq!(batch.entries[4].explanation, "baseline");
-    }
 }

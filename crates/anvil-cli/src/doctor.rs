@@ -567,17 +567,14 @@ pub fn handle_doctor(
             "config",
             Severity::Ok,
             format!(
-                "config valid (lease={}s, max_age={}s, heartbeat={}s, strict_gate={})",
+                "config valid (lease={}s, timeout={}s, strict_gate={})",
                 ws.config.default_lease_secs,
-                ws.config.max_claim_age_secs,
-                ws.config.default_heartbeat_secs,
+                ws.config.max_command_timeout_secs,
                 ws.config.evidence_gate.strict_evidence_gate,
             ),
             json!({
                 "default_lease_secs": ws.config.default_lease_secs,
-                "max_claim_age_secs": ws.config.max_claim_age_secs,
-                "default_heartbeat_secs": ws.config.default_heartbeat_secs,
-                "lease_warning_secs": ws.config.lease_warning_secs,
+                "max_command_timeout_secs": ws.config.max_command_timeout_secs,
                 "strict_evidence_gate": ws.config.evidence_gate.strict_evidence_gate,
                 "capture_evidence": ws.config.capture_evidence,
             }),
@@ -599,11 +596,7 @@ pub fn handle_doctor(
             let err_msg = redact_text(&cfg_err.to_string());
             findings.push(DoctorFinding::new(
                 "config",
-                if is_security_violation {
-                    Severity::Error
-                } else {
-                    Severity::Warning
-                },
+                Severity::Error,
                 format!("config.yaml failed to load; defaults used for diagnosis: {err_msg}"),
                 json!({
                     "error": err_msg,
@@ -824,7 +817,7 @@ fn probe_claims(ro: &ReadOnlyStore, now: Timestamp, findings: &mut Vec<DoctorFin
                     "claims",
                     Severity::Error,
                     format!(
-                        "{} stale/expired active claim(s) detected out of {} active (run `anvil-rs reap`)",
+                        "{} stale/expired active claim(s) detected out of {} active. A successful `anvil-rs claim <task>` automatically reaps eligible expired leases.",
                         stale.len(),
                         active.len()
                     ),

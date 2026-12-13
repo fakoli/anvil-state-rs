@@ -70,8 +70,7 @@ fn task_select_columns(conn: &Connection) -> Result<String, StoreError> {
 }
 
 // Historical v2 projections may be read without first opening them for migration.
-fn claim_select_columns(conn: &Connection) -> Result<String, StoreError> {
-    let cols = schema::table_column_names(conn, "claims")?;
+fn claim_select_columns(cols: &BTreeSet<String>) -> String {
     let branch = if cols.contains("branch") {
         "c.branch"
     } else {
@@ -82,13 +81,13 @@ fn claim_select_columns(conn: &Connection) -> Result<String, StoreError> {
     } else {
         "NULL"
     };
-    Ok(format!(
+    format!(
         "c.claim_id, c.task_id, c.prd_id, c.holder, c.status, c.generation, \
          c.harness_name, c.session_id, c.session_tag, c.worktree_kind, {branch}, \
          c.claimed_at, c.lease_expires_at, c.max_expires_at, c.last_progress_seq, \
          c.last_renewed_progress_seq, c.renewed_count, c.conflict_files_json, \
          c.conflict_groups_json, c.updated_at, {context}"
-    ))
+    )
 }
 
 /// Open and configure a v2 SQLite projection connection (WAL, `foreign_keys = ON`, `busy_timeout`).
@@ -2094,7 +2093,7 @@ fn decode_claim_row(row: RawClaimRow) -> Result<ClaimView, StoreError> {
 }
 
 pub(crate) fn load_claim(conn: &Connection, claim_id: &ClaimId) -> Result<ClaimView, StoreError> {
-    let cols = claim_select_columns(conn)?;
+    let cols = claim_select_columns(&schema::table_column_names(conn, "claims")?);
     let sql = format!("SELECT {cols} FROM claims c WHERE claim_id = ?1");
     let row = conn
         .query_row(&sql, params![claim_id.as_str()], read_raw_claim_row)
@@ -2111,8 +2110,13 @@ pub(crate) fn latest_claim_for_task(
     task_id: &TaskId,
     require_checkout: bool,
 ) -> Result<Option<ClaimView>, StoreError> {
-    let cols = claim_select_columns(conn)?;
+    let columns = schema::table_column_names(conn, "claims")?;
+    let cols = claim_select_columns(&columns);
     let checkout_filter = if require_checkout {
+        // Read-only v2 projections may predate checkout tracking.
+        if !columns.contains("git_context_json") {
+            return Ok(None);
+        }
         " AND c.git_context_json IS NOT NULL"
     } else {
         ""
@@ -2126,14 +2130,16 @@ pub(crate) fn latest_claim_for_task(
         .transpose()
 }
 
-pub(crate) fn checkout_overlaps(
-    git: &anvil_core::ClaimGitContext,
+/// Compare a planned or recorded checkout against a live Git reservation.
+pub fn checkout_overlaps(
+    repository_id: &str,
+    worktree_root: &std::ffi::OsStr,
     branch: Option<&str>,
     other: &anvil_core::ClaimGitContext,
     other_branch: Option<&str>,
 ) -> bool {
-    git.repository_id == other.repository_id
-        && (git.worktree_root == other.worktree_root
+    repository_id == other.repository_id
+        && (worktree_root == std::ffi::OsStr::new(&other.worktree_root)
             || (branch.is_some() && branch == other_branch))
 }
 
@@ -2167,7 +2173,8 @@ pub(crate) fn check_checkout_available(
     while let Some(row) = rows.next()? {
         let active: anvil_core::ClaimGitContext = serde_json::from_str(&row.get::<_, String>(3)?)?;
         if checkout_overlaps(
-            git,
+            &git.repository_id,
+            git.worktree_root.as_ref(),
             branch,
             &active,
             row.get::<_, Option<String>>(2)?.as_deref(),
@@ -2183,7 +2190,7 @@ pub(crate) fn check_checkout_available(
 }
 
 pub(crate) fn list_claims(conn: &Connection) -> Result<Vec<ClaimView>, StoreError> {
-    let cols = claim_select_columns(conn)?;
+    let cols = claim_select_columns(&schema::table_column_names(conn, "claims")?);
     let sql = format!("SELECT {cols} FROM claims c ORDER BY claim_id ASC");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], read_raw_claim_row)?;
@@ -2635,7 +2642,7 @@ fn filter_active_claims(
     now: Timestamp,
     stale: bool,
 ) -> Result<Vec<ClaimView>, StoreError> {
-    let cols = claim_select_columns(conn)?;
+    let cols = claim_select_columns(&schema::table_column_names(conn, "claims")?);
     let sql = format!(
         "SELECT {cols}, t.status NOT IN ('accepted', 'done', 'closed') AS reapable
          FROM claims c

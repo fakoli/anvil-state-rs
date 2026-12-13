@@ -23,7 +23,7 @@ pub struct McpArgs {
     pub harness: Option<String>,
 }
 
-fn mcp_stderr_error(message: &str) -> CommandOutput {
+pub(crate) fn mcp_stderr_error(message: &str) -> CommandOutput {
     const MAX_LEN: usize = 512;
     let redacted = redact_text(message);
     let bounded = if redacted.len() <= MAX_LEN {

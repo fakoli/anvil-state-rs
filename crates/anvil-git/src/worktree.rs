@@ -1022,17 +1022,9 @@ pub fn plan_claim_isolation(
     })
 }
 
-/// Resolve the project's default branch independently of the caller's checkout.
-/// Discovery and fetch share one ten-second budget. Fetch the objects without
-/// updating local branches or sharing a mutable FETCH_HEAD with concurrent claims.
-pub fn resolve_claim_base(
-    repo: &GitRepo,
-    config: &GitCommandConfig,
-) -> Result<ClaimBase, GitError> {
-    config.validate()?;
+fn claim_base_sources(repo: &GitRepo) -> Result<(Option<String>, Option<String>), GitError> {
     let remotes = repo.repo.remote_names();
     let branch = local_default_branch(repo, &remotes)?;
-    let local = |advertised, reason| local_claim_base(repo, advertised, branch.as_deref(), reason);
     // A configured upstream takes precedence over the checkout's tracking branch,
     // push defaults and an origin fork. Never pass a raw branch.*.remote to Git.
     let upstream = branch
@@ -1045,12 +1037,38 @@ pub fn resolve_claim_base(
             .and_then(|name| std::str::from_utf8(name).ok()),
         None => None,
     };
-    let Some(remote) = remote.filter(|name| {
-        gix::remote::name::validated(*name).is_ok()
-            && repo.repo.try_find_remote(*name).is_some_and(|result| {
-                result.is_ok_and(|remote| remote.url(Direction::Fetch).is_some())
-            })
-    }) else {
+    let remote = remote
+        .filter(|name| {
+            gix::remote::name::validated(*name).is_ok()
+                && repo.repo.try_find_remote(*name).is_some_and(|result| {
+                    result.is_ok_and(|remote| remote.url(Direction::Fetch).is_some())
+                })
+        })
+        .map(str::to_owned);
+    Ok((branch, remote))
+}
+
+/// Check what can be established offline. Only preparation contacts a remote.
+fn check_claim_base_available(repo: &GitRepo, assertion: Option<&str>) -> Result<(), GitError> {
+    let (branch, remote) = claim_base_sources(repo)?;
+    if remote.is_none() {
+        let base = local_claim_base(repo, None, branch.as_deref(), ClaimBaseFallback::NoRemote)?;
+        check_requested_base(repo, assertion, &base)?;
+    }
+    Ok(())
+}
+
+/// Resolve the project's default branch independently of the caller's checkout.
+/// Discovery and fetch share one ten-second budget. Fetch the objects without
+/// updating local branches or sharing a mutable FETCH_HEAD with concurrent claims.
+pub fn resolve_claim_base(
+    repo: &GitRepo,
+    config: &GitCommandConfig,
+) -> Result<ClaimBase, GitError> {
+    config.validate()?;
+    let (branch, remote) = claim_base_sources(repo)?;
+    let local = |advertised, reason| local_claim_base(repo, advertised, branch.as_deref(), reason);
+    let Some(remote) = remote.as_deref() else {
         return local(None, ClaimBaseFallback::NoRemote);
     };
     let mut config = config.clone();
@@ -1307,12 +1325,49 @@ fn local_claim_base(
     ))
 }
 
-/// Prepare an isolated checkout for a new claim, or resume the same task's
-/// registered worktree. Never infer custody from a matching path or branch.
-pub fn prepare_claim_worktree(
+/// Check local claim prerequisites without fetching, creating or moving a checkout.
+/// A stale or occupied destination disqualifies only that task. Report other I/O failures.
+pub fn available_claim_checkout(
     repo: &GitRepo,
     request: &ClaimWorktreeRequest,
-) -> Result<PreparedClaimWorktree, GitError> {
+) -> Result<Option<ClaimIsolationPlan>, GitError> {
+    match inspect_claim_checkout(repo, request) {
+        Ok((plan, existing)) => {
+            if let Some(managed) = &existing
+                && managed.status(&StatusOptions::default())?.truncated
+            {
+                return Ok(None);
+            }
+            // HEAD and relative revisions are local to the checkout being resumed.
+            check_claim_base_available(
+                existing.as_ref().unwrap_or(repo),
+                request.base_ref.as_deref(),
+            )?;
+            Ok(Some(plan))
+        }
+        Err(error @ (GitError::InvalidInput(_) | GitError::WorktreeAlreadyExists { .. }))
+            if request.isolation.mode == ClaimIsolationMode::SharedTree
+                || request.isolation.custom_worktree_path.is_some() =>
+        {
+            Err(error)
+        }
+        Err(
+            GitError::DirtySharedTree { .. }
+            | GitError::BranchAlreadyExists { .. }
+            | GitError::WorktreeAlreadyExists { .. }
+            | GitError::UnbornHead { .. }
+            | GitError::InvalidInput(_),
+        ) => Ok(None),
+        Err(GitError::NotARepository { .. }) if request.previous.is_some() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+// Claim repeats this inspection even when the task came from an offer.
+fn inspect_claim_checkout(
+    repo: &GitRepo,
+    request: &ClaimWorktreeRequest,
+) -> Result<(ClaimIsolationPlan, Option<GitRepo>), GitError> {
     request.git_config.validate()?;
     claim_path(repo.canonical_repo_root())?;
     if let Some(target) = &request.isolation.custom_worktree_path {
@@ -1321,7 +1376,7 @@ pub fn prepare_claim_worktree(
     if let Some(diagnostic) = inspect_git_mount_health(repo.worktree_root()) {
         return Err(GitError::MountDiagnostic(Box::new(diagnostic)));
     }
-    let plan = plan_claim_isolation(repo, &request.isolation)?;
+    let mut plan = plan_claim_isolation(repo, &request.isolation)?;
     if let Some(previous) = &request.previous {
         if request.isolation.mode == ClaimIsolationMode::SharedTree
             || (request.isolation.custom_worktree_path.is_some()
@@ -1332,25 +1387,41 @@ pub fn prepare_claim_worktree(
             ));
         }
         let existing = verified_managed_checkout(repo, previous, &request.isolation.task_id)?;
-        return prepare_existing_checkout(&existing, request, IsolationAction::ReuseAnvilWorktree);
+        plan.action = IsolationAction::ReuseAnvilWorktree;
+        plan.target_path.clone_from(&previous.worktree_root);
+        plan.branch = Some(previous.branch.clone());
+        plan.target_worktree_kind = WorktreeKind::AnvilManaged;
+        plan.auto_enabled_worktree = false;
+        return Ok((plan, Some(existing)));
     }
     if plan.action == IsolationAction::ReuseLinkedHarness {
         verify_linked_checkout(repo, repo, &plan.target_path)?;
-        return prepare_existing_checkout(repo, request, plan.action);
+        require_clean_checkout(repo, StatusOptions::default())?;
+        let branch = plan.branch.as_deref().ok_or_else(|| {
+            GitError::InvalidInput(
+                "the worktree has no branch. Switch to its branch and retry the claim".to_owned(),
+            )
+        })?;
+        verified_branch_tip(repo, branch)?;
+        return Ok((plan, None));
     }
 
-    let branch = plan.branch.ok_or_else(|| {
+    let branch = plan.branch.as_deref().ok_or_else(|| {
         GitError::InvalidInput("missing branch name for worktree creation".to_owned())
     })?;
-    validate_branch_for_creation(repo, &branch)?;
-    let base = requested_claim_base(repo, request)?;
+    validate_branch_for_creation(repo, branch)?;
+    plan.target_path = fresh_claim_target(repo, &plan.target_path)?;
+    Ok((plan, None))
+}
+
+fn fresh_claim_target(repo: &GitRepo, path: &Path) -> Result<PathBuf, GitError> {
     let target = validate_target_path_for_creation(
-        &plan.target_path,
+        path,
         repo.canonical_repo_root(),
         repo.git_dir(),
         repo.git_common_dir(),
     )?;
-    let path = claim_path(&target)?;
+    claim_path(&target)?;
     if repo
         .list_linked_worktrees()?
         .iter()
@@ -1360,6 +1431,26 @@ pub fn prepare_claim_worktree(
             "choose a destination outside existing worktrees".to_owned(),
         ));
     }
+    Ok(target)
+}
+
+/// Prepare an isolated checkout for a new claim, or resume the same task's
+/// registered worktree. Never infer custody from a matching path or branch.
+pub fn prepare_claim_worktree(
+    repo: &GitRepo,
+    request: &ClaimWorktreeRequest,
+) -> Result<PreparedClaimWorktree, GitError> {
+    let (plan, existing) = inspect_claim_checkout(repo, request)?;
+    if plan.action != IsolationAction::CreateAnvilWorktree {
+        return prepare_existing_checkout(existing.as_ref().unwrap_or(repo), request, plan.action);
+    }
+    let branch = plan.branch.ok_or_else(|| {
+        GitError::InvalidInput("missing branch name for worktree creation".to_owned())
+    })?;
+    let base = requested_claim_base(repo, request)?;
+    // A fetch may take seconds. Recheck the destination before creating parents.
+    let target = fresh_claim_target(repo, &plan.target_path)?;
+    let path = claim_path(&target)?;
     ensure_worktree_parent_dir(&target)?;
 
     let args = [
@@ -1429,7 +1520,16 @@ fn requested_claim_base(
     request: &ClaimWorktreeRequest,
 ) -> Result<ClaimBase, GitError> {
     let base = resolve_claim_base(repo, &request.git_config)?;
-    if let Some(spec) = &request.base_ref
+    check_requested_base(repo, request.base_ref.as_deref(), &base)?;
+    Ok(base)
+}
+
+fn check_requested_base(
+    repo: &GitRepo,
+    assertion: Option<&str>,
+    base: &ClaimBase,
+) -> Result<(), GitError> {
+    if let Some(spec) = assertion
         && repo.rev_parse_commit(spec)? != base.base_sha
     {
         return Err(GitError::InvalidInput(
@@ -1437,7 +1537,7 @@ fn requested_claim_base(
                 .to_owned(),
         ));
     }
-    Ok(base)
+    Ok(())
 }
 
 fn claim_path(path: &Path) -> Result<&str, GitError> {
@@ -1555,9 +1655,6 @@ fn prepare_existing_checkout(
     action: IsolationAction,
 ) -> Result<PreparedClaimWorktree, GitError> {
     let managed = action == IsolationAction::ReuseAnvilWorktree;
-    if !managed {
-        require_clean_checkout(repo, StatusOptions::default())?;
-    }
     let branch = repo.head_info()?.branch.ok_or_else(|| {
         GitError::InvalidInput(
             "the worktree has no branch. Switch to its branch and retry the claim".to_owned(),
@@ -2080,10 +2177,32 @@ fn validate_commit_sha_hex(sha: &str) -> Result<(), GitError> {
 
 fn validate_branch_for_creation(repo: &GitRepo, branch: &str) -> Result<(), GitError> {
     validate_branch_name_syntax(branch)?;
-    if find_local_claim_branch(repo, branch)?.is_some() {
-        return Err(GitError::BranchAlreadyExists {
-            branch: branch.to_owned(),
-        });
+    // Git refuses both an existing parent ref and a directory of child refs.
+    // Query the ref store so packed refs have the same semantics as loose ones.
+    let occupied = || GitError::BranchAlreadyExists {
+        branch: branch.to_owned(),
+    };
+    for prefix in branch
+        .match_indices('/')
+        .map(|(i, _)| &branch[..i])
+        .chain([branch])
+    {
+        if find_local_claim_branch(repo, prefix)?.is_some() {
+            return Err(occupied());
+        }
+    }
+    let git_error = |error: gix::Error| GitError::Gix(redact_text(&error.to_string()));
+    let children = format!("refs/heads/{branch}/");
+    let refs = repo.repo.references().map_err(git_error)?;
+    if refs
+        .prefixed(children.as_str())
+        .map_err(git_error)?
+        .next()
+        .transpose()
+        .map_err(git_error)?
+        .is_some()
+    {
+        return Err(occupied());
     }
     Ok(())
 }

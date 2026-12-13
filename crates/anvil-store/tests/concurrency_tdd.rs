@@ -1867,6 +1867,16 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
             .iter()
             .any(|claim| claim.claim_id == clm_acc)
     );
+    let availability = reader
+        .claim_availability(
+            &reader.get_task(&t_acc_blocked).unwrap(),
+            &actor("agent:w4"),
+            None,
+            way_later,
+        )
+        .unwrap();
+    assert!(!availability.transition_allowed);
+    assert_eq!(availability.blocker.unwrap().claim_id, clm_acc);
     drop(reader);
     let blocked_err = store
         .claim_task(ClaimTaskInput {

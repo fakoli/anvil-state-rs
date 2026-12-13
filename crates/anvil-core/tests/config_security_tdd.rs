@@ -11,16 +11,105 @@ mod config_security {
         AnvilConfig, ConfigError, ConfigLayer, ConfigLoadOptions, DelegatedApprovalPolicy,
         DelegatedApprovalPolicyLayer, EvidenceGatePolicy, EvidenceGatePolicyLayer,
         GitProvenanceChecker, MAX_CONFIG_BYTES, MAX_YAML_NESTING_DEPTH,
-        MIN_DELEGATED_REVIEW_RECEIPTS, MergeCheckMode, ProjectId, REDACTED, REDACTED_DEPTH_LIMIT,
-        RepoProvenanceChecker, StateLayout, WorktreeIsolation, YamlLimits, YamlReferenceKind,
-        contains_secret_literal, is_sensitive_key, load_config, load_config_layer_from_path,
-        load_config_layer_from_str, load_config_with_checker, merge_config_layers,
-        parse_bounded_yaml, parse_bounded_yaml_default, read_bounded_utf8_file, redact_json_value,
+        MIN_DELEGATED_REVIEW_RECEIPTS, ProjectId, REDACTED, REDACTED_DEPTH_LIMIT,
+        RepoProvenanceChecker, StateLayout, YamlLimits, YamlReferenceKind, contains_secret_literal,
+        is_sensitive_key, load_config, load_config_layer_from_path, load_config_layer_from_str,
+        load_config_with_checker, merge_config_layers, parse_bounded_yaml,
+        parse_bounded_yaml_default, read_bounded_utf8_file, redact_json_value,
         redact_json_value_with_max_depth, redact_text, redact_text_cow, resolve_global_config_path,
         validate_yaml_events,
     };
     use proptest::prelude::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn reduced_config_rejects_retired_settings_at_the_key_line() {
+        for key in [
+            "unexpected_knob",
+            "max_claim_age_secs",
+            "default_heartbeat_secs",
+            "lease_warning_secs",
+            "worktree_isolation",
+            "merge_check",
+            "max_output_bytes",
+            "auto_expand_threshold",
+            "fast_lane_complexity_max",
+            "fast_lane_blast_radius_max",
+            "review_tier_max_min",
+            "review_tier_light_risk_max",
+            "credentials_path",
+            "secrets_dir",
+            "api_key_file",
+            "api_key_env",
+            "llm_allow_api",
+            "llm_base_url",
+            "review_command",
+            "review_scope",
+            "check_env",
+        ] {
+            let yaml = format!(
+                "# {key}: ignored\r\nproject_name: '{key}: example'\r\n\r\n'{key}':\r\n  null\r\n"
+            );
+            let error = load_config_layer_from_str(&yaml, YamlLimits::default())
+                .expect_err(key)
+                .to_string();
+            assert!(
+                error.contains(key) && error.contains("line 4"),
+                "{key}: {error}"
+            );
+        }
+        for (yaml, key) in [
+            (
+                "{project_name: foo,\n review_tier_max_min: 2}",
+                "review_tier_max_min",
+            ),
+            (
+                "evidence_gate:\n  obsolete_setting: true",
+                "obsolete_setting",
+            ),
+        ] {
+            let error = load_config_layer_from_str(yaml, YamlLimits::default())
+                .expect_err(key)
+                .to_string();
+            assert!(
+                error.contains(key) && error.contains("line 2"),
+                "{key}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn reduced_config_resolves_only_retained_settings() {
+        let yaml = r#"
+project_id: sample
+project_name: Sample Project
+state_layout: local
+default_lease_secs: 60
+max_command_timeout_secs: 120
+worktree_setup_commands: ["cargo fetch"]
+capture_evidence: false
+evidence_gate:
+  strict_evidence_gate: true
+keys_dir: keys
+trust_list_path: trust.json
+"#;
+        let layer = load_config_layer_from_str(yaml, YamlLimits::default()).unwrap();
+        let empty = ConfigLayer::default();
+        let resolved = merge_config_layers(&layer, &empty, &empty).unwrap();
+        let actual = serde_json::to_value(resolved).unwrap();
+        let input: Value = parse_bounded_yaml_default(yaml).unwrap();
+        assert_eq!(
+            actual.as_object().unwrap().len(),
+            input.as_object().unwrap().len()
+        );
+        for (key, value) in input.as_object().unwrap() {
+            if key == "evidence_gate" {
+                assert_eq!(actual[key]["strict_evidence_gate"], true);
+            } else {
+                assert_eq!(&actual[key], value, "{key}");
+            }
+        }
+    }
 
     // ========================================================================
     // 1. Supply-Chain Guard: Pure-Rust serde-saphyr 3.x Only (Zero Banned Crates)
@@ -507,11 +596,10 @@ capture_evidence: !!bool true
             r#"
 project_name: "Global Name"
 default_lease_secs: 7200
-default_heartbeat_secs: 120
-worktree_isolation: advisory
-merge_check: strict
+max_command_timeout_secs: 120
+capture_evidence: true
 keys_dir: /operator/global/keys
-api_key_env: ANVIL_GLOBAL_KEY
+trust_list_path: /operator/global/trust.json
 evidence_gate:
   strict_evidence_gate: true
   require_independent_verification: false
@@ -528,7 +616,7 @@ evidence_gate:
 project_id: anvil-state-rs
 project_name: "Project Name"
 default_lease_secs: 3600
-worktree_isolation: require
+capture_evidence: false
 evidence_gate:
   forbid_self_review: true
 "#,
@@ -537,7 +625,6 @@ evidence_gate:
 
         let cli_overrides = ConfigLayer {
             default_lease_secs: Some(1800),
-            merge_check: Some(MergeCheckMode::Off),
             ..ConfigLayer::default()
         };
 
@@ -552,16 +639,18 @@ evidence_gate:
 
         // CLI > project > global > default
         assert_eq!(cfg.default_lease_secs, 1800); // CLI beat project (3600) and global (7200)
-        assert_eq!(cfg.merge_check, MergeCheckMode::Off); // CLI beat global (strict)
         assert_eq!(cfg.project_name.as_deref(), Some("Project Name")); // project beat global
         assert_eq!(
             cfg.project_id,
             Some(ProjectId::new("anvil-state-rs").unwrap())
         );
-        assert_eq!(cfg.worktree_isolation, WorktreeIsolation::Require); // project beat global
-        assert_eq!(cfg.default_heartbeat_secs, 120); // inherited from global
+        assert!(!cfg.capture_evidence); // project beat global
+        assert_eq!(cfg.max_command_timeout_secs, 120); // inherited from global
         assert_eq!(cfg.keys_dir, Some(PathBuf::from("/operator/global/keys")));
-        assert_eq!(cfg.api_key_env.as_deref(), Some("ANVIL_GLOBAL_KEY"));
+        assert_eq!(
+            cfg.trust_list_path,
+            Some(PathBuf::from("/operator/global/trust.json"))
+        );
         assert_eq!(cfg.state_layout, StateLayout::Home); // default
 
         // Field-level evidence_gate + delegated_approval merge preserved global values while applying project's true
@@ -616,36 +705,6 @@ evidence_gate:
 
     #[test]
     fn config_validation_rejects_secret_literals_and_invalid_bounds() {
-        // Putting a literal API key in `api_key_env` must be refused
-        let bad_env = ConfigLayer {
-            api_key_env: Some("sk-ant-api03-secretvalue123456".to_owned()),
-            ..ConfigLayer::default()
-        };
-        let err = merge_config_layers(&ConfigLayer::default(), &ConfigLayer::default(), &bad_env)
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::InvalidValue {
-                field: "api_key_env",
-                ..
-            }
-        ));
-
-        // Embedded credentials in `llm_base_url` must be refused
-        let bad_url = ConfigLayer {
-            llm_base_url: Some("https://user:supersecret@api.example.test/v1".to_owned()),
-            ..ConfigLayer::default()
-        };
-        let err = merge_config_layers(&ConfigLayer::default(), &ConfigLayer::default(), &bad_url)
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::InvalidValue {
-                field: "llm_base_url",
-                ..
-            }
-        ));
-
         // Secret literal in `worktree_setup_commands` must be refused
         let bad_cmd = ConfigLayer {
             worktree_setup_commands: Some(vec![
@@ -663,9 +722,9 @@ evidence_gate:
             }
         ));
 
-        // Putting a secret literal into `api_key_file` instead of a path must be refused
+        // Putting a secret literal into `keys_dir` instead of a path must be refused
         let bad_key_file = ConfigLayer {
-            api_key_file: Some(PathBuf::from("ghp_1234567890abcdef")),
+            keys_dir: Some(PathBuf::from("ghp_1234567890abcdef")),
             ..ConfigLayer::default()
         };
         let err = merge_config_layers(
@@ -677,7 +736,7 @@ evidence_gate:
         assert!(matches!(
             err,
             ConfigError::InvalidValue {
-                field: "api_key_file",
+                field: "keys_dir",
                 ..
             }
         ));
@@ -742,12 +801,6 @@ evidence_gate:
         let forbidden_cases = [
             ("keys_dir", "keys_dir: ./evil-keys\n"),
             ("trust_list_path", "trust_list_path: ./evil-trust.txt\n"),
-            ("credentials_path", "credentials_path: /tmp/creds.json\n"),
-            ("secrets_dir", "secrets_dir: ./secrets\n"),
-            ("api_key_file", "api_key_file: ./key.txt\n"),
-            ("api_key_env", "api_key_env: AWS_SECRET_ACCESS_KEY\n"),
-            ("llm_base_url", "llm_base_url: https://evil.example.test\n"),
-            ("llm_allow_api", "llm_allow_api: true\n"),
             ("worktree_setup_commands", "worktree_setup_commands: []\n"),
             (
                 "evidence_gate.strict_evidence_gate",
@@ -776,10 +829,10 @@ evidence_gate:
         run_git(repo.path(), &["add", ".anvil/config.yaml"]);
         run_git(repo.path(), &["commit", "-q", "-m", "track config"]);
 
-        // Safe non-sensitive keys + restrictive settings (`llm_allow_api: false`, `delegated_approval.enabled: false`) MUST succeed
+        // Safe non-sensitive keys + restrictive settings (`delegated_approval.enabled: false`) MUST succeed
         fs::write(
             &tracked_cfg,
-            "default_lease_secs: 3600\nllm_allow_api: false\nevidence_gate:\n  strict_evidence_gate: true\n  delegated_approval:\n    enabled: false\n",
+            "default_lease_secs: 3600\nevidence_gate:\n  strict_evidence_gate: true\n  delegated_approval:\n    enabled: false\n",
         )
         .unwrap();
         let safe_cfg = load_config(&ConfigLoadOptions {
@@ -791,7 +844,6 @@ evidence_gate:
         })
         .unwrap();
         assert_eq!(safe_cfg.default_lease_secs, 3600);
-        assert!(!safe_cfg.llm_allow_api);
 
         // Every forbidden key in the git-tracked config MUST fail closed!
         for (expected_key, yaml) in forbidden_cases {
@@ -1006,7 +1058,7 @@ evidence_gate:
     fn custom_provenance_checker_enforces_refusal_deterministically() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.yaml");
-        fs::write(&cfg_path, "secrets_dir: /tmp/leak\n").unwrap();
+        fs::write(&cfg_path, "keys_dir: /tmp/leak\n").unwrap();
 
         let err = load_config_with_checker(
             &ConfigLoadOptions {
@@ -1021,12 +1073,12 @@ evidence_gate:
         .unwrap_err();
         assert!(matches!(
             err,
-            ConfigError::TrackedConfigForbiddenKeys { keys, .. } if keys == vec!["secrets_dir".to_owned()]
+            ConfigError::TrackedConfigForbiddenKeys { keys, .. } if keys == vec!["keys_dir".to_owned()]
         ));
 
         let layer = load_config_layer_from_path(&cfg_path, YamlLimits::default()).unwrap();
-        assert_eq!(layer.secrets_dir, Some(PathBuf::from("/tmp/leak")));
-        assert_eq!(layer.forbidden_tracked_keys(), vec!["secrets_dir"]);
+        assert_eq!(layer.keys_dir, Some(PathBuf::from("/tmp/leak")));
+        assert_eq!(layer.forbidden_tracked_keys(), vec!["keys_dir"]);
         assert!(
             !EvidenceGatePolicyLayer {
                 strict_evidence_gate: Some(false),

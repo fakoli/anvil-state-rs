@@ -187,8 +187,10 @@ pub struct ParsedFeature {
     pub line: usize,
 }
 
-/// Priority level of a parsed task.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Priority of a parsed task, ordered by increasing urgency.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskPriority {
     /// Low priority.

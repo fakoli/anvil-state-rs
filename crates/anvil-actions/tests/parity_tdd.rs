@@ -6,7 +6,19 @@ mod situations;
 
 #[test]
 fn lifecycle_exercises_every_common_refusal_and_successful_submission() {
+    use situations::Client::{Cli, Mcp, Workbench};
     let rows = situations::lifecycle();
+    for (client, count) in [(Cli, 17), (Mcp, 15), (Workbench, 17)] {
+        assert_eq!(situations::for_client(client).count(), count, "{client:?}");
+    }
+    for row in rows {
+        assert!(
+            [Cli, Mcp, Workbench]
+                .into_iter()
+                .any(|client| { situations::for_client(client).any(|supported| supported == row) }),
+            "uncovered lifecycle case: {row:?}"
+        );
+    }
     for kind in anvil_actions::COMMON_MISTAKES {
         assert!(
             rows.iter().any(|(_, expected)| *expected == Some(kind)),
@@ -40,11 +52,7 @@ fn claimed_task(now: Timestamp) -> (tempfile::TempDir, Store, TaskId, ClaimId) {
     let approved = store.get_prd(&prd.prd_id).unwrap();
     let outcome = plan(&store, &approved, &source, false, actor(), now).unwrap();
     let task_id = &outcome.created_tasks[0];
-    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
-        store
-            .transition_task(task_id, status, None, actor(), now)
-            .unwrap();
-    }
+    assert_eq!(store.get_task(task_id).unwrap().status, TaskStatus::Ready);
     let claim_id = ClaimId::new("CLM-submit").unwrap();
     store
         .claim_task(ClaimTaskInput {
@@ -575,4 +583,111 @@ fn duplicate_work_cannot_restore_a_submitted_lease() {
             TaskStatus::NeedsReview
         );
     }
+}
+
+#[test]
+fn reopening_requires_a_rejection_and_keeps_its_signed_proof() {
+    use anvil_actions::apply::{Review, apply, reopen};
+    use anvil_core::{AcceptanceDecision, ActorId, ClaimStatus, SignerKey, TrustList};
+
+    let now = Timestamp::now();
+    let (dir, store, task_id, claim_id) = claimed_task(now);
+    let reopen_task = |reason| reopen(&store, &task_id, actor(), reason, now);
+    let before = store.canonical_snapshot().unwrap();
+    assert!(reopen_task("Retry").is_err());
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+
+    let source = reviewed_source();
+    let parsed = anvil_core::parse_prd(&source).unwrap();
+    submit(
+        &store,
+        Submission {
+            task_id: &task_id,
+            actor: actor(),
+            claim: None,
+            session_id: None,
+            commands: vec!["printf ok".into()],
+            diff_files: vec![],
+            category: EvidenceCategory::Completion,
+            timeout_secs: 5,
+            working_dir: dir.path(),
+            checkout_root: dir.path(),
+            parsed_prd: Some(&parsed),
+        },
+        now,
+    )
+    .unwrap();
+    let signer = SignerKey::generate().unwrap();
+    let trust = TrustList::from_entries([signer.public_key_hex()]);
+    let reviewer = ActorId::new("human:reviewer").unwrap();
+    apply(
+        &store,
+        Review {
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            reviewer: &reviewer,
+            decision: AcceptanceDecision::Rejected,
+            signer: &signer,
+            reviewer_trust: &trust,
+            verifier_trust: &trust,
+            rationale: Some("Missing a case".into()),
+            no_complete: false,
+            delegated_policy_id: None,
+            receipts: None,
+            is_batch: false,
+            checkout_root: dir.path(),
+            parsed_prd: Some(&parsed),
+        },
+        now,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    let rejected = store.get_task(&task_id).unwrap();
+    assert_eq!(rejected.status, TaskStatus::Rejected);
+    let before = store.canonical_snapshot().unwrap();
+    assert_eq!(
+        reopen_task("  ").unwrap_err().kind,
+        RefusalKind::InvalidInput
+    );
+    let managed = store.managed_prd_path(&rejected.prd_id);
+    std::fs::write(&managed, SOURCE).unwrap();
+    assert_eq!(
+        reopen_task("Retry").unwrap_err().kind,
+        RefusalKind::StaleRevision
+    );
+    assert_eq!(store.canonical_snapshot().unwrap(), before);
+    std::fs::write(&managed, &source).unwrap();
+    let winners = std::thread::scope(|scope| {
+        let start = || reopen_task("Add the missing case");
+        let other = scope.spawn(start);
+        usize::from(start().is_ok()) + usize::from(other.join().unwrap().is_ok())
+    });
+    assert_eq!(winners, 1);
+    assert_eq!(store.get_task(&task_id).unwrap().status, TaskStatus::Ready);
+    assert_eq!(
+        store.get_claim(&claim_id).unwrap().status,
+        ClaimStatus::Superseded
+    );
+    let after = store.canonical_snapshot().unwrap();
+    assert!(matches!(
+        store.reopen_rejected_task(&rejected, "Stale request", actor(), now),
+        Err(anvil_store::StoreError::TaskRevisionConflict { .. })
+    ));
+    assert_eq!(
+        after.document.evidence_records,
+        before.document.evidence_records
+    );
+    assert!(
+        after
+            .document
+            .events_index
+            .starts_with(&before.document.events_index)
+    );
+    assert!(
+        after.document.events_index[before.document.events_index.len()]
+            .payload_json
+            .contains("Add the missing case")
+    );
+    let (replayed, _) = Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(replayed.canonical_snapshot().unwrap(), after);
 }

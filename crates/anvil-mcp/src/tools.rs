@@ -15,10 +15,9 @@ use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
     AcceptanceDecision, ActorId, CanonicalLimits, ClaimId, EvidenceCategory, MAX_PRD_BYTES,
     PacketClaimRef, PacketDependencyRef, PacketError, ParsedPrd, PrdId, ProofKind,
-    RequiredProofSpec, ReviewTierThresholds, ReviewerReceipt, ScoringInput, TaskId, TaskPriority,
-    TaskStatus, TaskType, Timestamp, TrustList, WorkPacketInput, WorktreeKind,
-    canonical_json_bytes_with_limits, derive_review_tier, parse_prd, redact_json_value,
-    redact_text, render_work_packet, score_task,
+    RequiredProofSpec, ReviewerReceipt, TaskId, TaskStatus, TaskType, Timestamp, TrustList,
+    WorkPacketInput, WorktreeKind, canonical_json_bytes_with_limits, parse_prd, redact_json_value,
+    redact_text, render_work_packet,
 };
 use anvil_store::is_initialized_state_dir;
 use anvil_store::{
@@ -514,7 +513,7 @@ pub struct ReleaseTaskParams {
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
 pub struct RenewClaimParams {
-    /// Claim ID to renew (CLI: `renew <claim_id>`).
+    /// Claim ID to renew when requesting a packet.
     pub claim_id: String,
     /// Extension TTL in seconds (CLI: `--ttl-secs`).
     #[serde(default)]
@@ -1363,23 +1362,6 @@ fn read_and_parse_prd_file(path: &Path) -> Result<(String, ParsedPrd), ToolError
     }
 }
 
-fn score_store_task(task: &TaskView, parsed_prd: Option<&ParsedPrd>) -> anvil_core::TaskScore {
-    let bare = task.task_id.bare_part();
-    let description = parsed_prd
-        .and_then(|p| p.tasks.iter().find(|t| t.id.as_str() == bare))
-        .map(|t| t.description.clone())
-        .unwrap_or_default();
-
-    score_task(&ScoringInput {
-        title: task.title.clone(),
-        description,
-        likely_files: task.conflict_files.clone(),
-        dependencies: task.depends_on.clone(),
-        conflict_groups: task.conflict_groups.clone(),
-        acceptance_criteria: task.acceptance_criteria.clone(),
-    })
-}
-
 fn count_tasks_by_status(tasks: &[TaskView]) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for t in tasks {
@@ -1596,24 +1578,11 @@ pub(crate) fn handle_get_task(
         .as_ref()
         .map(|claim_id| store.get_claim(claim_id))
         .transpose()?;
-    let parsed_prd = load_managed_prd_if_present(server, &ws, &task)?;
-    let scores = score_store_task(&task, parsed_prd.as_ref());
-    let review_tier = derive_review_tier(
-        &scores,
-        &ReviewTierThresholds {
-            fast_lane_complexity_max: ws.config.fast_lane_complexity_max,
-            fast_lane_blast_radius_max: ws.config.fast_lane_blast_radius_max,
-            review_tier_max_min: ws.config.review_tier_max_min,
-            review_tier_light_risk_max: ws.config.review_tier_light_risk_max,
-        },
-    );
     let attempts = store.list_evidence_attempts(&task_id, None)?;
 
     Ok(json!({
         "task": task,
         "active_claim": active_claim.map(mcp_claim),
-        "scores": scores,
-        "review_tier": review_tier,
         "evidence_attempt_count": attempts.len(),
         "evidence_attempts": if scope.full { json!(attempts) } else { json!(attempts.iter().rev().take(5).collect::<Vec<_>>()) },
     }))
@@ -1970,19 +1939,18 @@ fn deliver_packet(
         })
         .collect();
 
-    let scores = score_store_task(&task, parsed_prd.as_ref());
     let input = WorkPacketInput {
+        variant: anvil_core::PacketVariant::Lightweight,
         unplanned: task.unplanned,
         task_id: task.task_id.clone(),
         prd_id: task.prd_id.clone(),
         title: task.title.clone(),
         status: task.status,
-        priority: parsed_task.map_or(TaskPriority::Medium, |t| t.priority),
+        priority: task.priority,
         task_type: parsed_task.map_or(TaskType::Feature, |t| t.task_type),
         description: parsed_task
             .map(|t| t.description.clone())
             .unwrap_or_default(),
-        scores,
         feature,
         acceptance_criteria: task.acceptance_criteria.clone(),
         likely_files: task.conflict_files.clone(),
@@ -2001,12 +1969,6 @@ fn deliver_packet(
             .map(|t| t.artifact_assertions.clone())
             .unwrap_or_default(),
         active_claim,
-        thresholds: ReviewTierThresholds {
-            fast_lane_complexity_max: ws.config.fast_lane_complexity_max,
-            fast_lane_blast_radius_max: ws.config.fast_lane_blast_radius_max,
-            review_tier_max_min: ws.config.review_tier_max_min,
-            review_tier_light_risk_max: ws.config.review_tier_light_risk_max,
-        },
     };
     let packet = match &parsed_prd {
         Some(prd) => render_work_packet_with_prd(&input, prd)?,
@@ -2022,7 +1984,6 @@ fn deliver_packet(
         "unplanned": task.unplanned,
         "renewal": renewal,
         "variant": packet.variant,
-        "review_tier": packet.review_tier,
         "written_path": written_path.as_ref().map(|path| path.display().to_string()),
         "markdown": packet.markdown,
         "packet": packet.json,

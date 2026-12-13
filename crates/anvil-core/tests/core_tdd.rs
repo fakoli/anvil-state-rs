@@ -457,28 +457,16 @@ fn transitions_strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle
     assert!(
         validate_prd_transition(PrdStatus::Draft, PrdStatus::Reviewed, Some(&lead), None).is_ok()
     );
-    assert!(matches!(
-        validate_prd_transition(PrdStatus::Reviewed, PrdStatus::Approved, Some(&lead), None),
-        Err(TransitionError::HumanApprovalRequired { .. })
-    ));
-    assert!(
-        validate_prd_transition(
-            PrdStatus::Reviewed,
-            PrdStatus::Approved,
-            Some(&lead),
-            Some(&lead_auth)
-        )
-        .is_ok()
-    );
-    assert!(
-        validate_prd_transition(
-            PrdStatus::Draft,
-            PrdStatus::Approved,
-            Some(&lead),
-            Some(&lead_auth)
-        )
-        .is_err()
-    );
+    for from in [PrdStatus::Draft, PrdStatus::Reviewed] {
+        assert!(matches!(
+            validate_prd_transition(from, PrdStatus::Approved, Some(&lead), None),
+            Err(TransitionError::HumanApprovalRequired { .. })
+        ));
+        assert!(
+            validate_prd_transition(from, PrdStatus::Approved, Some(&lead), Some(&lead_auth))
+                .is_ok()
+        );
+    }
     assert!(validate_prd_transition(PrdStatus::Archived, PrdStatus::Draft, None, None).is_err());
 
     // Owning-PRD approval binding: reviewed -> ready fails unless PRD is Approved
@@ -3906,8 +3894,7 @@ mod packet_context {
     use super::*;
     use anvil_core::{
         PacketError, PacketVariant, ParsedAssumption, ParsedFeature, ProofKind, RequiredProofSpec,
-        TaskScore, WorkPacketInput, packets::render_work_packet_with_prd, parse_prd,
-        render_work_packet,
+        WorkPacketInput, packets::render_work_packet_with_prd, parse_prd, render_work_packet,
     };
 
     const LEAN: &str = "# Project: Editor\n## Summary\nOperators edit specs.\n## Goals\n- Save drafts.\n## Requirements\n- R001: Save.\n- R002: Preview.\n";
@@ -3923,15 +3910,7 @@ mod packet_context {
             priority: Default::default(),
             task_type: Default::default(),
             description: "Keep the task goal.".into(),
-            scores: TaskScore {
-                complexity: Some(if variant == PacketVariant::Lightweight {
-                    2
-                } else {
-                    4
-                }),
-                blast_radius: Some(2),
-                ..Default::default()
-            },
+            variant,
             feature: Some(ParsedFeature {
                 id: "F001".into(),
                 title: "Save".into(),
@@ -3962,7 +3941,6 @@ mod packet_context {
             claims: vec![],
             artifact_assertions: vec![],
             active_claim: None,
-            thresholds: Default::default(),
         }
     }
 

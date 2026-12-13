@@ -246,6 +246,7 @@ export function PrdEditor({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [triggerSave, shortcutDisabled]);
 
+  const status = prd.status;
   return (
     <div className="right-editor-shell">
       <div className="right-editor-header">
@@ -257,22 +258,7 @@ export function PrdEditor({
         </div>
 
         <div className="cockpit-action-row">
-          {canEdit && !dirty && !saving && prd.status === "draft" && (
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() =>
-                onRequestPrdAction({
-                  action: "review",
-                  expected_revision: prd.revision,
-                  expected_status: "draft",
-                })
-              }
-            >
-              Mark Reviewed
-            </button>
-          )}
-          {canEdit && !dirty && !saving && prd.status === "reviewed" && (
+          {canEdit && !dirty && !saving && (status === "draft" || status === "reviewed") && (
             <button
               type="button"
               className="btn-primary"
@@ -280,7 +266,7 @@ export function PrdEditor({
                 onRequestPrdAction({
                   action: "approve",
                   expected_revision: prd.revision,
-                  expected_status: "reviewed",
+                  expected_status: status,
                 })
               }
             >

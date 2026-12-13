@@ -509,9 +509,7 @@ fn ci_workflow_enforces_workspace_tests_clippy_and_dependency_policy_guards() {
         .expect("ci.yml `check` job must define a --release SLO verification step");
     assert!(
         release_slo_script.contains("--test-threads=1")
-            && release_slo_script.contains(
-                "cli_tdd_v02_parity_describe_cold_start_and_all_eight_capabilities_end_to_end"
-            )
+            && release_slo_script.contains("cli_tdd_retained_commands_cold_start_and_end_to_end")
             && release_slo_script
                 .contains("serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path"),
         "ci.yml release SLO step must run cold-start and 1,000-task snapshot SLOs single-threaded"
@@ -2047,29 +2045,20 @@ fn packaging_tdd_prd_guide_examples_parse_and_assess_without_findings() {
         "--output",
         "draft.md",
     ];
-    let assess_file = &[
-        "prd",
-        "assess",
-        "--file",
-        "draft.md",
-        "--profile",
-        "rich",
-        "--json",
-    ];
     let init = &["init", "--layout", "local"];
     let parse = &["prd", "parse", "--file", "draft.md"];
-    let assess = |profile| ["prd", "assess", "--profile", profile, "--json"];
+    let assess = |profile| ["prd", "show", "--profile", profile, "--json"];
     let show = &["prd", "show", "--json"];
-    assert_eq!(
-        commands,
-        [template, assess_file, init, parse, &assess("lean"), show]
-    );
+    assert_eq!(commands, [template, init, parse, &assess("lean"), show]);
 
-    // The scaffold is assessable even before init. Its prompts may still raise advisories.
+    // Generate the scaffold offline and assess the managed copy. Its prompts may still raise advisories.
     let draft = guide_sandbox();
     let generated = run_prd_guide_command(&draft, template);
-    let assessment = run_prd_guide_command(&draft, assess_file);
-    assert_eq!(assessment["report"]["profile"], "rich");
+    fs::create_dir(draft.path().join("repo/.anvil-rs")).unwrap();
+    run_prd_guide_command(&draft, init);
+    run_prd_guide_command(&draft, parse);
+    let assessment = run_prd_guide_command(&draft, &assess("rich"));
+    assert_eq!(assessment["readiness"]["profile"], "rich");
     assert_eq!(
         assessment["source_sha256"],
         anvil_core::sha256_hex(generated["markdown"].as_str().unwrap().as_bytes())
@@ -2095,7 +2084,7 @@ fn packaging_tdd_prd_guide_examples_parse_and_assess_without_findings() {
         for result in [&parsed, &assessed, &shown] {
             assert_eq!(result["source_sha256"], digest, "{profile}");
         }
-        let report = &assessed["report"];
+        let report = &assessed["readiness"];
         assert_eq!(report["profile"], profile);
         assert_eq!(report["findings"], serde_json::json!([]), "{profile}");
         let context: anvil_core::PrdRichContext =
@@ -2181,20 +2170,20 @@ fn packaging_tdd_import_is_rejected_without_creating_state() {
 }
 
 #[test]
-fn packaging_tdd_import_is_absent_from_help_and_describe() {
+fn packaging_tdd_import_is_absent_from_help_and_dispatch() {
     let temp = guide_sandbox();
     let help = sandbox_command(&temp).arg("--help").output().unwrap();
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout).unwrap();
-    let describe = sandbox_command(&temp)
-        .args(["describe", "--json"])
-        .output()
-        .unwrap();
-    assert!(describe.status.success());
-    let description: Value = serde_json::from_slice(&describe.stdout).unwrap();
-    let commands = description["data"]["commands"].as_array().unwrap();
     assert!(!help.split_whitespace().any(|word| word == "import"));
-    assert!(!commands.iter().any(|command| command["path"] == "import"));
+    assert!(
+        !sandbox_command(&temp)
+            .args(["import", "--help"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
 }
 
 #[test]

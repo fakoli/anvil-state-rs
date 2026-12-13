@@ -1032,14 +1032,13 @@ fn collect_cwd_fallback_repository(
     global: &GlobalOpts,
 ) -> Result<Option<EnrolledRepository>, CliError> {
     let explicit_target = global.cwd.is_some() || global.state_dir.is_some();
-    let workspace_opt = if explicit_target {
-        Some(resolve_workspace(global, None)?)
-    } else {
-        resolve_workspace(global, None).ok()
-    };
-
-    let Some(ws) = workspace_opt else {
-        return Ok(None);
+    let ws = match resolve_workspace(global, None) {
+        Ok(ws) => ws,
+        Err(CliError::Action(error)) if error.kind == anvil_actions::RefusalKind::ConfigError => {
+            return Err(error.into());
+        }
+        Err(error) if explicit_target => return Err(error),
+        Err(_) => return Ok(None),
     };
 
     match fs::symlink_metadata(&ws.state_dir) {

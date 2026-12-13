@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use anvil_core::{
     ActorId, ApprovalAuthority, DependencyEdit, DependencyGraph, Event, ParsedPrd, PrdId, TaskId,
-    Timestamp, VerificationContract, apply_dependency_edits, parse_prd,
+    TaskPriority, Timestamp, VerificationContract, apply_dependency_edits, parse_prd,
 };
 use anvil_store::{CreateTaskInput, PrdView, Store, StoreError};
 
@@ -135,12 +135,12 @@ pub fn plan_with_extras(
     let mut planned = Vec::new();
     let mut created_tasks = Vec::new();
     let mut existing_tasks = Vec::new();
-    for input in prepare_tasks(prd_id, parsed, qualify, &known)? {
+    for (input, priority) in prepare_prioritized_tasks(prd_id, parsed, qualify, &known)? {
         if known.contains(&input.task_id) {
             existing_tasks.push(input.task_id);
         } else {
             created_tasks.push(input.task_id.clone());
-            planned.push(input);
+            planned.push((input, priority));
         }
     }
     known.extend(created_tasks.iter().cloned());
@@ -179,7 +179,7 @@ pub fn plan_with_extras(
         });
     }
     let added_extras = extras.len();
-    store.create_plan_with_extras(inspected, planned, extras, actor, now)?;
+    store.create_prioritized_plan(inspected, planned, extras, actor, now)?;
     Ok(ExtendedPlanOutcome {
         outcome: PlanOutcome {
             created_tasks,
@@ -234,6 +234,20 @@ pub fn prepare_tasks(
     qualify: bool,
     existing: &BTreeSet<TaskId>,
 ) -> Result<Vec<CreateTaskInput>, Refusal> {
+    Ok(
+        prepare_prioritized_tasks(prd_id, parsed, qualify, existing)?
+            .into_iter()
+            .map(|(input, _)| input)
+            .collect(),
+    )
+}
+
+fn prepare_prioritized_tasks(
+    prd_id: &PrdId,
+    parsed: ParsedPrd,
+    qualify: bool,
+    existing: &BTreeSet<TaskId>,
+) -> Result<Vec<(CreateTaskInput, TaskPriority)>, Refusal> {
     let map_id = |task: &TaskId| planned_id(prd_id, task, qualify, existing);
     let mut inputs = Vec::with_capacity(parsed.tasks.len());
     let mut graph = DependencyGraph::default();
@@ -257,21 +271,24 @@ pub fn prepare_tasks(
             .filter(|path| !path.is_empty())
             .map(str::to_owned)
             .collect();
-        inputs.push(CreateTaskInput {
-            task_id,
-            prd_id: prd_id.clone(),
-            title: task.title,
-            acceptance_criteria: task.acceptance_criteria,
-            conflict_files,
-            conflict_groups: Vec::new(),
-            depends_on,
-            verification_contract: VerificationContract {
-                required_commands: task.verification_commands,
-                require_independent_verification: true,
-                require_diff_proof: false,
-                ..VerificationContract::default()
+        inputs.push((
+            CreateTaskInput {
+                task_id,
+                prd_id: prd_id.clone(),
+                title: task.title,
+                acceptance_criteria: task.acceptance_criteria,
+                conflict_files,
+                conflict_groups: Vec::new(),
+                depends_on,
+                verification_contract: VerificationContract {
+                    required_commands: task.verification_commands,
+                    require_independent_verification: true,
+                    require_diff_proof: false,
+                    ..VerificationContract::default()
+                },
             },
-        });
+            task.priority,
+        ));
     }
     apply_dependency_edits(&graph, &edits)
         .map_err(|error| Refusal::new(RefusalKind::InvalidInput).with_detail(error.to_string()))?;
