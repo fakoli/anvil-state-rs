@@ -8,11 +8,27 @@ Keep verified work moving. Coordinate conflicting changes, let independent tasks
 
 The [architecture guide](docs/architecture.md) explains how claims, approvals and proof work together. It also describes a [proposed closing procedure](docs/architecture.md#proposed-closing-procedure) for finding defects across completed tasks.
 
-## Workspace Layout
+## Start a project
 
-- `crates/anvil-core`: Pure domain engine — zero-cost validated newtype IDs and conflict-path normalization, strongly typed `#[serde(deny_unknown_fields)]` models with strict RFC 3339 `Z` timestamps, pure state transitions with strict evidence gating ON by default, single canonical UTF-8 JSON encoder + NUL-delimited domain-separated SHA-256 hashing, Ed25519 `0600` PKCS#8 PEM (`O_NOFOLLOW`) signing + `verify_strict` + fail-closed trust lists, and bounded subprocess verification (`verify`).
-- `crates/anvil-store`: Event-sourced persistence — log-first append to `events.jsonl` with log/DB head integrity checks, dedicated sidecar `state.lock` (`std::fs::File::lock`), bundled `rusqlite` WAL projection with `BEGIN IMMEDIATE` and `foreign_keys = ON`, cross-PRD file conflict-group guards, progress-gated claim renewals with hard max-age cutoffs, stale claim reaping, and deterministic `replay_from_empty()`.
-- `crates/anvil-cli` handles the command line. Run `anvil-rs --help` for everyday commands and administration tools.
+Run `anvil-rs status` in the intended checkout to inspect the project and state directory. For a new project, run `anvil-rs init`. **No Python state migration** is available. The owner decides when to switch trackers manually (D005). Installing the Rust client leaves Python Anvil in place.
+
+For planned work, follow the [PRD guide](docs/prd-template.md) to register and inspect requirements. An authorized reviewer approves the current revision with `anvil-rs prd approve`. Run `anvil-rs plan` to create tasks. Specify `--prd` when selecting among multiple PRDs.
+
+Run `anvil-rs next` to preview work or `anvil-rs claim` to take the next eligible task. In the returned checkout, read `anvil-rs packet T001` with the actual task ID. Implement, test and commit the change. Run `anvil-rs submit T001 --cmd "cargo test"` with the required checks, repeating `--cmd` as needed.
+
+Arrange independent verification and review. Follow the project's `AGENTS.md` to open a pull request when authorized, wait for CI and approvals, resolve findings and merge the reviewed head. The [agent guide](skills/anvil/SKILL.md) covers refusals and updating a branch.
+
+## Connect an agent
+
+Preview with `anvil-rs install codex --json`. Check the target paths, native commands and `server_spec`. To pin the server to this project, include `--pin-root` in both preview and write. Apply the default setup with `anvil-rs install codex --write`. Check the reported registration result. To undo this project's setup, run `anvil-rs install codex --rollback` from the same project and Rust home.
+
+Replace `codex` with `claude-code`, `pi` or `antigravity` as needed. All four receive the same page from [skills/anvil/SKILL.md](skills/anvil/SKILL.md) in a marked block in the project's `CLAUDE.md` for Claude Code or `AGENTS.md` for the others. Use `--no-instructions` to skip that block.
+
+The Rust server registers as `anvil-rs`. The install record and lock live under `~/.anvil-rs` or the directory selected by `ANVIL_RS_HOME`. Backups of existing files use the suffix `.anvil-rs-bak`.
+
+The default Pi and Antigravity setups merge an MCP entry. Native delegation uses `--package` or `ANVIL_RS_PI_PACKAGE` for Pi and `--plugin-dir` or `ANVIL_RS_ANTIGRAVITY_PLUGIN` for Antigravity. The plugin must declare the name `anvil-rs` in `plugin.json`. Use a dedicated package or plugin. The installer ignores Python's package and plugin overrides.
+
+An identical repeat write skips unchanged files and previously successful native commands. The reported change count covers agent files and completed registrations. It does not check external tools for later edits. If a registration was removed outside Anvil, reconcile it with the agent before reinstalling. A missing executable leaves the native step pending. Restore the executable and repeat the write. Only a successful native registration permits automatic removal. If a command fails or is interrupted, check the agent for partial changes before retrying.
 
 ## Small tasks
 
@@ -26,23 +42,29 @@ Anvil marks these tasks as unplanned. Omit `--claim` to leave the task ready. If
 
 ## MCP clients
 
-Run `anvil-rs mcp` over stdio. Every harness gets the same tools.
+Run `anvil-rs mcp` over stdio. All clients get the same 11 MCP tools.
 
 - Use `add_task` for a small task with a required check and an optional immediate claim.
 - Inspect work with `status`, `list_tasks`, `get_task` and `get_packet`.
-- Use `claim`, `submit`, `apply` and `release` to deliver a task. Run checks from the checkout returned by `claim`. Submission records its Git commit and needs no progress call.
+- Use `claim`, `submit`, `apply` and `release` to deliver a task. Run checks from the checkout returned by `claim`. Submission records its Git commit.
 - Use `parse_prd` and `show_prd` to register and inspect a PRD. Approve and plan through the CLI.
-
-Run `anvil-rs install codex --json` with your harness name and use the preview’s `server_spec` to update an existing client. To pin the client to one project, run `anvil-rs install codex --pin-root` in that directory with `--json`. Replace the old `ANVIL_ROOT` setting with the generated arguments. Remove the old planning and deferred-loading switches.
 
 To request a lease renewal with a packet, pass the task ID and a nested `renew` object containing the claim ID. For example, use `{"task_id":"T001","renew":{"claim_id":"CLM-A"}}`. An ordinary packet request leaves the lease unchanged.
 
-## Development & Verification
+## Workspace layout
+
+- `crates/anvil-core` defines validated IDs, normalized conflict paths, state transitions, strict evidence checks and bounded command verification. It uses canonical UTF-8 JSON, domain-separated SHA-256 hashes, strict Ed25519 verification and fail-closed trust lists.
+- `crates/anvil-store` locks `state.lock`, verifies the event and database heads and appends to `events.jsonl` before committing the SQLite WAL projection. The log supports deterministic replay.
+- `crates/anvil-actions` shares workspace, lease and review rules across the CLI, MCP and web clients.
+
+## Development and verification
+
+Run `anvil-rs --help` for the 16 everyday commands and the separate administration list. See [AGENTS.md](AGENTS.md) for crate boundaries and the additional web and container checks.
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --release -p anvil-cli
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo build --locked --release -p anvil-cli
 ./target/release/anvil-rs --version
 ```

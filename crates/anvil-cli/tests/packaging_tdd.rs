@@ -1294,6 +1294,13 @@ fn validate_dockerfile_hardening(content: &str) -> Result<(), String> {
     if !builder_joined.contains("cargo build --locked --release") {
         return Err("builder stage must compile with `cargo build --locked --release`".to_owned());
     }
+    if !builder_stage
+        .iter()
+        .take_while(|line| !line.contains("cargo build"))
+        .any(|line| line == "COPY skills/anvil/SKILL.md ./skills/anvil/SKILL.md")
+    {
+        return Err("builder must copy the embedded agent guide before cargo build".to_owned());
+    }
 
     // Final runtime stage must use a supported Debian slim image (never Node/Python/Rust).
     let runtime_image = extract_from_image_ref(&runtime_stage[0])
@@ -1500,6 +1507,7 @@ fn packaging_tdd_dockerfile_and_dockerignore_hardening_policy() {
         "!Cargo.toml",
         "!Cargo.lock",
         "!crates/",
+        "!skills/anvil/SKILL.md",
         "!apps/web/dist/",
         "**/.anvil",
         "**/.anvil-rs",
@@ -1982,6 +1990,100 @@ fn sandbox_command(temp: &tempfile::TempDir) -> Command {
         .env("HOME", &home)
         .env("USERPROFILE", &home);
     command
+}
+
+const AGENT_GUIDE: &str = "skills/anvil/SKILL.md";
+
+fn validate_agent_guide(guide: &str) -> Result<usize, String> {
+    let words = guide.split_whitespace().count();
+    if words > 500 {
+        return Err(format!("{words} words exceeds the 500-word limit"));
+    }
+
+    // Check inline examples and standalone command lines through the actual CLI parser.
+    let sandbox = guide_sandbox();
+    let mut commands = BTreeSet::new();
+    for example in guide.split(['`', '\n']) {
+        let Some((_, arguments)) = example.split_once("anvil-rs ") else {
+            continue;
+        };
+        let args = split_shell_tokens(arguments);
+        let output = sandbox_command(&sandbox)
+            .args(&args)
+            .arg("--help")
+            .output()
+            .unwrap();
+        if !output.status.success() || !String::from_utf8_lossy(&output.stdout).contains("Usage:") {
+            return Err(format!(
+                "{example}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        commands.extend(args.into_iter().next());
+    }
+    for required in ["claim", "submit"] {
+        if !commands.contains(required) {
+            return Err(format!("missing anvil-rs {required} example"));
+        }
+    }
+    Ok(words)
+}
+
+#[test]
+fn gap_plan_6_short_agent_guide_uses_supported_commands_through_merge() {
+    let guide = fs::read_to_string(repo_root().join(AGENT_GUIDE)).expect(AGENT_GUIDE);
+    let words = validate_agent_guide(&guide).unwrap();
+    assert!(guide.contains("AGENTS.md"));
+    println!("{AGENT_GUIDE}: {words} words, zero unsupported commands");
+}
+
+#[test]
+fn packaging_tdd_agent_guide_rejects_excess_words_and_unknown_commands() {
+    let fixture = "`anvil-rs claim`\n`anvil-rs submit T001 --cmd 'cargo test'`\n";
+    let at_limit = format!(
+        "{fixture}{}",
+        "word ".repeat(500 - fixture.split_whitespace().count())
+    );
+    assert_eq!(validate_agent_guide(&at_limit), Ok(500));
+    assert!(validate_agent_guide(&format!("{at_limit}extra")).is_err());
+    for invalid in ["prd unknown", "claim --unknown"] {
+        assert!(validate_agent_guide(&format!("{fixture}`anvil-rs {invalid}`")).is_err());
+    }
+}
+
+#[test]
+fn gap_plan_7_agent_and_product_docs_match_the_mcp_router_and_exclude_the_importer() {
+    let server = anvil_mcp::AnvilMcpServer::new_with_env(Default::default(), |_| None);
+    let tools = server.visible_tool_names();
+    assert_eq!(tools.len(), 11);
+    for path in [
+        "README.md",
+        "docs/architecture.md",
+        "AGENTS.md",
+        AGENT_GUIDE,
+    ] {
+        let text = fs::read_to_string(repo_root().join(path)).expect(path);
+        reject_legacy_setup(&text).unwrap_or_else(|error| panic!("{path}: {error}"));
+        for required in [
+            "No Python state migration",
+            "11 MCP tools",
+            "anvil-rs claim",
+            "commit",
+            "anvil-rs submit",
+            "pull request",
+            "CI",
+            "merge",
+        ] {
+            assert!(text.contains(required), "{path} missing {required}");
+        }
+        for name in &tools {
+            assert!(
+                text.contains(&format!("`{name}`")),
+                "{path} missing MCP tool {name}"
+            );
+        }
+        println!("{path}: 11 MCP tools, no importer");
+    }
 }
 
 fn run_prd_guide_command(temp: &tempfile::TempDir, args: &[&str]) -> Value {

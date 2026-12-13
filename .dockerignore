@@ -7,6 +7,11 @@
 !Cargo.toml
 !Cargo.lock
 !crates/
+!skills/
+skills/*
+!skills/anvil/
+skills/anvil/*
+!skills/anvil/SKILL.md
 !apps/
 apps/*
 !apps/web/
