@@ -521,10 +521,19 @@ fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a st
                 ) {
                     return false;
                 }
-                return args.take_while(|arg| *arg != "--").all(|arg| {
-                    matches!(arg, "-s" | "--silent" | "--workspaces" | "--offline")
-                        || arg.starts_with("--workspace=")
-                });
+                // Arguments after the separator reach the check itself.
+                // For example, `npm test -- list` can turn Vitest into a listing.
+                for arg in args.by_ref() {
+                    if arg == "--" {
+                        return args.all(|flag| matches!(flag, "--run" | "--runInBand"));
+                    }
+                    if !matches!(arg, "-s" | "--silent" | "--workspaces" | "--offline")
+                        && !arg.starts_with("--workspace=")
+                    {
+                        return false;
+                    }
+                }
+                return true;
             }
             ("go", "test" | "vet" | "build") => {
                 return args.all(|arg| {
@@ -650,8 +659,10 @@ fn direct_make_check<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
 /// Common standalone runners support different ways to report success
 /// without executing a check. Accept only direct test forms here. Other
 /// tools and options can be wrapped in a reviewed project script.
-fn runner_check<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
-    match program {
+/// Only unknown programs may use the project script fallback. A path
+/// prefix on a known runner must not override a refusal.
+fn runner_check<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> Option<bool> {
+    Some(match program {
         "pytest" | "py.test" => args.all(|arg| {
             !arg.starts_with('-')
                 || matches!(
@@ -701,8 +712,8 @@ fn runner_check<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> b
         "mypy" | "eslint" | "jest" | "tox" | "nox" => args.all(|arg| !arg.starts_with('-')),
         "tsc" => args.next() == Some("--noEmit") && args.next().is_none(),
         "playwright" => args.next() == Some("test") && args.next().is_none(),
-        _ => false,
-    }
+        _ => return None,
+    })
 }
 
 /// Accept direct checks and success chains. The runner sees only the shell's
@@ -769,7 +780,8 @@ pub fn is_effective_small_check(check: &str) -> bool {
                 let target = match tokens.next() {
                     Some("-m") if matches!(program, "python" | "pypy") => {
                         return tokens.next().is_some_and(|module| {
-                            matches!(module, "pytest" | "unittest") && runner_check(module, tokens)
+                            matches!(module, "pytest" | "unittest")
+                                && runner_check(module, tokens) == Some(true)
                         });
                     }
                     first => first,
@@ -799,15 +811,16 @@ pub fn is_effective_small_check(check: &str) -> bool {
                     && tokens.next().is_none()
             }
             "make" | "gmake" => direct_make_check(tokens),
+            "true" => false,
             "false" => true,
             "npx" => tokens
                 .next()
-                .is_some_and(|runner| runner_check(runner, tokens)),
+                .is_some_and(|runner| runner_check(runner, tokens) == Some(true)),
             "uv" => {
                 tokens.next() == Some("run")
                     && tokens
                         .next()
-                        .is_some_and(|runner| runner_check(runner, tokens))
+                        .is_some_and(|runner| runner_check(runner, tokens) == Some(true))
             }
             "dotnet" | "zig" | "swift" => {
                 matches!(tokens.next(), Some("test" | "build" | "check")) && tokens.next().is_none()
@@ -826,16 +839,15 @@ pub fn is_effective_small_check(check: &str) -> bool {
                 operands >= 2
             }
             // A project may also supply a custom executable or script.
-            _ => {
-                runner_check(program, tokens)
-                    || (check_input(&word)
-                        && (word.starts_with("./")
-                            || word.starts_with("scripts/")
-                            || exe.ends_with(".sh")
-                            || exe.ends_with(".py")
-                            || exe.ends_with(".bat")
-                            || exe.ends_with(".cmd")))
-            }
+            _ => runner_check(program, tokens).unwrap_or_else(|| {
+                check_input(&word)
+                    && (word.starts_with("./")
+                        || word.starts_with("scripts/")
+                        || exe.ends_with(".sh")
+                        || exe.ends_with(".py")
+                        || exe.ends_with(".bat")
+                        || exe.ends_with(".cmd"))
+            }),
         }
     })
 }
