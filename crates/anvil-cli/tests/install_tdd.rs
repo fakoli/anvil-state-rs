@@ -1642,6 +1642,7 @@ fn install_rollback_skips_unmergeable_table_and_rejects_tampered_manifest_and_ed
                     "installed_at": "2026-12-08T00:00:00Z",
                     "paths": [],
                     "native_mode": "pi",
+                    "native_started": true,
                     "native_package": "git:example.test/anvil-pi@v1",
                     "native_cwd": canon_proj.display().to_string()
                 }
@@ -1838,4 +1839,150 @@ fn install_ignores_python_native_overrides_and_preserves_existing_packages() {
     assert!(!project.join("AGENTS.md").exists());
     assert!(!home.join(".anvil-rs/install-log.json").exists());
     assert_eq!(fs::read_to_string(settings).unwrap(), packages);
+}
+
+#[test]
+fn first_install_preflights_backups_and_refuses_to_adopt_another_homes_files() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("project");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&project).unwrap();
+    let config = project.join(".mcp.json");
+    let page = project.join("CLAUDE.md");
+    fs::write(&config, "{}").unwrap();
+    fs::write(&page, "existing").unwrap();
+    let unexpected = project.join("CLAUDE.md.anvil-rs-bak");
+    fs::write(&unexpected, "unrelated").unwrap();
+    let args = ["install", "claude-code", "--write"];
+    run_json_err(&home, &project, &args, &[]);
+    assert!(!project.join(".mcp.json.anvil-rs-bak").exists());
+    assert_eq!(fs::read_to_string(&unexpected).unwrap(), "unrelated");
+    fs::remove_file(unexpected).unwrap();
+    run_json_ok(&home, &project, &args, &[]);
+
+    let other = tmp.path().join("other");
+    let env = [("ANVIL_RS_HOME", other.to_str().unwrap())];
+    let args = ["install", "pi", "--write"];
+    run_json_ok(&home, &project, &args, &[]);
+    let read = || {
+        [
+            fs::read(project.join("AGENTS.md")).unwrap(),
+            fs::read(project.join(".pi/mcp.json")).unwrap(),
+        ]
+    };
+    let before = read();
+    run_json_err(&home, &project, &args, &env);
+    run_json_ok(&home, &project, &["install", "pi", "--rollback"], &env);
+    assert_eq!(read(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_native_command_preserves_last_registration_and_never_runs_python_tools() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("project");
+    let other = tmp.path().join("other");
+    let tools = tmp.path().join("tools");
+    let python = home.join(".anvil");
+    for dir in [&python, &project, &other, &tools] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let env = [("PATH", tools.to_str().unwrap())];
+    let python_path = [("PATH", python.to_str().unwrap())];
+    write_stub(
+        &tools,
+        "codex",
+        "#!/bin/sh\necho \"$*\" >> \"$HOME/calls\"\n",
+    );
+    write_stub(&python, "codex", "#!/bin/sh\nexit 9\n");
+    let add = ["install", "codex", "--write"];
+    let pin = ["install", "codex", "--write", "--pin-root"];
+    let rollback = ["install", "codex", "--rollback"];
+    run_json_ok(&home, &project, &add, &python_path);
+    run_json_ok(&home, &project, &rollback, &env);
+    assert!(!home.join("calls").exists());
+    run_json_ok(&home, &project, &pin, &env);
+    run_json_ok(&home, &project, &add, &[]);
+    run_json_err(&home, &other, &pin, &env);
+    assert_eq!(
+        fs::read_to_string(home.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn rollback_keeps_identical_preexisting_mcp_entry_byte_for_byte() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("project");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&project).unwrap();
+    let config = project.join(".mcp.json");
+    let install = ["install", "claude-code", "--write", "--no-instructions"];
+    let rollback = ["install", "claude-code", "--rollback"];
+    run_json_ok(&home, &project, &install, &[]);
+    let original = fs::read(&config).unwrap();
+    run_json_ok(&home, &project, &rollback, &[]);
+    fs::write(&config, &original).unwrap();
+    assert_eq!(run_json_ok(&home, &project, &install, &[])["changes"], 0);
+    run_json_ok(&home, &project, &rollback, &[]);
+    assert_eq!(fs::read(config).unwrap(), original);
+    assert!(!project.join(".mcp.json.anvil-rs-bak").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_retry_must_not_claim_a_package_installed_after_a_failed_launch() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("project");
+    let tools = tmp.path().join("tools");
+    for dir in [&home, &project.join(".pi"), &tools] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let spec = "git:example.test/agent@v1";
+    let install = ["install", "pi", "--package", spec, "--write"];
+    let env = [("PATH", tools.to_str().unwrap())];
+    run_json_ok(&home, &project, &install, &env);
+    write_stub(&tools, "pi", "#!/missing-interpreter\n");
+    run_json_err(&home, &project, &install, &env);
+    let settings = project.join(".pi/settings.json");
+    let packages = json!({"packages": [spec]}).to_string();
+    fs::write(&settings, &packages).unwrap();
+    write_stub(&tools, "pi", "#!/bin/sh\necho \"$*\" >> \"$HOME/calls\"\n");
+    run_json_err(&home, &project, &install, &env);
+    run_json_ok(&home, &project, &["install", "pi", "--rollback"], &env);
+    assert!(!home.join("calls").exists());
+    assert_eq!(fs::read_to_string(settings).unwrap(), packages);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn install_manifest_accepts_a_rust_home_below_the_system_tmp_alias() {
+    let tmp = TempDir::new_in("/tmp").unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("project");
+    let rust_home = tmp.path().join("rust-home");
+    let env = [("ANVIL_RS_HOME", rust_home.to_str().unwrap())];
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&project).unwrap();
+    run_json_ok(
+        &home,
+        &project,
+        &["install", "claude-code", "--write"],
+        &env,
+    );
+    assert!(rust_home.join("install-log.json").is_file());
+    run_json_ok(
+        &home,
+        &project,
+        &["install", "claude-code", "--rollback"],
+        &env,
+    );
+    assert!(!project.join(".mcp.json").exists());
 }

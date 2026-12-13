@@ -266,6 +266,9 @@ struct InstallRecord {
     /// Only set after the native installer completed successfully.
     #[serde(default)]
     registered_command_digest: Option<String>,
+    /// A launched command may have partially applied even on nonzero exit.
+    #[serde(default)]
+    native_started: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -802,7 +805,8 @@ fn apply_install_writes_locked(
     // Fail closed on conflicting mode switches or Pi package changes so an existing
     // installation's rollback identity is never silently clobbered.
     let mut merged_path_keys: Vec<String> = Vec::new();
-    if let Some(existing_rec) = manifest.installs.get(&key) {
+    let existing = manifest.installs.get(&key);
+    if let Some(existing_rec) = existing {
         if existing_rec.native_mode.as_deref() != new_native_mode {
             let old_label = existing_rec.native_mode.as_deref().unwrap_or("direct_json");
             let new_label = new_native_mode.unwrap_or("direct_json");
@@ -827,8 +831,9 @@ fn apply_install_writes_locked(
         }
     }
 
+    let previously_started = existing.is_some_and(|record| record.native_started);
     if let Some(spec) = &new_native_pkg
-        && !manifest.installs.contains_key(&key)
+        && !previously_started
         && pi_package_absent_in_settings(project_root, spec) != Some(true)
     {
         return Err(CliError::InvalidInput(
@@ -841,9 +846,8 @@ fn apply_install_writes_locked(
     } else {
         Some(anvil_core::sha256_hex(&serde_json::to_vec(&native_cmds)?))
     };
-    let existing = manifest.installs.get(&key);
-    let registered = existing.and_then(|record| record.registered_command_digest.as_ref());
-    let already_registered = requested_digest.is_some() && registered == requested_digest.as_ref();
+    let registered = existing.and_then(|record| record.registered_command_digest.clone());
+    let already_registered = requested_digest.is_some() && registered == requested_digest;
     let files_unchanged = planned_writes.iter().all(|write| {
         let path = write.full_path.to_string_lossy();
         write.action == "unchanged"
@@ -876,13 +880,14 @@ fn apply_install_writes_locked(
     ) && manifest.installs.iter().any(|(other, record)| {
         *other != key
             && record.native_mode.as_deref() == new_native_mode
-            && record.registered_command_digest.is_some()
+            && record.native_started
             && record.registered_command_digest != requested_digest
     }) {
         return Err(CliError::InvalidInput("another project uses a different global registration; roll it back before replacing it".to_owned()));
     }
 
-    // Re-validate every target path and prepare backups under the lock BEFORE mutating anything.
+    // Preflight every destination before creating the first backup.
+    let mut backups = Vec::new();
     for write in planned_writes {
         let _ = validate_scoped_target_path(
             &write.scope_root,
@@ -891,7 +896,16 @@ fn apply_install_writes_locked(
             write.scope,
         )?;
         let path_str = write.full_path.display().to_string();
-        let existed = fs::symlink_metadata(&write.full_path).is_ok();
+        let existed = write.action != "wrote";
+        if write.kind == "instruction"
+            && !manifest.paths.contains_key(&path_str)
+            && let Some(text) = read_optional_regular_utf8(&write.full_path)?
+            && scan_instruction_markers(&text)?.is_some()
+        {
+            return Err(CliError::InvalidInput(
+                "untracked Anvil RS instruction block. Use the original Rust home to roll back first".to_owned(),
+            ));
+        }
 
         let rec = manifest
             .paths
@@ -908,7 +922,8 @@ fn apply_install_writes_locked(
 
         // First-touch-wins backup for pre-existing files (never clobber the user's pristine copy).
         if !rec.created && rec.backup.is_none() && existed {
-            let bak_path = create_first_touch_backup(write)?;
+            let bak_path = first_touch_backup_path(write)?;
+            backups.push((write, bak_path.clone()));
             rec.backup = Some(bak_path.display().to_string());
         }
         if !rec.refs.contains(&key) {
@@ -925,6 +940,16 @@ fn apply_install_writes_locked(
         }
     }
 
+    // Until the manifest owns the backups, remove only the ones we created on error.
+    let mut pending_backups = Vec::new();
+    for (write, backup) in backups {
+        pending_backups.push(create_first_touch_backup(write, backup)?);
+    }
+    // Resolve once. A missing native tool must not acquire rollback rights.
+    let executable = native_cmds
+        .first()
+        .and_then(|(argv, _)| argv.first())
+        .and_then(|program| find_executable_on_path(program));
     // Persist install record BEFORE writing live files or spawning native CLIs (crash-safe).
     if !merged_path_keys.is_empty() || !native_cmds.is_empty() {
         manifest.installs.insert(
@@ -937,12 +962,16 @@ fn apply_install_writes_locked(
                 native_mode: new_native_mode.map(ToOwned::to_owned),
                 native_package: new_native_pkg,
                 native_cwd: native_plan.native_cwd(),
-                registered_command_digest: registered.cloned().filter(|_| already_registered),
+                registered_command_digest: registered.clone(),
+                native_started: previously_started,
             },
         );
         save_install_manifest(rust_home, &manifest)?;
     }
 
+    for guard in &mut pending_backups {
+        guard.disarm();
+    }
     for write in planned_writes
         .iter()
         .filter(|write| write.action != "unchanged")
@@ -961,8 +990,28 @@ fn apply_install_writes_locked(
     }
     let mut native_results = Vec::with_capacity(native_cmds.len());
     for (argv, cwd) in native_cmds {
-        let outcome = run_native_cli_command(&argv, cwd.as_deref());
-        if outcome.ran && outcome.ok == Some(false) {
+        if executable.is_some() {
+            let record = manifest
+                .installs
+                .get_mut(&key)
+                .ok_or_else(|| CliError::InvalidInput("missing install record".to_owned()))?;
+            record.native_started = true;
+            // A failed replacement can leave the agent in an unknown state.
+            record.registered_command_digest = None;
+            save_install_manifest(rust_home, &manifest)?;
+        }
+        let outcome = run_resolved_native_command(&argv, cwd.as_deref(), executable.as_deref());
+        if !outcome.ran && executable.is_some() {
+            // The child never started. Restore the previous rollback rights and pin.
+            let record = manifest
+                .installs
+                .get_mut(&key)
+                .ok_or_else(|| CliError::InvalidInput("missing install record".to_owned()))?;
+            record.native_started = previously_started;
+            record.registered_command_digest = registered.clone();
+            save_install_manifest(rust_home, &manifest)?;
+        }
+        if outcome.ok == Some(false) {
             let detail = if outcome.detail.is_empty() {
                 "command exited non-zero".to_owned()
             } else {
@@ -1167,11 +1216,12 @@ fn handle_install_rollback(
     let mut note: Option<String> = None;
     let mut keep_install_record = false;
 
-    if let Some(ref native_mode) = entry.native_mode {
-        let other_projects_use_mode = manifest
-            .installs
-            .iter()
-            .any(|(k, r)| k != &key && r.native_mode.as_deref() == Some(native_mode.as_str()));
+    if let Some(ref native_mode) = entry.native_mode
+        && entry.native_started
+    {
+        let other_projects_use_mode = manifest.installs.iter().any(|(k, r)| {
+            k != &key && r.native_started && r.native_mode.as_deref() == Some(native_mode.as_str())
+        });
 
         match native_mode.as_str() {
             "codex" => {
@@ -1919,7 +1969,7 @@ fn rollback_json_config_file(
         return Ok(json!({"path": path.display().to_string(), "action": "restored"}));
     }
 
-    let Some((mut doc_without_anvil, _live_entry, live_mergeable)) =
+    let Some((mut doc_without_anvil, live_entry, live_mergeable)) =
         split_anvil_from_json_doc(&live_text, top_key)
     else {
         let note = match bak_path {
@@ -1951,6 +2001,13 @@ fn rollback_json_config_file(
         }));
     }
 
+    if live_entry.as_ref() != installed_entry {
+        return Ok(
+            json!({"path": path.display().to_string(), "action": "skipped",
+            "note": "MCP entry edited after installation. Preserved the file and any backup"}),
+        );
+    }
+
     // Case 1: Anvil created this file and nothing else remains -> delete cleanly.
     if created_by_anvil && bak_bytes.is_none() && doc_without_anvil.is_empty() {
         remove_regular_file_if_present(path)?;
@@ -1966,10 +2023,7 @@ fn rollback_json_config_file(
             .and_then(|s| split_anvil_from_json_doc(s, top_key));
         if let Some((bak_doc, bak_entry, bak_mergeable)) = bak_split {
             let unchanged = bak_mergeable && doc_without_anvil == bak_doc;
-            let bak_held_anvils_own = bak_entry.is_some()
-                && installed_entry.is_some()
-                && bak_entry.as_ref() == installed_entry;
-            if unchanged && !bak_held_anvils_own {
+            if unchanged {
                 write_atomic_file_under(scope_root, rel_subdirs, filename, raw_bak, private_mode)?;
                 if let Some(bp) = bak_path {
                     let _ = remove_regular_file_if_present(bp);
@@ -1984,9 +2038,7 @@ fn rollback_json_config_file(
                         bp.display()
                     ));
                 }
-            } else if let Some(user_prev_entry) = bak_entry
-                && installed_entry != Some(&user_prev_entry)
-            {
+            } else if let Some(user_prev_entry) = bak_entry {
                 let servers = doc_without_anvil
                     .entry(top_key.to_owned())
                     .or_insert_with(|| Value::Object(Map::new()));
@@ -2547,7 +2599,7 @@ fn write_atomic_file_under(
     }
 
     let canon_parent = fs::canonicalize(&parent)?;
-    if !canon_parent.starts_with(scope_root) {
+    if !canon_parent.starts_with(fs::canonicalize(scope_root)?) {
         return Err(CliError::InvalidInput(format!(
             "parent directory {} escapes allowed scope {}",
             canon_parent.display(),
@@ -2630,7 +2682,7 @@ fn remove_regular_file_if_present(path: &Path) -> Result<(), CliError> {
     }
 }
 
-fn create_first_touch_backup(write: &PlannedFileWrite) -> Result<PathBuf, CliError> {
+fn first_touch_backup_path(write: &PlannedFileWrite) -> Result<PathBuf, CliError> {
     let bak_filename = format!("{}{BACKUP_SUFFIX}", write.filename);
     let bak_path = validate_scoped_target_path(
         &write.scope_root,
@@ -2644,19 +2696,30 @@ fn create_first_touch_backup(write: &PlannedFileWrite) -> Result<PathBuf, CliErr
             bak_path.display()
         )));
     }
+    Ok(bak_path)
+}
+
+fn create_first_touch_backup(
+    write: &PlannedFileWrite,
+    backup: PathBuf,
+) -> Result<AtomicTempGuard, CliError> {
     let Some(orig_bytes) = read_optional_regular_bytes(&write.full_path)? else {
         return Err(CliError::InvalidInput(format!(
             "cannot back up missing source file {}",
             write.full_path.display()
         )));
     };
-    write_atomic_file_under(
-        &write.scope_root,
-        &write.rel_subdirs,
-        &bak_filename,
-        &orig_bytes,
-        true,
-    )
+    // A different Rust home can hold a different manifest lock. Never overwrite
+    // a sibling backup that appeared between preflight and this write.
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut file = options.open(&backup)?;
+    let guard = AtomicTempGuard::new(backup);
+    file.write_all(&orig_bytes)?;
+    file.sync_all()?;
+    Ok(guard)
 }
 
 // ---------------------------------------------------------------------------
@@ -2804,6 +2867,12 @@ fn find_executable_on_path(program: &str) -> Option<PathBuf> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
+    if anvil_store::path_has_legacy_dot_anvil_component(path)
+        || !fs::canonicalize(path)
+            .is_ok_and(|p| !anvil_store::path_has_legacy_dot_anvil_component(&p))
+    {
+        return false;
+    }
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -2838,6 +2907,17 @@ fn format_argv_display(argv: &[String]) -> String {
 }
 
 fn run_native_cli_command(argv: &[String], cwd: Option<&Path>) -> NativeCommandOutcome {
+    let executable = argv
+        .first()
+        .and_then(|program| find_executable_on_path(program));
+    run_resolved_native_command(argv, cwd, executable.as_deref())
+}
+
+fn run_resolved_native_command(
+    argv: &[String],
+    cwd: Option<&Path>,
+    executable: Option<&Path>,
+) -> NativeCommandOutcome {
     let cmd_display = format_argv_display(argv);
     let Some(program) = argv.first() else {
         return NativeCommandOutcome {
@@ -2849,7 +2929,7 @@ fn run_native_cli_command(argv: &[String], cwd: Option<&Path>) -> NativeCommandO
         };
     };
 
-    let Some(exe) = find_executable_on_path(program) else {
+    let Some(exe) = executable else {
         return NativeCommandOutcome {
             argv: argv.to_vec(),
             cmd: cmd_display,
@@ -2891,7 +2971,7 @@ fn run_native_cli_command(argv: &[String], cwd: Option<&Path>) -> NativeCommandO
             return NativeCommandOutcome {
                 argv: argv.to_vec(),
                 cmd: cmd_display,
-                ran: true,
+                ran: false,
                 ok: Some(false),
                 detail: redact_text(&format!("failed to spawn {program}: {err}")),
             };
