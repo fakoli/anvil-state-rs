@@ -329,7 +329,7 @@ fn lean_next_observes_contention_handoff_and_lease_expiry_without_writes() {
     let offer = |actor: &ActorId, now| {
         next(store.state_dir(), None, actor, None, now, dir.path())
             .unwrap()
-            .map(|task| task.task_id)
+            .map(|task| task.task.task_id)
     };
     assert_eq!(offer(&worker, now), Some(tasks[0].clone()));
     acquire(&tasks[0], "CLM-src", now);
@@ -401,7 +401,7 @@ fn lean_next_orders_by_priority_then_age_skipping_unmet_dependencies_and_draft_o
         )
         .unwrap()
     };
-    assert_eq!(offer().unwrap().task_id, older);
+    assert_eq!(offer().unwrap().task.task_id, older);
     let changed = SOURCE.replace("Example", "Changed");
     store
         .sync_prd_bytes(
@@ -448,7 +448,15 @@ fn lean_next_skips_a_leased_linked_checkout_until_it_expires() {
         "-m",
         "Start",
     ]);
-    git(&["-C", "repo", "worktree", "add", "-b", "agent", "../linked"]);
+    git(&[
+        "-C",
+        "repo",
+        "worktree",
+        "add",
+        "-b",
+        "tool/session",
+        "../linked",
+    ]);
     let linked = dir.path().join("linked");
     let config = AnvilConfig::default();
     let request = |index: usize, now| ClaimRequest {
@@ -485,10 +493,14 @@ fn lean_next_skips_a_leased_linked_checkout_until_it_expires() {
         )
         .unwrap()
         .unwrap()
+        .task
         .task_id,
         tasks[1]
     );
-    assert_eq!(offer(first.lease_expires_at).unwrap().task_id, tasks[0]);
+    assert_eq!(
+        offer(first.lease_expires_at).unwrap().task.task_id,
+        tasks[0]
+    );
     assert_eq!(store.canonical_snapshot().unwrap(), before);
     claim(&store, request(0, first.lease_expires_at)).unwrap();
 }

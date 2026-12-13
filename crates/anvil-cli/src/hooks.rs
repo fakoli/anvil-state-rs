@@ -4,7 +4,7 @@
 //!
 //! Contract invariants:
 //! - Auto-wired hooks (`session-start`, `pre-edit`, `post-edit`, `post-bash`, `heartbeat`)
-//!   are strictly non-blocking (always exit `0` on internal errors, never pollute stderr).
+//!   ignore internal failures but report invalid settings in initialized workspaces.
 //! - Outside an initialized workspace, hooks emit **zero bytes** on stdout and stderr.
 //! - Hooks scope workspace resolution and language detection to the active tool target path
 //!   rather than a hardcoded root or stale `ANVIL_ROOT`, and never emit `install-skew` warnings.
@@ -35,7 +35,7 @@ use crate::commands::prd::try_load_task_prd;
 use crate::workspace::{
     CliError, GlobalOpts, ResolvedWorkspace, detect_harness_name, detect_session_id,
     detect_worktree_kind, is_initialized_state_dir, normalize_prd_input, resolve_actor,
-    resolve_workspace, resolve_workspace_for_target,
+    resolve_hook_workspace, resolve_workspace,
 };
 use anvil_actions::submit::build_task_evidence_contract;
 
@@ -92,17 +92,15 @@ pub fn handle_hook(
         }
         _ => extract_payload_cwd(&payload),
     };
-    let workspace = match target {
-        Some(dir) => resolve_workspace_for_target(global, &dir),
-        None => resolve_workspace(global, None),
+    let Ok((ws, config_error)) = resolve_hook_workspace(global, target.as_deref()) else {
+        return Ok(CommandOutput::silent(0));
     };
-    let ws = match workspace {
-        Ok(ws) if is_initialized_state_dir(&ws.state_dir) => ws,
-        Err(CliError::Action(error)) if error.kind == anvil_actions::RefusalKind::ConfigError => {
-            return Err(error.into());
-        }
-        _ => return Ok(CommandOutput::silent(0)),
-    };
+    if !is_initialized_state_dir(&ws.state_dir) {
+        return Ok(CommandOutput::silent(0));
+    }
+    if let Some(error) = config_error {
+        return Err(error.into());
+    }
     let antigravity = is_antigravity_payload(&payload);
     match args.action {
         HookCommand::Smoke => handle_smoke(global),

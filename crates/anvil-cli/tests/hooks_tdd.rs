@@ -25,6 +25,7 @@ fn run_cli_with_env_and_stdin(
     }
     for key in [
         "ANVIL_ROOT",
+        "ANVIL_RS_HOME",
         "ANVIL_RS_STATE_DIR",
         "ANVIL_STATE_LAYOUT",
         "ANVIL_PRD",
@@ -246,6 +247,59 @@ fn hooks_uninitialized_directory_exits_zero_with_zero_bytes_stdout_and_stderr() 
             "hook {sub} in uninitialized dir must emit 0 stderr bytes, got: {stderr:?}"
         );
     }
+}
+
+#[test]
+fn hooks_report_retired_global_settings_only_for_initialized_targets() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let tracked = temp.path().join("tracked");
+    let unrelated = temp.path().join("unrelated");
+    for dir in [&home, &tracked, &unrelated] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let envs = [("HOME", home.to_str().unwrap())];
+    let (code, _, stdout, stderr) =
+        run_cli_with_env_and_stdin(Some(&tracked), &envs, &["init"], None);
+    assert_eq!(code, Some(0), "{stdout} / {stderr}");
+    fs::write(
+        home.join(".anvil-rs/config.yaml"),
+        "# fixture\nreview_tier_max_min: 3\n",
+    )
+    .unwrap();
+
+    // The tool target controls diagnostics even if the process starts in the other directory.
+    let payload = json!({"cwd": unrelated}).to_string();
+    for hook in [
+        "session-start",
+        "pre-edit",
+        "post-edit",
+        "post-bash",
+        "heartbeat",
+        "stop-gate",
+    ] {
+        let (code, _, stdout, stderr) =
+            run_cli_with_env_and_stdin(Some(&tracked), &envs, &["hook", hook], Some(&payload));
+        assert_eq!(code, Some(0), "{hook}: {stdout} / {stderr}");
+        assert!(
+            stdout.is_empty() && stderr.is_empty(),
+            "{hook}: {stdout} / {stderr}"
+        );
+    }
+
+    let (code, response, _, _) = run_cli_with_env_and_stdin(
+        Some(&unrelated),
+        &envs,
+        &["--json", "hook", "session-start"],
+        Some(&json!({"cwd": tracked}).to_string()),
+    );
+    assert_ne!(code, Some(0));
+    assert_eq!(response["error"]["code"], "config_error", "{response}");
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("review_tier_max_min") && message.contains("line 2"),
+        "{message}"
+    );
 }
 
 #[test]

@@ -1773,3 +1773,104 @@ fn next_skips_managed_checkout_when_dirty_paths_cannot_be_reported() {
     );
     assert!(managed.join("pending-0").exists());
 }
+
+#[test]
+fn next_skips_a_linked_branch_that_cannot_be_recorded_on_a_lease() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let task = claim_command(&repo, &home, &["claim", "T002"]);
+    release_task(&repo, &home, &task);
+    let harness = tmp.path().join("tool");
+    let branch = "x".repeat(129);
+    git_cmd(
+        &repo,
+        &["worktree", "add", "-b", &branch, harness.to_str().unwrap()],
+    );
+    assert_eq!(
+        claim_command(&harness, &home, &["next"])["offered_task_id"],
+        "T002"
+    );
+    let claimed = claim_command(&harness, &home, &["claim"]);
+    assert_eq!(claimed["claim"]["task_id"], "T002");
+    assert_eq!(claimed["worktree_path"], task["worktree_path"]);
+}
+
+#[test]
+fn implicit_base_assertion_uses_the_checkout_that_would_be_claimed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let task = claim_command(&repo, &home, &["claim", "T001"]);
+    let path = Path::new(task["worktree_path"].as_str().unwrap());
+    git_cmd(path, &["commit", "--allow-empty", "-m", "draft"]);
+    release_task(&repo, &home, &task);
+    let selected = claim_command(&repo, &home, &["claim", "--base-ref", "HEAD"]);
+    assert_eq!(selected["claim"]["task_id"], "T002");
+    release_task(&repo, &home, &selected);
+    git_cmd(&repo, &["switch", "-c", "feature"]);
+    git_cmd(&repo, &["commit", "--allow-empty", "-m", "separate work"]);
+    let selected = claim_command(&repo, &home, &["claim", "--base-ref", "HEAD"]);
+    assert_eq!(selected["claim"]["task_id"], "T002");
+}
+
+#[test]
+fn next_checks_branch_namespace_collisions_including_packed_refs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let branch = anvil_git::format_agent_branch_name(&TaskId::new("T001").unwrap(), "First task");
+    let descendant = format!("{branch}/draft");
+    git_cmd(&repo, &["branch", &descendant]);
+    git_cmd(&repo, &["pack-refs", "--all"]);
+    assert_eq!(
+        claim_command(&repo, &home, &["next"])["offered_task_id"],
+        "T002"
+    );
+    git_cmd(&repo, &["branch", "-D", &descendant]);
+    git_cmd(&repo, &["branch", "agent"]);
+    let offer = claim_command(&repo, &home, &["next"]);
+    assert!(offer["offered_task_id"].is_null(), "{offer}");
+}
+
+#[test]
+fn implicit_claim_reports_invalid_options_when_work_exists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let harness = tmp.path().join("tool");
+    git_cmd(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "tool/session",
+            harness.to_str().unwrap(),
+        ],
+    );
+    for (cwd, args, reason) in [
+        (
+            &repo,
+            &["--json", "claim", "--shared-tree"][..],
+            "Retry without --shared-tree",
+        ),
+        (
+            &harness,
+            &["--json", "claim", "--worktree-path", "custom"],
+            "Retry without --worktree-path",
+        ),
+        (
+            &repo,
+            &["--json", "claim", "--base-ref", "missing-ref"],
+            "missing-ref",
+        ),
+        (
+            &repo,
+            &["--json", "claim", "--worktree-kind", "primary"],
+            "Retry without --worktree-kind",
+        ),
+    ] {
+        let (ok, output, _, _) = run_cli(cwd, &home, &[], args);
+        assert!(
+            !ok && output.to_string().contains(reason),
+            "{args:?} {output}"
+        );
+    }
+}

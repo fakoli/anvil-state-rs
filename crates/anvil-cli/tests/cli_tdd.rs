@@ -7523,6 +7523,8 @@ fn gap_surface_9_removed_settings_fail_closed_with_key_and_line() {
         &["list"],
         &["claim"],
         &["hook", "smoke"],
+        &["install", "claude-code", "--write"],
+        &["prd", "template"],
         &["hook", "heartbeat"],
         &["hook", "session-start"],
         &["hook", "stop-gate"],
@@ -7595,4 +7597,36 @@ fn next_reads_released_claims_before_git_context_migration() {
     let offer = lease_command(repo, "lead", &["next"], true);
     assert_eq!(offer["data"]["offered_task_id"], "T001");
     assert!(!projection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('claims') WHERE name='git_context_json')", [], |row| row.get::<_,bool>(0)).unwrap());
+}
+
+#[test]
+fn next_reference_reclaims_the_offered_task_across_prds() {
+    for same_owner in [false, true] {
+        let temp = ready_project();
+        let repo = temp.path();
+        plan_source(
+            repo,
+            repo.to_str().unwrap(),
+            "other",
+            &sample_prd_markdown("Other"),
+            true,
+        );
+        if same_owner {
+            lease_command(
+                repo,
+                "lead",
+                &["plan", "--prd", "default", "--qualify"],
+                true,
+            );
+        }
+        let offer = lease_command(repo, "worker", &["next"], true);
+        assert_eq!(offer["data"]["task"]["task_id"], "T001");
+        let reference = offer["data"]["offered_task_id"].as_str().unwrap();
+        let mut args = vec!["claim", reference];
+        if same_owner {
+            args.extend(["--prd", offer["data"]["required_prd"].as_str().unwrap()]);
+        }
+        let claim = lease_command(repo, "worker", &args, true);
+        assert_eq!(claim["data"]["claim"]["task_id"], "T001");
+    }
 }

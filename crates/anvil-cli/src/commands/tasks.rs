@@ -606,7 +606,7 @@ pub fn handle_next(
         None,
     )?;
     let scope = global.prd.as_deref().map(normalize_prd_input).transpose()?;
-    let task = claims::next(
+    let offer = claims::next(
         &ws.state_dir,
         scope.as_ref(),
         &actor,
@@ -614,21 +614,28 @@ pub fn handle_next(
         now,
         &ws.working_dir,
     )?;
-    let text = task.as_ref().map_or_else(
+    let task = offer.as_ref().map(|offer| &offer.task);
+    let text = offer.as_ref().map_or_else(
         || "No available work".to_owned(),
-        |t| {
+        |offer| {
+            let scope = if offer.requires_scope {
+                format!(" --prd {}", offer.task.prd_id)
+            } else {
+                String::new()
+            };
             format!(
-                "Next eligible task: {}{} — {}",
-                t.task_id,
-                unplanned_marker(t.unplanned),
-                t.title
+                "Next eligible task: {}{scope}{} — {}",
+                offer.reference,
+                unplanned_marker(offer.task.unplanned),
+                offer.task.title
             )
         },
     );
     Ok((
         text,
         json!({
-            "offered_task_id": task.as_ref().map(|t| &t.task_id),
+            "offered_task_id": offer.as_ref().map(|offer| &offer.reference),
+            "required_prd": offer.as_ref().filter(|offer|offer.requires_scope).map(|offer| &offer.task.prd_id),
             "task": task.as_ref().map(|t| json!({
                 "task_id": t.task_id, "unplanned": t.unplanned, "prd_id": t.prd_id,
                 "title": t.title, "status": t.status,
@@ -678,7 +685,8 @@ pub fn handle_claim(
                     base_ref: args.base_ref.as_deref(),
                 },
             )?
-            .ok_or_else(|| CliError::NotFound("No available work".to_owned()))?;
+            .ok_or_else(|| CliError::NotFound("No available work".to_owned()))?
+            .task;
             (
                 task.task_id.clone(),
                 Some(anvil_store::store::ClaimPrecondition {

@@ -9,8 +9,7 @@ use anvil_core::{
 use anvil_git::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitError,
     GitRepo, PreparedClaimWorktree, PriorClaimWorktree, prepare_claim_worktree,
-    rollback_created_claim_worktree,
-    worktree::{available_claim_checkout, check_claim_base_available},
+    rollback_created_claim_worktree, worktree::available_claim_checkout,
 };
 use anvil_store::{
     ClaimIdentity, ClaimTaskInput, ClaimView, ReadOnlyStore, RenewClaimInput, RenewalOutcome,
@@ -58,6 +57,48 @@ pub struct CheckoutOptions<'a> {
     pub base_ref: Option<&'a str>,
 }
 
+#[derive(Debug)]
+pub struct TaskOffer {
+    pub task: TaskView,
+    pub reference: TaskId,
+    pub requires_scope: bool,
+}
+
+// A stored bare ID can share a suffix with another PRD or even a qualified
+// sibling in the same PRD. Only suggest an alias if it resolves back exactly.
+fn task_offer(task: &TaskView, all: &[TaskView]) -> TaskOffer {
+    let mut reference = task.task_id.clone();
+    let mut requires_scope = false;
+    if task.task_id.prd_prefix().is_none()
+        && all.iter().any(|other| {
+            other.task_id != task.task_id && other.task_id.bare_part() == task.task_id.as_str()
+        })
+    {
+        let alias = TaskId::qualify(
+            crate::workspace::prd_slug(&task.prd_id),
+            task.task_id.as_str(),
+        );
+        if let Ok(alias) = alias
+            && let Ok(Some(resolved)) = crate::workspace::resolve_scoped_task(&alias, None, |id| {
+                Ok(all
+                    .iter()
+                    .find(|other| other.task_id == *id)
+                    .map(|other| other.prd_id.clone()))
+            })
+            && resolved == task.task_id
+        {
+            reference = alias;
+        } else {
+            requires_scope = true;
+        }
+    }
+    TaskOffer {
+        task: task.clone(),
+        reference,
+        requires_scope,
+    }
+}
+
 /// Select from one consistent read. No lease is consumed or reaped here.
 /// A claim must repeat preflight and recheck under the writer lock.
 pub fn next(
@@ -67,7 +108,7 @@ pub fn next(
     session_id: Option<&str>,
     now: Timestamp,
     working_dir: &Path,
-) -> Result<Option<TaskView>, Refusal> {
+) -> Result<Option<TaskOffer>, Refusal> {
     next_with_checkout(
         state_dir,
         prd,
@@ -87,19 +128,22 @@ pub fn next_with_checkout(
     now: Timestamp,
     working_dir: &Path,
     checkout: CheckoutOptions<'_>,
-) -> Result<Option<TaskView>, Refusal> {
+) -> Result<Option<TaskOffer>, Refusal> {
     let reader = ReadOnlyStore::open_consistent_read(state_dir)?;
-    let mut tasks = reader.list_tasks()?;
-    tasks.retain(|task| {
-        prd.is_none_or(|id| id == &task.prd_id)
-            && matches!(
-                task.status,
-                TaskStatus::Ready
-                    | TaskStatus::Claimed
-                    | TaskStatus::InProgress
-                    | TaskStatus::NeedsReview
-            )
-    });
+    let all = reader.list_tasks()?;
+    let mut tasks: Vec<_> = all
+        .iter()
+        .filter(|task| {
+            prd.is_none_or(|id| id == &task.prd_id)
+                && matches!(
+                    task.status,
+                    TaskStatus::Ready
+                        | TaskStatus::Claimed
+                        | TaskStatus::InProgress
+                        | TaskStatus::NeedsReview
+                )
+        })
+        .collect();
     // The projection already orders ties by task ID. Keep that order stable.
     tasks.sort_by_key(|task| (std::cmp::Reverse(task.priority), task.created_at));
     let reservations = reader
@@ -112,20 +156,32 @@ pub fn next_with_checkout(
         Err(GitError::NotARepository { .. }) => None,
         Err(error) => return Err(error.into()),
     };
+    // An override can reject a single checkout (for example, HEAD on a
+    // resumed branch) or all of them. Keep a useful diagnostic on exhaustion.
+    let mut checkout_error = None;
     for task in tasks {
-        let availability = reader.claim_availability(&task, actor, session_id, now)?;
+        let availability = reader.claim_availability(task, actor, session_id, now)?;
         if !availability.transition_allowed || availability.handoff.is_some() {
             continue;
         }
         let previous = previous_worktree(&reader, availability.latest, now)?;
-        if checkout_available(repo.as_ref(), &task, previous, &reservations, &checkout)? {
-            if let Some(repo) = &repo {
-                check_claim_base_available(repo, checkout.base_ref)?;
+        match checkout_available(repo.as_ref(), task, previous, &reservations, &checkout) {
+            Ok(true) => return Ok(Some(task_offer(task, &all))),
+            Ok(false) => continue,
+            Err(error)
+                if matches!(
+                    error.kind,
+                    RefusalKind::InvalidInput
+                        | RefusalKind::InvalidGitRevision
+                        | RefusalKind::WorktreeAlreadyExists
+                ) =>
+            {
+                checkout_error.get_or_insert(error);
             }
-            return Ok(Some(task));
+            Err(error) => return Err(error),
         }
     }
-    Ok(None)
+    checkout_error.map_or(Ok(None), Err)
 }
 
 // A claim resumes a managed worktree before considering the
@@ -138,12 +194,17 @@ fn checkout_available(
     checkout: &CheckoutOptions<'_>,
 ) -> Result<bool, Refusal> {
     let Some(repo) = repo else {
-        return Ok(previous.is_none()
-            && checkout.mode == ClaimIsolationMode::Auto
-            && checkout.base_ref.is_none()
-            && checkout
+        if checkout.mode != ClaimIsolationMode::Auto
+            || checkout.base_ref.is_some()
+            || checkout
                 .worktree_kind
-                .is_none_or(|kind| kind == WorktreeKind::Primary));
+                .is_some_and(|kind| kind != WorktreeKind::Primary)
+        {
+            return Err(invalid_input(
+                "These checkout options require a Git repository.",
+            ));
+        }
+        return Ok(previous.is_none());
     };
     let mut request = ClaimWorktreeRequest::new(ClaimIsolationInput {
         task_id: task.task_id.clone(),
@@ -152,12 +213,18 @@ fn checkout_available(
         custom_worktree_path: checkout.worktree_path.map(Path::to_path_buf),
     });
     request.previous = previous;
+    request.base_ref = checkout.base_ref.map(str::to_owned);
     let Some(plan) = available_claim_checkout(repo, &request)? else {
         return Ok(false);
     };
     if checkout
         .worktree_kind
         .is_some_and(|kind| kind != plan.target_worktree_kind)
+    {
+        return Err(kind_mismatch(plan.target_worktree_kind));
+    }
+    if let Some(branch) = &plan.branch
+        && anvil_store::normalize_branch_name(branch).is_err()
     {
         return Ok(false);
     }
@@ -212,6 +279,12 @@ pub fn checkout_record(claim: &ClaimView) -> Result<PriorClaimWorktree, Refusal>
     })
 }
 
+fn kind_mismatch(target_kind: WorktreeKind) -> Refusal {
+    invalid_input(format!(
+        "This claim requires a {target_kind} worktree. Retry without --worktree-kind."
+    ))
+}
+
 fn prepare_claim_git_isolation(
     task: &TaskView,
     args: &ClaimRequest<'_>,
@@ -246,9 +319,7 @@ fn prepare_claim_git_isolation(
     if let Some(explicit_kind) = args.worktree_kind
         && explicit_kind != target_kind
     {
-        return Err(invalid_input(format!(
-            "This claim requires a {target_kind} worktree. Retry without --worktree-kind."
-        )));
+        return Err(kind_mismatch(target_kind));
     }
 
     let mut request = ClaimWorktreeRequest::new(ClaimIsolationInput {

@@ -1049,7 +1049,7 @@ fn claim_base_sources(repo: &GitRepo) -> Result<(Option<String>, Option<String>)
 }
 
 /// Check what can be established offline. Only preparation contacts a remote.
-pub fn check_claim_base_available(repo: &GitRepo, assertion: Option<&str>) -> Result<(), GitError> {
+fn check_claim_base_available(repo: &GitRepo, assertion: Option<&str>) -> Result<(), GitError> {
     let (branch, remote) = claim_base_sources(repo)?;
     if remote.is_none() {
         let base = local_claim_base(repo, None, branch.as_deref(), ClaimBaseFallback::NoRemote)?;
@@ -1333,12 +1333,23 @@ pub fn available_claim_checkout(
 ) -> Result<Option<ClaimIsolationPlan>, GitError> {
     match inspect_claim_checkout(repo, request) {
         Ok((plan, existing)) => {
-            if let Some(managed) = existing
+            if let Some(managed) = &existing
                 && managed.status(&StatusOptions::default())?.truncated
             {
                 return Ok(None);
             }
+            // HEAD and relative revisions are local to the checkout being resumed.
+            check_claim_base_available(
+                existing.as_ref().unwrap_or(repo),
+                request.base_ref.as_deref(),
+            )?;
             Ok(Some(plan))
+        }
+        Err(error @ (GitError::InvalidInput(_) | GitError::WorktreeAlreadyExists { .. }))
+            if request.isolation.mode == ClaimIsolationMode::SharedTree
+                || request.isolation.custom_worktree_path.is_some() =>
+        {
+            Err(error)
         }
         Err(
             GitError::DirtySharedTree { .. }
@@ -2166,10 +2177,32 @@ fn validate_commit_sha_hex(sha: &str) -> Result<(), GitError> {
 
 fn validate_branch_for_creation(repo: &GitRepo, branch: &str) -> Result<(), GitError> {
     validate_branch_name_syntax(branch)?;
-    if find_local_claim_branch(repo, branch)?.is_some() {
-        return Err(GitError::BranchAlreadyExists {
-            branch: branch.to_owned(),
-        });
+    // Git refuses both an existing parent ref and a directory of child refs.
+    // Query the ref store so packed refs have the same semantics as loose ones.
+    let occupied = || GitError::BranchAlreadyExists {
+        branch: branch.to_owned(),
+    };
+    for prefix in branch
+        .match_indices('/')
+        .map(|(i, _)| &branch[..i])
+        .chain([branch])
+    {
+        if find_local_claim_branch(repo, prefix)?.is_some() {
+            return Err(occupied());
+        }
+    }
+    let git_error = |error: gix::Error| GitError::Gix(redact_text(&error.to_string()));
+    let children = format!("refs/heads/{branch}/");
+    let refs = repo.repo.references().map_err(git_error)?;
+    if refs
+        .prefixed(children.as_str())
+        .map_err(git_error)?
+        .next()
+        .transpose()
+        .map_err(git_error)?
+        .is_some()
+    {
+        return Err(occupied());
     }
     Ok(())
 }

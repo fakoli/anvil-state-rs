@@ -322,24 +322,24 @@ pub fn resolve_workspace(
     )?)
 }
 
-/// Resolve workspace strictly from an active tool target directory (used by coalesced hooks so
-/// they scope to the edited/executed target path rather than a hardcoded root or stale `ANVIL_ROOT`).
-pub fn resolve_workspace_for_target(
+/// Keep configuration diagnostics separate until the hook knows whether its target
+/// has initialized state. Explicit CLI targets take precedence over tool paths.
+pub fn resolve_hook_workspace(
     opts: &GlobalOpts,
-    target_dir: &Path,
-) -> Result<ResolvedWorkspace, CliError> {
-    if opts.state_dir.is_some() || opts.cwd.is_some() {
-        return resolve_workspace(opts, None);
-    }
+    target_dir: Option<&Path>,
+) -> Result<(ResolvedWorkspace, Option<anvil_core::ConfigError>), CliError> {
+    let Some(target_dir) = target_dir.filter(|_| opts.state_dir.is_none() && opts.cwd.is_none())
+    else {
+        return resolve_workspace_lenient_config(opts);
+    };
     let existing = nearest_existing_dir(target_dir).ok_or_else(|| {
         CliError::InvalidStateRoot(format!(
             "target path has no existing directory ancestor: {}",
             target_dir.display()
         ))
     })?;
-    Ok(anvil_actions::workspace::resolve_workspace(
+    Ok(anvil_actions::workspace::resolve_workspace_lenient_config(
         Some(&existing),
-        None,
         None,
     )?)
 }

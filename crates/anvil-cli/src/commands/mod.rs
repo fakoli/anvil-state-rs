@@ -334,7 +334,24 @@ fn list_output(text: String, data: Value, global: &GlobalOpts) -> CommandOutput 
 pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput, CliError> {
     let now = Timestamp::now();
 
-    // Offline, target-path hook, and read-only diagnostic commands dispatch before `resolve_workspace`.
+    // Offline tools need no initialized state or HOME. If an existing configuration
+    // is actually read and rejected, report it before writing any output files.
+    if matches!(
+        &command,
+        Commands::Install(_)
+            | Commands::Prd(PrdArgs {
+                action: PrdAction::Template { .. },
+                ..
+            })
+            | Commands::Keygen(KeygenArgs {
+                keys_dir: Some(_),
+                ..
+            })
+    ) && let Err(CliError::Action(error)) = resolve_workspace(global, None)
+        && error.kind == anvil_actions::RefusalKind::ConfigError
+    {
+        return Err(error.into());
+    }
     match command {
         Commands::Hook(args) => handle_hook(args, global, now),
         Commands::Doctor(args) => handle_doctor(args, global, now),

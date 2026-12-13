@@ -5228,3 +5228,50 @@ fn native_state_and_catalog_accept_system_alias_ancestors_only() {
         assert!(anvil_store::resolve_rust_home_dir(Some(Path::new("/tmp")), None).is_err());
     }
 }
+
+#[test]
+fn implicit_web_workspace_reports_retired_settings_before_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    let (ok, init, _, _) = run_cli(repo, repo, &[], &["--json", "init"]);
+    assert!(ok, "{init}");
+    let state = Path::new(init["data"]["state_dir"].as_str().unwrap());
+    fs::write(
+        state.join("config.yaml"),
+        "# fixture\ndefault_lease_secs: 900\nreview_tier_max_min: 3\n",
+    )
+    .unwrap();
+    let mut cmd = Command::new(anvil_bin());
+    for key in HARNESS_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    let mut server = ServerGuard {
+        child: cmd
+            .current_dir(repo)
+            .env("HOME", repo)
+            .args(["--json", "web", "--port", "0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < until,
+            "web ignored invalid project configuration"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!status.success());
+    let response: Value = serde_json::from_reader(server.child.stdout.take().unwrap()).unwrap();
+    assert_eq!(response["error"]["code"], "config_error", "{response}");
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("review_tier_max_min") && message.contains("line 3"),
+        "{response}"
+    );
+}
