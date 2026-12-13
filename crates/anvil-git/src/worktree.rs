@@ -1944,11 +1944,11 @@ pub fn reconcile_orphan_worktrees(
     })
 }
 
-/// Resolve the same local default used when claiming offline. Never fetch
+/// Return the full ref of the default used when claiming offline. Never fetch
 /// during a merge check or silently compare a task checkout with itself.
 pub fn merge_check_base(repo: &GitRepo) -> Result<String, GitError> {
     if let Some(branch) = local_default_branch(repo, &repo.repo.remote_names())? {
-        return Ok(branch);
+        return Ok(format!("refs/heads/{branch}"));
     }
     for candidate in ["refs/remotes/origin/main", "refs/remotes/origin/master"] {
         if repo.rev_parse_commit(candidate).is_ok() {
@@ -1977,7 +1977,8 @@ fn merge_revision(repo: &GitRepo, spec: &str) -> Result<String, GitError> {
 ///
 /// Executes 100% natively via read-only `gix` plumbing without touching `.git/index`,
 /// refs, or the working tree, reporting exact `ahead_of_base` / `behind_base` counts,
-/// `merge_base_sha`, ancestry booleans, and `.worktrees/`-aware working-tree cleanliness.
+/// `merge_base_sha`, ancestry booleans and working-tree cleanliness. Only the
+/// primary checkout ignores the shared `.worktrees/` directory.
 pub fn merge_check(
     repo: &GitRepo,
     base_ref: &str,

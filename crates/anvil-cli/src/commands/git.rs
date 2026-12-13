@@ -75,10 +75,11 @@ pub struct MergeCheckArgs {
     pub task_id: String,
 
     /// Integration revision (defaults to the local project default, then origin/main or origin/master).
+    /// Short names prefer local branches. Use refs/tags/<name> for a tag.
     #[arg(long)]
     pub base: Option<String>,
 
-    /// Explicit branch or commit revision to check (defaults to the task's worktree/claim branch or current `HEAD`).
+    /// Branch or commit to check. Short names prefer local branches. Use refs/tags/<name> for a tag.
     #[arg(long)]
     pub branch: Option<String>,
 }
@@ -116,12 +117,24 @@ pub fn handle_merge_check(
     }
 
     let target = resolve_branch_target(&current_repo, &store, &task, args.branch.as_deref())?;
-    let base_ref = match args.base {
-        Some(base) => base,
+    let base_ref = match args.base.as_deref() {
+        Some(base) => base.to_owned(),
         None => merge_check_base(&target.probe_repo)?,
     };
 
-    let report = merge_check(&target.probe_repo, &base_ref, Some(&target.head_ref))?;
+    let mut report = merge_check(&target.probe_repo, &base_ref, Some(&target.head_ref))?;
+    // Short names are for display only. A local branch can itself be named
+    // "refs/heads/main", so shorten exactly once, after resolving both tips.
+    for (provided, name) in [
+        (&args.branch, &mut report.head_ref),
+        (&args.base, &mut report.base_ref),
+    ] {
+        if provided.is_none()
+            && let Some(short) = name.strip_prefix("refs/heads/")
+        {
+            *name = short.to_owned();
+        }
+    }
     let conflict = probe_merge_tree_conflicts(target.probe_repo.canonical_repo_root(), &report);
 
     let clean_to_merge = report.fresh && conflict.has_conflicts == Some(false);
@@ -189,9 +202,13 @@ fn resolve_branch_target(
     // 1. Explicit `--branch <ref>` always wins and fails closed if unresolvable.
     if let Some(raw_branch) = explicit_branch {
         let trimmed = raw_branch.trim();
-        let short_branch = trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed);
+        let short_branch = if trimmed.starts_with("refs/") {
+            trimmed.strip_prefix("refs/heads/")
+        } else {
+            Some(trimmed)
+        };
         let probe_repo =
-            match find_worktree_for_branch(current_repo, |branch| branch == short_branch)? {
+            match find_worktree_for_branch(current_repo, |branch| Some(branch) == short_branch)? {
                 Some((_, wt_repo)) => wt_repo,
                 None => reopen_repo(current_repo)?,
             };
@@ -217,7 +234,7 @@ fn resolve_branch_target(
                 task.task_id
             )))?;
         return Ok(ResolvedBranchTarget {
-            head_ref: record.branch,
+            head_ref: format!("refs/heads/{}", record.branch),
             branch_source: "task_worktree",
             probe_repo,
         });
@@ -229,7 +246,7 @@ fn resolve_branch_target(
         && matches_task_branch(&task.task_id, cur_branch)
     {
         return Ok(ResolvedBranchTarget {
-            head_ref: cur_branch.clone(),
+            head_ref: format!("refs/heads/{cur_branch}"),
             branch_source: "current_task_branch",
             probe_repo: reopen_repo(current_repo)?,
         });
@@ -239,7 +256,7 @@ fn resolve_branch_target(
         matches_task_branch(&task.task_id, branch)
     })? {
         return Ok(ResolvedBranchTarget {
-            head_ref,
+            head_ref: format!("refs/heads/{head_ref}"),
             branch_source: "task_worktree",
             probe_repo,
         });
@@ -251,7 +268,7 @@ fn resolve_branch_target(
     let full_expected_ref = format!("refs/heads/{expected_branch}");
     if current_repo.rev_parse_commit(&full_expected_ref).is_ok() {
         return Ok(ResolvedBranchTarget {
-            head_ref: expected_branch,
+            head_ref: full_expected_ref,
             branch_source: "task_branch",
             probe_repo: reopen_repo(current_repo)?,
         });
@@ -265,7 +282,7 @@ fn resolve_branch_target(
     }
 
     // 5. Fallback: probe the active checkout's current branch (or `HEAD` when detached).
-    let fallback_ref = current_head.branch.unwrap_or_else(|| "HEAD".to_owned());
+    let fallback_ref = current_head.full_ref.unwrap_or_else(|| "HEAD".to_owned());
     Ok(ResolvedBranchTarget {
         head_ref: fallback_ref,
         branch_source: "current_head",

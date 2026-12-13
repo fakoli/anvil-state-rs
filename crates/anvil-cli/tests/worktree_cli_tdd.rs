@@ -2132,6 +2132,24 @@ fn merge_check_verifies_the_recorded_tool_checkout_without_an_agent_prefix() {
     assert_eq!(result["worktree_is_dirty"], true);
     assert_eq!(result["clean_to_merge"], false);
 
+    let tags = claim_command(
+        &repo,
+        &home,
+        &[
+            "merge-check",
+            "T001",
+            "--branch",
+            "refs/tags/tool/topic",
+            "--base",
+            "refs/tags/main",
+        ],
+    );
+    assert_eq!(tags["head_sha"], result["base_sha"]);
+    assert_eq!(tags["base_sha"], result["head_sha"]);
+    assert_eq!(tags["branch"], "refs/tags/tool/topic");
+    assert_eq!(tags["base_ref"], "refs/tags/main");
+    assert_eq!(tags["worktree_is_dirty"], false);
+
     git_cmd(&tool, &["switch", "-c", "tool/other"]);
     let (ok, result, _, _) = run_cli(&repo, &home, &[], &["--json", "merge-check", "T001"]);
     assert!(
@@ -2159,4 +2177,68 @@ fn merge_check_requires_explicit_selection_after_removing_the_task_checkout() {
     let selected = claim_command(&repo, &home, &["merge-check", "T001", "--branch", branch]);
     assert_eq!(selected["branch"], branch);
     assert_eq!(selected["head_sha"], git_cmd(&repo, &["rev-parse", branch]));
+}
+
+#[test]
+fn merge_check_keeps_inferred_branch_names_distinct_from_explicit_refs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, home) = claim_fixture(tmp.path());
+    let main = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let tool = tmp.path().join("tool");
+    let branch = "refs/heads/main";
+    git_cmd(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            tool.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let claim = claim_command(&tool, &home, &["claim", "T001"]);
+    assert_eq!(claim["branch"], branch);
+    git_cmd(&tool, &["commit", "--allow-empty", "-m", "tool changes"]);
+    let tip = git_cmd(&tool, &["rev-parse", "HEAD"]);
+    assert_ne!(tip, main);
+
+    let task = claim_command(&repo, &home, &["merge-check", "T001"]);
+    assert_eq!(task["head_sha"], tip);
+    assert_eq!(task["base_sha"], main);
+    assert_eq!(task["ahead_commits"], 1);
+    let explicit = claim_command(
+        &repo,
+        &home,
+        &["merge-check", "T001", "--branch", "refs/heads/main"],
+    );
+    assert_eq!(explicit["head_sha"], main);
+    let qualified = claim_command(
+        &repo,
+        &home,
+        &[
+            "merge-check",
+            "T001",
+            "--branch",
+            "refs/heads/refs/heads/main",
+        ],
+    );
+    assert_eq!(qualified["head_sha"], tip);
+    assert_eq!(qualified["worktree_root"], claim["worktree_path"]);
+
+    git_cmd(&repo, &["config", "init.defaultBranch", branch]);
+    let inferred = claim_command(
+        &repo,
+        &home,
+        &["merge-check", "T001", "--branch", "refs/heads/main"],
+    );
+    assert_eq!(inferred["base_sha"], tip);
+    assert_eq!(inferred["behind_commits"], 1);
+    let selected = claim_command(
+        &repo,
+        &home,
+        &["merge-check", "T001", "--base", "refs/heads/main"],
+    );
+    assert_eq!(selected["base_sha"], main);
+    assert_eq!(selected["head_sha"], tip);
 }
