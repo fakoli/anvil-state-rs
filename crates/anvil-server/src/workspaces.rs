@@ -1,8 +1,8 @@
-//! Dynamic clean-slate `~/.anvil/serve-catalog.json` v2 workspace registry,
+//! Dynamic clean-slate `~/.anvil-rs/serve-catalog.json` v2 workspace registry,
 //! read-only filesystem browser, and live merge/precedence rules (`R004`, `OQ004`, `T004.1`).
 //!
 //! Safety & compatibility invariants:
-//! - **Clean-slate Rust catalog only:** Reads/writes `~/.anvil/serve-catalog.json` (or explicit
+//! - **Clean-slate Rust catalog only:** Reads/writes `~/.anvil-rs/serve-catalog.json` (or explicit
 //!   `ServerConfig.catalog_path`), with zero coupling to Python `~/.anvil/web/{config,workspaces}.json`.
 //! - **Additive schema v2 reading v1 seamlessly:** Accepts `schema_version: 1` (defaulting
 //!   `source = config`, `removable = false`) and `schema_version: 2`, writing `schema_version: 2`
@@ -23,7 +23,6 @@ use std::time::UNIX_EPOCH;
 
 use anvil_core::{
     ActorId, EvidenceGatePolicy, ProjectId, StateLayout, Timestamp, contains_secret_literal,
-    redact_text,
 };
 use anvil_protocol::v2::{
     API_V2_VERSION, FilesystemBrowseResponseV2, FilesystemEntryV2, FilesystemRootV2,
@@ -46,7 +45,7 @@ use crate::settings::{
 };
 use crate::snapshot::{repository_summary_with_source, validate_repo_id};
 
-/// Canonical clean-slate filename under `~/.anvil/`.
+/// Canonical clean-slate filename under `~/.anvil-rs/`.
 pub const SERVE_CATALOG_FILENAME: &str = "serve-catalog.json";
 /// Legacy v1 catalog schema version accepted seamlessly on read.
 pub const SERVE_CATALOG_SCHEMA_V1: u32 = 1;
@@ -119,9 +118,7 @@ struct ValidatedPathMapping {
 pub enum WorkspaceStateStatus {
     /// Valid initialized Rust v2 `.anvil-rs` workspace found (local, Rust home, linked worktree, or mapped).
     RustInitialized,
-    /// Only legacy `.anvil` state exists; no Rust workspace was created automatically.
-    LegacyOnly,
-    /// Neither Rust `.anvil-rs` nor legacy `.anvil` state exists.
+    /// No initialized Rust workspace was found.
     Uninitialized,
     /// Directory contains corrupt, incompatible-schema, or unsupported state artifacts.
     UnsupportedFormat,
@@ -139,12 +136,10 @@ pub struct WorkspaceDiagnostic {
     pub message: String,
 }
 
-/// Explicit onboarding choices presented when a directory has only legacy state or is uninitialized.
+/// Fresh initialization options for a directory without an initialized Rust workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceOnboardingChoices {
-    /// Supported CLI command to preview/import legacy state without mutating source files.
-    pub import_command: String,
     /// Supported CLI command for explicit fresh initialization in the isolated Rust namespace.
     pub fresh_init_command: String,
     /// Whether callers may opt into explicit fresh initialization (`initialize_fresh: true`).
@@ -192,7 +187,7 @@ const fn default_true() -> bool {
     true
 }
 
-/// Persisted repository entry inside clean-slate `~/.anvil/serve-catalog.json` (v1 & v2).
+/// Persisted repository entry inside clean-slate `~/.anvil-rs/serve-catalog.json` (v1 & v2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogWorkspaceEntry {
@@ -234,7 +229,7 @@ impl CatalogWorkspaceEntry {
     }
 }
 
-/// Persisted remote host entry inside clean-slate `~/.anvil/serve-catalog.json` v2 (`T006.2`).
+/// Persisted remote host entry inside clean-slate `~/.anvil-rs/serve-catalog.json` v2 (`T006.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogRemoteHostEntry {
@@ -243,7 +238,7 @@ pub struct CatalogRemoteHostEntry {
     pub url: String,
 }
 
-/// Additive clean-slate `~/.anvil/serve-catalog.json` document (reads v1 & v2, writes v2).
+/// Additive clean-slate `~/.anvil-rs/serve-catalog.json` document (reads v1 & v2, writes v2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServeCatalogFile {
@@ -1238,7 +1233,7 @@ impl WorkspaceRegistry {
     }
 
     /// Inspect a candidate repository strictly read-only to resolve an existing Rust workspace
-    /// (local, Rust home, linked worktree, or explicit mapping) or report legacy-only onboarding
+    /// (local, Rust home, linked worktree, or explicit mapping) or report fresh initialization
     /// choices and structured diagnostics without creating any state on disk (`v0.4 T003`).
     pub fn inspect_workspace_registration(
         &self,
@@ -1264,7 +1259,6 @@ impl WorkspaceRegistry {
 
         Ok(inspect_workspace_registration_readonly(
             &canonical_root,
-            home_dir.as_deref(),
             rust_home.as_deref(),
             self.browse_root.as_deref(),
             &combined_mappings,
@@ -1283,8 +1277,7 @@ impl WorkspaceRegistry {
 
     /// Open an initialized Rust workspace (or explicitly initialize a fresh isolated Rust workspace
     /// when `initialize_fresh == true`), enforcing `--browse-root` confinement, explicit
-    /// host/container path mappings, linked-worktree reuse, and non-destructive legacy-only
-    /// onboarding choices (`v0.4 T003`).
+    /// host/container path mappings, and linked-worktree reuse.
     pub fn open_workspace_with_options(
         &self,
         raw_root: &str,
@@ -1317,7 +1310,6 @@ impl WorkspaceRegistry {
 
         let inspection = inspect_workspace_registration_readonly(
             &canonical_root,
-            home_dir.as_deref(),
             rust_home.as_deref(),
             self.browse_root.as_deref(),
             &combined_mappings,
@@ -1382,31 +1374,11 @@ impl WorkspaceRegistry {
                     .unwrap_or_else(|| "Workspace source path is out of bounds.".to_owned());
                 return Err(ApiError::forbidden("browse_root_violation", msg));
             }
-            WorkspaceStateStatus::LegacyOnly => {
-                if !initialize_fresh {
-                    let choices = inspection
-                        .onboarding_choices
-                        .unwrap_or_else(|| build_onboarding_choices(&canonical_root, true));
-                    return Err(ApiError::conflict(
-                        "legacy_state_requires_import_or_fresh_init",
-                        format!(
-                            "Only legacy .anvil state was detected; no Rust workspace was created automatically. Run `{}` to preview and import existing state, or opt into fresh initialization (`initialize_fresh: true` or `{}`).",
-                            choices.import_command, choices.fresh_init_command
-                        ),
-                    ));
-                }
-                initialize_fresh_rust_workspace(
-                    &canonical_root,
-                    rust_home.as_deref(),
-                    validated_label.as_deref(),
-                    actor,
-                )?
-            }
             WorkspaceStateStatus::Uninitialized => {
                 if !initialize_fresh {
                     return Err(ApiError::bad_request(
                         "not_an_anvil_workspace",
-                        "Directory is not an initialized Anvil workspace (missing .anvil-rs/state.db or events.jsonl).",
+                        "Directory is not an initialized Anvil workspace (missing .anvil-rs/state.db or events.jsonl). Run `anvil-rs init` or opt into fresh initialization with `initialize_fresh: true`.",
                     ));
                 }
                 initialize_fresh_rust_workspace(
@@ -1604,7 +1576,7 @@ impl WorkspaceRegistry {
 
     /// Close a dynamic (`web_ui` | `auto_prd`) workspace by removing ONLY its catalog entry.
     ///
-    /// Leaves `.anvil/` completely untouched on disk and returns HTTP `409` for `config` entries.
+    /// Leaves `.anvil-rs/` completely untouched on disk and returns HTTP `409` for `config` entries.
     pub fn close_workspace(&self, raw_repo_id: &str) -> Result<ManagedRepository, ApiError> {
         let valid_id = validate_repo_id(raw_repo_id)?.to_owned();
 
@@ -2166,78 +2138,6 @@ fn candidate_rust_state_dirs(
     Ok(candidates)
 }
 
-fn dir_contains_legacy_state_readonly(dir: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return false;
-    }
-    for marker in [
-        STATE_DB_FILENAME,
-        EVENTS_LOG_FILENAME,
-        "anvil.db",
-        "tasks.db",
-        "config.yaml",
-    ] {
-        if fs::symlink_metadata(dir.join(marker))
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn has_legacy_state_readonly(
-    canonical_dir: &Path,
-    home_dir: Option<&Path>,
-    browse_root: Option<&Path>,
-    mappings: &[ValidatedPathMapping],
-) -> bool {
-    if dir_contains_legacy_state_readonly(&canonical_dir.join(LEGACY_ANVIL_STATE_DIRNAME)) {
-        return true;
-    }
-    if let Ok(main_root) = canonicalize_repo_root(canonical_dir)
-        && main_root != canonical_dir
-        && browse_root.is_none_or(|br| main_root.starts_with(br))
-        && dir_contains_legacy_state_readonly(&main_root.join(LEGACY_ANVIL_STATE_DIRNAME))
-    {
-        return true;
-    }
-    if let Some(home) = home_dir {
-        let legacy_home_ws = home.join(LEGACY_ANVIL_STATE_DIRNAME).join("workspaces");
-        let direct_key = workspace_key_for_root(canonical_dir);
-        if dir_contains_legacy_state_readonly(
-            &legacy_home_ws
-                .join(direct_key)
-                .join(LEGACY_ANVIL_STATE_DIRNAME),
-        ) {
-            return true;
-        }
-        if let Ok(Some(mapped)) = resolve_mapped_host_path(canonical_dir, mappings) {
-            let mapped_key = workspace_key_for_root(&mapped);
-            if dir_contains_legacy_state_readonly(
-                &legacy_home_ws
-                    .join(mapped_key)
-                    .join(LEGACY_ANVIL_STATE_DIRNAME),
-            ) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn build_onboarding_choices(canonical_dir: &Path, _is_legacy: bool) -> WorkspaceOnboardingChoices {
-    let safe_display = redact_text(&canonical_dir.display().to_string());
-    WorkspaceOnboardingChoices {
-        import_command: format!("anvil-rs import --source {safe_display}"),
-        fresh_init_command: "anvil-rs init".to_owned(),
-        can_initialize_fresh: true,
-    }
-}
-
 fn derive_project_slug(name: &str) -> String {
     let mut slug = String::new();
     let mut last_dash = false;
@@ -2466,7 +2366,6 @@ fn probe_workspace_state(
 
 fn inspect_workspace_registration_readonly(
     canonical_dir: &Path,
-    home_dir: Option<&Path>,
     rust_home: Option<&Path>,
     browse_root: Option<&Path>,
     mappings: &[ValidatedPathMapping],
@@ -2531,7 +2430,7 @@ fn inspect_workspace_registration_readonly(
                 unsupported_diagnostics.push(WorkspaceDiagnostic {
                     code: "unsupported_source_format".to_owned(),
                     message: format!(
-                        "Unsupported legacy database ({legacy_db}) found inside .anvil-rs state directory; use `anvil-rs import` instead."
+                        "Unsupported legacy database ({legacy_db}) found inside .anvil-rs state directory."
                     ),
                 });
                 continue 'candidates;
@@ -2556,7 +2455,7 @@ fn inspect_workspace_registration_readonly(
                 unsupported_diagnostics.push(WorkspaceDiagnostic {
                     code: "schema_mismatch".to_owned(),
                     message: format!(
-                        "Workspace schema version {found} does not match Rust server schema {SCHEMA_VERSION}; use `anvil-rs import` instead."
+                        "Workspace schema version {found} does not match Rust server schema {SCHEMA_VERSION}."
                     ),
                 });
                 continue 'candidates;
@@ -2577,7 +2476,7 @@ fn inspect_workspace_registration_readonly(
                 unsupported_diagnostics.push(WorkspaceDiagnostic {
                     code: "schema_mismatch".to_owned(),
                     message: format!(
-                        "Workspace schema version {found} does not match server schema {expected}; use `anvil-rs import` instead."
+                        "Workspace schema version {found} does not match server schema {expected}."
                     ),
                 });
                 continue 'candidates;
@@ -2688,28 +2587,10 @@ fn inspect_workspace_registration_readonly(
                 onboarding_choices: None,
                 diagnostics: vec![WorkspaceDiagnostic {
                     code: "unsupported_source_format".to_owned(),
-                    message: format!(
-                        "Unsupported standalone database ({stray_db}) detected; use `anvil-rs import` to preview supported sources."
-                    ),
+                    message: format!("Unsupported standalone database ({stray_db}) detected."),
                 }],
             };
         }
-    }
-
-    if has_legacy_state_readonly(canonical_dir, home_dir, browse_root, mappings) {
-        let choices = build_onboarding_choices(canonical_dir, true);
-        return WorkspaceRegistrationInspection {
-            path: canonical_dir.to_path_buf(),
-            state_status: WorkspaceStateStatus::LegacyOnly,
-            state_dir: None,
-            project_id: None,
-            project_name: None,
-            onboarding_choices: Some(choices),
-            diagnostics: vec![WorkspaceDiagnostic {
-                code: "legacy_state_requires_import_or_fresh_init".to_owned(),
-                message: "Only legacy .anvil state was found; choose `anvil-rs import` or explicit fresh initialization (`anvil-rs init`).".to_owned(),
-            }],
-        };
     }
 
     WorkspaceRegistrationInspection {
@@ -2718,7 +2599,10 @@ fn inspect_workspace_registration_readonly(
         state_dir: None,
         project_id: None,
         project_name: None,
-        onboarding_choices: Some(build_onboarding_choices(canonical_dir, false)),
+        onboarding_choices: Some(WorkspaceOnboardingChoices {
+            fresh_init_command: "anvil-rs init".to_owned(),
+            can_initialize_fresh: true,
+        }),
         diagnostics: Vec::new(),
     }
 }

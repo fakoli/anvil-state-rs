@@ -2675,7 +2675,48 @@ fn serve_cli_tdd_working_directory_root_startup_embedded_ui_and_clean_sigterm_ss
 }
 
 #[test]
-fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_legacy_hint_and_fail_closed_targets() {
+fn web_ignores_python_settings_and_enrolls_with_a_missing_rust_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let rust_home = home.join(".anvil-rs");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(home.join(".anvil")).unwrap();
+    let python_config = home.join(".anvil/config.yaml");
+    let settings = "default_actor: python-only\n";
+    fs::write(&python_config, settings).unwrap();
+
+    let (server, ready, _) = ServerGuard::spawn(&repo, &home, &["--json", "web", "--port", "0"]);
+    let data = &ready["data"];
+    assert!(data.get("legacy_settings_import_hint").is_none(), "{ready}");
+    assert_eq!(data["allow_writes"], false);
+    assert_eq!(data["repositories"], serde_json::json!([]));
+    let catalog = rust_home.join("serve-catalog.json");
+    assert_eq!(data["catalog_path"], catalog.to_str().unwrap());
+    assert_eq!(
+        data["settings_path"],
+        rust_home.join("web-settings.yaml").to_str().unwrap()
+    );
+    drop(server);
+    assert!(!rust_home.exists());
+
+    let (initialized, result, _, error) = run_cli(
+        &repo,
+        &home,
+        &[],
+        &["--json", "init", "--layout", "local", "--name", "Local"],
+    );
+    assert!(initialized, "{result} / {error}");
+    assert!(!rust_home.exists());
+    let (enrolled, result, _, error) = run_cli(&repo, &home, &[], &["--json", "web", "enroll"]);
+    assert!(enrolled, "{result} / {error}");
+    assert_eq!(result["data"]["catalog_path"], catalog.to_str().unwrap());
+    assert!(catalog.is_file());
+    assert_eq!(fs::read_to_string(python_config).unwrap(), settings);
+}
+
+#[test]
+fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targets() {
     use anvil_core::sha256_hex;
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -2838,7 +2879,7 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_legacy_hint_and_fail
     assert_eq!(direct_st_j["data"]["name"], "Direct State Repo");
 
     // --- AC2: Web settings live in `web-settings.yaml` (`0600`), never collide with CLI `config.yaml`,
-    //          and legacy `~/.anvil/config.yaml` emits an import hint without fallback or mutation ---
+    //          and ignore legacy `~/.anvil/config.yaml` ---
     let (server, ready, _reader) = ServerGuard::spawn_with_env(
         &repo_home,
         &home,
@@ -2866,13 +2907,7 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_legacy_hint_and_fail
         Some(expected_web_settings.to_str().unwrap()),
         "readiness settings_path must point to $ANVIL_RS_HOME/web-settings.yaml"
     );
-    let hint = ready["data"]["legacy_settings_import_hint"]
-        .as_str()
-        .expect("readiness JSON must report legacy_settings_import_hint when only ~/.anvil/config.yaml exists");
-    assert!(
-        hint.contains("anvil-rs import") && hint.contains("~/.anvil/config.yaml"),
-        "unexpected legacy settings import hint: {hint}"
-    );
+    assert!(ready["data"].get("legacy_settings_import_hint").is_none());
     let port = u16::try_from(ready["data"]["port"].as_u64().expect("port")).unwrap();
 
     // GET /api/v2/settings must NOT read legacy `~/.anvil/config.yaml` as a fallback.
@@ -2996,8 +3031,7 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_legacy_hint_and_fail
         "doctor must parse CLI config.yaml cleanly without Web schema collision: {doc_j}"
     );
 
-    // Restarting `web` now that `web-settings.yaml` exists suppresses the legacy import hint
-    // and serves the persisted Web settings.
+    // Restarting `web` serves the persisted Web settings.
     let (server2, ready2, _reader2) = ServerGuard::spawn_with_env(
         &repo_home,
         &home,
