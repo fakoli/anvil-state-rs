@@ -5546,6 +5546,15 @@ async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfa
     run_git_cmd(&repo_root, &["commit", "-m", "task 6 fallback branch"]);
     run_git_cmd(&repo_root, &["checkout", "main"]);
 
+    // Same-named tags must not change the commits used for recorded branches.
+    run_git_cmd(&repo_root, &["tag", "feat/task-1", "HEAD"]);
+    run_git_cmd(&repo_root, &["tag", "feat/task-2", "HEAD"]);
+    run_git_cmd(&repo_root, &["tag", "main", "refs/heads/feat/task-1"]);
+    run_git_cmd(
+        &repo_root,
+        &["tag", "agent/T006-fallback", "refs/heads/feat/task-1"],
+    );
+
     // Leave an untracked working-tree file to prove merge-check never mutates worktree or index.
     std::fs::write(repo_root.join("dirty.tmp"), "untracked-sentinel\n").expect("dirty.tmp");
     let head_before = run_git_cmd(&repo_root, &["rev-parse", "HEAD"]);
@@ -5665,6 +5674,23 @@ async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfa
     let server = AnvilServer::new(cfg).expect("server");
     let router = server.router();
 
+    let (status, inspection): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T001/inspection"
+            )))
+            .await
+            .expect("inspect the task branch"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let task_tip = run_git_cmd(&repo_root, &["rev-parse", "refs/heads/feat/task-1"]);
+    assert_eq!(
+        inspection.git_diff.head_ref.as_deref(),
+        Some(task_tip.as_str())
+    );
+
     // 3. Query T001: behind=1, has_conflicts=true vs main, sibling conflict + shared surface vs T002,
     //    and unbranched sibling T003 recorded under siblings.skipped!
     let (st1, mc1): (_, MergeCheckResponseV2) = read_json(
@@ -5762,6 +5788,54 @@ async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfa
     assert!(!mc5.available);
     assert!(!mc5.ok);
     assert_eq!(mc5.has_conflicts, None);
+
+    // Neither a tag nor a local branch called origin/trunk is the remote base.
+    run_git_cmd(
+        &repo_root,
+        &["update-ref", "refs/remotes/origin/trunk", "HEAD"],
+    );
+    run_git_cmd(
+        &repo_root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ],
+    );
+    run_git_cmd(&repo_root, &["branch", "origin/trunk", &task_tip]);
+    run_git_cmd(&repo_root, &["tag", "origin/trunk", &task_tip]);
+    let (status, remote): (_, MergeCheckResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T001/merge-check"
+            )))
+            .await
+            .expect("remote base"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(remote.base_ref.as_deref(), Some("origin/trunk"));
+    assert_eq!(remote.behind_count, Some(1));
+    assert_eq!(remote.has_conflicts, Some(true));
+
+    // A deleted claim branch remains unavailable, even with tags that Git
+    // would accept for both the short name and the fully qualified ref.
+    run_git_cmd(&repo_root, &["tag", "refs/heads/feat/task-1", "HEAD"]);
+    run_git_cmd(&repo_root, &["branch", "-D", "feat/task-1"]);
+    let (status, missing): (_, MergeCheckResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{repo_id}/tasks/default/T001/merge-check"
+            )))
+            .await
+            .expect("missing branch"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!missing.available);
+    assert!(!missing.ok);
 
     // 6. Query T006 (unrecorded branch in DB, discovered via `git for-each-ref` fallback): behind=0, clean, ok=true!
     let (st6, mc6): (_, MergeCheckResponseV2) = read_json(
