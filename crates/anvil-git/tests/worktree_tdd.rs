@@ -127,6 +127,64 @@ fn claim_base_without_a_remote_uses_the_local_default_instead_of_head() {
 }
 
 #[test]
+fn claim_base_skips_invalid_initial_branch_hints_for_local_defaults() {
+    for default in ["main", "master"] {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path();
+        let initial = init_repo(checkout);
+        if default != "main" {
+            git_fixture(checkout, &["branch", "-m", default]);
+        }
+        git_fixture(checkout, &["checkout", "-b", "feature"]);
+        git_fixture(checkout, &["commit", "--allow-empty", "-m", "private"]);
+        for hint in ["", "bad..branch", "bad.lock", "bad//branch", "bad:branch"] {
+            git_fixture(checkout, &["config", "init.defaultBranch", hint]);
+            let repo = GitRepo::discover(checkout).unwrap();
+            let base = resolve_claim_base(&repo, &GitCommandConfig::default()).unwrap();
+            assert_eq!(base.branch, default);
+            assert_eq!(base.base_sha, initial);
+            assert_eq!(base.fallback_reason, Some(ClaimBaseFallback::NoRemote));
+        }
+    }
+}
+
+#[test]
+fn claim_base_skips_invalid_initial_branch_hints_before_remote_discovery() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("checkout");
+    let server = root.path().join("server");
+    init_repo(&checkout);
+    init_repo(&server);
+    git_fixture(&checkout, &["remote", "add", "upstream", "../server"]);
+    git_fixture(&server, &["branch", "-m", "release/stable"]);
+    for hint in ["bad..branch", "", "bad.lock", "bad//branch", "bad:branch"] {
+        git_fixture(&checkout, &["config", "init.defaultBranch", hint]);
+        git_fixture(&server, &["commit", "--allow-empty", "-m", "published"]);
+        let published = git_fixture(&server, &["rev-parse", "HEAD"]);
+        let repo = GitRepo::discover(&checkout).unwrap();
+        let base = resolve_claim_base(&repo, &GitCommandConfig::default()).unwrap();
+        assert_eq!(base.branch, "release/stable");
+        assert_eq!(base.base_sha, published);
+        assert_eq!(base.fallback_reason, None);
+    }
+}
+
+#[test]
+fn claim_base_propagates_a_corrupt_local_reference() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path();
+    init_repo(checkout);
+    git_fixture(checkout, &["checkout", "-b", "master"]);
+    git_fixture(checkout, &["config", "init.defaultBranch", "main"]);
+    let repo = GitRepo::discover(checkout).unwrap();
+    fs::write(repo.git_common_dir().join("refs/heads/main"), "broken\n").unwrap();
+    assert!(matches!(
+        resolve_claim_base(&repo, &GitCommandConfig::default()),
+        Err(GitError::Gix(_))
+    ));
+}
+
+#[test]
 fn claim_base_uses_the_tracked_upstream_even_with_a_backup() {
     check_project_upstream("main", "backup");
     check_project_upstream("trunk", "backup");

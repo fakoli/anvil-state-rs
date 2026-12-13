@@ -1125,7 +1125,7 @@ fn parse_remote_head(output: &[u8]) -> Result<(String, String), GitError> {
         .next()
         .and_then(|line| line.strip_prefix("ref: refs/heads/"))
         .ok_or_else(invalid_head)?;
-    validate_branch_name_syntax(branch)?;
+    claim_branch_ref(branch).ok_or_else(invalid_head)?;
     let sha = head.next().ok_or_else(invalid_head)?;
     validate_commit_sha_hex(sha)?;
     Ok((branch.to_owned(), sha.to_owned()))
@@ -1138,17 +1138,31 @@ fn fetch_fallback(error: GitError) -> ClaimBaseFallback {
     }
 }
 
+fn claim_branch_ref(branch: &str) -> Option<String> {
+    validate_branch_name_syntax(branch).ok()?;
+    let full_name = format!("refs/heads/{branch}");
+    gix::validate::reference::branch_name(full_name.as_str().into()).ok()?;
+    Some(full_name)
+}
+
+fn find_local_claim_branch<'repo>(
+    repo: &'repo GitRepo,
+    branch: &str,
+) -> Result<Option<gix::Reference<'repo>>, GitError> {
+    // Ignore malformed hints, but propagate errors reading a valid reference.
+    let Some(full_name) = claim_branch_ref(branch) else {
+        return Ok(None);
+    };
+    repo.repo
+        .try_find_reference(full_name.as_str())
+        .map_err(|error| GitError::Gix(redact_text(&error.to_string())))
+}
+
 fn local_default_branch(
     repo: &GitRepo,
     remotes: &gix::remote::Names,
 ) -> Result<Option<String>, GitError> {
     let git_error = |error: gix::Error| GitError::Gix(redact_text(&error.to_string()));
-    let exists = |branch: &str| {
-        repo.repo
-            .try_find_reference(format!("refs/heads/{branch}").as_str())
-            .map(|reference| reference.is_some())
-            .map_err(git_error)
-    };
     // Cached symbolic HEADs describe the project more reliably than a user's
     // init.defaultBranch. Only use their names, never the cached commit.
     let mut defaults = BTreeSet::new();
@@ -1168,7 +1182,7 @@ fn local_default_branch(
             .and_then(|head| head.inner().target.try_name())
             .and_then(|name| std::str::from_utf8(name.as_bstr()).ok())
             .and_then(|name| name.strip_prefix(&prefix))
-            && exists(branch)?
+            && find_local_claim_branch(repo, branch)?.is_some()
         {
             defaults.insert(branch.to_owned());
         }
@@ -1185,7 +1199,7 @@ fn local_default_branch(
         Some("master"),
     ];
     for name in candidates.into_iter().flatten() {
-        if exists(name)? {
+        if find_local_claim_branch(repo, name)?.is_some() {
             return Ok(Some(name.to_owned()));
         }
     }
@@ -1214,11 +1228,7 @@ fn local_claim_base(
 ) -> Result<ClaimBase, GitError> {
     // A renamed remote default may not exist locally yet.
     for branch in advertised_branch.into_iter().chain(local_branch) {
-        let Some(mut reference) = repo
-            .repo
-            .try_find_reference(format!("refs/heads/{branch}").as_str())
-            .map_err(|error| GitError::Gix(redact_text(&error.to_string())))?
-        else {
+        let Some(mut reference) = find_local_claim_branch(repo, branch)? else {
             continue;
         };
         let commit = reference
@@ -2315,6 +2325,28 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_base_rejects_malformed_remote_branch_names() {
+        for branch in [
+            "bad.lock",
+            "bad//branch",
+            "bad:branch",
+            "bad/",
+            "bad~1",
+            "bad^",
+            "bad*",
+            "bad?",
+            "bad[",
+            "bad\\name",
+            ".hidden",
+            "HEAD",
+            "-flag",
+        ] {
+            let output = format!("ref: refs/heads/{branch}\tHEAD\n{}\tHEAD\n", "1".repeat(40));
+            assert!(parse_remote_head(output.as_bytes()).is_err(), "{branch}");
+        }
+    }
 
     #[test]
     fn worktree_validate_target_path_rejects_relative_paths_directly() {
