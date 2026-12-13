@@ -30,8 +30,8 @@ use anvil_git::{
     rollback_created_claim_worktree,
 };
 use anvil_store::{
-    AttestProgressInput, BundleClaimView, ClaimTaskInput, ClaimView, ConflictHolderDiagnostics,
-    ConflictKind, ConflictLockView, CreateTaskInput, ReadOnlyStore, RecordEvidenceAttemptInput,
+    AttestProgressInput, ClaimTaskInput, ClaimView, ConflictHolderDiagnostics, ConflictKind,
+    ConflictLockView, CreateTaskInput, ReadOnlyStore, RecordEvidenceAttemptInput,
     RecordProgressInput, RenewClaimInput, RenewalOutcome, Store, TaskView, TransitionTaskInput,
     decode_conflict_group_lock, encode_conflict_group_lock, normalize_conflict_group_id,
     validate_lease_window,
@@ -2748,7 +2748,6 @@ fn normalize_task_conflict_groups(raw_groups: &[String]) -> BTreeSet<String> {
 fn build_readonly_holder_diagnostics(
     claim: &ClaimView,
     tasks_by_id: &BTreeMap<&TaskId, &TaskView>,
-    bundle_claims_by_id: &BTreeMap<String, BundleClaimView>,
     conflict_kind: ConflictKind,
     resource: String,
     now: Timestamp,
@@ -2759,25 +2758,13 @@ fn build_readonly_holder_diagnostics(
     let heartbeat_age_secs = u64::try_from(elapsed_secs).unwrap_or(0);
     let blocking_status = tasks_by_id.get(&claim.task_id).map(|t| t.status);
 
-    let stale_reapable = if let Some(bc_id) = claim.bundle_claim_id.as_deref() {
-        claim.status == ClaimStatus::Active
-            && matches!(
-                blocking_status,
-                Some(TaskStatus::Claimed | TaskStatus::InProgress | TaskStatus::Blocked)
-            )
-            && bundle_claims_by_id.get(bc_id).is_some_and(|bc| {
-                bc.status == ClaimStatus::Active
-                    && (now >= bc.lease_expires_at || now >= bc.max_expires_at)
-            })
-    } else {
-        let task_reapable = !matches!(
-            blocking_status,
-            Some(TaskStatus::Accepted | TaskStatus::Done | TaskStatus::Closed)
-        );
-        claim.status == ClaimStatus::Active
-            && task_reapable
-            && (now >= claim.lease_expires_at || now >= claim.max_expires_at)
-    };
+    let task_reapable = !matches!(
+        blocking_status,
+        Some(TaskStatus::Accepted | TaskStatus::Done | TaskStatus::Closed)
+    );
+    let stale_reapable = claim.status == ClaimStatus::Active
+        && task_reapable
+        && (now >= claim.lease_expires_at || now >= claim.max_expires_at);
 
     ConflictHolderDiagnostics {
         conflict_kind,
@@ -2922,25 +2909,10 @@ pub fn handle_conflicts(
         None => None,
     };
 
-    let mut ro = ReadOnlyStore::open(&ws.state_dir)?;
+    let ro = ReadOnlyStore::open(&ws.state_dir)?;
     let all_tasks = ro.list_tasks()?;
     let all_active_claims = ro.list_active_claims()?;
     let all_locks = ro.list_conflict_locks()?;
-
-    // Only load bundle claims when an active claim is bundle-bound, keeping the common path to 3 tiny queries.
-    let bundle_claims_by_id: BTreeMap<String, BundleClaimView> = if all_active_claims
-        .iter()
-        .any(|c| c.bundle_claim_id.is_some())
-    {
-        ro.canonical_snapshot()?
-            .document
-            .bundle_claims
-            .into_iter()
-            .map(|bc| (bc.bundle_claim_id.clone(), bc))
-            .collect()
-    } else {
-        BTreeMap::new()
-    };
 
     let mut tasks_by_id: BTreeMap<&TaskId, &TaskView> = BTreeMap::new();
     for t in &all_tasks {
@@ -3002,7 +2974,6 @@ pub fn handle_conflicts(
                 let holder = build_readonly_holder_diagnostics(
                     holder_claim,
                     &tasks_by_id,
-                    &bundle_claims_by_id,
                     ConflictKind::FileOverlap,
                     file_path.clone(),
                     now,
@@ -3029,7 +3000,6 @@ pub fn handle_conflicts(
                 let holder = build_readonly_holder_diagnostics(
                     holder_claim,
                     &tasks_by_id,
-                    &bundle_claims_by_id,
                     ConflictKind::ConflictGroup,
                     group.clone(),
                     now,
@@ -3140,7 +3110,6 @@ pub fn handle_conflicts(
                 holders.push(build_readonly_holder_diagnostics(
                     active,
                     &tasks_by_id,
-                    &bundle_claims_by_id,
                     ConflictKind::SameTask,
                     target.task_id.to_string(),
                     now,
@@ -3154,7 +3123,6 @@ pub fn handle_conflicts(
                     holders.push(build_readonly_holder_diagnostics(
                         holder_claim,
                         &tasks_by_id,
-                        &bundle_claims_by_id,
                         ConflictKind::FileOverlap,
                         file_path.clone(),
                         now,
@@ -3170,7 +3138,6 @@ pub fn handle_conflicts(
                     holders.push(build_readonly_holder_diagnostics(
                         holder_claim,
                         &tasks_by_id,
-                        &bundle_claims_by_id,
                         ConflictKind::ConflictGroup,
                         group.clone(),
                         now,
