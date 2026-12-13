@@ -580,6 +580,54 @@ impl Store {
         )
     }
 
+    /// Inspect the current contract once before checking evidence. Only look up
+    /// task origin when the approved Markdown has no entry for this task.
+    pub fn inspect_evidence_source(
+        &self,
+        task: &TaskView,
+        parsed: Option<&anvil_core::ParsedPrd>,
+    ) -> Result<PrdView, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        let prd = projection::load_prd(&conn, &task.prd_id)?;
+        let stale = |reason: &str| TransitionError::OwningPrdLineageMismatch {
+            prd_id: task.prd_id.to_string(),
+            reason: reason.to_owned(),
+        };
+        let Some(source) = parsed else {
+            if prd.material_sha256.is_some() {
+                return Err(
+                    stale("Missing managed PRD. Restore the source or parse it again.").into(),
+                );
+            }
+            return Ok(prd);
+        };
+        if prd.content_sha256 != source.source_sha256
+            || prd.material_sha256.as_ref() != Some(&source.material_sha256)
+            || projection::load_prd_rich_context(&conn, prd.content_event_id.as_ref())?
+                != source.rich_context
+        {
+            return Err(stale("Restore the managed PRD or parse it again.").into());
+        }
+        prd_approval_lineage_from_view(&prd).validate_approved(&prd.prd_id)?;
+        if !source
+            .tasks
+            .iter()
+            .any(|entry| entry.id.as_str() == task.task_id.bare_part())
+        {
+            let planned: bool = conn.query_row(
+                "SELECT json_extract(payload_json, '$.data.planned_from') IS NOT NULL
+                 FROM events_index WHERE action = 'task_created'
+                 AND json_extract(payload_json, '$.data.task_id') = ?1",
+                [task.task_id.as_str()],
+                |row| row.get(0),
+            )?;
+            if planned {
+                return Err(stale("The planned task was removed from the approved PRD.").into());
+            }
+        }
+        Ok(prd)
+    }
+
     // Compare the snapshot and parsed source under the same lock as the append.
     // Metadata-only PRDs created without parsing have no managed Markdown file.
     fn check_evidence_source(
@@ -672,6 +720,7 @@ impl Store {
             let conflict_files = projection::normalize_unique_paths(&input.conflict_files)?;
             let conflict_groups = claims::normalize_unique_conflict_groups(&input.conflict_groups)?;
             let payload = EventPayload::TaskCreated(TaskCreatedData {
+                planned_from: None,
                 task_id: input.task_id,
                 prd_id: input.prd_id,
                 title: input.title,
@@ -1086,6 +1135,8 @@ impl Store {
                         );
 
                         payloads.push(EventPayload::TaskCreated(TaskCreatedData {
+                            planned_from: inspected_plan
+                                .and_then(|prd| prd.content_event_id.clone()),
                             task_id: input.task_id,
                             prd_id: input.prd_id,
                             title: input.title,

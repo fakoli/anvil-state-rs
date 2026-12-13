@@ -246,6 +246,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
         (
             "task_created",
             EventPayload::TaskCreated(TaskCreatedData {
+                planned_from: None,
                 task_id: TaskId::new("T001.2").unwrap(),
                 prd_id: PrdId::new("PRD-001").unwrap(),
                 title: "Strict models".to_owned(),

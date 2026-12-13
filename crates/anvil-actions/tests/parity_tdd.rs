@@ -95,6 +95,35 @@ fn a_changed_source_invalidates_the_inspected_contract_under_the_writer_lock() {
 }
 
 #[test]
+fn approved_revision_cannot_silently_retire_a_planned_tasks_checks() {
+    let (_dir, store, task_id, _) = claimed_task(Timestamp::now());
+    let changed = reviewed_source().replace("T001:", "T002:");
+    let revision = reviewed(&store, &changed);
+    let authority = ApprovalAuthority::human_confirmed(actor());
+    approve(
+        &store,
+        &revision,
+        None,
+        Some(&authority),
+        actor(),
+        Timestamp::now(),
+    )
+    .unwrap();
+    let parsed = anvil_core::parse_prd(&changed).unwrap();
+    let task = store.get_task(&task_id).unwrap();
+    let result = store.inspect_evidence_source(&task, Some(&parsed));
+    assert!(
+        matches!(
+            result,
+            Err(anvil_store::StoreError::Transition(
+                anvil_core::TransitionError::OwningPrdLineageMismatch { .. }
+            ))
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn state_only_submission_keeps_the_lease_on_refusal_and_never_fabricates_a_commit() {
     let now = Timestamp::now();
     let (dir, store, task_id, claim_id) = claimed_task(now);

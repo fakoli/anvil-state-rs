@@ -9316,6 +9316,26 @@ fn gap_chk_18_missing_evidence_keeps_the_claim() {
 fn submit_refuses_moved_head_and_does_not_run_again_during_review() {
     let (root, worktree) = claimed_submission();
     let state = root.path().join("state");
+    for timeout in ["0", "18446744073709551615"] {
+        let (ok, reply) = run_json(
+            &state,
+            &[
+                "--cwd",
+                worktree.to_str().unwrap(),
+                "--actor",
+                "author",
+                "submit",
+                "T001",
+                "--cmd",
+                "printf unexpected > side-effect",
+                "--timeout-secs",
+                timeout,
+            ],
+        );
+        assert!(!ok, "{reply}");
+        assert_eq!(reply["error"]["code"], "invalid_input");
+        assert!(!worktree.join("side-effect").exists());
+    }
     let submit = |command: &str| {
         run_json(
             &state,

@@ -237,7 +237,7 @@ async fn assert_retired_tools_rejected(
 }
 
 #[tokio::test]
-async fn live_clients_receive_identical_strict_tools_with_bounded_descriptions() {
+async fn gap_surface_10_live_clients_receive_identical_strict_tools_with_bounded_descriptions() {
     let mut reference = None;
     for client in ["test-client", "claude-code", "antigravity", "codex", "pi"] {
         let tools = query_tools(client).await;

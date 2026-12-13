@@ -961,6 +961,9 @@ pub struct PrdStatusChangedData {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskCreatedData {
+    /// Approved source event for a planned task. Absent on manual and historical events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_from: Option<EventId>,
     /// Unique task identifier.
     pub task_id: TaskId,
     /// Owning PRD identifier.

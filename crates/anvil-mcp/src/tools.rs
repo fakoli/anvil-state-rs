@@ -1185,28 +1185,6 @@ fn resolve_task_id<S: TaskLookup>(
     }
 }
 
-fn resolve_claim_for_task(
-    store: &Store,
-    task: &TaskView,
-    explicit_claim: Option<&str>,
-) -> Result<ClaimId, ToolError> {
-    if let Some(raw) = explicit_claim.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(ClaimId::new(raw)?);
-    }
-    if let Some(ref active) = task.active_claim_id {
-        return Ok(active.clone());
-    }
-    store
-        .latest_claim_for_task(&task.task_id)?
-        .map(|c| c.claim_id)
-        .ok_or_else(|| {
-            ToolError::NotFound(format!(
-                "no claim found for task {}; pass `claim` explicitly",
-                task.task_id
-            ))
-        })
-}
-
 fn load_managed_prd_if_present(
     server: &AnvilMcpServer,
     ws: &ResolvedWorkspace,
@@ -2022,13 +2000,10 @@ pub(crate) fn handle_submit_completion_evidence(
     let session = params
         .session_id
         .or_else(|| detect_session_id_from_env(server.env_lookup()));
-    let max_timeout = ws.config.max_command_timeout_secs.max(1);
-    let timeout_secs = params.timeout_secs.unwrap_or(max_timeout);
-    if !(1..=max_timeout).contains(&timeout_secs) {
-        return Err(ToolError::InvalidInput(format!(
-            "timeout_secs must be between 1 and {max_timeout}."
-        )));
-    }
+    let timeout_secs = anvil_actions::submit::command_timeout(
+        params.timeout_secs,
+        ws.config.max_command_timeout_secs,
+    )?;
     let submitted = anvil_actions::submit::submit(
         &store,
         anvil_actions::submit::Submission {
@@ -2379,7 +2354,7 @@ fn apply_single_task(
 ) -> Result<Value, ToolError> {
     let task_id = resolve_task_id(store, raw_task_id, prd_opt)?;
     let task = store.get_task(&task_id)?;
-    let claim_id = resolve_claim_for_task(store, &task, explicit_claim)?;
+    let claim_id = anvil_actions::apply::resolve_review_claim(&task, explicit_claim)?;
 
     let parsed = if decision == AcceptanceDecision::Approved {
         load_managed_prd_if_present(server, ws, &task.prd_id)?

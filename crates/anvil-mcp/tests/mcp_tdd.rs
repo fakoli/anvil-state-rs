@@ -1591,6 +1591,19 @@ async fn submit_returns_structured_advisory_gate_verdicts_and_enforces_guards() 
     let probe_path = repo.join("should-not-exist.txt");
     let side_effect_cmd = format!("echo hacked > {}", probe_path.display());
 
+    for timeout in [0, u64::MAX] {
+        let err = client
+            .call_tool_err(
+                "submit",
+                json!({
+                    "task_id": "T001", "commands": [side_effect_cmd], "timeout_secs": timeout,
+                }),
+            )
+            .await;
+        assert_eq!(err["code"], "invalid_input");
+        assert!(!probe_path.exists());
+    }
+
     let wrong_actor_err = client
         .call_tool_err(
             "submit",
@@ -2604,6 +2617,8 @@ async fn security_regressions_managed_prd_fail_closed_harness_override() {
     fs::write(&managed_prd, "broken source").unwrap();
     let rejected = client.call_ok("apply", decision("rejected")).await;
     assert_eq!(rejected["decision"], "rejected");
+    let repeated = client.call_tool_err("apply", decision("rejected")).await;
+    assert_eq!(repeated["code"], "not_found", "{repeated}");
     client.shutdown().await;
 }
 

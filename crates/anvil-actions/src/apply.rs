@@ -18,6 +18,22 @@ impl From<anvil_core::SigningError> for Refusal {
     }
 }
 
+/// Historical claims are considered only when explicitly requested.
+pub fn resolve_review_claim(
+    task: &anvil_store::TaskView,
+    explicit_claim: Option<&str>,
+) -> Result<ClaimId, Refusal> {
+    if let Some(raw) = explicit_claim.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(ClaimId::new(raw)?);
+    }
+    task.active_claim_id.clone().ok_or_else(|| {
+        Refusal::new(RefusalKind::NotFound).with_detail(format!(
+            "Task {} has no active claim. Specify the claim ID.",
+            task.task_id
+        ))
+    })
+}
+
 #[derive(Debug)]
 pub struct Review<'a> {
     pub task_id: TaskId,
@@ -79,7 +95,7 @@ pub fn apply<Export>(
 
     // Enforce the exact same shared evidence gate predicate as `evidence-preflight` on approval!
     let inspected = (decision == AcceptanceDecision::Approved)
-        .then(|| crate::submit::require_current_source(store, &task, parsed_prd))
+        .then(|| store.inspect_evidence_source(&task, parsed_prd))
         .transpose()?;
     if decision == AcceptanceDecision::Approved {
         let contract =

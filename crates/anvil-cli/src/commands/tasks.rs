@@ -505,24 +505,6 @@ fn require_task_id_arg(id_flag: Option<String>, pos: Option<String>) -> Result<S
         .ok_or_else(|| CliError::InvalidInput("missing required task ID".to_owned()))
 }
 
-fn resolve_claim_for_task(
-    store: &Store,
-    task: &TaskView,
-    explicit_claim: Option<&str>,
-) -> Result<ClaimId, CliError> {
-    if let Some(raw) = explicit_claim.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(ClaimId::new(raw)?);
-    }
-    if let Some(ref active) = task.active_claim_id {
-        return Ok(active.clone());
-    }
-    let _ = store;
-    Err(CliError::NotFound(format!(
-        "task '{}' has no active claim; pass --claim <CLM-...> or claim the task first",
-        task.task_id
-    )))
-}
-
 pub(crate) use anvil_actions::submit::build_task_evidence_contract;
 
 pub fn handle_task(
@@ -1549,9 +1531,10 @@ pub fn handle_submit(
         commands: args.cmds,
         diff_files: args.diff_files,
         category: args.category.into(),
-        timeout_secs: args
-            .timeout_secs
-            .unwrap_or(ws.config.max_command_timeout_secs),
+        timeout_secs: anvil_actions::submit::command_timeout(
+            args.timeout_secs,
+            ws.config.max_command_timeout_secs,
+        )?,
         working_dir: &ws.working_dir,
         checkout_root: &ws.checkout_root,
         parsed_prd: parsed_prd.as_ref(),
@@ -1583,7 +1566,7 @@ pub fn handle_verify(
     let store = Store::open(&ws.state_dir)?;
     let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
-    let claim_id = resolve_claim_for_task(&store, &task, args.claim.as_deref())?;
+    let claim_id = anvil_actions::apply::resolve_review_claim(&task, args.claim.as_deref())?;
     let verifier = resolve_actor(
         args.verifier.as_deref().or(global.actor.as_deref()),
         "verifier",
@@ -1830,7 +1813,7 @@ fn apply_single_task(
 ) -> Result<Value, CliError> {
     let task_id = resolve_task_id(store, raw_task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
-    let claim_id = resolve_claim_for_task(store, &task, explicit_claim)?;
+    let claim_id = anvil_actions::apply::resolve_review_claim(&task, explicit_claim)?;
     let parsed_prd = try_load_parsed_prd(ws, &task.prd_id);
     validate_proofs_dir_under(&ws.state_dir)?;
     let request = anvil_actions::apply::Review {

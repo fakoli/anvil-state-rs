@@ -49,32 +49,14 @@ impl From<anvil_core::VerifyError> for Refusal {
     }
 }
 
-/// Never drop a parsed task's claim and artifact checks on missing or stale input.
-pub(crate) fn require_current_source(
-    store: &Store,
-    task: &TaskView,
-    parsed: Option<&ParsedPrd>,
-) -> Result<anvil_store::PrdView, Refusal> {
-    let inspected = store.get_prd(&task.prd_id)?;
-    let lineage = store.get_prd_lineage(&task.prd_id)?;
-    if inspected.content_event_id != lineage.current.content_event_id
-        || !lineage.matches_managed_source(parsed)
-    {
-        return Err(Refusal::new(RefusalKind::StaleRevision)
-            .with_detail("Restore the managed PRD or parse it again."));
+/// Resolve the per-command timeout before running any caller-supplied checks.
+pub fn command_timeout(requested: Option<u64>, maximum: u64) -> Result<u64, Refusal> {
+    let timeout = requested.unwrap_or(maximum);
+    if !(1..=maximum).contains(&timeout) {
+        return Err(Refusal::new(RefusalKind::InvalidInput)
+            .with_detail(format!("timeout_secs must be between 1 and {maximum}.")));
     }
-    if parsed.is_some() && !lineage.is_approval_current() {
-        return Err(Refusal::new(RefusalKind::PrdNotApproved));
-    }
-    if parsed.is_some_and(|prd| {
-        !prd.tasks
-            .iter()
-            .any(|item| item.id.as_str() == task.task_id.bare_part())
-    }) {
-        return Err(Refusal::new(RefusalKind::StaleRevision)
-            .with_detail("The task is missing from the approved PRD."));
-    }
-    Ok(inspected)
+    Ok(timeout)
 }
 
 pub fn build_task_evidence_contract(
@@ -182,7 +164,7 @@ pub fn submit(
         parsed_prd,
     } = request;
     let task = store.get_task(task_id)?;
-    let inspected = require_current_source(store, &task, parsed_prd)?;
+    let inspected = store.inspect_evidence_source(&task, parsed_prd)?;
     let claim =
         crate::claims::resolve_holder(store, &task, &actor, explicit_claim, None, session_id)?;
     if commands.is_empty() || commands.iter().any(|cmd| cmd.trim().is_empty()) {
