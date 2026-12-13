@@ -500,26 +500,38 @@ fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a st
             ("git", "--no-pager" | "-P" | "--no-optional-locks" | "--no-replace-objects") => {}
             ("git", flag) if flag.starts_with("--git-dir=") || flag.starts_with("--work-tree=") => {
             }
-            ("git", flag) if flag.starts_with('-') => return false,
-            (_, flag) if flag.starts_with('-') => {}
-            ("npm" | "pnpm" | "yarn", "run" | "run-script") => {
-                return args.next().is_some_and(check_input);
-            }
+            (
+                "cargo",
+                "--locked" | "--offline" | "--frozen" | "--verbose" | "-v" | "-vv" | "--quiet"
+                | "-q",
+            ) => {}
+            ("npm" | "pnpm" | "yarn", "--silent" | "-s" | "--workspaces" | "--offline") => {}
+            ("npm" | "pnpm" | "yarn", flag)
+                if flag.starts_with("--prefix=")
+                    || flag.starts_with("--workspace=")
+                    || flag.starts_with("--dir=") => {}
             ("npm" | "pnpm" | "yarn", op) => {
-                return [
-                    "test",
-                    "t",
-                    "tst",
-                    "audit",
-                    "ci",
-                    "lint",
-                    "build",
-                    "check",
-                    "typecheck",
-                ]
-                .contains(&op);
+                if matches!(op, "run" | "run-script") {
+                    if !args.next().is_some_and(check_input) {
+                        return false;
+                    }
+                } else if !matches!(
+                    op,
+                    "test" | "t" | "tst" | "lint" | "build" | "check" | "typecheck"
+                ) {
+                    return false;
+                }
+                return args.take_while(|arg| *arg != "--").all(|arg| {
+                    matches!(arg, "-s" | "--silent" | "--workspaces" | "--offline")
+                        || arg.starts_with("--workspace=")
+                });
             }
-            ("go", op) => return matches!(op, "test" | "vet" | "build" | "run"),
+            ("go", "test" | "vet" | "build") => {
+                return args.all(|arg| {
+                    !arg.starts_with('-')
+                        || matches!(arg, "-v" | "-race" | "-cover" | "-short" | "-count=1")
+                });
+            }
             // Git normally reports differences and missing paths with a zero
             // exit code. Flags after the path separator are file names.
             ("git", "diff" | "diff-index" | "diff-files" | "diff-tree") => {
@@ -557,14 +569,13 @@ fn has_check_subcommand<'a>(program: &str, mut args: impl Iterator<Item = &'a st
                     "fsck" | "check-ignore" | "merge-base" | "verify-commit" | "verify-tag"
                 );
             }
+            ("cargo", "nextest") => return args.next() == Some("run"),
             ("cargo", "fmt") => return args.any(|flag| flag == "--check"),
-            ("cargo", op) => {
-                return [
-                    "test", "check", "build", "clippy", "bench", "run", "doc", "audit", "deny",
-                    "nextest", "llvm-cov", "miri",
-                ]
-                .contains(&op);
-            }
+            (
+                "cargo",
+                "test" | "check" | "build" | "clippy" | "bench" | "run" | "doc" | "audit" | "deny"
+                | "llvm-cov" | "miri",
+            ) => return true,
             _ => return false,
         }
     }
@@ -605,7 +616,15 @@ fn has_filter_input<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) 
 fn direct_make_check<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
     while let Some(arg) = args.next() {
         match arg {
-            "-C" | "--directory" | "-f" | "--file" | "--makefile" => {
+            "-C" | "--directory" => {
+                if !args
+                    .next()
+                    .is_some_and(|dir| !dir.is_empty() && !dir.starts_with('-'))
+                {
+                    return false;
+                }
+            }
+            "-f" | "--file" | "--makefile" => {
                 if !args.next().is_some_and(check_input) {
                     return false;
                 }
@@ -621,42 +640,67 @@ fn direct_make_check<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
                 .strip_prefix("-j")
                 .or_else(|| jobs.strip_prefix("--jobs="))
                 .is_some_and(|count| count.parse::<u32>().is_ok()) => {}
-            value if value.starts_with('-') || value.contains('=') => return false,
-            _ => {}
+            "test" | "tests" | "check" | "lint" | "verify" | "build" | "all" | "ci" => {}
+            _ => return false,
         }
     }
     true
 }
 
-fn information_only(program: &str, arg: &str) -> bool {
-    let short = arg.strip_prefix('-').filter(|s| !s.starts_with('-'));
-    if matches!(
-        arg,
-        "--dry-run" | "--just-print" | "--recon" | "--show-only" | "--list-tests" | "--listTests"
-    ) || arg == "-V"
-    {
-        return true;
-    }
+/// Common standalone runners support different ways to report success
+/// without executing a check. Accept only direct test forms here. Other
+/// tools and options can be wrapped in a reviewed project script.
+fn runner_check<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
     match program {
-        "npm" | "pnpm" | "yarn" => {
-            short.is_some_and(|flags| flags.contains('v'))
-                || arg.starts_with("--version")
-                || arg.starts_with("--if-present")
-                || arg.starts_with("--ignore-scripts")
+        "pytest" | "py.test" => args.all(|arg| {
+            !arg.starts_with('-')
+                || matches!(
+                    arg,
+                    "-q" | "-qq"
+                        | "-v"
+                        | "-vv"
+                        | "-x"
+                        | "-s"
+                        | "-p"
+                        | "-k"
+                        | "-m"
+                        | "--quiet"
+                        | "--verbose"
+                        | "--disable-warnings"
+                        | "--no-cov"
+                )
+        }),
+        "unittest" => {
+            args.all(|arg| !arg.starts_with('-') || matches!(arg, "-v" | "-q" | "-f" | "-s" | "-p"))
         }
-        "cargo" | "rustc" => {
-            short.is_some_and(|flags| flags.trim_start_matches(['v', 'q']).starts_with(['V', 'h']))
-                || arg.starts_with("--explain")
-                || arg.starts_with("--print")
+        "ninja" => args.all(|arg| matches!(arg, "-v" | "test" | "check" | "all" | "build")),
+        "ctest" => args.all(|arg| {
+            !arg.starts_with('-')
+                || matches!(
+                    arg,
+                    "--output-on-failure"
+                        | "--test-dir"
+                        | "--no-tests=error"
+                        | "-V"
+                        | "-R"
+                        | "-C"
+                        | "-j"
+                )
+        }),
+        "mvn" | "gradle" | "gradlew" => {
+            matches!(args.next(), Some("test" | "check" | "verify" | "build"))
+                && args.next().is_none()
         }
-        "grep" | "egrep" | "fgrep" | "rg" | "diff" | "cmp" => {
-            short.is_some_and(|flags| flags.contains('V'))
+        "ruff" => {
+            args.next() == Some("check")
+                && args.all(|arg| !arg.starts_with('-') || arg == "--no-cache")
         }
-        "ctest" => arg == "-N" || arg.starts_with("--show-only="),
-        "ninja" => arg == "-n",
-        "gradle" | "gradlew" | "mvn" | "tsc" | "eslint" | "jest" | "vitest" | "npx" | "uv" => {
-            arg == "-v"
+        "vitest" => {
+            matches!(args.next(), Some("run" | "--run")) && args.all(|arg| !arg.starts_with('-'))
         }
+        "mypy" | "eslint" | "jest" | "tox" | "nox" => args.all(|arg| !arg.starts_with('-')),
+        "tsc" => args.next() == Some("--noEmit") && args.next().is_none(),
+        "playwright" => args.next() == Some("test") && args.next().is_none(),
         _ => false,
     }
 }
@@ -695,15 +739,18 @@ pub fn is_effective_small_check(check: &str) -> bool {
         let exe = word.rsplit(['/', '\\']).next().unwrap_or_default();
         let exe = exe.strip_suffix(".exe").unwrap_or(exe);
         let program = exe.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-        // Arguments after npm's separator belong to the script, e.g. pytest -v.
-        if tokens
-            .clone()
-            .any(|arg| matches!(arg, "--help" | "--version" | "--versions" | "-h" | "--list"))
-            || tokens
-                .clone()
-                .take_while(|arg| *arg != "--")
-                .any(|arg| information_only(program, arg))
-        {
+        if tokens.clone().any(|arg| {
+            matches!(
+                arg,
+                "--help" | "--version" | "--versions" | "-h" | "--list" | "--dry-run"
+            ) || (arg == "-V" && program != "ctest")
+                || (matches!(program, "rustc" | "cargo")
+                    && (arg.starts_with("--explain")
+                        || arg.starts_with("--print")
+                        || arg.strip_prefix('-').is_some_and(|flags| {
+                            flags.trim_start_matches(['v', 'q']).starts_with(['V', 'h'])
+                        })))
+        }) {
             return false;
         }
         match program {
@@ -720,7 +767,11 @@ pub fn is_effective_small_check(check: &str) -> bool {
             | "python" | "pypy" | "node" | "nodejs" | "ruby" | "perl" | "php" | "deno" | "bun"
             | "lua" | "rscript" => {
                 let target = match tokens.next() {
-                    Some("-m") if matches!(program, "python" | "pypy") => tokens.next(),
+                    Some("-m") if matches!(program, "python" | "pypy") => {
+                        return tokens.next().is_some_and(|module| {
+                            matches!(module, "pytest" | "unittest") && runner_check(module, tokens)
+                        });
+                    }
                     first => first,
                 };
                 target.is_some_and(|name| {
@@ -748,28 +799,42 @@ pub fn is_effective_small_check(check: &str) -> bool {
                     && tokens.next().is_none()
             }
             "make" | "gmake" => direct_make_check(tokens),
-            "pytest" | "py.test" | "vitest" | "jest" | "mypy" | "ruff" | "eslint" | "tsc"
-            | "mvn" | "gradle" | "gradlew" | "ctest" | "ninja" | "tox" | "nox" | "false" => true,
-            "dotnet" | "zig" | "swift" => matches!(tokens.next(), Some("test" | "build" | "check")),
-            "npx" => matches!(
-                tokens.next(),
-                Some("jest" | "vitest" | "eslint" | "tsc" | "playwright")
-            ),
+            "false" => true,
+            "npx" => tokens
+                .next()
+                .is_some_and(|runner| runner_check(runner, tokens)),
             "uv" => {
                 tokens.next() == Some("run")
-                    && matches!(tokens.next(), Some("pytest" | "ruff" | "mypy"))
+                    && tokens
+                        .next()
+                        .is_some_and(|runner| runner_check(runner, tokens))
             }
-            "diff" | "cmp" | "grep" | "egrep" | "fgrep" | "rg" | "gcc" | "g++" | "cc" | "c++"
-            | "clang" | "clang++" => tokens.any(check_input),
+            "dotnet" | "zig" | "swift" => {
+                matches!(tokens.next(), Some("test" | "build" | "check")) && tokens.next().is_none()
+            }
+            "diff" | "cmp" | "grep" | "egrep" | "fgrep" | "rg" => {
+                let mut operands = 0;
+                for arg in tokens {
+                    if matches!(arg, "-q" | "-i" | "-F" | "-E" | "-r" | "-u" | "-s" | "--") {
+                        continue;
+                    }
+                    if !check_input(arg) {
+                        return false;
+                    }
+                    operands += 1;
+                }
+                operands >= 2
+            }
             // A project may also supply a custom executable or script.
             _ => {
-                check_input(&word)
-                    && (word.starts_with("./")
-                        || word.starts_with("scripts/")
-                        || exe.ends_with(".sh")
-                        || exe.ends_with(".py")
-                        || exe.ends_with(".bat")
-                        || exe.ends_with(".cmd"))
+                runner_check(program, tokens)
+                    || (check_input(&word)
+                        && (word.starts_with("./")
+                            || word.starts_with("scripts/")
+                            || exe.ends_with(".sh")
+                            || exe.ends_with(".py")
+                            || exe.ends_with(".bat")
+                            || exe.ends_with(".cmd")))
             }
         }
     })

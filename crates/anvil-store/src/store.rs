@@ -56,6 +56,8 @@ pub const STATE_DB_FILENAME: &str = "state.db";
 /// Dedicated sidecar file locked with `std::fs::File::lock()` (never `events.jsonl`).
 pub const STATE_LOCK_FILENAME: &str = "state.lock";
 
+const SMALL_CHECK_HINT: &str = "Use a supported direct check such as cargo test or a project script such as ./scripts/check that exits nonzero on failure.";
+
 /// Bounded chunk size when scanning the tail of `events.jsonl` in O(1).
 const TAIL_SCAN_CHUNK_BYTES: usize = 8 * 1024;
 /// Maximum allowed byte length for a single event line in `events.jsonl`.
@@ -742,7 +744,7 @@ impl Store {
                 if !anvil_core::gates::is_effective_small_check(&check) {
                     return Err(StoreError::InvalidTaskRevision {
                         task_id: task_id.to_string(),
-                        reason: "Supply a check that can fail, such as cargo test.".into(),
+                        reason: SMALL_CHECK_HINT.into(),
                     });
                 }
                 if files.len() > MAX_TASK_CONFLICT_FILES
@@ -1002,7 +1004,7 @@ impl Store {
                         if task.unplanned && !anvil_core::gates::is_effective_small_check(&cmd) {
                             return Err(StoreError::InvalidTaskRevision {
                                 task_id: task.task_id.to_string(),
-                                reason: "Unplanned tasks require a check that can fail.".into(),
+                                reason: SMALL_CHECK_HINT.into(),
                             });
                         }
                         clean.push(validate_single_line_task_text(
