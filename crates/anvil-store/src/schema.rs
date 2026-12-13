@@ -633,17 +633,40 @@ fn verify_required_tables(conn: &Connection) -> Result<(), StoreError> {
             missing.join(", ")
         )));
     }
-    // Older v2 databases can contain group leases whose events this version
-    // cannot replay. Never let an ordinary claim bypass that ownership, or
-    // present a snapshot that silently omits history. Empty tables are safe.
-    if found.contains("bundles")
-        && conn.query_row("SELECT EXISTS(SELECT 1 FROM bundles)", [], |row| {
-            row.get::<_, bool>(0)
-        })?
-    {
-        return Err(StoreError::InvalidSchema(
+    // Older v2 projections can contain group leases whose events this version
+    // cannot replay. Check each table independently, even if foreign keys were
+    // absent or the parent table was removed. Empty tables are harmless.
+    let retired_history = || {
+        StoreError::InvalidSchema(
             "this v2 database contains retired execution groups. Preserve it and use a compatible version to access that history".to_owned(),
-        ));
+        )
+    };
+    for table in [
+        "bundles",
+        "bundle_claims",
+        "bundle_members",
+        "bundle_review_verdicts",
+    ] {
+        if found.iter().any(|name| name.eq_ignore_ascii_case(table))
+            && conn.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(retired_history());
+        }
+    }
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('claims') WHERE name = 'bundle_claim_id' COLLATE NOCASE)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? && conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM claims WHERE bundle_claim_id IS NOT NULL)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(retired_history());
     }
     Ok(())
 }

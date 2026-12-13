@@ -851,28 +851,49 @@ fn schema_checks_task_priority_revision_and_upgrades_pre_v03_v2_db_additively() 
 
 #[test]
 fn schema_refuses_retired_execution_history_without_mutating_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("state.db");
-    let conn = open_connection(&db_path, true).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE bundles (bundle_id TEXT PRIMARY KEY);
-         INSERT INTO bundles VALUES ('BND-001');",
-    )
-    .unwrap();
-    drop(conn);
-    for result in [
-        anvil_store::open_readonly_connection(&db_path),
-        open_connection(&db_path, false),
-        open_connection(&db_path, true),
+    // Include partial projections with no parent row and no foreign keys.
+    for table in [
+        "bundles",
+        "bundle_claims",
+        "bundle_members",
+        "bundle_review_verdicts",
+        "claims",
     ] {
-        assert!(matches!(
-            result,
-            Err(StoreError::InvalidSchema(reason)) if reason.contains("retired execution groups")
-        ));
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let conn = open_connection(&db_path, true).unwrap();
+        let check = if table == "claims" {
+            seed_full_graph(&conn);
+            conn.execute_batch(
+                "ALTER TABLE claims ADD COLUMN bundle_claim_id TEXT;
+                 UPDATE claims SET bundle_claim_id = 'BCLM-001';",
+            )
+            .unwrap();
+            "SELECT bundle_claim_id FROM claims".to_owned()
+        } else {
+            conn.execute_batch(&format!(
+                "CREATE TABLE {table} (id TEXT PRIMARY KEY);
+                 INSERT INTO {table} VALUES ('BCLM-001');"
+            ))
+            .unwrap();
+            format!("SELECT id FROM {table}")
+        };
+        drop(conn);
+        for result in [
+            anvil_store::open_readonly_connection(&db_path),
+            open_connection(&db_path, false),
+            open_connection(&db_path, true),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(StoreError::InvalidSchema(reason)) if reason.contains("retired execution groups")
+                ),
+                "accepted retired history in {table}"
+            );
+        }
+        let conn = Connection::open(&db_path).unwrap();
+        let retained: String = conn.query_row(&check, [], |r| r.get(0)).unwrap();
+        assert_eq!(retained, "BCLM-001");
     }
-    let conn = Connection::open(&db_path).unwrap();
-    let retained: String = conn
-        .query_row("SELECT bundle_id FROM bundles", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(retained, "BND-001");
 }

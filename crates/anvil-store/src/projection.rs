@@ -2464,7 +2464,7 @@ pub(crate) fn normalize_unique_paths(raw_paths: &[String]) -> Result<Vec<String>
     Ok(set.into_iter().collect())
 }
 
-/// Build an atomic MVCC point-in-time canonical snapshot covering all 15 v2 SQLite tables
+/// Build an atomic MVCC point-in-time canonical snapshot covering every projected v2 table
 /// (zero skip-lists) inside a single read-only `BEGIN DEFERRED` WAL transaction.
 pub(crate) fn build_canonical_snapshot(
     conn: &mut Connection,

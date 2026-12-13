@@ -3157,7 +3157,8 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
     let managed = Path::new(parsed["managed_prd_path"].as_str().unwrap());
     let lean_events = events(&state);
     assert!(!lean_events.contains("rich_context"));
-    let lean_digest = checkpoint(&state, &["snapshot", "state"])["state_sha256"].clone();
+    let checkpoint_state = checkpoint(&state, &["--full", "snapshot", "state"]);
+    let lean_digest = &checkpoint_state["state_sha256"];
 
     // A snapshot covers the event log and database. Archive the matching Markdown separately.
     let backup = temp.path().join("checkpoint");
@@ -3175,8 +3176,30 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
         manifest["events_sha256"],
         sha256_hex(lean_events.as_bytes())
     );
-    assert_eq!(manifest["state_sha256"], lean_digest);
-    assert_eq!(run(&state, &["replay"])["state_sha256"], lean_digest);
+    assert_eq!(&manifest["state_sha256"], lean_digest);
+
+    // Compare like formats. Only the four empty execution tables disappeared
+    // from this checkpoint. Preserve the old digest for old-reader restore.
+    let mut expected = checkpoint_state["document"].clone();
+    if pinned_reader.is_some() {
+        for table in [
+            "bundles",
+            "bundle_claims",
+            "bundle_members",
+            "bundle_review_verdicts",
+        ] {
+            assert_eq!(
+                expected.as_object_mut().unwrap().remove(table),
+                Some(serde_json::json!([]))
+            );
+        }
+    }
+    let current_state = run(&state, &["--full", "snapshot", "state"]);
+    assert_eq!(current_state["document"], expected);
+    let current_digest =
+        anvil_core::domain_separated_sha256(anvil_core::DOMAIN_STATE_SNAPSHOT, &expected).unwrap();
+    assert_eq!(current_state["state_sha256"], current_digest);
+    assert_eq!(run(&state, &["replay"])["state_sha256"], current_digest);
     assert_eq!(events(&state), lean_events);
     let original = run(&state, &["prd", "show"]);
 
@@ -3184,7 +3207,7 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
     fs::write(&source, &rich).unwrap();
     assert_eq!(run(&state, &parse)["revision"], 2);
     let upgraded_digest = digest(&state);
-    assert_ne!(upgraded_digest, lean_digest);
+    assert_ne!(upgraded_digest, current_digest);
     assert_eq!(run(&state, &["replay"])["state_sha256"], upgraded_digest);
     let expected = parse_prd(&rich).unwrap();
     assert!(!expected.rich_context.is_empty());
@@ -3236,10 +3259,10 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
         ],
     );
     assert_eq!(report["matched_backup_db_snapshot"], true);
-    assert_eq!(report["state_sha256"], lean_digest);
+    assert_eq!(&report["state_sha256"], lean_digest);
     assert_eq!(events(&restored), lean_events);
     assert_eq!(
-        checkpoint(&restored, &["snapshot", "state"])["state_sha256"],
+        &checkpoint(&restored, &["snapshot", "state"])["state_sha256"],
         lean_digest
     );
     let recovered_source = restored.join("prds/PRD-default.md");

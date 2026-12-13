@@ -565,7 +565,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "decision_count": 1
     });
 
-    // All 88 frozen API v2 DTOs in alphabetical order matching API_V2_DTO_NAMES:
+    // All frozen API v2 DTOs in alphabetical order matching API_V2_DTO_NAMES:
     assert_dto_contract::<ActionConfirmation>(
         "ActionConfirmation",
         json!({
@@ -1356,9 +1356,9 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "expected_status": "ready",
             "expected_updated_at": "2026-12-07T15:00:00Z",
             "title": "Extract shared protocol crate",
-            "description": "Share all 88 frozen API v2 DTOs.",
+            "description": "Share all frozen API v2 DTOs.",
             "priority": "high",
-            "acceptance_criteria": ["All 88 DTOs round-trip"],
+            "acceptance_criteria": ["All DTOs round-trip"],
             "verification_commands": ["cargo test -p anvil-protocol"],
             "likely_files": ["crates/anvil-protocol/src/lib.rs"],
             "note": "Keep zero schema drift"

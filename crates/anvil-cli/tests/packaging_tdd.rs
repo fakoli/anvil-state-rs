@@ -3132,11 +3132,10 @@ fn gap_trust_9_execution_bundle_review_surface_is_retired() {
         "BundleReview",
         "BundleCreated",
         "BundleStatus",
-        "bundle_claim_id",
         "bundle_created",
         "bundle_review_recorded",
-        "bundle_members",
-        "bundle_claims",
+        "CREATE TABLE IF NOT EXISTS bundle",
+        "CREATE TABLE bundle",
         "execution_bundles",
         "/bundles",
         "create_bundle",
@@ -3164,7 +3163,20 @@ fn gap_trust_9_execution_bundle_review_surface_is_retired() {
             continue;
         }
         let text = fs::read_to_string(&path).unwrap();
-        if let Some(marker) = retired.iter().find(|marker| text.contains(**marker)) {
+        // Only the database-open guard should know the retired layout.
+        if path != root.join("crates/anvil-store/src/schema.rs") {
+            for marker in [
+                "bundle_claim_id",
+                "bundle_members",
+                "bundle_claims",
+                "bundle_review_verdicts",
+            ] {
+                if text.contains(marker) {
+                    violations.push((path.clone(), marker));
+                }
+            }
+        }
+        if let Some(marker) = retired.into_iter().find(|marker| text.contains(marker)) {
             violations.push((path, marker));
         }
     }
