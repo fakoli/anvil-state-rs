@@ -228,7 +228,6 @@ pub fn map_store_error(err: &StoreError, forbidden_paths: &[&Path]) -> ApiError 
                 "PRD" | "prd" => "prd_not_found",
                 "Task" | "task" => "task_not_found",
                 "Claim" | "claim" => "claim_not_found",
-                "Bundle" | "bundle" => "bundle_not_found",
                 _ => "not_found",
             };
             ApiError::with_forbidden_paths(
@@ -242,7 +241,6 @@ pub fn map_store_error(err: &StoreError, forbidden_paths: &[&Path]) -> ApiError 
             let code = match *kind {
                 "PRD" | "prd" => "prd_already_exists",
                 "Task" | "task" => "task_already_exists",
-                "Bundle" | "bundle" => "bundle_already_exists",
                 _ => "already_exists",
             };
             ApiError::with_forbidden_paths(
@@ -285,12 +283,6 @@ pub fn map_store_error(err: &StoreError, forbidden_paths: &[&Path]) -> ApiError 
         StoreError::Signing(_) => ApiError::with_forbidden_paths(
             StatusCode::FORBIDDEN,
             "trust_verification_failed",
-            err.to_string(),
-            forbidden_paths,
-        ),
-        StoreError::BundleInvariant { code, .. } => ApiError::with_forbidden_paths(
-            StatusCode::CONFLICT,
-            *code,
             err.to_string(),
             forbidden_paths,
         ),
