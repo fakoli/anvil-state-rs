@@ -744,6 +744,27 @@ pub fn diagnose_snapshot_git_mount_with_bin(
     None
 }
 
+// Claims store short local branch names. Revision parsing can resolve even
+// "refs/heads/foo" to a tag when that branch no longer exists.
+// show-ref --verify only accepts the exact ref in the selected namespace.
+fn resolve_branch_tip(repo_root: &Path, namespace: &str, branch: &str) -> Option<String> {
+    if !is_safe_git_ref(branch) {
+        return None;
+    }
+    let reference = format!("refs/{namespace}/{branch}");
+    let (0, out, false) = run_readonly_git_bounded(
+        repo_root,
+        &["show-ref", "--verify", "--hash", &reference],
+        128,
+    )
+    .ok()?
+    else {
+        return None;
+    };
+    let sha = std::str::from_utf8(&out).ok()?.trim();
+    is_hex_commit_sha(sha).then(|| sha.to_owned())
+}
+
 fn resolve_git_commit_sha(repo_root: &Path, ref_name: &str) -> Option<String> {
     if !is_safe_git_ref(ref_name) {
         return None;
@@ -899,8 +920,8 @@ fn build_bounded_git_diff_internal(
         );
     }
 
-    let default_base = resolve_git_commit_sha(repo_root, "main")
-        .or_else(|| resolve_git_commit_sha(repo_root, "master"));
+    let default_base = resolve_branch_tip(repo_root, "heads", "main")
+        .or_else(|| resolve_branch_tip(repo_root, "heads", "master"));
 
     // Determine (resolved_base, resolved_head, diff_spec_arg).
     let (resolved_base, resolved_head, diff_spec): (String, String, String) = match (
@@ -933,8 +954,11 @@ fn build_bounded_git_diff_internal(
                     "Recorded base commit is not present in this repository.",
                 );
             };
-            let head_target = hint.claim_branch.as_deref().unwrap_or("HEAD");
-            let Some(rh) = resolve_git_commit_sha(repo_root, head_target) else {
+            let tip = match hint.claim_branch.as_deref() {
+                Some(branch) => resolve_branch_tip(repo_root, "heads", branch),
+                None => resolve_git_commit_sha(repo_root, "HEAD"),
+            };
+            let Some(rh) = tip else {
                 return unavailable_git_diff(
                     Some(rb),
                     None,
@@ -971,7 +995,7 @@ fn build_bounded_git_diff_internal(
         }
         (None, None) => {
             if let Some(branch) = hint.claim_branch.as_deref() {
-                let Some(rh) = resolve_git_commit_sha(repo_root, branch) else {
+                let Some(rh) = resolve_branch_tip(repo_root, "heads", branch) else {
                     return unavailable_git_diff(
                         default_base,
                         None,
@@ -4023,28 +4047,21 @@ fn discover_task_branch_ref(
     for safe_id in candidate_ids {
         let nested_pat = format!("refs/heads/*/{safe_id}-*");
         let root_pat = format!("refs/heads/{safe_id}-*");
-        let Ok((rc, stdout, _)) = run_readonly_git_bounded(
+        let Ok((0, stdout, false)) = run_readonly_git_bounded(
             repo_root,
             &[
                 "for-each-ref",
-                "--format=%(refname:short)",
+                "--format=%(refname:strip=2)",
                 "--sort=-committerdate",
                 &nested_pat,
                 &root_pat,
             ],
             4_096,
         ) else {
-            continue;
+            return None;
         };
-        if rc != 0 {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&stdout);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && is_safe_git_ref(trimmed) {
-                return Some(trimmed.to_owned());
-            }
+        if let Some(branch) = std::str::from_utf8(&stdout).ok()?.lines().next() {
+            return is_safe_git_ref(branch).then(|| branch.to_owned());
         }
     }
     None
@@ -4053,24 +4070,22 @@ fn discover_task_branch_ref(
 fn resolve_merge_check_base_ref(repo_root: &Path) -> Option<(String, String)> {
     if let Ok((0, stdout, false)) = run_readonly_git_bounded(
         repo_root,
-        &[
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ],
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
         256,
-    ) {
-        let candidate = String::from_utf8_lossy(&stdout).trim().to_owned();
-        if is_safe_git_ref(&candidate)
-            && let Some(sha) = resolve_git_commit_sha(repo_root, &candidate)
-        {
-            return Some((candidate, sha));
-        }
+    ) && let Ok(target) = std::str::from_utf8(&stdout)
+        && let Some(candidate) = target.trim().strip_prefix("refs/remotes/")
+        && let Some(sha) = resolve_branch_tip(repo_root, "remotes", candidate)
+    {
+        return Some((candidate.to_owned(), sha));
     }
-    for cand in ["origin/main", "origin/master", "main", "master"] {
-        if let Some(sha) = resolve_git_commit_sha(repo_root, cand) {
-            return Some((cand.to_owned(), sha));
+    for (namespace, branch) in [
+        ("remotes", "origin/main"),
+        ("remotes", "origin/master"),
+        ("heads", "main"),
+        ("heads", "master"),
+    ] {
+        if let Some(sha) = resolve_branch_tip(repo_root, namespace, branch) {
+            return Some((branch.to_owned(), sha));
         }
     }
     None
@@ -4265,7 +4280,7 @@ fn probe_merge_check_siblings(
             continue;
         }
 
-        let Some(sib_sha) = resolve_git_commit_sha(repo_root, &sib_branch) else {
+        let Some(sib_sha) = resolve_branch_tip(repo_root, "heads", &sib_branch) else {
             out.skipped.push(MergeCheckSiblingSkippedV2 {
                 branch: Some(safe_sib_branch),
                 tasks: holders,
@@ -4587,7 +4602,7 @@ pub async fn build_merge_check_with_git_bin(
         };
 
         let safe_branch = sanitize_message(&resolved_branch, &forbidden);
-        let Some(branch_sha) = resolve_git_commit_sha(&repo_clone.repo_root, &resolved_branch)
+        let Some(branch_sha) = resolve_branch_tip(&repo_clone.repo_root, "heads", &resolved_branch)
         else {
             return unavailable(
                 Some(safe_branch),
