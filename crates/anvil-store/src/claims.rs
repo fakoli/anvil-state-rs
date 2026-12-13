@@ -672,6 +672,21 @@ pub(crate) fn check_resume_available(
             actual_generation: latest_generation,
         });
     }
+    // A reaped task is editable. A changed contract invalidates the old lease
+    // even when its file reservations still match. Use sequence, not wall time.
+    if task.revision > 1 {
+        let revised_since_claim: bool = conn.query_row(
+            "SELECT action='task_revised' FROM events_index
+             WHERE action IN ('task_claimed', 'task_revised')
+             AND json_extract(payload_json, '$.data.task_id')=?1
+             ORDER BY seq DESC LIMIT 1",
+            params![claim.task_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if revised_since_claim {
+            return Err(StoreError::ClaimPreparationChanged);
+        }
+    }
     let context = projection::load_task_transition_context(conn, &claim.task_id)?;
     anvil_core::validate_task_claim(&context)?;
     let files = projection::normalize_unique_paths(&task.conflict_files)?;

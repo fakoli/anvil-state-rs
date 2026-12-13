@@ -1014,7 +1014,19 @@ fn active_session_rejects_same_actor_before_submission_or_release() {
         "printf 'core-ok'",
     ];
     for session in [&[][..], &["--session-id", "unrelated"]] {
-        for command in [&submit[..], &["release", "CLM-A"]] {
+        for command in [
+            &submit[..],
+            &[
+                "progress",
+                "T001",
+                "--phase",
+                "build",
+                "--summary",
+                "editing",
+            ],
+            &["renew", "CLM-A"],
+            &["release", "CLM-A"],
+        ] {
             let mut args = command.to_vec();
             args.extend_from_slice(session);
             let refusal = run(&args, false);
@@ -1034,8 +1046,32 @@ fn active_session_rejects_same_actor_before_submission_or_release() {
 fn active_sessionless_claim_remains_usable_from_a_harness() {
     let temp = claimed_project();
     let repo = temp.path();
+    let context = anvil_core::sha256_hex(b"source review");
     for args in [
-        &["submit", "T001", "--cmd", "printf 'core-ok'"][..],
+        &[
+            "progress",
+            "T001",
+            "--phase",
+            "build",
+            "--summary",
+            "edited core",
+            "--file",
+            "src/core.rs",
+        ][..],
+        &["renew", "CLM-A"],
+        &[
+            "progress",
+            "T001",
+            "--phase",
+            "review",
+            "--summary",
+            "reviewed core",
+            "--attest",
+            "--context-sha256",
+            &context,
+        ],
+        &["renew", "CLM-A"],
+        &["submit", "T001", "--cmd", "printf 'core-ok'"],
         &["release", "CLM-A"],
     ] {
         let mut command = vec!["--json", "--actor", "worker-a"];
@@ -1049,6 +1085,13 @@ fn active_sessionless_claim_remains_usable_from_a_harness() {
             &command,
         );
         assert!(ok, "{args:?} {result} {stderr}");
+        if args[0] == "renew" {
+            assert_eq!(result["data"]["renewed"], true, "{result}");
+            assert!(result["data"]["claim"]["session_id"].is_null());
+        }
+        if args.contains(&"--attest") {
+            assert_eq!(result["data"]["attested"], true, "{result}");
+        }
     }
 }
 
@@ -5223,6 +5266,12 @@ fn cli_apply_export_failure_keeps_the_review_without_completing_the_task() {
     fs::set_permissions(&proofs, original).unwrap();
     assert!(!ok, "{result} / {stderr}");
     assert_eq!(result["error"]["code"], "io_error", "{result}");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("was recorded")
+    );
     let task = lease_command(repo.path(), "human:reviewer", &["show", "T001"], true);
     assert_eq!(task["data"]["status"], "accepted");
     assert_eq!(task["data"]["active_claim_id"], "CLM-A");
@@ -9062,4 +9111,53 @@ fn shared_lifecycle_returns_the_expected_code_and_runnable_remedy() {
             assert!(response["data"]["commit_sha"].is_string());
         }
     }
+}
+
+#[test]
+fn invalid_layout_does_not_silently_choose_a_different_state_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let (ok, response, _, _) = run_cli_with_env(
+        Some(temp.path()),
+        &[
+            ("HOME", temp.path().to_str().unwrap()),
+            ("ANVIL_STATE_LAYOUT", "typo"),
+        ],
+        &["--json", "init"],
+    );
+    assert!(!ok, "{response}");
+    assert_eq!(response["error"]["code"], RefusalKind::ConfigError.code());
+    assert!(temp.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn submit_stops_between_commands_when_the_claimed_branch_changes() {
+    let (root, worktree) = claimed_submission();
+    let state = root.path().join("state");
+    let (ok, response) = run_json(
+        &state,
+        &[
+            "--cwd",
+            worktree.to_str().unwrap(),
+            "--actor",
+            "author",
+            "submit",
+            "T001",
+            "--cmd",
+            "git switch -c alternate",
+            "--cmd",
+            "printf unexpected > ran-in-another-checkout",
+            "--cmd",
+            "printf ok",
+            "--cmd",
+            "git switch -",
+        ],
+    );
+    assert!(!ok, "{response}");
+    assert_eq!(response["error"]["code"], RefusalKind::StaleClaim.code());
+    assert!(!worktree.join("ran-in-another-checkout").exists());
+    let store = anvil_store::Store::open(&state).unwrap();
+    let task_id = anvil_core::TaskId::new("T001").unwrap();
+    let attempts = store.list_evidence_attempts(&task_id, None).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].command, "git switch -c alternate");
 }

@@ -987,10 +987,16 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             if claim.status == ClaimStatus::Expired {
                 let task = load_task(tx, &claim.task_id)?;
                 claims::check_resume_available(tx, &claim, &task, event.timestamp)?;
+                let restored = resumed_task_status(tx, &claim)?;
                 let rows = tx.execute(
-                    "UPDATE tasks SET status = 'claimed', active_claim_id = ?1, updated_at = ?2
+                    "UPDATE tasks SET status = ?4, active_claim_id = ?1, updated_at = ?2
                      WHERE task_id = ?3 AND status = 'ready' AND active_claim_id IS NULL",
-                    params![claim.claim_id.as_str(), &ts_str, claim.task_id.as_str()],
+                    params![
+                        claim.claim_id.as_str(),
+                        &ts_str,
+                        claim.task_id.as_str(),
+                        restored.to_string()
+                    ],
                 )?;
                 expect_one_row(rows, event.seq, "claim_resumed_task")?;
                 insert_claim_locks(
@@ -1288,6 +1294,43 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
     upsert_meta(tx, "last_event_seq", &event.seq.to_string())?;
     upsert_meta(tx, "last_event_id", event.id.as_str())?;
     Ok(())
+}
+
+// Reaping returns the task to ready, but resuming the same lease must not
+// reopen an existing submission. Look only at this claim's projected history.
+fn resumed_task_status(conn: &Connection, claim: &ClaimView) -> Result<TaskStatus, StoreError> {
+    let ids = params![claim.task_id.as_str(), claim.claim_id.as_str()];
+    let submitted: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_evidence WHERE task_id=?1 AND claim_id=?2)",
+        ids,
+        |row| row.get(0),
+    )?;
+    if submitted {
+        return Ok(TaskStatus::NeedsReview);
+    }
+    // A non-strict policy can admit an empty bundle with no task_evidence rows.
+    if !load_policy(conn)?.strict_evidence_gate
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events_index WHERE action='evidence_submitted'
+             AND json_extract(payload_json, '$.data.task_id')=?1
+             AND json_extract(payload_json, '$.data.claim_id')=?2)",
+            ids,
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(TaskStatus::NeedsReview);
+    }
+    // Notes count as progress even when they do not advance last_progress_seq.
+    let progressed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM progress_entries WHERE task_id=?1 AND claim_id=?2)",
+        ids,
+        |row| row.get(0),
+    )?;
+    Ok(if progressed {
+        TaskStatus::InProgress
+    } else {
+        TaskStatus::Claimed
+    })
 }
 
 fn projection_invariant(seq: u64, reason: impl Into<String>) -> StoreError {

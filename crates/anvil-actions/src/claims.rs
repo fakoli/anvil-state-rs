@@ -179,7 +179,7 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
     let task_id = args.task_id.clone();
     let holder = args.holder.clone();
     let mode = args.mode;
-    let mut preparation = store.lock_claim_preparation(&task_id)?;
+    let mut preparation = store.prepare_live_claim(&task_id)?;
     let now = args.now.max(Timestamp::now());
     let task = store.get_task(&task_id)?;
     let claim_id = match &args.claim_id {
@@ -265,8 +265,6 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
     let prepared = git.as_ref().map(|(_, prepared)| prepared);
     if let Some(worktree) = prepared {
         input.identity.worktree_kind = Some(worktree.worktree_kind);
-        // A bounded fetch may still take longer than a short requested lease.
-        input.now = now.max(Timestamp::now());
     }
     let acquired = if skip_git {
         // If contention cleared after preflight, require a retry with Git preparation.
@@ -385,6 +383,12 @@ fn verify_holder(
     Ok(())
 }
 
+/// A session detected later by a harness must not bind an originally
+/// sessionless lease. Keep the caller's identity intact for bound leases.
+pub fn effective_session<T>(claim: &ClaimView, session_id: Option<T>) -> Option<T> {
+    session_id.filter(|_| claim.session_id.is_some())
+}
+
 /// Check implicit task authority before expensive command execution. An expired
 /// session-bound lease can only resume with its original identity and generation.
 pub fn check_holder_with_identity(
@@ -411,8 +415,7 @@ pub fn check_holder_with_identity(
         return Err(invalid_input("The claim belongs to a different task."));
     }
     verify_holder(store, &claim, actor, explicit.is_some())?;
-    // An ambient harness session does not bind an originally sessionless lease.
-    let session_id = session_id.filter(|_| claim.session_id.is_some());
+    let session_id = effective_session(&claim, session_id);
     verify_claim_discriminator(&claim, expected_generation, session_id)?;
     if claim.status == ClaimStatus::Expired || now >= claim.lease_expires_at {
         let ttl = store.previous_lease_seconds(&claim)?;
@@ -428,9 +431,10 @@ pub fn check_holder_with_identity(
     Ok(claim.claim_id)
 }
 
-pub fn renew(store: &Store, input: RenewClaimInput) -> Result<RenewalOutcome, Refusal> {
+pub fn renew(store: &Store, mut input: RenewClaimInput) -> Result<RenewalOutcome, Refusal> {
     let claim = store.get_claim(&input.claim_id)?;
     verify_holder(store, &claim, &input.actor, true)?;
+    input.session_id = effective_session(&claim, input.session_id);
     Ok(store.renew_or_resume_live_claim(input)?)
 }
 

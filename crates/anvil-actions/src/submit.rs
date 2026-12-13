@@ -188,7 +188,36 @@ pub fn submit(
     let runner = LocalCommandRunner;
     let mut attempt_inputs = Vec::with_capacity(commands.len());
     let mut command_proofs = Vec::with_capacity(commands.len());
+    let write_error = |error: StoreError| {
+        // A forced release can win the writer lock after the command starts.
+        match crate::claims::handoff_refusal(store, task_id, &actor, Some(&claim_id)) {
+            Ok(Some(handoff)) => handoff,
+            Ok(None) => Refusal::from(error),
+            Err(lookup) => lookup,
+        }
+    };
     for (idx, cmd) in commands.iter().enumerate() {
+        // Never start another command under a released or expired lease.
+        // A running command may outlive its authorization. Do not auto-resume
+        // halfway through a batch or silently switch to a newer claim.
+        let current = store.get_claim(&claim_id)?;
+        let current_task = store.get_task(task_id)?;
+        if current.status != anvil_core::ClaimStatus::Active
+            || current_task.active_claim_id.as_ref() != Some(&claim_id)
+            || !matches!(
+                current_task.status,
+                TaskStatus::Claimed | TaskStatus::InProgress
+            )
+        {
+            return Err(
+                crate::claims::handoff_refusal(store, task_id, &actor, Some(&claim_id))?
+                    .unwrap_or_else(|| Refusal::new(RefusalKind::StaleClaim)),
+            );
+        }
+        let checked_at = Timestamp::now().max(now);
+        if checked_at >= current.lease_expires_at || checked_at >= current.max_expires_at {
+            return Err(Refusal::new(RefusalKind::ClaimExpired));
+        }
         let exec = runner.run(&CommandSpec {
             command: cmd.clone(),
             cwd: working_dir.to_path_buf(),
@@ -230,43 +259,35 @@ pub fn submit(
             stdout_sha256,
             stderr_sha256,
             duration_ms: exec.duration_ms,
-            recorded_at: now,
+            recorded_at: Timestamp::now().max(now),
             working_dir_rel: None,
         });
-    }
-
-    let write_error = |error: StoreError| {
-        // A forced release can win the writer lock after the command starts.
-        match crate::claims::handoff_refusal(store, task_id, &actor, Some(&claim_id)) {
-            Ok(Some(handoff)) => handoff,
-            Ok(None) => Refusal::from(error),
-            Err(lookup) => lookup,
+        // Sample the checkout after each individual command. Otherwise a
+        // later command could restore HEAD and conceal an intermediate switch.
+        let checkout_error = match checked_commit(&claim, working_dir) {
+            Ok(current) if current == commit_sha => None,
+            Ok(_) => Some(
+                Refusal::new(RefusalKind::StaleClaim)
+                    .with_detail("The checked commit changed while the commands ran."),
+            ),
+            Err(error) => Some(error),
+        };
+        if let Some(error) = checkout_error {
+            if let Err(recording) = store.record_live_evidence_attempts(attempt_inputs) {
+                let failure = write_error(recording);
+                let detail = format!(
+                    "{} Checks could not be recorded. {failure}",
+                    error.detail().unwrap_or(error.message())
+                );
+                return Err(error.with_detail(detail));
+            }
+            return Err(error);
         }
-    };
+    }
     let submitted_at = Timestamp::now().max(now);
     for attempt in &mut attempt_inputs {
         attempt.now = submitted_at;
     }
-    let checkout_error = match checked_commit(&claim, working_dir) {
-        Ok(current) if current == commit_sha => None,
-        Ok(_) => Some(
-            Refusal::new(RefusalKind::StaleClaim)
-                .with_detail("The checked commit changed while the commands ran."),
-        ),
-        Err(error) => Some(error),
-    };
-    if let Some(error) = checkout_error {
-        if let Err(recording) = store.record_evidence_attempts_batch(attempt_inputs) {
-            let failure = write_error(recording);
-            let detail = format!(
-                "{} Checks could not be recorded. {failure}",
-                error.detail().unwrap_or(error.message())
-            );
-            return Err(error.with_detail(detail));
-        }
-        return Err(error);
-    }
-
     let mut diff_proofs = Vec::new();
     if !normalized_files.is_empty() {
         let digest = sha256_hex(normalized_files.join("\n").as_bytes());
@@ -284,7 +305,7 @@ pub fn submit(
             head_commit: commit_sha.clone(),
             files_changed: normalized_files.clone(),
             diff_sha256: digest,
-            recorded_at: now,
+            recorded_at: Timestamp::now().max(now),
         });
     }
 
@@ -321,7 +342,7 @@ pub fn submit(
         )
     } else {
         store
-            .record_evidence_attempts_batch(attempt_inputs)
+            .record_live_evidence_attempts(attempt_inputs)
             .map_err(write_error)?;
         None
     };

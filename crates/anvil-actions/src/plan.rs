@@ -55,12 +55,9 @@ pub fn plan(
     let parsed = parse_prd(markdown)
         .map_err(|error| Refusal::new(RefusalKind::InvalidInput).with_detail(error.summary()))?;
     let prd_id = &inspected.prd_id;
-    let slug = prd_id
-        .as_str()
-        .strip_prefix("PRD-")
-        .unwrap_or(prd_id.as_str());
+    let slug = crate::workspace::prd_slug(prd_id);
     let map_id = |task: &TaskId| -> Result<TaskId, Refusal> {
-        if (qualify || prd_id.as_str() != "PRD-default") && task.prd_prefix().is_none() {
+        if (qualify || !crate::workspace::is_default_prd(prd_id)) && task.prd_prefix().is_none() {
             Ok(TaskId::qualify(slug, task.as_str())?)
         } else {
             Ok(task.clone())

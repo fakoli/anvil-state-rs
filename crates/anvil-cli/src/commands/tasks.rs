@@ -992,13 +992,14 @@ pub fn handle_progress(
         session_id.as_deref(),
     )?;
 
+    let claim = store.get_claim(&claim_id)?;
+    let session_id = claims::effective_session(&claim, session_id);
     if args.attest {
-        let claim = store.get_claim(&claim_id)?;
         let generation = args.expected_generation.unwrap_or(claim.generation);
         let context_sha256 = args.context_sha256.ok_or_else(|| {
             CliError::InvalidInput("--attest requires --context-sha256 <64-hex>".to_owned())
         })?;
-        let ev = store.attest_progress(AttestProgressInput {
+        let ev = store.attest_live_progress(AttestProgressInput {
             claim_id: claim_id.clone(),
             task_id: task_id.clone(),
             actor,
@@ -1025,7 +1026,7 @@ pub fn handle_progress(
         ));
     }
 
-    let ev = store.record_progress(RecordProgressInput {
+    let ev = store.record_live_progress(RecordProgressInput {
         claim_id: claim_id.clone(),
         task_id: task_id.clone(),
         actor,
@@ -1529,12 +1530,12 @@ pub fn handle_evidence_preflight(
     ))
 }
 
-fn action_error(mut refusal: anvil_actions::Refusal) -> CliError {
+fn action_error(refusal: anvil_actions::Refusal) -> CliError {
     use anvil_actions::submit::GateDetail;
-    let Some(gate) = refusal.gate.take() else {
+    let Some(gate) = refusal.gate_detail() else {
         return refusal.into();
     };
-    let details = match *gate {
+    let details = match gate {
         GateDetail::RejectedCommand(command) => json!({"rejected_command": command}),
         GateDetail::Evidence(report) => json!(report),
         GateDetail::Delegated(report) => json!(report),

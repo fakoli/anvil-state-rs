@@ -191,7 +191,7 @@ impl RefusalKind {
 #[derive(Debug)]
 pub struct Refusal {
     pub kind: RefusalKind,
-    pub gate: Option<Box<crate::submit::GateDetail>>,
+    pub(crate) gate: Option<Box<crate::submit::GateDetail>>,
     detail: Option<String>,
     holder: Option<ActorId>,
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
@@ -226,6 +226,9 @@ impl Refusal {
     }
     pub const fn next_command(&self) -> Option<&'static str> {
         self.kind.next_command()
+    }
+    pub fn gate_detail(&self) -> Option<&crate::submit::GateDetail> {
+        self.gate.as_deref()
     }
     pub fn detail(&self) -> Option<&str> {
         self.detail.as_deref()

@@ -98,7 +98,7 @@ pub fn apply<Export>(
                 claim_id: claim_id.clone(),
                 submitted_by: claim.holder.clone(),
                 category: EvidenceCategory::Completion,
-                bundle: evidence.clone(),
+                bundle: evidence,
                 verified_proof: latest_vp.clone(),
                 commands_run: cmds,
                 files_changed: files,
@@ -201,7 +201,13 @@ pub fn apply<Export>(
         reviewer.clone(),
         now,
     )?;
-    let proof_export = export_proof(&review_ev.id, &acceptance)?;
+    let proof_export = export_proof(&review_ev.id, &acceptance).map_err(|error| {
+        let detail = format!(
+            "The decision for {task_id} was recorded, but its proof could not be exported. {}",
+            error.detail().unwrap_or(error.message())
+        );
+        error.with_detail(detail)
+    })?;
 
     let mut final_status = match decision {
         AcceptanceDecision::Approved => TaskStatus::Accepted,

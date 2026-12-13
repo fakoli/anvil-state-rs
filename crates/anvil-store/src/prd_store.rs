@@ -1295,6 +1295,23 @@ impl Store {
         &self,
         attempts: Vec<RecordEvidenceAttemptInput>,
     ) -> Result<Vec<Event>, StoreError> {
+        self.record_attempts(attempts, false)
+    }
+
+    /// Live diagnostics and interrupted submissions are subject to the same
+    /// mutation-time deadline as successful completion.
+    pub fn record_live_evidence_attempts(
+        &self,
+        attempts: Vec<RecordEvidenceAttemptInput>,
+    ) -> Result<Vec<Event>, StoreError> {
+        self.record_attempts(attempts, true)
+    }
+
+    fn record_attempts(
+        &self,
+        mut attempts: Vec<RecordEvidenceAttemptInput>,
+        live: bool,
+    ) -> Result<Vec<Event>, StoreError> {
         let Some(first) = attempts.first() else {
             return Ok(Vec::new());
         };
@@ -1328,6 +1345,15 @@ impl Store {
             &target_id,
             batch_now,
             |lock, conn| {
+                let batch_now = if live {
+                    let locked_at = batch_now.max(Timestamp::now());
+                    for attempt in &mut attempts {
+                        attempt.now = locked_at;
+                    }
+                    locked_at
+                } else {
+                    batch_now
+                };
                 let payloads = validate_and_build_attempt_payloads_locked(conn, attempts)?;
                 self.append_and_project_batch_locked(lock, conn, batch_actor, batch_now, payloads)
             },

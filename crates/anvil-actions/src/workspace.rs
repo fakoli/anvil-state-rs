@@ -125,12 +125,31 @@ pub fn bound_error_message(raw: &str) -> String {
     format!("{}...", &redacted[..end])
 }
 
-fn env_layout_override() -> Option<StateLayout> {
-    let raw = std::env::var("ANVIL_STATE_LAYOUT").ok()?;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "local" => Some(StateLayout::Local),
-        "home" | "workspace" => Some(StateLayout::Home),
-        _ => None,
+/// Extract the lowercase/clean partition slug from a [`PrdId`] (`PRD-feature-x` -> `feature-x`).
+#[must_use]
+pub fn prd_slug(prd_id: &PrdId) -> &str {
+    prd_id
+        .as_str()
+        .strip_prefix("PRD-")
+        .unwrap_or(prd_id.as_str())
+}
+
+/// True iff `prd_id` represents the canonical default PRD partition (`PRD-default`).
+#[must_use]
+pub fn is_default_prd(prd_id: &PrdId) -> bool {
+    prd_id.as_str() == "PRD-default"
+}
+
+fn env_layout_override() -> Result<Option<StateLayout>, Refusal> {
+    let Some(raw) = std::env::var_os("ANVIL_STATE_LAYOUT") else {
+        return Ok(None);
+    };
+    match raw.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "local" => Ok(Some(StateLayout::Local)),
+        "home" | "workspace" => Ok(Some(StateLayout::Home)),
+        _ => Err(Refusal::new(RefusalKind::ConfigError)
+            .with_detail("Set ANVIL_STATE_LAYOUT to home or local.")),
     }
 }
 
@@ -206,7 +225,6 @@ fn resolve(
 
     // Priority 1: Explicit `--state-dir` / `ANVIL_RS_STATE_DIR` (validated direct Rust state dir).
     if let Some(explicit_state) = state_dir {
-        validate_path_chars(explicit_state, "state_dir")?;
         let candidate = if explicit_state.is_absolute() {
             explicit_state.to_path_buf()
         } else {
@@ -215,9 +233,9 @@ fn resolve(
         validate_path_chars(&candidate, "state_dir")?;
         let state_dir = validate_direct_rust_state_dir(&candidate)
             .map_err(|err| invalid_state(err.to_string()))?;
-        let checkout_root = fs::canonicalize(&working_dir).unwrap_or_else(|_| working_dir.clone());
+        let checkout_root = fs::canonicalize(&working_dir)?;
         let repo_root =
-            canonicalize_repo_root(&checkout_root).unwrap_or_else(|_| checkout_root.clone());
+            canonicalize_repo_root(&checkout_root).map_err(|err| invalid_state(err.to_string()))?;
         let workspace_key = workspace_key_for_root(&repo_root);
         let workspace_dir = state_dir
             .parent()
@@ -256,7 +274,7 @@ fn resolve(
     let mut cached_local_config = None;
     let (effective_layout, state_reason) = if let Some(explicit) = layout_override {
         (explicit, "An explicit layout was provided.")
-    } else if let Some(env_layout) = env_layout_override() {
+    } else if let Some(env_layout) = env_layout_override()? {
         (env_layout, "ANVIL_STATE_LAYOUT selected the layout.")
     } else if is_initialized_state_dir(&local_state_dir) {
         (

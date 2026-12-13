@@ -639,20 +639,7 @@ pub fn normalize_prd_input(raw: &str) -> Result<PrdId, CliError> {
     Ok(PrdId::new(format!("PRD-{trimmed}"))?)
 }
 
-/// Extract the lowercase/clean partition slug from a [`PrdId`] (`PRD-feature-x` -> `feature-x`).
-#[must_use]
-pub fn prd_slug(prd_id: &PrdId) -> &str {
-    prd_id
-        .as_str()
-        .strip_prefix("PRD-")
-        .unwrap_or(prd_id.as_str())
-}
-
-/// True iff `prd_id` represents the canonical default PRD partition (`PRD-default`).
-#[must_use]
-pub fn is_default_prd(prd_id: &PrdId) -> bool {
-    prd_id.as_str() == "PRD-default"
-}
+pub(crate) use anvil_actions::workspace::{is_default_prd, prd_slug};
 
 /// Resolve the target [`PrdId`] for commands that operate on a PRD partition.
 pub fn resolve_target_prd(store: &Store, explicit_prd: Option<&str>) -> Result<PrdId, CliError> {

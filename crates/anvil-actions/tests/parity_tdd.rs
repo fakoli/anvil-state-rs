@@ -104,6 +104,31 @@ fn live_writer_rejects_a_lease_that_expired_after_the_supplied_check_time() {
     let (_dir, store, task_id, claim_id) = claimed_task(captured_at);
     let claim = store.get_claim(&claim_id).unwrap();
     assert!(claim.lease_expires_at > captured_at);
+    // Diagnostic and interrupted batches must not write under that timestamp either.
+    let attempt = anvil_store::RecordEvidenceAttemptInput {
+        attempt_id: anvil_core::ProofId::new("PRF-interrupted").unwrap(),
+        task_id: task_id.clone(),
+        claim_id: claim_id.clone(),
+        actor: actor(),
+        command: "printf ok".into(),
+        exit_code: 0,
+        passed: true,
+        duration_ms: 1,
+        stdout_sha256: anvil_core::sha256_hex(b"ok"),
+        stderr_sha256: anvil_core::sha256_hex(b""),
+        working_dir_rel: None,
+        now: captured_at,
+    };
+    assert!(matches!(
+        store.record_live_evidence_attempts(vec![attempt]),
+        Err(anvil_store::StoreError::ClaimExpired { .. })
+    ));
+    assert!(
+        store
+            .list_evidence_attempts(&task_id, None)
+            .unwrap()
+            .is_empty()
+    );
     let result = store.submit_captured_evidence(
         &claim,
         None,
@@ -144,6 +169,7 @@ fn forced_release_while_checks_run_returns_the_audited_handoff() {
                 session_id: None,
                 commands: vec![
                     "touch started && while [ ! -f released ]; do sleep 0.02; done".into(),
+                    "touch ran-after-release".into(),
                 ],
                 diff_files: vec![],
                 category: EvidenceCategory::Completion,
@@ -166,7 +192,46 @@ fn forced_release_while_checks_run_returns_the_audited_handoff() {
         .unwrap();
     fs::write(dir.path().join("released"), "").unwrap();
     let error = writer.join().unwrap();
+    assert!(!dir.path().join("ran-after-release").exists());
     assert_eq!(error.kind, RefusalKind::StaleClaim);
     assert_eq!(error.holder(), Some(&operator));
     assert!(error.detail().unwrap().contains("reassigned"));
+}
+
+#[test]
+fn live_claim_starts_the_lease_after_checkout_preparation() {
+    let requested_at = Timestamp::now().checked_add_secs(-3600).unwrap();
+    let (_dir, store, task_id, old_id) = claimed_task(requested_at);
+    store.reap_stale_claims(actor(), Timestamp::now()).unwrap();
+    let guard = store.prepare_live_claim(&task_id).unwrap();
+    let claim_id = ClaimId::new("CLM-next").unwrap();
+    let generation = store.get_claim(&old_id).unwrap().generation + 1;
+    let before = Timestamp::now();
+    store
+        .claim_prepared_task(
+            ClaimTaskInput {
+                task_id,
+                claim_id: claim_id.clone(),
+                holder: actor(),
+                identity: Default::default(),
+                lease_ttl_secs: 60,
+                max_claim_age_secs: 240,
+                now: requested_at,
+            },
+            None,
+            None,
+            generation,
+            &guard,
+        )
+        .unwrap();
+    let claim = store.get_claim(&claim_id).unwrap();
+    assert!(claim.claimed_at >= before);
+    assert_eq!(
+        claim.lease_expires_at,
+        claim.claimed_at.checked_add_secs(60).unwrap()
+    );
+    assert_eq!(
+        claim.max_expires_at,
+        claim.claimed_at.checked_add_secs(240).unwrap()
+    );
 }

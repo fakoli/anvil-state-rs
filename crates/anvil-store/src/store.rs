@@ -254,6 +254,7 @@ pub struct ClaimPreparation {
     state_dir: PathBuf,
     task_id: TaskId,
     acknowledged_release: Option<ClaimId>,
+    live: bool,
 }
 
 impl ClaimPreparation {
@@ -1273,7 +1274,16 @@ impl Store {
             state_dir: self.state_dir.clone(),
             task_id: task_id.clone(),
             acknowledged_release: None,
+            live: false,
         })
+    }
+
+    /// Live clients start the lease only when the writer lock is held, after
+    /// waiting for checkout preparation and any earlier writers.
+    pub fn prepare_live_claim(&self, task_id: &TaskId) -> Result<ClaimPreparation, StoreError> {
+        let mut guard = self.lock_claim_preparation(task_id)?;
+        guard.live = true;
+        Ok(guard)
     }
 
     /// Record exactly the checkout prepared from the observed prior generation.
@@ -1322,6 +1332,11 @@ impl Store {
         let target_id = input.task_id.as_str().to_owned();
         let now = input.now;
         self.run_locked_mutation(&actor_ref, "task_claimed", &target_id, now, |lock, conn| {
+            let now = if preparation.live {
+                now.max(Timestamp::now())
+            } else {
+                now
+            };
             claims::validate_lease_window(input.lease_ttl_secs, input.max_claim_age_secs)?;
             let identity = input.identity.validate_and_normalize()?;
             let normalized_branch = claims::normalize_optional_branch(branch.as_deref())?;
@@ -1440,12 +1455,10 @@ impl Store {
                 )
             };
 
-            let lease_expires_at = input
-                .now
+            let lease_expires_at = now
                 .checked_add_secs(input.lease_ttl_secs)
                 .ok_or_else(|| StoreError::InvalidLease("lease_expires_at overflow".to_owned()))?;
-            let max_expires_at = input
-                .now
+            let max_expires_at = now
                 .checked_add_secs(input.max_claim_age_secs)
                 .ok_or_else(|| StoreError::InvalidLease("max_expires_at overflow".to_owned()))?;
 
@@ -1467,7 +1480,7 @@ impl Store {
                 conflict_files,
                 conflict_groups,
             });
-            self.append_and_project_locked(lock, conn, holder, input.now, payload)
+            self.append_and_project_locked(lock, conn, holder, now, payload)
         })
     }
 
@@ -1477,6 +1490,19 @@ impl Store {
     /// free-text progress notes (`files_touched.is_empty()`) update the heartbeat timestamp
     /// without authorizing renewal (`R010`, `T007`).
     pub fn record_progress(&self, input: RecordProgressInput) -> Result<Event, StoreError> {
+        self.record_progress_inner(input, false)
+    }
+
+    /// Apply a live progress change only while the lease remains valid.
+    pub fn record_live_progress(&self, input: RecordProgressInput) -> Result<Event, StoreError> {
+        self.record_progress_inner(input, true)
+    }
+
+    fn record_progress_inner(
+        &self,
+        mut input: RecordProgressInput,
+        live: bool,
+    ) -> Result<Event, StoreError> {
         let actor_ref = input.actor.clone();
         let target_id = input.claim_id.as_str().to_owned();
         let now = input.now;
@@ -1486,6 +1512,9 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
+                if live {
+                    input.now = input.now.max(Timestamp::now());
+                }
                 let claim = projection::load_claim(conn, &input.claim_id)?;
                 if claim.status != ClaimStatus::Active {
                     return Err(StoreError::Transition(
@@ -1538,6 +1567,19 @@ impl Store {
     /// Record a generation-bound, consume-once `progress.attested` event authorizing one
     /// subsequent lease renewal (`R010`, `T007`).
     pub fn attest_progress(&self, input: AttestProgressInput) -> Result<Event, StoreError> {
+        self.attest_progress_inner(input, false)
+    }
+
+    /// Apply a live progress change only while the lease remains valid.
+    pub fn attest_live_progress(&self, input: AttestProgressInput) -> Result<Event, StoreError> {
+        self.attest_progress_inner(input, true)
+    }
+
+    fn attest_progress_inner(
+        &self,
+        mut input: AttestProgressInput,
+        live: bool,
+    ) -> Result<Event, StoreError> {
         let actor_ref = input.actor.clone();
         let target_id = input.claim_id.as_str().to_owned();
         let now = input.now;
@@ -1547,6 +1589,9 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
+                if live {
+                    input.now = input.now.max(Timestamp::now());
+                }
                 let (context_sha256, summary) = claims::validate_attestation_fields(
                     input.generation,
                     &input.context_sha256,
