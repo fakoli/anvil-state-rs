@@ -1913,6 +1913,10 @@ impl Store {
                 Ok(())
             },
         )?;
+        if blockers.is_empty() && claim.git_context.is_none() {
+            claims::check_resume_reservations(conn, claim, task, input.now)?;
+            return Ok(Vec::new());
+        }
         let mut batch = Vec::new();
         for other in projection::find_stale_active_claims(conn, input.now)? {
             let checkout_conflict = claim

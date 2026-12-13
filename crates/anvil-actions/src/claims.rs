@@ -214,10 +214,10 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
         now,
     };
 
-    let skip_git = should_skip_git_for_known_store_rejection(store, &task, &claim_id, now)?;
     let latest = store.latest_claim_for_task(&task_id)?;
-    if !skip_git
-        && latest.is_some()
+    // The displaced holder needs the handoff even when another refusal
+    // (a duplicate ID or an overlapping reservation) precludes Git work.
+    if latest.is_some()
         && let Some(handoff) = store.forced_release_for_holder(
             &task_id,
             &args.holder,
@@ -225,15 +225,33 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
             input.identity.session_id.as_deref(),
         )?
     {
-        if args.acknowledge_release.as_ref() != Some(&handoff.claim_id) {
-            return Err(stale_handoff(&args.holder, handoff, None, true));
+        let conflicts = store.inspect_claim_conflicts(&task_id, now)?;
+        let blocker = conflicts.iter().find(|conflict| !conflict.stale_reapable);
+        if args.acknowledge_release.as_ref() != Some(&handoff.claim_id) || blocker.is_some() {
+            let current = blocker
+                .filter(|conflict| conflict.task_id == task_id)
+                .map(|conflict| conflict.actor.clone());
+            let mut refusal = stale_handoff(&args.holder, handoff, current, blocker.is_none());
+            if let Some(other) = blocker.filter(|conflict| conflict.task_id != task_id) {
+                let detail = format!(
+                    "{} {} is blocked by {} on {} ({}).",
+                    refusal.detail().unwrap_or_default(),
+                    other.resource,
+                    other.actor,
+                    other.task_id,
+                    other.blocking_path.as_deref().unwrap_or(&other.resource)
+                );
+                refusal = refusal.with_detail(detail).with_holder(other.actor.clone());
+            }
+            return Err(refusal);
         }
         preparation.acknowledge_release(handoff.claim_id);
-    } else if args.acknowledge_release.is_some() && !skip_git {
+    } else if args.acknowledge_release.is_some() {
         return Err(invalid_input(
             "No matching forced release. Retry without --acknowledge-release.",
         ));
     }
+    let skip_git = should_skip_git_for_known_store_rejection(store, &task, &claim_id, now)?;
     let generation = latest
         .as_ref()
         .map_or(0, |claim| claim.generation)
@@ -304,23 +322,6 @@ pub fn claim(store: &Store, args: ClaimRequest<'_>) -> Result<ClaimResult, Refus
                     return Err(Refusal::new(RefusalKind::ClaimRollbackFailed)
                         .with_detail(format!("{} ({primary}). {rollback_error}", primary.code())));
                 }
-            }
-            if primary.kind == RefusalKind::ClaimConflict
-                && let Some(replacement) = store.latest_claim_for_task(&task_id)?
-                && replacement.status == ClaimStatus::Active
-                && let Some(handoff) = store.forced_release_for_holder(
-                    &task_id,
-                    &args.holder,
-                    None,
-                    args.identity.session_id.as_deref(),
-                )?
-            {
-                return Err(stale_handoff(
-                    &args.holder,
-                    handoff,
-                    Some(replacement.holder),
-                    false,
-                ));
             }
             return Err(primary);
         }

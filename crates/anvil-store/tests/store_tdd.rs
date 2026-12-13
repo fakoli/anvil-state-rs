@@ -2357,7 +2357,10 @@ fn forced_release_and_lease_recovery_preserve_authority_and_replay() {
     let before = store.canonical_snapshot().unwrap();
     assert!(matches!(
         store.claim_task(returning.clone()),
-        Err(StoreError::ClaimPreparationChanged)
+        Err(StoreError::Transition(TransitionError::ClaimInvariantFailed { reason }))
+            if reason.contains(&format!("anvil-rs claim {task_id} --acknowledge-release {id}"))
+                && reason.contains("handoff") && reason.contains(lead.as_str())
+                && reason.contains(&later.to_string())
     ));
     assert_eq!(store.canonical_snapshot().unwrap(), before);
     let mut guard = store.lock_claim_preparation(&task_id).unwrap();

@@ -783,11 +783,18 @@ pub(crate) fn verify_handoff(
     session_id: Option<&str>,
     acknowledged: Option<&ClaimId>,
 ) -> Result<(), StoreError> {
-    let required = load_forced_release(conn, task_id, actor, None, session_id)?;
-    if required.as_ref().map(|release| &release.claim_id) != acknowledged {
-        return Err(StoreError::ClaimPreparationChanged);
+    match load_forced_release(conn, task_id, actor, None, session_id)? {
+        Some(release) if acknowledged != Some(&release.claim_id) => Err(StoreError::Transition(
+            anvil_core::TransitionError::ClaimInvariantFailed {
+                reason: format!(
+                    "{} released your claim at {}. Reason: {}. To acknowledge, use anvil-rs claim {task_id} --acknowledge-release {}.",
+                    release.operator, release.released_at, release.reason, release.claim_id
+                ),
+            },
+        )),
+        None if acknowledged.is_some() => Err(StoreError::ClaimPreparationChanged),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 // Select the latest generation *before* filtering for forced release. A voluntary

@@ -280,6 +280,9 @@ impl From<&StoreError> for RefusalKind {
             StoreError::NotInitialized(_) => Kind::NotInitialized,
             StoreError::AlreadyInitialized(_) => Kind::AlreadyInitialized,
             StoreError::AlreadyExists { .. } => Kind::AlreadyExists,
+            StoreError::Transition(TransitionError::InvalidTaskTransition { .. }) => {
+                Kind::InvalidInput
+            }
             StoreError::Transition(TransitionError::OwningPrdLineageMismatch { .. }) => {
                 Kind::StaleRevision
             }

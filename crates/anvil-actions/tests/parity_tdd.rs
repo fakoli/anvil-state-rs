@@ -342,8 +342,8 @@ fn hook_renewal_does_not_wait_for_its_parent_checkout() {
 
 #[test]
 fn duplicate_work_cannot_restore_a_submitted_lease() {
-    for reaped in [false, true] {
-        let start = Timestamp::now().checked_add_secs(-900).unwrap();
+    for (age, reaped) in [(0, false), (900, false), (900, true)] {
+        let start = Timestamp::now().checked_add_secs(-age).unwrap();
         let (dir, store, task, id) = claimed_task(start);
         let evidence = anvil_core::EvidenceBundle {
             command_proofs: vec![anvil_core::CommandProof {
@@ -383,21 +383,32 @@ fn duplicate_work_cannot_restore_a_submitted_lease() {
             },
             now,
         );
-        assert!(duplicate.is_err());
+        let duplicate = duplicate.unwrap_err();
+        assert_eq!(duplicate.kind, RefusalKind::InvalidInput);
         assert_eq!(store.canonical_snapshot().unwrap(), before);
+        if age == 0 {
+            continue;
+        }
         let current = store.get_task(&task).unwrap();
-        assert!(
-            anvil_actions::claims::check_holder_with_identity(
-                &store,
-                &current,
-                &actor(),
-                None,
-                now,
-                None,
-                None
-            )
-            .is_err()
+        let resume = anvil_actions::claims::check_holder_with_identity(
+            &store,
+            &current,
+            &actor(),
+            None,
+            now,
+            None,
+            None,
         );
+        for refusal in [duplicate, resume.unwrap_err()] {
+            assert_eq!(refusal.kind, RefusalKind::InvalidInput);
+            let cause = std::error::Error::source(&refusal)
+                .and_then(|error| error.downcast_ref::<anvil_store::StoreError>());
+            assert!(matches!(cause,
+                Some(anvil_store::StoreError::Transition(
+                    anvil_core::TransitionError::InvalidTaskTransition { from, to }
+                )) if from == &TaskStatus::NeedsReview.to_string() && to == &TaskStatus::InProgress.to_string()
+            ));
+        }
         assert_eq!(store.canonical_snapshot().unwrap(), before);
         assert!(
             anvil_actions::claims::renew(

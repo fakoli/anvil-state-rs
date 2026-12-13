@@ -897,8 +897,12 @@ fn lease_command(repo: &Path, actor: &str, args: &[&str], expected_success: bool
 }
 
 fn ready_project() -> tempfile::TempDir {
+    prepare_project(&sample_prd_markdown("Leases"))
+}
+
+fn prepare_project(source: &str) -> tempfile::TempDir {
     let repo = tempfile::tempdir().unwrap();
-    fs::write(repo.path().join("prd.md"), sample_prd_markdown("Leases")).unwrap();
+    fs::write(repo.path().join("prd.md"), source).unwrap();
     for args in [
         &["init"][..],
         &["prd", "parse"],
@@ -1388,6 +1392,40 @@ fn gap_chk_23_immediate_reclaim_requires_the_latest_forced_release_id() {
 }
 
 #[test]
+fn handoff_survives_an_overlapping_reservation_and_duplicate_id() {
+    let source = sample_prd_markdown("Overlap")
+        .replace("**Dependencies:** T001", "")
+        .replace("src/cli.rs", "src/core.rs");
+    let temp = prepare_project(&source);
+    let repo = temp.path();
+    let original = &["claim", "T001", "--claim-id", "CLM-A"];
+    lease_command(repo, "worker-a", original, true);
+    let at = force_handoff(repo, "CLM-A");
+    let first = lease_command(repo, "worker-a", original, false);
+    assert_eq!(first["error"]["code"], "stale_claim", "{first}");
+    assert!(first.to_string().contains(&at));
+    lease_command(
+        repo,
+        "worker-b",
+        &["claim", "T002", "--claim-id", "CLM-B"],
+        true,
+    );
+    let status = lease_command(repo, "worker-b", &["status"], true);
+    let store = anvil_store::Store::open(status["data"]["state_dir"].as_str().unwrap()).unwrap();
+    let before = store.canonical_snapshot().unwrap();
+    for args in [&["claim", "T001"][..], original] {
+        let conflict = lease_command(repo, "worker-a", args, false);
+        let error = &conflict["error"];
+        assert_eq!(error["code"], "stale_claim", "{conflict}");
+        let detail = error["detail"].as_str().unwrap();
+        for item in ["worker-b", "T002", "handoff to reviewer", &at] {
+            assert!(detail.contains(item), "{conflict}");
+        }
+        assert_eq!(store.canonical_snapshot().unwrap(), before);
+    }
+}
+
+#[test]
 fn gap_chk_23_stale_holder_receives_the_forced_handoff_record() {
     let temp = claimed_project();
     let repo = temp.path();
@@ -1411,6 +1449,7 @@ fn gap_chk_23_stale_holder_receives_the_forced_handoff_record() {
         &["renew", "CLM-A"][..],
         &["release", "CLM-A"],
         &["claim", "T001"],
+        &["claim", "T001", "--claim-id", "CLM-A"],
         &["claim", "T001", "--acknowledge-release", "CLM-A"],
         &progress,
         &["submit", "T001", "--cmd", "mkdir stale-command-ran"],
