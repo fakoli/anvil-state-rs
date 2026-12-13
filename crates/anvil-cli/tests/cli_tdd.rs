@@ -8156,3 +8156,32 @@ fn cli_rejects_legacy_config_file_symlinks_before_loading_any_layer() {
         assert_eq!(fs::read_link(config).unwrap(), sentinel);
     }
 }
+
+#[test]
+fn gap_chk_12_bundle_creation_with_a_task_id_is_rejected_before_state_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    for args in [
+        &["bundle", "create", "T001", "T002", "--coordinator", "lead"][..],
+        &["bundle", "review", "--help"],
+        &["bundle", "--help"],
+    ] {
+        let output = anvil_bin()
+            .env_clear()
+            .env("HOME", temp.path())
+            .env("USERPROFILE", temp.path())
+            .current_dir(temp.path())
+            .arg("--state-dir")
+            .arg(&state)
+            .args(args)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?} {error}");
+        assert!(
+            error.contains("unrecognized subcommand 'bundle'"),
+            "{error}"
+        );
+        assert!(temp.path().read_dir().unwrap().next().is_none());
+    }
+}
