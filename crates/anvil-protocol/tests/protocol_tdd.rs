@@ -8,18 +8,15 @@ use anvil_protocol::{
     API_V2_ACCEPTANCE_NOT_GRANTED, API_V2_DTO_COUNT, API_V2_DTO_NAMES, API_V2_ENDPOINT_COUNT,
     API_V2_HOSTS_SCHEMA_ID, API_V2_REPOSITORY_CLOSED_ACTION, API_V2_VERSION, AcceptanceDecision,
     ActionConfirmation, ActionOutcomeV2, ActiveClaimSummaryV2, ApiV2ErrorDetail,
-    ApiV2ErrorEnvelope, BundleCheckpointConfirmRequestV2, BundleCheckpointOutcomeV2,
-    BundleCheckpointPreviewRequestV2, BundleClaimConfirmRequestV2, BundleClaimOutcomeV2,
-    BundleClaimPreviewRequestV2, BundleCreateConfirmRequestV2, BundleCreateOutcomeV2,
-    BundleCreatePreviewRequestV2, BundlesResponseV2, CanonicalJsonError, CanonicalLimits,
-    CatalogResponseV2, CatalogWorkflowV2, ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2,
-    ClaimRenewPreviewRequestV2, ClaimStatus, ClaimTelemetryV2, ClearableSettingFieldV2,
-    CloseResolution, ClosureResolution, ConfirmTaskActionOutcomeV2, ConflictGroupItemV2,
-    ConflictsResponseV2, ContinuationState, DOMAIN_EVENT_ID, DOMAIN_STATE_SNAPSHOT, DispatchState,
-    ExecutionConfirmation, ExecutionContinuation, ExecutionOperation, ExecutionOptions,
-    ExecutionPreviewOperation, ExecutionPreviewRequest, ExecutionPreviewResponseV2,
-    ExecutionRunState, ExecutionStatusResponseV2, FilesystemBrowseResponseV2, FilesystemEntryV2,
-    FilesystemRootV2, FrontierEventV2, FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2,
+    ApiV2ErrorEnvelope, CanonicalJsonError, CanonicalLimits, CatalogResponseV2, CatalogWorkflowV2,
+    ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2, ClaimStatus,
+    ClaimTelemetryV2, ClearableSettingFieldV2, CloseResolution, ClosureResolution,
+    ConfirmTaskActionOutcomeV2, ConflictGroupItemV2, ConflictsResponseV2, ContinuationState,
+    DOMAIN_EVENT_ID, DOMAIN_STATE_SNAPSHOT, DispatchState, ExecutionConfirmation,
+    ExecutionContinuation, ExecutionOperation, ExecutionOptions, ExecutionPreviewOperation,
+    ExecutionPreviewRequest, ExecutionPreviewResponseV2, ExecutionRunState,
+    ExecutionStatusResponseV2, FilesystemBrowseResponseV2, FilesystemEntryV2, FilesystemRootV2,
+    FrontierEventV2, FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2,
     GlobalSettingsResponseV2, HarnessBillingModeV2, HarnessCapabilityV2, HarnessIdV2,
     HarnessesResponseV2, HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogEntryV2,
     HostLogLevelV2, HostLogSourceV2, HostWriteModeV2, HostWritePolicyV2, InboxDecisionItemV2,
@@ -167,9 +164,73 @@ fn assert_dto_contract<T>(
     );
 }
 
+// A removed DTO can still be referenced from a route or nested array schema.
+fn check_schema_references(doc: &Value) -> Result<(), String> {
+    let mut pending = vec![doc];
+    while let Some(item) = pending.pop() {
+        match item {
+            Value::Object(object) => {
+                if let Some(reference) = object.get("$ref") {
+                    let Some(name) = reference
+                        .as_str()
+                        .and_then(|path| path.strip_prefix("#/components/schemas/"))
+                    else {
+                        return Err(format!("invalid schema reference {reference}"));
+                    };
+                    if !doc["components"]["schemas"][name].is_object() {
+                        return Err(format!("missing schema {name}"));
+                    }
+                }
+                pending.extend(object.values());
+            }
+            Value::Array(array) => pending.extend(array),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[test]
-fn openapi_contract_matches_94_dtos_and_46_paths() {
+fn openapi_rejects_dangling_schema_references() {
+    let mut doc = load_openapi_doc();
+    doc["components"]["schemas"]
+        .as_object_mut()
+        .unwrap()
+        .remove("CatalogResponseV2");
+    assert_eq!(
+        check_schema_references(&doc),
+        Err("missing schema CatalogResponseV2".to_owned())
+    );
+}
+
+#[test]
+fn openapi_has_no_execution_bundle_routes_or_types() {
     let doc = load_openapi_doc();
+    assert!(
+        !doc["paths"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|path| path.contains("/bundles"))
+    );
+    for (name, schema) in doc["components"]["schemas"].as_object().unwrap() {
+        assert!(!name.starts_with("Bundle"), "retired DTO {name}");
+        if let Some(properties) = schema["properties"].as_object() {
+            assert!(
+                !properties.keys().any(|key| key.contains("bundle")),
+                "retired field in {name}"
+            );
+        }
+    }
+    for field in ["propose_bundles", "acknowledge_bundle_limits"] {
+        assert!(serde_json::from_value::<PlanPreviewRequestV2>(json!({(field): true})).is_err());
+    }
+}
+
+#[test]
+fn openapi_contract_matches_dto_and_endpoint_manifests() {
+    let doc = load_openapi_doc();
+    check_schema_references(&doc).expect("all schema references must resolve");
     let paths = doc["paths"].as_object().expect("paths object");
     assert_eq!(paths.len(), API_V2_ENDPOINT_COUNT);
     for required_path in [
@@ -210,7 +271,7 @@ fn openapi_contract_matches_94_dtos_and_46_paths() {
 }
 
 #[test]
-fn all_94_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_openapi() {
+fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_openapi() {
     let doc = load_openapi_doc();
     let schemas = doc["components"]["schemas"]
         .as_object()
@@ -540,112 +601,6 @@ fn all_94_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_op
         json!({
             "ok": false,
             "error": error_detail
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<BundleCheckpointConfirmRequestV2>(
-        "BundleCheckpointConfirmRequestV2",
-        json!({
-            "preview_id": PREVIEW_ID,
-            "confirmed": true
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<BundleCheckpointOutcomeV2>(
-        "BundleCheckpointOutcomeV2",
-        json!({
-            "ok": true,
-            "bundle_id": "B001",
-            "commit_sha": "abcdef1",
-            "pr_url": "https://example.test/pr/1",
-            "recorded_at": "2026-12-07T22:00:00Z",
-            "recorded_by": "operator",
-            "status": "planned"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<BundleCheckpointPreviewRequestV2>(
-        "BundleCheckpointPreviewRequestV2",
-        json!({
-            "bundle_id": "B001",
-            "commit_sha": "abcdef1",
-            "pr_url": "https://example.test/pr/1"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<BundleClaimConfirmRequestV2>(
-        "BundleClaimConfirmRequestV2",
-        json!({
-            "preview_id": PREVIEW_ID,
-            "confirmed": true
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<BundleClaimOutcomeV2>(
-        "BundleClaimOutcomeV2",
-        json!({
-            "ok": true,
-            "bundle_id": "B001"
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<BundleClaimPreviewRequestV2>(
-        "BundleClaimPreviewRequestV2",
-        json!({ "bundle_id": "B001" }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<BundleCreateConfirmRequestV2>(
-        "BundleCreateConfirmRequestV2",
-        json!({
-            "preview_id": PREVIEW_ID,
-            "confirmed": true
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<BundleCreateOutcomeV2>(
-        "BundleCreateOutcomeV2",
-        json!({
-            "ok": true,
-            "bundle": { "id": "B001", "status": "planned" },
-            "execution_plan": { "bundle_id": "B001", "stages": [] }
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<BundleCreatePreviewRequestV2>(
-        "BundleCreatePreviewRequestV2",
-        json!({
-            "bundle_id": "B001",
-            "prd_id": "default",
-            "task_ids": ["T017.1", "T017.2"],
-            "coordinator": "operator",
-            "max_tasks": 12,
-            "max_serial_stages": 6,
-            "max_reviews": 3,
-            "max_rereviews": 1,
-            "required_angles": ["security", "design"]
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<BundlesResponseV2>(
-        "BundlesResponseV2",
-        json!({
-            "api_version": "2.0",
-            "repository_id": REPO_ID,
-            "project_id": "anvil-state-rs",
-            "prd_id": "default",
-            "plans": [{ "id": "B001", "status": "planned" }],
-            "truncated": false,
-            "pagination": { "limit": 50, "offset": 0, "total": 1 }
         }),
         schemas,
         &mut seen,
@@ -1027,8 +982,7 @@ fn all_94_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_op
             "warnings": [],
             "warning_count": 0,
             "llm_generated": 0,
-            "llm_provider_used": null,
-            "bundle_plan": { "stages": [] }
+            "llm_provider_used": null
         }),
         schemas,
         &mut seen,
@@ -1044,9 +998,7 @@ fn all_94_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_op
             "provider": "agy",
             "model": "gemini-3-pro",
             "reasoning_effort": "high",
-            "prune_force": false,
-            "propose_bundles": true,
-            "acknowledge_bundle_limits": false
+            "prune_force": false
         }),
         schemas,
         &mut seen,
@@ -1446,17 +1398,6 @@ fn minimal_payloads_apply_openapi_defaults() {
     assert!(settings.auto_expand);
     assert_eq!(settings.auto_expand_threshold, 4);
 
-    let bundle_create: BundleCreatePreviewRequestV2 = serde_json::from_value(json!({
-        "bundle_id": "B001",
-        "task_ids": ["T001"]
-    }))
-    .expect("minimal bundle create preview");
-    assert_eq!(bundle_create.prd_id, "default");
-    assert_eq!(bundle_create.max_tasks, 12);
-    assert_eq!(bundle_create.max_serial_stages, 6);
-    assert_eq!(bundle_create.max_reviews, 3);
-    assert_eq!(bundle_create.max_rereviews, 1);
-
     let plan_default = PlanPreviewRequestV2::default();
     assert!(plan_default.no_llm);
     assert!(!plan_default.use_llm);
@@ -1699,9 +1640,6 @@ fn const_fields_lease_bounds_and_csrf_debug_redaction_fail_closed() {
         };
     }
     assert_confirm_fails_closed!(ActionConfirmation);
-    assert_confirm_fails_closed!(BundleCheckpointConfirmRequestV2);
-    assert_confirm_fails_closed!(BundleClaimConfirmRequestV2);
-    assert_confirm_fails_closed!(BundleCreateConfirmRequestV2);
     assert_confirm_fails_closed!(ClaimRenewConfirmRequestV2);
     assert_confirm_fails_closed!(ExecutionConfirmation);
     assert_confirm_fails_closed!(PlanConfirmRequestV2);

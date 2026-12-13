@@ -1730,7 +1730,6 @@ fn exec_confirm_plan_prd(
         warning_count,
         llm_generated,
         llm_provider_used,
-        bundle_plan: None,
     })
 }
 
