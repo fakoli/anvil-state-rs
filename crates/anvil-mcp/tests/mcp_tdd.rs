@@ -3878,11 +3878,14 @@ Token limit: 4096; password: hashed before storage.
     - path: flag
       op: equals
       value: \"--token-env ANVIL_SERVER_TOKEN\"
+    - path: output
+      op: equals
+      value: \"ok\"
 ```
 
 **Verification:**
 
-- `cargo test -- --token-env ANVIL_SERVER_TOKEN`
+- `printf 'ok'`
 ";
     let prd_path = scratch.path().join("repo").join("prd.md");
     fs::write(&prd_path, prd_md).unwrap();
@@ -3945,6 +3948,44 @@ Token limit: 4096; password: hashed before storage.
     assert!(
         !shown_prd_str.contains("[REDACTED]"),
         "show_prd must not over-redact allowed D001 prose: {shown_prd_str}"
+    );
+
+    // 1c. Untrusted on-disk artifact observations returned by `submit` MUST keep broad
+    //     `redact_text` scrubbing on `observed.value` even though `get_packet` preserves
+    //     stored `artifact_assertions[].assertions[].value`.
+    let artifacts_dir = scratch.path().join("repo").join("artifacts");
+    fs::create_dir_all(&artifacts_dir).unwrap();
+    fs::write(
+        artifacts_dir.join("auth.json"),
+        json!({
+            "flag": "--token-env ANVIL_SERVER_TOKEN",
+            "output": "api_key: my-real-secret; password: hunter2"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    client
+        .call_ok("claim", json!({ "task_id": "T001", "prd": "default" }))
+        .await;
+    let submitted = client
+        .call_ok(
+            "submit",
+            json!({
+                "task_id": "T001",
+                "prd": "default",
+                "commands": ["printf 'ok'"],
+                "files_changed": ["src/auth.rs"]
+            }),
+        )
+        .await;
+    let submitted_str = submitted.to_string();
+    assert!(
+        !submitted_str.contains("my-real-secret") && !submitted_str.contains("hunter2"),
+        "submit must broadly redact colon-delimited secrets in observed artifact values: {submitted_str}"
+    );
+    assert!(
+        submitted_str.contains("[REDACTED]"),
+        "submit must redact observed artifact value to [REDACTED]: {submitted_str}"
     );
 
     // 2. Disallowed literals fail closed without echoing the secret or appending events.

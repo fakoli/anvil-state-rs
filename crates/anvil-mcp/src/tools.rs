@@ -268,21 +268,32 @@ fn is_stored_d001_prose_field(key: &str) -> bool {
             | "block_reason"
             | "text"
             | "subject"
-            | "value"
             | "context_paragraph"
             | "required_evidence"
             | "location"
     )
 }
 
+fn is_stored_packet_d001_prose_field(key: &str) -> bool {
+    is_stored_d001_prose_field(key) || key == "value"
+}
+
 pub(crate) fn ok_result(command: &str, data: &Value) -> CallToolResult {
+    ok_result_preserving(command, data, is_stored_d001_prose_field)
+}
+
+pub(crate) fn ok_result_preserving(
+    command: &str,
+    data: &Value,
+    preserve_field: fn(&str) -> bool,
+) -> CallToolResult {
     CallToolResult::structured(redact_json_value_preserving_d001_fields(
         &json!({
             "ok": true,
             "command": command,
             "data": data,
         }),
-        is_stored_d001_prose_field,
+        preserve_field,
     ))
 }
 
@@ -2022,7 +2033,7 @@ fn deliver_packet(
         "markdown": packet.markdown,
         "packet": packet.json,
     });
-    let result = ok_result("get_packet", &data);
+    let result = ok_result_preserving("get_packet", &data, is_stored_packet_d001_prose_field);
     if result
         .structured_content
         .as_ref()
