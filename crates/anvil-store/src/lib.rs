@@ -29,15 +29,15 @@ pub use claims::{
 };
 pub use error::{EventLogCorruptionKind, PrdConflictDetails, PrdConflictKind, StoreError};
 pub use prd_store::{
-    ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, DivergentLocalPolicy, LEGACY_ANVIL_STATE_DIRNAME,
-    MANAGED_PRDS_DIRNAME, MAX_WORKSPACE_SLUG_BYTES, ParsedPrdSyncMetadata, PrdLineageView,
-    PrdRevisionLineage, PrdSyncOutcome, PrdWriteBase, RecordEvidenceAttemptInput,
-    VERIFIED_PRD_SOURCES_DIRNAME, VerifiedPrdSource, VerifiedPrdSourceOrigin, WorkspacePaths,
-    canonicalize_repo_root, is_directory_ancestor, is_initialized_state_dir,
-    is_system_directory_alias, local_rust_state_dir, path_has_legacy_dot_anvil_component,
-    resolve_rust_home_dir, resolve_rust_home_dir_from_env, resolve_workspace_paths,
-    resolve_workspace_paths_from_env, resolve_workspace_paths_in_rust_home,
-    validate_direct_rust_state_dir, workspace_key_for_root,
+    ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, ApprovedPrdRevision, DivergentLocalPolicy,
+    LEGACY_ANVIL_STATE_DIRNAME, MANAGED_PRDS_DIRNAME, MAX_WORKSPACE_SLUG_BYTES,
+    ParsedPrdSyncMetadata, PrdLineageView, PrdRevisionLineage, PrdSyncOutcome, PrdWriteBase,
+    RecordEvidenceAttemptInput, VERIFIED_PRD_SOURCES_DIRNAME, VerifiedPrdSource,
+    VerifiedPrdSourceOrigin, WorkspacePaths, canonicalize_repo_root, is_directory_ancestor,
+    is_initialized_state_dir, is_system_directory_alias, local_rust_state_dir,
+    path_has_legacy_dot_anvil_component, resolve_rust_home_dir, resolve_rust_home_dir_from_env,
+    resolve_workspace_paths, resolve_workspace_paths_from_env,
+    resolve_workspace_paths_in_rust_home, validate_direct_rust_state_dir, workspace_key_for_root,
 };
 pub use projection::{checkout_overlaps, small_list_owner};
 pub use schema::{

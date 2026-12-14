@@ -1052,6 +1052,24 @@ impl VerifiedPrdSource {
     }
 }
 
+/// Full approved PRD revision loaded strictly from the persisted approval snapshot
+/// (`prds.approved_markdown`) and parsed deterministically (`T101`/`T002`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedPrdRevision {
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Authoritative approved PRD revision number (`>= 1`).
+    pub revision: u64,
+    /// Exact lowercase SHA-256 hex digest of `markdown`.
+    pub source_sha256: String,
+    /// Optional title-invariant material SHA-256 captured when approved.
+    pub material_sha256: Option<String>,
+    /// Exact approved Markdown UTF-8 text stored in the approval snapshot.
+    pub markdown: String,
+    /// Parsed PRD derived deterministically from `markdown`.
+    pub parsed: ParsedPrd,
+}
+
 /// Result returned by [`Store::sync_prd_from_file`] and [`Store::sync_prd_bytes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrdSyncOutcome {
@@ -1194,6 +1212,13 @@ impl Store {
     ) -> Result<VerifiedPrdSource, StoreError> {
         let conn = open_store_db(&self.db_path(), false)?;
         read_verified_prd_source_on_conn(self.state_dir(), &conn, prd_id)
+    }
+
+    /// Load and parse the stored approved PRD revision strictly from the persisted approval
+    /// snapshot (`prds.approved_markdown`) — never from any editable file on disk (`T002`).
+    pub fn load_approved_prd(&self, prd_id: &PrdId) -> Result<ApprovedPrdRevision, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        load_approved_prd_on_conn(&conn, prd_id)
     }
 
     /// Fetch a single PRD by ID.
@@ -2385,5 +2410,141 @@ pub(crate) fn read_verified_prd_source_on_conn(
         revision: prd.revision,
         expected_source_sha256: prd.content_sha256,
         reason,
+    })
+}
+
+/// Load the exact verified submitted Markdown strictly from `<state_dir>/prd-sources/<sha>.md`
+/// for recording in an approval event (`T002`). Never reads `<state_dir>/prds/<prd_id>.md`.
+pub(crate) fn read_strict_verified_prd_copy_for_approval(
+    state_dir: &Path,
+    prd: &PrdView,
+) -> Result<String, StoreError> {
+    let verified_dir = state_dir.join(VERIFIED_PRD_SOURCES_DIRNAME);
+    let verified_path = verified_prd_source_path(&verified_dir, &prd.content_sha256)?;
+    let verified_rel = format!("{VERIFIED_PRD_SOURCES_DIRNAME}/{}.md", prd.content_sha256);
+
+    match fs::symlink_metadata(&verified_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(invalid_path_input(format!(
+                "refusing symlink or non-directory verified {VERIFIED_PRD_SOURCES_DIRNAME} path"
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StoreError::PrdSourceUnavailable {
+                prd_id: prd.prd_id.to_string(),
+                revision: prd.revision,
+                expected_source_sha256: prd.content_sha256.clone(),
+                reason: format!(
+                    "verified copy {verified_rel} is missing; cannot record approved Markdown from editable file"
+                ),
+            });
+        }
+        Err(err) => return Err(StoreError::Io(err)),
+    }
+
+    if !inspect_regular_file(&verified_path)? {
+        return Err(StoreError::PrdSourceUnavailable {
+            prd_id: prd.prd_id.to_string(),
+            revision: prd.revision,
+            expected_source_sha256: prd.content_sha256.clone(),
+            reason: format!(
+                "verified copy {verified_rel} is missing; cannot record approved Markdown from editable file"
+            ),
+        });
+    }
+
+    let candidate_bytes =
+        read_bounded_prd_source_file(&verified_path).map_err(|err| match err {
+            StoreError::Io(io_err) if io_err.kind() == std::io::ErrorKind::InvalidData => {
+                StoreError::PrdSourceUnavailable {
+                    prd_id: prd.prd_id.to_string(),
+                    revision: prd.revision,
+                    expected_source_sha256: prd.content_sha256.clone(),
+                    reason: format!("verified copy {verified_rel} exceeds size limit"),
+                }
+            }
+            other => other,
+        })?;
+    let actual_sha = sha256_hex(&candidate_bytes);
+    if actual_sha != prd.content_sha256 {
+        return Err(StoreError::PrdSourceUnavailable {
+            prd_id: prd.prd_id.to_string(),
+            revision: prd.revision,
+            expected_source_sha256: prd.content_sha256.clone(),
+            reason: format!(
+                "verified copy {verified_rel} digest {actual_sha} does not match recorded {}",
+                prd.content_sha256
+            ),
+        });
+    }
+    let markdown =
+        std::str::from_utf8(&candidate_bytes).map_err(|_| StoreError::PrdSourceUnavailable {
+            prd_id: prd.prd_id.to_string(),
+            revision: prd.revision,
+            expected_source_sha256: prd.content_sha256.clone(),
+            reason: format!("verified copy {verified_rel} is not valid UTF-8"),
+        })?;
+    Ok(markdown.to_owned())
+}
+
+/// Canonical loader returning the stored approved PRD revision parsed strictly from
+/// `prds.approved_markdown` (never from any file on disk, and never returning an empty plan
+/// on missing/corrupt/unparseable bytes) (`T101`/`T002`).
+pub(crate) fn load_approved_prd_on_conn(
+    conn: &Connection,
+    prd_id: &PrdId,
+) -> Result<ApprovedPrdRevision, StoreError> {
+    let prd = projection::load_prd(conn, prd_id)?;
+    let (Some(approved_rev), Some(approved_sha)) =
+        (prd.approved_revision, prd.approved_content_sha256)
+    else {
+        return Err(StoreError::PrdSourceUnavailable {
+            prd_id: prd.prd_id.to_string(),
+            revision: prd.revision,
+            expected_source_sha256: prd.content_sha256,
+            reason: "PRD has no approved revision".to_owned(),
+        });
+    };
+
+    let Some(markdown) = prd.approved_markdown else {
+        return Err(StoreError::PrdSourceUnavailable {
+            prd_id: prd.prd_id.to_string(),
+            revision: approved_rev,
+            expected_source_sha256: approved_sha,
+            reason: "approved Markdown is missing from the historical approval record; re-approve a verified revision without substituting a draft".to_owned(),
+        });
+    };
+
+    let actual_sha = sha256_hex(markdown.as_bytes());
+    if actual_sha != approved_sha {
+        return Err(StoreError::PrdSourceUnavailable {
+            prd_id: prd.prd_id.to_string(),
+            revision: approved_rev,
+            expected_source_sha256: approved_sha,
+            reason: format!(
+                "stored approved Markdown digest {actual_sha} does not match approved digest (corrupt projection)"
+            ),
+        });
+    }
+
+    let parsed =
+        anvil_core::parse_prd(&markdown).map_err(|err| StoreError::PrdSourceUnavailable {
+            prd_id: prd.prd_id.to_string(),
+            revision: approved_rev,
+            expected_source_sha256: approved_sha.clone(),
+            reason: format!(
+                "stored approved Markdown could not be parsed: {}",
+                err.summary()
+            ),
+        })?;
+
+    Ok(ApprovedPrdRevision {
+        prd_id: prd.prd_id,
+        revision: approved_rev,
+        source_sha256: approved_sha,
+        material_sha256: prd.approved_material_sha256,
+        markdown,
+        parsed,
     })
 }

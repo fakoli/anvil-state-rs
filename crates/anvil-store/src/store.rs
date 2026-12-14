@@ -806,11 +806,30 @@ impl Store {
                 }
                 validate_prd_transition(prd.status, to, Some(&actor), authority)?;
 
+                let (approved_markdown, approved_revision, approved_source_sha256) =
+                    if to == PrdStatus::Approved && prd.material_sha256.is_some() {
+                        let verified_md =
+                            crate::prd_store::read_strict_verified_prd_copy_for_approval(
+                                &self.state_dir,
+                                &prd,
+                            )?;
+                        (
+                            Some(verified_md),
+                            Some(prd.revision),
+                            Some(prd.content_sha256.clone()),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+
                 let payload = EventPayload::PrdStatusChanged(PrdStatusChangedData {
                     prd_id: prd_id.clone(),
                     from: prd.status,
                     to,
                     note,
+                    approved_markdown,
+                    approved_revision,
+                    approved_source_sha256,
                 });
                 self.append_and_project_locked(lock, conn, actor, now, payload)
             },
@@ -5795,6 +5814,15 @@ impl ReadOnlyStore {
         prd_id: &PrdId,
     ) -> Result<VerifiedPrdSource, StoreError> {
         read_verified_prd_source_on_conn(&self.state_dir, &self.conn, prd_id)
+    }
+
+    /// Load and parse the stored approved PRD revision strictly from the persisted approval
+    /// snapshot (`prds.approved_markdown`) — never from any editable file on disk (`T002`).
+    pub fn load_approved_prd(
+        &self,
+        prd_id: &PrdId,
+    ) -> Result<crate::prd_store::ApprovedPrdRevision, StoreError> {
+        crate::prd_store::load_approved_prd_on_conn(&self.conn, prd_id)
     }
 
     /// List lossless evidence capture attempts for `task_id` (optionally filtered to `claim_id`).

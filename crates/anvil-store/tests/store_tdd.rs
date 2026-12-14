@@ -1495,7 +1495,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
         ("pending_checks", 13),
         ("prd_requirements", 8),
         ("prd_revisions", 7),
-        ("prds", 13),
+        ("prds", 14),
         ("progress_entries", 7),
         ("task_evidence", 7),
         ("task_labels", 10),
@@ -1826,6 +1826,9 @@ fn replay_rejects_sequence_gaps_hash_chain_tamper_genesis_and_projection_errors(
                 from: PrdStatus::Draft,
                 to: PrdStatus::Reviewed,
                 note: None,
+                approved_markdown: None,
+                approved_revision: None,
+                approved_source_sha256: None,
             }),
         )
         .unwrap();
@@ -4526,7 +4529,15 @@ fn pre_v03_event_log_and_sqlite_projection_replay_and_upgrade_cleanly() {
                 r#"
                 ATTACH DATABASE '{src_path}' AS src;
                 INSERT INTO meta SELECT * FROM src.meta;
-                INSERT INTO prds SELECT * FROM src.prds;
+                INSERT INTO prds (
+                    prd_id, title, status, content_sha256, revision, material_sha256,
+                    approved_revision, approved_content_sha256, approved_material_sha256,
+                    content_event_id, approved_content_event_id, created_at, updated_at
+                )
+                SELECT prd_id, title, status, content_sha256, revision, material_sha256,
+                       approved_revision, approved_content_sha256, approved_material_sha256,
+                       content_event_id, approved_content_event_id, created_at, updated_at
+                FROM src.prds;
                 INSERT INTO prd_revisions SELECT * FROM src.prd_revisions;
                 INSERT INTO events_index SELECT * FROM src.events_index;
                 INSERT INTO tasks (

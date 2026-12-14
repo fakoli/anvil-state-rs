@@ -1368,6 +1368,16 @@ pub struct PrdStatusChangedData {
     /// Optional transition note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Full approved PRD Markdown captured from the verified copy on approval (`T101`/`T002`).
+    /// Omitted on non-approval transitions and pre-v0.5 historical events to preserve hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_markdown: Option<String>,
+    /// Approved PRD revision captured on approval (`T101`/`T002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_revision: Option<u64>,
+    /// Exact lowercase SHA-256 hex digest of `approved_markdown` captured on approval (`T101`/`T002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_source_sha256: Option<String>,
 }
 
 /// How a task entered the workspace. Older events did not record this fact.
