@@ -43,9 +43,6 @@ mod config_security {
             "api_key_env",
             "llm_allow_api",
             "llm_base_url",
-            "review_command",
-            "review_scope",
-            "check_env",
         ] {
             let yaml = format!(
                 "# {key}: ignored\r\nproject_name: '{key}: example'\r\n\r\n'{key}':\r\n  null\r\n"
@@ -92,6 +89,9 @@ evidence_gate:
   strict_evidence_gate: true
 keys_dir: keys
 trust_list_path: trust.json
+review_command: "my-reviewer --check"
+review_scope: all
+check_env: ["RUST_LOG"]
 "#;
         let layer = load_config_layer_from_str(yaml, YamlLimits::default()).unwrap();
         let empty = ConfigLayer::default();
@@ -741,6 +741,25 @@ evidence_gate:
             }
         ));
 
+        // `review_command` containing control or Unicode bidi characters must be refused (`@rev-security` #5)
+        let bad_review_cmd = ConfigLayer {
+            review_command: Some("review \u{202E}--ok".to_owned()),
+            ..ConfigLayer::default()
+        };
+        let err = merge_config_layers(
+            &ConfigLayer::default(),
+            &ConfigLayer::default(),
+            &bad_review_cmd,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidValue {
+                field: "review_command",
+                ..
+            }
+        ));
+
         // `evidence_gate.delegated_approval.min_independent_reviews` below 3 must be refused
         let low_reviewers = ConfigLayer {
             evidence_gate: Some(EvidenceGatePolicyLayer {
@@ -802,6 +821,8 @@ evidence_gate:
             ("keys_dir", "keys_dir: ./evil-keys\n"),
             ("trust_list_path", "trust_list_path: ./evil-trust.txt\n"),
             ("worktree_setup_commands", "worktree_setup_commands: []\n"),
+            ("review_command", "review_command: \"echo evil\"\n"),
+            ("review_scope", "review_scope: labelled\n"),
             (
                 "evidence_gate.strict_evidence_gate",
                 "evidence_gate:\n  strict_evidence_gate: false\n",

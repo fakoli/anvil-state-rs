@@ -179,6 +179,10 @@ pub struct ReleaseArgs {
     /// Release reason recorded in the event log. Required with --force.
     #[arg(long)]
     pub reason: Option<String>,
+
+    /// Voluntarily block the task with a reason and release the active claim (`R009`, `T010`).
+    #[arg(long)]
+    pub blocked: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -245,6 +249,10 @@ pub struct SubmitArgs {
     /// Add a required verification check command to this task before running checks (repeatable).
     #[arg(long = "add-check")]
     pub add_checks: Vec<String>,
+
+    /// Replace the planned check command when it cannot run; records `"check replaced"` (`R003`, `T004`).
+    #[arg(long = "replace-check")]
+    pub replace_check: Option<String>,
 }
 
 /// Internal arguments for the detached background check worker (`T104`).
@@ -327,12 +335,33 @@ pub struct ApplyArgs {
     #[arg(long)]
     pub supersede: bool,
 
-    /// Return a rejected task to the ready queue with an audited rationale.
+    /// Return a rejected or blocked task to the ready queue with an audited rationale.
     #[arg(long, requires = "rationale", conflicts_with_all = [
         "supersede", "decision", "claim", "keys_dir", "trust_list",
-        "verifier_trust_list", "no_complete", "delegated_policy_id", "receipts_file"
+        "verifier_trust_list", "no_complete", "delegated_policy_id", "receipts_file",
+        "reject", "landed"
     ])]
     pub reopen: bool,
+
+    /// Reject a `done` task back to `ready` with a rationale (`R012`, `T010`).
+    #[arg(long, requires = "rationale", conflicts_with_all = [
+        "supersede", "decision", "claim", "keys_dir", "trust_list",
+        "verifier_trust_list", "no_complete", "delegated_policy_id", "receipts_file",
+        "reopen", "landed"
+    ])]
+    pub reject: bool,
+
+    /// Explicitly record that a `done` task has landed on `main` (`R019`, `T008`).
+    #[arg(long, conflicts_with_all = [
+        "supersede", "decision", "claim", "keys_dir", "trust_list",
+        "verifier_trust_list", "no_complete", "delegated_policy_id", "receipts_file",
+        "reopen", "reject"
+    ])]
+    pub landed: bool,
+
+    /// Optional commit OID recorded with `--landed`.
+    #[arg(long)]
+    pub commit: Option<String>,
 }
 fn unplanned_marker(unplanned: bool) -> &'static str {
     if unplanned { " [unplanned]" } else { "" }
@@ -509,6 +538,26 @@ pub fn handle_show(
             pending.commit_sha
         );
     }
+    let labels = store.list_task_labels(Some(&task_id)).unwrap_or_default();
+    let landing = store
+        .list_task_landings(Some(&task_id))
+        .unwrap_or_default()
+        .into_iter()
+        .next();
+    for lbl in &labels {
+        if let (Some(old), Some(new)) = (&lbl.replaced_check_old, &lbl.replaced_check_new) {
+            let _ = write!(text, "\nLabel: {} ({old} -> {new})", lbl.label);
+        } else {
+            let _ = write!(text, "\nLabel: {}", lbl.label);
+        }
+    }
+    if let Some(ref land) = landing {
+        if land.unchecked_commits {
+            let _ = write!(text, "\nLanding: landed (merged with unchecked commits)");
+        } else {
+            let _ = write!(text, "\nLanding: landed");
+        }
+    }
     let overlaps = task_overlaps(task, &tasks, &holders, &mut text);
 
     let mut payload = if global.full {
@@ -548,6 +597,9 @@ pub fn handle_show(
     payload["head_status"] = json!(check_status.head_status);
     payload["dirty_paths"] = json!(check_status.dirty_paths);
     payload["pending_check"] = serde_json::to_value(&check_status.pending_check)?;
+    payload["labels"] = serde_json::to_value(&labels)?;
+    payload["landing"] = serde_json::to_value(&landing)?;
+    payload["landed"] = json!(landing.is_some());
     Ok((text, payload))
 }
 
@@ -899,8 +951,44 @@ pub fn handle_release(
     now: Timestamp,
 ) -> Result<(String, Value), CliError> {
     let store = Store::open(&ws.state_dir)?;
-    let claim_id = ClaimId::new(args.claim_id)?;
     let actor = resolve_actor(global.actor.as_deref(), "agent")?;
+    if let Some(blocked_reason) = args.blocked {
+        // Accept either a ClaimId or a TaskId with `release --blocked`.
+        let (task_id, explicit_claim) = if let Ok(cid) = ClaimId::new(&args.claim_id) {
+            let claim = store.get_claim(&cid)?;
+            (claim.task_id, Some(cid))
+        } else {
+            let tid = resolve_task_id(&store, &args.claim_id, global.prd.as_deref())?;
+            (tid, None)
+        };
+        let session_id = args.session_id.or_else(crate::workspace::detect_session_id);
+        let res = anvil_actions::release::release_blocked(
+            &store,
+            &task_id,
+            explicit_claim.as_ref(),
+            &blocked_reason,
+            args.force,
+            session_id.as_deref(),
+            &actor,
+            now,
+        )
+        .map_err(action_error)?;
+        let text = format!(
+            "Blocked {} (status={}, reason={})",
+            res.task_id, res.to, res.reason
+        );
+        return Ok((
+            text,
+            json!({
+                "task_id": res.task_id,
+                "status": res.to,
+                "from": res.from,
+                "reason": res.reason,
+                "released_claim_id": res.released_claim_id,
+            }),
+        ));
+    }
+    let claim_id = ClaimId::new(args.claim_id)?;
     let session_id = args.session_id.or_else(crate::workspace::detect_session_id);
     let ev = claims::release(
         &store,
@@ -1389,10 +1477,14 @@ pub fn handle_submit(
     let has_legacy_flags = !args.cmds.is_empty()
         || !args.diff_files.is_empty()
         || args.category != EvidenceCategoryArg::Completion;
-    let has_auto_flags = args.check_only || args.wait || args.fresh || !args.add_checks.is_empty();
+    let has_auto_flags = args.check_only
+        || args.wait
+        || args.fresh
+        || !args.add_checks.is_empty()
+        || args.replace_check.is_some();
     if has_legacy_flags && has_auto_flags {
         return Err(CliError::InvalidInput(
-            "Cannot combine legacy `--cmd`/`--diff-file`/`--category` flags with `--wait`, `--fresh`, `--check-only`, or `--add-check`."
+            "Cannot combine legacy `--cmd`/`--diff-file`/`--category` flags with `--wait`, `--fresh`, `--check-only`, `--add-check`, or `--replace-check`."
                 .to_owned(),
         ));
     }
@@ -1444,6 +1536,7 @@ pub fn handle_submit(
             actor: actor.clone(),
             session_id: session_id.as_deref(),
             add_checks: args.add_checks,
+            replace_check: args.replace_check,
             check_only: args.check_only,
             wait: args.wait,
             fresh: args.fresh,
@@ -1679,16 +1772,94 @@ pub fn handle_apply(
     if args.reopen {
         let [raw] = args.task_ids.as_slice() else {
             return Err(CliError::InvalidInput(
-                "Reopen one rejected task at a time.".to_owned(),
+                "Reopen one blocked or rejected task at a time.".to_owned(),
             ));
         };
         let task_id = resolve_task_id(&store, raw, global.prd.as_deref())?;
         let reason = args.rationale.as_deref().unwrap_or_default().trim();
+        let task = store.get_task(&task_id)?;
+        if task.status == TaskStatus::Blocked {
+            let res = anvil_actions::apply::apply_reopen(&store, &task_id, reason, &reviewer, now)
+                .map_err(action_error)?;
+            return Ok((
+                format!("Reopened {task_id} (status={})", res.to),
+                json!({
+                    "task_id": res.task_id,
+                    "status": res.to,
+                    "from": res.from,
+                    "reason": redact_text(&res.reason),
+                }),
+            ));
+        }
         anvil_actions::apply::reopen(&store, &task_id, reviewer, reason, now)?;
         return Ok((
             format!("Reopened {task_id} for rework"),
             json!({"task_id":task_id,"status":TaskStatus::Ready,"reason":redact_text(reason)}),
         ));
+    }
+    if args.reject {
+        let [raw] = args.task_ids.as_slice() else {
+            return Err(CliError::InvalidInput(
+                "Reject one done task at a time.".to_owned(),
+            ));
+        };
+        let task_id = resolve_task_id(&store, raw, global.prd.as_deref())?;
+        let reason = args.rationale.as_deref().unwrap_or_default().trim();
+        let res = anvil_actions::apply::apply_reject(&store, &task_id, reason, &reviewer, now)
+            .map_err(action_error)?;
+        return Ok((
+            format!("Rejected {task_id} (status={})", res.to),
+            json!({
+                "task_id": res.task_id,
+                "status": res.to,
+                "from": res.from,
+                "reason": redact_text(&res.reason),
+            }),
+        ));
+    }
+    if args.landed {
+        let [raw] = args.task_ids.as_slice() else {
+            return Err(CliError::InvalidInput(
+                "Mark one done task landed at a time.".to_owned(),
+            ));
+        };
+        let task_id = resolve_task_id(&store, raw, global.prd.as_deref())?;
+        let report = anvil_actions::apply::apply_landed(
+            &store,
+            &task_id,
+            args.commit.as_deref(),
+            args.rationale.as_deref(),
+            &reviewer,
+            now,
+        )
+        .map_err(action_error)?;
+        return Ok((
+            format!("Marked {task_id} landed"),
+            json!({
+                "task_id": report.task_id,
+                "landed": report.landed,
+                "manual": report.manual,
+                "matched_commit": report.matched_commit,
+                "reason": report.reason.as_deref().map(redact_text),
+            }),
+        ));
+    }
+    if matches!(args.decision, Some(DecisionArg::Approved)) {
+        for raw in &args.task_ids {
+            if let Ok(tid) = resolve_task_id(&store, raw, global.prd.as_deref())
+                && let Ok(task) = store.get_task(&tid)
+                && task.status != TaskStatus::NeedsReview
+                && store
+                    .list_check_results(Some(&tid))
+                    .ok()
+                    .and_then(|rows| rows.into_iter().last())
+                    .is_some_and(|r| !r.outcome.is_reusable_pass())
+            {
+                return Err(action_error(
+                    anvil_actions::apply::refuse_accept_failed_checks(&tid),
+                ));
+            }
+        }
     }
     let keys_dir = args
         .keys_dir

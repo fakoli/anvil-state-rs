@@ -21,7 +21,7 @@ use crate::snapshot::{
     CanonicalStateDocument, CanonicalStateSnapshot, CheckResultView, ClaimView, ConflictLockView,
     EventIndexView, EvidenceAttemptView, EvidenceRecordView, PendingCheckView,
     PrdRequirementStatus, PrdRequirementView, PrdRevisionView, PrdView, ProgressView,
-    ProjectStatus, TaskView,
+    ProjectStatus, TaskLabelView, TaskLandingView, TaskView,
 };
 
 // A task-created event owns this partition. No PRD or approval event is
@@ -837,6 +837,15 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 )?;
                 expect_one_row(rows, event.seq, "task_status_changed")?;
             }
+            if data.from == TaskStatus::Done
+                && data.to != TaskStatus::Done
+                && table_exists(tx, "task_landings")?
+            {
+                tx.execute(
+                    "DELETE FROM task_landings WHERE task_id = ?1",
+                    params![data.task_id.as_str()],
+                )?;
+            }
         }
         EventPayload::TaskClaimed(data) => {
             if data.generation == 0 {
@@ -1521,6 +1530,97 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 params![updated_json, &ts_str, data.task_id.as_str()],
             )?;
             expect_one_row(rows, event.seq, "task_check_added")?;
+        }
+        EventPayload::TaskLabelRecorded(data) => {
+            if data.label.trim().is_empty() {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: "task label must be non-empty".to_owned(),
+                });
+            }
+            tx.execute(
+                "INSERT INTO task_labels (
+                    seq, task_id, label, commit_sha, detail,
+                    replaced_check_old, replaced_check_new, review_command,
+                    recorded_by, recorded_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    seq_i64,
+                    data.task_id.as_str(),
+                    data.label.trim(),
+                    data.commit_sha.as_deref(),
+                    data.detail.as_deref(),
+                    data.replaced_check_old.as_deref(),
+                    data.replaced_check_new.as_deref(),
+                    data.review_command.as_deref(),
+                    event.actor.as_str(),
+                    &ts_str,
+                ],
+            )?;
+            // If this label records `submit --replace-check`, also update the task's
+            // verification contract so replay reproduces the replaced check cleanly.
+            if let Some(ref new_cmd) = data.replaced_check_new {
+                let new_trimmed = new_cmd.trim();
+                if !new_trimmed.is_empty()
+                    && let Some(cur_contract_json) = tx
+                        .query_row(
+                            "SELECT verification_contract_json FROM tasks WHERE task_id = ?1",
+                            params![data.task_id.as_str()],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                {
+                    let mut contract: VerificationContract =
+                        serde_json::from_str(&cur_contract_json)?;
+                    if let Some(ref old_cmd) = data.replaced_check_old {
+                        let mut replaced = false;
+                        for existing in &mut contract.required_commands {
+                            if existing == old_cmd.trim() {
+                                *existing = new_trimmed.to_owned();
+                                replaced = true;
+                            }
+                        }
+                        if !replaced && !contract.required_commands.iter().any(|c| c == new_trimmed)
+                        {
+                            contract.required_commands.push(new_trimmed.to_owned());
+                        }
+                    } else if !contract.required_commands.iter().any(|c| c == new_trimmed) {
+                        contract.required_commands.push(new_trimmed.to_owned());
+                    }
+                    let updated_json = canonical_json_string(&contract)?;
+                    tx.execute(
+                        "UPDATE tasks SET verification_contract_json = ?1, updated_at = ?2 WHERE task_id = ?3",
+                        params![updated_json, &ts_str, data.task_id.as_str()],
+                    )?;
+                }
+            }
+        }
+        EventPayload::TaskLandedRecorded(data) => {
+            let manual_i: i64 = i64::from(data.manual);
+            let unchecked_i: i64 = i64::from(data.unchecked_commits);
+            tx.execute(
+                "INSERT INTO task_landings (
+                    task_id, commit_sha, manual, unchecked_commits, reason,
+                    recorded_by, recorded_at, event_seq
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(task_id) DO UPDATE SET
+                    commit_sha = excluded.commit_sha,
+                    manual = excluded.manual,
+                    unchecked_commits = excluded.unchecked_commits,
+                    reason = excluded.reason,
+                    recorded_by = excluded.recorded_by,
+                    recorded_at = excluded.recorded_at,
+                    event_seq = excluded.event_seq",
+                params![
+                    data.task_id.as_str(),
+                    data.commit_sha.as_deref(),
+                    manual_i,
+                    unchecked_i,
+                    data.reason.as_deref(),
+                    event.actor.as_str(),
+                    &ts_str,
+                    seq_i64,
+                ],
+            )?;
         }
     }
 
@@ -3083,6 +3183,124 @@ pub(crate) fn list_added_checks(
     Ok(out)
 }
 
+/// List recorded task labels (optionally filtered to `task_id`), ordered by `seq ASC`.
+pub(crate) fn list_task_labels(
+    conn: &Connection,
+    task_id: Option<&TaskId>,
+) -> Result<Vec<TaskLabelView>, StoreError> {
+    if !table_exists(conn, "task_labels")? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let parse_row = |row: &rusqlite::Row<'_>| -> Result<TaskLabelView, StoreError> {
+        let seq_i: i64 = row.get(0)?;
+        let raw_tid: String = row.get(1)?;
+        let label: String = row.get(2)?;
+        let commit_sha: Option<String> = row.get(3)?;
+        let detail: Option<String> = row.get(4)?;
+        let replaced_check_old: Option<String> = row.get(5)?;
+        let replaced_check_new: Option<String> = row.get(6)?;
+        let review_command: Option<String> = row.get(7)?;
+        let raw_actor: String = row.get(8)?;
+        let raw_ts: String = row.get(9)?;
+        Ok(TaskLabelView {
+            seq: u64::try_from(seq_i).unwrap_or(0),
+            task_id: TaskId::new(raw_tid)?,
+            label,
+            commit_sha,
+            detail,
+            replaced_check_old,
+            replaced_check_new,
+            review_command,
+            recorded_by: ActorId::new(raw_actor)?,
+            recorded_at: Timestamp::parse_rfc3339_z(&raw_ts)?,
+        })
+    };
+    if let Some(tid) = task_id {
+        let mut stmt = conn.prepare(
+            "SELECT seq, task_id, label, commit_sha, detail,
+                    replaced_check_old, replaced_check_new, review_command,
+                    recorded_by, recorded_at
+             FROM task_labels
+             WHERE task_id = ?1
+             ORDER BY seq ASC",
+        )?;
+        let mut rows = stmt.query(params![tid.as_str()])?;
+        while let Some(row) = rows.next()? {
+            out.push(parse_row(row)?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT seq, task_id, label, commit_sha, detail,
+                    replaced_check_old, replaced_check_new, review_command,
+                    recorded_by, recorded_at
+             FROM task_labels
+             ORDER BY seq ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            out.push(parse_row(row)?);
+        }
+    }
+    Ok(out)
+}
+
+/// List recorded task landings (optionally filtered to `task_id`), ordered by `task_id ASC`.
+pub(crate) fn list_task_landings(
+    conn: &Connection,
+    task_id: Option<&TaskId>,
+) -> Result<Vec<TaskLandingView>, StoreError> {
+    if !table_exists(conn, "task_landings")? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let parse_row = |row: &rusqlite::Row<'_>| -> Result<TaskLandingView, StoreError> {
+        let raw_tid: String = row.get(0)?;
+        let commit_sha: Option<String> = row.get(1)?;
+        let manual_i: i64 = row.get(2)?;
+        let unchecked_i: i64 = row.get(3)?;
+        let reason: Option<String> = row.get(4)?;
+        let raw_actor: String = row.get(5)?;
+        let raw_ts: String = row.get(6)?;
+        let seq_i: i64 = row.get(7)?;
+        Ok(TaskLandingView {
+            task_id: TaskId::new(raw_tid)?,
+            commit_sha,
+            manual: manual_i != 0,
+            unchecked_commits: unchecked_i != 0,
+            reason,
+            recorded_by: ActorId::new(raw_actor)?,
+            recorded_at: Timestamp::parse_rfc3339_z(&raw_ts)?,
+            event_seq: u64::try_from(seq_i).unwrap_or(0),
+        })
+    };
+    if let Some(tid) = task_id {
+        let mut stmt = conn.prepare(
+            "SELECT task_id, commit_sha, manual, unchecked_commits, reason,
+                    recorded_by, recorded_at, event_seq
+             FROM task_landings
+             WHERE task_id = ?1
+             ORDER BY task_id ASC",
+        )?;
+        let mut rows = stmt.query(params![tid.as_str()])?;
+        while let Some(row) = rows.next()? {
+            out.push(parse_row(row)?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT task_id, commit_sha, manual, unchecked_commits, reason,
+                    recorded_by, recorded_at, event_seq
+             FROM task_landings
+             ORDER BY task_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            out.push(parse_row(row)?);
+        }
+    }
+    Ok(out)
+}
+
 /// Build an atomic MVCC point-in-time canonical snapshot covering every projected v2 table
 /// in one read view. A savepoint also works inside a caller's pinned read transaction.
 pub(crate) fn build_canonical_snapshot(
@@ -3103,6 +3321,8 @@ pub(crate) fn build_canonical_snapshot(
         evidence_attempts: list_evidence_attempts(&tx, None, None)?,
         pending_checks: list_pending_checks(&tx, None)?,
         check_results: list_check_results(&tx, None)?,
+        task_labels: list_task_labels(&tx, None)?,
+        task_landings: list_task_landings(&tx, None)?,
         events_index: list_events_index(&tx)?,
     };
     drop(tx);

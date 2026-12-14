@@ -330,3 +330,340 @@ pub enum CloseError<E> {
     Unresolved(Vec<(String, E)>),
     Refused(Refusal),
 }
+
+/// Summary returned by [`inspect_task_landing`] (`T008`, `R019`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskLandingReport {
+    /// Target task ID.
+    pub task_id: TaskId,
+    /// True when the task has landed on `main` (automatically or via `apply --landed`).
+    pub landed: bool,
+    /// True when recorded manually via `apply --landed`.
+    pub manual: bool,
+    /// Matched commit OID on `main` or checked commit OID if recorded.
+    pub matched_commit: Option<String>,
+    /// Optional label (`"merged with unchecked commits"`).
+    pub label: Option<String>,
+    /// Optional operator reason if recorded manually.
+    pub reason: Option<String>,
+}
+
+/// Reject a `done` task back to `ready` with `reason` (`T112`, `T010`, `R012`).
+///
+/// Per `T012` / `R020`, if any dependent task currently has an active claim, its claim is
+/// preserved untouched and a one-time notice is recorded for that dependent holder.
+pub fn apply_reject(
+    store: &Store,
+    task_id: &TaskId,
+    reason: &str,
+    actor: &ActorId,
+    now: Timestamp,
+) -> Result<crate::release::StateTransitionResult, Refusal> {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return Err(Refusal::new(RefusalKind::InvalidInput)
+            .with_detail("Provide a non-empty reason for `apply --reject`.")
+            .with_next(format!("anvil-rs apply {task_id} --reject \"<reason>\"")));
+    }
+    let task = store.get_task(task_id)?;
+    if task.status != TaskStatus::Done {
+        return Err(crate::release::illegal_transition_refusal(
+            task_id,
+            task.status,
+            TaskStatus::Ready,
+        ));
+    }
+
+    store.reject_done_task(task_id, trimmed, actor.clone(), now)?;
+
+    // Notify any active holder of a dependent task without dropping their claim (`T012`, `R020`).
+    if let Ok(all_tasks) = store.list_tasks() {
+        for dep in all_tasks {
+            if !dep.depends_on.iter().any(|d| d == task_id) {
+                continue;
+            }
+            if !matches!(dep.status, TaskStatus::Claimed | TaskStatus::InProgress) {
+                continue;
+            }
+            let Some(ref dep_claim_id) = dep.active_claim_id else {
+                continue;
+            };
+            if let Ok(dep_claim) = store.get_claim(dep_claim_id) {
+                let _ = anvil_core::record_notice(
+                    store.state_dir(),
+                    anvil_core::NoticeInput {
+                        kind: anvil_core::NoticeKind::OneTimeEvent,
+                        code: "prerequisite_rejected".to_owned(),
+                        source: format!("apply:reject:{task_id}"),
+                        loss: format!(
+                            "Prerequisite {task_id} was rejected ({trimmed}); your claim on {} is preserved.",
+                            dep.task_id
+                        ),
+                        next_command: format!("anvil-rs show {task_id}"),
+                        audience: Some(dep_claim.holder.as_str().to_owned()),
+                    },
+                    now,
+                );
+            }
+        }
+    }
+
+    Ok(crate::release::StateTransitionResult {
+        task_id: task_id.clone(),
+        from: TaskStatus::Done,
+        to: TaskStatus::Ready,
+        reason: trimmed.to_owned(),
+        released_claim_id: None,
+    })
+}
+
+/// Reopen a `blocked` task back to `ready` with `reason` (`T112`, `T010`, `R012`).
+pub fn apply_reopen(
+    store: &Store,
+    task_id: &TaskId,
+    reason: &str,
+    actor: &ActorId,
+    now: Timestamp,
+) -> Result<crate::release::StateTransitionResult, Refusal> {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return Err(Refusal::new(RefusalKind::InvalidInput)
+            .with_detail("Provide a non-empty reason for `apply --reopen`.")
+            .with_next(format!("anvil-rs apply {task_id} --reopen \"<reason>\"")));
+    }
+    let task = store.get_task(task_id)?;
+    if task.status != TaskStatus::Blocked {
+        return Err(crate::release::illegal_transition_refusal(
+            task_id,
+            task.status,
+            TaskStatus::Ready,
+        ));
+    }
+    store.reopen_blocked_task(task_id, trimmed, actor.clone(), now)?;
+    Ok(crate::release::StateTransitionResult {
+        task_id: task_id.clone(),
+        from: TaskStatus::Blocked,
+        to: TaskStatus::Ready,
+        reason: trimmed.to_owned(),
+        released_claim_id: None,
+    })
+}
+
+/// Explicitly record that a `done` task has landed on `main` (`T008`, `R019`, `apply --landed`).
+pub fn apply_landed(
+    store: &Store,
+    task_id: &TaskId,
+    commit_sha: Option<&str>,
+    reason: Option<&str>,
+    actor: &ActorId,
+    now: Timestamp,
+) -> Result<TaskLandingReport, Refusal> {
+    let task = store.get_task(task_id)?;
+    if task.status != TaskStatus::Done {
+        return Err(Refusal::new(RefusalKind::InvalidInput)
+            .with_detail(format!(
+                "Cannot record landed status for task {task_id} in state `{}`; only `done` tasks can be marked landed.",
+                task.status
+            ))
+            .with_next(format!("anvil-rs show {task_id}")));
+    }
+
+    let explicit_commit = match commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let valid = (raw.len() == 40 || raw.len() == 64)
+                && raw.bytes().all(|b| b.is_ascii_hexdigit())
+                && raw.bytes().any(|b| b != b'0');
+            if !valid {
+                return Err(Refusal::new(RefusalKind::InvalidInput)
+                    .with_detail(
+                        "Invalid commit OID for `apply --landed`: expected a non-zero 40- or 64-character hex Git commit SHA.",
+                    )
+                    .with_next(format!("anvil-rs apply {task_id} --landed")));
+            }
+            Some(raw.to_owned())
+        }
+        None => None,
+    };
+    let resolved_commit = explicit_commit.or_else(|| {
+        store
+            .list_check_results(Some(task_id))
+            .ok()
+            .and_then(|rows| {
+                rows.into_iter()
+                    .rev()
+                    .find(|r| r.outcome.is_reusable_pass())
+                    .and_then(|r| r.commit_sha)
+            })
+    });
+    let reason_owned = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    store.record_task_landed(
+        anvil_core::TaskLandedRecordedData {
+            task_id: task_id.clone(),
+            commit_sha: resolved_commit.clone(),
+            manual: true,
+            unchecked_commits: false,
+            reason: reason_owned.clone(),
+        },
+        actor.clone(),
+        now,
+    )?;
+
+    Ok(TaskLandingReport {
+        task_id: task_id.clone(),
+        landed: true,
+        manual: true,
+        matched_commit: resolved_commit,
+        label: None,
+        reason: reason_owned,
+    })
+}
+
+/// Refuse any CLI or MCP attempt to accept a task whose checks did not pass (`T010`, `R012`).
+///
+/// Only the explicit owner-only web inbox may record an exception for failed checks.
+#[must_use]
+pub fn refuse_accept_failed_checks(task_id: &TaskId) -> Refusal {
+    Refusal::new(RefusalKind::GateRejected)
+        .with_detail(format!(
+            "Cannot accept task {task_id} via CLI or MCP when its checks did not pass. Only the web inbox can record an explicit owner exception for failed checks."
+        ))
+        .with_next(format!("anvil-rs submit {task_id}"))
+}
+
+/// Inspect whether a `done` task has landed on `main_ref` (`T008`, `R019`).
+///
+/// Uses explicit `apply --landed` records first (zero Git subprocesses), then falls back to
+/// local `anvil_git::detect_task_landing` (never touches the network).
+pub fn inspect_task_landing(
+    store: &Store,
+    repo_dir: &Path,
+    main_ref: &str,
+    task_id: &TaskId,
+) -> Result<TaskLandingReport, Refusal> {
+    let task = store.get_task(task_id)?;
+    if task.status != TaskStatus::Done {
+        return Ok(TaskLandingReport {
+            task_id: task_id.clone(),
+            landed: false,
+            manual: false,
+            matched_commit: None,
+            label: None,
+            reason: None,
+        });
+    }
+
+    if let Some(recorded) = store.list_task_landings(Some(task_id))?.into_iter().next() {
+        return Ok(TaskLandingReport {
+            task_id: task_id.clone(),
+            landed: true,
+            manual: recorded.manual,
+            matched_commit: recorded.commit_sha,
+            label: recorded
+                .unchecked_commits
+                .then(|| anvil_git::MERGED_WITH_UNCHECKED_COMMITS_LABEL.to_owned()),
+            reason: recorded.reason,
+        });
+    }
+
+    let latest_pass = store
+        .list_check_results(Some(task_id))?
+        .into_iter()
+        .rev()
+        .find(|r| r.outcome.is_reusable_pass());
+    let Some(checked_commit) = latest_pass.and_then(|r| r.commit_sha) else {
+        return Ok(TaskLandingReport {
+            task_id: task_id.clone(),
+            landed: false,
+            manual: false,
+            matched_commit: None,
+            label: None,
+            reason: None,
+        });
+    };
+
+    let latest_claim = store.latest_git_claim_for_task(task_id)?;
+    let claim_start = latest_claim
+        .as_ref()
+        .and_then(|c| c.git_context.as_ref())
+        .map(|g| g.start_sha.as_str());
+    let branch_head = latest_claim
+        .as_ref()
+        .and_then(|c| c.branch.as_deref())
+        .and_then(|branch| resolve_local_branch_oid(repo_dir, branch));
+
+    let detected = anvil_git::detect_task_landing(
+        repo_dir,
+        &anvil_git::LandingCheckRequest {
+            main_ref,
+            checked_commit: &checked_commit,
+            claim_start_commit: claim_start,
+            branch_head_commit: branch_head.as_deref(),
+            max_main_commits: anvil_git::DEFAULT_MAX_LANDING_SCAN_COMMITS,
+        },
+    )
+    .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
+
+    Ok(match detected {
+        anvil_git::LandingStatus::Landed {
+            matched_main_commit,
+        } => TaskLandingReport {
+            task_id: task_id.clone(),
+            landed: true,
+            manual: false,
+            matched_commit: Some(matched_main_commit),
+            label: None,
+            reason: None,
+        },
+        anvil_git::LandingStatus::LandedWithUncheckedCommits {
+            matched_main_commit,
+            label,
+        } => TaskLandingReport {
+            task_id: task_id.clone(),
+            landed: true,
+            manual: false,
+            matched_commit: Some(matched_main_commit),
+            label: Some(label),
+            reason: None,
+        },
+        anvil_git::LandingStatus::NotLanded => TaskLandingReport {
+            task_id: task_id.clone(),
+            landed: false,
+            manual: false,
+            matched_commit: None,
+            label: None,
+            reason: None,
+        },
+    })
+}
+
+fn resolve_local_branch_oid(repo_dir: &Path, branch: &str) -> Option<String> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "--end-of-options", trimmed])
+        .current_dir(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    ((oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(oid)
+}

@@ -32,9 +32,14 @@ use gix::status::{Item as StatusItem, UntrackedFiles};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod landed;
 pub mod snapshot;
 pub mod worktree;
 
+pub use landed::{
+    DEFAULT_MAX_LANDING_SCAN_COMMITS, LandingCheckRequest, LandingStatus,
+    MERGED_WITH_UNCHECKED_COMMITS_LABEL, detect_task_landing,
+};
 pub use snapshot::{
     CommitTreeSnapshot, FolderTreeSnapshot, snapshot_clean_checkout, snapshot_working_folder,
 };

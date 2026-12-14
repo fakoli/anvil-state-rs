@@ -218,7 +218,7 @@ impl CliError {
                 } else {
                     json!({})
                 };
-                if let Some(command) = refusal.next_command() {
+                if let Some(command) = refusal.next() {
                     error["next_command"] = json!(command);
                 }
                 if let Some(detail) = refusal.detail() {

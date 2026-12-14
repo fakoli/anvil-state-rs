@@ -292,6 +292,15 @@ pub struct ConfigLayer {
     /// Operator-only commands executed on freshly created worktrees.
     #[serde(default)]
     pub worktree_setup_commands: Option<Vec<String>>,
+    /// Operator-only review command run on labelled tasks (`R011`, `T004`).
+    #[serde(default)]
+    pub review_command: Option<String>,
+    /// Scope for `review_command`: `"labelled"` (default) or `"all"` (`R011`, `R018`).
+    #[serde(default)]
+    pub review_scope: Option<String>,
+    /// Environment variable names whose values participate in `R004` check reuse keys.
+    #[serde(default)]
+    pub check_env: Option<Vec<String>>,
 }
 
 impl ConfigLayer {
@@ -308,6 +317,12 @@ impl ConfigLayer {
         }
         if self.worktree_setup_commands.is_some() {
             keys.push("worktree_setup_commands".to_owned());
+        }
+        if self.review_command.is_some() {
+            keys.push("review_command".to_owned());
+        }
+        if self.review_scope.is_some() {
+            keys.push("review_scope".to_owned());
         }
         if let Some(gate) = self.evidence_gate {
             if gate.strict_evidence_gate == Some(false) {
@@ -368,6 +383,15 @@ impl ConfigLayer {
                 .worktree_setup_commands
                 .clone()
                 .or_else(|| self.worktree_setup_commands.clone()),
+            review_command: higher
+                .review_command
+                .clone()
+                .or_else(|| self.review_command.clone()),
+            review_scope: higher
+                .review_scope
+                .clone()
+                .or_else(|| self.review_scope.clone()),
+            check_env: higher.check_env.clone().or_else(|| self.check_env.clone()),
         }
     }
 }
@@ -397,6 +421,12 @@ pub struct AnvilConfig {
     pub trust_list_path: Option<PathBuf>,
     /// Operator-only worktree bootstrap commands.
     pub worktree_setup_commands: Vec<String>,
+    /// Operator-only review command run on labelled tasks (`R011`, `T004`).
+    pub review_command: Option<String>,
+    /// Scope for `review_command`: `"labelled"` (default) or `"all"` (`R011`, `R018`).
+    pub review_scope: String,
+    /// Environment variable names included in `R004` check reuse keys.
+    pub check_env: Vec<String>,
 }
 
 impl Default for AnvilConfig {
@@ -412,6 +442,9 @@ impl Default for AnvilConfig {
             keys_dir: None,
             trust_list_path: None,
             worktree_setup_commands: Vec::new(),
+            review_command: None,
+            review_scope: "labelled".to_owned(),
+            check_env: Vec::new(),
         }
     }
 }
@@ -480,6 +513,43 @@ impl AnvilConfig {
                     reason: "commands must not contain embedded secret literals".to_owned(),
                 });
             }
+        }
+        if let Some(ref cmd) = self.review_command {
+            if cmd.trim().is_empty() || cmd.len() > 1024 {
+                return Err(ConfigError::InvalidValue {
+                    field: "review_command",
+                    reason: "must be 1..=1024 bytes".to_owned(),
+                });
+            }
+            if cmd
+                .chars()
+                .any(|c| c.is_control() || crate::ids::is_bidi_control(c))
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "review_command",
+                    reason: "must not contain control or Unicode bidi characters".to_owned(),
+                });
+            }
+            if contains_secret_literal(cmd) {
+                return Err(ConfigError::InvalidValue {
+                    field: "review_command",
+                    reason: "must not contain embedded secret literals".to_owned(),
+                });
+            }
+        }
+        if !matches!(self.review_scope.as_str(), "labelled" | "all") {
+            return Err(ConfigError::InvalidValue {
+                field: "review_scope",
+                reason: "must be \"labelled\" or \"all\"".to_owned(),
+            });
+        }
+        for key in &self.check_env {
+            crate::models::validate_check_env_key(key).map_err(|reason| {
+                ConfigError::InvalidValue {
+                    field: "check_env",
+                    reason: reason.to_owned(),
+                }
+            })?;
         }
 
         Ok(())
@@ -1001,6 +1071,9 @@ pub fn merge_config_layers(
         worktree_setup_commands: merged
             .worktree_setup_commands
             .unwrap_or(defaults.worktree_setup_commands),
+        review_command: merged.review_command,
+        review_scope: merged.review_scope.unwrap_or(defaults.review_scope),
+        check_env: merged.check_env.unwrap_or(defaults.check_env),
     };
 
     resolved.validate()?;

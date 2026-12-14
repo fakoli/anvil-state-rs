@@ -119,6 +119,21 @@ pub fn next_with_checkout(
         if !availability.transition_allowed || availability.handoff.is_some() {
             continue;
         }
+        if let Some(ref discovered_repo) = repo
+            && !task.depends_on.is_empty()
+            && let Some(main_ref) = detect_local_main_ref(discovered_repo.worktree_root())
+            && matches!(
+                resolve_dependency_start_plan_readonly(
+                    &reader,
+                    discovered_repo.worktree_root(),
+                    main_ref,
+                    &task.task_id,
+                )?,
+                DependencyStartPlan::WithheldMultipleUnlanded { .. }
+            )
+        {
+            continue;
+        }
         let previous = previous_worktree(&reader, availability.latest, now)?;
         match checkout_available(repo.as_ref(), &task, previous, &reservations, &checkout) {
             Ok(true) => return Ok(Some(task)),
@@ -245,6 +260,7 @@ fn prepare_claim_git_isolation(
     args: &ClaimRequest<'_>,
     mode: ClaimIsolationMode,
     previous: Option<PriorClaimWorktree>,
+    unlanded_prereq: Option<&(TaskId, String)>,
     git_config: &GitCommandConfig,
 ) -> Result<Option<(GitRepo, PreparedClaimWorktree)>, Refusal> {
     let repo = match GitRepo::discover(args.working_dir.canonicalize()?) {
@@ -284,9 +300,24 @@ fn prepare_claim_git_isolation(
         custom_worktree_path: args.worktree_path.clone(),
     });
     request.base_ref = args.base_ref.clone();
+    if target_kind == WorktreeKind::AnvilManaged
+        && let Some((_, checked_commit)) = unlanded_prereq
+    {
+        request.start_commit = Some(checked_commit.clone());
+    }
     request.previous = previous;
     request.git_config = git_config.clone();
     let prepared = prepare_claim_worktree(&repo, &request)?;
+    if prepared.worktree_kind == WorktreeKind::LinkedHarness
+        && let Some((prereq_task_id, checked_commit)) = unlanded_prereq
+    {
+        verify_branch_contains_prerequisite(
+            repo.worktree_root(),
+            &prepared.start_sha,
+            prereq_task_id,
+            checked_commit,
+        )?;
+    }
     Ok(Some((repo, prepared)))
 }
 
@@ -409,11 +440,49 @@ pub fn claim_with_precondition(
     } else {
         previous_worktree(&reader, latest, now)?
     };
+    let has_done_tasks = !skip_git && reader.has_done_tasks().unwrap_or(false);
     drop(reader);
+    let mut unlanded_prereq: Option<(TaskId, String)> = None;
+    if !skip_git
+        && !task.depends_on.is_empty()
+        && let Ok(repo) = GitRepo::discover(args.working_dir)
+        && let Some(main_ref) = detect_local_main_ref(repo.worktree_root())
+    {
+        match resolve_dependency_start_plan(store, repo.worktree_root(), main_ref, &task.task_id)? {
+            DependencyStartPlan::FromMain => {}
+            DependencyStartPlan::FromUnlandedPrerequisite {
+                prereq_task_id,
+                checked_commit,
+            } => {
+                unlanded_prereq = Some((prereq_task_id, checked_commit));
+            }
+            DependencyStartPlan::WithheldMultipleUnlanded {
+                unlanded_prerequisites,
+            } => {
+                let ids: Vec<String> = unlanded_prerequisites
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                return Err(Refusal::new(RefusalKind::GateRejected)
+                    .with_detail(format!(
+                        "Task {task_id} depends on multiple unlanded prerequisites ({}); wait for them to land on `{main_ref}` first.",
+                        ids.join(", ")
+                    ))
+                    .with_next(format!("anvil-rs show {task_id}")));
+            }
+        }
+    }
     let git = if skip_git {
         None
     } else {
-        prepare_claim_git_isolation(&task, &args, mode, previous, &git_config)?
+        prepare_claim_git_isolation(
+            &task,
+            &args,
+            mode,
+            previous,
+            unlanded_prereq.as_ref(),
+            &git_config,
+        )?
     };
     let prepared = git.as_ref().map(|(_, prepared)| prepared);
     if let Some(worktree) = prepared {
@@ -467,6 +536,14 @@ pub fn claim_with_precondition(
     };
 
     let claim = store.get_claim(&claim_id)?;
+    // Best-effort cleanup of clean Anvil-managed worktrees left behind by already-landed tasks (`T012`, `R021`).
+    // Short-circuit with zero extra SQLite/git calls when no `Done` tasks exist so `claim` hot-path latency stays fast.
+    if has_done_tasks
+        && let Some((ref repo, _)) = git
+        && let Some(main_ref) = detect_local_main_ref(repo.worktree_root())
+    {
+        let _ = cleanup_landed_worktrees(store, repo.worktree_root(), main_ref);
+    }
     Ok(ClaimResult {
         unplanned: task.unplanned,
         event: ev,
@@ -706,5 +783,556 @@ pub fn release(
                 now,
             )
             .map_err(|error| claim_write_error(store, &claim, error))
+    }
+}
+
+/// Start-commit plan for a dependent task based on whether its `done` prerequisites have landed (`R020`, `T012`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencyStartPlan {
+    /// All prerequisites have landed (or there are no prerequisites): start from `main`.
+    FromMain,
+    /// Exactly one prerequisite is `done` and has not landed yet: start from its checked commit.
+    FromUnlandedPrerequisite {
+        prereq_task_id: TaskId,
+        checked_commit: String,
+    },
+    /// Two or more prerequisites are `done` and have not landed yet: withhold from `next`.
+    WithheldMultipleUnlanded { unlanded_prerequisites: Vec<TaskId> },
+}
+
+/// Cleaned-up worktree and local branch of a landed task (`R021`, `T012`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanedWorktree {
+    pub task_id: TaskId,
+    pub worktree_path: std::path::PathBuf,
+    pub branch: Option<String>,
+}
+
+/// Dirty worktree of a landed task retained without deletion (`R021`, `T012`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedDirtyWorktree {
+    pub task_id: TaskId,
+    pub worktree_path: std::path::PathBuf,
+    pub branch: Option<String>,
+    pub dirty_paths: Vec<String>,
+}
+
+/// Result of cleaning up worktrees left behind by landed tasks (`R021`, `T012`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LandedCleanupReport {
+    pub deleted: Vec<CleanedWorktree>,
+    pub retained_dirty: Vec<RetainedDirtyWorktree>,
+}
+
+/// Determine the start-commit policy for `task_id` per `R020` (`T012`).
+pub fn resolve_dependency_start_plan(
+    store: &Store,
+    repo_dir: &Path,
+    main_ref: &str,
+    task_id: &TaskId,
+) -> Result<DependencyStartPlan, Refusal> {
+    let task = store.get_task(task_id)?;
+    if task.depends_on.is_empty() {
+        return Ok(DependencyStartPlan::FromMain);
+    }
+
+    let mut unlanded: Vec<(TaskId, Option<String>)> = Vec::new();
+    for dep_id in &task.depends_on {
+        let dep_task = store.get_task(dep_id)?;
+        if dep_task.status != TaskStatus::Done {
+            continue;
+        }
+        let landing = crate::apply::inspect_task_landing(store, repo_dir, main_ref, dep_id)?;
+        if !landing.landed {
+            let checked_commit = store
+                .list_check_results(Some(dep_id))?
+                .into_iter()
+                .rev()
+                .find(|r| r.outcome.is_reusable_pass())
+                .and_then(|r| r.commit_sha);
+            unlanded.push((dep_id.clone(), checked_commit));
+        }
+    }
+
+    match unlanded.len() {
+        0 => Ok(DependencyStartPlan::FromMain),
+        1 => {
+            if let Some((prereq_task_id, Some(checked_commit))) = unlanded.into_iter().next() {
+                Ok(DependencyStartPlan::FromUnlandedPrerequisite {
+                    prereq_task_id,
+                    checked_commit,
+                })
+            } else {
+                Ok(DependencyStartPlan::FromMain)
+            }
+        }
+        _ => Ok(DependencyStartPlan::WithheldMultipleUnlanded {
+            unlanded_prerequisites: unlanded.into_iter().map(|(id, _)| id).collect(),
+        }),
+    }
+}
+
+/// Verify that `head_commit` in an externally created worktree contains `prereq_checked_commit` (`R020`, `T012`).
+pub fn verify_branch_contains_prerequisite(
+    repo_dir: &Path,
+    head_commit: &str,
+    prereq_task_id: &TaskId,
+    prereq_checked_commit: &str,
+) -> Result<(), Refusal> {
+    let prereq_oid = validate_git_oid(prereq_checked_commit, "prereq_checked_commit")?;
+    let head_oid = validate_git_oid(head_commit, "head_commit")?;
+    let out = clean_git_command(repo_dir)
+        .args([
+            "merge-base",
+            "--is-ancestor",
+            "--end-of-options",
+            &prereq_oid,
+            &head_oid,
+        ])
+        .output()
+        .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
+
+    if out.status.code() == Some(0) {
+        return Ok(());
+    }
+    Err(Refusal::new(RefusalKind::GateRejected)
+        .with_detail(format!(
+            "Current branch does not contain prerequisite {prereq_task_id}'s checked commit {prereq_oid}."
+        ))
+        .with_next(format!("git merge {prereq_oid}")))
+}
+
+/// Select the next ready task while withholding any task with 2+ unlanded prerequisites (`R020`, `T012`).
+pub fn next_with_landing_policy(
+    store: &Store,
+    repo_dir: &Path,
+    main_ref: &str,
+    prd_id: Option<&PrdId>,
+) -> Result<Option<TaskView>, Refusal> {
+    let tasks = match prd_id {
+        Some(pid) => store.list_tasks_for_prd(pid)?,
+        None => store.list_tasks()?,
+    };
+    let all_tasks = store.list_tasks()?;
+    let done_ids: std::collections::BTreeSet<TaskId> = all_tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Done)
+        .map(|t| t.task_id.clone())
+        .collect();
+
+    for task in tasks {
+        if task.status != TaskStatus::Ready {
+            continue;
+        }
+        if !task.depends_on.iter().all(|dep| done_ids.contains(dep)) {
+            continue;
+        }
+        let plan = resolve_dependency_start_plan(store, repo_dir, main_ref, &task.task_id)?;
+        if matches!(plan, DependencyStartPlan::WithheldMultipleUnlanded { .. }) {
+            continue;
+        }
+        return Ok(Some(task));
+    }
+    Ok(None)
+}
+
+/// Create a linked worktree branch starting at `prereq_checked_commit` (when 1 prerequisite is
+/// unlanded) or `main_ref` (when all prerequisites have landed) (`R020`, `T012`).
+pub fn create_dependent_worktree_branch(
+    repo_dir: &Path,
+    worktree_dir: &Path,
+    branch_name: &str,
+    start_commit_or_ref: &str,
+) -> Result<(), Refusal> {
+    let wt_str = worktree_dir.to_string_lossy();
+    if branch_name.trim().is_empty()
+        || branch_name.starts_with('-')
+        || start_commit_or_ref.trim().is_empty()
+        || start_commit_or_ref.starts_with('-')
+        || wt_str.trim().is_empty()
+        || wt_str.starts_with('-')
+    {
+        return Err(Refusal::new(RefusalKind::InvalidInput)
+            .with_detail("branch_name, worktree_dir, and start_commit_or_ref must be safe non-empty git operands"));
+    }
+    let out = clean_git_command(repo_dir)
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            branch_name.trim(),
+            "--",
+            wt_str.as_ref(),
+            start_commit_or_ref.trim(),
+        ])
+        .output()
+        .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
+    if !out.status.success() {
+        return Err(
+            Refusal::new(RefusalKind::GitError).with_detail(anvil_core::redact_text(
+                &String::from_utf8_lossy(&out.stderr),
+            )),
+        );
+    }
+    Ok(())
+}
+
+/// Remove clean Anvil-managed worktrees and local branches left behind by landed tasks, while
+/// reporting and retaining any dirty, active, non-managed, or unmerged worktree (`R021`, `T012`, `F02`).
+pub fn cleanup_landed_worktrees(
+    store: &Store,
+    repo_dir: &Path,
+    main_ref: &str,
+) -> Result<LandedCleanupReport, Refusal> {
+    let mut report = LandedCleanupReport::default();
+    let all_tasks = store.list_tasks()?;
+    if !all_tasks.iter().any(|t| t.status == TaskStatus::Done) {
+        return Ok(report);
+    }
+    let Ok(canonical_primary) = std::fs::canonicalize(repo_dir) else {
+        return Ok(report);
+    };
+    let registered_worktrees = list_registered_linked_worktrees(repo_dir, &canonical_primary)?;
+    let mut active_paths: std::collections::BTreeSet<std::path::PathBuf> =
+        std::collections::BTreeSet::new();
+    let mut active_branches: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for t in &all_tasks {
+        if let Some(ref cid) = t.active_claim_id
+            && let Ok(active_claim) = store.get_claim(cid)
+        {
+            if let Some(ref g) = active_claim.git_context
+                && let Ok(p) = std::fs::canonicalize(&g.worktree_root)
+            {
+                active_paths.insert(p);
+            }
+            if let Some(ref b) = active_claim.branch {
+                active_branches.insert(b.clone());
+            }
+        }
+    }
+
+    for task in all_tasks {
+        if task.status != TaskStatus::Done {
+            continue;
+        }
+        let landing = crate::apply::inspect_task_landing(store, repo_dir, main_ref, &task.task_id)?;
+        if !landing.landed {
+            continue;
+        }
+        let Some(claim) = store.latest_git_claim_for_task(&task.task_id)? else {
+            continue;
+        };
+        // Restrict cleanup strictly to Anvil-managed linked worktrees (`F02`).
+        if claim.worktree_kind != Some(WorktreeKind::AnvilManaged) {
+            continue;
+        }
+        let Some(ref git_ctx) = claim.git_context else {
+            continue;
+        };
+        let wt_path = std::path::PathBuf::from(&git_ctx.worktree_root);
+        let wt_str = wt_path.to_string_lossy();
+        if wt_str.starts_with('-') {
+            continue;
+        }
+        // Reject missing paths, symlinks, and non-directories (`@rev-security` #3).
+        let Ok(meta) = std::fs::symlink_metadata(&wt_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(canonical_wt) = std::fs::canonicalize(&wt_path) else {
+            continue;
+        };
+        if canonical_wt == canonical_primary || !registered_worktrees.contains(&canonical_wt) {
+            continue;
+        }
+        if active_paths.contains(&canonical_wt) {
+            continue;
+        }
+        if let Some(ref b) = claim.branch
+            && active_branches.contains(b)
+        {
+            continue;
+        }
+
+        // Verify the worktree's current HEAD has itself landed on `main_ref` (no newer unmerged
+        // commits beyond the checked commit) before deleting (`F02`). Also never auto-delete a
+        // zero-ahead worktree whose HEAD is still the original `start_sha` unless manually marked landed.
+        let Some(wt_head) = resolve_worktree_head_oid(&wt_path) else {
+            continue;
+        };
+        if !landing.manual && wt_head == git_ctx.start_sha {
+            continue;
+        }
+        let head_landed = anvil_git::detect_task_landing(
+            repo_dir,
+            &anvil_git::LandingCheckRequest {
+                main_ref,
+                checked_commit: &wt_head,
+                claim_start_commit: Some(git_ctx.start_sha.as_str()),
+                branch_head_commit: None,
+                max_main_commits: anvil_git::DEFAULT_MAX_LANDING_SCAN_COMMITS,
+            },
+        );
+        if !matches!(
+            head_landed,
+            Ok(anvil_git::LandingStatus::Landed { .. }
+                | anvil_git::LandingStatus::LandedWithUncheckedCommits { .. })
+        ) {
+            continue;
+        }
+
+        // Check whether the linked worktree has uncommitted changes. Fail closed on git status error!
+        let status_out = clean_git_command(&wt_path)
+            .args(["status", "--porcelain=v1", "--untracked-files=all"])
+            .output()
+            .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
+        if !status_out.status.success() {
+            report.retained_dirty.push(RetainedDirtyWorktree {
+                task_id: task.task_id,
+                worktree_path: wt_path,
+                branch: claim.branch.clone(),
+                dirty_paths: vec!["<git status failed; retained fail-closed>".to_owned()],
+            });
+            continue;
+        }
+        let status_str = String::from_utf8_lossy(&status_out.stdout);
+        let dirty_paths: Vec<String> = status_str
+            .lines()
+            .filter(|line| line.len() >= 4)
+            .map(|line| line[3..].trim().to_owned())
+            .collect();
+
+        if !dirty_paths.is_empty() {
+            report.retained_dirty.push(RetainedDirtyWorktree {
+                task_id: task.task_id,
+                worktree_path: wt_path,
+                branch: claim.branch.clone(),
+                dirty_paths,
+            });
+            continue;
+        }
+
+        // Clean worktree: delete worktree and local branch.
+        let rm_wt = clean_git_command(repo_dir)
+            .args(["worktree", "remove", "--", wt_str.as_ref()])
+            .output()
+            .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
+        if rm_wt.status.success() {
+            if let Some(ref branch) = claim.branch
+                && !branch.trim().is_empty()
+                && !branch.starts_with('-')
+                && branch != "main"
+                && branch != "master"
+                && !active_branches.contains(branch)
+            {
+                // Verify `refs/heads/<branch>` still points to `wt_head` (or is itself landed)
+                // before deleting the local branch (`R2-12`).
+                let branch_ref = format!("refs/heads/{}", branch.trim());
+                let safe_to_delete =
+                    resolve_local_ref_oid(repo_dir, &branch_ref).is_some_and(|branch_oid| {
+                        branch_oid == wt_head
+                            || anvil_git::detect_task_landing(
+                                repo_dir,
+                                &anvil_git::LandingCheckRequest {
+                                    main_ref,
+                                    checked_commit: &branch_oid,
+                                    claim_start_commit: Some(git_ctx.start_sha.as_str()),
+                                    branch_head_commit: None,
+                                    max_main_commits: anvil_git::DEFAULT_MAX_LANDING_SCAN_COMMITS,
+                                },
+                            )
+                            .is_ok_and(|s| s.is_landed())
+                    });
+                if safe_to_delete {
+                    let _ = clean_git_command(repo_dir)
+                        .args(["branch", "-D", "--", branch.trim()])
+                        .output();
+                }
+            }
+            report.deleted.push(CleanedWorktree {
+                task_id: task.task_id,
+                worktree_path: wt_path,
+                branch: claim.branch,
+            });
+        }
+    }
+
+    Ok(report)
+}
+
+fn clean_git_command(dir: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+    cmd
+}
+
+fn validate_git_oid(raw: &str, label: &str) -> Result<String, Refusal> {
+    let s = raw.trim();
+    if (s.len() == 40 || s.len() == 64)
+        && s.bytes().all(|b| b.is_ascii_hexdigit())
+        && s.bytes().any(|b| b != b'0')
+    {
+        Ok(s.to_owned())
+    } else {
+        Err(Refusal::new(RefusalKind::InvalidInput).with_detail(format!(
+            "{label} must be a valid non-zero 40- or 64-hex Git OID"
+        )))
+    }
+}
+
+fn detect_local_main_ref(repo_dir: &Path) -> Option<&'static str> {
+    for candidate in ["main", "master"] {
+        let ok = clean_git_command(repo_dir)
+            .args(["rev-parse", "--verify", "--quiet", candidate])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_local_ref_oid(repo_dir: &Path, ref_name: &str) -> Option<String> {
+    let trimmed = ref_name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let out = clean_git_command(repo_dir)
+        .args(["rev-parse", "--verify", "--end-of-options", trimmed])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    ((s.len() == 40 || s.len() == 64)
+        && s.bytes().all(|b| b.is_ascii_hexdigit())
+        && s.bytes().any(|b| b != b'0'))
+    .then_some(s)
+}
+
+fn resolve_worktree_head_oid(wt_path: &Path) -> Option<String> {
+    let out = clean_git_command(wt_path)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    ((s.len() == 40 || s.len() == 64)
+        && s.bytes().all(|b| b.is_ascii_hexdigit())
+        && s.bytes().any(|b| b != b'0'))
+    .then_some(s)
+}
+
+fn list_registered_linked_worktrees(
+    repo_dir: &Path,
+    canonical_primary: &Path,
+) -> Result<std::collections::BTreeSet<std::path::PathBuf>, Refusal> {
+    let out = clean_git_command(repo_dir)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
+    if !out.status.success() {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    let mut set = std::collections::BTreeSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(raw_path) = line.strip_prefix("worktree ") {
+            let p = std::path::PathBuf::from(raw_path.trim());
+            if let Ok(canon) = std::fs::canonicalize(&p)
+                && canon != canonical_primary
+            {
+                set.insert(canon);
+            }
+        }
+    }
+    Ok(set)
+}
+
+fn resolve_dependency_start_plan_readonly(
+    reader: &ReadOnlyStore,
+    repo_dir: &Path,
+    main_ref: &str,
+    task_id: &TaskId,
+) -> Result<DependencyStartPlan, Refusal> {
+    let task = reader.get_task(task_id)?;
+    if task.depends_on.is_empty() {
+        return Ok(DependencyStartPlan::FromMain);
+    }
+    let mut unlanded: Vec<(TaskId, Option<String>)> = Vec::new();
+    for dep_id in &task.depends_on {
+        let dep_task = reader.get_task(dep_id)?;
+        if dep_task.status != TaskStatus::Done {
+            continue;
+        }
+        // Check explicit persisted landing first (zero git subprocesses).
+        if !reader.list_task_landings(Some(dep_id))?.is_empty() {
+            continue;
+        }
+        let checked_commit = reader
+            .list_check_results(Some(dep_id))?
+            .into_iter()
+            .rev()
+            .find(|r| r.outcome.is_reusable_pass())
+            .and_then(|r| r.commit_sha);
+        let Some(ref commit_sha) = checked_commit else {
+            unlanded.push((dep_id.clone(), None));
+            continue;
+        };
+        // Pass `claim_start_commit` and `branch_head_commit` matching `inspect_task_landing` (`R2-04`).
+        let latest_claim = reader.latest_git_claim_for_task(dep_id)?;
+        let claim_start = latest_claim
+            .as_ref()
+            .and_then(|c| c.git_context.as_ref())
+            .map(|g| g.start_sha.as_str());
+        let branch_head = latest_claim
+            .as_ref()
+            .and_then(|c| c.branch.as_deref())
+            .and_then(|branch| resolve_local_ref_oid(repo_dir, branch));
+        let landed = anvil_git::detect_task_landing(
+            repo_dir,
+            &anvil_git::LandingCheckRequest {
+                main_ref,
+                checked_commit: commit_sha,
+                claim_start_commit: claim_start,
+                branch_head_commit: branch_head.as_deref(),
+                max_main_commits: anvil_git::DEFAULT_MAX_LANDING_SCAN_COMMITS,
+            },
+        )
+        .is_ok_and(|s| s.is_landed());
+        if !landed {
+            unlanded.push((dep_id.clone(), checked_commit));
+        }
+    }
+    match unlanded.len() {
+        0 => Ok(DependencyStartPlan::FromMain),
+        1 => {
+            if let Some((prereq_task_id, Some(checked_commit))) = unlanded.into_iter().next() {
+                Ok(DependencyStartPlan::FromUnlandedPrerequisite {
+                    prereq_task_id,
+                    checked_commit,
+                })
+            } else {
+                Ok(DependencyStartPlan::FromMain)
+            }
+        }
+        _ => Ok(DependencyStartPlan::WithheldMultipleUnlanded {
+            unlanded_prerequisites: unlanded.into_iter().map(|(id, _)| id).collect(),
+        }),
     }
 }

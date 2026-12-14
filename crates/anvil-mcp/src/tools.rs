@@ -156,7 +156,7 @@ impl ToolError {
         );
         match self {
             Self::Action(error) => {
-                if let Some(command) = error.next_command() {
+                if let Some(command) = error.next() {
                     obj.insert("next_command".into(), json!(command));
                 }
                 if let Some(task_id) = error.created_task_id() {
@@ -580,6 +580,9 @@ pub struct ReleaseTaskParams {
     /// Human-readable release reason (CLI: `--reason`).
     #[serde(default)]
     pub reason: Option<String>,
+    /// Voluntarily block the task with a reason and release the active claim (CLI: `--blocked`).
+    #[serde(default)]
+    pub blocked: Option<String>,
     /// Working directory or repository root (CLI: `--cwd` / `--root`).
     #[serde(default, alias = "root")]
     pub cwd: Option<String>,
@@ -669,6 +672,9 @@ pub struct SubmitCompletionEvidenceParams {
     /// Add required check command(s) to this task before running checks (CLI: `--add-check`).
     #[serde(default, alias = "add_checks")]
     pub add_check: Vec<String>,
+    /// Replace the planned check command for this task and record `"check replaced"` (CLI: `--replace-check`).
+    #[serde(default)]
+    pub replace_check: Option<String>,
     /// Working directory or repository root (CLI: `--cwd` / `--root`).
     #[serde(default, alias = "root")]
     pub cwd: Option<String>,
@@ -750,6 +756,18 @@ pub struct ApplyReviewDecisionParams {
     /// Close specified tasks as superseded (`closed`) (CLI: `--supersede`).
     #[serde(default)]
     pub supersede: bool,
+    /// Reopen a `blocked` or `rejected` task back to `ready` with rationale (CLI: `--reopen`).
+    #[serde(default)]
+    pub reopen: bool,
+    /// Reject a `done` task back to `ready` with rationale (CLI: `--reject`).
+    #[serde(default)]
+    pub reject: bool,
+    /// Explicitly record that a `done` task has landed on `main` (CLI: `--landed`).
+    #[serde(default)]
+    pub landed: bool,
+    /// Optional commit OID recorded with `landed: true` (CLI: `--commit`).
+    #[serde(default)]
+    pub commit: Option<String>,
     /// Working directory or repository root (CLI: `--cwd` / `--root`).
     #[serde(default, alias = "root")]
     pub cwd: Option<String>,
@@ -1847,6 +1865,13 @@ pub(crate) fn handle_get_task(
         &ws.working_dir,
     );
 
+    let labels = store.list_task_labels(Some(&task_id)).unwrap_or_default();
+    let landing = store
+        .list_task_landings(Some(&task_id))
+        .unwrap_or_default()
+        .into_iter()
+        .next();
+
     let mut payload = json!({
         "task": task,
         "active_claim": active_claim.map(mcp_claim),
@@ -1859,6 +1884,9 @@ pub(crate) fn handle_get_task(
         "head_status": check_status.head_status,
         "dirty_paths": check_status.dirty_paths,
         "pending_check": check_status.pending_check,
+        "labels": labels,
+        "landing": landing,
+        "landed": landing.is_some(),
     });
     attach_mcp_notices(
         &mut payload,
@@ -1927,9 +1955,12 @@ pub(crate) fn handle_claim_task(
         ..ScopeArgs::default()
     };
     let ws = resolve_workspace(server, &scope)?;
-    let store = Store::open(&ws.state_dir)?;
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
-    let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
+    let task_id = {
+        let reader = ReadOnlyStore::open_consistent_read(&ws.state_dir)?;
+        resolve_task_id(&reader, &params.task_id, prd_opt.as_deref())?
+    };
+    let store = Store::open(&ws.state_dir)?;
     let holder = resolve_actor(server, scope.actor, "agent")?;
     let worktree_kind = params.worktree_kind.map(WorktreeKind::from);
     let identity = build_claim_identity(
@@ -1994,8 +2025,40 @@ pub(crate) fn handle_release_task(
     };
     let ws = resolve_workspace(server, &scope)?;
     let store = Store::open(&ws.state_dir)?;
-    let claim_id = ClaimId::new(params.claim_id)?;
     let actor = resolve_actor(server, scope.actor, "agent")?;
+
+    if let Some(blocked_reason) = params.blocked {
+        let prd_opt = effective_prd(None, server.env_lookup());
+        let (task_id, explicit_claim) = if let Ok(cid) = ClaimId::new(&params.claim_id) {
+            let claim = store.get_claim(&cid)?;
+            (claim.task_id, Some(cid))
+        } else {
+            let tid = resolve_task_id(&store, &params.claim_id, prd_opt.as_deref())?;
+            (tid, None)
+        };
+        let session = params
+            .session_id
+            .or_else(|| detect_session_id_from_env(server.env_lookup()));
+        let res = anvil_actions::release::release_blocked(
+            &store,
+            &task_id,
+            explicit_claim.as_ref(),
+            &blocked_reason,
+            params.force,
+            session.as_deref(),
+            &actor,
+            now,
+        )?;
+        return Ok(json!({
+            "task_id": res.task_id,
+            "status": res.to,
+            "from": res.from,
+            "reason": redact_text(&res.reason),
+            "released_claim_id": res.released_claim_id,
+        }));
+    }
+
+    let claim_id = ClaimId::new(params.claim_id)?;
 
     let session = params
         .session_id
@@ -2082,9 +2145,12 @@ pub(crate) fn handle_generate_work_packet(
         ..ScopeArgs::default()
     };
     let ws = resolve_workspace(server, &scope)?;
-    let store = Store::open(&ws.state_dir)?;
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
-    let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
+    let task_id = {
+        let reader = ReadOnlyStore::open_consistent_read(&ws.state_dir)?;
+        resolve_task_id(&reader, &params.task_id, prd_opt.as_deref())?
+    };
+    let store = Store::open(&ws.state_dir)?;
 
     // Check the source, render and bound the frame before consuming progress.
     // A renewal can restore a claim, so build the delivered packet from fresh state.
@@ -2350,10 +2416,14 @@ pub(crate) fn handle_submit_completion_evidence(
     };
     let ws = resolve_workspace(server, &scope)?;
 
-    let store = Store::open(&ws.state_dir)?;
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
-    let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
-    let task = store.get_task(&task_id)?;
+    let (task_id, task) = {
+        let reader = ReadOnlyStore::open_consistent_read(&ws.state_dir)?;
+        let tid = resolve_task_id(&reader, &params.task_id, prd_opt.as_deref())?;
+        let t = reader.get_task(&tid)?;
+        (tid, t)
+    };
+    let store = Store::open(&ws.state_dir)?;
     let session = params
         .session_id
         .or_else(|| detect_session_id_from_env(server.env_lookup()));
@@ -2367,11 +2437,14 @@ pub(crate) fn handle_submit_completion_evidence(
     let has_legacy_params = !params.commands.is_empty()
         || !params.files_changed.is_empty()
         || params.category != EvidenceCategoryParam::Completion;
-    let has_auto_params =
-        params.check_only || params.wait || params.fresh || !params.add_check.is_empty();
+    let has_auto_params = params.check_only
+        || params.wait
+        || params.fresh
+        || !params.add_check.is_empty()
+        || params.replace_check.is_some();
     if has_legacy_params && has_auto_params {
         return Err(ToolError::InvalidInput(
-            "Cannot combine legacy `commands`/`files_changed`/`category` with `wait`, `fresh`, `check_only`, or `add_check`."
+            "Cannot combine legacy `commands`/`files_changed`/`category` with `wait`, `fresh`, `check_only`, `add_check`, or `replace_check`."
                 .to_owned(),
         ));
     }
@@ -2422,6 +2495,7 @@ pub(crate) fn handle_submit_completion_evidence(
             actor: actor.clone(),
             session_id: session.as_deref(),
             add_checks: params.add_check,
+            replace_check: params.replace_check,
             check_only: params.check_only,
             wait: params.wait,
             fresh: params.fresh,
@@ -2673,6 +2747,22 @@ pub(crate) fn handle_apply_review_decision(
         ));
     }
 
+    let mode_count = usize::from(params.supersede)
+        + usize::from(params.reopen)
+        + usize::from(params.reject)
+        + usize::from(params.landed)
+        + usize::from(params.decision.is_some());
+    if mode_count > 1 {
+        return Err(ToolError::InvalidInput(
+            "Pass only one of `supersede`, `reopen`, `reject`, `landed`, or `decision`.".to_owned(),
+        ));
+    }
+    if params.commit.is_some() && !params.landed {
+        return Err(ToolError::InvalidInput(
+            "`commit` may only be supplied with `landed: true`.".to_owned(),
+        ));
+    }
+
     let scope = ScopeArgs {
         cwd: params.cwd.as_deref(),
         state_dir: params.state_dir.as_deref(),
@@ -2724,14 +2814,112 @@ pub(crate) fn handle_apply_review_decision(
         return Ok(json!({"closed": closed, "failed": []}));
     }
 
+    if params.reopen {
+        let [raw] = target_ids.as_slice() else {
+            return Err(ToolError::InvalidInput(
+                "Reopen one blocked or rejected task at a time.".to_owned(),
+            ));
+        };
+        let task_id = resolve_task_id(&store, raw, prd_opt.as_deref())?;
+        let reviewer = resolve_actor(
+            server,
+            params.reviewer.as_deref().or(scope.actor),
+            "human:reviewer",
+        )?;
+        let reason = params.rationale.as_deref().unwrap_or_default().trim();
+        let task = store.get_task(&task_id)?;
+        if task.status == TaskStatus::Blocked {
+            let res = anvil_actions::apply::apply_reopen(&store, &task_id, reason, &reviewer, now)?;
+            return Ok(json!({
+                "task_id": res.task_id,
+                "status": res.to,
+                "from": res.from,
+                "reason": redact_text(&res.reason),
+            }));
+        }
+        anvil_actions::apply::reopen(&store, &task_id, reviewer, reason, now)?;
+        return Ok(json!({
+            "task_id": task_id,
+            "status": TaskStatus::Ready,
+            "reason": redact_text(reason),
+        }));
+    }
+
+    if params.reject {
+        let [raw] = target_ids.as_slice() else {
+            return Err(ToolError::InvalidInput(
+                "Reject one done task at a time.".to_owned(),
+            ));
+        };
+        let task_id = resolve_task_id(&store, raw, prd_opt.as_deref())?;
+        let reviewer = resolve_actor(
+            server,
+            params.reviewer.as_deref().or(scope.actor),
+            "human:reviewer",
+        )?;
+        let reason = params.rationale.as_deref().unwrap_or_default().trim();
+        let res = anvil_actions::apply::apply_reject(&store, &task_id, reason, &reviewer, now)?;
+        return Ok(json!({
+            "task_id": res.task_id,
+            "status": res.to,
+            "from": res.from,
+            "reason": redact_text(&res.reason),
+        }));
+    }
+
+    if params.landed {
+        let [raw] = target_ids.as_slice() else {
+            return Err(ToolError::InvalidInput(
+                "Mark one done task landed at a time.".to_owned(),
+            ));
+        };
+        let task_id = resolve_task_id(&store, raw, prd_opt.as_deref())?;
+        let reviewer = resolve_actor(
+            server,
+            params.reviewer.as_deref().or(scope.actor),
+            "human:reviewer",
+        )?;
+        let report = anvil_actions::apply::apply_landed(
+            &store,
+            &task_id,
+            params.commit.as_deref(),
+            params.rationale.as_deref(),
+            &reviewer,
+            now,
+        )?;
+        return Ok(json!({
+            "task_id": report.task_id,
+            "landed": report.landed,
+            "manual": report.manual,
+            "matched_commit": report.matched_commit,
+            "reason": report.reason.as_deref().map(redact_text),
+        }));
+    }
+
     let decision: AcceptanceDecision = params
         .decision
         .ok_or_else(|| {
             ToolError::InvalidInput(
-                "missing required `decision` (`approved` or `rejected`); pass explicitly or set `supersede: true`".to_owned(),
+                "missing required `decision` (`approved` or `rejected`); pass explicitly or set `supersede`/`reopen`/`reject`/`landed`".to_owned(),
             )
         })?
         .into();
+
+    if decision == AcceptanceDecision::Approved {
+        for raw in &target_ids {
+            if let Ok(tid) = resolve_task_id(&store, raw, prd_opt.as_deref())
+                && let Ok(task) = store.get_task(&tid)
+                && task.status != TaskStatus::NeedsReview
+                && store
+                    .list_check_results(Some(&tid))
+                    .ok()
+                    .and_then(|rows| rows.into_iter().last())
+                    .is_some_and(|r| !r.outcome.is_reusable_pass())
+            {
+                return Err(anvil_actions::apply::refuse_accept_failed_checks(&tid).into());
+            }
+        }
+    }
 
     let reviewer = resolve_actor(
         server,

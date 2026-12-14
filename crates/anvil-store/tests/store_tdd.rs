@@ -1538,10 +1538,10 @@ fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
         .collect();
     assert_eq!(actual_tables, expected_tables);
     assert_eq!(SNAPSHOT_COVERED_TABLES, REQUIRED_TABLES);
-    assert_eq!(actual_tables.len(), 13);
+    assert_eq!(actual_tables.len(), 15);
 
     // Assert every single column of all 13 tables is accounted for (zero skipped).
-    let expected_col_counts: [(&str, usize); 13] = [
+    let expected_col_counts: [(&str, usize); 15] = [
         ("check_results", 19),
         ("claims", 21),
         ("conflict_locks", 4),
@@ -1554,6 +1554,8 @@ fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
         ("prds", 13),
         ("progress_entries", 7),
         ("task_evidence", 7),
+        ("task_labels", 10),
+        ("task_landings", 8),
         ("tasks", 17),
     ];
     for (table, expected_cols) in expected_col_counts {
